@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -8,7 +9,17 @@ import {
 import { useWorkflowAgentMentions } from "./useWorkflowAgentMentions";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
-import type { WorkflowDefinition } from "../../features/workflows/types";
+import type { Navigation } from "../../features/navigation/controller";
+import type { PageNavigation } from "../../features/navigation/service";
+import {
+  targetKey,
+  type NavigationScope,
+  type OpenTarget,
+} from "../../features/navigation/targets";
+import type {
+  WorkflowDefinition,
+  WorkflowReference,
+} from "../../features/workflows/types";
 import {
   useChannelRoster,
   useRelayConnection,
@@ -35,18 +46,57 @@ import {
   WorkflowMentionMembers,
 } from "./WorkflowMessageText";
 import { WorkflowWebhookSecrets } from "./WorkflowWebhookSecrets";
-import { WorkflowLanding, workflowOperationLocked } from "./WorkflowLanding";
+import {
+  WorkflowLanding,
+  workflowKey,
+  workflowOperationLocked,
+} from "./WorkflowLanding";
+import { routedWorkflow, workflowsRoute, workflowsTarget } from "./routes";
 import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import "./workflows.css";
 
-export function WorkflowsPage({ relay }: { relay: RelayData }) {
+type WorkflowsNavigation = {
+  navigation?: PageNavigation | undefined;
+  navigator?: Navigation | undefined;
+};
+
+export function WorkflowsPage({
+  relay,
+  navigation,
+  navigator,
+}: { relay: RelayData } & WorkflowsNavigation) {
   const connection = useRelayConnection(relay);
+  const request = useMemo(
+    () => navigation?.forSession(relay, connection),
+    [navigation, relay, connection],
+  );
+  const scope = useMemo(
+    () =>
+      connection.viewer && connection.origin
+        ? { viewer: connection.viewer, communityOrigin: connection.origin }
+        : undefined,
+    [connection.viewer, connection.origin],
+  );
+  // Bind the visit to this community, so Back returns to it after a switch.
+  useEffect(() => {
+    if (
+      request?.target.kind !== "page" ||
+      request.target.scope !== undefined ||
+      connection.status !== "ready" ||
+      !scope
+    )
+      return;
+    request.resolve({ ...request.target, scope });
+  }, [request, connection.status, scope]);
   return connection.status === "ready" ? (
     <WorkflowCommunity
       key={`${connection.scope}:${connection.generation}`}
       session={connection.session}
       viewer={connection.viewer ?? ""}
+      scope={scope}
+      navigation={request}
+      navigator={navigator}
     />
   ) : (
     <WorkflowsPanel>
@@ -78,10 +128,14 @@ function WorkflowsPanel({ children }: { children: ReactNode }) {
 export function WorkflowCommunity({
   session,
   viewer,
+  scope,
+  navigation,
+  navigator,
 }: {
   session: RelaySession;
   viewer: string;
-}) {
+  scope?: NavigationScope | undefined;
+} & WorkflowsNavigation) {
   const capability = session.workflows;
   const channels = useChannelRoster(session.channels);
   const eligible = channels.channels.filter(
@@ -116,6 +170,94 @@ export function WorkflowCommunity({
   }, []);
   // The landing that reconciles the selection unmounts without channels.
   if (detail && !eligible.length) setDetail(undefined);
+  const page =
+    navigation?.target.kind === "page" ? navigation.target : undefined;
+  const params = useMemo(
+    () => page && (workflowsRoute(page.route?.params) ?? {}),
+    [page],
+  );
+  // The route applies once the channel list, and its channel, are read.
+  const routePending =
+    channels.status === "loading" ||
+    channels.status === "idle" ||
+    channels.channels.some(
+      (channel) => channel.id === params?.channel && channel.metadataPending,
+    );
+  const route = useMemo(
+    () =>
+      navigation && params && !routePending
+        ? { visit: navigation.entryId, ...params }
+        : undefined,
+    [navigation, params, routePending],
+  );
+  // Each workflow visit this page pushes remembers the landing it left, so
+  // Close returns there however the reader reached the visit since. Visits
+  // that arrived from elsewhere have no landing to return to.
+  const landings = useRef(new Map<string, OpenTarget>());
+  // A selection the reader makes is a visit; switching selection replaces it
+  // and closing retires it. Visits keep the page's scope, bound or not, so
+  // Close finds the page again.
+  const choose = useCallback(
+    (workflow: WorkflowReference | undefined) => {
+      const closing = detail?.key;
+      selectDetail(workflow && workflowKey(workflow));
+      if (
+        !navigation ||
+        !navigator ||
+        !page ||
+        navigation.signal.aborted ||
+        navigator.snapshot().entry.id !== navigation.entryId
+      )
+        return;
+      const routed = routedWorkflow(params);
+      if (workflow) {
+        if (routed && workflowKey(routed) === workflowKey(workflow)) return;
+        const landing = routed
+          ? landings.current.get(navigation.entryId)
+          : page;
+        void navigator.open(
+          workflowsTarget(page, {
+            channel: workflow.channelId,
+            owner: workflow.owner,
+            workflow: workflow.id,
+          }),
+          { focus: "preserve", replace: !!routed },
+        );
+        // Pushes land synchronously; a guarded departure leaves the entry.
+        const visit = navigator.snapshot().entry.id;
+        if (landing && (routed || visit !== navigation.entryId))
+          landings.current.set(visit, landing);
+      } else if (closing) {
+        const fallback =
+          landings.current.get(navigation.entryId) ?? workflowsTarget(page);
+        landings.current.delete(navigation.entryId);
+        const pageKey = targetKey(workflowsTarget(page));
+        navigator.dismiss((visit) => {
+          if (visit.kind !== "page") return false;
+          const routed = routedWorkflow(workflowsRoute(visit.route?.params));
+          return (
+            !!routed &&
+            workflowKey(routed) === closing &&
+            targetKey(workflowsTarget(visit)) === pageKey
+          );
+        }, fallback);
+      }
+    },
+    [detail, navigation, navigator, page, params, selectDetail],
+  );
+  const openConversation =
+    navigator && scope
+      ? (channelId: string, messageId?: string) =>
+          navigator
+            .open({
+              version: 1,
+              kind: "conversation",
+              scope,
+              channelId,
+              ...(messageId ? { messageId } : {}),
+            })
+            .then((result) => result.status !== "failed")
+      : undefined;
   const open = !!detail;
   useEffect(() => {
     const narrow = window.matchMedia?.("(max-width: 52rem)");
@@ -280,6 +422,9 @@ export function WorkflowCommunity({
                   detailTarget={detailTarget}
                   selected={detail?.key}
                   onSelect={selectDetail}
+                  onChoose={choose}
+                  route={route}
+                  onOpenConversation={openConversation}
                   onCreate={beginCreate}
                   onDelete={deleteWorkflow}
                   onOpen={(definition, nextChannel) =>
@@ -315,7 +460,7 @@ export function WorkflowCommunity({
                         tabIndex={-1}
                       />
                     ),
-                    close: () => selectDetail(undefined),
+                    close: () => choose(undefined),
                   },
                 ]}
               />

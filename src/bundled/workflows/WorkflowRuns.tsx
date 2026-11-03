@@ -12,6 +12,7 @@ import {
 } from "../../shared/datetime";
 import { useClockFormat } from "../../shared/clock-preference";
 import { Button } from "../../shared/design-system/ui/Button";
+import { HEX, record } from "../../features/workflows/protocol";
 import { useWorkflowView } from "./useWorkflowView";
 
 /** A run with one of these statuses has not finished. */
@@ -20,12 +21,34 @@ const UNFINISHED: ReadonlySet<WorkflowRun["status"]> = new Set([
   "running",
   "waiting_approval",
 ]);
+/** Messages a run's completed `send_message` steps posted, as the relay traces
+ * them: `{ step_id, status, output: { sent: true, event_id } }`. Only that step
+ * reports `sent`, and the relay posts it to the workflow's own channel. */
+function postedMessages(trace: readonly unknown[]) {
+  // A retried step can trace the same message twice.
+  const posted = new Map<string, { step: string | undefined; id: string }>();
+  for (const entry of trace)
+    if (
+      record(entry) &&
+      entry.status === "completed" &&
+      record(entry.output) &&
+      entry.output.sent === true &&
+      typeof entry.output.event_id === "string" &&
+      HEX.test(entry.output.event_id)
+    )
+      posted.set(entry.output.event_id, {
+        step: typeof entry.step_id === "string" ? entry.step_id : undefined,
+        id: entry.output.event_id,
+      });
+  return [...posted.values()];
+}
 
 export function WorkflowRuns({
   capability,
   workflow,
   heading = true,
   onInProgressChange,
+  onOpenMessage,
 }: {
   capability: WorkflowCapability;
   workflow: WorkflowDefinition;
@@ -33,6 +56,7 @@ export function WorkflowRuns({
   /** Whether the page on screen lists an unfinished run. History that is
    * unread, failed, cleared or unavailable is unknown, and reports false. */
   onInProgressChange?: (inProgress: boolean) => void;
+  onOpenMessage?: ((messageId: string) => void) | undefined;
 }) {
   const [cursor, setCursor] = useState<WorkflowRunCursor | undefined>();
   if (!capability.availability.history)
@@ -50,6 +74,7 @@ export function WorkflowRuns({
       onPage={setCursor}
       heading={heading}
       onInProgressChange={onInProgressChange}
+      onOpenMessage={onOpenMessage}
     />
   );
 }
@@ -60,6 +85,7 @@ function RunPage({
   onPage,
   heading,
   onInProgressChange,
+  onOpenMessage,
 }: {
   capability: WorkflowCapability;
   workflow: WorkflowReference;
@@ -67,6 +93,7 @@ function RunPage({
   onPage: (cursor: WorkflowRunCursor | undefined) => void;
   heading: boolean;
   onInProgressChange: ((inProgress: boolean) => void) | undefined;
+  onOpenMessage: ((messageId: string) => void) | undefined;
 }) {
   useClockFormat();
   const { snapshot, refresh } = useWorkflowView(
@@ -135,6 +162,19 @@ function RunPage({
               {run.errorCode}: {run.errorMessage}
             </p>
           )}
+          {onOpenMessage &&
+            postedMessages(run.trace).map((message, _, posted) => (
+              <Button
+                key={message.id}
+                variant="link"
+                size="inline"
+                onClick={() => onOpenMessage(message.id)}
+              >
+                {posted.length > 1 && message.step
+                  ? `Open posted message (${message.step})`
+                  : "Open posted message"}
+              </Button>
+            ))}
           <details>
             <summary>Run details and trace</summary>
             <p className="text-mono-sm workflow-key">Run ID: {run.id}</p>
