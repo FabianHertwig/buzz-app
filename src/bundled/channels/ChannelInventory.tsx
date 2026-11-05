@@ -1457,21 +1457,12 @@ export function ChannelInventory({
     [viewer, relay, queries, activityThread, sidebar.list, navigator, scope],
   );
   const openActivityThread = useCallback(
-    // A mention places the reader within the conversation; any other row
-    // opens the thread as usual, showing the reply it previewed.
     (item: ThreadActivityItem) =>
-      item.mention
-        ? openActivityMessage(
-            item.channelId,
-            item.mention.messageId,
-            item.rootId,
-          )
-        : openActivityMessage(
-            item.channelId,
-            item.rootId,
-            item.rootId,
-            item.latestMessageId,
-          ),
+      openActivityMessage(
+        item.channelId,
+        item.mention?.messageId ?? item.latestMessageId,
+        item.rootId,
+      ),
     [openActivityMessage],
   );
   const openWorkingAgent = useCallback(
