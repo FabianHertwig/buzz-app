@@ -346,6 +346,9 @@
   align-items: center;
   gap: var(--space-half);
 }
+.marks:empty {
+  display: none;
+}
 .byline time {
   color: var(--text-subtle);
   font-size: var(--text-caption);

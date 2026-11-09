@@ -1095,6 +1095,21 @@ function MessageRowContent({
       }
     />
   );
+  const markers = session && (
+    <RowActions
+      registry={extensions?.actions}
+      row={row}
+      session={session}
+      select={(action) => !!action.marker}
+      render={(action) =>
+        action.marker && (
+          <ContributionBoundary key={contributionKey(action)} fallback={null}>
+            <action.marker message={row} session={session} />
+          </ContributionBoundary>
+        )
+      }
+    />
+  );
   // A message renderer may draw some attachments itself. Its claims count only
   // while its card is mounted, and they return to the host list while its
   // fallback shows. A remounted card starts healthy and claims again.
@@ -2022,24 +2037,7 @@ function MessageRowContent({
                     </button>
                   </span>
                 )}
-                {session && (
-                  <RowActions
-                    registry={extensions?.actions}
-                    row={row}
-                    session={session}
-                    select={(action) => !!action.marker}
-                    render={(action) =>
-                      action.marker && (
-                        <ContributionBoundary
-                          key={contributionKey(action)}
-                          fallback={null}
-                        >
-                          <action.marker message={row} session={session} />
-                        </ContributionBoundary>
-                      )
-                    }
-                  />
-                )}
+                {!stackPrevious && markers}
               </div>
               {stackPrevious &&
                 session?.relayAuthor &&
@@ -2047,6 +2045,14 @@ function MessageRowContent({
                 !row.huddle && (
                   <PinnedLineMark session={session} row={row} continuation />
                 )}
+              {/* A continuation's byline is hidden, so its marks get their own
+                line; like that byline, a copy leaves them out. A marker may
+                render nothing, so the line collapses while empty. */}
+              {stackPrevious && markers && (
+                <div className={`${styles.byline} ${styles.marks} select-none`}>
+                  {markers}
+                </div>
+              )}
             </div>
             {sentFromThread && (
               <div className={styles.sentFromThread}>

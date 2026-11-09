@@ -66,6 +66,34 @@ export function savedForMessages(state: RemindersState) {
   return saved;
 }
 
+const pendingDue = new WeakMap<
+  RemindersState,
+  ReadonlyMap<string, number | undefined>
+>();
+/**
+ * Each message with a pending reminder, mapped to its earliest due time,
+ * derived once per reminders snapshot.
+ */
+export function pendingMessageDue(state: RemindersState) {
+  let due = pendingDue.get(state);
+  if (!due) {
+    const next = new Map<string, number | undefined>();
+    for (const { status, target, notBefore } of state.reminders) {
+      if (status !== "pending" || !target) continue;
+      const earliest = next.get(target.eventId);
+      next.set(
+        target.eventId,
+        earliest !== undefined && notBefore !== undefined
+          ? Math.min(earliest, notBefore)
+          : (notBefore ?? earliest),
+      );
+    }
+    due = next;
+    pendingDue.set(state, due);
+  }
+  return due;
+}
+
 /** The newest done or dismissed item for a message: saving the message again
  * reopens it, so each message keeps one entry and its label. */
 export const closedForMessage = (state: RemindersState, messageId: string) =>
