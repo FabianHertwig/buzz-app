@@ -838,8 +838,14 @@ export function ChannelInventory({
   );
   const visibilityFailed = useSyncExternalStore(
     lifecycle.subscribe,
-    () => lifecycle.snapshot().status === "error",
-    () => lifecycle.snapshot().status === "error",
+    () => {
+      const visibility = lifecycle.snapshot();
+      return visibility.status === "error" && !visibility.transient;
+    },
+    () => {
+      const visibility = lifecycle.snapshot();
+      return visibility.status === "error" && !visibility.transient;
+    },
   );
   const visibilityRequest = useRef<AbortController | undefined>(undefined);
   // Roster commits join an in-flight refresh; only unmount or a new lifecycle
