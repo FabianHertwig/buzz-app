@@ -103,6 +103,13 @@ export interface WorkflowCapability {
   ): WorkflowView<WorkflowDefinitions>;
   /** The live stream is back after a drop, so interrupted reads can resume. */
   onReconnect(listener: () => void): () => void;
+  /** Read-access evidence for a workflow named without its channel: data only
+   * once its definition is retained, or read, from a channel this session can
+   * access. A fresh retained answer needs no relay read; otherwise a refresh
+   * is one single-event read that equal concurrent lookups share. */
+  locate(
+    workflow: Pick<WorkflowReference, "owner" | "id">,
+  ): WorkflowView<WorkflowDefinition | undefined>;
   runs(
     workflow: WorkflowReference,
     cursor?: WorkflowRunCursor,
