@@ -671,3 +671,45 @@ it("copies a neighbouring thread reply's link from its message menu", async () =
     vi.unstubAllGlobals();
   }
 });
+
+it("renders a View profile button in the preview when a row provides secondaryAction", () => {
+  const openProfile = vi.fn();
+  const session = {
+    profiles: {
+      ensure: vi.fn(),
+      snapshot: () => noProfiles,
+      subscribe: () => () => {},
+    },
+    channels: {
+      list: () => list,
+      subscribeList: () => () => {},
+    },
+  } as unknown as RelaySession;
+  render(
+    <SearchPreview
+      session={session}
+      cache={new Map()}
+      row={{
+        key: "p:ryan",
+        label: "Ryan Smith",
+        icon: ChatCircleIcon,
+        run: () => {},
+        peek: { kind: "person", pubkey: "a".repeat(64) },
+        secondaryAction: {
+          label: "View profile",
+          ariaLabel: "View profile for Ryan Smith",
+          run: openProfile,
+        },
+      }}
+      tone="person"
+      terms={["ryan"]}
+      nameOf={() => "Ryan Smith"}
+      whereOf={() => ""}
+    />,
+  );
+  const button = screen.getByRole("button", {
+    name: "View profile for Ryan Smith",
+  });
+  fireEvent.click(button);
+  expect(openProfile).toHaveBeenCalledTimes(1);
+});

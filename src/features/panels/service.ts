@@ -177,6 +177,8 @@ export type PanelOpenRequest = Readonly<{
   channelId: string;
   /** The thread it is opened from, absent at the channel's top level. */
   rootId?: string;
+  /** Control to return focus to when the opened panel closes. */
+  trigger?: HTMLElement;
 }>;
 export type Panels = {
   /** Host presentation, available to installed modules through injection. */

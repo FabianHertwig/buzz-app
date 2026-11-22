@@ -5,7 +5,7 @@ type Opened = {
   id: string;
   panel: RegisteredPanel;
   target: string;
-  trigger: HTMLButtonElement;
+  trigger?: HTMLElement | undefined;
 };
 export function usePanelLauncher(panels: Panels, ready: boolean) {
   const available = useSyncExternalStore(
@@ -21,6 +21,36 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
   useEffect(() => {
     if (opened && !selected) setOpened(undefined);
   }, [opened, selected]);
+  // Shell-level panel requests (channelId === "") open in the companion slot
+  // beside whatever page is currently active.
+  useEffect(() => {
+    if (!ready) return;
+    return panels.handleOpenRequests(({ target, channelId, trigger }) => {
+      if (channelId !== "") return false;
+      const panel = panels.resolve(target);
+      if (!panel) return false;
+      const opener =
+        trigger ??
+        (document.activeElement instanceof HTMLElement &&
+        document.activeElement !== document.body &&
+        !document.activeElement.closest('[role="dialog"], [role="menu"]')
+          ? document.activeElement
+          : undefined);
+      setOpened((current) => ({
+        id:
+          current?.panel === panel && current.target === target
+            ? current.id
+            : crypto.randomUUID(),
+        panel,
+        target,
+        trigger:
+          opener && panelRef.current?.contains(opener)
+            ? current?.trigger
+            : opener,
+      }));
+      return true;
+    });
+  }, [panels, ready]);
   const previous = useRef<Opened>(undefined);
   useEffect(() => {
     const before = previous.current;
@@ -39,7 +69,7 @@ export function usePanelLauncher(panels: Panels, ready: boolean) {
       before &&
       !opened &&
       panels.snapshot().includes(before.panel) &&
-      before.trigger.isConnected
+      before.trigger?.isConnected
     )
       before.trigger.focus();
   }, [opened, panels]);

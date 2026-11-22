@@ -1,5 +1,12 @@
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 import type { ConversationHostServices } from "../conversation/ConversationHost";
+import { Context } from "@deepseek-ai/cordis";
+import { bundledOwner } from "../../plugins/provenance";
+import { usePanelLauncher } from "../../app/shell/usePanelLauncher";
+import { PanelCard } from "../panels/PanelCard";
+import { PanelDock } from "../panels/PanelDock";
+import { PanelsService, type Panels } from "../panels/service";
+import { profilePanelKey, profileTarget } from "../profiles/target";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { composerDOMFixture } from "../messages/composer-testing";
@@ -105,7 +112,13 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
-function setup({ archived = [] as string[] } = {}) {
+function setup({
+  archived = [] as string[],
+  panels: providedPanels,
+}: {
+  archived?: string[];
+  panels?: Panels;
+} = {}) {
   const empty: never[] = [];
   const emoji = { status: "ready", entries: empty };
   const profiles = new Map();
@@ -248,6 +261,13 @@ function setup({ archived = [] as string[] } = {}) {
       signal: new AbortController().signal,
     }),
   });
+  const requestOpen = vi.fn(() => true);
+  const panels = providedPanels ?? {
+    snapshot: () => emptyPanels,
+    subscribe: () => () => {},
+    resolve: vi.fn((_target: string) => undefined as unknown),
+    requestOpen,
+  };
   type To = string | readonly string[];
   const page = (
     visit?: PageNavigation,
@@ -265,11 +285,7 @@ function setup({ archived = [] as string[] } = {}) {
       channels={channels.channels}
       host={
         {
-          panels: {
-            snapshot: () => emptyPanels,
-            subscribe: () => () => {},
-            resolve: () => undefined,
-          },
+          panels,
           relay: {
             snapshot: () => ({ status: "ready", session: session, scope }),
           },
@@ -306,6 +322,7 @@ function setup({ archived = [] as string[] } = {}) {
     sidebarPreferences,
     onOpenThread,
     onStarted,
+    panels,
     mount,
     control,
     setArchived(keys: readonly string[]) {
@@ -2637,4 +2654,67 @@ it("searches and labels by profile names on a relay without verified identity", 
     screen.getByRole("option", { name: `jack ${labels.get(imitator.pubkey)}` }),
   );
   screen.getByRole("textbox", { name: "Message jack" });
+});
+
+it("shows View profile on a 1:1 draft, returns focus on Escape, and hides it for group drafts", async () => {
+  const ctx = new Context();
+  ctx.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const panels = new PanelsService(ctx);
+  const plugin = ctx.extend({
+    pluginOwner: bundledOwner({ id: "buzz.profiles", revision: "bundled" }),
+  });
+  plugin.panels.register({
+    id: "profile",
+    title: "Profile",
+    matches: (target) => !!profilePanelKey(target),
+    component: ({ target }) => <div data-testid="profile-panel">{target}</div>,
+  });
+  function CompanionHost() {
+    const launcher = usePanelLauncher(panels, true);
+    return (
+      <PanelDock open={!!launcher.selected} className="">
+        {launcher.selected && launcher.target && (
+          <PanelCard
+            key={launcher.openingId}
+            ref={launcher.panelRef}
+            panel={launcher.selected}
+            target={launcher.target}
+            close={launcher.close}
+          />
+        )}
+      </PanelDock>
+    );
+  }
+  const t = setup({ panels });
+  const ryan = { pubkey: "c".repeat(64), name: "Ryan Smith" };
+  const second = { pubkey: "d".repeat(64), name: "Alex Lee" };
+  t.directMessages.people.mockResolvedValue({
+    people: [ryan, second],
+    hasMore: false,
+  });
+  render(<CompanionHost />);
+  t.mount();
+  await waitFor(() => expect(recipient()).toBeEnabled());
+  await t.user.click(await screen.findByRole("option", { name: /Ryan Smith/ }));
+
+  const viewProfile = await screen.findByRole("button", {
+    name: "View profile for Ryan Smith",
+  });
+  await t.user.click(viewProfile);
+  const expectedTarget = profileTarget(ryan.pubkey, { agent: false });
+  assert(expectedTarget);
+  expect(screen.getByTestId("profile-panel")).toHaveTextContent(expectedTarget);
+  expect(screen.getByRole("complementary", { name: "Profile" })).toHaveFocus();
+
+  await t.user.keyboard("{Escape}");
+  expect(screen.queryByTestId("profile-panel")).toBeNull();
+  expect(viewProfile).toHaveFocus();
+
+  // Adding a second recipient turns it into a group draft without a single profile action.
+  await t.user.click(recipient());
+  await t.user.click(await screen.findByRole("option", { name: /Alex Lee/ }));
+  expect(screen.queryByRole("button", { name: /View profile/ })).toBeNull();
 });
