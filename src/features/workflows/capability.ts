@@ -358,6 +358,11 @@ export function createWorkflows({
                   : retryAfterMs
                     ? { cause: "paused" as const, retryAfterMs }
                     : {}),
+              // The host's own classification of the relay's status, which
+              // can precede this session learning that access was lost.
+              ...(error instanceof ReadError && error.kind === "denied"
+                ? { denied: true as const }
+                : {}),
             });
             emit();
           })
