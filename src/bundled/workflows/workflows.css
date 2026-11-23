@@ -264,6 +264,14 @@
 .workflow-step p {
   margin: 0;
 }
+.workflow-runs {
+  /* Contain absolutely positioned descendants (the sr-only announcement line)
+     here. Neither host's scroller is positioned, so otherwise the line reaches
+     the editor's dialog body or the Workflows page's side column at the full
+     height of the list, giving it scroll overflow that a wheel then moves:
+     the editor's tab bar and the list itself scroll out of view. */
+  position: relative;
+}
 .workflow-runs-end {
   margin: 0;
   padding-block: var(--space-4);
