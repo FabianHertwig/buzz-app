@@ -1334,7 +1334,7 @@ it("renders the selected card's detail into the target and toggles the selection
     ).toBeEnabled();
     expect(open).toHaveAttribute("aria-pressed", "true");
     // The only run on the page has completed, so the row is label and switch.
-    await within(detail).findByText("completed");
+    await within(detail).findByText("Completed");
     expect(
       within(detail).getByRole("switch", { name: "Enabled" }),
     ).not.toHaveAccessibleDescription();
@@ -1388,16 +1388,18 @@ it("rereads the selected workflow's history after a created run", async () => {
     const detail = await within(target).findByRole("region", {
       name: "Message helper",
     });
-    await waitFor(() => expect(fixture.calls.runs).toBeGreaterThan(0));
-    const reads = fixture.calls.runs;
+    await waitFor(() => expect(fixture.calls.runReads).toBeGreaterThan(0));
+    const reads = fixture.calls.runReads;
+    const views = fixture.calls.runs;
     const current = fixture.runViews.at(-1);
     fireEvent.click(within(detail).getByRole("button", { name: "Run now" }));
     expect(fixture.calls.trigger).toBe(1);
-    expect(fixture.calls.runs).toBe(reads);
+    expect(fixture.calls.runReads).toBe(reads);
     act(() => fixture.finish("succeeded"));
-    await waitFor(() => expect(fixture.calls.runs).toBeGreaterThan(reads));
-    expect(current?.disposed()).toBe(true);
-    expect(fixture.runViews.at(-1)?.disposed()).toBe(false);
+    await waitFor(() => expect(fixture.calls.runReads).toBeGreaterThan(reads));
+    // The same list rereads, so its rows and scroll position survive.
+    expect(fixture.calls.runs).toBe(views);
+    expect(current?.disposed()).toBe(false);
   } finally {
     target.remove();
   }
@@ -1427,7 +1429,7 @@ it("warns that disabling cancels nothing only while the run history on screen li
       await within(target).findByRole("region", { name: "Message helper" }),
     );
     const toggle = detail.getByRole("switch", { name: "Enabled" });
-    await detail.findByText("completed");
+    await detail.findByText("Completed");
     expect(toggle).not.toHaveAccessibleDescription();
     expect(detail.queryByText(caveat)).toBeNull();
     show("ready", "running");
@@ -1443,12 +1445,13 @@ it("warns that disabling cancels nothing only while the run history on screen li
     expect(toggle).toHaveAccessibleDescription(caveat);
     show("ready", "completed");
     expect(toggle).not.toHaveAccessibleDescription();
-    // Only the page on screen counts: an older page drops the newest runs.
+    // Loading older runs retains the unfinished run already on screen.
     show("ready", "running");
-    fireEvent.click(detail.getByRole("button", { name: "Older runs" }));
-    await detail.findByText("No runs returned on this page.");
-    expect(toggle).not.toHaveAccessibleDescription();
-    show("ready", "running");
+    fireEvent.click(detail.getByRole("button", { name: "Load older runs" }));
+    await waitFor(() =>
+      expect(detail.queryByRole("button", { name: "Load older runs" })).toBeNull(),
+    );
+    expect(toggle).toHaveAccessibleDescription(caveat);
     // A reason replaces the caveat, and a created run rereads the history.
     fireEvent.click(detail.getByRole("button", { name: "Run now" }));
     expect(toggle).toHaveAccessibleDescription(
@@ -1456,7 +1459,7 @@ it("warns that disabling cancels nothing only while the run history on screen li
     );
     expect(detail.queryByText(caveat)).toBeNull();
     act(() => fixture.finish("succeeded"));
-    await detail.findByText("completed");
+    await detail.findByText("Completed");
     expect(toggle).not.toHaveAccessibleDescription();
   } finally {
     target.remove();
@@ -1592,15 +1595,14 @@ it("rereads history only once a later run is created", async () => {
         within(detail).getByRole("button", { name: "Run now" }),
       ).toBeEnabled(),
     );
-    const reads = fixture.calls.runs;
+    const reads = fixture.calls.runReads;
     const current = fixture.runViews.at(-1);
     run();
     expect(fixture.calls.trigger).toBe(2);
-    expect(fixture.calls.runs).toBe(reads);
-    expect(current?.disposed()).toBe(false);
+    expect(fixture.calls.runReads).toBe(reads);
     act(() => fixture.finish("succeeded"));
-    await waitFor(() => expect(fixture.calls.runs).toBeGreaterThan(reads));
-    expect(current?.disposed()).toBe(true);
+    await waitFor(() => expect(fixture.calls.runReads).toBeGreaterThan(reads));
+    expect(current?.disposed()).toBe(false);
   } finally {
     target.remove();
   }
