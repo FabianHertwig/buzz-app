@@ -416,9 +416,30 @@ it("delivers a late webhook secret on the landing page after confirmed navigatio
   );
 });
 
+it("stops the detail pane's run history polling while the editor dialog covers it", async () => {
+  const fixture = mount();
+  fireEvent.click(
+    await screen.findByRole("button", { name: /^Open Message helper:/ }),
+  );
+  await waitFor(() => expect(fixture.calls.runReads).toBe(1));
+  fireEvent.click(detailPane().getByRole("button", { name: "Edit workflow" }));
+  await screen.findByRole("button", { name: "Close editor" });
+  // The person's own run is read at once by a list that is on screen. The
+  // read starts in the same turn, so its absence here is settled.
+  act(() => {
+    fixture.capability.trigger(fixtureDefinition);
+    fixture.finish("succeeded");
+  });
+  expect(fixture.calls.runReads).toBe(1);
+  // Uncovered, the pane's list catches up without waiting out its interval.
+  fireEvent.click(screen.getByRole("button", { name: "Close editor" }));
+  await waitFor(() => expect(fixture.calls.runReads).toBe(2));
+});
+
 it("labels the landing switch Enabled and shows the in-progress caveat in the detail only while a run is unfinished", async () => {
   const caveat = "Disabling won’t cancel runs already in progress.";
   const fixture = mount();
+
   expect(
     await screen.findByRole("switch", {
       name: "Enabled: Message helper",
@@ -430,7 +451,7 @@ it("labels the landing switch Enabled and shows the in-progress caveat in the de
   );
   const paneToggle = detailPane().getByRole("switch", { name: "Enabled" });
   // The detail's only run has completed.
-  await detailPane().findByText("completed");
+  await detailPane().findByText("Completed");
   expect(paneToggle).not.toHaveAccessibleDescription();
   act(() =>
     fixture.runViews.at(-1)?.update({
