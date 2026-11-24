@@ -3,35 +3,64 @@ import { composerMarkdown } from "../messages/composer-markdown";
 import { mentionDraft, type MentionDraft } from "../messages/mention-draft";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
 import { isBuzzLink } from "../navigation/buzz-links";
-import { scanMarkdown } from "../relay/message-content";
+import {
+  projectMarkdownAttachments,
+  scanMarkdown,
+} from "../relay/message-content";
+import {
+  attachmentSummary,
+  markdownImageKind,
+} from "../relay/attachment-summary";
+import type { Attachment } from "../relay/contracts";
+import { linkTitle } from "./shown-title";
+
+/** What a first message attaches. An address finds its link in sent text. */
+export type TitleAttachment = Readonly<{
+  kind: Attachment["kind"];
+  url?: string | undefined;
+}>;
+
+/**
+ * How a title reads its message. `described` leaves media out of the text and
+ * names what was sent when nothing else is said. The rest are what earlier
+ * and other clients stored: `undescribed` leaves media out and names nothing,
+ * `embedded` keeps media and bare links as source, and `literal` keeps every
+ * link as source too.
+ */
+type TitleStyle = "described" | "undescribed" | "embedded" | "literal";
 
 /** Remove only structured leading recipient tags; literal @ text remains title content. */
 export function startingChatTitle(
   value: MentionDraft | string,
+  attachments: readonly TitleAttachment[] = [],
   communityOrigin?: string,
 ): string {
-  return chatTitle(value, true, communityOrigin);
+  return chatTitle(value, "described", attachments, communityOrigin);
 }
 
-/** Older clients persisted literal Markdown; accept their default during automatic naming. */
+/** Whether `name` is still the title its first message gave it, as this or
+ * any earlier client wrote it; automatic naming replaces only that. */
 export function isStartingChatTitle(
   name: string,
   value: MentionDraft | string,
+  attachments: readonly TitleAttachment[] = [],
   communityOrigin?: string,
 ): boolean {
   const current = canonicalDetailsName(name);
-  return (
-    current === startingChatTitle(value, communityOrigin) ||
-    current === chatTitle(value, false, communityOrigin) ||
-    (!!communityOrigin &&
-      (current === startingChatTitle(value) ||
-        current === chatTitle(value, false)))
+  return (["described", "undescribed", "embedded", "literal"] as const).some(
+    (style) =>
+      current === chatTitle(value, style, attachments, communityOrigin) ||
+      (!!communityOrigin && current === chatTitle(value, style, attachments)),
   );
 }
 
+const titleLength = (text: string) =>
+  canonicalDetailsName([...text].slice(0, 80).join(""));
+
 function chatTitle(
   value: MentionDraft | string,
-  readableLinks: boolean,
+  style: TitleStyle,
+  attachments: readonly TitleAttachment[],
   communityOrigin?: string,
 ): string {
   const draft = stageChatCards(mentionDraft(value), []);
@@ -58,20 +87,36 @@ function chatTitle(
     draftStart = recipient.end;
   }
   const body = text.slice(start).trim();
+  // Media shows beside the text, as its conversation shows it: every embed,
+  // staged GIFs included, and each link to an attached file.
+  const sent = new Set(attachments.flatMap(({ url }) => (url ? [url] : [])));
+  const media =
+    style === "described" || style === "undescribed"
+      ? projectMarkdownAttachments(
+          [body, ...(draft.gifs ?? [])].join("\n\n"),
+          sent,
+        )
+      : undefined;
   // A link-only prompt falls back to its cards, then "Chat".
   const source =
-    withoutLeadingBuzzLinks(body, communityOrigin) ||
+    withoutLeadingBuzzLinks(media ? media.content.trim() : body, communityOrigin) ||
     (draft.chatCards ?? []).join("\n\n");
+  const flat = (
+    style === "literal" ? source : readableLinkLabels(source)
+  ).replace(/\s+/g, " ");
+  const title = titleLength(flat);
+  if (style !== "described") return title || "Chat";
+  // A message that is only media or web links is titled by what it sent.
   return (
-    canonicalDetailsName(
-      [
-        ...(readableLinks ? readableLinkLabels(source) : source).replace(
-          /\s+/g,
-          " ",
-        ),
-      ]
-        .slice(0, 80)
-        .join(""),
+    titleLength(
+      linkTitle(flat) ??
+        (title ||
+          attachmentSummary([
+            ...attachments,
+            ...(media?.urls ?? [])
+              .filter((url) => !sent.has(url))
+              .map((url) => ({ kind: markdownImageKind(url) })),
+          ])),
     ) || "Chat"
   );
 }

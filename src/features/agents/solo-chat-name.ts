@@ -1,6 +1,7 @@
 import type { RelayData } from "../relay/service";
 import type { RelayEvent } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
+import { parseAttachments } from "../relay/fold";
 import { canonicalDetailsName } from "../relay/channel-details-protocol";
 import { profileMentionParts } from "../messages/profile-mentions";
 import { profileKey } from "../profiles/target";
@@ -129,6 +130,8 @@ export async function nameSoloChat(
     !isStartingChatTitle(
       base.name,
       { text: original.content, recipients },
+      // What the message attached, so a title that names it is recognized.
+      parseAttachments(original, []),
       splitPartition(session.scope ?? "")?.communityOrigin,
     )
   )
