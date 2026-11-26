@@ -312,6 +312,7 @@ export function MessageAttachments({
     attachment: Attachment,
     url: string,
     { label, tile, overlayCount }: ItemShape,
+    name: string | undefined,
   ) => {
     const source = attachmentMedia(url);
     const small = attachmentMedia(url, "small");
@@ -339,6 +340,7 @@ export function MessageAttachments({
         overlayCount={overlayCount}
         keepMounted={keepMounted}
         label={label}
+        name={name}
         {...openReview}
       />
     );
@@ -430,7 +432,14 @@ export function MessageAttachments({
               : "Open image attachment",
       };
       return attachment.kind === "image"
-        ? imageOf(attachment, url, shape)
+        ? imageOf(
+            attachment,
+            url,
+            shape,
+            group.length > 1
+              ? `image ${index + 1} of ${group.length}`
+              : undefined,
+          )
         : videoOf(attachment, url, shape, seek);
     };
     const items = (seek: MediaSeek | undefined) =>
