@@ -213,6 +213,15 @@ export async function setup({
         },
         { id: "deep", label: "Deep", efforts: [{ id: "max", label: "Max" }] },
       ],
+      // Served, but kept out of pickers.
+      unlisted: async (model: string) =>
+        model === "hidden"
+          ? {
+              id: "hidden",
+              label: "Hidden",
+              efforts: [{ id: "max", label: "Max" }],
+            }
+          : undefined,
     }),
     run,
     ...(voice ? { voice } : {}),

@@ -159,6 +159,7 @@ export async function resolveModelRoute(
       current: offered.current,
       automatic,
       models: offered.models,
+      ...(offered.unlisted && { unlisted: offered.unlisted }),
       request: {
         agent: { pubkey: agent.pubkey, name: agent.name },
         prompt: promptOf(trigger),
