@@ -28,7 +28,13 @@ import { printOn } from "./mcp-print";
 import { startList } from "../../features/agents/mcp-servers";
 import { gooseRun } from "./run";
 import { readModelSettings } from "../../features/agents/model-settings";
-import { explainTurn, GooseSetup, REVIEW_REFUSED } from "./setup";
+import { formatModelChoices } from "../../features/agents/formatModelDisplayName";
+import {
+  DATABRICKS_LABEL_PREFIXES,
+  explainTurn,
+  GooseSetup,
+  REVIEW_REFUSED,
+} from "./setup";
 import { createTabs } from "./tabs";
 import { SubagentsSetting } from "./SubagentsSetting";
 import { GooseHistory } from "./transcript";
@@ -104,7 +110,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
               provider.configured && !REVIEW_REFUSED.has(provider.id),
           )
           .map(async (provider) =>
-            (await review.models(provider.id)).map((model) => ({
+            formatModelChoices(
+              await review.models(provider.id),
+              provider.id.startsWith("databricks")
+                ? DATABRICKS_LABEL_PREFIXES
+                : undefined,
+            ).map((model) => ({
               provider: provider.id,
               id: model.id,
               label: `${provider.name} · ${model.label}`,
