@@ -107,21 +107,6 @@ export function App({ services }: { services: AppServices }) {
     update();
     return identity.subscribe(update);
   }, [identity]);
-  // A key first run created here is someone new to Buzz, whatever setup does
-  // next: the welcome tour is due for them. Seen learns the key a moment
-  // later, so either one changing tries again.
-  useEffect(() => {
-    if (!identity) return;
-    const seen = services.seen;
-    const mark = () => {
-      if (identity.created()) markNewToBuzz(seen);
-    };
-    mark();
-    const stops = [identity.subscribe(mark), seen.subscribe(mark)];
-    return () => {
-      for (const stop of stops) stop();
-    };
-  }, [identity, services.seen]);
   return (
     <AgentAvatarArtworkProvider>
       <ModalWindowDragProvider
@@ -563,6 +548,21 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
     };
     window.addEventListener("buzz:check-for-updates", check);
     return () => window.removeEventListener("buzz:check-for-updates", check);
+  }, [services]);
+  // A key first run created here is someone new to Buzz, whether setup joined
+  // a community first or not: the welcome tour is due for them. Seen learns
+  // the key a moment later, so either one changing tries again.
+  useEffect(() => {
+    const { identity, seen } = services;
+    if (!identity) return;
+    const mark = () => {
+      if (identity.created()) markNewToBuzz(seen);
+    };
+    mark();
+    const stops = [identity.subscribe(mark), seen.subscribe(mark)];
+    return () => {
+      for (const stop of stops) stop();
+    };
   }, [services]);
   useEffect(
     () => registerNavigationShortcuts(services.shortcuts, services.navigation),
