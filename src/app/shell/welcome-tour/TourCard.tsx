@@ -1,6 +1,8 @@
 import type { PopoverRoot as BasePopoverRoot } from "@base-ui/react/popover";
 import {
+  useEffect,
   useId,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -27,10 +29,11 @@ export type TourPage = {
 };
 
 /**
- * A paged card that floats beside what it explains. It never takes focus on
- * its own or closes on an outside click, so work can continue around it;
- * Escape and the close button end it. It can be dragged by any spot that is
- * not a control, and starts fresh at each new anchor.
+ * A paged card that floats beside what it explains. It takes focus only when
+ * asked and never closes on an outside click, so work can continue around it:
+ * it's a region, not a dialog over the app. Escape and the close button end
+ * it. It can be dragged by any spot that is not a control, and starts fresh at
+ * each new anchor.
  */
 export function TourCard({
   label,
@@ -43,6 +46,8 @@ export function TourCard({
   anchor,
   side,
   align,
+  takeFocus = false,
+  onFocusTaken,
 }: {
   /** Names the tour for assistive tech. */
   label: string;
@@ -55,8 +60,46 @@ export function TourCard({
   /** Turns the last page into a choice under its copy: this declines,
    * finishLabel accepts, and the footer keeps only Back. */
   declineLabel?: string | undefined;
+  /** Moves keyboard focus to the card as it shows, and back as it closes. */
+  takeFocus?: boolean;
+  onFocusTaken?: (() => void) | undefined;
 } & Pick<ComponentProps<typeof PopoverPopup>, "anchor" | "side" | "align">) {
   const labelId = useId();
+  const popup = useRef<HTMLDivElement>(null);
+  // Where focus was before the card took it, to return there as it closes.
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const focusTaken = useRef(onFocusTaken);
+  focusTaken.current = onFocusTaken;
+  useEffect(() => {
+    if (!takeFocus) return;
+    // After the frame that closes whatever asked for it, such as Search, which
+    // returns focus to the page as it goes.
+    const frame = requestAnimationFrame(() => {
+      const card = popup.current;
+      if (!card || card.contains(document.activeElement)) return;
+      const active = document.activeElement;
+      returnFocus.current =
+        active instanceof HTMLElement && active !== document.body
+          ? active
+          : null;
+      card.focus({ preventScroll: true });
+      focusTaken.current?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [takeFocus]);
+  // Closing with focus inside returns it to the page rather than losing it.
+  // A layout cleanup still sees the card in the document.
+  useLayoutEffect(
+    () => () => {
+      const card = popup.current;
+      if (!card?.contains(document.activeElement)) return;
+      const back = returnFocus.current?.isConnected
+        ? returnFocus.current
+        : document.getElementById("main-content");
+      back?.focus({ preventScroll: true });
+    },
+    [],
+  );
   const [offset, setOffset] = useState({ x: 0, y: 0 });
   const drag = useRef<{ id: number; x: number; y: number } | null>(null);
   // A card that moves to a new anchor starts there, not where it was dragged.
@@ -98,6 +141,28 @@ export function TourCard({
       details.cancel();
       return;
     }
+    // Escape listens on the whole document. Only a plain Escape that nothing
+    // else took ends the tour: chords such as Shift+Escape, a terminal's
+    // Escape, and one meant for another popup, such as an open menu, stay
+    // with the app.
+    const event = details.event;
+    if (details.reason === "escape-key" && event instanceof KeyboardEvent) {
+      const focused = document.activeElement;
+      const elsewhere = focused?.closest("[data-base-ui-portal]");
+      if (
+        event.shiftKey ||
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        event.defaultPrevented ||
+        focused?.closest(".xterm") ||
+        (!!elsewhere && !elsewhere.contains(popup.current))
+      ) {
+        details.cancel();
+        details.allowPropagation();
+        return;
+      }
+    }
     onDismiss("dismissed");
   };
   return (
@@ -107,9 +172,11 @@ export function TourCard({
         side={side}
         align={align}
         sideOffset={12}
+        ref={popup}
+        tabIndex={-1}
         initialFocus={false}
         finalFocus={false}
-        role="dialog"
+        role="region"
         aria-labelledby={labelId}
         style={{ translate: `${offset.x}px ${offset.y}px` }}
         onPointerDown={grab}

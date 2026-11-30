@@ -32,7 +32,7 @@ const row = (name: string) => () =>
   Array.from(navigation()?.querySelectorAll("button, a") ?? []).find(
     (element) => element.textContent?.trim().replace(/\s*\d+.*$/, "") === name,
   );
-const shown = (element: Element | null | undefined) => {
+const rendered = (element: Element | null | undefined) => {
   if (!element) return undefined;
   const box = element.getBoundingClientRect();
   return box.width && box.height ? element : undefined;
@@ -177,14 +177,23 @@ function pages(bestie: string | undefined): (TourPage & Placement)[] {
  * search. After the first, each card moves beside the part of Buzz it is
  * about and outlines it; when that part isn't there, the card rests by the
  * sidebar. It explains only; nothing needs to be clicked. Close or Escape ends
- * it early, and it never takes focus on its own.
+ * it early, and only a tour someone asked for takes focus.
  */
 export function WelcomeTour({
   open,
+  shown = true,
+  takeFocus = false,
+  onFocusTaken,
   onDone,
   onSetUpAgent,
 }: {
   open: boolean;
+  /** Whether it can show now. While it can't, it's hidden and keeps its card. */
+  shown?: boolean;
+  /** Moves keyboard focus to the card as it shows, for a tour someone asked for. */
+  takeFocus?: boolean;
+  /** The card took focus; a later return, such as after Search, doesn't. */
+  onFocusTaken?: (() => void) | undefined;
   onDone: () => void;
   /** Offered on the last card when there is no Bestie yet. */
   onSetUpAgent?: (() => void) | undefined;
@@ -204,9 +213,13 @@ export function WelcomeTour({
     setIndex(0);
     setRest(navigation() ?? undefined);
   }, [open]);
+  // Showing again after a wait, the sidebar may be a new one.
+  useLayoutEffect(() => {
+    if (open && shown) setRest(navigation() ?? undefined);
+  }, [open, shown]);
   // A moved card follows its part of the app as the window resizes or scrolls.
   useLayoutEffect(() => {
-    const element = open ? shown(step?.target?.()) : undefined;
+    const element = open && shown ? rendered(step?.target?.()) : undefined;
     setTarget(element);
     if (!element) {
       setBox(undefined);
@@ -214,25 +227,37 @@ export function WelcomeTour({
     }
     // A section below the fold scrolls into the sidebar's view first.
     element.scrollIntoView?.({ block: "nearest" });
-    // The ring follows the target's own corners, a pill or a card.
-    const measure = () =>
+    // The ring follows the target's own corners, a pill or a card. A target
+    // that goes away takes the ring with it, and the card rests by the sidebar.
+    const measure = () => {
+      if (!element.isConnected || !rendered(element)) {
+        setTarget(undefined);
+        setBox(undefined);
+        return;
+      }
       setBox({
         rect: element.getBoundingClientRect(),
         radius: getComputedStyle(element).borderRadius,
       });
+    };
     measure();
     const resize = new ResizeObserver(measure);
     resize.observe(element);
     window.addEventListener("resize", measure);
     document.addEventListener("scroll", measure, true);
+    // A sidebar sliding back in moves without resizing.
+    document.addEventListener("transitionend", measure, true);
+    document.addEventListener("animationend", measure, true);
     return () => {
       resize.disconnect();
       window.removeEventListener("resize", measure);
       document.removeEventListener("scroll", measure, true);
+      document.removeEventListener("transitionend", measure, true);
+      document.removeEventListener("animationend", measure, true);
     };
-  }, [open, step]);
-  const anchor = target ?? rest;
-  if (!open || !step || !anchor) return null;
+  }, [open, shown, step]);
+  const anchor = target ?? (rest?.isConnected ? rest : undefined);
+  if (!open || !shown || !step || !anchor) return null;
   const offerSetup = !bestie && !!mark?.placeholder && !!onSetUpAgent;
   return (
     <>
@@ -255,6 +280,8 @@ export function WelcomeTour({
         pages={steps}
         index={index}
         onIndexChange={setIndex}
+        takeFocus={takeFocus}
+        onFocusTaken={onFocusTaken}
         anchor={anchor}
         side={target ? (step.side ?? "right") : "right"}
         align={target ? (step.align ?? "start") : "center"}

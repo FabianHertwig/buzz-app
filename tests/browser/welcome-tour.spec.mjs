@@ -1,4 +1,5 @@
 import { expect, test } from "./fixture.mjs";
+import { hoverMessage } from "./message-actions.mjs";
 
 const solo = "33333333-3333-4333-8333-333333333333";
 
@@ -23,7 +24,8 @@ const titles = [
   "Questions? Ask here anytime",
 ];
 
-/** What starting Buzz with no community records for this account. */
+/** What first run records for someone whose key it created; the native
+ * signup that records it is covered by first-run-navigation.test.tsx. */
 async function arriveNew(page, app) {
   await page.addInitScript((viewer) => {
     localStorage.setItem(`buzz.seen.v1:${viewer}:buzz.shell/new-to-buzz`, "1");
@@ -64,7 +66,7 @@ test("someone new to Buzz gets the welcome tour once, which outlines each part i
   app,
 }) => {
   await arriveNew(page, app);
-  const card = page.getByRole("dialog", { name: "Welcome to Buzz" });
+  const card = page.getByRole("region", { name: "Welcome to Buzz" });
   const sidebar = page.locator("#shell-navigation");
   // What each card after the welcome moves beside and outlines.
   const outlined = [
@@ -108,7 +110,7 @@ test("someone already using Buzz does not get the welcome tour", async ({
   await expect(searchButton(page)).toBeVisible();
   await page.clock.runFor(3000);
   await expect(
-    page.getByRole("dialog", { name: "Welcome to Buzz" }),
+    page.getByRole("region", { name: "Welcome to Buzz" }),
   ).toHaveCount(0);
 });
 
@@ -121,10 +123,22 @@ test("search starts the tour again, and its last card leads to setting up an age
   await searchButton(page).click();
   await page.getByRole("combobox", { name: "Search Buzz" }).fill("tour");
   await page.getByRole("option", { name: /Take the Buzz tour/ }).click();
-  const card = page.getByRole("dialog", { name: "Welcome to Buzz" });
+  const card = page.getByRole("region", { name: "Welcome to Buzz" });
   await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
+  // Asked for, it has keyboard focus once Search is gone.
+  await expect(card).toBeFocused();
+  await page.keyboard.press("ArrowRight");
+  await expect(card.getByRole("heading")).toHaveText(titles[1]);
+  // It takes focus once: back from Search, focus stays where Search left it.
+  await searchButton(page).click();
+  await expect(
+    page.getByRole("combobox", { name: "Search Buzz" }),
+  ).toBeFocused();
+  await page.keyboard.press("Escape");
+  await expect(card.getByRole("heading")).toHaveText(titles[1]);
+  await expect(card).not.toBeFocused();
   await card.getByRole("button", { name: "Next" }).click();
-  for (let step = 2; step < titles.length; step++)
+  for (let step = 3; step < titles.length; step++)
     await page.keyboard.press("ArrowRight");
   await expect(card.getByRole("heading")).toHaveText(titles.at(-1));
   await card.getByRole("button", { name: "Set up your agent" }).click();
@@ -134,4 +148,98 @@ test("search starts the tour again, and its last card leads to setting up an age
       .getByRole("region", { name: "Bestie" })
       .getByRole("heading", { name: "Create your first agent" }),
   ).toBeVisible();
+});
+
+test("the tour waits behind Search and while its sidebar is hidden, then picks up where it was", async ({
+  page,
+  app,
+}) => {
+  await page.clock.install();
+  await arriveNew(page, app);
+  const card = page.getByRole("region", { name: "Welcome to Buzz" });
+  const spotlight = page.getByTestId("welcome-tour-spotlight");
+  // Search opened before the tour arrives keeps it away until it closes.
+  await searchButton(page).click();
+  const search = page.getByRole("combobox", { name: "Search Buzz" });
+  await expect(search).toBeFocused();
+  await page.clock.runFor(3000);
+  await expect(card).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+  await page.clock.runFor(1500);
+  await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
+  await card.getByRole("button", { name: "Next" }).click();
+  await card.getByRole("button", { name: "Next" }).click();
+  await expect(card.getByRole("heading")).toHaveText("Channels");
+  // Search over an open tour hides it, and closing Search brings it back.
+  await searchButton(page).click();
+  await expect(search).toBeFocused();
+  await expect(card).toHaveCount(0);
+  await expect(spotlight).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+  await expect(card.getByRole("heading")).toHaveText("Channels");
+  // Hiding the sidebar it points at hides the tour and its outline.
+  await page.getByRole("button", { name: "Hide sidebar", exact: true }).click();
+  await expect(card).toHaveCount(0);
+  await expect(spotlight).toHaveCount(0);
+  await page.getByRole("button", { name: "Show sidebar", exact: true }).click();
+  await expect(card.getByRole("heading")).toHaveText("Channels");
+  await ringAround(
+    page,
+    page.locator('#shell-navigation [data-sidebar-section="channels"]'),
+  );
+});
+
+test.describe("with read state", () => {
+  test.use({ readState: true });
+  test("an open tour leaves the app usable: message actions, and Shift+Escape stays the app's", async ({
+    page,
+    app,
+  }) => {
+    await arriveNew(page, app);
+    const card = page.getByRole("region", { name: "Welcome to Buzz" });
+    await expect(card).toBeVisible();
+    const row = page
+      .locator("[data-channel-timeline] [data-message-id]")
+      .first();
+    await hoverMessage(row);
+    await expect(
+      row.getByRole("group", { name: "Message actions" }),
+    ).toBeVisible();
+    await page.mouse.move(0, 0);
+    // The app's Mark all as read chord still asks; the tour waits behind it.
+    await page.keyboard.press("Shift+Escape");
+    const ask = page.getByRole("alertdialog", {
+      name: "Mark everything as read?",
+    });
+    await expect(ask).toBeVisible();
+    await expect(card).toHaveCount(0);
+    await page.keyboard.press("Escape");
+    await expect(ask).toHaveCount(0);
+    await expect(card.getByRole("heading")).toHaveText("Welcome to Buzz");
+    // A plain Escape still closes the tour.
+    await page.keyboard.press("Escape");
+    await expect(card).toHaveCount(0);
+  });
+});
+
+test("a narrow window, which hides the sidebar, offers no tour in search", async ({
+  page,
+  app,
+}) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto(app.origin);
+  const search = page.getByRole("combobox", { name: "Search Buzz" });
+  const offer = page.getByRole("option", { name: /Take the Buzz tour/ });
+  await searchButton(page).click();
+  await search.fill("tour");
+  await expect(offer).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(search).toBeHidden();
+  await page.setViewportSize({ width: 600, height: 800 });
+  await searchButton(page).click();
+  await search.fill("tour");
+  await expect(search).toHaveValue("tour");
+  await expect(offer).toHaveCount(0);
 });

@@ -61,6 +61,7 @@ import type { Seen } from "../../features/seen/service";
 import { WelcomeTour } from "./welcome-tour/WelcomeTour";
 import {
   newToBuzzKey,
+  useModalOpen,
   welcomeTour,
   welcomeTourKey,
 } from "./welcome-tour/welcome-tour";
@@ -286,20 +287,30 @@ function AppShellContent({
     () =>
       seen?.has(newToBuzzKey) === true && seen.has(welcomeTourKey) === false,
   );
-  const [tourOpen, setTourOpen] = useState(false);
+  // The open tour, and whether it still owes keyboard focus: one asked for
+  // from search takes it once as it shows; a first run never takes focus from
+  // what someone is doing.
+  const [tour, setTour] = useState<{ focus: boolean }>();
+  const modalOpen = useModalOpen();
   const inMessages = owner === MESSAGES && visibleSidebar && !narrow;
+  // The cards point at the sidebar, so the tour waits while it's hidden, in
+  // another app or behind a modal, and picks up where it was.
+  const tourShown = inMessages && !modalOpen;
   useEffect(() => {
-    if (!tourDue || !inMessages) return;
+    if (!tourDue || !tourShown || tour) return;
     // Lets the sidebar fill in before the cards point at it.
-    const timer = window.setTimeout(() => setTourOpen(true), 1200);
+    const timer = window.setTimeout(() => setTour({ focus: false }), 1200);
     return () => window.clearTimeout(timer);
-  }, [tourDue, inMessages]);
+  }, [tourDue, tourShown, tour]);
   useEffect(
     () =>
       welcomeTour.subscribe(() => {
-        if (!narrow) setSidebarOpen(true);
+        // Search offers it only where it fits; one that can't show now never
+        // turns up later.
+        if (narrow) return;
+        setSidebarOpen(true);
         if (owner !== MESSAGES) onSelect(MESSAGES);
-        setTourOpen(true);
+        setTour({ focus: true });
       }),
     [narrow, owner, onSelect],
   );
@@ -564,9 +575,12 @@ function AppShellContent({
       </div>
       {creationAction?.(creationOpen, setCreationOpen, creationContainer)}
       <WelcomeTour
-        open={tourOpen && !narrow}
+        open={!!tour}
+        shown={tourShown}
+        takeFocus={tour?.focus === true}
+        onFocusTaken={() => setTour({ focus: false })}
         onDone={() => {
-          setTourOpen(false);
+          setTour(undefined);
           seen?.mark(welcomeTourKey);
         }}
         onSetUpAgent={

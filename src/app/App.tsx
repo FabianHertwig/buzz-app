@@ -107,6 +107,21 @@ export function App({ services }: { services: AppServices }) {
     update();
     return identity.subscribe(update);
   }, [identity]);
+  // A key first run created here is someone new to Buzz, whatever setup does
+  // next: the welcome tour is due for them. Seen learns the key a moment
+  // later, so either one changing tries again.
+  useEffect(() => {
+    if (!identity) return;
+    const seen = services.seen;
+    const mark = () => {
+      if (identity.created()) markNewToBuzz(seen);
+    };
+    mark();
+    const stops = [identity.subscribe(mark), seen.subscribe(mark)];
+    return () => {
+      for (const stop of stops) stop();
+    };
+  }, [identity, services.seen]);
   return (
     <AgentAvatarArtworkProvider>
       <ModalWindowDragProvider
@@ -391,11 +406,6 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
     client.status === "ready" &&
     client.relayAvailable &&
     client.memberships.length === 0;
-  // Starting with no community to open is how someone new to Buzz arrives, so
-  // this is when the welcome tour becomes due for them.
-  useEffect(() => {
-    if (firstRun) markNewToBuzz(services.seen);
-  }, [firstRun, services.seen]);
   // The prompt is stale once Settings ends another way or nothing is left to
   // discard, such as when a pending save is sent behind it.
   if (confirmSettingsDiscard && (!settings || !settingsUnsaved)) {

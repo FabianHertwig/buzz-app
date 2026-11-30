@@ -8,6 +8,7 @@ import { App } from "./App";
 import { createServices, type AppServices } from "./services";
 import { keypair, signed } from "../features/relay/testing";
 import { communityDestination } from "../features/communities/destination";
+import { newToBuzzKey } from "./shell/welcome-tour/welcome-tour";
 
 // The startup `home` visit is created inside createServices(), before React
 // renders. On a native first run `Welcome` hides `ConnectedApp`, the only
@@ -231,4 +232,54 @@ it("still times out a visit the mounted presenter never finishes", async () => {
     await screen.findByRole("heading", { name: "This page isn’t available" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+});
+
+// The welcome tour is for someone new to Buzz: first run created their key.
+// Setup can join a community before the gate lifts, and a returning person can
+// start with no community while theirs are still being brought back.
+it("marks a key first run created as new to Buzz, though setup joined a community first", async () => {
+  const current = await firstRun();
+  await openGate(current);
+  await waitFor(() => expect(current.seen.has(newToBuzzKey)).toBe(true));
+});
+
+it("leaves a returning key unmarked, restored or imported, even with no community yet", async () => {
+  localStorage.clear();
+  const fixture = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "identity_restore") return member.pubkey;
+    if (command === "legacy_communities") return [];
+    return fixture?.(command, args);
+  });
+  const restored = createServices();
+  services = restored;
+  const view = render(<App services={restored} />);
+  await waitFor(() => expect(restored.seen.has(newToBuzzKey)).toBe(false));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+  expect(restored.seen.has(newToBuzzKey)).toBe(false);
+  view.unmount();
+  await restored.dispose();
+
+  // Old Buzz's key, brought over on first run.
+  localStorage.clear();
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "identity_restore") return null;
+    if (command === "identity_import_legacy") return member.pubkey;
+    if (command === "legacy_communities") return [];
+    return fixture?.(command, args);
+  });
+  const imported = createServices();
+  services = imported;
+  render(<App services={imported} />);
+  await waitFor(() => expect(landing()).toBeVisible());
+  await act(async () => {
+    await imported.identity?.importLegacy();
+  });
+  await waitFor(() => expect(imported.seen.has(newToBuzzKey)).toBe(false));
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(5_000);
+  });
+  expect(imported.seen.has(newToBuzzKey)).toBe(false);
 });
