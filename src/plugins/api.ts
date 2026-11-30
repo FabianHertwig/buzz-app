@@ -47,6 +47,27 @@ export type PluginManifest = Readonly<{
       }>;
     }>[];
     networkOrigins?: readonly string[];
+    /** Credential slots: the value is never in the manifest. Origins must
+     * also be in `networkOrigins`; empty or absent `methods`/`pathPrefixes`
+     * allow every method and path. An empty scheme sends the raw value. */
+    secrets?: readonly Readonly<{
+      id: string;
+      label: string;
+      origins: readonly string[];
+      /** `authorization` or `x-api-key`, in any case. */
+      header: string;
+      scheme: string;
+      methods?: readonly (
+        | "GET"
+        | "HEAD"
+        | "POST"
+        | "PUT"
+        | "PATCH"
+        | "DELETE"
+      )[];
+      /** Directory prefixes such as `/v1/`, ending in `/`. */
+      pathPrefixes?: readonly string[];
+    }>[];
     /** Separate authority access; ordinary HTTPS grants never authorize a session. */
     federatedIdentity?: Readonly<{
       authority: string;

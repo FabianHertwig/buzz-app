@@ -20,6 +20,7 @@ pub mod gateway;
 pub mod imports;
 pub mod managed;
 mod migrate_agent_flag;
+pub mod secret_slots;
 pub mod trust;
 
 pub type Result<T> = std::result::Result<T, String>;
@@ -141,6 +142,9 @@ pub struct HostGrants {
     /// Every plugin can read them without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_setting_writes: bool,
+    /// Credential slots, each with the requests its credential may be sent with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<secret_slots::SecretSlot>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -588,6 +592,7 @@ impl Manifest {
                     return Err("Invalid HTTPS origin declaration".into());
                 }
             }
+            secret_slots::validate(host)?;
         }
         Ok(())
     }
