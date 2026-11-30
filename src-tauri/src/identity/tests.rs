@@ -984,3 +984,19 @@ async fn managed_consent_commit_is_fenced_by_identity_close_and_never_restores()
             .is_err());
     }
 }
+
+#[tokio::test]
+async fn the_current_viewer_is_known_without_reading_storage() {
+    let store = Arc::new(Memory::default());
+    let host = IdentityHost(Arc::new(Mutex::new(identity(&store))));
+    // Unread is unknown, and asking reads nothing.
+    assert!(host.current_viewer().is_err());
+    assert_eq!(*store.reads.lock().unwrap(), 0);
+    assert_eq!(host.saved_viewer().await.unwrap(), None);
+    assert_eq!(host.current_viewer().unwrap(), None);
+    let ready = IdentityHost::fixture();
+    let viewer = fixture().viewer().unwrap();
+    assert_eq!(ready.current_viewer().unwrap(), Some(viewer));
+    ready.close();
+    assert!(ready.current_viewer().is_err());
+}

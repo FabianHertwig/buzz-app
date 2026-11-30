@@ -15,6 +15,17 @@ fn paths_for(root: &Path, service: &str) -> Paths {
         media: root.join("cache").join("media"),
         moves: Vec::new(),
         seeds: Vec::new(),
+        identifier: "app".into(),
+        // Each key store in these tests stands for its own build.
+        vault: secret_vault::Root::at(
+            root.join("os-home"),
+            if service == "identity" {
+                secret_vault::Build::Release
+            } else {
+                secret_vault::Build::Debug
+            },
+        ),
+        vault_keys: Arc::new(MemoryKeys::default()),
     }
 }
 fn fixture() -> (tempfile::TempDir, Paths) {
@@ -55,6 +66,18 @@ fn finish_pending(
 fn no_agents(_: &Path) -> Result<(), String> {
     panic!("agent keys must not be touched")
 }
+fn nobody() -> Result<Option<String>, String> {
+    Ok(None)
+}
+fn intent(paths: &Paths) -> Option<Option<secret_vault::Intent>> {
+    paths.vault.pending().unwrap()
+}
+/// A pending sign-out as Buzz before saved plugin credentials recorded it.
+fn write_marker(path: &Path, choices: Choices) -> std::io::Result<()> {
+    let staged = path.with_extension("staged");
+    fs::write(&staged, serde_json::to_vec(&choices)?)?;
+    fs::rename(&staged, path)
+}
 fn mark(paths: &Paths, wipe: bool, remove_agents: bool) {
     write_marker(
         &paths.marker,
@@ -72,10 +95,11 @@ fn data(root: &Path) -> Vec<String> {
         .filter(|path| !path.ends_with("instance.lock"))
         .collect()
 }
-/// Everything under `root` but the finished record, which is never removed.
+/// Everything under `root` but the finished record, which is never removed,
+/// and the saved plugin credentials' home, which every launch locks.
 fn listing(root: &Path) -> Vec<String> {
     let mut found: Vec<String> = walk(root, root);
-    found.retain(|path| !path.ends_with("sign-outs-finished"));
+    found.retain(|path| !path.ends_with("sign-outs-finished") && !path.starts_with("os-home/"));
     found.sort();
     found
 }
@@ -611,6 +635,7 @@ fn a_sign_out_committed_while_a_refused_one_lets_go_exits_natively() {
         &instance,
         &paths,
         PLAIN,
+        nobody,
         || async { Ok(()) },
         || closes.set(closes.get() + 1),
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
@@ -975,18 +1000,19 @@ fn run<F: Future>(future: F) -> F::Output {
 }
 
 #[test]
-fn preparation_commits_the_marker_before_stopping_agents() {
+fn preparation_commits_the_intent_before_stopping_agents() {
     let (_dir, paths) = fixture();
-    let marker = paths.marker.clone();
     let stopped = Cell::new(false);
     let closed = Cell::new(false);
     run(prepare(
         &paths,
         choices(true),
+        nobody,
         || async { Ok(()) },
         || closed.set(true),
         || {
-            assert!(marker.exists());
+            assert!(intent(&paths).is_some());
+            assert!(!paths.marker.exists(), "no second pending record");
             assert!(closed.get(), "signing closes before agents stop");
             stopped.set(true);
             async { Ok(()) }
@@ -997,12 +1023,16 @@ fn preparation_commits_the_marker_before_stopping_agents() {
 }
 
 #[test]
-fn a_marker_write_failure_stops_nothing() {
+fn an_intent_write_failure_stops_nothing() {
     let (dir, mut paths) = fixture();
-    paths.marker = dir.path().join("missing-folder/marker");
+    // The vault's home is a file, so its folder can't be made.
+    fs::write(dir.path().join("not-a-home"), "").unwrap();
+    paths.vault =
+        secret_vault::Root::at(dir.path().join("not-a-home"), secret_vault::Build::Release);
     let failure = run(prepare(
         &paths,
         choices(true),
+        nobody,
         || async { Ok(()) },
         || panic!("nothing was committed"),
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
@@ -1012,7 +1042,7 @@ fn a_marker_write_failure_stops_nothing() {
 }
 
 #[test]
-fn a_shutdown_failure_keeps_the_marker_and_exits_natively() {
+fn a_shutdown_failure_keeps_the_intent_and_exits_natively() {
     let (_dir, paths) = fixture();
     let instance = boot(&paths, no_agents, || panic!("no marker"))
         .ok()
@@ -1022,6 +1052,7 @@ fn a_shutdown_failure_keeps_the_marker_and_exits_natively() {
         &instance,
         &paths,
         choices(false),
+        nobody,
         || async { Ok(()) },
         || closes.set(closes.get() + 1),
         || async { Err("controller stuck".to_owned()) },
@@ -1034,7 +1065,7 @@ fn a_shutdown_failure_keeps_the_marker_and_exits_natively() {
     ));
     assert!(exited.get());
     assert_eq!(result, Err(refuse("exited")));
-    assert!(paths.marker.exists());
+    assert!(intent(&paths).is_some());
 }
 
 #[test]
@@ -1220,13 +1251,14 @@ fn a_linked_wipe_folder_refuses_before_any_marker() {
     let failure = run(prepare(
         &paths,
         choices(false),
+        nobody,
         || -> std::future::Ready<Result<(), Failure>> { panic!("paired tools stay") },
         || panic!("nothing was committed"),
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
     ))
     .unwrap_err();
     assert_eq!(failure, refuse(LINKED));
-    assert!(!paths.marker.exists());
+    assert_eq!(intent(&paths), None);
 }
 
 /// Paired tools that can't be revoked refuse the sign-out before its commit.
@@ -1236,13 +1268,14 @@ fn unrevoked_paired_tools_refuse_before_any_marker() {
     let failure = run(prepare(
         &paths,
         choices(false),
+        nobody,
         || async { Err(refuse("unrevoked")) },
         || panic!("nothing was committed"),
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
     ))
     .unwrap_err();
     assert_eq!(failure, refuse("unrevoked"));
-    assert!(!paths.marker.exists());
+    assert_eq!(intent(&paths), None);
 }
 
 /// The real command handler and generated ACL behind a main webview.
@@ -1337,6 +1370,7 @@ fn finished_in_the_gap(
         &instance,
         paths,
         choices,
+        nobody,
         || async { Ok(()) },
         || closes.set(closes.get() + 1),
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
@@ -2133,4 +2167,278 @@ fn a_pending_erase_deletes_every_agents_own_list_and_retries_after_a_failure() {
     erase().unwrap();
     assert!(keys.iter().all(|key| !saved(key)));
     assert!(pending(&paths.marker).unwrap().is_none());
+}
+
+/// A key store in memory, standing in for the OS one behind saved plugin credentials.
+#[derive(Default)]
+struct MemoryKeys {
+    items: Mutex<std::collections::BTreeMap<String, Vec<u8>>>,
+    refuse_delete: AtomicBool,
+}
+impl secret_vault::Keys for MemoryKeys {
+    fn read(
+        &self,
+        account: &str,
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, buzz_credential_store::Error> {
+        let items = self.items.lock().unwrap();
+        let item = items
+            .get(account)
+            .ok_or(buzz_credential_store::Error::Absent);
+        item.map(|value| zeroize::Zeroizing::new(value.clone()))
+    }
+    fn add(&self, account: &str, value: &[u8]) -> Result<(), buzz_credential_store::Error> {
+        let mut items = self.items.lock().unwrap();
+        if items.contains_key(account) {
+            return Err(buzz_credential_store::Error::Occupied);
+        }
+        items.insert(account.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), buzz_credential_store::Error> {
+        if self.refuse_delete.load(Ordering::SeqCst) {
+            return Err(buzz_credential_store::Error::Denied);
+        }
+        let removed = self.items.lock().unwrap().remove(account);
+        removed
+            .map(drop)
+            .ok_or(buzz_credential_store::Error::Absent)
+    }
+}
+impl MemoryKeys {
+    fn has(&self, viewer: &str) -> bool {
+        let items = self.items.lock().unwrap();
+        items.contains_key(&secret_vault::account(viewer))
+    }
+}
+const OWNER_A: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const OWNER_B: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+/// A fixture whose saved plugin credentials have a row for each of A and B.
+fn with_credentials() -> (tempfile::TempDir, Paths, Arc<MemoryKeys>) {
+    let (dir, mut paths) = fixture();
+    let keys = Arc::new(MemoryKeys::default());
+    paths.vault_keys = keys.clone();
+    let vault = secret_vault::Vault::open(paths.vault.clone(), keys.clone()).unwrap();
+    let slot = buzzodz_plugins::secret_slots::SecretSlot {
+        id: "api".into(),
+        label: "API key".into(),
+        origins: vec!["https://api.example.com".into()],
+        header: "authorization".into(),
+        scheme: "Bearer".into(),
+        methods: Vec::new(),
+        path_prefixes: Vec::new(),
+    };
+    for owner in [OWNER_A, OWNER_B] {
+        let namespace = "c".repeat(64);
+        let value = b"sk-test-DUMMY-not-a-real-credential";
+        vault
+            .save(owner, &namespace, "example.plugin", &slot, value)
+            .unwrap();
+    }
+    (dir, paths, keys)
+}
+/// Each saved plugin credential file in this build, with its contents.
+fn vault_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    let owners = dir.join("os-home/.buzz-foundation/plugin-vaults/release/owners");
+    let mut files: Vec<_> = match fs::read_dir(owners) {
+        Err(error) if error.kind() == ErrorKind::NotFound => return Vec::new(),
+        entries => entries.unwrap().map(Result::unwrap).collect(),
+    };
+    files.sort_by_key(fs::DirEntry::file_name);
+    files
+        .into_iter()
+        .map(|file| {
+            let name = file.file_name().into_string().unwrap();
+            (name, fs::read(file.path()).unwrap())
+        })
+        .collect()
+}
+fn of(files: &[(String, Vec<u8>)], owner: &str) -> Vec<(String, Vec<u8>)> {
+    files
+        .iter()
+        .filter(|(name, _)| name.starts_with(owner))
+        .cloned()
+        .collect()
+}
+fn sign_out_as(paths: &Paths, choices: Choices, owner: Option<&str>) {
+    run(prepare(
+        paths,
+        choices,
+        || Ok(owner.map(str::to_owned)),
+        || async { Ok(()) },
+        || {},
+        || async { Ok(()) },
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_sign_out_erases_only_the_departing_identitys_saved_credentials() {
+    let (dir, paths, keys) = with_credentials();
+    let before = vault_files(dir.path());
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    // Recorded beside the credentials only; nothing is removed until the next launch.
+    assert!(!paths.marker.exists());
+    assert_eq!(vault_files(dir.path()), before);
+    let removed = Cell::new(0);
+    let instance = boot(&paths, no_agents, || {
+        removed.set(removed.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(removed.get(), 1, "the human key goes as before");
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    assert!(!keys.has(OWNER_A));
+    assert!(keys.has(OWNER_B));
+    assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
+    assert_eq!(vault_files(dir.path()), of(&before, OWNER_B));
+    assert_eq!(intent(&paths), None);
+    assert_eq!(paths.vault.custody().unwrap(), 1);
+    // The next identity here may save again.
+    assert_eq!(instance.begin(PLAIN), Ok(()));
+}
+
+#[test]
+fn an_erase_removes_every_identitys_saved_credentials_by_file_name() {
+    let (dir, paths, keys) = with_credentials();
+    // A malformed vault still names its key.
+    let owners = dir
+        .path()
+        .join("os-home/.buzz-foundation/plugin-vaults/release/owners");
+    fs::write(owners.join(format!("{OWNER_B}.vault")), "{").unwrap();
+    sign_out_as(&paths, WIPE, Some(OWNER_A));
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert!(!keys.has(OWNER_A) && !keys.has(OWNER_B));
+    assert_eq!(vault_files(dir.path()), Vec::new());
+    assert!(!paths.app_data.join("archive.sqlite3").exists());
+    assert_eq!(intent(&paths), None);
+}
+
+#[test]
+fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
+    let (dir, paths, keys) = with_credentials();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    // The key store refuses: nothing local is touched yet.
+    keys.refuse_delete.store(true, Ordering::SeqCst);
+    assert_eq!(
+        boot(&paths, no_agents, || panic!("the human key waits")).err(),
+        Some(FAILED.into())
+    );
+    assert!(keys.has(OWNER_A));
+    assert!(intent(&paths).is_some());
+    keys.refuse_delete.store(false, Ordering::SeqCst);
+    // The local cleanup fails after the credentials went: still owed, not counted.
+    assert_eq!(
+        boot(&paths, no_agents, || Err("denied".into())).err(),
+        Some(FAILED.into())
+    );
+    assert!(!keys.has(OWNER_A));
+    assert!(intent(&paths).is_some());
+    assert_eq!(paths.vault.custody().unwrap(), 0);
+    assert_eq!(finished(&paths.finished).unwrap(), 0);
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert_eq!(intent(&paths), None);
+    assert_eq!(paths.vault.custody().unwrap(), 1);
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    assert!(keys.has(OWNER_B));
+    assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
+}
+
+#[test]
+fn a_sign_out_begun_with_other_storage_is_left_for_its_own_launch() {
+    let (dir, paths, keys) = with_credentials();
+    let mut elsewhere = paths_for(&dir.path().join("elsewhere"), "identity");
+    elsewhere.vault = paths.vault.clone();
+    elsewhere.vault_keys = keys.clone();
+    sign_out_as(&elsewhere, WIPE, Some(OWNER_A));
+    let before = vault_files(dir.path());
+    // This launch runs, deleting nothing of its own or the credentials'.
+    let instance = boot(&paths, no_agents, || panic!("the key stays")).unwrap();
+    assert_eq!(vault_files(dir.path()), before);
+    assert!(paths.app_data.join("archive.sqlite3").exists());
+    assert!(paths.others[0].join("localstorage").exists());
+    assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
+    // Saved credentials refuse every use until it finishes there.
+    let vault = secret_vault::Vault::open(paths.vault.clone(), keys.clone()).unwrap();
+    assert!(matches!(
+        vault.reset(OWNER_B),
+        Err(secret_vault::Error::SigningOut)
+    ));
+    // Nor is the record replaced by a sign-out here.
+    assert_eq!(instance.begin(PLAIN), Ok(()));
+    let refused = run(prepare(
+        &paths,
+        PLAIN,
+        nobody,
+        || -> std::future::Ready<Result<(), Failure>> { panic!("paired tools stay") },
+        || panic!("nothing was committed"),
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+    ));
+    assert_eq!(refused, Err(refuse(PENDING_ELSEWHERE)));
+    drop(instance);
+    let _there = boot(&elsewhere, no_agents, || Ok(())).unwrap();
+    assert_eq!(intent(&paths), None);
+    assert!(!keys.has(OWNER_A) && !keys.has(OWNER_B));
+}
+
+#[test]
+fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
+    let (dir, paths, keys) = with_credentials();
+    let before = vault_files(dir.path());
+    mark(&paths, false, false);
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert!(!paths.marker.exists());
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    assert_eq!(vault_files(dir.path()), before);
+    assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
+    assert_eq!(paths.vault.custody().unwrap(), 0);
+}
+
+#[test]
+fn different_pending_sign_outs_refuse_and_keep_both() {
+    let (_dir, paths, keys) = with_credentials();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    mark(&paths, true, false);
+    assert_eq!(
+        boot(&paths, no_agents, || panic!("the key stays")).err(),
+        Some(INCOMPATIBLE.into())
+    );
+    assert!(paths.marker.exists() && intent(&paths).is_some());
+    assert!(keys.has(OWNER_A));
+    // The same choices are one sign-out.
+    mark(&paths, false, false);
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert!(!paths.marker.exists() && intent(&paths).is_none());
+    assert!(!keys.has(OWNER_A));
+}
+
+#[test]
+fn sign_out_needs_every_copy_of_the_build_closed_and_an_unknown_owner_refuses() {
+    let (dir, paths) = fixture();
+    let mut other = paths_for(&dir.path().join("other-data"), "identity");
+    other.vault = paths.vault.clone();
+    let instance = boot(&paths, no_agents, || panic!("no sign-out")).unwrap();
+    let running = boot(&other, no_agents, || panic!("no sign-out")).unwrap();
+    assert_eq!(instance.begin(PLAIN), Err(refuse(OTHERS_ANY)));
+    drop(running);
+    assert_eq!(instance.begin(PLAIN), Ok(()));
+    let refused = run(prepare(
+        &paths,
+        PLAIN,
+        || Err("Identity is busy".into()),
+        || -> std::future::Ready<Result<(), Failure>> { panic!("paired tools stay") },
+        || panic!("nothing was committed"),
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+    ));
+    assert_eq!(refused, Err(refuse(UNKNOWN_OWNER)));
+    assert_eq!(intent(&paths), None);
+}
+
+#[test]
+fn a_copy_that_let_go_while_another_finished_a_sign_out_exits() {
+    let (_dir, paths) = fixture();
+    let instance = boot(&paths, no_agents, || panic!("no sign-out")).unwrap();
+    instance.begin(PLAIN).unwrap();
+    // Another launch context finished one meanwhile.
+    paths.vault.complete().unwrap().advance_custody().unwrap();
+    assert_eq!(instance.abort(PLAIN, refuse("withdrawn")), fenced());
 }

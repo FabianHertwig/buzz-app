@@ -1250,10 +1250,12 @@ dependencies = [
  "buzz-credential-store",
  "cap-fs-ext",
  "cap-std",
+ "chacha20poly1305 0.10.1",
  "crc32fast",
  "dirs 6.0.0",
  "dotenvy",
  "flate2",
+ "getrandom 0.3.4",
  "hex",
  "image",
  "libc",
@@ -1265,6 +1267,7 @@ dependencies = [
  "tauri",
  "tempfile",
  "url",
+ "zeroize",
 ]
 
 [[package]]

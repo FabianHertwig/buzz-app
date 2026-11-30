@@ -108,9 +108,10 @@ fn entry(service: &str, account: &str) -> Result<keyring::Entry> {
     keyring::Entry::new(service, account).map_err(error)
 }
 
-fn lock_root() -> Result<std::path::PathBuf> {
-    // Resolve the OS account, not HOME/XDG overrides, profile, worktree or temp
-    // paths: all processes writing the same per-user entry must share its lock.
+/// The OS account's home folder, not HOME/XDG overrides, profile, worktree or
+/// temp paths: every process acting for this account must find the same files
+/// beside its credentials. Holds no secret.
+pub fn os_account_home() -> Result<std::path::PathBuf> {
     #[cfg(unix)]
     let home = nix::unistd::User::from_uid(nix::unistd::Uid::effective())
         .map_err(|_| Error::Unavailable)?
@@ -118,8 +119,12 @@ fn lock_root() -> Result<std::path::PathBuf> {
     #[cfg(windows)]
     let home = dirs::home_dir(); // Windows Known Folder API, not environment.
     home.filter(|path| path.is_absolute())
-        .map(|path| path.join(".buzz-foundation/credential-locks"))
         .ok_or(Error::Unavailable)
+}
+
+fn lock_root() -> Result<std::path::PathBuf> {
+    // All processes writing the same per-user entry must share its lock.
+    Ok(os_account_home()?.join(".buzz-foundation/credential-locks"))
 }
 
 /// Read an exact service/account without consulting any other credential.

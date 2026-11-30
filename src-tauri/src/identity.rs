@@ -1600,6 +1600,17 @@ impl IdentityHost {
     pub(crate) fn close(&self) {
         self.0.lock().unwrap_or_else(|e| e.into_inner()).close();
     }
+    /// Who is signed in now, without reading secure storage or waiting:
+    /// `None` only when storage already confirmed no key. Busy, unread,
+    /// closed or poisoned is unknown, an error.
+    pub(crate) fn current_viewer(&self) -> Result<Option<String>> {
+        let identity = self.0.try_lock().map_err(|_| "Identity is busy")?;
+        match &identity.state {
+            State::Ready(key) => key.viewer().map(Some),
+            State::Missing => Ok(None),
+            State::Unread | State::Closed => Err("Identity is unavailable".into()),
+        }
+    }
 }
 impl Default for IdentityHost {
     fn default() -> Self {
