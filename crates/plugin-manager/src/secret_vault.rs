@@ -427,6 +427,9 @@ impl Root {
     /// The owners directory, bounded and validated: each owner's lock, vault
     /// and temporaries. Any other name or kind of file is an error, never skipped.
     fn list(&self) -> Result<BTreeMap<String, Files>> {
+        if !self.owners_found()? {
+            return Ok(BTreeMap::new());
+        }
         let entries = match fs::read_dir(self.owners()) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(BTreeMap::new()),
             other => other.map_err(io)?,
@@ -456,6 +459,22 @@ impl Root {
             }
         }
         Ok(owners)
+    }
+
+    /// Whether the owners folder exists. It and every folder above it must be
+    /// a real folder or absent: cleanup lists and removes through them, so a
+    /// link would lead it out of the vault.
+    fn owners_found(&self) -> Result<bool> {
+        let owners = self.owners();
+        for folder in owners.ancestors().take_while(|path| *path != self.base) {
+            match fs::symlink_metadata(folder) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => return Err(io(error)),
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => return Err(Error::Invalid("a vault folder is a link or not a folder")),
+            }
+        }
+        owners.try_exists().map_err(io)
     }
 
     fn temps(&self, viewer: &str) -> Result<Vec<PathBuf>> {
@@ -662,6 +681,8 @@ impl Management<'_> {
     /// except those for a `(slot, policy hash)` in `keep`; all of the
     /// namespace's rows when `plugin` is `None`. Never reads a key. Other rows
     /// stay byte-for-byte. Continues past a failure and returns the first.
+    /// Succeeds only once the owners folder is synced, even when nothing was
+    /// left to remove: an earlier, uncertain removal may not be on disk yet.
     pub fn purge(
         &self,
         namespace: &str,
@@ -678,7 +699,10 @@ impl Management<'_> {
                 outcome = result;
             }
         }
-        outcome
+        outcome?;
+        #[cfg(test)]
+        tests::fault(tests::Point::Settle)?;
+        sync_existing(&self.root.owners())
     }
     fn purge_owner(
         &self,

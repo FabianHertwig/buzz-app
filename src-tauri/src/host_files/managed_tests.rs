@@ -39,8 +39,7 @@ impl Fixture {
     ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let base = dunce::canonicalize(temp.path()).unwrap();
-        let manager =
-            buzzodz_plugins::Manager::open(Some(base.join("registry")), "test", false).unwrap();
+        let manager = buzzodz_plugins::Manager::open_test(base.join("registry"), "test").unwrap();
         let source = base.join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();

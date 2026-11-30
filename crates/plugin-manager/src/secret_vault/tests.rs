@@ -10,6 +10,7 @@ pub(super) enum Point {
     AfterRename,
     Custody,
     Retire,
+    Settle,
 }
 thread_local! {
     static FAULTS: RefCell<Vec<Point>> = const { RefCell::new(Vec::new()) };
@@ -638,6 +639,34 @@ fn erasing_everything_finds_keys_by_file_name_and_reports_what_remains() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn erasing_never_follows_a_linked_owners_folder() {
+    let f = fixture();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let target = elsewhere.path().join("owners");
+    fs::create_dir(&target).unwrap();
+    for name in [format!("{A}.lock"), format!("{A}.vault")] {
+        fs::write(target.join(name), b"kept").unwrap();
+    }
+    fs::create_dir_all(f.root.dir.clone()).unwrap();
+    std::os::unix::fs::symlink(&target, f.root.owners()).unwrap();
+    f.keys.put(A, &[0; KEY]);
+    let done = f.root.complete().unwrap();
+    for result in [
+        done.retire_owner(f.keys.as_ref(), A),
+        done.remove_all(f.keys.as_ref()),
+    ] {
+        assert!(matches!(result, Err(Error::Invalid(_))));
+    }
+    assert!(f.keys.calls().is_empty() && f.keys.has(A));
+    assert_eq!(
+        fs::read(target.join(format!("{A}.vault"))).unwrap(),
+        b"kept"
+    );
+    assert_eq!(fs::read_dir(&target).unwrap().count(), 2);
+}
+
 #[test]
 fn management_purges_every_identity_without_reading_keys() {
     let f = fixture();
@@ -695,6 +724,22 @@ fn management_purges_every_identity_without_reading_keys() {
         f.vault.read(B, &ns("p"), "example.unrelated", &api()),
         Err(Error::Unreadable)
     );
+    // A removal whose folder sync was uncertain is synced again on retry,
+    // though nothing is left to remove; until then the purge fails.
+    let manage = f.root.manage().unwrap();
+    inject(Point::AfterRename);
+    assert_eq!(
+        manage.purge(&ns("p"), Some(PLUGIN), &[]),
+        Err(Error::Uncertain)
+    );
+    let removed = f.file(A).unwrap();
+    inject(Point::Settle);
+    assert!(manage.purge(&ns("p"), Some(PLUGIN), &[]).is_err());
+    trace();
+    manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
+    assert_eq!(trace(), ["Settle"]);
+    assert_eq!(f.file(A).unwrap(), removed);
+    drop(manage);
     // The policy returning to `api`'s old one finds nothing to revive.
     assert_eq!(
         f.vault.read(A, &ns("p"), PLUGIN, &api()),

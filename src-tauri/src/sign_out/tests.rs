@@ -17,14 +17,14 @@ fn paths_for(root: &Path, service: &str) -> Paths {
         seeds: Vec::new(),
         identifier: "app".into(),
         // Each key store in these tests stands for its own build.
-        vault: secret_vault::Root::at(
+        vault: Ok(secret_vault::Root::at(
             root.join("os-home"),
             if service == "identity" {
                 secret_vault::Build::Release
             } else {
                 secret_vault::Build::Debug
             },
-        ),
+        )),
         vault_keys: Arc::new(MemoryKeys::default()),
     }
 }
@@ -70,7 +70,7 @@ fn nobody() -> Result<Option<String>, String> {
     Ok(None)
 }
 fn intent(paths: &Paths) -> Option<Option<secret_vault::Intent>> {
-    paths.vault.pending().unwrap()
+    paths.vault().unwrap().pending().unwrap()
 }
 /// A pending sign-out as Buzz before saved plugin credentials recorded it.
 fn write_marker(path: &Path, choices: Choices) -> std::io::Result<()> {
@@ -1027,8 +1027,10 @@ fn an_intent_write_failure_stops_nothing() {
     let (dir, mut paths) = fixture();
     // The vault's home is a file, so its folder can't be made.
     fs::write(dir.path().join("not-a-home"), "").unwrap();
-    paths.vault =
-        secret_vault::Root::at(dir.path().join("not-a-home"), secret_vault::Build::Release);
+    paths.vault = Ok(secret_vault::Root::at(
+        dir.path().join("not-a-home"),
+        secret_vault::Build::Release,
+    ));
     let failure = run(prepare(
         &paths,
         choices(true),
@@ -2217,7 +2219,7 @@ fn with_credentials() -> (tempfile::TempDir, Paths, Arc<MemoryKeys>) {
     let (dir, mut paths) = fixture();
     let keys = Arc::new(MemoryKeys::default());
     paths.vault_keys = keys.clone();
-    let vault = secret_vault::Vault::open(paths.vault.clone(), keys.clone()).unwrap();
+    let vault = secret_vault::Vault::open(paths.vault().unwrap().clone(), keys.clone()).unwrap();
     let slot = buzzodz_plugins::secret_slots::SecretSlot {
         id: "api".into(),
         label: "API key".into(),
@@ -2292,7 +2294,7 @@ fn a_sign_out_erases_only_the_departing_identitys_saved_credentials() {
     assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
     assert_eq!(vault_files(dir.path()), of(&before, OWNER_B));
     assert_eq!(intent(&paths), None);
-    assert_eq!(paths.vault.custody().unwrap(), 1);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 1);
     // The next identity here may save again.
     assert_eq!(instance.begin(PLAIN), Ok(()));
 }
@@ -2333,11 +2335,11 @@ fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
     );
     assert!(!keys.has(OWNER_A));
     assert!(intent(&paths).is_some());
-    assert_eq!(paths.vault.custody().unwrap(), 0);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 0);
     assert_eq!(finished(&paths.finished).unwrap(), 0);
     let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
     assert_eq!(intent(&paths), None);
-    assert_eq!(paths.vault.custody().unwrap(), 1);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 1);
     assert_eq!(finished(&paths.finished).unwrap(), 1);
     assert!(keys.has(OWNER_B));
     assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
@@ -2358,7 +2360,7 @@ fn a_sign_out_begun_with_other_storage_is_left_for_its_own_launch() {
     assert!(paths.others[0].join("localstorage").exists());
     assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
     // Saved credentials refuse every use until it finishes there.
-    let vault = secret_vault::Vault::open(paths.vault.clone(), keys.clone()).unwrap();
+    let vault = secret_vault::Vault::open(paths.vault().unwrap().clone(), keys.clone()).unwrap();
     assert!(matches!(
         vault.reset(OWNER_B),
         Err(secret_vault::Error::SigningOut)
@@ -2390,7 +2392,50 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
     assert_eq!(finished(&paths.finished).unwrap(), 1);
     assert_eq!(vault_files(dir.path()), before);
     assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
-    assert_eq!(paths.vault.custody().unwrap(), 0);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 0);
+}
+
+#[test]
+fn an_unfound_credential_folder_stops_the_launch_after_its_local_steps() {
+    let (dir, mut paths, keys) = with_credentials();
+    let found = paths.vault.clone();
+    let before = vault_files(dir.path());
+    // An older Buzz's sign-out still finishes, but whether one is pending
+    // beside saved credentials is unknown, so the launch stops.
+    mark(&paths, false, false);
+    paths.vault = Err(secret_vault::Error::Unavailable);
+    let removed = Cell::new(0);
+    let unfound = boot(&paths, no_agents, || {
+        removed.set(removed.get() + 1);
+        Ok(())
+    });
+    assert_eq!(unfound.err(), Some(UNCHECKED.into()));
+    assert!(!paths.marker.exists());
+    assert_eq!((removed.get(), finished(&paths.finished).unwrap()), (1, 1));
+    // Nor can a sign-out begin without it.
+    let refused = run(prepare(
+        &paths,
+        PLAIN,
+        || panic!("no owner is read"),
+        || async { panic!("nothing is revoked") },
+        || panic!("signing stays open"),
+        || async { Ok(()) },
+    ));
+    assert_eq!(refused, Err(refuse(NOT_PREPARED)));
+    // A pending sign-out there is neither finished nor mistaken for none.
+    paths.vault = found.clone();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    paths.vault = Err(secret_vault::Error::Unavailable);
+    let unfound = boot(&paths, no_agents, || panic!("the key stays"));
+    assert_eq!(unfound.err(), Some(UNCHECKED.into()));
+    assert_eq!(vault_files(dir.path()), before);
+    assert!(keys.has(OWNER_A));
+    assert!(found.as_ref().unwrap().pending().unwrap().is_some());
+    // Found again, the next launch finishes it.
+    paths.vault = found;
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert!(intent(&paths).is_none() && !keys.has(OWNER_A) && keys.has(OWNER_B));
+    assert_eq!(finished(&paths.finished).unwrap(), 2);
 }
 
 #[test]
@@ -2439,6 +2484,12 @@ fn a_copy_that_let_go_while_another_finished_a_sign_out_exits() {
     let instance = boot(&paths, no_agents, || panic!("no sign-out")).unwrap();
     instance.begin(PLAIN).unwrap();
     // Another launch context finished one meanwhile.
-    paths.vault.complete().unwrap().advance_custody().unwrap();
+    paths
+        .vault()
+        .unwrap()
+        .complete()
+        .unwrap()
+        .advance_custody()
+        .unwrap();
     assert_eq!(instance.abort(PLAIN, refuse("withdrawn")), fenced());
 }

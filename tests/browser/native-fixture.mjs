@@ -43,6 +43,9 @@ export function nativeFixture(name = "fixture-bridge") {
     "--locked",
     "-p",
     "buzzodz-plugins",
+    // Never the OS account's saved plugin credentials.
+    "--features",
+    "test-support",
     ...(name === "fixture-bridge" ? ["--example", name] : ["--bin", name]),
   ]);
   const metadata = JSON.parse(

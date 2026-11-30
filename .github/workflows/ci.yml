@@ -489,7 +489,7 @@ jobs:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build native browser fixture
         timeout-minutes: 8
-        run: ./bin/cargo build --locked -p buzzodz-plugins --example fixture-bridge --bin buzzodz --target-dir target/browser-fixture
+        run: ./bin/cargo build --locked -p buzzodz-plugins --features test-support --example fixture-bridge --bin buzzodz --target-dir target/browser-fixture
       - name: Package same-revision native fixture
         run: |
           mkdir -p target/browser-artifact

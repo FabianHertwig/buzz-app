@@ -1,4 +1,5 @@
 //! Test bridge to the real native manager; never reads the user's default profile.
+use buzzodz_plugins::secret_vault::{Build, Root};
 use buzzodz_plugins::Manager;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -24,7 +25,10 @@ fn main() {
         std::io::stdin().read_exact(&mut [0]).unwrap();
         return;
     }
-    let manager = Manager::open(Some(home), "proof", false).unwrap();
+    // Saved plugin credentials stay in this home too, where the CLI finds them
+    // through BUZZODZ_TEST_VAULT_HOME.
+    let vault = Root::at(home.join("test-os-home"), Build::Debug);
+    let manager = Manager::open_in(home, "proof", false, vault).unwrap();
     let result = match args[1].as_str() {
         "catalog" => {
             serde_json::json!({"status":"ready","catalog":manager.catalog().unwrap(),"externalPluginsPaused":false})

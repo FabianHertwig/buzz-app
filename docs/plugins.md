@@ -97,6 +97,9 @@ any key; that metadata is only checked for shape until a row is decrypted.
   from the same app storage, before the rest of sign-out; other identities are
   left alone. Sign out and erase removes every identity's vault in that build.
   Until it finishes, saved credentials refuse every use in every copy.
+- If that home folder can't be found, Buzz can't tell whether a sign-out is
+  pending there, so it doesn't open; enabling, updating or recovering a plugin
+  is refused too. Disabling and removing still work.
 - Files and folders are synced before a first key is created; where a folder
   can't be synced (possible on Windows), no key is created. Older Buzz builds
   don't know about these vaults and don't remove them.

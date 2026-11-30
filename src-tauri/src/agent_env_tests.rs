@@ -774,8 +774,7 @@ fn bundled(plugin: &str, process: &str) -> buzzodz_plugins::HostProcess {
 /// enabled: a non-bundled plugin whose `goose` process declares `agentEnv`.
 fn manager_with_claimant() -> (tempfile::TempDir, buzzodz_plugins::Manager, String) {
     let root = tempfile::tempdir().unwrap();
-    let manager =
-        buzzodz_plugins::Manager::open(Some(root.path().join("data")), "test", false).unwrap();
+    let manager = buzzodz_plugins::Manager::open_test(root.path().join("data"), "test").unwrap();
     let source = root.path().join("plugin");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();

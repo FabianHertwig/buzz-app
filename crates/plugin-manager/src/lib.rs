@@ -1409,9 +1409,10 @@ pub struct Manager {
     policy_signer: Option<String>,
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
-    /// Where saved plugin credentials live; `None` where this device has no
-    /// such folder, so none can have been saved.
-    vault: Option<secret_vault::Root>,
+    /// Where saved plugin credentials live, or why that folder can't be found.
+    /// Unfound is never empty: credentials may have been saved there, so
+    /// nothing that must purge them first can go ahead.
+    vault: secret_vault::Result<secret_vault::Root>,
 }
 /// Exclusive credential management for one action in one profile.
 struct Credentials<'a> {
@@ -1427,18 +1428,34 @@ impl Credentials<'_> {
             .map_err(|error| format!("Couldn't remove saved credentials: {error}"))
     }
 }
-#[cfg(not(test))]
-fn vault_root(_home: &Path) -> Option<secret_vault::Root> {
-    secret_vault::Root::os(secret_vault::Build::current()).ok()
+/// The OS account's folder for this build, whatever the plugin home.
+#[cfg(not(any(test, feature = "test-support")))]
+fn vault_root(_home: &Path) -> secret_vault::Result<secret_vault::Root> {
+    secret_vault::Root::os(secret_vault::Build::current())
 }
 /// Unit tests never touch the OS account's folder.
 #[cfg(test)]
-fn vault_root(home: &Path) -> Option<secret_vault::Root> {
-    Some(secret_vault::Root::at(
+fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
+    Ok(secret_vault::Root::at(
         home.join("test-os-home"),
         secret_vault::Build::Debug,
     ))
 }
+/// Test builds of the library, CLI and fixtures never touch the OS account's
+/// folder either: only one named by [`TEST_VAULT_HOME`], else none at all, so
+/// anything that must purge saved credentials refuses.
+#[cfg(all(feature = "test-support", not(test)))]
+fn vault_root(_home: &Path) -> secret_vault::Result<secret_vault::Root> {
+    std::env::var_os(TEST_VAULT_HOME)
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .map(|home| secret_vault::Root::at(home, secret_vault::Build::Debug))
+        .ok_or(secret_vault::Error::Unavailable)
+}
+/// Where a `test-support` build keeps saved plugin credentials, standing in
+/// for the OS account's home.
+#[cfg(feature = "test-support")]
+pub const TEST_VAULT_HOME: &str = "BUZZODZ_TEST_VAULT_HOME";
 /// The `(slot, policy)` pairs a manifest's credential slots authorize.
 fn slot_policies(manifest: &Manifest) -> Vec<(String, String)> {
     manifest
@@ -1453,11 +1470,38 @@ impl Manager {
     }
 
     pub fn open(home: Option<PathBuf>, profile: &str, safe_mode: bool) -> Result<Self> {
-        valid_id(profile)?;
         let home = match home.or_else(|| std::env::var_os("BUZZODZ_HOME").map(PathBuf::from)) {
             Some(home) => home,
             None => default_home()?,
         };
+        let vault = vault_root(&home);
+        Self::open_with(home, profile, safe_mode, vault)
+    }
+    /// [`Self::open`], keeping saved plugin credentials in `vault` instead of
+    /// the OS account's folder; for tests.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_in(
+        home: PathBuf,
+        profile: &str,
+        safe_mode: bool,
+        vault: secret_vault::Root,
+    ) -> Result<Self> {
+        Self::open_with(home, profile, safe_mode, Ok(vault))
+    }
+    /// A manager for tests of other crates, its saved plugin credentials under `home`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_test(home: impl Into<PathBuf>, profile: &str) -> Result<Self> {
+        let home = home.into();
+        let vault = secret_vault::Root::at(home.join("test-os-home"), secret_vault::Build::Debug);
+        Self::open_in(home, profile, false, vault)
+    }
+    fn open_with(
+        home: PathBuf,
+        profile: &str,
+        safe_mode: bool,
+        vault: secret_vault::Result<secret_vault::Root>,
+    ) -> Result<Self> {
+        valid_id(profile)?;
         if !home.is_absolute() {
             return Err("Plugin home must be an absolute path".into());
         }
@@ -1475,7 +1519,7 @@ impl Manager {
             policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
                 .then(|| managed::PACKAGED_SIGNER.to_owned()),
             buzz_version: None,
-            vault: vault_root(&home),
+            vault,
             home,
         })
     }
@@ -1585,19 +1629,20 @@ impl Manager {
     }
     /// Exclusive credential management, taken before the registry lock and
     /// held until the action commits. Busy while any credential is in use.
-    fn credentials(&self) -> Result<Option<Credentials<'_>>> {
-        let Some(vault) = &self.vault else {
-            return Ok(None);
-        };
+    fn credentials(&self) -> Result<Credentials<'_>> {
+        let vault = self
+            .vault
+            .as_ref()
+            .map_err(|error| format!("Couldn't check saved credentials: {error}"))?;
         let manage = vault.manage().map_err(String::from)?;
         let namespace = secret_vault::namespace(&self.home, &self.profile).map_err(String::from)?;
-        Ok(Some(Credentials { manage, namespace }))
+        Ok(Credentials { manage, namespace })
     }
     /// Remove `id`'s saved credentials before it gains authority: all of them
     /// unless it stays enabled, then those its new slots don't authorize.
     fn purge_before(
         &self,
-        credentials: &Option<Credentials<'_>>,
+        credentials: &Credentials<'_>,
         id: &str,
         enabled: bool,
         next: &Manifest,
@@ -1607,9 +1652,7 @@ impl Manager {
         } else {
             Vec::new()
         };
-        credentials
-            .as_ref()
-            .map_or(Ok(()), |credentials| credentials.purge(Some(id), &keep))
+        credentials.purge(Some(id), &keep)
     }
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.root).map_err(err)?;
@@ -1984,7 +2027,10 @@ impl Manager {
             return Err("Built-in conversation features cannot be managed as plugins".into());
         }
         let credentials = match action {
-            "enable" | "disable" | "remove" | "rollback" => self.credentials()?,
+            // Where saved credentials can't be found, disabling and removing
+            // still go ahead, reporting it; activation can't.
+            "disable" | "remove" if self.vault.is_err() => None,
+            "enable" | "disable" | "remove" | "rollback" => Some(self.credentials()?),
             _ => None,
         };
         // What an installed plugin is before enabling or rolling back: only
@@ -2017,7 +2063,10 @@ impl Manager {
                     None => Some(manifest),
                 };
                 if let Some(manifest) = &manifest {
-                    self.purge_before(&credentials, id, enabled, manifest)?;
+                    let credentials = credentials
+                        .as_ref()
+                        .ok_or("Couldn't check saved credentials")?;
+                    self.purge_before(credentials, id, enabled, manifest)?;
                 }
                 Some((
                     enabled,
@@ -2035,6 +2084,7 @@ impl Manager {
             ("disable" | "remove", Some(credentials)) => {
                 incomplete = credentials.purge(Some(id), &[]).err();
             }
+            ("disable" | "remove", None) => incomplete = self.credentials().err(),
             _ => {}
         }
         {
@@ -2313,11 +2363,11 @@ impl Manager {
         Ok(artifact)
     }
     pub fn recover(&self) -> Result<Catalog> {
-        // Recovered plugins start over without any saved credential.
-        if let Some(credentials) = self.credentials()? {
-            credentials.purge(None, &[])?;
-        }
         {
+            // Recovered plugins start over without any saved credential; none
+            // can be saved again until the defaults are committed.
+            let credentials = self.credentials()?;
+            credentials.purge(None, &[])?;
             let _lock = self.lock()?;
             let path = self.root.join("registry.json");
             if path.exists() {
@@ -3884,6 +3934,40 @@ mod tests {
         save(&one);
         manager.recover().unwrap();
         assert!(matches!(read(&one), Err(Error::Missing)));
+        // Unfound saved credentials aren't none: activation and recovery
+        // refuse, and nothing is purged until they're found again.
+        release("https://one.example", "API key");
+        save(&one);
+        let unfound =
+            Manager::open_with(temp.path().into(), "test", false, Err(Error::Unavailable)).unwrap();
+        for refused in [
+            unfound.change("enable", "example.page").map(drop),
+            unfound.recover().map(drop),
+        ] {
+            let refused = refused.err().unwrap();
+            assert!(
+                refused.starts_with("Couldn't check saved credentials"),
+                "{refused}"
+            );
+        }
+        assert!(read(&one).is_ok());
+        let enabled = |manager: &Manager| {
+            let catalog = manager.catalog().unwrap();
+            catalog
+                .plugins
+                .iter()
+                .any(|p| p.manifest.id == "example.page" && p.enabled)
+        };
+        assert!(!enabled(&unfound));
+        manager.change("enable", "example.page").unwrap();
+        assert!(matches!(read(&one), Err(Error::Missing)));
+        // Turning a plugin off still goes ahead, saying what it couldn't do.
+        let disabled = unfound.change("disable", "example.page").err().unwrap();
+        assert!(
+            disabled.starts_with("Plugin disabled, but couldn't check"),
+            "{disabled}"
+        );
+        assert!(!enabled(&manager));
         // A vault that can't be checked blocks activation, which stays off.
         release("https://one.example", "API key");
         let other = root_owner_file(temp.path(), &"b".repeat(64));

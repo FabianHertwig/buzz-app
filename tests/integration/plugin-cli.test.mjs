@@ -12,7 +12,17 @@ import { publisher, signPackage } from "../fixtures/plugin-release.mjs";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const compiled = spawnSync(
   "cargo",
-  ["build", "--quiet", "--locked", "-p", "buzzodz-plugins", "--bin", "buzzodz"],
+  [
+    "build",
+    "--quiet",
+    "--locked",
+    "-p",
+    "buzzodz-plugins",
+    "--features",
+    "test-support",
+    "--bin",
+    "buzzodz",
+  ],
   { cwd: root, encoding: "utf8" },
 );
 assert.equal(compiled.status, 0, compiled.stderr);
@@ -37,6 +47,8 @@ function cli(...args) {
     env: {
       ...process.env,
       BUZZODZ_HOME: home,
+      // Nor the OS account's saved plugin credentials.
+      BUZZODZ_TEST_VAULT_HOME: path.join(home, "test-os-home"),
       BUZZ_REQUIRE_PLUGIN_SIGNATURES: "1",
     },
   });

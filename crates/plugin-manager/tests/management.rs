@@ -1,7 +1,22 @@
+use buzzodz_plugins::secret_vault::{Build, Root};
 use buzzodz_plugins::{bundled_manifests, sign_release, Manager};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder as _};
 use nostr::key::SecretKey;
+use std::path::Path;
 use std::{fs, path::PathBuf};
+
+/// Every manager here, and the CLI it runs, keeps saved plugin credentials
+/// under its own home, never in the OS account's folder.
+fn open(home: Option<PathBuf>, profile: &str, safe_mode: bool) -> Result<Manager, String> {
+    let home = home.expect("each test supplies its home");
+    let vault = Root::at(home.join("test-os-home"), Build::Debug);
+    Manager::open_in(home, profile, safe_mode, vault)
+}
+fn buzzodz(home: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_buzzodz"));
+    command.env(buzzodz_plugins::TEST_VAULT_HOME, home.join("test-os-home"));
+    command
+}
 
 // Public, synthetic fixture key; never read a saved Buzz identity in these tests.
 const TEST_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
@@ -114,7 +129,7 @@ fn both_signed_icon_formats_survive_reload_restart_and_rollback() {
     .unwrap();
     assert!(install_error(&manager, &source).contains("plugin release x tag"));
 
-    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let reopened = open(Some(temp.path().into()), "test", false).unwrap();
     let rolled_back = reopened
         .change("rollback", "example.page")
         .unwrap()
@@ -171,7 +186,7 @@ fn jpeg_only_packages_validate_type_decode_and_resource_bounds() {
 }
 fn fixture() -> (tempfile::TempDir, Manager, PathBuf) {
     let temp = tempfile::tempdir().unwrap();
-    let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let manager = open(Some(temp.path().into()), "test", false).unwrap();
     let source = temp.path().join("build");
     fs::create_dir(&source).unwrap();
     fs::write(
@@ -261,7 +276,7 @@ fn unsigned_plugins_work_by_default_without_disabling_verification() {
         .install(&manager, &preview.preview.token, ".")
         .unwrap();
     manager.change("enable", "example.page").unwrap();
-    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let reopened = open(Some(temp.path().into()), "test", false).unwrap();
     assert!(reopened
         .module("example.page", &revision)
         .unwrap()
@@ -283,7 +298,7 @@ fn unsigned_plugins_work_by_default_without_disabling_verification() {
         Some("false"),
         Some("true"),
     ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzzodz"));
+        let mut command = buzzodz(temp.path());
         command.args([
             "--home",
             temp.path().to_str().unwrap(),
@@ -397,7 +412,7 @@ fn install_enable_update_rollback_and_remove_survive_restart() {
         Some(first.as_str())
     );
     assert!(manager.module("example.page", &first).is_err());
-    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let reopened = open(Some(temp.path().into()), "test", false).unwrap();
     assert_eq!(
         reopened
             .catalog()
@@ -463,7 +478,7 @@ fn readme_and_icon_are_versioned_read_on_demand_and_preserved_by_rollback() {
     assert_ne!(second.icon_png_revision, first.icon_png_revision);
     assert!(manager.content("example.page", &first.revision).is_err());
 
-    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let reopened = open(Some(temp.path().into()), "test", false).unwrap();
     let rolled_back = reopened
         .change("rollback", "example.page")
         .unwrap()
@@ -716,7 +731,7 @@ fn folder_reload_compares_effective_output_limits() {
         } else {
             assert!(result.err().unwrap().contains("Host access changed"));
         }
-        let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let reopened = open(Some(temp.path().into()), "test", false).unwrap();
         let plugin = reopened
             .catalog()
             .unwrap()
@@ -899,7 +914,7 @@ fn rollback_restores_reload_source_and_same_byte_reload_refreshes_source() {
     assert_ne!(second, first);
     manager.change("rollback", "example.page").unwrap();
     // Rollback consumes its target rather than turning the rejected update into a forward toggle.
-    let reopened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+    let reopened = open(Some(temp.path().into()), "test", false).unwrap();
     let catalog = reopened.catalog().unwrap();
     let plugin = catalog
         .plugins
@@ -963,7 +978,7 @@ fn rollback_restores_reload_source_and_same_byte_reload_refreshes_source() {
 }
 fn reload_from_exact_folder(name: &str, with_trimmed_sibling: bool) {
     let temp = tempfile::tempdir().unwrap();
-    let manager = Manager::open(Some(temp.path().join("home")), "test", false).unwrap();
+    let manager = open(Some(temp.path().join("home")), "test", false).unwrap();
     let root = temp.path().join("plugins");
     let mut folders = vec![(name, "export const exact = 1;")];
     if with_trimmed_sibling {
@@ -1113,7 +1128,7 @@ fn safe_mode_and_profiles_are_independent() {
         .revision
         .clone();
     manager.change("enable", "example.page").unwrap();
-    let safe = Manager::open(Some(temp.path().into()), "test", true).unwrap();
+    let safe = open(Some(temp.path().into()), "test", true).unwrap();
     assert!(safe.module("example.page", &revision).is_err());
     assert!(safe.external_plugins_paused());
     assert!(!manager.external_plugins_paused());
@@ -1129,7 +1144,7 @@ fn safe_mode_and_profiles_are_independent() {
     assert!(manager.module("example.page", &revision).is_ok());
     safe.change("disable", "example.page").unwrap();
     assert_eq!(
-        Manager::open(Some(temp.path().into()), "other", false)
+        open(Some(temp.path().into()), "other", false)
             .unwrap()
             .catalog()
             .unwrap()
@@ -1321,7 +1336,7 @@ fn retired_notes_reader_can_be_installed_with_old_bundled_settings() {
             saved["bundledOverrides"]["buzz.relay-notes"] = serde_json::json!(enabled);
         }
         fs::write(&path, serde_json::to_vec(&saved).unwrap()).unwrap();
-        let reopened = Manager::open(Some(root.path().into()), "test", false).unwrap();
+        let reopened = open(Some(root.path().into()), "test", false).unwrap();
         assert!(!reopened
             .catalog()
             .unwrap()
@@ -1345,7 +1360,7 @@ fn retired_notes_reader_can_be_installed_with_old_bundled_settings() {
         assert!(installed.publisher.is_some());
         assert!(!installed.enabled);
         reopened.change("enable", "buzz.relay-notes").unwrap();
-        let again = Manager::open(Some(root.path().into()), "test", false).unwrap();
+        let again = open(Some(root.path().into()), "test", false).unwrap();
         assert!(again
             .catalog()
             .unwrap()
@@ -1378,7 +1393,7 @@ fn channels_is_required_even_with_saved_disabled_settings() {
     let bytes = serde_json::to_vec(&saved).unwrap();
     fs::write(&path, &bytes).unwrap();
     for _ in 0..2 {
-        let reopened = Manager::open(Some(root.path().into()), "test", false).unwrap();
+        let reopened = open(Some(root.path().into()), "test", false).unwrap();
         let catalog = reopened.catalog().unwrap();
         assert!(
             catalog
@@ -1480,7 +1495,7 @@ fn bundled_defaults_preserve_saved_choices_and_only_channels_is_required() {
             manager
                 .change(if enabled { "enable" } else { "disable" }, id)
                 .unwrap();
-            let reopened = Manager::open(Some(_root.path().to_path_buf()), "test", false).unwrap();
+            let reopened = open(Some(_root.path().to_path_buf()), "test", false).unwrap();
             assert_eq!(
                 reopened
                     .catalog()
@@ -1524,7 +1539,7 @@ fn bundled_plugins_without_a_choice_follow_current_defaults() {
                 .enabled
         };
         for _launch in 0..2 {
-            let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            let manager = open(Some(home.path().into()), "test", false).unwrap();
             for (id, expected) in [
                 ("buzz.reminders", existing),
                 ("buzz.workflows", existing),
@@ -1543,16 +1558,16 @@ fn bundled_plugins_without_a_choice_follow_current_defaults() {
             };
             assert_eq!(saved_overrides(&root), expected);
         }
-        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        let manager = open(Some(home.path().into()), "test", false).unwrap();
         // A choice that matches the default is still a choice.
         manager.change("disable", "buzz.docs").unwrap();
         manager.change("enable", "buzz.bestie").unwrap();
-        let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        let reopened = open(Some(home.path().into()), "test", false).unwrap();
         assert!(!enabled(&reopened, "buzz.docs"));
         assert_eq!(saved_overrides(&root)["buzz.docs"], false);
         assert_eq!(saved_overrides(&root)["buzz.bestie"], true);
         manager.recover().unwrap();
-        let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        let reopened = open(Some(home.path().into()), "test", false).unwrap();
         for (id, expected) in [
             ("buzz.reminders", false),
             ("buzz.workflows", false),
@@ -1621,7 +1636,7 @@ fn failed_default_snapshot_does_not_block_untouched_upgrades() {
             fs::write(&settings, &bytes).unwrap();
             bytes
         });
-        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        let manager = open(Some(home.path().into()), "test", false).unwrap();
         let permissions = fs::metadata(&root).unwrap().permissions();
         fs::set_permissions(&root, fs::Permissions::from_mode(0o555)).unwrap();
         let first = manager.catalog();
@@ -1683,7 +1698,7 @@ fn legacy_plugin_settings_preserve_choices_while_missing_flags_keep_old_defaults
         )
         .unwrap();
         for _launch in 0..2 {
-            let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            let manager = open(Some(home.path().into()), "test", false).unwrap();
             let catalog = manager.catalog().unwrap();
             for id in ["buzz.bestie", "buzz.reminders", "buzz.workflows"] {
                 assert_eq!(
@@ -1724,7 +1739,7 @@ fn built_in_conversation_features_are_absent_even_with_old_disabled_flags() {
         .unwrap(),
     )
     .unwrap();
-    let reopened = Manager::open(Some(root.path().to_path_buf()), "test", false).unwrap();
+    let reopened = open(Some(root.path().to_path_buf()), "test", false).unwrap();
     let catalog = reopened.catalog().unwrap();
     for id in ["buzz.emoji", "buzz.mentions"] {
         assert!(!catalog
@@ -1772,7 +1787,7 @@ fn registry_cannot_restore_plugins_with_built_in_conversation_ids() {
 fn managed_policy_lives_beside_profiles_and_never_installs() {
     use buzzodz_plugins::managed::{Managed, ManagedState};
     let home = tempfile::tempdir().unwrap();
-    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    let manager = open(Some(home.path().into()), "test", false).unwrap();
     let catalog = manager.catalog().unwrap();
     assert!(manager.managed(&catalog).is_absent());
     fs::write(
@@ -1805,7 +1820,6 @@ fn managed_policy_lives_beside_profiles_and_never_installs() {
 
 #[test]
 fn trusted_publishers_restrict_install_load_and_unsigned_overrides() {
-    use std::process::Command;
     let (temp, manager, source) = fixture();
     let publisher = sign_release(&source, TEST_KEY).unwrap();
     manager.install(&source).unwrap();
@@ -1819,7 +1833,7 @@ fn trusted_publishers_restrict_install_load_and_unsigned_overrides() {
         .unwrap()
         .revision;
     let cli = |args: &[&str], unsigned: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzzodz"));
+        let mut command = buzzodz(temp.path());
         command
             .args([
                 "--home",
@@ -1960,11 +1974,10 @@ fn trusted_publishers_restrict_install_load_and_unsigned_overrides() {
 
 #[test]
 fn explicit_trust_path_fails_closed_when_its_file_is_missing() {
-    use std::process::Command;
     let (temp, _manager, source) = fixture();
     let policy = temp.path().join("deployed").join("policy.json");
     let cli = |args: &[&str], unsigned: bool| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_buzzodz"));
+        let mut command = buzzodz(temp.path());
         command
             .args([
                 "--home",

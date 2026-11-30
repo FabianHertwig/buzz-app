@@ -13,7 +13,16 @@ import { createServer } from "vite";
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const built = spawnSync(
   "cargo",
-  ["build", "--locked", "-p", "buzzodz-plugins", "--example", "fixture-bridge"],
+  [
+    "build",
+    "--locked",
+    "-p",
+    "buzzodz-plugins",
+    "--features",
+    "test-support",
+    "--example",
+    "fixture-bridge",
+  ],
   { cwd: root, encoding: "utf8" },
 );
 assert.equal(built.status, 0, built.stderr);

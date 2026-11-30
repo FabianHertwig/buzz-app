@@ -85,6 +85,8 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 rusqlite = { version = "0.40", features = ["bundled"] }
 
 [dev-dependencies]
+# Tests keep saved plugin credentials out of the OS account's folder.
+buzzodz-plugins = { path = "../crates/plugin-manager", features = ["app", "test-support"] }
 tokio = { version = "1", features = ["test-util"] }
 secp256k1 = { version = "0.33", features = ["std"] }
 tauri = { version = "=2.13.0", features = ["test"] }

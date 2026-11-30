@@ -1175,8 +1175,7 @@ mod tests {
     #[test]
     fn bundled_builderlab_has_no_renderer_network_or_files() {
         let temp = tempfile::tempdir().unwrap();
-        let manager =
-            buzzodz_plugins::Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let manager = buzzodz_plugins::Manager::open_test(temp.path(), "test").unwrap();
         let grants = manager.host_grants("block.builderlab", "bundled").unwrap();
         // Builderlab is reached only through the native FI forwarder.
         assert!(!grants.files && grants.network_origins.is_empty());
