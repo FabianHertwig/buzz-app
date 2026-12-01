@@ -15,9 +15,11 @@
 //! (shared by every cooperating process while it can use custody, exclusive to
 //! commit or finish a sign-out), `catalog.lock` (shared by credential
 //! operations, exclusive to plugin management and sign-out completion), then an
-//! owner's lock. Contention is [`Error::Busy`]. Because credential operations
-//! hold the catalog shared, any management action can be Busy, even for an
-//! unrelated plugin or identity.
+//! owner's lock. Plugin management takes the plugin registry's lock between
+//! the catalog and owner locks: while it holds the catalog alone, no
+//! credential operation holds an owner's lock. Contention is [`Error::Busy`].
+//! Because credential operations hold the catalog shared, any management
+//! action can be Busy, even for an unrelated plugin or identity.
 //!
 //! Reads never create a key. A saved row whose key is missing, denied, wrong or
 //! malformed is [`Error::Unreadable`], never absent; only an explicit Reset

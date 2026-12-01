@@ -1065,9 +1065,40 @@ fn validate_follow_payload(payload: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 
+/// Who is signed in, as last committed by an identity operation. Kept apart
+/// from the signing state so it can be read without waiting for one.
+#[derive(Clone, Default)]
+enum View {
+    #[default]
+    Unread,
+    Missing,
+    Ready(String),
+    Closed,
+}
+impl View {
+    fn of(state: &State) -> Self {
+        match state {
+            State::Unread => Self::Unread,
+            State::Missing => Self::Missing,
+            State::Ready(key) => key.viewer().map_or(Self::Unread, Self::Ready),
+            State::Closed => Self::Closed,
+        }
+    }
+}
+
+/// The signing state, then its view. Every change to the state publishes the
+/// view while still holding the state's lock, so the view never goes back to
+/// an older state; readers of the view never take the state's lock.
 #[derive(Clone)]
-pub struct IdentityHost(Arc<Mutex<Identity>>);
+pub struct IdentityHost(Arc<Mutex<Identity>>, Arc<Mutex<View>>);
 impl IdentityHost {
+    fn new(identity: Identity) -> Self {
+        let view = View::of(&identity.state);
+        Self(Arc::new(Mutex::new(identity)), Arc::new(Mutex::new(view)))
+    }
+    fn publish(&self, identity: &Identity) {
+        *self.1.lock().unwrap_or_else(|e| e.into_inner()) = View::of(&identity.state);
+    }
     #[cfg(test)]
     pub(crate) fn fixture() -> Self {
         Self::fixture_in(State::Ready(Key::new(Zeroizing::new([1; 32]))))
@@ -1083,11 +1114,11 @@ impl IdentityHost {
     }
     #[cfg(test)]
     fn fixture_in(state: State) -> Self {
-        Self(Arc::new(Mutex::new(Identity {
+        Self::new(Identity {
             state,
             store: Box::new(OsStore),
             legacy: None,
-        })))
+        })
     }
 
     /// Holds this identity's lock on another thread until the returned
@@ -1598,27 +1629,29 @@ impl IdentityHost {
     /// Close signing for the rest of this process. Taken under the same lock
     /// every operation holds while it runs, so jobs already queued refuse too.
     pub(crate) fn close(&self) {
-        self.0.lock().unwrap_or_else(|e| e.into_inner()).close();
+        let mut identity = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        identity.close();
+        self.publish(&identity);
     }
-    /// Who is signed in now, without reading secure storage or waiting:
-    /// `None` only when storage already confirmed no key. Busy, unread,
-    /// closed or poisoned is unknown, an error.
+    /// Who is signed in now, without reading secure storage or waiting for
+    /// an identity operation: `None` only when storage already confirmed no
+    /// key. Unread, closed or poisoned is unknown, an error.
     pub(crate) fn current_viewer(&self) -> Result<Option<String>> {
-        let identity = self.0.try_lock().map_err(|_| "Identity is busy")?;
-        match &identity.state {
-            State::Ready(key) => key.viewer().map(Some),
-            State::Missing => Ok(None),
-            State::Unread | State::Closed => Err("Identity is unavailable".into()),
+        let view = self.1.lock().map_err(|_| "Identity is unavailable")?;
+        match &*view {
+            View::Ready(viewer) => Ok(Some(viewer.clone())),
+            View::Missing => Ok(None),
+            View::Unread | View::Closed => Err("Identity is unavailable".into()),
         }
     }
 }
 impl Default for IdentityHost {
     fn default() -> Self {
-        Self(Arc::new(Mutex::new(Identity {
+        Self::new(Identity {
             state: State::Unread,
             store: Box::new(OsStore),
             legacy: None,
-        })))
+        })
     }
 }
 async fn with_identity<T: Send + 'static>(
@@ -1630,7 +1663,10 @@ async fn with_identity<T: Send + 'static>(
             .0
             .lock()
             .map_err(|_| "Identity is unavailable; restart the app")?;
-        action(&mut identity)
+        // Published on every exit: an action can change the state, then fail.
+        let result = action(&mut identity);
+        host.publish(&identity);
+        result
     })
     .await
     .map_err(|_| "Identity operation could not complete")?

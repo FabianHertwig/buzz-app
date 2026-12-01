@@ -858,7 +858,7 @@ fn native_recovery_rechecks_absence_and_never_adopts_mismatched_or_invalid_scala
 #[tokio::test]
 async fn canceled_recovery_admission_cannot_commit_a_key_and_closed_identity_refuses_install() {
     let store = Arc::new(Memory::default());
-    let host = IdentityHost(Arc::new(Mutex::new(identity(&store))));
+    let host = IdentityHost::new(identity(&store));
     let public = fixture().viewer().unwrap();
     let admission = Arc::new(Mutex::new(false));
     assert!(host
@@ -877,12 +877,12 @@ async fn canceled_recovery_admission_cannot_commit_a_key_and_closed_identity_ref
 // Shared synthetic secure storage for end-to-end native recovery orchestration tests.
 pub(crate) fn missing_fixture() -> IdentityHost {
     let store = Arc::new(Memory::default());
-    IdentityHost(Arc::new(Mutex::new(identity(&store))))
+    IdentityHost::new(identity(&store))
 }
 pub(crate) fn write_denied_fixture() -> (IdentityHost, impl Fn()) {
     let store = Arc::new(Memory::default());
     *store.write_denied.lock().unwrap() = true;
-    let host = IdentityHost(Arc::new(Mutex::new(identity(&store))));
+    let host = IdentityHost::new(identity(&store));
     (host, move || *store.write_denied.lock().unwrap() = false)
 }
 
@@ -988,15 +988,43 @@ async fn managed_consent_commit_is_fenced_by_identity_close_and_never_restores()
 #[tokio::test]
 async fn the_current_viewer_is_known_without_reading_storage() {
     let store = Arc::new(Memory::default());
-    let host = IdentityHost(Arc::new(Mutex::new(identity(&store))));
+    let host = IdentityHost::new(identity(&store));
     // Unread is unknown, and asking reads nothing.
     assert!(host.current_viewer().is_err());
     assert_eq!(*store.reads.lock().unwrap(), 0);
     assert_eq!(host.saved_viewer().await.unwrap(), None);
     assert_eq!(host.current_viewer().unwrap(), None);
+    // A failed save commits nothing; an action that fails after reading the
+    // saved key still shows who is signed in.
+    *store.write_denied.lock().unwrap() = true;
+    let create = || with_identity(host.clone(), |identity| identity.save(None));
+    assert!(create().await.is_err());
+    assert_eq!(host.current_viewer().unwrap(), None);
+    *store.write_denied.lock().unwrap() = false;
+    let created = create().await.unwrap();
+    let reopened = IdentityHost::new(identity(&store));
+    assert!(reopened.require_missing().await.is_err());
+    assert_eq!(reopened.current_viewer().unwrap(), Some(created.clone()));
+    // Known while another operation holds the signing state.
+    let busy = host.0.lock().unwrap();
+    assert_eq!(host.current_viewer().unwrap(), Some(created));
+    drop(busy);
+    // A denied or malformed read stays unknown.
+    *store.denied.lock().unwrap() = true;
+    let denied = IdentityHost::new(identity(&store));
+    assert!(denied.saved_viewer().await.is_err());
+    assert!(denied.current_viewer().is_err());
+    *store.denied.lock().unwrap() = false;
+    *store.saved.lock().unwrap() = Some(b"not a key".to_vec());
+    let malformed = IdentityHost::new(identity(&store));
+    assert!(malformed.saved_viewer().await.is_err());
+    assert!(malformed.current_viewer().is_err());
     let ready = IdentityHost::fixture();
     let viewer = fixture().viewer().unwrap();
     assert_eq!(ready.current_viewer().unwrap(), Some(viewer));
+    // Closed stays closed, whatever runs after.
     ready.close();
+    assert!(ready.current_viewer().is_err());
+    assert!(ready.saved_viewer().await.is_err());
     assert!(ready.current_viewer().is_err());
 }
