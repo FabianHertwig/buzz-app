@@ -229,6 +229,9 @@ export interface ReadTransport {
    * by that key, not the relay, and membership requests may be answered
    * `OK true "pending: ..."`. */
   readonly membershipAuthority?: true;
+  /** The relay advertises `buzz-groups`: it keeps `group` channels, lists
+   * them by `#t:["group"]`, and refuses agents in them. */
+  readonly groups?: true;
   /** The relay advertises `buzz-search-sort`: bridge search accepts
    * `search_sort: "newest"`. Older relays silently rank by relevance. */
   readonly searchSort?: true;
@@ -731,6 +734,7 @@ export async function connectBrokerTransport(
     channelKit?: boolean;
     channelIdentity?: boolean;
     membershipAuthority?: boolean;
+    groups?: boolean;
     soloMemberRoleUpdates?: boolean;
     searchSort?: boolean;
     directMessageAgents?: boolean;
@@ -1158,6 +1162,7 @@ export async function connectBrokerTransport(
     ...(session.membershipAuthority === true
       ? { membershipAuthority: true as const }
       : {}),
+    ...(session.groups === true ? { groups: true as const } : {}),
     ...(session.sidebarWorkspaceMigration
       ? { workspaceMigration: true as const }
       : {}),

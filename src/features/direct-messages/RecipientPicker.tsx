@@ -88,6 +88,7 @@ export function RecipientPicker({
   initiallyOpen = true,
   searchOnly = false,
   maxRecipients = 8,
+  peopleOnly = false,
   appearance = "header",
   channelOptions = noChannels,
   selectedChannel,
@@ -110,6 +111,8 @@ export function RecipientPicker({
   /** Keep results closed until a search is typed. */
   searchOnly?: boolean;
   maxRecipients?: number;
+  /** Offer people only: no agents, even ones you control. */
+  peopleOnly?: boolean;
   /** A panel's header row, or a filled control inside a dialog form. */
   appearance?: "header" | "field";
   channelOptions?: readonly RecipientChannel[];
@@ -261,7 +264,9 @@ export function RecipientPicker({
         person.pubkey !== viewer &&
         !excludedPubkeys.includes(person.pubkey) &&
         !agentUnavailable(session, person.pubkey) &&
-        (!person.isAgent || controlled.has(person.pubkey)) &&
+        (!person.isAgent || (!peopleOnly && controlled.has(person.pubkey))) &&
+        (!peopleOnly ||
+          !agents.identities.some((agent) => agent.pubkey === person.pubkey)) &&
         !selected.some((item) => item.pubkey === person.pubkey),
     );
     const picked = usage.pick(
@@ -349,6 +354,8 @@ export function RecipientPicker({
     };
   }, [
     agents.selectable,
+    agents.identities,
+    peopleOnly,
     channels,
     profiles,
     directory.people,
