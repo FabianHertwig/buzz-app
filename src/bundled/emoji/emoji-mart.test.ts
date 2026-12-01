@@ -144,6 +144,7 @@ it("adds fuzzy shortcode matches after Mart's own results", async () => {
       ["hearteyes", "Smiling Face with Heart-Eyes"],
       ["open_book", "Open Book"],
       ["thumbs up", "Thumbs Up"],
+      ["+", "Plus"],
     ] as const) {
       // Clear first so the previous query's rendered results cannot pass this one.
       search("");
@@ -152,6 +153,8 @@ it("adds fuzzy shortcode matches after Mart's own results", async () => {
       await vi.waitFor(() => expect(results(), query).toContain(expected));
       // Mart's multi-word name match stays ahead of fuzzy fallbacks.
       if (query === "thumbs up") expect(results()[0]).toBe("Thumbs Up");
+      // A symbol's shortcode (`+1`) stays ahead of its spelled name (`plus`).
+      if (query === "+") expect(results()[0]).toBe("Thumbs Up");
     }
   } finally {
     dispose();

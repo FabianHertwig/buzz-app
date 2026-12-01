@@ -108,6 +108,28 @@ const resultKey = (button: HTMLButtonElement | undefined) =>
   button?.getAttribute("aria-label") ??
   button?.querySelector("img")?.getAttribute("alt") ??
   "";
+// Mart indexes words, so a typed symbol also searches its name: `+` finds ➕.
+const SYMBOL_NAMES: Readonly<Record<string, string>> = {
+  "+": "plus",
+  "-": "minus",
+  "=": "equals",
+  "*": "asterisk",
+  "?": "question",
+  "!": "exclamation",
+  $: "dollar",
+  "#": "hash",
+  "%": "percent",
+  "&": "ampersand",
+};
+const SYMBOL = /[+\-=*?!$#%&]/g;
+/** The query with each symbol spelled as a separate word, if it has any. */
+function spellSymbols(value: string) {
+  const spelled = value.replace(
+    SYMBOL,
+    (symbol) => ` ${SYMBOL_NAMES[symbol]} `,
+  );
+  return spelled === value ? undefined : spelled;
+}
 // Mart's skin indexes in menu order: Default, then dark to light.
 const TONE_ORDER = [1, 6, 5, 4, 3, 2];
 const categoryIcons = {
@@ -1184,23 +1206,36 @@ ${[1, 2, 3, 4, 5, 6].map((tone) => `    .menu .skin-tone-${tone}::before { conte
   host.appendChild(picker);
   focusSearch();
   active = dismiss;
-  // Keep Mart's word-prefix results first, then fill its result limit with the
-  // composer's fuzzy shortcode matches (`pointup`, `bufo_pray`, `bfpray`).
+  // Keep Mart's word-prefix results first, then its matches for spelled-out
+  // symbols (`+` as `plus`), then fill its result limit with the composer's
+  // fuzzy shortcode matches (`pointup`, `bufo_pray`, `bfpray`).
   SearchIndex.search = async (value, options) => {
     const limit = options?.maxResults || 90; // Mart's own default limit
     // Rank every match before cutting, so a frequent emoji that Mart's A–Z
     // tie-break pushed past the limit still makes it in.
-    const matches: { id: string; search?: string }[] | null | undefined =
-      await martSearch(value, { maxResults: Infinity, caller: undefined });
+    type Match = { id: string; search?: string };
+    const search = async (query: string): Promise<Match[] | null | undefined> =>
+      martSearch(query, { maxResults: Infinity, caller: undefined });
+    const matches = await search(value);
+    const spelled = spellSymbols(String(value ?? ""));
+    const named = spelled ? await search(spelled) : undefined;
     const uses = pickerEmojiUsage();
-    const results =
-      matches &&
+    const rank = (query: string, list: readonly Match[]) =>
       rankByUsage(
-        String(value),
-        matches,
+        query,
+        list,
         (emoji) => values.get(emoji.id)?.shortcode ?? emoji.id,
         uses,
-      ).slice(0, limit);
+      );
+    const results =
+      matches || named
+        ? [
+            ...new Set([
+              ...(matches ? rank(String(value), matches) : []),
+              ...(named && spelled ? rank(spelled, named) : []),
+            ]),
+          ].slice(0, limit)
+        : matches;
     if (!results || results.length >= limit) return results;
     const found = new Set(results.map(({ id }) => id));
     const emojis: Record<string, { id: string; search?: string }> = Data.emojis;
