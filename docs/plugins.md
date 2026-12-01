@@ -100,9 +100,13 @@ any key; that metadata is only checked for shape until a row is decrypted.
 - If that home folder can't be found, Buzz can't tell whether a sign-out is
   pending there, so it doesn't open; enabling, updating or recovering a plugin
   is refused too. Disabling and removing still work.
-- Files and folders are synced before a first key is created; where a folder
-  can't be synced (possible on Windows), no key is created. Older Buzz builds
-  don't know about these vaults and don't remove them.
+- On macOS and Linux, files and folders are synced before a first key is
+  created, so an erase finds every key even after a crash or power loss. Windows
+  flushes files but can't flush folder entries: after a Windows crash or power
+  loss, a new vault's registration, a pending sign-out, its finished record, a
+  saved change or a removal may be lost. Buzz then works from what the disk
+  kept, so a key may outlive an erase, or a sign-out may need repeating. Older
+  Buzz builds don't know about these vaults and don't remove them.
 
 Being in the same process also means a React error boundary can't contain an
 infinite loop or undo a side effect. If a plugin freezes startup, launch with

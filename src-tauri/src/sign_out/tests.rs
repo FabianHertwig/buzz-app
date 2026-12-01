@@ -2457,8 +2457,8 @@ fn different_pending_sign_outs_refuse_and_keep_both() {
 }
 
 #[test]
-fn sign_out_needs_every_copy_of_the_build_closed_and_an_unknown_owner_refuses() {
-    let (dir, paths) = fixture();
+fn sign_out_needs_every_copy_of_the_build_closed_and_an_unknown_owner_only_erases() {
+    let (dir, paths, keys) = with_credentials();
     let mut other = paths_for(&dir.path().join("other-data"), "identity");
     other.vault = paths.vault.clone();
     let instance = boot(&paths, no_agents, || panic!("no sign-out")).unwrap();
@@ -2475,6 +2475,22 @@ fn sign_out_needs_every_copy_of_the_build_closed_and_an_unknown_owner_refuses() 
         || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
     ));
     assert_eq!(refused, Err(refuse(UNKNOWN_OWNER)));
+    assert_eq!(intent(&paths), None);
+    // An erase needs no owner: it removes every identity's credentials.
+    run(prepare(
+        &paths,
+        WIPE,
+        || Err("Identity is busy".into()),
+        || async { Ok(()) },
+        || {},
+        || async { Ok(()) },
+    ))
+    .unwrap();
+    assert!(matches!(intent(&paths), Some(Some(owed)) if owed.wipe && owed.owner.is_none()));
+    drop(instance);
+    let _instance = boot(&paths, no_agents, || Ok(())).unwrap();
+    assert!(!keys.has(OWNER_A) && !keys.has(OWNER_B));
+    assert_eq!(vault_files(dir.path()), Vec::new());
     assert_eq!(intent(&paths), None);
 }
 

@@ -3968,23 +3968,28 @@ mod tests {
             "{disabled}"
         );
         assert!(!enabled(&manager));
-        // A vault that can't be checked blocks activation, which stays off.
+        // Another identity's invalid vault stays as it is, unusable, and
+        // doesn't block activation.
         release("https://one.example", "API key");
         let other = root_owner_file(temp.path(), &"b".repeat(64));
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         fs::write(&other, "{}").unwrap();
-        let blocked = manager.change("enable", "example.page").err().unwrap();
-        assert!(
-            blocked.starts_with("Couldn't remove saved credentials"),
-            "{blocked}"
-        );
-        let plugin = manager
-            .catalog()
-            .unwrap()
-            .plugins
-            .into_iter()
-            .find(|p| p.manifest.id == "example.page");
-        assert!(!plugin.unwrap().enabled);
+        manager.change("enable", "example.page").unwrap();
+        assert_eq!(fs::read(&other).unwrap(), b"{}");
+        // One that can't be read blocks activation, which stays off.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            manager.change("disable", "example.page").unwrap();
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
+            let blocked = manager.change("enable", "example.page").err().unwrap();
+            fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(
+                blocked.starts_with("Couldn't remove saved credentials"),
+                "{blocked}"
+            );
+            assert!(!enabled(&manager));
+        }
     }
     fn root_owner_file(home: &Path, owner: &str) -> PathBuf {
         home.join("test-os-home/.buzz-foundation/plugin-vaults/debug/owners")

@@ -631,12 +631,78 @@ fn erasing_everything_finds_keys_by_file_name_and_reports_what_remains() {
     done.remove_all(f.keys.as_ref()).unwrap();
     assert!(f.owner_files().is_empty());
     assert!(!f.keys.has(B));
-    // An unexpected file stops the erase rather than being skipped.
+    // A name Buzz doesn't use is left alone; one it uses must be a file.
     fs::write(f.root.owners().join("stray"), b"").unwrap();
+    done.remove_all(f.keys.as_ref()).unwrap();
+    assert_eq!(f.owner_files(), ["stray"]);
+    fs::create_dir(f.root.owner_file(A)).unwrap();
+    f.keys.put(A, &[0; KEY]);
     assert!(matches!(
         done.remove_all(f.keys.as_ref()),
         Err(Error::Invalid(_))
     ));
+    assert!(f.keys.has(A));
+}
+
+#[test]
+fn unrelated_files_and_another_identitys_invalid_vault_never_block_an_identity() {
+    let f = fixture();
+    let c = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+    f.vault.save(c, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    fs::write(f.root.owner_file(c), b"{}").unwrap();
+    fs::write(f.root.owners().join("stray"), b"").unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    f.vault.reset(A).unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    f.root
+        .complete()
+        .unwrap()
+        .retire_owner(f.keys.as_ref(), A)
+        .unwrap();
+    assert!(!f.keys.has(A) && f.keys.has(c));
+    assert_eq!(fs::read(f.root.owner_file(c)).unwrap(), b"{}");
+    // A recognized temporary of the identity itself must still be a file.
+    fs::create_dir(f.root.owners().join(format!("{A}.vault.abc.tmp"))).unwrap();
+    assert!(matches!(f.vault.reset(A), Err(Error::Invalid(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let elsewhere = tempfile::tempdir().unwrap();
+    fs::create_dir_all(f.root.base.join(".buzz-foundation")).unwrap();
+    std::os::unix::fs::symlink(
+        elsewhere.path(),
+        f.root.base.join(".buzz-foundation/plugin-vaults"),
+    )
+    .unwrap();
+    assert!(matches!(
+        f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Invalid(_))
+    ));
+    assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+    fs::remove_file(f.root.base.join(".buzz-foundation/plugin-vaults")).unwrap();
+    // Created folders are private.
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    let mode = fs::metadata(f.root.owners()).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o700);
+    let target = elsewhere.path().join("record");
+    fs::write(&target, b"kept").unwrap();
+    std::os::unix::fs::symlink(&target, f.root.dir.join(CUSTODY)).unwrap();
+    let done = f.root.complete().unwrap();
+    assert!(done.advance_custody().is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"kept");
+    fs::remove_file(f.root.dir.join(CUSTODY)).unwrap();
+    done.advance_custody().unwrap();
+    done.advance_custody().unwrap();
+    assert_eq!(f.root.custody().unwrap(), 2);
+    let mode = fs::metadata(f.root.dir.join(CUSTODY))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 }
 
 #[cfg(unix)]
@@ -745,15 +811,45 @@ fn management_purges_every_identity_without_reading_keys() {
         f.vault.read(A, &ns("p"), PLUGIN, &api()),
         Err(Error::Missing)
     );
-    // A malformed vault stops the purge being complete; others still purge.
-    fs::write(f.root.owner_file(B), b"{}").unwrap();
+    // A vault that reads but is invalid stays as it is and unusable; the
+    // others still purge.
+    let oversized = vec![b' '; MAX_FILE as usize + 1];
+    for invalid in [b"{}".as_slice(), &oversized] {
+        fs::write(f.root.owner_file(B), invalid).unwrap();
+        let manage = f.root.manage().unwrap();
+        manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
+        drop(manage);
+        assert_eq!(fs::read(f.root.owner_file(B)).unwrap(), invalid);
+        assert!(matches!(
+            f.vault.read(B, &ns("q"), PLUGIN, &api()),
+            Err(Error::Invalid(_))
+        ));
+        assert!(matches!(
+            f.vault.save(B, &ns("q"), PLUGIN, &api(), VALUE),
+            Err(Error::Invalid(_))
+        ));
+    }
+    // One that can't be read leaves the purge incomplete.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = f.root.owner_file(B);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+        let manage = f.root.manage().unwrap();
+        assert!(matches!(
+            manage.purge(&ns("p"), Some(PLUGIN), &[]),
+            Err(Error::Io(_))
+        ));
+        drop(manage);
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // Only Reset clears it, deleting its old key before a new save.
+    f.keys.put(B, &[0; KEY]);
+    f.vault.reset(B).unwrap();
+    assert!(!f.keys.has(B) && f.file(B).is_none());
+    f.vault.save(B, &ns("q"), PLUGIN, &api(), VALUE).unwrap();
     let manage = f.root.manage().unwrap();
-    assert!(matches!(
-        manage.purge(&ns("p"), Some(PLUGIN), &[]),
-        Err(Error::Invalid(_))
-    ));
-    assert_eq!(fs::read(f.root.owner_file(B)).unwrap(), b"{}");
-    assert!(manage.purge(&ns("q"), None, &[]).is_err());
+    manage.purge(&ns("q"), None, &[]).unwrap();
     drop(manage);
     assert_eq!(
         f.vault.read(A, &ns("p"), PLUGIN, &other),

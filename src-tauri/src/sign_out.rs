@@ -1016,10 +1016,15 @@ where
             return Err(refuse(NOT_PREPARED));
         }
     }
-    let owner = owner().map_err(|error| {
-        eprintln!("buzz: sign out refused: {error}");
-        refuse(UNKNOWN_OWNER)
-    })?;
+    // An erase removes every identity's credentials, so it needs no owner.
+    let owner = match owner() {
+        Ok(owner) => owner,
+        Err(_) if choices.wipe => None,
+        Err(error) => {
+            eprintln!("buzz: sign out refused: {error}");
+            return Err(refuse(UNKNOWN_OWNER));
+        }
+    };
     let intent = secret_vault::Intent::new(
         choices.wipe,
         choices.remove_agents,

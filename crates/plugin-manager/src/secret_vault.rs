@@ -22,13 +22,17 @@
 //! Reads never create a key. A saved row whose key is missing, denied, wrong or
 //! malformed is [`Error::Unreadable`], never absent; only an explicit Reset
 //! clears it. Before a first key is added, the owner's lock file and every
-//! folder above it are synced, so an erase can always find the key. Where a
-//! folder can't be synced, no key is created.
+//! folder above it are synced, so an erase can find the key.
 //!
-//! Durability: Unix syncs files and folders (`F_FULLFSYNC` on macOS). Windows
-//! flushes files; folder entries are flushed through a backup-semantics handle,
-//! and a failure there refuses first-key creation. A failure after a vault file
-//! is renamed into place is [`Error::Uncertain`], never retried automatically.
+//! Durability: Unix syncs files and folders (`F_FULLFSYNC` on macOS), so
+//! names survive a crash or power loss. Windows flushes file contents and
+//! replaces files atomically within a folder, but can't flush folder entries:
+//! after an OS crash or power loss, a newly registered owner, a sign-out
+//! intent, the finished-sign-out count, a published vault or a removal may
+//! not have reached disk. Restarts and ordinary failures see what the disk
+//! kept, so a key whose owner's lock file was lost can outlive an erase. A
+//! failure after a vault file is renamed into place is [`Error::Uncertain`],
+//! never retried automatically.
 use crate::secret_slots::SecretSlot;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzz_credential_store::Error as StoreError;
@@ -38,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
@@ -254,16 +258,30 @@ impl Root {
     fn owner_file(&self, viewer: &str) -> PathBuf {
         self.owners().join(format!("{viewer}.vault"))
     }
-    /// Create the build folder, refusing links in the folders Buzz owns.
+    /// Create `dir` one folder at a time below the OS account's home,
+    /// refusing a link or file in the folders Buzz owns before creating
+    /// anything inside it.
     fn ensure(&self, dir: &Path) -> Result<()> {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir).map_err(io)?;
-        for folder in dir.ancestors().take_while(|path| *path != self.base) {
-            let meta = fs::symlink_metadata(folder).map_err(io)?;
-            if !meta.is_dir() {
+        let rest = dir
+            .strip_prefix(&self.base)
+            .map_err(|_| Error::Unavailable)?;
+        // The OS account's home is the trusted boundary; only folders below it are checked.
+        fs::create_dir_all(&self.base).map_err(io)?;
+        let mut folder = self.base.clone();
+        for name in rest.components() {
+            folder.push(name);
+            if real_folder(&folder)? {
+                continue;
+            }
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+            match builder.create(&folder) {
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(io(error)),
+            }
+            if !real_folder(&folder)? {
                 return Err(Error::Invalid("a vault folder is a link or not a folder"));
             }
         }
@@ -389,15 +407,33 @@ impl Root {
     }
 
     fn read_owner(&self, viewer: &str) -> Result<Option<OwnerFile>> {
+        Ok(match self.read_payload(viewer)? {
+            None => None,
+            Some(payload) => Some(payload.map_err(Error::Invalid)?),
+        })
+    }
+
+    /// `viewer`'s vault, telling apart a file that was read but is positively
+    /// invalid (the inner error) from a failure to read it (the outer one).
+    fn read_payload(
+        &self,
+        viewer: &str,
+    ) -> Result<Option<std::result::Result<OwnerFile, &'static str>>> {
         let file = match open_nofollow(&self.owner_file(viewer), false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.map_err(io)?,
         };
-        let bytes = read_bounded(file, MAX_FILE).map_err(|_| Error::Invalid("vault size"))?;
-        let owner: OwnerFile =
-            serde_json::from_slice(&bytes).map_err(|_| Error::Invalid("vault format"))?;
-        owner.check(self.build, viewer)?;
-        Ok(Some(owner))
+        let bytes = match read_bounded(file, MAX_FILE) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => {
+                return Ok(Some(Err("vault size")))
+            }
+            Err(error) => return Err(io(error)),
+        };
+        let Ok(owner) = serde_json::from_slice::<OwnerFile>(&bytes) else {
+            return Ok(Some(Err("vault format")));
+        };
+        Ok(Some(owner.check(self.build, viewer).map(|()| owner)))
     }
 
     fn write_owner(&self, viewer: &str, owner: &OwnerFile) -> Result<()> {
@@ -424,9 +460,10 @@ impl Root {
         sync_existing(&self.owners())
     }
 
-    /// The owners directory, bounded and validated: each owner's lock, vault
-    /// and temporaries. Any other name or kind of file is an error, never skipped.
-    fn list(&self) -> Result<BTreeMap<String, Files>> {
+    /// The owners directory, bounded: each owner's lock, vault and
+    /// temporaries, or only `viewer`'s. Names Buzz doesn't use are skipped
+    /// unopened; a name it uses that isn't a regular file is an error.
+    fn list(&self, viewer: Option<&str>) -> Result<BTreeMap<String, Files>> {
         if !self.owners_found()? {
             return Ok(BTreeMap::new());
         }
@@ -440,15 +477,17 @@ impl Root {
                 return Err(Error::Invalid("too many vault files"));
             }
             let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let Some((owner, kind)) = name.to_str().and_then(parse_name) else {
+                continue;
+            };
+            if viewer.is_some_and(|viewer| viewer != owner) {
+                continue;
+            }
             if !entry.file_type().map_err(io)?.is_file() {
                 return Err(Error::Invalid("a vault entry is not a file"));
             }
-            let name = entry.file_name();
-            let (viewer, kind) = name
-                .to_str()
-                .and_then(parse_name)
-                .ok_or(Error::Invalid("unexpected vault file"))?;
-            let files = owners.entry(viewer.to_owned()).or_default();
+            let files = owners.entry(owner.to_owned()).or_default();
             match kind {
                 Kind::Lock => files.lock = true,
                 Kind::Vault => files.vault = true,
@@ -467,19 +506,14 @@ impl Root {
     fn owners_found(&self) -> Result<bool> {
         let owners = self.owners();
         for folder in owners.ancestors().take_while(|path| *path != self.base) {
-            match fs::symlink_metadata(folder) {
-                Err(error) if error.kind() == ErrorKind::NotFound => {}
-                Err(error) => return Err(io(error)),
-                Ok(meta) if meta.is_dir() => {}
-                Ok(_) => return Err(Error::Invalid("a vault folder is a link or not a folder")),
-            }
+            real_folder(folder)?;
         }
-        owners.try_exists().map_err(io)
+        real_folder(&owners)
     }
 
     fn temps(&self, viewer: &str) -> Result<Vec<PathBuf>> {
         Ok(self
-            .list()?
+            .list(Some(viewer))?
             .remove(viewer)
             .map(|files| files.temps)
             .unwrap_or_default())
@@ -620,7 +654,7 @@ impl Completion<'_> {
     /// past a failure and returns the first; some identities may be erased.
     pub fn remove_all(&self, keys: &dyn Keys) -> Result<()> {
         let mut outcome = Ok(());
-        for (viewer, files) in self.root.list()? {
+        for (viewer, files) in self.root.list(None)? {
             let result = self
                 .root
                 .retire(keys, &viewer, &files.temps)
@@ -646,12 +680,9 @@ impl Completion<'_> {
     pub fn advance_custody(&self) -> Result<()> {
         #[cfg(test)]
         tests::fault(tests::Point::Custody)?;
-        let mut file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.root.dir.join(CUSTODY))
-            .map_err(io)?;
-        file.write_all(b".")
+        let mut file = open_nofollow(&self.root.dir.join(CUSTODY), true).map_err(io)?;
+        file.seek(SeekFrom::End(0))
+            .and_then(|_| file.write_all(b"."))
             .and_then(|()| file.sync_all())
             .map_err(io)?;
         sync_dir(&self.root.dir).map_err(io)
@@ -680,7 +711,9 @@ impl Management<'_> {
     /// Remove `plugin`'s rows in `namespace` from every identity's vault,
     /// except those for a `(slot, policy hash)` in `keep`; all of the
     /// namespace's rows when `plugin` is `None`. Never reads a key. Other rows
-    /// stay byte-for-byte. Continues past a failure and returns the first.
+    /// stay byte-for-byte. A vault that is read but invalid stays untouched:
+    /// every credential operation but Reset already refuses it, so none of its
+    /// rows can be used again. Continues past a failure and returns the first.
     /// Succeeds only once the owners folder is synced, even when nothing was
     /// left to remove: an earlier, uncertain removal may not be on disk yet.
     pub fn purge(
@@ -690,7 +723,7 @@ impl Management<'_> {
         keep: &[(String, String)],
     ) -> Result<()> {
         let mut outcome = Ok(());
-        for (viewer, files) in self.root.list()? {
+        for (viewer, files) in self.root.list(None)? {
             if !files.vault {
                 continue;
             }
@@ -713,7 +746,7 @@ impl Management<'_> {
     ) -> Result<()> {
         let lock = self.root.lock_file(&self.root.owner_lock(viewer), true)?;
         let _owner = Lock::take(lock.expect("created"), true)?;
-        let Some(mut owner) = self.root.read_owner(viewer)? else {
+        let Some(Ok(mut owner)) = self.root.read_payload(viewer)? else {
             return Ok(());
         };
         let before = owner.entries.len();
@@ -961,13 +994,13 @@ impl OwnerFile {
         Ok(owner)
     }
     /// Shape only: this authenticates nothing.
-    fn check(&self, build: Build, viewer: &str) -> Result<()> {
+    fn check(&self, build: Build, viewer: &str) -> std::result::Result<(), &'static str> {
         let sealed = |nonce: &str, ciphertext: &str, sizes: std::ops::RangeInclusive<usize>| {
             decode(nonce).is_some_and(|nonce| nonce.len() == NONCE)
                 && decode(ciphertext).is_some_and(|text| sizes.contains(&text.len()))
         };
         if self.version != VERSION || self.build != build || self.owner != viewer {
-            return Err(Error::Invalid("vault owner"));
+            return Err("vault owner");
         }
         if self.vault_id.len() != 32
             || !self
@@ -980,10 +1013,10 @@ impl OwnerFile {
                 KEY_CHECK.len() + TAG..=KEY_CHECK.len() + TAG,
             )
         {
-            return Err(Error::Invalid("vault header"));
+            return Err("vault header");
         }
         if self.entries.len() > MAX_ENTRIES {
-            return Err(Error::Invalid("too many credentials"));
+            return Err("too many credentials");
         }
         let mut tuples = std::collections::BTreeSet::new();
         for entry in &self.entries {
@@ -994,7 +1027,7 @@ impl OwnerFile {
                 || !sealed(&entry.nonce, &entry.ciphertext, 1 + TAG..=MAX_VALUE + TAG)
                 || !tuples.insert((&entry.namespace, &entry.plugin, &entry.slot))
             {
-                return Err(Error::Invalid("vault entry"));
+                return Err("vault entry");
             }
         }
         Ok(())
@@ -1141,7 +1174,7 @@ fn read_bounded(file: File, limit: u64) -> std::io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     file.take(limit + 1).read_to_end(&mut bytes)?;
     if bytes.len() as u64 > limit {
-        return Err(std::io::Error::other("too large"));
+        return Err(ErrorKind::FileTooLarge.into());
     }
     Ok(bytes)
 }
@@ -1166,21 +1199,23 @@ fn publish(dir: &Path, name: &str, prefix: &str, bytes: &[u8]) -> Result<()> {
     sync_dir(dir).map_err(|_| Error::Uncertain)
 }
 
+/// Flush a folder's entries where the platform can; elsewhere only file
+/// contents are flushed (see the module's durability note).
 fn sync_dir(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     return File::open(path)?.sync_all();
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        OpenOptions::new()
-            .write(true)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-            .open(path)?
-            .sync_all()
+    #[cfg(not(unix))]
+    fs::symlink_metadata(path).map(drop)
+}
+
+/// Whether `path` is a real folder; absent is `false`, a link or file an error.
+fn real_folder(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(io(error)),
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(Error::Invalid("a vault folder is a link or not a folder")),
     }
-    #[cfg(not(any(unix, windows)))]
-    Err(std::io::Error::from(ErrorKind::Unsupported))
 }
 
 /// Sync a folder that may never have been created.
