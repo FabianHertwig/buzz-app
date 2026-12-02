@@ -1099,6 +1099,78 @@ fn a_shutdown_failure_keeps_the_intent_and_exits_natively() {
     assert!(intent(&paths).is_some());
 }
 
+/// An intent write that fails before or after its rename, with the real
+/// identity host. Its key is already in memory, so its OS store is never read.
+#[cfg(unix)]
+#[test]
+fn an_uncertain_intent_closes_signing_before_identity_runs_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let set = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    let (_dir, paths) = fixture();
+    let instance = boot(&paths, no_agents, |_| panic!("no sign-out")).unwrap();
+    let identity = crate::identity::IdentityHost::fixture();
+    let viewer = identity.current_viewer().unwrap().unwrap();
+    let admitted = || {
+        identity
+            .try_commit_managed_consent(&viewer, || Ok(()))
+            .is_ok()
+    };
+    let owner = || {
+        identity
+            .prepare_sign_out()
+            .map(|fence| (fence.owner().clone(), fence))
+    };
+    let vault = paths.vault().unwrap().folder().to_owned();
+    // Refused before the rename: nothing was recorded, so identity runs again.
+    set(&vault, 0o500);
+    let refused = run(attempt(
+        &instance,
+        &paths,
+        PLAIN,
+        owner,
+        || async { Ok(()) },
+        || panic!("nothing was committed"),
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+        || -> std::future::Ready<Result<(), Failure>> { panic!("no exit") },
+    ));
+    set(&vault, 0o700);
+    assert_eq!(refused, Err(refuse(NOT_PREPARED)));
+    assert_eq!(intent(&paths), None);
+    assert!(admitted());
+    // Renamed into place, then an unreadable ancestor can't be flushed: it may
+    // be recorded, so nothing is admitted until signing closes, and after.
+    let ancestor = vault.parent().unwrap().parent().unwrap();
+    set(ancestor, 0o100);
+    let (closes, exited) = (Cell::new(0), Cell::new(false));
+    let result = run(attempt(
+        &instance,
+        &paths,
+        PLAIN,
+        owner,
+        || async { Ok(()) },
+        || {
+            if closes.get() == 0 {
+                assert!(!admitted(), "admitted before signing closed");
+                assert!(identity.prepare_sign_out().is_err());
+            }
+            identity.close();
+            closes.set(closes.get() + 1);
+        },
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+        || {
+            exited.set(true);
+            async { Err(refuse("exited")) }
+        },
+    ));
+    set(ancestor, 0o700);
+    assert_eq!(result, Err(refuse("exited")));
+    assert!(exited.get() && closes.get() > 0);
+    assert!(intent(&paths).is_some());
+    assert!(!admitted() && identity.current_viewer().is_err());
+}
+
 #[test]
 fn a_pending_erase_waits_for_every_agent_supervisor_to_let_go() {
     let (_dir, paths) = fixture();
@@ -2572,22 +2644,20 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
 }
 
 #[test]
-fn an_unfound_credential_folder_stops_the_launch_after_its_local_steps() {
-    let (dir, mut paths, keys) = with_credentials();
+fn an_unfound_credential_folder_stops_the_launch_before_any_local_step() {
+    let (dir, paths, keys) = with_credentials();
     let found = paths.vault.clone();
     let before = vault_files(dir.path());
-    // An older Buzz's sign-out still finishes, but whether one is pending
-    // beside saved credentials is unknown, so the launch stops.
+    // An older Buzz's sign-out and a legacy move are both due, but whether a
+    // sign-out is pending beside saved credentials is unknown: neither runs.
     mark(&paths, false, false);
+    let mut paths = legacy(paths);
+    let local = data(dir.path());
     paths.vault = Err(secret_vault::Error::Unavailable);
-    let removed = Cell::new(0);
-    let unfound = boot(&paths, no_agents, |_| {
-        removed.set(removed.get() + 1);
-        Ok(())
-    });
+    let unfound = boot(&paths, no_agents, |_| panic!("the key stays"));
     assert_eq!(unfound.err(), Some(UNCHECKED.into()));
-    assert!(!paths.marker.exists());
-    assert_eq!((removed.get(), finished(&paths.finished).unwrap()), (1, 1));
+    assert_eq!(data(dir.path()), local);
+    assert_eq!(finished(&paths.finished).unwrap(), 0);
     // Nor can a sign-out begin without it.
     let refused = run(prepare(
         &paths,
@@ -2598,8 +2668,19 @@ fn an_unfound_credential_folder_stops_the_launch_after_its_local_steps() {
         || async { Ok(()) },
     ));
     assert_eq!(refused, Err(refuse(NOT_PREPARED)));
-    // A pending sign-out there is neither finished nor mistaken for none.
+    // Found again, the move and the older sign-out finish as before.
     paths.vault = found.clone();
+    let removed = Cell::new(0);
+    let instance = boot(&paths, no_agents, |_| {
+        removed.set(removed.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert!(paths.app_data.join("archive.sqlite3").exists());
+    assert!(!paths.marker.exists());
+    assert_eq!((removed.get(), finished(&paths.finished).unwrap()), (1, 1));
+    drop(instance);
+    // A pending sign-out there is neither finished nor mistaken for none.
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
     paths.vault = Err(secret_vault::Error::Unavailable);
     let unfound = boot(&paths, no_agents, |_| panic!("the key stays"));

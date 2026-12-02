@@ -272,21 +272,6 @@ struct Locks {
 fn shared(lifetime: &secret_vault::Lifetime) -> Result<(), ()> {
     lifetime.try_shared().then_some(()).ok_or(())
 }
-/// The lifetime fence at launch, absent where the vault's folder can't be
-/// found; then only the local locks are taken, and the launch stops after them.
-struct Fence<'a>(Option<&'a secret_vault::Lifetime>);
-#[allow(clippy::incompatible_msrv)]
-impl Fence<'_> {
-    fn shared(&self) -> Result<(), ()> {
-        self.0.map_or(Ok(()), shared)
-    }
-    fn exclusive(&self) -> bool {
-        self.0.is_some_and(secret_vault::Lifetime::try_exclusive)
-    }
-    fn unlock(&self) -> std::io::Result<()> {
-        self.0.map_or(Ok(()), secret_vault::Lifetime::unlock)
-    }
-}
 // `File` locking is Rust 1.89; credential-store and plugin-manager already need it.
 #[allow(clippy::incompatible_msrv)]
 impl Instance {
@@ -440,18 +425,15 @@ pub(crate) fn boot(
     mut remove_agent_keys: impl FnMut(&Path) -> Result<(), String>,
     mut remove_key: impl FnMut(&Paths) -> Result<(), String>,
 ) -> Result<Instance, String> {
+    // Where the vault's folder can't be found, a sign-out may be pending
+    // there, so nothing local is moved, finished or removed before it is known.
+    let vault = paths.vault().map_err(unchecked)?;
     data_folder(paths)?;
     let vault_failed = |error: secret_vault::Error| {
         eprintln!("buzz: plugin credential lock: {error}");
         FAILED.to_owned()
     };
-    // Where the vault's folder can't be found, a sign-out may still be pending
-    // there: the local steps below still run, then the launch stops.
-    let lifetime = match paths.vault() {
-        Ok(vault) => Some(vault.lifetime().map_err(vault_failed)?),
-        Err(_) => None,
-    };
-    let native = Fence(lifetime.as_ref());
+    let native = vault.lifetime().map_err(vault_failed)?;
     let key = open_lock(&paths.key_lock)?;
     let all = open_lock(&paths.lock)?;
     // Before anything here is moved, copied or read: the sign-out may be of
@@ -468,7 +450,7 @@ pub(crate) fn boot(
     // Shared first, then look: a sign-out that commits after this sees our locks.
     // Every time they are taken again, look again.
     loop {
-        if !wait_for(|| native.shared())
+        if !wait_for(|| shared(&native))
             || !wait_for(|| key.try_lock_shared())
             || !wait_for(|| all.try_lock_shared())
         {
@@ -491,7 +473,7 @@ pub(crate) fn boot(
         let mut stuck = None;
         let taken = wait_for(|| {
             busy = BUSY;
-            if central && !native.exclusive() {
+            if central && !native.try_exclusive() {
                 return Err(());
             }
             let let_go = |result: std::io::Result<()>| {
@@ -566,14 +548,6 @@ pub(crate) fn boot(
         handoff();
     }
     migrate_agents::migrate(paths, &all)?;
-    // Whether a sign-out is pending beside saved plugin credentials is
-    // unknown, so nothing may read the identity it may have signed out.
-    let (Ok(vault), Some(native)) = (paths.vault(), lifetime) else {
-        if let Err(error) = paths.vault() {
-            eprintln!("buzz: can't check for a pending sign-out: {error}");
-        }
-        return Err(UNCHECKED.into());
-    };
     Ok(Instance {
         marker: paths.marker.clone(),
         finished: paths.finished.clone(),
@@ -607,6 +581,10 @@ fn open_lock(path: &Path) -> Result<File, String> {
             FAILED.to_owned()
         })
 }
+fn unchecked(error: secret_vault::Error) -> String {
+    eprintln!("buzz: can't check for a pending sign-out: {error}");
+    UNCHECKED.to_owned()
+}
 fn failed(error: std::io::Error) -> String {
     eprintln!("buzz: instance lock: {error}");
     FAILED.to_owned()
@@ -618,7 +596,7 @@ fn failed(error: std::io::Error) -> String {
 #[allow(clippy::incompatible_msrv)] // `File` locking; see `Instance`.
 fn replay(
     paths: &Paths,
-    native: &Fence,
+    native: &secret_vault::Lifetime,
     remove_agent_keys: &mut impl FnMut(&Path) -> Result<(), String>,
     remove_key: &mut impl FnMut(&Paths) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -628,7 +606,7 @@ fn replay(
         let all = open_lock(&recorded.lock)?;
         let mut stuck = None;
         let taken = wait_for(|| {
-            if !native.exclusive() {
+            if !native.try_exclusive() {
                 return Err(());
             }
             let released = if key.try_lock().is_err() {
@@ -710,13 +688,10 @@ fn recorded_owed(paths: &Paths) -> Result<Option<(secret_vault::Intent, Paths)>,
     Ok(Some((intent, recorded)))
 }
 
-/// The intent pending beside saved plugin credentials. Unknown where their
-/// folder can't be found: the launch stops once the local steps are done.
+/// The intent pending beside saved plugin credentials. Unknown, never absent,
+/// where their folder can't be found.
 fn pending_intent(paths: &Paths) -> Result<Option<secret_vault::Intent>, String> {
-    let Ok(vault) = paths.vault() else {
-        return Ok(None);
-    };
-    match vault.pending() {
+    match paths.vault().map_err(unchecked)?.pending() {
         Ok(None) => Ok(None),
         Ok(Some(Some(intent))) => Ok(Some(intent)),
         Ok(Some(None)) => {
@@ -1193,10 +1168,18 @@ where
     // outlives the intent, even past a crash.
     revoke().await?;
     let committed = paths.vault().and_then(|vault| vault.commit_intent(&intent));
-    committed.map_err(|error| {
+    if let Err(error) = committed {
         eprintln!("buzz: could not record sign-out: {error}");
-        refuse(NOT_PREPARED)
-    })?;
+        // Withdrawn only once the intent is known absent. Otherwise it may be
+        // recorded, so signing closes while `_fence` still holds identity off.
+        return match paths.vault().and_then(|vault| vault.pending()) {
+            Ok(None) => Err(refuse(NOT_PREPARED)),
+            _ => {
+                close();
+                Err(fenced())
+            }
+        };
+    }
     // Committed: the key is removed at the next launch, so it signs or pairs nothing more.
     close();
     shutdown().await.map_err(|error| {
