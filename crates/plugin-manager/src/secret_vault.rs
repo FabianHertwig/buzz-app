@@ -41,6 +41,7 @@ use buzz_credential_store::Error as StoreError;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
@@ -50,6 +51,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
+/// Sign-out records name the cleanup they owe (2); older ones only hash it (1).
+const INTENT_VERSION: u32 = 2;
+const MAX_INTENT: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 256;
 const MAX_FILE: u64 = 1 << 20;
 const MAX_OWNERS: usize = 1024;
@@ -251,6 +255,9 @@ impl Root {
     pub fn build(&self) -> Build {
         self.build
     }
+    pub fn folder(&self) -> &Path {
+        &self.dir
+    }
     fn owners(&self) -> PathBuf {
         self.dir.join("owners")
     }
@@ -289,9 +296,11 @@ impl Root {
         }
         Ok(())
     }
+    /// A lock file, opened writable since some platforms lock exclusively
+    /// only through a writable handle; created only when `create`.
     fn lock_file(&self, path: &Path, create: bool) -> Result<Option<File>> {
         self.ensure(path.parent().ok_or(Error::Unavailable)?)?;
-        match open_nofollow(path, create) {
+        match open_nofollow(path, create, true) {
             Ok(file) => Ok(Some(file)),
             Err(error) if !create && error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io(error)),
@@ -332,18 +341,26 @@ impl Root {
         }
     }
 
-    /// The pending sign-out, if any; malformed is `Some(None)`, never absence.
+    /// The pending sign-out, if any. Malformed, oversized, or writable by
+    /// another account is `Some(None)`, never absence; failing to read it is
+    /// an error.
     pub fn pending(&self) -> Result<Option<Option<Intent>>> {
         let path = self.dir.join(INTENT);
-        let file = match open_nofollow(&path, false) {
+        let file = match open_nofollow(&path, false, false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.map_err(io)?,
         };
+        let private = private(&file.metadata().map_err(io)?)
+            && private(&fs::symlink_metadata(&self.dir).map_err(io)?);
+        let bytes = match read_bounded(file, MAX_INTENT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(Some(None)),
+            Err(error) => return Err(io(error)),
+        };
         Ok(Some(
-            read_bounded(file, 64 * 1024)
+            serde_json::from_slice::<Intent>(&bytes)
                 .ok()
-                .and_then(|bytes| serde_json::from_slice::<Intent>(&bytes).ok())
-                .filter(Intent::valid),
+                .filter(|intent| private && intent.valid()),
         ))
     }
 
@@ -352,8 +369,11 @@ impl Root {
         if !intent.valid() {
             return Err(Error::Invalid("sign-out"));
         }
-        self.ensure(&self.dir)?;
         let bytes = serde_json::to_vec(intent).map_err(|e| Error::Io(e.to_string()))?;
+        if bytes.len() as u64 > MAX_INTENT {
+            return Err(Error::Invalid("sign-out size"));
+        }
+        self.ensure(&self.dir)?;
         publish(&self.dir, INTENT, ".", &bytes)?;
         self.sync_ancestors(&self.dir)
     }
@@ -421,7 +441,7 @@ impl Root {
         &self,
         viewer: &str,
     ) -> Result<Option<std::result::Result<OwnerFile, &'static str>>> {
-        let file = match open_nofollow(&self.owner_file(viewer), false) {
+        let file = match open_nofollow(&self.owner_file(viewer), false, false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.map_err(io)?,
         };
@@ -571,6 +591,11 @@ fn parse_name(name: &str) -> Option<(&str, Kind)> {
     }
 }
 
+/// Credentials are 1–512 visible ASCII bytes.
+pub fn valid_value(value: &[u8]) -> bool {
+    (1..=MAX_VALUE).contains(&value.len()) && value.iter().all(u8::is_ascii_graphic)
+}
+
 pub fn valid_viewer(viewer: &str) -> bool {
     viewer.len() == 64
         && viewer
@@ -603,10 +628,16 @@ pub struct Intent {
     pub remove_agents: bool,
     /// The signed-in identity when sign-out began, or none if there was none.
     pub owner: Option<String>,
-    /// Where it began: only a launch with the same app identifier and storage
-    /// folders finishes it.
+    /// The app identifier it began under.
     pub identifier: String,
-    pub context: String,
+    /// Version 1 only: a hash of where it began, so only a launch with the
+    /// same app identifier and storage folders can finish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+    /// Version 2 only: the cleanup it owes, recorded and interpreted by the
+    /// native app, so any compatible launch can finish it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup: Option<Cleanup>,
 }
 impl Intent {
     pub fn new(
@@ -614,24 +645,51 @@ impl Intent {
         remove_agents: bool,
         owner: Option<String>,
         identifier: String,
-        context: String,
+        cleanup: Cleanup,
     ) -> Self {
         Self {
-            version: VERSION,
+            version: INTENT_VERSION,
             wipe,
             remove_agents,
             owner,
             identifier,
-            context,
+            context: None,
+            cleanup: Some(cleanup),
         }
     }
     fn valid(&self) -> bool {
-        self.version == VERSION
+        let format = match self.version {
+            1 => self.cleanup.is_none() && self.context.as_deref().is_some_and(valid_hash),
+            INTENT_VERSION => self.context.is_none() && self.cleanup.is_some(),
+            _ => false,
+        };
+        format
             && self.owner.as_deref().is_none_or(valid_viewer)
             && (1..=255).contains(&self.identifier.len())
-            && valid_hash(&self.context)
     }
 }
+
+/// A sign-out's cleanup, kept as the exact JSON the native app wrote. This
+/// crate bounds it with the record; only the native app gives it meaning.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(transparent)]
+pub struct Cleanup(Box<RawValue>);
+impl Cleanup {
+    pub fn new(value: &impl Serialize) -> Result<Self> {
+        serde_json::value::to_raw_value(value)
+            .map(Self)
+            .map_err(|e| Error::Io(e.to_string()))
+    }
+    pub fn json(&self) -> &str {
+        self.0.get()
+    }
+}
+impl PartialEq for Cleanup {
+    fn eq(&self, other: &Self) -> bool {
+        self.json() == other.json()
+    }
+}
+impl Eq for Cleanup {}
 
 /// Exclusive ownership for finishing a sign-out.
 pub struct Completion<'a> {
@@ -682,7 +740,7 @@ impl Completion<'_> {
     pub fn advance_custody(&self) -> Result<()> {
         #[cfg(test)]
         tests::fault(tests::Point::Custody)?;
-        let mut file = open_nofollow(&self.root.dir.join(CUSTODY), true).map_err(io)?;
+        let mut file = open_nofollow(&self.root.dir.join(CUSTODY), true, true).map_err(io)?;
         file.seek(SeekFrom::End(0))
             .and_then(|_| file.write_all(b"."))
             .and_then(|()| file.sync_all())
@@ -861,10 +919,13 @@ impl Vault {
         slot: &SecretSlot,
         value: &[u8],
     ) -> Result<()> {
-        if value.is_empty() || value.len() > MAX_VALUE || !value.iter().all(u8::is_ascii_graphic) {
+        if !valid_value(value) {
             return Err(Error::Value);
         }
         crate::valid_id(plugin).map_err(|_| Error::Invalid("plugin"))?;
+        // Checked before any effect: a saved bad ID would make every read of
+        // this identity's file refuse its other credentials too.
+        crate::valid_id(&slot.id).map_err(|_| Error::Invalid("slot"))?;
         if !valid_hash(namespace) {
             return Err(Error::Invalid("namespace"));
         }
@@ -907,7 +968,13 @@ impl Vault {
     fn first_key(&self, viewer: &str, lock: &File) -> Result<Kek> {
         // Only confirmed absence may create; anything else is never absence.
         match self.keys.read(&account(viewer)) {
-            Ok(bytes) => return Kek::decode(&bytes),
+            // Registered before its first vault too: the owners folder may
+            // have been recreated since the key was added.
+            Ok(bytes) => {
+                let kek = Kek::decode(&bytes)?;
+                self.root.register(lock)?;
+                return Ok(kek);
+            }
             Err(StoreError::Absent) => {}
             Err(StoreError::Corrupt) => return Err(Error::Unreadable),
             Err(error) => return Err(Error::Store(error)),
@@ -1150,11 +1217,11 @@ fn try_lock(file: &File, exclusive: bool) -> Result<()> {
     })
 }
 
-fn open_nofollow(path: &Path, create: bool) -> std::io::Result<File> {
+fn open_nofollow(path: &Path, create: bool, write: bool) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
-    options.read(true);
+    options.read(true).write(write || create);
     if create {
-        options.write(true).create(true).truncate(false);
+        options.create(true).truncate(false);
     }
     #[cfg(unix)]
     {
@@ -1208,6 +1275,19 @@ fn sync_dir(path: &Path) -> std::io::Result<()> {
     return File::open(path)?.sync_all();
     #[cfg(not(unix))]
     fs::symlink_metadata(path).map(drop)
+}
+
+/// Whether only this OS account can replace or write what `meta` describes.
+#[cfg(unix)]
+fn private(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: geteuid takes nothing and cannot fail.
+    meta.uid() == unsafe { libc::geteuid() } && meta.mode() & 0o022 == 0
+}
+/// Elsewhere the folder's inherited access from the OS account's home applies.
+#[cfg(not(unix))]
+fn private(_meta: &fs::Metadata) -> bool {
+    true
 }
 
 /// Whether `path` is a real folder; absent is `false`, a link or file an error.

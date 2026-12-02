@@ -376,11 +376,14 @@ struct Identity {
     /// import that follows a link saves that same key without a second read
     /// (and a second OS prompt).
     legacy: Option<Key>,
+    /// A sign-out is being prepared for the identity signed in now: nothing
+    /// changes or uses it until that sign-out closes signing or withdraws.
+    preparing: bool,
 }
 impl Identity {
     fn restore(&mut self) -> Result<Option<String>> {
         if matches!(self.state, State::Closed) {
-            return Err("Buzz is signing out".into());
+            return Err(SIGNING_OUT.into());
         }
         if matches!(self.state, State::Unread) {
             self.state = match self.store.read()? {
@@ -1118,6 +1121,7 @@ impl IdentityHost {
             state,
             store: Box::new(OsStore),
             legacy: None,
+            preparing: false,
         })
     }
 
@@ -1163,6 +1167,9 @@ impl IdentityHost {
             .0
             .try_lock()
             .map_err(|_| "Managed save identity is busy")?;
+        if identity.preparing {
+            return Err(SIGNING_OUT.into());
+        }
         match &identity.state {
             State::Ready(key) if key.viewer()? == expected => commit(),
             _ => Err("Managed save identity is unavailable or changed".into()),
@@ -1633,6 +1640,28 @@ impl IdentityHost {
         identity.close();
         self.publish(&identity);
     }
+    /// Who signs out: `current_viewer`, read holding the signing state, which
+    /// then refuses every identity operation until the returned fence drops,
+    /// so no other identity is signed in by the time the sign-out commits.
+    /// Never waits: an operation in progress, which may be waiting on an OS
+    /// prompt, refuses instead. Dropping the fence never reopens an identity
+    /// `close` closed.
+    pub(crate) fn prepare_sign_out(&self) -> Result<SignOutFence> {
+        let mut identity = self
+            .0
+            .try_lock()
+            .map_err(|_| "Identity is busy; try again in a moment")?;
+        if identity.preparing {
+            return Err(SIGNING_OUT.into());
+        }
+        // Published holding the state, so it is the state's now.
+        let owner = self.current_viewer()?;
+        identity.preparing = true;
+        Ok(SignOutFence {
+            host: self.clone(),
+            owner,
+        })
+    }
     /// Who is signed in now, without reading secure storage or waiting for
     /// an identity operation: `None` only when storage already confirmed no
     /// key. Unread, closed or poisoned is unknown, an error.
@@ -1645,12 +1674,36 @@ impl IdentityHost {
         }
     }
 }
+const SIGNING_OUT: &str = "Buzz is signing out";
+
+/// Holds off identity changes while a sign-out of `owner` is prepared.
+pub(crate) struct SignOutFence {
+    host: IdentityHost,
+    owner: Option<String>,
+}
+impl SignOutFence {
+    pub(crate) fn owner(&self) -> &Option<String> {
+        &self.owner
+    }
+}
+impl Drop for SignOutFence {
+    fn drop(&mut self) {
+        // Brief: every operation that takes this lock refuses while fenced.
+        self.host
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preparing = false;
+    }
+}
+
 impl Default for IdentityHost {
     fn default() -> Self {
         Self::new(Identity {
             state: State::Unread,
             store: Box::new(OsStore),
             legacy: None,
+            preparing: false,
         })
     }
 }
@@ -1663,6 +1716,9 @@ async fn with_identity<T: Send + 'static>(
             .0
             .lock()
             .map_err(|_| "Identity is unavailable; restart the app")?;
+        if identity.preparing {
+            return Err(SIGNING_OUT.into());
+        }
         // Published on every exit: an action can change the state, then fail.
         let result = action(&mut identity);
         host.publish(&identity);

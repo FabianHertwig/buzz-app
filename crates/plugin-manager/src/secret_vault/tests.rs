@@ -385,6 +385,17 @@ fn a_first_save_that_stops_after_adding_its_key_is_still_erased() {
     let key = f.keys.items.lock().unwrap()[&account(A)].clone();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     assert_eq!(f.keys.items.lock().unwrap()[&account(A)], key);
+    // A key adopted after its owners folder was recreated is registered
+    // again before its vault is published.
+    fs::remove_dir_all(f.root.owners()).unwrap();
+    inject(Point::Register);
+    assert!(matches!(
+        f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(f.root.read_owner(A).unwrap().map(|_| ()), None);
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert_eq!(f.keys.items.lock().unwrap()[&account(A)], key);
     // Stopping again: the stable owner name lets an erase find the key.
     fs::remove_file(f.root.owner_file(A)).unwrap();
     f.root
@@ -481,17 +492,15 @@ fn a_running_save_holds_its_locks_until_it_returns() {
     );
 }
 
+fn intent() -> Intent {
+    let cleanup = Cleanup::new(&serde_json::json!({ "policy": 1 })).unwrap();
+    Intent::new(false, false, Some(A.into()), "app".into(), cleanup)
+}
+
 #[test]
 fn a_signed_out_or_signing_out_process_creates_nothing() {
     let f = fixture();
-    let intent = Intent {
-        version: VERSION,
-        wipe: false,
-        remove_agents: false,
-        owner: Some(A.into()),
-        identifier: "app".into(),
-        context: ns("context"),
-    };
+    let intent = intent();
     let held = f.root.hold().unwrap();
     held.unlock().unwrap();
     assert!(held.try_exclusive());
@@ -519,23 +528,62 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
     );
     assert!(!f.keys.has(A));
     f.reopen().save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    // A malformed record is pending too, never absence.
-    fs::write(f.root.dir.join(INTENT), b"{").unwrap();
+    // A malformed, oversized or unknown record is pending too, never absence.
+    let record = f.root.dir.join(INTENT);
+    let v1 = format!(
+        r#"{{"version":1,"wipe":false,"removeAgents":false,"owner":null,"identifier":"app","context":"{}"}}"#,
+        ns("context")
+    );
+    fs::write(&record, &v1).unwrap();
+    assert!(matches!(f.root.pending().unwrap(), Some(Some(old)) if old.context.is_some()));
+    let duplicated = v1.replace(r#""wipe":false"#, r#""wipe":false,"wipe":true"#);
+    let unknown = v1.replace(r#""version":1"#, r#""version":3"#);
+    let both = v1.replace(r#""identifier""#, r#""cleanup":{},"identifier""#);
+    let oversized = vec![b' '; MAX_INTENT as usize + 1];
+    for bad in [
+        b"{".to_vec(),
+        duplicated.into(),
+        unknown.into(),
+        both.into(),
+        oversized,
+    ] {
+        fs::write(&record, &bad).unwrap();
+        assert_eq!(f.root.pending().unwrap(), Some(None));
+        assert_eq!(
+            f.vault.read(A, &ns("p"), PLUGIN, &api()),
+            Err(Error::SigningOut)
+        );
+    }
+    // Failing to read it is neither absence nor a malformed record.
+    fs::remove_file(&record).unwrap();
+    fs::create_dir(&record).unwrap();
+    assert!(matches!(f.root.pending(), Err(Error::Io(_))));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_sign_out_record_another_account_could_write_is_pending_but_never_trusted() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let held = f.root.hold().unwrap();
+    held.unlock().unwrap();
+    f.root.commit_intent(&intent()).unwrap();
+    held.unlock().unwrap();
+    let record = f.root.dir.join(INTENT);
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o622)).unwrap();
     assert_eq!(f.root.pending().unwrap(), Some(None));
+    fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&f.root.dir, fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(f.root.pending().unwrap(), Some(None));
+    fs::set_permissions(&f.root.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(f.root.pending().unwrap(), Some(Some(intent())));
 }
 
 #[test]
 fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
     let f = fixture();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    let intent = Intent {
-        version: VERSION,
-        wipe: false,
-        remove_agents: false,
-        owner: Some(A.into()),
-        identifier: "app".into(),
-        context: ns("context"),
-    };
+    let intent = intent();
     f.root.commit_intent(&intent).unwrap();
     let finish = |fault: Option<Point>| -> Result<()> {
         if let Some(point) = fault {
@@ -661,6 +709,28 @@ fn unrelated_files_and_another_identitys_invalid_vault_never_block_an_identity()
         .unwrap();
     assert!(!f.keys.has(A) && f.keys.has(c));
     assert_eq!(fs::read(f.root.owner_file(c)).unwrap(), b"{}");
+    // An invalid slot ID is refused before anything changes, so the
+    // identity's other credentials stay readable.
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    let before = f.file(A);
+    assert_eq!(
+        f.vault.save(
+            A,
+            &ns("p"),
+            PLUGIN,
+            &slot("Not An ID", "https://x.example"),
+            VALUE
+        ),
+        Err(Error::Invalid("slot"))
+    );
+    assert_eq!(f.file(A), before);
+    assert_eq!(*f.vault.read(A, &ns("p"), PLUGIN, &api()).unwrap(), VALUE);
+    let d = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+    assert!(f
+        .vault
+        .save(d, &ns("p"), PLUGIN, &slot("", "https://x.example"), VALUE)
+        .is_err());
+    assert!(!f.keys.has(d) && !f.root.owner_lock(d).exists());
     // A recognized temporary of the identity itself must still be a file.
     fs::create_dir(f.root.owners().join(format!("{A}.vault.abc.tmp"))).unwrap();
     assert!(matches!(f.vault.reset(A), Err(Error::Invalid(_))));

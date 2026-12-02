@@ -84,6 +84,7 @@ fn identity(store: &Arc<Memory>) -> Identity {
         state: State::Unread,
         store: Box::new(store.clone()),
         legacy: None,
+        preparing: false,
     }
 }
 fn fixture() -> Key {
@@ -1027,4 +1028,37 @@ async fn the_current_viewer_is_known_without_reading_storage() {
     assert!(ready.current_viewer().is_err());
     assert!(ready.saved_viewer().await.is_err());
     assert!(ready.current_viewer().is_err());
+}
+
+#[tokio::test]
+async fn a_sign_out_fence_holds_off_identity_changes_and_never_reopens_a_closed_one() {
+    let store = Arc::new(Memory::default());
+    let host = IdentityHost::new(identity(&store));
+    assert_eq!(host.saved_viewer().await.unwrap(), None);
+    let create = || with_identity(host.clone(), |identity| identity.save(None));
+    // An operation in progress may be waiting on an OS prompt: refuse, don't wait.
+    let busy = host.0.lock().unwrap();
+    assert!(host.prepare_sign_out().is_err());
+    drop(busy);
+    // Fenced, no identity can appear under the owner the sign-out records.
+    let fence = host.prepare_sign_out().unwrap();
+    assert_eq!(*fence.owner(), None);
+    assert!(create().await.is_err());
+    assert!(store.saved.lock().unwrap().is_none());
+    assert!(host.prepare_sign_out().is_err());
+    // A withdrawn sign-out lets identity changes run again.
+    drop(fence);
+    let created = create().await.unwrap();
+    let fence = host.prepare_sign_out().unwrap();
+    assert_eq!(*fence.owner(), Some(created.clone()));
+    assert!(host
+        .try_commit_managed_consent::<()>(&created, || panic!("fenced identity committed"))
+        .is_err());
+    assert!(host.viewer().await.is_err());
+    // Committed: signing closes, and dropping the fence keeps it closed.
+    host.close();
+    drop(fence);
+    assert!(host.viewer().await.is_err());
+    assert!(host.current_viewer().is_err());
+    assert!(host.prepare_sign_out().is_err());
 }

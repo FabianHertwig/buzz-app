@@ -34,6 +34,8 @@ const INCOMPATIBLE: &str =
     "A different sign-out from another version of Buzz is also pending; nothing was removed.";
 const UNCHECKED: &str =
     "Buzz couldn't check whether a sign-out is still pending. Open Buzz again to retry.";
+const UNREADABLE: &str =
+    "Buzz couldn't read a pending sign-out, so it can't start safely. Nothing was removed.";
 const NOT_PREPARED: &str = "Couldn't prepare sign out; nothing was removed. Try again.";
 const FENCED: &str = "Buzz had to quit to sign out safely. Open Buzz again to continue.";
 const AGENT_STOPPING: &str =
@@ -42,6 +44,7 @@ const ALREADY: &str = "Buzz is already signing out.";
 const LINKED: &str = "Erasing is unavailable because a Buzz storage folder is a link or couldn't be checked; nothing was removed";
 const DEV_WIPE: &str = "Erasing is unavailable in development builds because they share agent keys with the installed Buzz";
 pub(crate) mod legacy_identifier;
+mod recorded;
 // TEMPORARY agents rename: remove after 2026-10-18; see the migration module.
 pub(crate) mod migrate_agents;
 /// App data folder holding the current Agents identities.
@@ -110,11 +113,20 @@ pub(crate) struct Paths {
     /// Where a first development launch copies the installed app's folders, app data last.
     seeds: Vec<PathBuf>,
     identifier: String,
+    /// The human key store this storage signs out of.
+    service: String,
+    /// The paired-tools approval's account, named for the app data path.
+    pub(crate) pairing: String,
+    /// Federated sessions' index, beside app data.
+    pub(crate) federated: PathBuf,
     /// Saved plugin credentials, shared by every copy of this build for the OS
     /// account, or why their folder can't be found. Unavailable is never
     /// absence: a sign-out may be pending there.
     vault: Result<secret_vault::Root, secret_vault::Error>,
     vault_keys: Arc<dyn secret_vault::Keys>,
+    /// The installed build's saved plugin credentials: a development build's
+    /// first launch copies nothing while a sign-out is pending there.
+    release: Result<secret_vault::Root, secret_vault::Error>,
 }
 /// One marker per key store, so a debug launch never acts on a release sign-out.
 fn marker_name(identifier: &str, service: &str) -> String {
@@ -151,6 +163,8 @@ impl Paths {
             lock: data.join(LOCK),
             key_lock: data.join(key_lock_name(buzz_credential_store::HUMAN_STORE)),
             ownership: data.join(AGENT_OWNERSHIP),
+            pairing: crate::host_mcp::pairing::account_id(&app_data),
+            federated: crate::federated_identity::store::root_in(&data),
             app_data,
             backups: crate::nsec_backup_choice::root()?,
             others,
@@ -158,8 +172,10 @@ impl Paths {
             moves: legacy_identifier::moves(identifier)?,
             seeds: legacy_identifier::seeds(identifier)?,
             identifier: identifier.to_owned(),
+            service: buzz_credential_store::HUMAN_STORE.to_owned(),
             vault: secret_vault::Root::os(secret_vault::Build::current()),
             vault_keys: Arc::new(secret_vault::OsKeys(secret_vault::Build::current())),
+            release: secret_vault::Root::os(secret_vault::Build::Release),
         })
     }
     fn vault(&self) -> Result<&secret_vault::Root, secret_vault::Error> {
@@ -417,29 +433,14 @@ pub(crate) fn remove_local_agents(
 /// Run at launch, before anything else. Returns this instance's lock, or the
 /// message to show before exiting.
 #[allow(clippy::incompatible_msrv)] // `File` locking; see `Instance`.
+/// `remove_key` gets the storage being signed out of, which may be a recorded
+/// launch's rather than this one's.
 pub(crate) fn boot(
     paths: &Paths,
     mut remove_agent_keys: impl FnMut(&Path) -> Result<(), String>,
-    mut remove_key: impl FnMut() -> Result<(), String>,
+    mut remove_key: impl FnMut(&Paths) -> Result<(), String>,
 ) -> Result<Instance, String> {
-    let open = |path: &Path| {
-        OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(|error| {
-                eprintln!("buzz: could not open instance lock: {error}");
-                FAILED.to_owned()
-            })
-    };
-    // A first launch may find no user-data folder yet; the locks live in it.
-    if let Some(data) = paths.lock.parent() {
-        fs::create_dir_all(data).map_err(|error| {
-            eprintln!("buzz: could not create user data folder: {error}");
-            FAILED.to_owned()
-        })?;
-    }
+    data_folder(paths)?;
     let vault_failed = |error: secret_vault::Error| {
         eprintln!("buzz: plugin credential lock: {error}");
         FAILED.to_owned()
@@ -451,14 +452,19 @@ pub(crate) fn boot(
         Err(_) => None,
     };
     let native = Fence(lifetime.as_ref());
-    let key = open(&paths.key_lock)?;
-    let all = open(&paths.lock)?;
-    let failed = |error: std::io::Error| {
-        eprintln!("buzz: instance lock: {error}");
-        FAILED.to_owned()
-    };
+    let key = open_lock(&paths.key_lock)?;
+    let all = open_lock(&paths.lock)?;
+    // Before anything here is moved, copied or read: the sign-out may be of
+    // this storage, or of storage this launch no longer uses.
+    replay(paths, &native, &mut remove_agent_keys, &mut remove_key)?;
     // Before looking for a marker: a pending sign-out may be the legacy one.
-    legacy_identifier::migrate(&paths.moves, &paths.seeds, &all, &paths.ownership)?;
+    legacy_identifier::migrate(
+        &paths.moves,
+        &paths.seeds,
+        &paths.release,
+        &all,
+        &paths.ownership,
+    )?;
     // Shared first, then look: a sign-out that commits after this sees our locks.
     // Every time they are taken again, look again.
     loop {
@@ -580,35 +586,176 @@ pub(crate) fn boot(
     })
 }
 
+/// A first launch may find no user-data folder yet; the locks live in it.
+fn data_folder(paths: &Paths) -> Result<(), String> {
+    match paths.lock.parent() {
+        Some(data) => fs::create_dir_all(data).map_err(|error| {
+            eprintln!("buzz: could not create user data folder: {error}");
+            FAILED.to_owned()
+        }),
+        None => Ok(()),
+    }
+}
+fn open_lock(path: &Path) -> Result<File, String> {
+    OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|error| {
+            eprintln!("buzz: could not open instance lock: {error}");
+            FAILED.to_owned()
+        })
+}
+fn failed(error: std::io::Error) -> String {
+    eprintln!("buzz: instance lock: {error}");
+    FAILED.to_owned()
+}
+
+/// Finish each sign-out recorded with its cleanup, wherever its launch kept
+/// its storage, holding the fence and that storage's locks alone as its own
+/// launch would have: the key lock, and the all-Buzz lock for an erase.
+#[allow(clippy::incompatible_msrv)] // `File` locking; see `Instance`.
+fn replay(
+    paths: &Paths,
+    native: &Fence,
+    remove_agent_keys: &mut impl FnMut(&Path) -> Result<(), String>,
+    remove_key: &mut impl FnMut(&Paths) -> Result<(), String>,
+) -> Result<(), String> {
+    while let Some((owed, recorded)) = recorded_owed(paths)? {
+        data_folder(&recorded)?;
+        let key = open_lock(&recorded.key_lock)?;
+        let all = open_lock(&recorded.lock)?;
+        let mut stuck = None;
+        let taken = wait_for(|| {
+            if !native.exclusive() {
+                return Err(());
+            }
+            let released = if key.try_lock().is_err() {
+                native.unlock()
+            } else if owed.wipe && all.try_lock().is_err() {
+                key.unlock().and_then(|()| native.unlock())
+            } else {
+                return Ok(());
+            };
+            // Never wait holding a lock alone (see `boot`).
+            match released {
+                Ok(()) => Err(()),
+                Err(error) => {
+                    stuck = Some(error);
+                    Ok(())
+                }
+            }
+        });
+        if let Some(error) = stuck {
+            return Err(failed(error));
+        }
+        if !taken {
+            return Err(if owed.wipe { BUSY_ALL } else { BUSY }.into());
+        }
+        // Read again holding them: another launch may have finished it since.
+        let done = match recorded_owed(paths) {
+            Ok(Some((now, _))) if now == owed => {
+                complete_recorded(&recorded, &owed, &mut *remove_agent_keys, &mut *remove_key)
+            }
+            other => other.map(drop),
+        };
+        let released = if owed.wipe { all.unlock() } else { Ok(()) }
+            .and_then(|()| key.unlock())
+            .and_then(|()| native.unlock());
+        done?;
+        released.map_err(failed)?;
+        handoff();
+    }
+    Ok(())
+}
+
+fn complete_recorded(
+    recorded: &Paths,
+    owed: &secret_vault::Intent,
+    remove_agent_keys: impl FnOnce(&Path) -> Result<(), String>,
+    remove_key: impl FnOnce(&Paths) -> Result<(), String>,
+) -> Result<(), String> {
+    // A marker an older Buzz left there for another sign-out.
+    if pending(&recorded.marker)?.is_some_and(|choices| choices != intended(owed)) {
+        return Err(INCOMPATIBLE.into());
+    }
+    if owed.wipe {
+        agents_stopped(&recorded.ownership)?;
+    }
+    complete(recorded, owed, remove_agent_keys, remove_key).map_err(|error| {
+        eprintln!("buzz: sign out did not finish: {error}");
+        FAILED.to_owned()
+    })
+}
+
+/// The pending sign-out recorded with its cleanup, and the storage it names.
+/// Unreadable, untrusted, or naming storage policy 1 can't check stops the
+/// launch and removes nothing. One recorded with only a context, by an older
+/// Buzz, is left to `owed_here`.
+fn recorded_owed(paths: &Paths) -> Result<Option<(secret_vault::Intent, Paths)>, String> {
+    let Some(intent) = pending_intent(paths)? else {
+        return Ok(None);
+    };
+    let Some(cleanup) = &intent.cleanup else {
+        return Ok(None);
+    };
+    let recorded = serde_json::from_str(cleanup.json())
+        .map_err(|_| "malformed sign-out cleanup")
+        .and_then(|cleanup| paths.recorded(&intent.identifier, &cleanup))
+        .map_err(|error| {
+            eprintln!("buzz: pending sign-out refused: {error}");
+            UNREADABLE.to_owned()
+        })?;
+    Ok(Some((intent, recorded)))
+}
+
+/// The intent pending beside saved plugin credentials. Unknown where their
+/// folder can't be found: the launch stops once the local steps are done.
+fn pending_intent(paths: &Paths) -> Result<Option<secret_vault::Intent>, String> {
+    let Ok(vault) = paths.vault() else {
+        return Ok(None);
+    };
+    match vault.pending() {
+        Ok(None) => Ok(None),
+        Ok(Some(Some(intent))) => Ok(Some(intent)),
+        Ok(Some(None)) => {
+            eprintln!("buzz: a pending sign-out is unreadable or untrusted");
+            Err(UNREADABLE.into())
+        }
+        Err(error) => {
+            eprintln!("buzz: sign out did not finish: {error}");
+            Err(FAILED.to_owned())
+        }
+    }
+}
+
 fn intended(owed: &secret_vault::Intent) -> Choices {
     Choices {
         wipe: owed.wipe,
         remove_agents: owed.remove_agents,
     }
 }
-/// The new-format sign-out this launch owes: one pending for this identifier
-/// and storage. Another's, or an unreadable one, stays for the launch that
-/// began it and is never cleared as nothing to do; until then saved plugin
-/// credentials refuse every use.
+/// The sign-out this launch owes, once `replay` ran: one pending for this
+/// identifier and storage, committed by another copy since. One recorded for
+/// other storage is left for the next launch, which replays it. An older
+/// Buzz's, recorded with only a context, finishes only where that context
+/// matches; otherwise it stays, and saved plugin credentials refuse every use.
 fn owed_here(paths: &Paths) -> Result<Option<secret_vault::Intent>, String> {
-    // Unknown, not absent: the launch stops once the local steps are done.
-    let Ok(vault) = paths.vault() else {
+    let Some(intent) = pending_intent(paths)? else {
         return Ok(None);
     };
-    match vault.pending() {
-        Ok(Some(Some(intent)))
-            if intent.identifier == paths.identifier && intent.context == paths.context() =>
-        {
-            Ok(Some(intent))
-        }
-        Ok(Some(_)) => {
+    let here = intent.identifier == paths.identifier
+        && match &intent.cleanup {
+            Some(cleanup) => paths.recording().ok().as_ref() == Some(cleanup),
+            None => intent.context.as_deref() == Some(paths.context().as_str()),
+        };
+    match intent.cleanup {
+        _ if here => Ok(Some(intent)),
+        Some(_) => Err(SIGNING_OUT.into()),
+        None => {
             eprintln!("buzz: a sign-out begun elsewhere is still pending");
             Ok(None)
-        }
-        Ok(None) => Ok(None),
-        Err(error) => {
-            eprintln!("buzz: sign out did not finish: {error}");
-            Err(FAILED.to_owned())
         }
     }
 }
@@ -622,7 +769,7 @@ fn complete(
     paths: &Paths,
     owed: &secret_vault::Intent,
     remove_agent_keys: impl FnOnce(&Path) -> Result<(), String>,
-    remove_key: impl FnOnce() -> Result<(), String>,
+    remove_key: impl FnOnce(&Paths) -> Result<(), String>,
 ) -> Result<(), String> {
     let vault = |error: secret_vault::Error| format!("remove saved plugin credentials: {error}");
     let completion = paths
@@ -904,7 +1051,7 @@ fn finish(
     paths: &Paths,
     choices: Choices,
     remove_agent_keys: impl FnOnce(&Path) -> Result<(), String>,
-    remove_key: impl FnOnce() -> Result<(), String>,
+    remove_key: impl FnOnce(&Paths) -> Result<(), String>,
 ) -> Result<(), String> {
     // Agent keys go first, while their registries in app data are still in
     // place; nothing is moved until every key is gone, so a registry confirmed
@@ -932,7 +1079,7 @@ fn finish(
     }
     if outcome.is_ok() {
         // Idempotent: an absent key is success, so a resumed attempt passes here.
-        outcome = remove_key();
+        outcome = remove_key(paths);
     }
     if let Err(error) = outcome {
         // Partially moved folders go back; the marker stays so the next launch retries.
@@ -991,10 +1138,10 @@ fn fenced() -> Failure {
 /// Deleting is left to the next launch. The intent names `owner`, who is
 /// signed in now, and where this launch keeps its storage; it is recorded
 /// beside saved plugin credentials, so every copy of this build sees it.
-async fn prepare<V, S>(
+async fn prepare<V, S, G>(
     paths: &Paths,
     choices: Choices,
-    owner: impl FnOnce() -> Result<Option<String>, String>,
+    owner: impl FnOnce() -> Result<(Option<String>, G), String>,
     revoke: impl FnOnce() -> V,
     close: impl FnOnce(),
     shutdown: impl FnOnce() -> S,
@@ -1016,10 +1163,20 @@ where
             return Err(refuse(NOT_PREPARED));
         }
     }
-    // An erase removes every identity's credentials, so it needs no owner.
-    let owner = match owner() {
-        Ok(owner) => owner,
-        Err(_) if choices.wipe => None,
+    // Recorded whole, so any later launch can finish it: refused here if it couldn't.
+    let cleanup = match paths.recording() {
+        Ok(cleanup) => cleanup,
+        Err(error) => {
+            eprintln!("buzz: sign out refused: {error}");
+            return Err(refuse(NOT_PREPARED));
+        }
+    };
+    // The owner stays signed in until this returns: `fence` holds off every
+    // identity change, and a refusal drops it. An erase removes every
+    // identity's credentials, so it needs no owner.
+    let (owner, _fence) = match owner() {
+        Ok((owner, fence)) => (owner, Some(fence)),
+        Err(_) if choices.wipe => (None, None),
         Err(error) => {
             eprintln!("buzz: sign out refused: {error}");
             return Err(refuse(UNKNOWN_OWNER));
@@ -1030,7 +1187,7 @@ where
         choices.remove_agents,
         owner,
         paths.identifier.clone(),
-        paths.context(),
+        cleanup,
     );
     // Last before the commit, so a refusal above keeps paired tools, and none
     // outlives the intent, even past a crash.
@@ -1052,11 +1209,11 @@ where
 /// fenced failure, before or after it, closes signing and goes to `exit`, never
 /// to the dialog.
 #[allow(clippy::too_many_arguments)]
-async fn attempt<V, S, E>(
+async fn attempt<V, S, E, G>(
     instance: &Instance,
     paths: &Paths,
     choices: Choices,
-    owner: impl FnOnce() -> Result<Option<String>, String>,
+    owner: impl FnOnce() -> Result<(Option<String>, G), String>,
     revoke: impl FnOnce() -> V,
     close: impl Fn(),
     shutdown: impl FnOnce() -> S,
@@ -1203,7 +1360,11 @@ pub(crate) async fn sign_out<R: tauri::Runtime>(
         pairing.close();
     };
     // Captured natively before signing closes, never from the caller.
-    let owner = || identity.current_viewer();
+    let owner = || {
+        identity
+            .prepare_sign_out()
+            .map(|fence| (fence.owner().clone(), fence))
+    };
     attempt(
         &instance,
         &paths,
