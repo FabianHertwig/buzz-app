@@ -251,6 +251,8 @@ export type ChannelMessage = Readonly<{
    * before the relay's summary arrives), followed by the other pubkeys the relay
    * reports as thread participants (may be empty even with replies). */
   participants: readonly string[];
+  /** Unix seconds of the thread's newest reply, from the relay's summary. */
+  lastReplyAt?: number | undefined;
 }>;
 export type ListStatus = "unavailable" | "idle" | "loading" | "ready" | "error";
 export type ChannelList = Readonly<{
