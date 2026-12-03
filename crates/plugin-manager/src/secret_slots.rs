@@ -69,7 +69,8 @@ fn token(text: &str) -> bool {
 }
 
 /// An absolute directory path with one spelling: servers decode escapes,
-/// backslashes and dot segments differently, so none are accepted.
+/// backslashes, dot segments and `;` path parameters differently, so none
+/// are accepted.
 fn valid_path_prefix(prefix: &str) -> bool {
     prefix.len() <= MAX_PATH_PREFIX_BYTES
         && prefix.starts_with('/')
@@ -77,7 +78,7 @@ fn valid_path_prefix(prefix: &str) -> bool {
         && !prefix.contains("//")
         && prefix
             .bytes()
-            .all(|b| b.is_ascii_graphic() && !b"%\\?#".contains(&b))
+            .all(|b| b.is_ascii_graphic() && !b"%\\?#;".contains(&b))
         && !prefix.split('/').any(|part| matches!(part, "." | ".."))
 }
 
@@ -222,7 +223,7 @@ mod tests {
         }
         for invalid in [
             "", "v1/", "/v1", "//", "/v1//", "/./", "/v1/../", "/%2e%2e/", "/v1%2F/", "/v1\\/",
-            "/v1/?a/", "/v1/#a/", "/v 1/", "/café/",
+            "/v1/?a/", "/v1/#a/", "/v 1/", "/café/", "/v1;a/", "/v1/;/",
         ] {
             assert!(
                 parse(&manifest(json!([with(json!({"pathPrefixes": [invalid]}))]))).is_err(),

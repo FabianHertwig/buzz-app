@@ -37,7 +37,11 @@ fn paths_for(root: &Path, service: &str) -> Paths {
 }
 fn fixture() -> (tempfile::TempDir, Paths) {
     let dir = tempfile::tempdir().unwrap();
-    let root = dir.path();
+    let paths = seeded(dir.path());
+    (dir, paths)
+}
+/// Storage at `root` with a file in each place a sign-out removes or keeps.
+fn seeded(root: &Path) -> Paths {
     let paths = paths_for(root, "identity");
     fs::create_dir_all(paths.app_data.join(OLD_AGENTS)).unwrap();
     fs::write(
@@ -54,7 +58,7 @@ fn fixture() -> (tempfile::TempDir, Paths) {
     fs::write(paths.app_data.join("archive.sqlite3"), "archive").unwrap();
     fs::create_dir_all(&paths.others[0]).unwrap();
     fs::write(paths.others[0].join("localstorage"), "prefs").unwrap();
-    (dir, paths)
+    paths
 }
 /// What a launch runs once it owns the locks: the pending sign-out, if any.
 fn finish_pending(
@@ -2349,8 +2353,13 @@ fn with_credentials() -> (tempfile::TempDir, Paths, Arc<MemoryKeys>) {
     let (dir, mut paths) = fixture();
     let keys = Arc::new(MemoryKeys::default());
     paths.vault_keys = keys.clone();
-    let vault = secret_vault::Vault::open(paths.vault().unwrap().clone(), keys.clone()).unwrap();
-    let slot = buzzodz_plugins::secret_slots::SecretSlot {
+    save_credentials(&paths);
+    (dir, paths, keys)
+}
+const SAVED_PLUGIN: &str = "example.plugin";
+const SAVED_VALUE: &[u8] = b"sk-test-DUMMY-not-a-real-credential";
+fn saved_slot() -> buzzodz_plugins::secret_slots::SecretSlot {
+    buzzodz_plugins::secret_slots::SecretSlot {
         id: "api".into(),
         label: "API key".into(),
         origins: vec!["https://api.example.com".into()],
@@ -2358,15 +2367,29 @@ fn with_credentials() -> (tempfile::TempDir, Paths, Arc<MemoryKeys>) {
         scheme: "Bearer".into(),
         methods: Vec::new(),
         path_prefixes: Vec::new(),
-    };
+    }
+}
+fn credentials(paths: &Paths) -> secret_vault::Vault {
+    secret_vault::Vault::open(paths.vault().unwrap().clone(), paths.vault_keys.clone()).unwrap()
+}
+/// Saves a credential for each of A and B through this build's vault.
+fn save_credentials(paths: &Paths) {
+    let vault = credentials(paths);
     for owner in [OWNER_A, OWNER_B] {
-        let namespace = "c".repeat(64);
-        let value = b"sk-test-DUMMY-not-a-real-credential";
         vault
-            .save(owner, &namespace, "example.plugin", &slot, value)
+            .save(
+                owner,
+                &"c".repeat(64),
+                SAVED_PLUGIN,
+                &saved_slot(),
+                SAVED_VALUE,
+            )
             .unwrap();
     }
-    (dir, paths, keys)
+}
+fn read_saved(paths: &Paths, owner: &str) -> Result<Vec<u8>, secret_vault::Error> {
+    let value = credentials(paths).read(owner, &"c".repeat(64), SAVED_PLUGIN, &saved_slot())?;
+    Ok(value.to_vec())
 }
 /// Each saved plugin credential file in this build, with its contents.
 fn vault_files(dir: &Path) -> Vec<(String, Vec<u8>)> {
@@ -2473,6 +2496,246 @@ fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
     assert_eq!(finished(&paths.finished).unwrap(), 1);
     assert!(keys.has(OWNER_B));
     assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
+}
+
+/// Written by the storage compatibility runner beside each case it makes;
+/// the fixture touches no other root.
+const COMPAT_SENTINEL: &str = ".buzz-storage-compat-fixture";
+const COMPAT_SENTINEL_TEXT: &str = "synthetic storage compatibility case\n";
+/// The fake key store between steps: account to key bytes. Test transport only.
+type KeySnapshot = std::collections::BTreeMap<String, Vec<u8>>;
+
+/// The runner's case root: absolute, canonical, marked by its sentinel, with
+/// no link at its top level or in its control folder.
+fn compat_root() -> PathBuf {
+    let root = PathBuf::from(std::env::var_os("BUZZ_COMPAT_ROOT").expect("BUZZ_COMPAT_ROOT"));
+    assert!(root.is_absolute(), "the case root must be absolute");
+    assert_eq!(
+        fs::canonicalize(&root).unwrap(),
+        root,
+        "the case root must be canonical"
+    );
+    assert!(fs::symlink_metadata(&root).unwrap().is_dir());
+    let sentinel = root.join(COMPAT_SENTINEL);
+    assert!(fs::symlink_metadata(&sentinel).unwrap().is_file());
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), COMPAT_SENTINEL_TEXT);
+    assert!(fs::symlink_metadata(root.join("control")).unwrap().is_dir());
+    for folder in [root.clone(), root.join("control")] {
+        for entry in fs::read_dir(folder).unwrap() {
+            let entry = entry.unwrap();
+            assert!(
+                !entry.file_type().unwrap().is_symlink(),
+                "{:?} is a link",
+                entry.path()
+            );
+        }
+    }
+    root
+}
+fn compat_save<T: Serialize>(control: &Path, name: &str, value: &T) {
+    let staging = control.join(format!("{name}.staging"));
+    fs::write(&staging, serde_json::to_vec(value).unwrap()).unwrap();
+    fs::rename(staging, control.join(name)).unwrap();
+}
+fn compat_load(control: &Path, name: &str) -> KeySnapshot {
+    let path = control.join(name);
+    assert!(fs::symlink_metadata(&path).unwrap().is_file());
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+fn compat_keys(control: &Path) -> Arc<MemoryKeys> {
+    Arc::new(MemoryKeys {
+        items: Mutex::new(compat_load(control, "keys.json")),
+        refuse_delete: AtomicBool::new(false),
+    })
+}
+fn compat_export(control: &Path, keys: &MemoryKeys) {
+    compat_save(control, "keys.json", &*keys.items.lock().unwrap());
+}
+/// Owner files before cleanup, by name.
+fn compat_owners(control: &Path) -> Vec<(String, Vec<u8>)> {
+    compat_load(control, "before-owners.json")
+        .into_iter()
+        .collect()
+}
+fn compat_pending(paths: &Paths) -> secret_vault::Intent {
+    match intent(paths) {
+        Some(Some(owed)) => owed,
+        other => panic!("a readable pending sign-out, not {other:?}"),
+    }
+}
+
+fn compat_seed(root: &Path, control: &Path) {
+    assert!(
+        !control.join("keys.json").exists(),
+        "a seed needs a fresh case"
+    );
+    assert!(!root.join("os-home").exists(), "a seed needs a fresh case");
+    let mut paths = seeded(root);
+    let keys = Arc::new(MemoryKeys::default());
+    paths.vault_keys = keys.clone();
+    save_credentials(&paths);
+    for owner in [OWNER_A, OWNER_B] {
+        assert_eq!(read_saved(&paths, owner).unwrap(), SAVED_VALUE);
+        assert!(keys.has(owner));
+    }
+    fs::write(control.join("human-key"), "synthetic human key").unwrap();
+    let owners: KeySnapshot = vault_files(root).into_iter().collect();
+    compat_save(control, "before-owners.json", &owners);
+    compat_save(control, "before-keys.json", &*keys.items.lock().unwrap());
+    compat_export(control, &keys);
+}
+
+fn compat_prepare(root: &Path, control: &Path, mut paths: Paths, choices: Choices) {
+    let keys = compat_keys(control);
+    paths.vault_keys = keys.clone();
+    let before = vault_files(root);
+    sign_out_as(&paths, choices, Some(OWNER_A));
+    let owed = compat_pending(&paths);
+    assert_eq!(
+        (owed.wipe, owed.remove_agents, owed.owner.as_deref()),
+        (choices.wipe, false, Some(OWNER_A))
+    );
+    assert_eq!(owed.identifier, "app");
+    assert!(owed.cleanup.is_some());
+    // Recorded only: nothing goes until a launch finishes it.
+    assert_eq!(vault_files(root), before);
+    assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
+    assert!(control.join("human-key").exists());
+    assert_eq!(finished(&paths.finished).unwrap(), 0);
+    compat_export(control, &keys);
+}
+
+fn compat_resume_refused(root: &Path, control: &Path, mut paths: Paths) {
+    let keys = compat_keys(control);
+    paths.vault_keys = keys.clone();
+    let owed = compat_pending(&paths);
+    assert!(!owed.wipe);
+    let outcome = boot(&paths, no_agents, |_| Err("synthetic refusal".into())).err();
+    // The next step resumes from what this attempt left, even though it failed.
+    compat_export(control, &keys);
+    assert_eq!(outcome, Some(FAILED.into()));
+    assert_eq!(compat_pending(&paths), owed);
+    assert_eq!(finished(&paths.finished).unwrap(), 0);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 0);
+    assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
+    assert_eq!(vault_files(root), of(&compat_owners(control), OWNER_B));
+    assert!(control.join("human-key").exists());
+}
+
+fn compat_resume(root: &Path, control: &Path, mut paths: Paths, wipe: bool) {
+    let keys = compat_keys(control);
+    paths.vault_keys = keys.clone();
+    assert_eq!(compat_pending(&paths).wipe, wipe);
+    let calls = Cell::new(0);
+    let instance = boot(&paths, no_agents, |_| {
+        calls.set(calls.get() + 1);
+        match fs::remove_file(control.join("human-key")) {
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            other => other.map_err(|error| error.to_string()),
+        }
+    })
+    .unwrap();
+    drop(instance);
+    compat_export(control, &keys);
+    assert_eq!(calls.get(), 1);
+    assert!(!control.join("human-key").exists());
+    assert_eq!(intent(&paths), None);
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    assert_eq!(paths.vault().unwrap().custody().unwrap(), 1);
+    assert!(!keys.has(OWNER_A));
+    assert_eq!(keys.has(OWNER_B), !wipe);
+    let kept = if wipe {
+        Vec::new()
+    } else {
+        of(&compat_owners(control), OWNER_B)
+    };
+    assert_eq!(vault_files(root), kept);
+    assert_eq!(paths.app_data.join("archive.sqlite3").exists(), !wipe);
+}
+
+fn compat_check(root: &Path, control: &Path, mut paths: Paths, wipe: bool) {
+    let keys = compat_keys(control);
+    paths.vault_keys = keys.clone();
+    let before = compat_owners(control);
+    assert_eq!(intent(&paths), None);
+    assert_eq!(
+        read_saved(&paths, OWNER_A),
+        Err(secret_vault::Error::Missing)
+    );
+    assert!(!keys.has(OWNER_A), "a read creates no key");
+    if wipe {
+        assert_eq!(
+            read_saved(&paths, OWNER_B),
+            Err(secret_vault::Error::Missing)
+        );
+        assert!(!keys.has(OWNER_B));
+        assert_eq!(vault_files(root), Vec::new());
+    } else {
+        assert_eq!(read_saved(&paths, OWNER_B).unwrap(), SAVED_VALUE);
+        let account = secret_vault::account(OWNER_B);
+        let key = keys.items.lock().unwrap().get(&account).cloned();
+        assert_eq!(
+            key,
+            compat_load(control, "before-keys.json")
+                .get(&account)
+                .cloned()
+        );
+        assert_eq!(vault_files(root), of(&before, OWNER_B));
+    }
+    // Deliberately replayed: A's captured registration and ciphertext come
+    // back without its deleted key, which stays deleted.
+    let owners = root.join("os-home/.buzz-foundation/plugin-vaults/release/owners");
+    fs::create_dir_all(&owners).unwrap();
+    for (name, bytes) in of(&before, OWNER_A) {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(owners.join(name))
+            .unwrap();
+        std::io::Write::write_all(&mut file, &bytes).unwrap();
+    }
+    let names: Vec<_> = of(&vault_files(root), OWNER_A)
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect();
+    assert_eq!(
+        names,
+        [format!("{OWNER_A}.lock"), format!("{OWNER_A}.vault")]
+    );
+    let keys_before = keys.items.lock().unwrap().clone();
+    assert_eq!(
+        read_saved(&paths, OWNER_A),
+        Err(secret_vault::Error::Unreadable)
+    );
+    assert_eq!(
+        *keys.items.lock().unwrap(),
+        keys_before,
+        "a read creates no key"
+    );
+}
+
+/// One step of a cross-revision storage handoff, run by
+/// `scripts/check-plugin-storage-compat.mjs` with each revision's build in
+/// turn against the same synthetic case.
+#[test]
+#[ignore = "requires explicit cross-revision fixture inputs"]
+fn compatibility_fixture_step() {
+    let root = compat_root();
+    let control = root.join("control");
+    let step = std::env::var("BUZZ_COMPAT_STEP").expect("BUZZ_COMPAT_STEP");
+    let paths = paths_for(&root, "identity");
+    match step.as_str() {
+        "seed" => compat_seed(&root, &control),
+        "prepare-plain" => compat_prepare(&root, &control, paths, PLAIN),
+        "prepare-erase" => compat_prepare(&root, &control, paths, WIPE),
+        "resume-fail-human" => compat_resume_refused(&root, &control, paths),
+        "resume-plain" => compat_resume(&root, &control, paths, false),
+        "resume-erase" => compat_resume(&root, &control, paths, true),
+        "check-plain" => compat_check(&root, &control, paths, false),
+        "check-erase" => compat_check(&root, &control, paths, true),
+        other => panic!("unknown BUZZ_COMPAT_STEP {other:?}"),
+    }
+    println!("compatibility fixture step {step}: passed");
 }
 
 /// Storage another launch kept elsewhere, sharing these saved credentials.
