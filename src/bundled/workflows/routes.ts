@@ -6,6 +6,8 @@ import {
 import { HEX, UUID } from "../../features/workflows/protocol";
 import type { WorkflowReference } from "../../features/workflows/types";
 
+type PageTarget = Extract<OpenTarget, { kind: "page" }>;
+
 /** Workflows in a channel, by an owner, or one workflow selected. */
 export type WorkflowsRoute = Readonly<{
   channel?: string;
@@ -48,9 +50,9 @@ export function routedWorkflow(
 }
 /** The Workflows page `target` names, showing `route`; none shows the page as opened. */
 export function workflowsTarget(
-  target: Extract<OpenTarget, { kind: "page" }>,
+  target: PageTarget,
   route?: WorkflowsRoute,
-): OpenTarget {
+): PageTarget {
   const { route: _route, ...page } = target;
   return route
     ? { ...page, route: { version: 1, params: { ...route } } }

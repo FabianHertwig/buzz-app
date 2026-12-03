@@ -56,6 +56,8 @@ import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
 import { usePanelSplit } from "../../features/panels/usePanelSplit";
 import "./workflows.css";
 
+type PageTarget = Extract<OpenTarget, { kind: "page" }>;
+
 type WorkflowsNavigation = {
   navigation?: PageNavigation | undefined;
   navigator?: Navigation | undefined;
@@ -63,7 +65,7 @@ type WorkflowsNavigation = {
 /** The landing a workflow visit returns to when it closes. */
 const LANDING = "landing";
 const landingOf = (navigation: PageNavigation) =>
-  navigation.position(LANDING) as OpenTarget | undefined;
+  navigation.position(LANDING) as PageTarget | undefined;
 
 export function WorkflowsPage({
   relay,
@@ -203,7 +205,7 @@ export function WorkflowCommunity({
   // position, saved once its presentation arrives, so Close returns there
   // however the reader reached the visit since, even through another page.
   // Visits that arrived from elsewhere have no landing to return to.
-  const pushed = useRef<{ visit: string; landing: OpenTarget }>(undefined);
+  const pushed = useRef<{ visit: string; landing: PageTarget }>(undefined);
   useEffect(() => {
     const next = pushed.current;
     if (!navigation || next?.visit !== navigation.entryId) return;
