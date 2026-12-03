@@ -31,6 +31,7 @@ import {
   metadataName,
   openMetadata,
   rosterKeys,
+  rosterViewerRole,
   soloChannelMetadata,
 } from "./discovery";
 import { firstListCounts, rosterSigner } from "./membership-authority";
@@ -5033,7 +5034,17 @@ export function createChannelStore(
         const channel = discovery.get(id);
         const roster = rosters.get(id);
         if (channel?.channelType !== "group") return [];
-        return [roster ? { ...channel, members: rosterKeys(roster) } : channel];
+        if (!roster) return [channel];
+        // The fresh roster decides both who's in it and the viewer's role.
+        const { viewerRole: _stale, ...rest } = channel;
+        const viewerRole = rosterViewerRole(roster, transport.viewer);
+        return [
+          {
+            ...rest,
+            members: rosterKeys(roster),
+            ...(viewerRole ? { viewerRole } : {}),
+          },
+        ];
       })
       .sort(compareChannelAge);
   }
