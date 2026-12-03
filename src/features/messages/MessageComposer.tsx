@@ -2337,7 +2337,9 @@ function Composer({
           total,
           total,
           [
-            reason instanceof Error ? reason.message : "Could not attach files.",
+            reason instanceof Error
+              ? reason.message
+              : "Could not attach files.",
             ...reasons,
           ],
           kind,
