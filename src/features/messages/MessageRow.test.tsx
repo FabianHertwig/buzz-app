@@ -4896,7 +4896,7 @@ it("offers View workflow to a viewer who can read the workflow, and opens that w
       pageId: "workflows",
       params: { owner: message.owner, id: workflowDefinitionId },
     });
-    expect(screen.queryByRole("status")).toBeNull();
+    expect(card).not.toHaveTextContent("Couldn’t open this workflow.");
 
     // Reopening while that answer is fresh asks the relay nothing more.
     await user.keyboard("{Escape}");

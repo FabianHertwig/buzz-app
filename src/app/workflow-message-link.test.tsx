@@ -18,6 +18,7 @@ import {
   keypair,
   message,
   metadata,
+  nativeSignatureChecks,
   roster,
   signed,
 } from "../features/relay/testing";
@@ -137,6 +138,10 @@ steps:
     "fetch",
     vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith("/identity")) return Response.json({ viewer });
+      if (url.endsWith("/verify-signatures"))
+        return Response.json(
+          nativeSignatureChecks(JSON.parse(String(options?.body))),
+        );
       if (url.endsWith("/session"))
         return Response.json({
           viewer,
