@@ -240,7 +240,8 @@ function build(role, checkout, ref) {
     (message) =>
       message.manifest_path === manifest &&
       message.profile.test &&
-      message.target.kind.includes("lib"),
+      // A cdylib/staticlib/rlib target reports its crate types, never "lib".
+      message.target.name === "buzz_foundation_lib",
   );
   const bridge = artifact(
     role,
