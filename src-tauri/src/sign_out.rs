@@ -34,8 +34,8 @@ const INCOMPATIBLE: &str =
     "A different sign-out from another version of Buzz is also pending; nothing was removed.";
 const UNCHECKED: &str =
     "Buzz couldn't check whether a sign-out is still pending. Open Buzz again to retry.";
-const UNREADABLE: &str =
-    "Buzz couldn't read a pending sign-out, so it can't start safely. Nothing was removed.";
+const UNREADABLE: &str = "Buzz couldn't read a pending sign-out, so it can't start safely. \
+    Nothing was removed. Open the newest Buzz you've used, or ask for help before changing any files.";
 const NOT_PREPARED: &str = "Couldn't prepare sign out; nothing was removed. Try again.";
 const FENCED: &str = "Buzz had to quit to sign out safely. Open Buzz again to continue.";
 const AGENT_STOPPING: &str =

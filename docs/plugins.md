@@ -93,10 +93,19 @@ any key; that metadata is only checked for shape until a row is decrypted.
   plugin removes its saved values before the change applies. Changing only a
   label keeps them. While any credential is in use, plugin management may
   briefly report it's busy, even for an unrelated plugin.
-- Sign out removes the departing identity's key and vault on the next launch
-  from the same app storage, before the rest of sign-out; other identities are
-  left alone. Sign out and erase removes every identity's vault in that build.
-  Until it finishes, saved credentials refuse every use in every copy.
+- Sign out removes the departing identity's key and vault on the next launch,
+  before the rest of sign-out; other identities are left alone. Sign out and
+  erase removes every identity's vault in that build. The sign-out is recorded
+  with its cleanup, so the next launch of any copy of that build finishes it,
+  even one using different app storage. A sign-out recorded by an older Buzz
+  finishes only in a launch using the same app storage. Until it finishes,
+  saved credentials refuse every use in every copy.
+- If Buzz can't read a pending sign-out, it doesn't start and removes nothing.
+  Open the newest Buzz you've used: an older build can't read a newer build's
+  record. If it still won't start, the record is damaged or its folders can't
+  be trusted. Leave it in place and ask for help in the Buzz community.
+  Deleting, renaming or changing the permissions of the record or vault folder
+  can leave keys you meant to erase.
 - If that home folder can't be found, Buzz can't tell whether a sign-out is
   pending there, so it doesn't open; enabling, updating or recovering a plugin
   is refused too. Disabling and removing still work.
