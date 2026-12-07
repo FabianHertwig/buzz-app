@@ -1107,8 +1107,16 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         typeof args.message_url === "string"
           ? parseBuzzLink(args.message_url)
           : null;
-      if (link?.format !== "legacy" || !link.messageId)
+      if (
+        (link?.format !== "legacy" && link?.format !== "message-at") ||
+        !link.messageId
+      )
         throw new Error("message_url must be a Buzz message link.");
+      if (
+        link.format === "message-at" &&
+        client.communityOrigin !== link.communityOrigin
+      )
+        throw new Error("message_url refers to another community.");
       args = { ...args, channel: link.channelId, thread: link.messageId };
     }
     const limit = typeof args.limit === "number" ? args.limit : undefined;

@@ -13,6 +13,14 @@ function gate<T>() {
   return { promise, resolve };
 }
 
+it("binds qualified links to the handle's canonical relay origin", () => {
+  const client = appClient(
+    { relay: "wss://DESTINATION.example.test:443/" } as AgentHandle,
+    { read: vi.fn(), memories: vi.fn() },
+  );
+  expect(client.communityOrigin).toBe("https://destination.example.test");
+});
+
 it.each([false, true])(
   "uses the declared contained reader only when protected: %s",
   async (protectedRead) => {

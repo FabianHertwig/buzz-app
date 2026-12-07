@@ -122,6 +122,8 @@ export interface BuzzClient {
   /** The agent's membership key in this client's community: its pubkey in
    * its home community, which is the only one a standalone client has. */
   readonly key: string;
+  /** The canonical origin of the relay this client's queries are bound to. */
+  readonly communityOrigin?: string | undefined;
   /** Owner-reviewed creation requests, bound by the app to the caller's owner/community. */
   agentTypes?(): Promise<readonly Readonly<{ key: string; title: string }>[]>;
   createAgent?(

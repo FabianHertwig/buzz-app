@@ -418,15 +418,18 @@ export class ClaudeRuntime {
       reads,
     );
   }
+  private offeredTools = () => addedToolsForSession(this.added());
   /** One process started ahead of need, for any agent's next new conversation. */
   private readonly spare = new Spare(
     // Started ahead of need, it never stops a conversation to make room.
     (id, options) => this.spawn(id, agentEnv(id, options)),
-    (_conversation, message) =>
-      respond(undefined, {}, message, this.added(), listing(this.added())),
+    (_conversation, message) => {
+      const added = this.offeredTools();
+      return respond(undefined, {}, message, added, listing(added));
+    },
     undefined,
     // A spare started with old credentials is not handed over either.
-    () => JSON.stringify([addedKey(this.added()), this.credentials]),
+    () => JSON.stringify([addedKey(this.offeredTools()), this.credentials]),
     async () => {
       const check = this.checks().inheritedHeaders;
       if (!check) throw new Error("No headers check here");
@@ -653,7 +656,7 @@ export class ClaudeRuntime {
             ...this.resolveConfig(raw, true),
             workspace: execution.workspace,
           }),
-          () => addedToolsForSession(this.added()),
+          this.added,
           () => "",
           this.hook,
           undefined,
@@ -2436,19 +2439,17 @@ export class ClaudeRuntime {
     // it was given, until it is replaced.
     const tools =
       (cwd: string): ToolServer =>
-      async (conversation, message, signal, check, contextTokens) => {
+      async (conversation, message, signal, contextTokens) => {
         const toolContext = conversation
           ? entry.contexts.get(conversation)
           : undefined;
         const handle = toolContext?.handle ?? entry.handle;
-        const nativeCall = handle && !this.target ? check : undefined;
         const client = () =>
           handle &&
           appClient(handle, {
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             // Its PreToolUse hook reviews every tool, Buzz's included.
-            ...(nativeCall && { nativeCall }),
             nativeToolGate: true,
             // Execution-target reads come from somewhere other than this
             // desktop; suppress managed-attachment hints at publish so a
@@ -2486,10 +2487,14 @@ export class ClaudeRuntime {
         const context = toolContext?.context ?? {};
         const published =
           conversation === COMMUNITY_SESSION ? entry.wakePublished : undefined;
-        const reply = await respond(client, context, message, this.added(), {
-          ...listing(this.added()),
-          nativeOperations: !!nativeCall,
-        });
+        const added = this.offeredTools();
+        const reply = await respond(
+          client,
+          context,
+          message,
+          added,
+          listing(added),
+        );
         const call = message as {
           method?: string;
           params?: { name?: unknown; arguments?: unknown };
@@ -2591,7 +2596,7 @@ export class ClaudeRuntime {
           entry.team,
           entry.name,
           entry.memory,
-          addedKey(this.added()),
+          addedKey(this.offeredTools()),
           this.credentials,
         ]),
       // A change gives the session the new prompt at its next turn.

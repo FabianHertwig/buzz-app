@@ -24,6 +24,14 @@ export function relayOrigin(input: string): string {
   return url.origin;
 }
 
+export function knownRelayOrigin(input: string): string | undefined {
+  try {
+    return relayOrigin(input);
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * A community address as a person types it: a bare host is assumed to be a
  * secure relay. Saved IDs never take this path, so an alias stays a non-URL.

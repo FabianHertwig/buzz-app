@@ -983,7 +983,6 @@ it("gives each Buzz tool call its session's context size, from its last model ca
       _conversation: unknown,
       message: unknown,
       _signal: AbortSignal,
-      _check?: () => void,
       tokens?: number,
     ) => {
       sizes.push(tokens);
@@ -1332,7 +1331,6 @@ it("serves the Buzz tools over the pipe and ends a turn on a final send or subth
     "chan/root",
     call,
     expect.any(AbortSignal),
-    expect.any(Function),
     // It has made no model call yet.
     undefined,
   );

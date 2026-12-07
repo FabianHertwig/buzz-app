@@ -6,6 +6,12 @@ import {
   createToolOperation,
   type AgentToolAuthority,
 } from "../../features/agents/tool-operation";
+import {
+  approvePublicPost,
+  publicPostTarget,
+  registerPublicPostTool,
+} from "../../features/agents/public-post";
+import { NoticesService } from "../../features/notices/service";
 import { huddleDescription } from "../../features/huddle/lifecycle";
 import type { AgentExecution } from "../../features/agents/execution";
 import { createHash } from "node:crypto";
@@ -10474,6 +10480,76 @@ it("supplies an operation proof only while the native Codex call is active", asy
   ).toContain("accepted");
   expect(authority).toBeDefined();
   expect(() => authority?.check()).toThrow("call has ended");
+  await f.complete();
+});
+
+it("offers and returns the approved public post through the desktop Codex call", async () => {
+  const f = fixture();
+  const notices = new NoticesService(
+    new Context().extend({ pluginOwner: { id: "example", revision: "one" } }),
+  );
+  const provider = createToolOperation("latest-public-post", () => ({
+    viewer: owner,
+    community: "https://relay.test",
+    check: () => {},
+    release: () => {},
+  }));
+  const target = {
+    relay: "https://destination.example.test",
+    channel: "aa46fea2-6bc8-4a55-9fdc-932602be51a0",
+  };
+  const post = {
+    link: `buzz://message-at?${new URLSearchParams({
+      community: target.relay,
+      channel: target.channel,
+      id: "1".repeat(64),
+    })}`,
+    createdAt: 1_800_000_000,
+  };
+  const readPost = vi.fn(async () => post);
+  registerPublicPostTool({
+    addTool: (tool) => {
+      f.added.push(tool);
+    },
+    createPublicPostReader: () => ({
+      operation: provider.operation,
+      async read(proof, args) {
+        const authority = provider.resolve(proof, args);
+        expect(authority.context).toMatchObject({ channel: "channel", root });
+        const destination = publicPostTarget(args);
+        const approval = await approvePublicPost(
+          notices,
+          destination.origin,
+          authority.signal,
+        );
+        authority.guardResult(approval);
+        authority.check();
+        return readPost();
+      },
+    }),
+  });
+  await f.runtime.run(f.delivery("Find the latest public post"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  const thread = f.sent.find((wire) => wire.method === "thread/start")
+    ?.params as { dynamicTools: { tools: { name: string }[] }[] };
+  const name = "buzz_latest_public_post";
+  expect(thread.dynamicTools[0]?.tools.map((tool) => tool.name)).toContain(
+    name,
+  );
+  const call = f.tool(name, target);
+  await vi.waitFor(() => {
+    expect(notices.snapshot()[0]?.actions?.map(({ id }) => id)).toContain(
+      "allow",
+    );
+  });
+  expect(readPost).not.toHaveBeenCalled();
+  notices.snapshot()[0]?.pick("allow");
+  expect((await call)?.result).toMatchObject({
+    success: true,
+    contentItems: [{ text: JSON.stringify(post) }],
+  });
+  expect(readPost).toHaveBeenCalledOnce();
+  expect(notices.snapshot()).toEqual([]);
   await f.complete();
 });
 

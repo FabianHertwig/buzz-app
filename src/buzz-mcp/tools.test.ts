@@ -2555,6 +2555,35 @@ it("searches by name, channel and date, best match first, citing each hit", asyn
   ).resolves.toContain("relay  deploy done");
 });
 
+it("reads a qualified message link only in the client's bound community", async () => {
+  const { client } = fake(community);
+  const bound = {
+    ...client,
+    communityOrigin: "https://destination.example.test",
+    query: vi.fn(client.query),
+  };
+  const qualified = (community: string) =>
+    `buzz://message-at?${new URLSearchParams({ community, channel: "chan", id: root })}`;
+  const local = await read(client, {
+    message_url: `buzz://message?channel=chan&id=${root}`,
+  });
+  expect(local).toContain(`thread ${root} in chan`);
+  await expect(
+    read(bound, { message_url: qualified("wss://destination.example.test/") }),
+  ).resolves.toEqual(local);
+
+  bound.query.mockClear();
+  await expect(
+    read(bound, { message_url: qualified("https://other.example.test") }),
+  ).rejects.toThrow("message_url refers to another community.");
+  expect(bound.query).not.toHaveBeenCalled();
+  await expect(
+    read(client, {
+      message_url: qualified("https://destination.example.test"),
+    }),
+  ).rejects.toThrow("message_url refers to another community.");
+});
+
 it("reads newest history without q, in a DM named by its person, a page at a time", async () => {
   const dm = event({
     id: "d".repeat(64),

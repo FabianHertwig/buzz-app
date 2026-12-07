@@ -37,10 +37,7 @@ import type {
   ReadFilter,
 } from "../../features/relay/events";
 import type { RelayData } from "../../features/relay/service";
-import {
-  createToolOperation,
-  type AgentToolAuthority,
-} from "../../features/agents/tool-operation";
+import { createToolOperation } from "../../features/agents/tool-operation";
 import type { MemoryEntry } from "../../features/agents/memory";
 import {
   STANDALONE_PREFIX,
@@ -4825,126 +4822,70 @@ it("keeps a protected agent's pinned launch unattributed, saying so", async () =
   }
 });
 
-it.each(["host", "self", "background"] as const)(
-  "revokes a native Claude operation proof when its %s turn ends during a read",
-  async (turn) => {
-    const f = setup([], { hold: true });
-    const provider = createToolOperation("example/proposal", () => ({
-      viewer: "a".repeat(64),
-      community: "https://relay.example.test",
-      check: () => {},
-      release: () => {},
-    }));
-    let authority: AgentToolAuthority | undefined;
-    let enter!: () => void;
-    const entered = new Promise<void>((resolve) => {
-      enter = resolve;
-    });
-    let release!: () => void;
-    const reading = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const saved = vi.fn();
-    f.added.push({
-      name: "consumer_propose",
-      description: "Propose a question.",
+it("keeps operation-backed tools out of Claude's startup and active catalog", async () => {
+  const f = setup([], { hold: true });
+  const { operation } = createToolOperation("example/proposal", () => {
+    throw new Error("Claude must not bind native operations");
+  });
+  const name = "buzz_latest_public_post";
+  const readPublicPost = vi.fn(async () => "public post");
+  f.added.push(
+    {
+      name,
+      description: "Read an approved public post.",
       inputSchema: { type: "object" },
-      operation: provider.operation,
-      async call(_client, _context, args, proof) {
-        if (!proof) throw new Error("Expected operation proof");
-        authority = provider.resolve(proof, args);
-        authority.check();
-        expect(authority.context.channel).toBe(channel);
-        enter();
-        await reading;
-        authority.check();
-        saved();
-        return "accepted";
+      operation,
+      call: readPublicPost,
+    },
+    {
+      name: "ordinary_fixture",
+      description: "Read fixture.",
+      inputSchema: { type: "object" },
+      async call() {
+        return "ordinary result";
       },
+    },
+  );
+  try {
+    f.runtime.sync([
+      { key: self, pubkey: self, config: DEFAULT_CONFIG } as Agent,
+    ]);
+    await vi.waitFor(() => expect(f.claudes()).toHaveLength(1));
+    const [spare] = f.claudes();
+    const startup = JSON.stringify(await mcp(spare, 200, "tools/list"));
+    expect(startup).toContain('"name":"ordinary_fixture"');
+    expect(startup).not.toContain(name);
+
+    await f.deliver({
+      type: "mention",
+      event: message("1", "@Claude read a post", {
+        tags: [
+          ["h", channel],
+          ["p", self],
+        ],
+      }),
     });
-    try {
-      await f.deliver({
-        type: "mention",
-        event: message("1", "@Claude propose", {
-          tags: [
-            ["h", channel],
-            ["p", self],
-          ],
-        }),
-      });
-      await vi.waitFor(() =>
-        expect(f.claudes().some((process) => process.prompts.length)).toBe(
-          true,
-        ),
-      );
-      const process = f.claudes().find((process) => process.prompts.length);
-      if (!process) throw new Error("Expected active Claude");
-      if (turn !== "host") {
-        process.finish();
-        if (turn === "background")
-          process.emit({
-            type: "system",
-            subtype: "background_tasks_changed",
-            tasks: [{ id: "task-1" }],
-          });
-        process.emit({
-          type: "system",
-          subtype: "session_state_changed",
-          state: "working",
-        });
-      }
-      const call = mcp(process, 200, "tools/call", {
-        name: "consumer_propose",
-        arguments: { question: "Question" },
-      });
-      await entered;
-      expect(JSON.stringify(await mcp(process, 201, "tools/list"))).toContain(
-        "consumer_propose",
-      );
-      if (turn === "host") process.finish();
-      else
-        process.emit({
-          type: "system",
-          subtype: "session_state_changed",
-          state: "idle",
-        });
-      await vi.waitFor(() =>
-        expect(() => authority?.check()).toThrow("Claude turn has ended"),
-      );
-      const ended = JSON.stringify(await mcp(process, 202, "tools/list"));
-      expect(ended).toContain('"name":"read"');
-      expect(ended).not.toContain("consumer_propose");
-      await f.deliver({
-        type: "mention",
-        event: message("2", "@Claude continue", {
-          tags: [
-            ["h", channel],
-            ["p", self],
-            ["e", message("1", "").id, "", "reply"],
-          ],
-        }),
-      });
-      await vi.waitFor(() => expect(process.prompts).toHaveLength(2));
-      expect(() => authority?.check()).toThrow("Claude turn has ended");
-      release();
-      await call;
-      await vi.waitFor(() =>
-        expect(
-          process.received.some(
-            (message) =>
-              message.type === "control_response" &&
-              (message.response as { request_id?: string }).request_id ===
-                "mcp-200",
-          ),
-        ).toBe(true),
-      );
-      expect(saved).not.toHaveBeenCalled();
-    } finally {
-      release();
-      f.runtime.dispose();
-    }
-  },
-);
+    await vi.waitFor(() =>
+      expect(f.claudes().some((process) => process.prompts.length)).toBe(true),
+    );
+    const active = f.claudes().find((process) => process.prompts.length);
+    const listed = JSON.stringify(await mcp(active, 201, "tools/list"));
+    expect(listed).toContain('"name":"ordinary_fixture"');
+    expect(listed).not.toContain(name);
+    expect(
+      await mcp(active, 202, "tools/call", { name, arguments: {} }),
+    ).toMatchObject({ isError: true });
+    expect(readPublicPost).not.toHaveBeenCalled();
+    expect(
+      await mcp(active, 203, "tools/call", {
+        name: "ordinary_fixture",
+        arguments: {},
+      }),
+    ).toMatchObject({ content: [{ text: "ordinary result" }] });
+  } finally {
+    f.runtime.dispose();
+  }
+});
 
 describe("a conversation given its own folder", () => {
   const scope = `https://agent.example:${alice}`;
