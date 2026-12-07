@@ -19,6 +19,7 @@ import { matchesEvent } from "../../features/relay/projection";
 import type { RelayData } from "../../features/relay/service";
 import { createRelaySession } from "../../features/relay/session";
 import {
+  cachedRoster,
   keypair,
   metadata,
   roster,
@@ -96,13 +97,7 @@ async function start({
       })
     : undefined;
   const persistence: HeadPersistence = {
-    readStartup: async () => ({
-      discovery: {
-        savedAt: Date.now(),
-        relayAuthor: relay.pubkey,
-        events: listed,
-      },
-    }),
+    roster: cachedRoster(relay.pubkey, listed),
     writeStartup: async () => {},
     read: async () => [],
     write: async () => {},

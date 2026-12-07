@@ -21,6 +21,7 @@ import {
   nativeSignatureChecks,
   roster,
   signed,
+  threadWindowQuery,
 } from "../features/relay/testing";
 import type { ReadFilter } from "../features/relay/events";
 
@@ -153,12 +154,14 @@ steps:
       const filters = JSON.parse(String(options?.body)) as ReadFilter[];
       if (filters.some((filter) => filter.kinds?.includes(30620)))
         definitionReads.push(filters);
+      const window = threadWindowQuery(
+        { relay, scope: origin, viewer },
+        filters,
+        events,
+      );
+      if (window) return Response.json(await window);
       const found = events.filter((event) =>
-        filters.some(
-          (filter) =>
-            // The thread has one page: nothing is older than its only reply.
-            filter.thread_cursor === undefined && matchesEvent(event, filter),
-        ),
+        filters.some((filter) => matchesEvent(event, filter)),
       );
       return Response.json(
         filters.some((filter) => filter.kinds?.includes(9))
