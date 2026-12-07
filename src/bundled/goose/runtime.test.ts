@@ -1423,11 +1423,26 @@ describe("GooseRuntime", () => {
         return "accepted";
       },
     };
-    const f = setup({ hold: true, added: [tool] });
+    const opening = gated("session/new");
+    const f = setup({ hold: true, added: [tool], wrap: opening.wrap });
     // A native call's check reads the owner's attention switch.
     Object.assign(f.agent, { attention: { enabled: () => false } });
     const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
-    await f.deliver(message("1", "@Gander propose"), { interruptible });
+    const starting = f.deliver(message("1", "@Gander propose"), {
+      interruptible,
+    });
+    try {
+      await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
+      const listed = await f.fake.servers[0]?.handler({
+        id: 1,
+        method: "tools/list",
+      });
+      expect(JSON.stringify(listed)).toContain('"name":"read"');
+      expect(JSON.stringify(listed)).not.toContain(tool.name);
+    } finally {
+      opening.release();
+      await starting;
+    }
     await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
     const process = f.goose();
     const sessionId = process?.turns[0]?.sessionId;
@@ -1456,10 +1471,12 @@ describe("GooseRuntime", () => {
     expect(() => authority?.check()).toThrow("call has ended");
     authority = undefined;
     await interruptible.mock.calls[0]?.[0]();
+    const ended = JSON.stringify(await process.mcp(sessionId, "tools/list"));
+    expect(ended).toContain('"name":"read"');
+    expect(ended).not.toContain(tool.name);
     const refused = await call();
     expect(refused?.result).toMatchObject({ isError: true });
     expect(JSON.stringify(refused)).not.toContain("accepted");
-    expect(JSON.stringify(refused)).toContain("turn has ended");
     expect(authority).toBeUndefined();
   });
 
@@ -5853,14 +5870,28 @@ describe("goose turns through the agent gateway", () => {
     });
     const native = { ...tool, name: "native_only", operation };
     const g = gateway();
+    const opening = gated("session/new");
     const f = setup({
       forwarding: g.forwarding,
       provider: "databricks",
       hold: true,
       added: [tool, native],
+      wrap: opening.wrap,
     });
     try {
-      await f.deliver(root, dispatched());
+      const starting = f.deliver(root, dispatched());
+      try {
+        await vi.waitFor(() => expect(opening.waiting()).toHaveLength(1));
+        const listed = await f.fake.servers[0]?.handler({
+          id: 1,
+          method: "tools/list",
+        });
+        expect(JSON.stringify(listed)).toContain(tool.name);
+        expect(JSON.stringify(listed)).not.toContain(native.name);
+      } finally {
+        opening.release();
+        await starting;
+      }
       await vi.waitFor(() => expect(f.fake.geese[0]?.turns).toHaveLength(1));
       const goose = f.fake.geese[0];
       const sessionId = goose?.turns[0]?.sessionId;

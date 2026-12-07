@@ -1309,25 +1309,26 @@ export class ClaudeProcess {
     if (request.subtype === "mcp_message" && this.tools) {
       const work = this.workLifetime;
       const epoch = this.callEpoch;
+      const signal = AbortSignal.any([
+        this.protectionLifetime.signal,
+        work.signal,
+        this.turnLifetime.signal,
+      ]);
+      const current = () =>
+        this.alive &&
+        (this.busy || this.working) &&
+        this.workLifetime === work &&
+        this.callEpoch === epoch;
+      const check = () => {
+        work.signal.throwIfAborted();
+        if (!current()) throw new Error("The Claude turn has ended");
+      };
       response = success({
         mcp_response: await this.tools(
           this.conversation,
           request.message,
-          AbortSignal.any([
-            this.protectionLifetime.signal,
-            work.signal,
-            this.turnLifetime.signal,
-          ]),
-          () => {
-            work.signal.throwIfAborted();
-            if (
-              !this.alive ||
-              !this.active ||
-              this.workLifetime !== work ||
-              this.callEpoch !== epoch
-            )
-              throw new Error("The Claude turn has ended");
-          },
+          signal,
+          current() && !signal.aborted ? check : undefined,
           this.context.tokens,
         ).catch((error) => ({
           jsonrpc: "2.0",

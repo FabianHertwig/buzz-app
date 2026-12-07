@@ -423,10 +423,7 @@ export class ClaudeRuntime {
     // Started ahead of need, it never stops a conversation to make room.
     (id, options) => this.spawn(id, agentEnv(id, options)),
     (_conversation, message) =>
-      respond(undefined, {}, message, this.added(), {
-        ...listing(this.added()),
-        nativeOperations: !this.target,
-      }),
+      respond(undefined, {}, message, this.added(), listing(this.added())),
     undefined,
     // A spare started with old credentials is not handed over either.
     () => JSON.stringify([addedKey(this.added()), this.credentials]),
@@ -2444,13 +2441,14 @@ export class ClaudeRuntime {
           ? entry.contexts.get(conversation)
           : undefined;
         const handle = toolContext?.handle ?? entry.handle;
+        const nativeCall = handle && !this.target ? check : undefined;
         const client = () =>
           handle &&
           appClient(handle, {
             // Each message it posts carries its session's context size.
             contextTokens: () => contextTokens,
             // Its PreToolUse hook reviews every tool, Buzz's included.
-            ...(!this.target && check ? { nativeCall: check } : {}),
+            ...(nativeCall && { nativeCall }),
             nativeToolGate: true,
             // Execution-target reads come from somewhere other than this
             // desktop; suppress managed-attachment hints at publish so a
@@ -2490,7 +2488,7 @@ export class ClaudeRuntime {
           conversation === COMMUNITY_SESSION ? entry.wakePublished : undefined;
         const reply = await respond(client, context, message, this.added(), {
           ...listing(this.added()),
-          nativeOperations: !this.target,
+          nativeOperations: !!nativeCall,
         });
         const call = message as {
           method?: string;

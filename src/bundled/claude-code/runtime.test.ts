@@ -4898,6 +4898,9 @@ it.each(["host", "self", "background"] as const)(
         arguments: { question: "Question" },
       });
       await entered;
+      expect(JSON.stringify(await mcp(process, 201, "tools/list"))).toContain(
+        "consumer_propose",
+      );
       if (turn === "host") process.finish();
       else
         process.emit({
@@ -4908,6 +4911,9 @@ it.each(["host", "self", "background"] as const)(
       await vi.waitFor(() =>
         expect(() => authority?.check()).toThrow("Claude turn has ended"),
       );
+      const ended = JSON.stringify(await mcp(process, 202, "tools/list"));
+      expect(ended).toContain('"name":"read"');
+      expect(ended).not.toContain("consumer_propose");
       await f.deliver({
         type: "mention",
         event: message("2", "@Claude continue", {
