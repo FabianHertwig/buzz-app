@@ -328,6 +328,7 @@ export class PiRuntime {
 
   /** The Pi host every agent of this type runs in, started when needed. */
   private readonly pi: Pi;
+  private readonly added: () => readonly AddedTool[];
   readonly setup: PiSetup;
 
   constructor(
@@ -340,7 +341,7 @@ export class PiRuntime {
     /** The agent's `core` memory as the host keeps it (`Agents.core`). */
     private readonly core: Agents["core"],
     /** The tools plugins add to every conversation now. */
-    private readonly added: () => readonly AddedTool[] = () => [],
+    added: () => readonly AddedTool[] = () => [],
     /** Desktop-local repository instructions; standalone hosts keep their own layout. */
     private readonly repositories: (scope: string | undefined) => string = () =>
       "",
@@ -378,6 +379,7 @@ export class PiRuntime {
     private readonly scope: (key: AgentKey) => string | undefined = (key) =>
       this.reads(key)?.scope,
   ) {
+    this.added = () => added().filter((tool) => !tool.operation);
     this.pi = new Pi(
       () => this.spawn,
       {

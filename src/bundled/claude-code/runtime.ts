@@ -652,7 +652,7 @@ export class ClaudeRuntime {
             ...this.resolveConfig(raw, true),
             workspace: execution.workspace,
           }),
-          this.added,
+          () => this.added().filter((tool) => !tool.operation),
           () => "",
           this.hook,
           undefined,

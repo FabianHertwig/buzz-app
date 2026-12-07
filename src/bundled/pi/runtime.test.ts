@@ -7,6 +7,7 @@ import {
   promptSections,
 } from "../../features/agents/activity-transcript";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import { createToolOperation } from "../../features/agents/tool-operation";
 import { pubkeyOf } from "../../features/agents/membership";
 import {
   PROMPTS_PREFIX,
@@ -1399,6 +1400,9 @@ it("hands off from Pi to another of its conversations", async () => {
 });
 
 it("lists the tools plugins add, and runs them for Pi", async () => {
+  const { operation } = createToolOperation("native_only", () => {
+    throw new Error("Native operation should not be bound");
+  });
   const lookup = vi.fn<AddedTool["call"]>(async (_client, _context, args) => {
     if (args.q === "bad") throw new Error("No such thing");
     return `found ${String(args.q)}`;
@@ -1410,10 +1414,18 @@ it("lists the tools plugins add, and runs them for Pi", async () => {
       inputSchema: { type: "object" },
       call: lookup,
     },
+    {
+      name: "native_only",
+      description: "Needs a native proof",
+      inputSchema: { type: "object" },
+      operation,
+      call: lookup,
+    },
   ]);
   await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
   const listed = host.requests("open")[0]?.params.tools as { name: string }[];
   expect(listed.at(-1)?.name).toBe("lookup");
+  expect(listed.map((tool) => tool.name)).not.toContain("native_only");
   const call = async (q: string) =>
     (
       await host.processes[0]?.tool({

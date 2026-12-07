@@ -43,6 +43,11 @@ const message =
 const root = "b".repeat(64);
 const client = { viewer, selected: origin };
 const messageLink = `buzz://message?channel=general&id=${message}&thread=${root}`;
+const qualifiedMessageLink = `buzz://message-at?${new URLSearchParams({
+  community: elsewhere,
+  channel: "general",
+  id: message,
+})}`;
 // The retired `buzz://open?target=…` locator is an unknown host like any other.
 const locator =
   "buzz://open?target=%7B%22version%22%3A1%2C%22kind%22%3A%22home%22%7D";
@@ -900,6 +905,32 @@ it.each(["viewer", "selected"] as const)(
         reason: "denied",
       });
       expect(t.host.navigation.open).not.toHaveBeenCalled();
+    } finally {
+      t.stop();
+    }
+  },
+);
+it.each(["viewer", "selected"] as const)(
+  "holds a qualified message for its original viewer when the %s changes",
+  async (key) => {
+    const t = harness({ ...ready, status: "loading" }, [qualifiedMessageLink]);
+    try {
+      await vi.waitFor(() => expect(t.host.accepted).toHaveBeenCalledOnce());
+      t.become({
+        ...ready,
+        [key]: key === "viewer" ? "f".repeat(64) : "https://third.example",
+      });
+      if (key === "viewer") {
+        expect(t.host.fail).toHaveBeenCalledWith("denied");
+        expect(t.host.navigation.open).not.toHaveBeenCalled();
+      } else {
+        expect(t.host.navigation.open).toHaveBeenCalledWith(
+          expect.objectContaining({
+            scope: { viewer, communityOrigin: elsewhere },
+            messageId: message,
+          }),
+        );
+      }
     } finally {
       t.stop();
     }

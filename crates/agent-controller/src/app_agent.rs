@@ -296,13 +296,17 @@ impl AppAgent {
         Ok(tags)
     }
     /// NIP-98 authorization for posting `body` to this agent's community, as
-    /// a write (`/events`), a read (`/query`) or a profile name search
-    /// (`/profiles/search`).
+    /// a write (`/events`), a read (`/query`, `/channels/latest-public-post`)
+    /// or a profile name search (`/profiles/search`).
     pub fn http_auth(&self, key: &Secret, url: &str, body: &[u8]) -> Result<serde_json::Value> {
         if key.pubkey() != self.pubkey {
             return Err("Agent identity changed".into());
         }
-        if url != self.events_url() && url != self.query_url() && url != self.profile_search_url() {
+        if url != self.events_url()
+            && url != self.query_url()
+            && url != self.latest_public_post_url()
+            && url != self.profile_search_url()
+        {
             return Err("Agents post only to their community".into());
         }
         key.profile_auth(url, body)

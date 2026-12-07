@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { modelCache, picks } from "./models";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import { actualTurnNotes } from "../../features/agents/mention-context";
+import { createToolOperation } from "../../features/agents/tool-operation";
 import type { Delivery } from "../../features/agents/service";
 import type { Host } from "../../features/host/service";
 import type { RelayData } from "../../features/relay/service";
@@ -1022,7 +1023,13 @@ describe("AcpRuntime", () => {
       inputSchema: { type: "object" },
       call: async () => ({ content: [] }) as never,
     });
-    let added: readonly AddedTool[] = [tool("pin")];
+    const { operation } = createToolOperation("native_only", () => {
+      throw new Error("Native operation should not be bound");
+    });
+    let added: readonly AddedTool[] = [
+      tool("pin"),
+      { ...tool("native_only"), operation },
+    ];
     const config = await confirmed();
     const { fake, deliver, sync } = setup({}, { added: () => added });
     sync(config);
@@ -1034,6 +1041,7 @@ describe("AcpRuntime", () => {
     const listed = await harness?.mcp(one, "tools/list");
     const result = listed?.result as { tools?: { name: string }[] } | undefined;
     expect(result?.tools?.map((t) => t.name)).toContain("pin");
+    expect(result?.tools?.map((t) => t.name)).not.toContain("native_only");
     await flush(50);
     added = [tool("pin"), tool("star")];
     const reply = message("2", "@Opal two");

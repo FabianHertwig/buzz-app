@@ -259,6 +259,7 @@ export class AcpRuntime {
   private readonly lists = new Map<string, readonly Conversation[]>();
   private generations = 0;
   private readonly retiring = new Map<string, Promise<void>>();
+  private readonly added: () => readonly AddedTool[];
 
   constructor(
     private readonly host: Host,
@@ -267,14 +268,16 @@ export class AcpRuntime {
     /** The agent's `core` memory as the host keeps it (`Agents.core`). */
     private readonly core: Agents["core"],
     /** The tools plugins add to every session now. */
-    private readonly added: () => readonly AddedTool[] = () => [],
+    added: () => readonly AddedTool[] = () => [],
     /** Each launch's models, fed by its sessions' option state. */
     private readonly cache?: ModelCache,
     /** Where saved conversations are kept on this device. */
     private readonly storage: Storage = globalThis.localStorage,
     /** Agent storage, where what each session started with is kept. */
     private readonly agentStore: AgentStore = localStore(storage),
-  ) {}
+  ) {
+    this.added = () => added().filter((tool) => !tool.operation);
+  }
 
   private get spawn(): Spawn {
     const spawn = this.host.spawn?.bind(this.host);

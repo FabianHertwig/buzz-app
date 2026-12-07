@@ -458,6 +458,7 @@ fn signs_only_bounded_kinds_with_the_saved_attestation() {
     for url in [
         agent.events_url(),
         agent.query_url(),
+        agent.latest_public_post_url(),
         agent.profile_search_url(),
     ] {
         let auth = agent.http_auth(&key, &url, b"{}").unwrap();

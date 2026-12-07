@@ -940,7 +940,7 @@ export class CodexRuntime {
           ...this.resolveConfig(raw, true),
           workspace: execution.workspace,
         }),
-        this.added,
+        () => this.added().filter((tool) => !tool.operation),
         () => "",
         this.hooks && { serve: transport.serve, run: this.hooks.run },
         undefined,
