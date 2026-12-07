@@ -279,7 +279,7 @@ impl Root {
         let mut folder = self.base.clone();
         for name in rest.components() {
             folder.push(name);
-            if real_folder(&folder)? {
+            if self.checked(&folder)? {
                 continue;
             }
             let builder = fs::DirBuilder::new();
@@ -294,11 +294,39 @@ impl Root {
                 Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
                 Err(error) => return Err(io(error)),
             }
-            if !real_folder(&folder)? {
+            if !self.checked(&folder)? {
                 return Err(Error::Invalid("a vault folder is a link or not a folder"));
             }
         }
         Ok(())
+    }
+    /// Whether `dir` is there, checking each folder from the OS account's
+    /// home down as `ensure` does: a missing one is absence, but a link or
+    /// file where Buzz keeps a folder is an error, so a missing record or
+    /// owners folder never hides one.
+    fn found(&self, dir: &Path) -> Result<bool> {
+        let rest = dir
+            .strip_prefix(&self.base)
+            .map_err(|_| Error::Unavailable)?;
+        let mut folder = self.base.clone();
+        for name in rest.components() {
+            folder.push(name);
+            if !self.checked(&folder)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    /// Whether `folder`, below the OS account's home, is a folder; absent is
+    /// `false`. `.buzz-foundation` is the OS user's to place, so it may link to
+    /// a folder elsewhere. Every folder Buzz makes inside it must be real:
+    /// cleanup lists and removes through them, so a link would lead it out.
+    fn checked(&self, folder: &Path) -> Result<bool> {
+        if folder.parent() == Some(self.base.as_path()) {
+            followed_folder(folder)
+        } else {
+            real_folder(folder)
+        }
     }
     /// A lock file, opened writable since some platforms lock exclusively
     /// only through a writable handle; created only when `create`.
@@ -337,6 +365,9 @@ impl Root {
     /// after taking the lifetime fence again: a change means its identity was
     /// signed out meanwhile.
     pub fn custody(&self) -> Result<u64> {
+        if !self.found(&self.dir)? {
+            return Ok(0);
+        }
         match fs::symlink_metadata(self.dir.join(CUSTODY)) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(0),
             Err(error) => Err(io(error)),
@@ -349,6 +380,9 @@ impl Root {
     /// another account is `Some(None)`, never absence; failing to read it is
     /// an error.
     pub fn pending(&self) -> Result<Option<Option<Intent>>> {
+        if !self.found(&self.dir)? {
+            return Ok(None);
+        }
         let path = self.dir.join(INTENT);
         let file = match open_nofollow(&path, false, false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
@@ -490,7 +524,7 @@ impl Root {
     /// temporaries, or only `viewer`'s. Names Buzz doesn't use are skipped
     /// unopened; a name it uses that isn't a regular file is an error.
     fn list(&self, viewer: Option<&str>) -> Result<BTreeMap<String, Files>> {
-        if !self.owners_found()? {
+        if !self.found(&self.owners())? {
             return Ok(BTreeMap::new());
         }
         let entries = match fs::read_dir(self.owners()) {
@@ -524,17 +558,6 @@ impl Root {
             }
         }
         Ok(owners)
-    }
-
-    /// Whether the owners folder exists. It and every folder above it must be
-    /// a real folder or absent: cleanup lists and removes through them, so a
-    /// link would lead it out of the vault.
-    fn owners_found(&self) -> Result<bool> {
-        let owners = self.owners();
-        for folder in owners.ancestors().take_while(|path| *path != self.base) {
-            real_folder(folder)?;
-        }
-        real_folder(&owners)
     }
 
     fn temps(&self, viewer: &str) -> Result<Vec<PathBuf>> {
@@ -1301,6 +1324,17 @@ fn real_folder(path: &Path) -> Result<bool> {
         Err(error) => Err(io(error)),
         Ok(meta) if meta.is_dir() => Ok(true),
         Ok(_) => Err(Error::Invalid("a vault folder is a link or not a folder")),
+    }
+}
+
+/// Like `real_folder`, but following a link to the folder it names; a link
+/// to anything else, or to nothing, is an error.
+fn followed_folder(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(_) => Err(Error::Invalid("a vault folder is not a folder")),
+        Err(error) if error.kind() == ErrorKind::NotFound => real_folder(path),
+        Err(error) => Err(io(error)),
     }
 }
 

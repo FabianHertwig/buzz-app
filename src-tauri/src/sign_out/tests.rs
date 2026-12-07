@@ -1045,7 +1045,8 @@ fn preparation_commits_the_intent_before_stopping_agents() {
         || closed.set(true),
         || {
             assert!(intent(&paths).is_some());
-            assert!(!paths.marker.exists(), "no second pending record");
+            // An older Buzz opened next finishes the local cleanup too.
+            assert_eq!(pending(&paths.marker).unwrap(), Some(choices(true)));
             assert!(closed.get(), "signing closes before agents stop");
             stopped.set(true);
             async { Ok(()) }
@@ -1074,6 +1075,42 @@ fn an_intent_write_failure_stops_nothing() {
     ))
     .unwrap_err();
     assert_eq!(failure, refuse(NOT_PREPARED));
+}
+
+/// The marker can't be written once the intent is: the intent stays, signing
+/// closes and Buzz exits, and the next launch finishes it from the intent.
+#[cfg(unix)]
+#[test]
+fn a_marker_failure_after_the_intent_keeps_it_and_exits_natively() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, paths, keys) = with_credentials();
+    let instance = boot(&paths, no_agents, |_| panic!("no sign-out")).unwrap();
+    // The marker's folder takes no new file.
+    let set = |mode| fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+    set(0o500);
+    let (closes, exited) = (Cell::new(0), Cell::new(false));
+    let result = run(attempt(
+        &instance,
+        &paths,
+        PLAIN,
+        || Ok((Some(OWNER_A.to_owned()), ())),
+        || async { Ok(()) },
+        || closes.set(closes.get() + 1),
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+        || {
+            // Once on commit, and again on the fenced path before the exit.
+            assert_eq!(closes.get(), 2, "signing closes before the exit");
+            exited.set(true);
+            async { Err(refuse("exited")) }
+        },
+    ));
+    set(0o700);
+    assert_eq!(result, Err(refuse("exited")));
+    assert!(exited.get());
+    assert!(intent(&paths).is_some() && !paths.marker.exists());
+    drop(instance);
+    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert!(intent(&paths).is_none() && !keys.has(OWNER_A) && keys.has(OWNER_B));
 }
 
 #[test]
@@ -2431,8 +2468,9 @@ fn a_sign_out_erases_only_the_departing_identitys_saved_credentials() {
     let (dir, paths, keys) = with_credentials();
     let before = vault_files(dir.path());
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
-    // Recorded beside the credentials only; nothing is removed until the next launch.
-    assert!(!paths.marker.exists());
+    // Recorded beside the credentials and in the marker; nothing is removed
+    // until the next launch.
+    assert_eq!(pending(&paths.marker).unwrap(), Some(PLAIN));
     assert_eq!(vault_files(dir.path()), before);
     let removed = Cell::new(0);
     let instance = boot(&paths, no_agents, |_| {
@@ -2442,6 +2480,7 @@ fn a_sign_out_erases_only_the_departing_identitys_saved_credentials() {
     .unwrap();
     assert_eq!(removed.get(), 1, "the human key goes as before");
     assert_eq!(finished(&paths.finished).unwrap(), 1);
+    assert!(!paths.marker.exists());
     assert!(!keys.has(OWNER_A));
     assert!(keys.has(OWNER_B));
     assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
@@ -2479,21 +2518,47 @@ fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
         Some(FAILED.into())
     );
     assert!(keys.has(OWNER_A));
-    assert!(intent(&paths).is_some());
+    assert!(intent(&paths).is_some() && paths.marker.exists());
     keys.refuse_delete.store(false, Ordering::SeqCst);
-    // The local cleanup fails after the credentials went: still owed, not counted.
+    // The local cleanup fails after the credentials went: still owed, not
+    // counted, and still marked for an older Buzz.
     assert_eq!(
         boot(&paths, no_agents, |_| Err("denied".into())).err(),
         Some(FAILED.into())
     );
     assert!(!keys.has(OWNER_A));
-    assert!(intent(&paths).is_some());
+    assert!(intent(&paths).is_some() && paths.marker.exists());
     assert_eq!(paths.vault().unwrap().custody().unwrap(), 0);
     assert_eq!(finished(&paths.finished).unwrap(), 0);
-    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    // The local cleanup finishes but custody can't advance: the marker goes
+    // with the local work, and the intent alone is left.
+    let custody = paths.vault().unwrap().folder().join("custody-finished");
+    fs::create_dir(&custody).unwrap();
+    assert_eq!(
+        boot(&paths, no_agents, |_| Ok(())).err(),
+        Some(FAILED.into())
+    );
+    fs::remove_dir(&custody).unwrap();
+    assert!(intent(&paths).is_some() && !paths.marker.exists());
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    // The retry finishes from the intent alone, adding no file beside the
+    // local storage, so a folder that takes none doesn't strand it.
+    #[cfg(unix)]
+    let writable = |mode| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    #[cfg(unix)]
+    writable(0o500);
+    let retried = boot(&paths, no_agents, |_| Ok(()));
+    #[cfg(unix)]
+    writable(0o700);
+    let _instance = retried.unwrap();
     assert_eq!(intent(&paths), None);
     assert_eq!(paths.vault().unwrap().custody().unwrap(), 1);
-    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    // The local cleanup ran again, so it counts again: not one per sign-out.
+    assert_eq!(finished(&paths.finished).unwrap(), 2);
+    assert!(!paths.marker.exists());
     assert!(keys.has(OWNER_B));
     assert_eq!(of(&vault_files(dir.path()), OWNER_A), Vec::new());
 }
@@ -2787,6 +2852,7 @@ fn a_sign_out_recorded_with_other_storage_finishes_from_any_launch_before_its_mi
     assert!(!elsewhere.app_data.exists() && !elsewhere.others[0].exists());
     assert!(!elsewhere.backups.exists());
     assert_eq!(finished(&elsewhere.finished).unwrap(), 1);
+    assert!(!elsewhere.marker.exists());
     // Only what it recorded: this launch's own storage stays.
     assert!(paths.app_data.join("archive.sqlite3").exists());
     assert!(paths.others[0].join("localstorage").exists());
@@ -2898,12 +2964,34 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
     let (dir, paths, keys) = with_credentials();
     let before = vault_files(dir.path());
     mark(&paths, false, false);
-    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
     assert!(!paths.marker.exists());
     assert_eq!(finished(&paths.finished).unwrap(), 1);
     assert_eq!(vault_files(dir.path()), before);
     assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
     assert_eq!(paths.vault().unwrap().custody().unwrap(), 0);
+    drop(instance);
+    // A sign-out this build began, finished as an older Buzz would, by the
+    // marker steps the two share (its algorithm, not an older build): the
+    // local cleanup runs, but the intent stays and saved credentials refuse
+    // every use until a newer launch finishes it.
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    let removed = Cell::new(0);
+    finish_pending(&paths, no_agents, |_| {
+        removed.set(removed.get() + 1);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(removed.get(), 1);
+    assert!(!paths.marker.exists() && intent(&paths).is_some());
+    assert_eq!(
+        read_saved(&paths, OWNER_B),
+        Err(secret_vault::Error::SigningOut)
+    );
+    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert!(intent(&paths).is_none() && !keys.has(OWNER_A) && keys.has(OWNER_B));
+    // The newer launch repeats the local cleanup the older one did.
+    assert_eq!(finished(&paths.finished).unwrap(), 3);
 }
 
 #[test]
@@ -2961,6 +3049,20 @@ fn an_unfound_credential_folder_stops_the_launch_before_any_local_step() {
 #[test]
 fn different_pending_sign_outs_refuse_and_keep_both() {
     let (_dir, paths, keys) = with_credentials();
+    // An older Buzz's marker, even an unreadable one, is never replaced.
+    fs::write(&paths.marker, "{").unwrap();
+    let refused = run(prepare(
+        &paths,
+        PLAIN,
+        nobody,
+        || -> std::future::Ready<Result<(), Failure>> { panic!("paired tools stay") },
+        || panic!("nothing was committed"),
+        || -> std::future::Ready<Result<(), String>> { panic!("agents must not stop") },
+    ));
+    assert_eq!(refused, Err(refuse(PENDING_ELSEWHERE)));
+    assert_eq!(fs::read(&paths.marker).unwrap(), b"{");
+    assert_eq!(intent(&paths), None);
+    fs::remove_file(&paths.marker).unwrap();
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
     mark(&paths, true, false);
     assert_eq!(

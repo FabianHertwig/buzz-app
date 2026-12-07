@@ -1077,7 +1077,8 @@ fn finish(
     missing(fs::remove_dir_all(&paths.media))
         .map_err(|error| format!("delete saved images: {error}"))?;
     // Record it before the marker goes; a resumed attempt records it again. A
-    // new-format sign-out has no marker here.
+    // new-format sign-out's marker goes here too: once this local cleanup is
+    // done, it owes an older Buzz nothing, though its intent stays until last.
     OpenOptions::new()
         .create(true)
         .append(true)
@@ -1113,6 +1114,9 @@ fn fenced() -> Failure {
 /// Deleting is left to the next launch. The intent names `owner`, who is
 /// signed in now, and where this launch keeps its storage; it is recorded
 /// beside saved plugin credentials, so every copy of this build sees it.
+/// Its choices then go in the marker too, so an older Buzz opened next still
+/// does the local cleanup. Two files can't commit together: a failure between
+/// them leaves the intent alone, which only a newer Buzz sees.
 async fn prepare<V, S, G>(
     paths: &Paths,
     choices: Choices,
@@ -1133,6 +1137,15 @@ where
     match paths.vault().and_then(|vault| vault.pending()) {
         Ok(None) => {}
         Ok(Some(_)) => return Err(refuse(PENDING_ELSEWHERE)),
+        Err(error) => {
+            eprintln!("buzz: sign out refused: {error}");
+            return Err(refuse(NOT_PREPARED));
+        }
+    }
+    // Nor is an older Buzz's marker replaced, even one this can't read.
+    match fs::symlink_metadata(&paths.marker) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Ok(_) => return Err(refuse(PENDING_ELSEWHERE)),
         Err(error) => {
             eprintln!("buzz: sign out refused: {error}");
             return Err(refuse(NOT_PREPARED));
@@ -1182,10 +1195,36 @@ where
     }
     // Committed: the key is removed at the next launch, so it signs or pairs nothing more.
     close();
+    // The intent stays whatever happens here: a launch may already rely on it.
+    if let Err(error) = publish_marker(&paths.marker, choices) {
+        eprintln!("buzz: could not record sign-out for older builds: {error}");
+        return Err(fenced());
+    }
     shutdown().await.map_err(|error| {
         eprintln!("buzz: agents did not stop: {error}");
         fenced()
     })
+}
+
+/// Write `choices` where a Buzz from before saved plugin credentials looks
+/// for a pending sign-out, never replacing a marker: through a private
+/// temporary, synced with its folder, so it is there whole or absent.
+fn publish_marker(marker: &Path, choices: Choices) -> std::io::Result<()> {
+    use std::io::Write;
+    let folder = marker.parent().ok_or(ErrorKind::NotFound)?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".sign-out-pending.")
+        .tempfile_in(folder)?;
+    staged.write_all(&serde_json::to_vec(&choices)?)?;
+    staged.as_file().sync_all()?;
+    staged
+        .persist_noclobber(marker)
+        .map_err(|error| error.error)?;
+    // std can't sync a folder on Windows.
+    if cfg!(unix) {
+        File::open(folder)?.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Admit, commit and shut down. A refusal before the marker withdraws; any

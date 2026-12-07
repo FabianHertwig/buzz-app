@@ -752,6 +752,9 @@ fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes()
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Invalid(_))
     ));
+    // Nor does a missing record or count beneath it read as none.
+    assert!(matches!(f.root.pending(), Err(Error::Invalid(_))));
+    assert!(matches!(f.root.custody(), Err(Error::Invalid(_))));
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     fs::remove_file(f.root.base.join(".buzz-foundation/plugin-vaults")).unwrap();
     // Created folders are private.
@@ -773,6 +776,59 @@ fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes()
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+}
+
+/// The OS user may keep `.buzz-foundation` elsewhere through a link; the
+/// folders Buzz makes inside it still can't be links.
+#[cfg(unix)]
+#[test]
+fn a_linked_buzz_foundation_folder_is_trusted_and_nothing_below_it() {
+    use std::os::unix::fs::symlink;
+    let home = tempfile::tempdir().unwrap();
+    let chosen = tempfile::tempdir().unwrap();
+    fs::write(chosen.path().join("unrelated"), b"kept").unwrap();
+    let top = home.path().join(".buzz-foundation");
+    symlink(chosen.path(), &top).unwrap();
+    let root = Root::at(home.path().to_owned(), Build::Debug);
+    let keys = Arc::new(FakeKeys::default());
+    let vault = Vault::open(root.clone(), keys.clone()).unwrap();
+    // Registration reaches disk before any key, through the link too.
+    inject(Point::Register);
+    assert!(matches!(
+        vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Io(_))
+    ));
+    assert!(!keys.has(A));
+    vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert_eq!(&vault.read(A, &ns("p"), PLUGIN, &api()).unwrap()[..], VALUE);
+    assert!(chosen.path().join("plugin-vaults/debug/owners").is_dir());
+    assert_eq!(root.pending().unwrap(), None);
+    let done = root.complete().unwrap();
+    done.retire_owner(keys.as_ref(), A).unwrap();
+    drop(done);
+    assert!(!keys.has(A));
+    assert_eq!(fs::read(chosen.path().join("unrelated")).unwrap(), b"kept");
+    // A linked build folder is refused, even with no record beneath it.
+    let build = chosen.path().join("plugin-vaults/debug");
+    fs::rename(&build, chosen.path().join("moved")).unwrap();
+    symlink(chosen.path().join("moved"), &build).unwrap();
+    keys.calls();
+    assert!(matches!(root.pending(), Err(Error::Invalid(_))));
+    assert!(matches!(root.custody(), Err(Error::Invalid(_))));
+    assert!(matches!(
+        vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(root.complete().err(), Some(Error::Invalid(_))));
+    assert!(keys.calls().is_empty());
+    // A link to a file or to nothing is no folder.
+    for target in [chosen.path().join("unrelated"), home.path().join("absent")] {
+        fs::remove_file(&top).unwrap();
+        symlink(&target, &top).unwrap();
+        assert!(matches!(root.pending(), Err(Error::Invalid(_))));
+        assert!(matches!(root.hold().err(), Some(Error::Invalid(_))));
+    }
+    assert_eq!(fs::read(chosen.path().join("unrelated")).unwrap(), b"kept");
 }
 
 #[cfg(unix)]
