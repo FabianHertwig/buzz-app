@@ -7645,16 +7645,22 @@ export class AgentsService extends Service implements Agents {
   }
   /** Each row as a membership, with its key. */
   private withKeys(rows: readonly AgentIdentity[]): readonly Member[] {
-    return rows.map((row) =>
-      Object.freeze({
-        ...row,
-        key: agentKey(
-          row.pubkey,
-          storedOrigin(row.relay) ?? row.relay,
-          homeOf(row),
-        ),
-      }),
+    const previous = new Map(
+      this.identities.map((member) => [member.key, member]),
     );
+    return rows.map((row) => {
+      const key = agentKey(
+        row.pubkey,
+        storedOrigin(row.relay) ?? row.relay,
+        homeOf(row),
+      );
+      const next = { ...row, key };
+      const member = previous.get(key);
+      // In-flight calls hold the membership. An unchanged native row retains it.
+      return member && JSON.stringify(member) === JSON.stringify(next)
+        ? member
+        : Object.freeze(next);
+    });
   }
   /** The agent's home record, which keeps its config: as saved or, without
    * one, its type's defaults, kept in memory until a save stores them.

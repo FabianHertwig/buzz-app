@@ -60,6 +60,13 @@ export type AddedTool = Readonly<{
 }>;
 type Listed = Pick<AddedTool, "name" | "description" | "inputSchema">;
 
+export function addedToolsForSession(
+  added: readonly AddedTool[],
+  nativeOperations = false,
+): readonly AddedTool[] {
+  return nativeOperations ? added : added.filter((tool) => !tool.operation);
+}
+
 export { isFinalMessage, isMessageTool, MESSAGE_TOOLS } from "./message-tools";
 
 export type BuzzSession = Readonly<{ tools: readonly Tool[] }>;

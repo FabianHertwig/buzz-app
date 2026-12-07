@@ -32,6 +32,7 @@ import {
   sessionHint,
   sessionTools,
   turnNote,
+  addedToolsForSession,
 } from "../../buzz-mcp/session-tools";
 import { turnChannel, turnOf } from "../../features/agent-harness/plugin-wake";
 import { SessionControls } from "../../features/agent-harness/session-control";
@@ -379,7 +380,7 @@ export class PiRuntime {
     private readonly scope: (key: AgentKey) => string | undefined = (key) =>
       this.reads(key)?.scope,
   ) {
-    this.added = () => added().filter((tool) => !tool.operation);
+    this.added = () => addedToolsForSession(added());
     this.pi = new Pi(
       () => this.spawn,
       {

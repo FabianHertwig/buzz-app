@@ -6863,49 +6863,74 @@ describe("an agent in several communities", () => {
       await denied;
     });
 
-    it.each(["revocation", "source", "destination", "result review"])(
-      "discards a pending result after %s changes",
-      async (change) => {
-        const f = await fixture();
-        const pending = runnerGate<unknown>();
-        const review = runnerGate<void>();
-        const enteredReview = runnerGate<void>();
-        f.native.latestPublicPost.mockReturnValue(pending.promise);
-        if (change === "result review") {
-          f.client.protect = async (action) => {
-            if (
-              action.kind !== "tool-result" ||
-              typeof action.content !== "string"
-            )
-              return;
-            enteredReview.resolve(undefined);
-            await review.promise;
-          };
-        }
-        const reading = f.read();
-        const denied = expect(reading).rejects.toThrow();
-        try {
-          await f.pick("allow");
-          await vi.waitFor(() =>
-            expect(f.native.latestPublicPost).toHaveBeenCalledOnce(),
+    it("returns an approved result after an unrelated agent refresh", async () => {
+      const f = await fixture();
+      const pending = runnerGate<unknown>();
+      f.native.latestPublicPost.mockReturnValue(pending.promise);
+      const reading = f.read();
+      await f.pick("allow");
+      await vi.waitFor(() =>
+        expect(f.native.latestPublicPost).toHaveBeenCalledOnce(),
+      );
+      await f.service.create({ type: "example/echo", name: "Another agent" });
+      pending.resolve(response);
+      await expect(reading).resolves.toContain(post.id);
+    });
+
+    it.each([
+      "revocation",
+      "source",
+      "destination",
+      "membership",
+      "result review",
+    ])("discards a pending result after %s changes", async (change) => {
+      const f = await fixture();
+      const pending = runnerGate<unknown>();
+      const review = runnerGate<void>();
+      const enteredReview = runnerGate<void>();
+      f.native.latestPublicPost.mockReturnValue(pending.promise);
+      if (change === "result review") {
+        f.client.protect = async (action) => {
+          if (
+            action.kind !== "tool-result" ||
+            typeof action.content !== "string"
+          )
+            return;
+          enteredReview.resolve(undefined);
+          await review.promise;
+        };
+      }
+      const reading = f.read();
+      const denied = expect(reading).rejects.toThrow();
+      try {
+        await f.pick("allow");
+        await vi.waitFor(() =>
+          expect(f.native.latestPublicPost).toHaveBeenCalledOnce(),
+        );
+        if (change === "revocation") await f.pick("cancel");
+        if (change === "source") f.connect(false);
+        if (change === "destination") f.second.connect(false);
+        if (change === "membership") {
+          const rows = await f.native.list();
+          f.native.list.mockResolvedValueOnce(
+            rows.filter((row) => row.relay !== "wss://other.example.test"),
           );
-          if (change === "revocation") await f.pick("cancel");
-          if (change === "source") f.connect(false);
-          if (change === "destination") f.second.connect(false);
-          pending.resolve(response);
-          if (change === "result review") {
-            await enteredReview.promise;
-            await f.pick("cancel");
-          }
-          review.resolve(undefined);
-          await denied;
-          expect(f.notices.snapshot()).toEqual([]);
-        } finally {
-          pending.resolve(response);
-          review.resolve(undefined);
+          await f.service.refresh();
+          await f.service.refresh();
         }
-      },
-    );
+        pending.resolve(response);
+        if (change === "result review") {
+          await enteredReview.promise;
+          await f.pick("cancel");
+        }
+        review.resolve(undefined);
+        await denied;
+        expect(f.notices.snapshot()).toEqual([]);
+      } finally {
+        pending.resolve(response);
+        review.resolve(undefined);
+      }
+    });
   });
 
   describe("with config channels", () => {

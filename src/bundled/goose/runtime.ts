@@ -2083,10 +2083,9 @@ export class GooseRuntime {
       // A call in a conversation answers only while its turn runs unstopped.
       // A forwarded turn's session runs in its own goose, outside `sessions`;
       // its work signal alone ends its calls.
+      const forwarded = !!conversation && entry.forwarding.has(conversation);
       const current =
-        conversation &&
-        !entry.forwarding.has(conversation) &&
-        entry.sessions.current(conversation);
+        conversation && !forwarded && entry.sessions.current(conversation);
       const turn =
         current &&
         (() => {
@@ -2148,7 +2147,9 @@ export class GooseRuntime {
           remembered: () => this.forget(agent),
         });
       const context = (conversation && entry.contexts.get(conversation)) || {};
-      return respond(client, context, message, this.added());
+      return respond(client, context, message, this.added(), {
+        nativeOperations: !forwarded,
+      });
     };
     entry.tools = tools;
     const get = (

@@ -45,6 +45,7 @@ import {
   sessionHint,
   turnNote,
   isFinalMessage,
+  addedToolsForSession,
 } from "../../buzz-mcp/session-tools";
 import {
   unsupportedSynced,
@@ -422,7 +423,10 @@ export class ClaudeRuntime {
     // Started ahead of need, it never stops a conversation to make room.
     (id, options) => this.spawn(id, agentEnv(id, options)),
     (_conversation, message) =>
-      respond(undefined, {}, message, this.added(), listing(this.added())),
+      respond(undefined, {}, message, this.added(), {
+        ...listing(this.added()),
+        nativeOperations: !this.target,
+      }),
     undefined,
     // A spare started with old credentials is not handed over either.
     () => JSON.stringify([addedKey(this.added()), this.credentials]),
@@ -652,7 +656,7 @@ export class ClaudeRuntime {
             ...this.resolveConfig(raw, true),
             workspace: execution.workspace,
           }),
-          () => this.added().filter((tool) => !tool.operation),
+          () => addedToolsForSession(this.added()),
           () => "",
           this.hook,
           undefined,
@@ -2484,13 +2488,10 @@ export class ClaudeRuntime {
         const context = toolContext?.context ?? {};
         const published =
           conversation === COMMUNITY_SESSION ? entry.wakePublished : undefined;
-        const reply = await respond(
-          client,
-          context,
-          message,
-          this.added(),
-          listing(this.added()),
-        );
+        const reply = await respond(client, context, message, this.added(), {
+          ...listing(this.added()),
+          nativeOperations: !this.target,
+        });
         const call = message as {
           method?: string;
           params?: { name?: unknown; arguments?: unknown };

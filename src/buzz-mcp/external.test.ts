@@ -4,6 +4,7 @@ import type { ExternalScope } from "../features/agents/external-connection";
 import { respondExternal } from "./external";
 import { respond } from "./rpc";
 import type { AddedTool } from "./session-tools";
+import { createToolOperation } from "../features/agents/tool-operation";
 
 const note: AddedTool = {
   name: "notes_plugin_get",
@@ -147,6 +148,19 @@ it("follows plugin tools as they are added and removed", async () => {
     "result.isError",
     true,
   );
+});
+
+it("omits operations that need an active native call", async () => {
+  const { call, list, setAdded } = fixture();
+  const { operation } = createToolOperation("native_only", () => {
+    throw new Error("Native operation should not be bound");
+  });
+  const tool = { ...note, name: "native_only", operation };
+  setAdded([note, tool]);
+  const names = (await list()).result.tools.map(({ name }) => name);
+  expect(names).toContain(note.name);
+  expect(names).not.toContain(tool.name);
+  expect(await call(tool.name, {})).toHaveProperty("result.isError", true);
 });
 
 it("passes full arguments to the native handler", async () => {

@@ -1432,6 +1432,17 @@ describe("GooseRuntime", () => {
     const process = f.goose();
     const sessionId = process?.turns[0]?.sessionId;
     if (!process || !sessionId) throw new Error("Goose turn did not start");
+    expect(await process.mcp(sessionId, "tools/list")).toMatchObject({
+      result: {
+        tools: expect.arrayContaining([
+          {
+            name: tool.name,
+            description: tool.description,
+            inputSchema: tool.inputSchema,
+          },
+        ]),
+      },
+    });
     const call = () =>
       process.mcp(sessionId, "tools/call", {
         name: tool.name,
@@ -5837,12 +5848,16 @@ describe("goose turns through the agent gateway", () => {
         return "saved";
       },
     };
+    const { operation } = createToolOperation("native_only", () => {
+      throw new Error("Native operation should not be bound");
+    });
+    const native = { ...tool, name: "native_only", operation };
     const g = gateway();
     const f = setup({
       forwarding: g.forwarding,
       provider: "databricks",
       hold: true,
-      added: [tool],
+      added: [tool, native],
     });
     try {
       await f.deliver(root, dispatched());
@@ -5850,6 +5865,15 @@ describe("goose turns through the agent gateway", () => {
       const goose = f.fake.geese[0];
       const sessionId = goose?.turns[0]?.sessionId;
       if (!goose || !sessionId) throw new Error("Forwarded turn missing");
+      const listed = await goose.mcp(sessionId, "tools/list");
+      expect(JSON.stringify(listed)).toContain(tool.name);
+      expect(JSON.stringify(listed)).not.toContain(native.name);
+      expect(
+        await goose.mcp(sessionId, "tools/call", {
+          name: native.name,
+          arguments: {},
+        }),
+      ).toMatchObject({ result: { isError: true } });
       const call = () =>
         goose.mcp(sessionId, "tools/call", { name: tool.name, arguments: {} });
       expect(await call()).not.toMatchObject({ result: { isError: true } });
