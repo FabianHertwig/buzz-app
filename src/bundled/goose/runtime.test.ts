@@ -2726,6 +2726,70 @@ describe("GooseRuntime", () => {
     ]);
   });
 
+  it("reopens the tool catalog only when a provider change crosses operation support", async () => {
+    const { operation } = createToolOperation("example/proposal", () => {
+      throw new Error("The fixture only lists tools");
+    });
+    const tool = {
+      name: "consumer_propose",
+      description: "Propose a question.",
+      inputSchema: { type: "object" },
+      operation,
+      call: vi.fn(async () => "accepted"),
+    };
+    const { agent, deliver, fake, runtime } = setup({
+      hold: true,
+      added: [tool],
+    });
+    const first = message("1", "@Gander which model?");
+    const prompt = async (index: number, provider: string) => {
+      runtime.sync([
+        {
+          ...agent,
+          config: { ...DEFAULT_CONFIG, provider },
+        } as unknown as Agent,
+      ]);
+      await deliver(
+        index === 0
+          ? first
+          : message(String(index + 1), "@Gander and now?", {
+              tags: [
+                ["h", channel],
+                ["e", first.id, "", "reply"],
+                ["p", self],
+              ],
+            }),
+      );
+      await vi.waitFor(() =>
+        expect(fake.geese[0]?.turns).toHaveLength(index + 1),
+      );
+      const goose = fake.geese[0];
+      const turn = goose?.turns[index];
+      if (!goose || !turn) throw new Error("Goose turn did not start");
+      const list = JSON.stringify(
+        await goose.mcp(turn.sessionId, "tools/list"),
+      );
+      turn.finish();
+      await flush(100);
+      expect(list).toContain('"name":"read"');
+      return { id: turn.sessionId, offered: list.includes(tool.name) };
+    };
+    try {
+      const first = await prompt(0, "openrouter");
+      expect(first.offered).toBe(false);
+      expect(await prompt(1, "anthropic")).toEqual(first);
+      const supported = await prompt(2, "openai");
+      expect(supported.id).not.toBe(first.id);
+      expect(supported.offered).toBe(true);
+      const stoppedOffering = await prompt(3, "openrouter");
+      expect(stoppedOffering.id).not.toBe(supported.id);
+      expect(stoppedOffering.offered).toBe(false);
+      expect(fake.geese).toHaveLength(1);
+    } finally {
+      runtime.dispose();
+    }
+  });
+
   it("starts goose at a saved compaction threshold, keeping an open thread's session when it changes", async () => {
     const { agent, deliver, fake, runtime } = setup();
     const saved = (compactAt: string) =>
