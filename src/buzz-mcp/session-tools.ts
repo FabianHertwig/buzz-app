@@ -227,9 +227,19 @@ export async function callSessionTool(
   if (operation) {
     const session = JSON.stringify(context);
     try {
-      const reply = await callToolOperation(client, context, args, operation);
-      await client.protect?.({ kind: "tool-result", session, content: reply });
-      return reply;
+      return await callToolOperation(
+        client,
+        context,
+        args,
+        operation,
+        async (reply) => {
+          await client.protect?.({
+            kind: "tool-result",
+            session,
+            content: reply,
+          });
+        },
+      );
     } catch (error) {
       return checkedToolError(client, session, error);
     }

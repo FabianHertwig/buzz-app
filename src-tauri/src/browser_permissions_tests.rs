@@ -216,6 +216,7 @@ fn native_command_permissions_isolate_webviews() {
         "app_agent_control_answer",
         "app_agent_publish_profile",
         "app_agent_query",
+        "app_agent_latest_public_post",
         "app_agent_search_profiles",
         "app_agent_upload",
         "app_agent_media",

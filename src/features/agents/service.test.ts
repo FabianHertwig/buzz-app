@@ -91,6 +91,9 @@ import type { LiveBatch } from "../relay/incoming";
 import type { RelaySession } from "../relay/session";
 import { huddleDescription } from "../huddle/lifecycle";
 import type { AgentIdentity } from "./native";
+import { registerPublicPostTool } from "./public-post";
+import { buzzLinkTarget } from "../navigation/buzz-links";
+import { deepLinkStep } from "../navigation/deep-links";
 import {
   type Agent,
   type AgentAvatarSource,
@@ -6737,6 +6740,172 @@ describe("an agent in several communities", () => {
       pubkey: bot,
       relay: "wss://relay.example.test",
     });
+  });
+
+  describe("latest public post", () => {
+    const home = "https://relay.example.test";
+    const destination = "https://other.example.test";
+    const homeId = "16f992af-a9c2-49b6-b89e-e6a2dbcd3401";
+    const destinationId = "70d86ee1-d09f-410d-856a-f29d2b6c3401";
+    const target = "aa46fea2-6bc8-4a55-9fdc-932602be51a0";
+    const post = { id: "a".repeat(64), created_at: 1_800_000_000 };
+    const response = {
+      version: 1,
+      community_id: destinationId,
+      channel_id: target,
+      reader: bot,
+      post,
+    };
+
+    async function fixture() {
+      const f = await joined();
+      f.readsCommunity(homeId);
+      f.connect(false);
+      f.connect(true);
+      f.second.readsCommunity(destinationId);
+      f.second.connect(false);
+      f.second.connect(true);
+      f.select(home);
+      const notices = new NoticesService(f.ctx);
+      registerPublicPostTool(f.plugin.agents);
+      const handle = await vi.waitFor(() => {
+        const running = f.plugin.agents.handle(bot);
+        if (!running) throw new Error("Expected source agent");
+        return running;
+      });
+      const signal = new AbortController().signal;
+      const client = appClient(handle, {
+        nativeCall: () => {},
+        callSignal: signal,
+        read: vi.fn(),
+        memories: async () => ({ entries: [], partial: false }),
+      });
+      const subject = { channel, root: "original-thread" };
+      const read = (relay = destination) =>
+        callSessionTool(
+          client,
+          subject,
+          "buzz_latest_public_post",
+          { relay, channel: target },
+          f.service.tools(),
+        );
+      const pick = async (id: string) => {
+        const notice = await vi.waitFor(() => {
+          const entry = notices.snapshot()[0];
+          if (!entry?.actions?.some((option) => option.id === id))
+            throw new Error(`Expected notice action ${id}`);
+          return entry;
+        });
+        notice.pick(id);
+        return notice;
+      };
+      return { ...f, client, notices, pick, read };
+    }
+
+    it("reads as the same agent away, keeps home selected, and yields an away link", async () => {
+      const f = await fixture();
+      f.native.latestPublicPost.mockResolvedValue(response);
+      const reading = f.read();
+      const notice = await f.pick("allow");
+      expect(notice.description).toContain("original-thread");
+      expect(notice.description).toContain(target);
+      const result = JSON.parse((await reading) as string);
+      expect(f.communities.snapshot().selected).toBe(home);
+      expect(f.native.latestPublicPost).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          pubkey: bot,
+          relay: "wss://other.example.test",
+        }),
+        target,
+      );
+      expect(result.createdAt).toBe(post.created_at);
+      const opened = {
+        version: 1,
+        kind: "conversation",
+        scope: { viewer, communityOrigin: destination },
+        channelId: target,
+        messageId: post.id,
+        messageLink: true,
+      };
+      expect(
+        buzzLinkTarget(result.link, { viewer, communityOrigin: home }),
+      ).toEqual(opened);
+      expect(deepLinkStep(result.link, { viewer, selected: home })).toEqual({
+        open: opened,
+      });
+      expect(f.notices.snapshot()).toEqual([]);
+    });
+
+    it("requires an available, exact relay and per-call owner approval", async () => {
+      const f = await fixture();
+      await expect(f.read("https://another.example.test")).rejects.toThrow(
+        "unavailable",
+      );
+      const reading = f.read();
+      const denied = expect(reading).rejects.toThrow("not approved");
+      await f.pick("deny");
+      await denied;
+      f.second.connect(false);
+      await expect(f.read()).rejects.toThrow("unavailable");
+      expect(f.native.latestPublicPost).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      { community_id: homeId },
+      { reader: sibling },
+      { channel_id: homeId },
+    ])("refuses a response with mismatched authority %j", async (mismatch) => {
+      const f = await fixture();
+      f.native.latestPublicPost.mockResolvedValue({ ...response, ...mismatch });
+      const reading = f.read();
+      const denied = expect(reading).rejects.toThrow("did not match");
+      await f.pick("allow");
+      await denied;
+    });
+
+    it.each(["revocation", "source", "destination", "result review"])(
+      "discards a pending result after %s changes",
+      async (change) => {
+        const f = await fixture();
+        const pending = runnerGate<unknown>();
+        const review = runnerGate<void>();
+        const enteredReview = runnerGate<void>();
+        f.native.latestPublicPost.mockReturnValue(pending.promise);
+        if (change === "result review") {
+          f.client.protect = async (action) => {
+            if (
+              action.kind !== "tool-result" ||
+              typeof action.content !== "string"
+            )
+              return;
+            enteredReview.resolve(undefined);
+            await review.promise;
+          };
+        }
+        const reading = f.read();
+        const denied = expect(reading).rejects.toThrow();
+        try {
+          await f.pick("allow");
+          await vi.waitFor(() =>
+            expect(f.native.latestPublicPost).toHaveBeenCalledOnce(),
+          );
+          if (change === "revocation") await f.pick("cancel");
+          if (change === "source") f.connect(false);
+          if (change === "destination") f.second.connect(false);
+          pending.resolve(response);
+          if (change === "result review") {
+            await enteredReview.promise;
+            await f.pick("cancel");
+          }
+          review.resolve(undefined);
+          await denied;
+          expect(f.notices.snapshot()).toEqual([]);
+        } finally {
+          pending.resolve(response);
+          review.resolve(undefined);
+        }
+      },
+    );
   });
 
   describe("with config channels", () => {

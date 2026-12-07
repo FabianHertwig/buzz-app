@@ -53,7 +53,7 @@ import type {
   AgentHookDispatchOptions,
 } from "./hooks";
 import type { AgentReads } from "./reads";
-import type { AgentToolProvider } from "./tool-operation";
+import type { AgentToolProof, AgentToolProvider } from "./tool-operation";
 import type { SectionChoices } from "../agent-harness/sections/choices";
 import type { ComponentType, ReactNode } from "react";
 import type { DefinedIcon } from "../../shared/design-system/icons";
@@ -1751,6 +1751,16 @@ export type Agents = {
   addTool(tool: AddedTool): void;
   /** A provider keeps the resolver and shares only its operation descriptor. */
   createToolOperation(id: string): AgentToolProvider;
+  /** A one-call owner-approved read from a public channel at another joined relay. */
+  createPublicPostReader?(id: string):
+    | Readonly<{
+        operation: AgentToolProvider["operation"];
+        read(
+          proof: AgentToolProof,
+          args: Readonly<Record<string, unknown>>,
+        ): Promise<Readonly<{ link: string; createdAt: number }> | null>;
+      }>
+    | undefined;
   /** The tools active plugins add now. A name is only ever one plugin's. */
   tools(): readonly AddedTool[];
   /** Adds standing instructions to every turn of the agents this copy of the

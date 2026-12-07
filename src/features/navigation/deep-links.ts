@@ -7,7 +7,12 @@ import type { createInviteIntent } from "../communities/invite-intent";
 import { parseInviteLink, type InviteLink } from "../communities/invite-link";
 import { communityDestination } from "../communities/destination";
 import type { ClientSnapshot } from "../communities/service";
-import { agentCardTarget, parseBuzzLink, settingsTarget } from "./buzz-links";
+import {
+  agentCardTarget,
+  buzzLinkTarget,
+  parseBuzzLink,
+  settingsTarget,
+} from "./buzz-links";
 import { newMessageTarget } from "../channel-navigation/new-message-route";
 import { entityTarget } from "../repos/routes";
 import type { Navigation, OpenFailure, OpenResult } from "./controller";
@@ -83,6 +88,13 @@ export function deepLinkStep(
         }),
       };
     if (link.format === "settings") return { open: settingsTarget(link) };
+    if (link.format === "message-at" && client.viewer) {
+      const target = buzzLinkTarget(url, {
+        viewer: client.viewer,
+        communityOrigin: link.communityOrigin,
+      });
+      return target ? { open: target } : { fail: "invalid-target" };
+    }
     if (!client.viewer || !client.selected) return { fail: "unavailable" };
     if (link.format === "removed")
       return {

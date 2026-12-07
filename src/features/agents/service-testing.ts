@@ -458,6 +458,8 @@ export function fakeNative(identities: AgentIdentity[] = []) {
   };
   const native = {
     list: vi.fn(async () => [...identities]),
+    latestPublicPost:
+      vi.fn<(member: Membership, channel: string) => Promise<unknown>>(),
     create: vi.fn(async (_: string, __: string, type: string, name: string) => {
       const identity = {
         pubkey: keys.shift() as string,

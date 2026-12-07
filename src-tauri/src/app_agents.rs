@@ -1196,6 +1196,34 @@ pub(crate) async fn app_agent_query(
         .await
 }
 
+#[tauri::command]
+pub(crate) async fn app_agent_latest_public_post(
+    state: tauri::State<'_, AppAgentHost>,
+    pubkey: String,
+    relay: String,
+    channel: uuid::Uuid,
+) -> Result<Value, String> {
+    let (agent, key, evidence) = state.signer(pubkey, relay).await?;
+    let bytes = serde_json::to_vec(&serde_json::json!({ "channel": channel }))
+        .map_err(|_| "Could not encode public post request")?;
+    let (status, body) = evidence
+        .run(
+            false,
+            signed_read(
+                &agent,
+                &key,
+                evidence.header(),
+                agent.latest_public_post_url(),
+                bytes,
+            ),
+        )
+        .await?;
+    if !status.is_success() {
+        return Err("Public channel read is unavailable".into());
+    }
+    serde_json::from_slice(&body).map_err(|_| "Invalid public channel read".into())
+}
+
 async fn read(
     agent: &AppAgent,
     key: &Secret,

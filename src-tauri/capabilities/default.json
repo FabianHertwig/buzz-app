@@ -219,6 +219,7 @@
     "allow-app-agent-control-answer",
     "allow-app-agent-publish-profile",
     "allow-app-agent-query",
+    "allow-app-agent-latest-public-post",
     "allow-app-agent-search-profiles",
     "allow-app-agent-upload",
     "allow-app-agent-media",

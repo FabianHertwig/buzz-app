@@ -1,5 +1,6 @@
 import type { BuzzClient, Context } from "../../buzz-mcp/client";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import type { Reply } from "../../buzz-mcp/tools";
 
 declare const operationBrand: unique symbol;
 declare const proofBrand: unique symbol;
@@ -16,6 +17,8 @@ export type AgentToolAuthority = Readonly<{
   community: string;
   /** Call after awaited reads and in the synchronous admission callback. */
   check(): void;
+  /** Keep a provider's authority live through tool-result review and delivery. */
+  guardResult(guard: Readonly<{ check(): void; release(): void }>): void;
 }>;
 export type AgentToolProvider = Readonly<{
   operation: AgentToolOperation;
@@ -114,6 +117,7 @@ export async function callToolOperation(
   context: Context,
   args: Record<string, unknown>,
   tool: AddedTool,
+  reviewResult: (reply: Reply) => Promise<void>,
 ) {
   const operation = tool.operation;
   const registered = operation && operations.get(operation);
@@ -124,6 +128,7 @@ export async function callToolOperation(
   context = Object.freeze(structuredClone(context));
   args = JSON.parse(input) as Record<string, unknown>;
   const current = registered.bind(client, context, tool);
+  const resultGuards: Pick<Binding, "check" | "release">[] = [];
   let active = true;
   const check = () => {
     if (!active) throw new Error("The agent operation call has ended");
@@ -156,12 +161,29 @@ export async function callToolOperation(
       viewer: current.viewer,
       community: current.community,
       check,
+      guardResult: (guard: Pick<Binding, "check" | "release">) => {
+        check();
+        resultGuards.push(guard);
+      },
     });
     const proof = Object.freeze({}) as AgentToolProof;
     proofs.set(proof, { operation, args: input, authority, claimed: false });
-    return await tool.call(plugin, context, args, proof);
+    const reply = await tool.call(plugin, context, args, proof);
+    const checkResult = () => {
+      if (!resultGuards.length) return;
+      check();
+      for (const guard of resultGuards) guard.check();
+    };
+    checkResult();
+    await reviewResult(reply);
+    checkResult();
+    return reply;
   } finally {
     active = false;
-    current.release();
+    try {
+      for (const guard of resultGuards) guard.release();
+    } finally {
+      current.release();
+    }
   }
 }

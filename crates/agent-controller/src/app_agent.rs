@@ -158,6 +158,10 @@ impl AppAgent {
     pub fn query_url(&self) -> String {
         self.endpoint("/query")
     }
+    /// The relay's public-channel post reference endpoint.
+    pub fn latest_public_post_url(&self) -> String {
+        self.endpoint("/channels/latest-public-post")
+    }
     pub fn profile_search_url(&self) -> String {
         self.endpoint("/profiles/search")
     }

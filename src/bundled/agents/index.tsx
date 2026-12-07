@@ -19,6 +19,7 @@ import { externalMcpEnabled } from "../../features/agents/external-connection";
 import { forgetMemoryListingsOnSelection } from "../../features/agents/memory";
 import inlineStyles from "../../shared/InlineReference.module.css";
 import { gatewayRoutes } from "../../features/agents/gateway/route";
+import { registerPublicPostTool } from "../../features/agents/public-post";
 
 export const inject = [
   "pages",
@@ -36,6 +37,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
   registerAttention(ctx);
   registerDiscovery(ctx.agents);
   registerDecideTool(ctx.agents, ctx.decisions);
+  registerPublicPostTool(ctx.agents);
   ctx.effect(() => forgetMemoryListingsOnSelection(ctx.communityReader));
   const { relay, navigation: navigator } = ctx;
   const agents = developerMode ? withImportScenario(ctx.agents) : ctx.agents;
