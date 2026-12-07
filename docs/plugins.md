@@ -108,7 +108,9 @@ any key; that metadata is only checked for shape until a row is decrypted.
   look, so an older build opened next still finishes it, removing the human key
   and, for an erase, local data. It can't remove saved credentials, which keep
   refusing every use until a newer Buzz opens and repeats the sign-out,
-  removing whichever human key is saved by then. If Buzz stops between saving
+  removing whichever human key is saved by then. For an erase, it also erases
+  local data again, and agent keys if chosen, even data made since the older
+  build finished. If Buzz stops between saving
   the two records, an older build may not see the sign-out at all. Sign out and
   erase is unavailable while `.buzz-foundation` is a link.
 - If Buzz can't read a pending sign-out, it doesn't start and removes nothing.
