@@ -6863,6 +6863,37 @@ describe("an agent in several communities", () => {
       await denied;
     });
 
+    it("refuses a held public response when relay policy changes to disallow the destination", async () => {
+      const resolve = destinations.communityDestination;
+      let policy: destinations.RelayPolicy | undefined;
+      const gate = vi
+        .spyOn(destinations, "communityDestination")
+        .mockImplementation((value) => resolve(value, undefined, policy));
+      const pending = runnerGate<unknown>();
+      try {
+        const f = await fixture();
+        f.native.latestPublicPost.mockReturnValue(pending.promise);
+        const reading = f.read();
+        const denied = expect(reading).rejects.toThrow("community changed");
+        await f.pick("allow");
+        await vi.waitFor(() =>
+          expect(f.native.latestPublicPost).toHaveBeenCalledOnce(),
+        );
+        const rows = await f.native.list();
+        f.native.list.mockResolvedValue(rows);
+        policy = destinations.parseRelayPolicy(
+          JSON.stringify({ pinned: "relay.example.test", allowlist: [] }),
+        );
+        await expect(f.read()).rejects.toThrow("unavailable");
+        expect(f.native.latestPublicPost).toHaveBeenCalledOnce();
+        pending.resolve(response);
+        await denied;
+      } finally {
+        pending.resolve(response);
+        gate.mockRestore();
+      }
+    });
+
     it("returns an approved result after an unrelated agent refresh", async () => {
       const f = await fixture();
       const pending = runnerGate<unknown>();
