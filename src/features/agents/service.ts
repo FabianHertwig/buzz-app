@@ -2601,17 +2601,22 @@ export class AgentsService extends Service implements Agents {
       };
     });
   }
-  createPublicPostReader(id: string) {
+  createPublicPostReader(id: string):
+    | Readonly<{
+        operation: AgentToolProvider["operation"];
+        read(
+          proof: AgentToolProof,
+          args: Readonly<Record<string, unknown>>,
+        ): Promise<{ link: string; createdAt: number } | null>;
+      }>
+    | undefined {
     const native = this.native;
     const notices = this.ctx.notices;
     if (!native?.latestPublicPost || !notices) return undefined;
     const { operation, resolve } = this.createToolOperation(id);
     return {
       operation,
-      read: async (
-        proof: AgentToolProof,
-        args: Readonly<Record<string, unknown>>,
-      ) => {
+      read: async (proof, args) => {
         const authority = resolve(proof, args);
         const { client, community, context, viewer } = authority;
         const { origin, channel } = publicPostTarget(args);
