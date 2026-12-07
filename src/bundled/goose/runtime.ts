@@ -2098,8 +2098,16 @@ export class GooseRuntime {
         entry.lifetime.signal,
         workSignal ?? AbortSignal.abort(new Error("The turn has ended")),
       ]);
+      // The direct OpenAI provider discovers tools during the prompt. Nested
+      // ACP providers can keep the catalog they read at session startup.
       const nativeCall =
-        handle && current?.() && !signal.aborted ? turn : undefined;
+        handle &&
+        conversation &&
+        current?.() &&
+        !signal.aborted &&
+        entry.sessions.serving(conversation)?.provider === "openai"
+          ? turn
+          : undefined;
       const client = () =>
         handle &&
         appClient(handle, {

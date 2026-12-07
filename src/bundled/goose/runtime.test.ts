@@ -4,11 +4,17 @@ import { memoryStorage } from "../../features/agents/test-fakes";
 import { workspaceCanvas } from "../../features/solo/workspace";
 import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import {
   createToolOperation,
   type AgentToolAuthority,
 } from "../../features/agents/tool-operation";
+import {
+  approvePublicPost,
+  registerPublicPostTool,
+} from "../../features/agents/public-post";
+import { NoticesService } from "../../features/notices/service";
 import {
   type RecommendedRun,
   recommendedRun,
@@ -1402,7 +1408,10 @@ describe("GooseRuntime", () => {
     }
   });
 
-  it("supplies an operation proof only while the Goose turn runs unstopped", async () => {
+  it("discovers and approves a public post only during an active direct Goose turn", async () => {
+    const notices = new NoticesService(
+      new Context().extend({ pluginOwner: { id: "example", revision: "one" } }),
+    );
     const provider = createToolOperation("example/proposal", () => ({
       viewer: "a".repeat(64),
       community: "https://relay.example.test",
@@ -1410,21 +1419,49 @@ describe("GooseRuntime", () => {
       release: () => {},
     }));
     let authority: AgentToolAuthority | undefined;
-    const tool: AddedTool = {
-      name: "consumer_propose",
-      description: "Propose a question.",
-      inputSchema: { type: "object" },
-      operation: provider.operation,
-      async call(_client, _context, args, proof) {
-        if (!proof) throw new Error("Expected operation proof");
-        authority = provider.resolve(proof, args);
-        authority.check();
-        expect(authority.context.channel).toBe(channel);
-        return "accepted";
-      },
+    const dest = {
+      relay: "https://destination.example.test",
+      channel: "aa46fea2-6bc8-4a55-9fdc-932602be51a0",
     };
+    const post = {
+      link: `buzz://message-at?${new URLSearchParams({
+        community: dest.relay,
+        channel: dest.channel,
+        id: "1".repeat(64),
+      })}`,
+      createdAt: 1_800_000_000,
+    };
+    const readPost = vi.fn(async () => post);
+    const added: AddedTool[] = [];
+    registerPublicPostTool({
+      addTool: (tool) => {
+        added.push(tool);
+      },
+      createPublicPostReader: () => ({
+        operation: provider.operation,
+        async read(proof, args) {
+          authority = provider.resolve(proof, args);
+          expect(authority.context.channel).toBe(channel);
+          const approval = await approvePublicPost(
+            notices,
+            dest.relay,
+            authority.signal,
+          );
+          authority.guardResult(approval);
+          authority.check();
+          return readPost();
+        },
+      }),
+    });
+    const [tool] = added;
+    if (!tool) throw new Error("Public post tool did not register");
     const opening = gated("session/new");
-    const f = setup({ hold: true, added: [tool], wrap: opening.wrap });
+    const f = setup({
+      hold: true,
+      provider: "openai",
+      added,
+      wrap: opening.wrap,
+    });
     // A native call's check reads the owner's attention switch.
     Object.assign(f.agent, { attention: { enabled: () => false } });
     const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
@@ -1461,12 +1498,20 @@ describe("GooseRuntime", () => {
     const call = () =>
       process.mcp(sessionId, "tools/call", {
         name: tool.name,
-        arguments: { question: "Question" },
+        arguments: dest,
       });
-    const accepted = await call();
-    expect(JSON.stringify(accepted)).not.toContain("active native agent call");
-    expect(accepted?.result).not.toMatchObject({ isError: true });
-    expect(JSON.stringify(accepted)).toContain("accepted");
+    const pending = call();
+    await vi.waitFor(() => {
+      expect(notices.snapshot()[0]?.actions?.map(({ id }) => id)).toContain(
+        "allow",
+      );
+    });
+    expect(readPost).not.toHaveBeenCalled();
+    notices.snapshot()[0]?.pick("allow");
+    expect((await pending)?.result).toMatchObject({
+      content: [{ text: JSON.stringify(post) }],
+    });
+    expect(readPost).toHaveBeenCalledOnce();
     expect(authority).toBeDefined();
     expect(() => authority?.check()).toThrow("call has ended");
     authority = undefined;
@@ -1476,8 +1521,49 @@ describe("GooseRuntime", () => {
     expect(ended).not.toContain(tool.name);
     const refused = await call();
     expect(refused?.result).toMatchObject({ isError: true });
-    expect(JSON.stringify(refused)).not.toContain("accepted");
+    expect(readPost).toHaveBeenCalledOnce();
     expect(authority).toBeUndefined();
+  });
+
+  it.each([
+    ["an explicit nested ACP provider", "claude-acp"],
+    ["Goose's externally configured default", ""],
+  ])("refuses operation-backed tools with %s", async (_, provider) => {
+    const { operation } = createToolOperation("example/proposal", () => {
+      throw new Error("This provider must not bind a native operation");
+    });
+    const tool = {
+      name: "consumer_propose",
+      description: "Propose a question.",
+      inputSchema: { type: "object" },
+      operation,
+      call: vi.fn(async () => "accepted"),
+    };
+    const f = setup({
+      hold: true,
+      provider,
+      defaultProvider: async () => "claude-acp",
+      added: [tool],
+    });
+    try {
+      await f.deliver(message("1", "@Gander propose"));
+      await vi.waitFor(() => expect(f.goose()?.turns).toHaveLength(1));
+      const process = f.goose();
+      const sessionId = process?.turns[0]?.sessionId;
+      if (!process || !sessionId) throw new Error("Goose turn did not start");
+      const listed = JSON.stringify(await process.mcp(sessionId, "tools/list"));
+      expect(listed).toContain('"name":"read"');
+      expect(listed).not.toContain(tool.name);
+      expect(
+        await process.mcp(sessionId, "tools/call", {
+          name: tool.name,
+          arguments: {},
+        }),
+      ).toMatchObject({ result: { isError: true } });
+      expect(tool.call).not.toHaveBeenCalled();
+    } finally {
+      f.runtime.dispose();
+    }
   });
 
   it("returns no read that the owner's Stop overtook", async () => {

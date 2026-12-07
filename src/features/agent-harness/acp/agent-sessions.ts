@@ -481,7 +481,13 @@ export class AgentSessions<S = unknown> {
    * process it lives in. */
   serving(key: string) {
     const live = this.live.get(key) ?? this.once.get(key);
-    return live && { sessionId: live.session.id, process: live.process };
+    return (
+      live && {
+        sessionId: live.session.id,
+        process: live.process,
+        provider: live.session.chosen.provider,
+      }
+    );
   }
   /** Retains the room's ordinary session while a harness voice interaction owns it. */
   async retain(key: string, signal: AbortSignal, title?: string) {
