@@ -1558,8 +1558,7 @@ fn a_chosen_program_is_found_on_the_path_the_child_gets() {
 #[test]
 fn only_the_bundled_revision_runs_a_chosen_process() {
     let root = tempfile::tempdir().unwrap();
-    let manager =
-        buzzodz_plugins::Manager::open(Some(root.path().join("data")), "test", false).unwrap();
+    let manager = buzzodz_plugins::Manager::open_test(root.path().join("data"), "test").unwrap();
     manager.change("enable", "buzz.acp").unwrap();
     assert!(
         declared_process(&manager, "buzz.acp", "bundled", "harness")
