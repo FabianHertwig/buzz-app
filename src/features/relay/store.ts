@@ -2778,6 +2778,7 @@ export function createChannelStore(
       listing,
       follow,
       agentLookup = false,
+      exact = false,
     }: {
       complete?: ReadonlySet<string> | undefined;
       started?: ReadonlyMap<string, RelayEvent>;
@@ -2800,6 +2801,8 @@ export function createChannelStore(
        * and error (`error`, `loading`, ...). Live events and the viewer's
        * lookups clear it, as before. */
       agentLookup?: boolean;
+      /** An exact lookup's read: it never recovers a failed list. */
+      exact?: boolean;
     } = {},
   ) {
     if (disposed || !transport || !discovery) return;
@@ -2930,12 +2933,18 @@ export function createChannelStore(
       const rosterAsOf = complete ? asOf : list.rosterAsOf;
       // An agent's apply never changes the list's status or error: only the
       // viewer's own discovery, live events and lookups do.
+      // An exact lookup that lands after the list failed keeps its error and
+      // retry; the pass, or the roster, recovers it.
+      const failed =
+        agentLookup || (exact && list.status === "error")
+          ? {
+              status: list.status,
+              ...(list.error !== undefined ? { error: list.error } : {}),
+            }
+          : { status: "ready" as const };
       setList(
         {
-          status: agentLookup ? list.status : "ready",
-          ...(agentLookup && list.error !== undefined
-            ? { error: list.error }
-            : {}),
+          ...failed,
           channels,
           ...(coverage ? { coverage } : {}),
           asOf,
@@ -3688,7 +3697,7 @@ export function createChannelStore(
             throw error;
           found.length = 0;
           for (const [id, roster] of started)
-            if (hasTag(roster, "t", "group")) ids.add(id);
+            if (tag(roster, "t") === "group") ids.add(id);
           continue;
         }
         for (const event of found) {
@@ -4193,6 +4202,7 @@ export function createChannelStore(
         follow: "retry",
         // An agent's lookup leaves a list in error as it is.
         ...(agentRead ? { agentLookup: true } : {}),
+        exact: true,
       },
     );
     // Successful verified lookup may restore the same public version after
