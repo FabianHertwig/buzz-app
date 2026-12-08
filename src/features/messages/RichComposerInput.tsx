@@ -30,6 +30,7 @@ import { splitPartition } from "../relay/partition";
 import { messageReferences } from "./message-references";
 import { namedWithoutNotifying } from "./profile-mentions";
 import { EditableInput, type EditableInputProps } from "./EditableInput";
+import { ComposerPluginChip } from "./ComposerPluginChip";
 
 /** Token artwork with props that hold across keystrokes, so typing prose does
  * not re-render every link chip in a long draft. */
@@ -633,6 +634,25 @@ export function RichComposerInput({
     return decorations;
   }
   return (
-    <EditableInput {...input} draft={draft} decorationsFor={decorationsFor} />
+    <EditableInput
+      {...input}
+      draft={draft}
+      decorationsFor={decorationsFor}
+      renderChip={(token, returnCaret) => (
+        <ComposerPluginChip
+          token={token}
+          registry={extensions?.accessories}
+          returnCaret={returnCaret}
+          remove={() =>
+            input.ref.current?.removeChips(
+              (item) =>
+                item.kind === "plugin" &&
+                item.owner === token.owner &&
+                item.id === token.id,
+            ) ?? false
+          }
+        />
+      )}
+    />
   );
 }
