@@ -3687,7 +3687,9 @@ export function createChannelStore(
         } catch (error) {
           // Groups are optional: a failed group scan leaves the channel list
           // to the ordinary pass, but proves no group lost. Every group the
-          // viewer held stays in the complete set; the next pass reads them.
+          // viewer still holds stays in the complete set; the next pass reads
+          // them. A group already lost stays lost: its kept roster is no
+          // evidence.
           if (
             optIn !== "group" ||
             disposed ||
@@ -3697,7 +3699,8 @@ export function createChannelStore(
             throw error;
           found.length = 0;
           for (const [id, roster] of started)
-            if (tag(roster, "t") === "group") ids.add(id);
+            if (discovery.authorized(id) && tag(roster, "t") === "group")
+              ids.add(id);
           continue;
         }
         for (const event of found) {
