@@ -482,6 +482,8 @@ fn a_running_save_holds_its_locks_until_it_returns() {
         release.send(()).unwrap();
         save.join().unwrap().unwrap();
         try_lock(&fence, true).unwrap();
+        // Release the probe even if a forked child retained its file description.
+        fence.unlock().unwrap();
     });
     assert_eq!(
         f.vault
