@@ -3651,8 +3651,7 @@ export function createChannelStore(
                   tag(event, "d"),
               )
               .sort(
-                (a, b) =>
-                  b.created_at - a.created_at || compareIds(a.id, b.id),
+                (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
               );
             const last = members.at(-1);
             if (
