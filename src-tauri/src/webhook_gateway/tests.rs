@@ -383,8 +383,7 @@ struct Installed {
 
 fn installed(webhook_gateway: bool) -> Installed {
     let root = tempfile::tempdir().unwrap();
-    let manager =
-        buzzodz_plugins::Manager::open(Some(root.path().join("data")), "test", false).unwrap();
+    let manager = buzzodz_plugins::Manager::open_test(root.path().join("data"), "test").unwrap();
     let source = root.path().join("plugin");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
