@@ -91,6 +91,12 @@ import {
   type PluginInstallRequests,
 } from "../plugins/installer";
 import { PluginReadme } from "./PluginReadme";
+import { PluginCredentials } from "./PluginCredentials";
+import { isTauri } from "@tauri-apps/api/core";
+import {
+  type SavedCredentials,
+  savedCredentials,
+} from "../features/host/secrets";
 import {
   accessMessage,
   isRequiredPlugin,
@@ -295,6 +301,7 @@ function PluginProvenance({
 
 const noAccessSubscription = () => () => {};
 const noInstallRequest = () => undefined;
+const noIdentity = () => undefined;
 const noProviders: readonly RegisteredProvider[] = [];
 const noDecisionProviders = () => noProviders;
 const noSpeechChoices: readonly RegisteredSpeechProvider[] = [];
@@ -344,6 +351,10 @@ function PluginDetails({
   openUpdateSettings = false,
   sections,
   openSection,
+  credentials,
+  viewer,
+  revealSecret,
+  onSecretRevealed,
 }: {
   plugin: PluginInfo;
   managed?: ReturnType<typeof managedBy>;
@@ -366,7 +377,13 @@ function PluginDetails({
   openUpdateSettings?: boolean;
   sections: readonly SettingsSection[];
   openSection: ((section: string) => void) | undefined;
+  credentials: SavedCredentials | undefined;
+  /** The native identity, once ready; credentials show only for it. */
+  viewer: string | undefined;
+  revealSecret: string | undefined;
+  onSecretRevealed(): void;
 }) {
+  const secretSlots = plugin.manifest.host?.secrets ?? [];
   const accessReason = restrictedPlugin(plugin)
     ? accessMessage(plugin, access)
     : null;
@@ -590,6 +607,18 @@ function PluginDetails({
             : accessReason}
         </p>
       )}
+      {credentials && plugin.enabled && secretSlots.length > 0 && (
+        <PluginCredentials
+          key={JSON.stringify([viewer, plugin.manifest.id, plugin.revision])}
+          id={plugin.manifest.id}
+          revision={plugin.revision}
+          slots={secretSlots}
+          viewer={viewer}
+          credentials={credentials}
+          reveal={revealSecret}
+          onRevealed={onSecretRevealed}
+        />
+      )}
       {readme && (
         <section
           className={styles.pluginAsideSection}
@@ -696,6 +725,7 @@ export function Settings({
   navigationPane = false,
   onDeparturePending,
   onUnsavedChange,
+  credentials = isTauri() ? savedCredentials : undefined,
 }: {
   agents?: Agents | undefined;
   decisions?: DecisionsService | undefined;
@@ -725,6 +755,8 @@ export function Settings({
   navigationPane?: boolean;
   onDeparturePending?: (pending: boolean) => void;
   onUnsavedChange?: (unsaved: boolean) => void;
+  /** Saved plugin credentials; only the desktop app has them. */
+  credentials?: SavedCredentials | undefined;
 }) {
   useEffect(() => cards.retainVisibility(), [cards]);
   useEffect(() => adminAccess?.ensure(), [adminAccess]);
@@ -732,6 +764,13 @@ export function Settings({
     installRequests?.subscribe ?? noAccessSubscription,
     installRequests?.snapshot ?? noInstallRequest,
   );
+  // Native's own identity, never the relay client's.
+  const identityState = useSyncExternalStore(
+    identity?.subscribe ?? noAccessSubscription,
+    identity?.snapshot ?? noIdentity,
+  );
+  const viewer =
+    identityState?.status === "ready" ? identityState.viewer : undefined;
   const linkedPlugin =
     navigation?.target.kind === "settings"
       ? navigation.target.pluginImport
@@ -1034,6 +1073,19 @@ export function Settings({
     navigation?.target.kind === "settings"
       ? navigation.target.pluginId
       : undefined;
+  // A link's credential slot is shown once per visit, never on Back/Forward.
+  const [revealSecret, setRevealSecret] = useState<string>();
+  const revealedVisit = useRef<string>(undefined);
+  const requestedSecret =
+    navigation?.target.kind === "settings"
+      ? navigation.target.secretSlot
+      : undefined;
+  useEffect(() => {
+    const visit = navigation?.entryId;
+    if (!requestedSecret || !visit || revealedVisit.current === visit) return;
+    revealedVisit.current = visit;
+    if (!navigation.traversal) setRevealSecret(requestedSecret);
+  }, [navigation, requestedSecret]);
   useEffect(() => {
     if (
       selected !== "plugins" ||
@@ -1056,6 +1108,7 @@ export function Settings({
       navigation.savePosition(PLUGIN_DETAILS, shown ?? null);
     }
   }, [requestedPluginId, requestedSection, navigation, selected]);
+  const clearRevealSecret = useCallback(() => setRevealSecret(undefined), []);
   const showPluginDetails = (id: string | undefined) => {
     setSelectedPluginId(id);
     currentNavigation.current?.savePosition(PLUGIN_DETAILS, id ?? null);
@@ -1982,6 +2035,14 @@ export function Settings({
           onClose={closePluginDetails}
           sections={selectedSections}
           openSection={openSection}
+          credentials={credentials}
+          viewer={viewer}
+          revealSecret={
+            requestedPluginId === selectedPlugin.manifest.id
+              ? revealSecret
+              : undefined
+          }
+          onSecretRevealed={clearRevealSecret}
         />
       )}
     </>

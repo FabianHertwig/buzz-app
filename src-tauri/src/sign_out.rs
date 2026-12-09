@@ -270,6 +270,8 @@ pub(crate) struct Instance {
     seen: u64,
     started: AtomicBool,
     custodian: secret_vault::Custodian,
+    /// The plugin home's ID, `None` where it can't be found.
+    home: Option<String>,
     custody: Option<u64>,
     warning: Option<&'static str>,
 }
@@ -283,6 +285,15 @@ impl Instance {
     /// What to say once Buzz is up, if anything.
     pub(crate) fn warning(&self) -> Option<&'static str> {
         self.warning
+    }
+    /// The plugin home, native location and finished count this launch's
+    /// saved credentials stay fixed to, `None` where they couldn't be read,
+    /// or a sign-out this launch finished or tried may have left some behind.
+    pub(crate) fn credentials(&self) -> Option<(String, secret_vault::Custodian, u64)> {
+        if self.warning.is_some() {
+            return None;
+        }
+        Some((self.home.clone()?, self.custodian.clone(), self.custody?))
     }
     /// Admit this instance's one sign-out, holding the locks it needs alone.
     fn begin(&self, choices: Choices) -> Result<(), Failure> {
@@ -349,7 +360,7 @@ impl Instance {
             }
             (Err(error), _) => lost(error),
             (_, Err(error)) => {
-                eprintln!("buzz: plugin credential lock: {error}");
+                eprintln!("buzz: plugin credential lock: {error:?}");
                 fenced()
             }
             _ => fenced(),
@@ -481,7 +492,7 @@ impl Startup<'_> {
         // Retry what earlier sign-outs here couldn't delete. What stays owed
         // stays unavailable, so this never removes anything saved since.
         if let Err(error) = custodian.settle(paths.vault_keys.as_ref()) {
-            eprintln!("buzz: owed saved plugin credentials weren't removed: {error}");
+            eprintln!("buzz: owed saved plugin credentials weren't removed: {error:?}");
         }
         migrate_agents::migrate(paths, &locks.all)?;
         Ok(Instance {
@@ -490,6 +501,7 @@ impl Startup<'_> {
             seen: finished(&paths.finished).map_err(failed)?,
             started: AtomicBool::new(false),
             custodian: custodian.clone(),
+            home: paths.home.as_ref().ok().cloned(),
             // `None` where it can't be read: saved credentials are then
             // unavailable, but Buzz still runs.
             custody: custodian.custody().ok(),
@@ -645,7 +657,7 @@ fn open_lock(path: &Path) -> Result<File, String> {
         })
 }
 fn unchecked(error: secret_vault::Error) -> String {
-    eprintln!("buzz: can't check for a pending sign-out: {error}");
+    eprintln!("buzz: can't check for a pending sign-out: {error:?}");
     UNCHECKED.to_owned()
 }
 fn failed(error: std::io::Error) -> String {
@@ -758,7 +770,7 @@ fn remove_credentials(
         None => slot.remove_all(keys, home),
     };
     let error = removed.err()?;
-    eprintln!("buzz: saved plugin credentials couldn't be removed: {error}");
+    eprintln!("buzz: saved plugin credentials couldn't be removed: {error:?}");
     let owed = slot.owe(secret_vault::Leftover {
         home: home.to_owned(),
         owner: owner.map(str::to_owned),
@@ -767,7 +779,7 @@ fn remove_credentials(
         Ok(()) => OWED,
         // Not recorded, so nothing retries or refuses them.
         Err(error) => {
-            eprintln!("buzz: saved plugin credentials may remain: {error}");
+            eprintln!("buzz: saved plugin credentials may remain: {error:?}");
             LEFT
         }
     })
@@ -1134,7 +1146,7 @@ where
     let custodian = match paths.custodian() {
         Ok(custodian) => custodian,
         Err(error) => {
-            eprintln!("buzz: sign out refused: {error}");
+            eprintln!("buzz: sign out refused: {error:?}");
             return Err(refuse(NOT_PREPARED));
         }
     };
@@ -1143,7 +1155,7 @@ where
         Ok(None) => {}
         Ok(Some(_)) => return Err(refuse(PENDING_ELSEWHERE)),
         Err(error) => {
-            eprintln!("buzz: sign out refused: {error}");
+            eprintln!("buzz: sign out refused: {error:?}");
             return Err(refuse(NOT_PREPARED));
         }
     }
@@ -1168,7 +1180,7 @@ where
     let home = match &paths.home {
         Ok(home) => Some(home.clone()),
         Err(error) => {
-            eprintln!("buzz: saved plugin credentials may remain: {error}");
+            eprintln!("buzz: saved plugin credentials may remain: {error:?}");
             None
         }
     };
@@ -1204,7 +1216,7 @@ where
         // Another copy committed first, after the check above.
         Ok(false) => return Err(refuse(PENDING_ELSEWHERE)),
         Err(error) => {
-            eprintln!("buzz: could not record sign-out: {error}");
+            eprintln!("buzz: could not record sign-out: {error:?}");
             // Withdrawn only once the intent is known absent. Otherwise it may be
             // recorded, so signing closes while `_fence` still holds identity off.
             return match custodian.pending() {
@@ -1416,6 +1428,12 @@ pub(crate) async fn sign_out<R: tauri::Runtime>(
     };
     // Captured natively before signing closes, never from the caller.
     let owner = || identity.prepare_sign_out();
+    // Credential forms and new credential work stop before sign-out takes the
+    // fence; work already running keeps its share, so the fence refuses.
+    let _paused = match app.try_state::<crate::host_secrets::HostSecrets>() {
+        Some(secrets) => Some(secrets.pause().await),
+        None => None,
+    };
     attempt(
         &instance,
         &paths,

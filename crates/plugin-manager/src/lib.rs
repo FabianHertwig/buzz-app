@@ -16,6 +16,8 @@ use std::{
 
 pub mod access;
 pub mod automatic;
+mod credential_target;
+pub use credential_target::{CredentialTarget, Retire, Stale};
 pub mod gateway;
 pub mod imports;
 pub mod managed;
@@ -1420,6 +1422,8 @@ pub struct Manager {
     packaged_fetch: std::sync::Arc<std::sync::Mutex<managed::PackagedFetch>>,
     automatic: automatic::Session,
     policy_signer: Option<String>,
+    /// Told before management may take a plugin's authority; see [`Manager::on_retire`].
+    retire: Option<credential_target::Retirement>,
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
     /// Only the current revision per plugin. Never used to authorize a request.
@@ -1466,6 +1470,7 @@ impl Manager {
             automatic: Default::default(),
             policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
                 .then(|| managed::PACKAGED_SIGNER.to_owned()),
+            retire: None,
             buzz_version: None,
             catalog_slots: Default::default(),
         })
@@ -1763,6 +1768,7 @@ impl Manager {
     fn artifact(&self, id: &str, revision: &str, signature: Option<&Event>) -> Result<Artifact> {
         self.artifact_trusting(id, revision, signature, trust::own_publisher)
     }
+    /// [`Self::artifact`], with `own_publisher` naming the self-developed publisher.
     fn artifact_trusting(
         &self,
         id: &str,
@@ -1953,6 +1959,7 @@ impl Manager {
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         let revision = hash(bytes);
+        self.retire(Retire::Plugin(&manifest.id));
         let credentials = self.credentials()?;
         // Every check passes under the lock before any saved credential goes.
         let _lock = self.lock()?;
@@ -2016,6 +2023,9 @@ impl Manager {
         valid_id(id)?;
         if BUILT_IN.contains(&id) {
             return Err("Built-in conversation features cannot be managed as plugins".into());
+        }
+        if matches!(action, "enable" | "disable" | "remove" | "rollback") {
+            self.retire(Retire::Plugin(id));
         }
         // The release an enable or rollback would run, read before any lock
         // only to resolve its publisher; the commit below checks it again.
@@ -2182,6 +2192,7 @@ impl Manager {
         if is_reserved(id) {
             return Err("Bundled plugins cannot be reloaded from disk".into());
         }
+        self.retire(Retire::Plugin(id));
         let (current, source, mut granted, enabled) = {
             let _lock = self.lock()?;
             let registry = self.read()?;
@@ -2343,6 +2354,7 @@ impl Manager {
         Ok(artifact)
     }
     pub fn recover(&self) -> Result<Catalog> {
+        self.retire(Retire::All);
         {
             // Recovered plugins start over without any saved credential.
             let credentials = self.credentials()?;
@@ -2617,10 +2629,32 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut temp = tempfile::NamedTempFile::new_in(parent).map_err(err)?;
     temp.write_all(bytes).map_err(err)?;
     temp.as_file().sync_all().map_err(err)?;
-    temp.persist(path).map_err(err)?;
+    publish(temp, path)?;
     #[cfg(unix)]
     File::open(parent).map_err(err)?.sync_all().map_err(err)?;
     Ok(())
+}
+
+#[cfg(not(windows))]
+fn publish(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    temp.persist(path).map(drop).map_err(err)
+}
+
+/// A credential target keeps `registry.json` open to pin the file it checked, and
+/// Windows refuses tempfile's plain replace while any handle is open. The standard
+/// library's rename falls back to a POSIX-semantics replace, which leaves such a
+/// handle on the old file, and still refuses a read-only destination.
+#[cfg(windows)]
+fn publish(temp: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    // `keep` makes it an ordinary file, as `persist` would, and ends tempfile's own
+    // cleanup, so a failed rename removes the temporary name here. A failed `keep`
+    // hands the file back to tempfile, which removes it.
+    let (file, temp_path) = temp.keep().map_err(err)?;
+    drop(file);
+    fs::rename(&temp_path, path).map_err(|error| {
+        let _ = fs::remove_file(&temp_path);
+        err(error)
+    })
 }
 
 #[cfg(test)]
@@ -4042,6 +4076,86 @@ mod tests {
         policy(&[]);
         let refused = manager.trust().check(Some(publisher), &own).unwrap_err();
         assert!(refused.contains("Plugin trust changed"), "{refused}");
+    }
+    #[test]
+    fn credential_forms_lose_their_target_whenever_management_may_take_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let retired = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let seen = retired.clone();
+        manager.on_retire(move |what| {
+            seen.lock().unwrap().push(match what {
+                super::Retire::Plugin(id) => id.to_owned(),
+                super::Retire::All => "*".into(),
+            })
+        });
+        // Clones carry it, as the app's background work uses clones.
+        let manager = manager.clone();
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        let manifest = serde_json::json!({
+            "id": "example.page", "name": "Example", "apiVersion": 1,
+            "host": {"commands": [], "networkOrigins": ["https://one.example"], "secrets": [{
+                "id": "api", "label": "API key", "origins": ["https://one.example"],
+                "header": "authorization", "scheme": "Bearer"}]}
+        });
+        fs::write(source.join("manifest.json"), manifest.to_string()).unwrap();
+        sign_source(&source);
+        manager.install(&source).unwrap();
+        manager.change("enable", "example.page").unwrap();
+        let revision = manager
+            .catalog()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|p| p.manifest.id == "example.page")
+            .unwrap()
+            .revision;
+        let viewer = "a".repeat(64);
+        let target = |manager: &Manager| {
+            manager.credential_target("example.page", &revision, "api", &viewer)
+        };
+        let form = target(&manager).unwrap();
+        assert_eq!(
+            (form.name.as_str(), form.slot.id.as_str()),
+            ("Example", "api")
+        );
+        manager.credential_current(&form, &viewer).unwrap();
+        assert!(manager
+            .credential_target("example.page", &revision, "other", &viewer)
+            .is_err());
+        // Another process turns it off and on again, back to the same bytes,
+        // with no credential saved anywhere: the open form is still stale.
+        let other = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let before = fs::read(temp.path().join("profiles/test/registry.json")).unwrap();
+        other.change("disable", "example.page").unwrap();
+        assert!(target(&manager).is_err());
+        other.change("enable", "example.page").unwrap();
+        assert_eq!(
+            fs::read(temp.path().join("profiles/test/registry.json")).unwrap(),
+            before
+        );
+        assert!(manager.credential_current(&form, &viewer).is_err());
+        // A new save of what the form shows may authorize it afresh.
+        let attempt = manager.credential_attempt(&form, &viewer).unwrap();
+        manager.credential_current(&attempt, &viewer).unwrap();
+        other.change("disable", "example.page").unwrap();
+        assert!(manager.credential_attempt(&form, &viewer).is_err());
+        assert!(manager.credential_current(&attempt, &viewer).is_err());
+        other.change("enable", "example.page").unwrap();
+        let form = target(&manager).unwrap();
+        // Every route that changes plugins tells the form first.
+        retired.lock().unwrap().clear();
+        manager.change("disable", "example.page").unwrap();
+        manager.reload_live("example.page").unwrap();
+        manager.install(&source).unwrap();
+        manager.recover().unwrap();
+        assert_eq!(
+            *retired.lock().unwrap(),
+            ["example.page", "example.page", "example.page", "*"]
+        );
+        assert!(manager.credential_current(&form, &viewer).is_err());
     }
 
     #[test]

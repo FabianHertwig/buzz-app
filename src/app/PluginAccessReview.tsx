@@ -16,21 +16,7 @@ import {
   MonitorIcon,
 } from "../shared/design-system/icons/index";
 import styles from "./PluginImport.module.css";
-
-type SecretSlot = NonNullable<
-  NonNullable<PluginManifest["host"]>["secrets"]
->[number];
-
-/** The slot's authority as native compares it: label, order and header case aside. */
-function slotPolicy(slot: SecretSlot) {
-  return {
-    origins: [...slot.origins].sort(),
-    header: slot.header.toLowerCase(),
-    scheme: slot.scheme,
-    methods: [...(slot.methods ?? [])].sort(),
-    pathPrefixes: [...(slot.pathPrefixes ?? [])].sort(),
-  };
-}
+import { type SecretSlot, slotPolicy } from "../features/host/secrets";
 
 /** Whether a previously reviewed slot already allowed every request this one
  * allows. An empty method or path list allows them all. */
@@ -226,7 +212,7 @@ function hostDeclarations(
         title: `Saved credential ${slot.id}:`,
         name: `Saved credential ${slot.id}`,
         label: `Use a saved credential for ${slot.label}`,
-        hint: "Buzz adds a credential you save to the plugin’s requests to these addresses.",
+        hint: "You can save a credential for these addresses in the plugin’s settings. Buzz doesn’t add it to requests yet.",
         icon: LockIcon,
         details: (
           <>

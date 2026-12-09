@@ -2592,6 +2592,8 @@ fn credentials_that_cant_be_removed_stay_unavailable_until_a_launch_removes_them
     keys.refuse_delete.store(true, Ordering::SeqCst);
     let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
     assert_eq!(instance.warning(), Some(OWED));
+    // That launch uses no saved credentials.
+    assert!(instance.credentials().is_none());
     assert!(keys.has(OWNER_A));
     assert_eq!(intent(&paths), None);
     assert!(!paths.marker.exists());
@@ -2606,6 +2608,7 @@ fn credentials_that_cant_be_removed_stay_unavailable_until_a_launch_removes_them
     // The next launch removes them, and only the first says anything.
     let instance = boot(&paths, no_agents, |_| panic!("signed out once")).unwrap();
     assert_eq!(instance.warning(), None);
+    assert!(instance.credentials().is_some());
     assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
     assert_eq!(
         read_saved(&paths, OWNER_A),

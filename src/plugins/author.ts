@@ -17,9 +17,11 @@ export type {
   HostBytePostResponse,
   HostSavedBytes,
   HostMcpServer,
+  HostSecrets,
   WebhookGatewayError,
   WebhookGatewayHost,
   McpHandler,
+  SecretStatus,
 } from "../features/host/service";
 export type {
   IdentityNames,

@@ -1922,6 +1922,73 @@ it("renderer disposal suppresses an opted-in acknowledgement without claiming na
   );
 });
 
+it("answers credential status and opens Settings only for the calling plugin's declared slot", async () => {
+  const root = new Context();
+  new HostService(root);
+  const opened: Array<{ status: string }> = [];
+  const open = vi.fn(async () => opened.shift() ?? { status: "opened" });
+  root.provide("navigation", { open } as never);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    if (!host.secrets) throw new Error("No secrets API");
+    return { secrets: host.secrets, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const second = await start("example.two", ["api"]);
+  const undeclared = await start("example.none");
+  vi.mocked(invoke).mockResolvedValueOnce("saved");
+  vi.mocked(invoke).mockRejectedValueOnce("Identity is busy");
+
+  await expect(second.secrets.status("api")).resolves.toBe("saved");
+  await expect(first.secrets.status("api")).rejects.toThrow("Identity is busy");
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    [
+      "plugin_host_secret_status",
+      { id: "example.two", revision: "example.two-rev", slot: "api" },
+    ],
+    [
+      "plugin_host_secret_status",
+      { id: "example.one", revision: "example.one-rev", slot: "api" },
+    ],
+  ]);
+  await first.secrets.openSettings("api");
+  expect(open).toHaveBeenCalledExactlyOnceWith({
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+    pluginId: "example.one",
+    secretSlot: "api",
+  });
+  // Settings that didn't open never look opened to the plugin.
+  opened.push({ status: "failed" }, { status: "superseded" });
+  await expect(first.secrets.openSettings("api")).rejects.toThrow(
+    "couldn’t be opened",
+  );
+  await expect(first.secrets.openSettings("api")).rejects.toThrow(
+    "weren’t opened",
+  );
+
+  await expect(first.secrets.status("other")).rejects.toThrow("declare");
+  await expect(undeclared.secrets.openSettings("api")).rejects.toThrow(
+    "declare",
+  );
+  await first.fiber.dispose();
+  await expect(first.secrets.status("api")).rejects.toThrow("running");
+  vi.mocked(isTauri).mockReturnValue(false);
+  await expect(second.secrets.status("api")).rejects.toThrow("desktop");
+  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(open).toHaveBeenCalledTimes(3);
+});
+
 function gatewayContext(
   webhookGateway: boolean,
   memberships = ["https://relay.example.com"],

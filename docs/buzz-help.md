@@ -697,6 +697,14 @@ one only if you trust its author with your account and your computer. An optiona
 publishers and can include plugins you sign with your own Buzz identity. Manage
 the policy with `buzzodz plugin trust`. Blocked plugins stay listed with the reason.
 
+A plugin that declares credentials lists them under **Credentials** in its
+details. **Set** or **Replace** opens a separate private window for the value;
+**Cancel** keeps the old one. Credentials are stored but not used by requests
+yet. The window opens only in a packaged build of Buzz, not the development
+server. If a credential can't be read, **Reset saved credentials** deletes this
+identity's saved plugin credentials across its profiles in this plugin home,
+data folder and build.
+
 ## Docs
 
 Docs is a bundled plugin for live Markdown documents shared with people and

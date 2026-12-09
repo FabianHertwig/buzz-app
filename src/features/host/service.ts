@@ -7,6 +7,7 @@ import { writeClipboardText } from "../../shared/clipboard";
 import { nativeIdentityEnabled } from "../identity/service";
 import type { SoloRegionBinding } from "../channel-navigation/solo-navigation-contract";
 import { repositoryFolders } from "../communities/repositories";
+import { savedCredentials, type SecretStatus } from "./secrets";
 import { communityDestination } from "../communities/destination";
 import type { CommunityReader } from "../communities/service";
 import { isBundledOwner } from "../../plugins/provenance";
@@ -90,6 +91,15 @@ export type HostByteUpload = Readonly<{
   /** At most 16 text fields, safe names, each value at most 8192 UTF-8 bytes. */
   fields?: Readonly<Record<string, string>>;
 }>;
+/** Whether the user saved a credential the manifest declares, and a way to
+ * show it in Settings. A plugin never reads, sets or clears the value. */
+export type HostSecrets = Readonly<{
+  /** A failure to find out rejects; it never reports "missing". */
+  status(slot: string): Promise<SecretStatus>;
+  /** Shows the slot in this plugin's Settings, where the user can set it. */
+  openSettings(slot: string): Promise<void>;
+}>;
+export type { SecretStatus };
 export type HostResponse = Readonly<{
   status: number;
   headers: Readonly<Record<string, string>>;
@@ -407,6 +417,9 @@ export interface Host {
     signal: AbortSignal,
   ) => Promise<readonly HostRepositoryFolder[]>;
   request(input: HostRequest): Promise<HostResponse>;
+  /** Saved credentials for the slots in `host.secrets`. Desktop only. Buzz
+   * doesn't add them to requests yet. */
+  secrets?: HostSecrets;
   /** POST-only, desktop and compatible native host required. A repeated call
    * authority rejects with unknown outcome, never resubmits or caches success.
    * Blocks IPC-fallback resends only, not fresh calls or upstream retries.
@@ -1129,6 +1142,44 @@ export class HostService extends Service implements Host, HostFileWrites {
         },
       ).catch(rethrow),
     );
+  }
+
+  // A getter, not a field: `this.ctx` is then the calling plugin's scope.
+  get secrets(): HostSecrets {
+    const ctx = this.ctx;
+    const declared = (slot: string) => {
+      const owner = ctx.pluginOwner;
+      if (!owner || !isTauri())
+        throw new Error(
+          "Saved credentials require an installed desktop plugin",
+        );
+      if (ctx.fiber.uid === null) throw new Error("This plugin isn’t running");
+      if (!owner.secretSlots?.includes(slot))
+        throw new Error("This plugin doesn’t declare that credential");
+      return owner;
+    };
+    return Object.freeze({
+      async status(slot: string) {
+        const { id, revision } = declared(slot);
+        return savedCredentials.status({ id, revision, slot }).catch(rethrow);
+      },
+      async openSettings(slot: string) {
+        const { id } = declared(slot);
+        const navigation = ctx.reflect.get("navigation");
+        if (!navigation) throw new Error("Settings are unavailable");
+        const opened = await navigation.open({
+          version: 1,
+          kind: "settings",
+          section: "plugins",
+          pluginId: id,
+          secretSlot: slot,
+        });
+        if (opened.status === "failed")
+          throw new Error("Settings couldn’t be opened");
+        if (opened.status !== "opened")
+          throw new Error("Settings weren’t opened");
+      },
+    });
   }
 
   async request(input: HostRequest): Promise<HostResponse> {

@@ -154,6 +154,8 @@ declare module "@deepseek-ai/cordis" {
       agentHooks?: readonly string[];
       agentExecution?: readonly string[];
       agentPromptSections?: readonly string[];
+      /** The credential slot ids its manifest declares; native still checks. */
+      secretSlots?: readonly string[];
       webhookGateway?: boolean;
       deviceSettingWrites?: boolean;
     }>;

@@ -203,7 +203,7 @@ fn seeding(
             Ok(None) => {}
             Ok(Some(_)) => return Err(SIGN_OUT_PENDING.into()),
             Err(error) => {
-                eprintln!("buzz: installed Buzz's sign-out: {error}");
+                eprintln!("buzz: installed Buzz's sign-out: {error:?}");
                 return Err(FAILED.into());
             }
         }
