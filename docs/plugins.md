@@ -123,10 +123,11 @@ only checked for shape until a row is decrypted.
   data folder, and the next launch finishes it: it removes the departing
   identity's key and saved values from the plugin home bound there, and Sign out
   and erase removes every identity's. Credentials in a plugin home bound
-  elsewhere are left alone. Until the sign-out finishes, saved credentials
-  refuse every use, and enabling, installing, updating, rolling back or
-  recovering a plugin is refused too. Disabling and removing still work, and
-  report when they couldn't remove saved values.
+  elsewhere are left alone, and so is anything first saved in a plugin home
+  that held nothing when you signed out. Until the sign-out finishes, saved
+  credentials refuse every use, and enabling, installing, updating, rolling
+  back or recovering a plugin is refused too. Disabling and removing still
+  work, and report when they couldn't remove saved values.
 - If the copy whose data folder a plugin home is bound to signs out and
   doesn't finish, any copy using that plugin home finishes the recorded cleanup
   at launch, without taking over the credentials.

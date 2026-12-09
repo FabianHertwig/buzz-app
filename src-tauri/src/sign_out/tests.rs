@@ -3006,3 +3006,30 @@ fn a_shared_legacy_foundation_folder_is_never_checked_or_changed() {
     assert_eq!(mode, 0o775);
     assert_eq!(fs::read_dir(&legacy).unwrap().count(), 0);
 }
+
+#[test]
+fn a_first_save_racing_a_sign_out_with_nothing_saved_is_kept() {
+    let (_dir, mut paths) = fixture();
+    let keys = Arc::new(MemoryKeys::default());
+    paths.vault_keys = keys.clone();
+    assert!(matches!(home(&paths).binding(), Ok(None)));
+    run(prepare(
+        &paths,
+        PLAIN,
+        || Ok((Some(OWNER_A.to_owned()), ())),
+        // The first save lands after the sign-out found nothing saved, before
+        // its record is committed.
+        || async {
+            save_credentials(&paths);
+            Ok(())
+        },
+        || {},
+        || async { Ok(()) },
+    ))
+    .unwrap();
+    assert!(matches!(intent(&paths), Some(Some(owed)) if owed.home.is_none()));
+    drop(boot(&paths, no_agents, |_| Ok(())).unwrap());
+    assert_eq!(intent(&paths), None);
+    assert!(keys.has(OWNER_A));
+    assert_eq!(read_saved(&paths, OWNER_A).unwrap(), SAVED_VALUE);
+}

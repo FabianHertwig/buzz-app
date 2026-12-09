@@ -1153,10 +1153,12 @@ fn fenced() -> Failure {
 
 /// Revoke paired tools, commit intent, close signing, then run `shutdown`.
 /// Deleting is left to the next launch. The intent names `owner`, who is
-/// signed in now, where this launch keeps its storage and its plugin home;
-/// it is recorded beside app data, so every copy using it sees it. The
-/// launch that finishes it removes that home's credentials only if the home
-/// is bound here then, so a first save racing this sign-out goes too.
+/// signed in now, where this launch keeps its storage and, once something
+/// was saved there, its plugin home; it is recorded beside app data, so
+/// every copy using it sees it. A home with nothing saved yet is left out,
+/// so a first save racing this sign-out is kept, never removed later. The
+/// launch that finishes it removes a named home's credentials only if that
+/// home is bound here then.
 /// Its choices then go in the marker too, so an older Buzz opened next still
 /// does the local cleanup. Two files can't commit together: a failure between
 /// them leaves the intent alone, which only a newer Buzz sees.
@@ -1209,14 +1211,15 @@ where
             return Err(refuse(NOT_PREPARED));
         }
     };
-    // A home bound elsewhere keeps its credentials, which this launch can't
-    // use; one whose binding can't be read might be bound here.
+    // Only a home checked to hold nothing is left out. A home bound elsewhere
+    // keeps its credentials, which this launch can't use; one whose binding
+    // can't be read might be bound here.
     let home = match paths
         .home
         .clone()
-        .and_then(|home| home.binding().map(|_| home))
+        .and_then(|home| home.binding().map(|binding| (home, binding)))
     {
-        Ok(home) => home.home().to_owned(),
+        Ok((home, binding)) => binding.map(|_| home.home().to_owned()),
         Err(error) => {
             eprintln!("buzz: sign out refused: {error}");
             return Err(refuse(NOT_PREPARED));
@@ -1238,7 +1241,7 @@ where
         choices.remove_agents,
         owner,
         paths.identifier.clone(),
-        Some(home),
+        home,
         cleanup,
     );
     // Last before the commit, so a refusal above keeps paired tools, and none
