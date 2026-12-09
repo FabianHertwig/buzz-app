@@ -389,7 +389,10 @@ it.each([
       relay.pubkey,
     );
     let validations = 0;
-    const rosterGate = Promise.withResolvers<void>();
+    let allowRosterRead!: () => void;
+    const rosterGate = new Promise<void>((resolve) => {
+      allowRosterRead = resolve;
+    });
     vi.spyOn(
       h.session.channelWrites,
       "prioritizeRosterRead",
@@ -397,7 +400,7 @@ it.each([
     vi.spyOn(h.session.channelWrites, "refreshMembership").mockImplementation(
       async (channelId, options) => {
         validations++;
-        if (beforeRosterRead && validations === 1) await rosterGate.promise;
+        if (beforeRosterRead && validations === 1) await rosterGate;
         return writes.refreshMembership(channelId, options);
       },
     );
@@ -438,7 +441,7 @@ it.each([
         if (!button) throw new Error("Send button is missing");
         fireEvent.click(button);
       }
-      rosterGate.resolve();
+      allowRosterRead();
       const events = [
         metadata(relay, message.channelId, "Chat"),
         roster(relay, message.channelId, [viewer, agent]),
@@ -472,7 +475,7 @@ it.each([
       await vi.waitFor(() => expect(h.queue.snapshot()).toEqual([]));
     } finally {
       controller.abort();
-      rosterGate.resolve();
+      allowRosterRead();
       writes.cancelPendingRosterReads();
       for (const read of reads) read.respond([]);
       await bulk;
