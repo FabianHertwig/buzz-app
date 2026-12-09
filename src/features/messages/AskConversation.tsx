@@ -50,6 +50,10 @@ import type {
 import { useChannelWindow } from "../relay/react";
 import type { RelaySession } from "../relay/session";
 import { ownSolo } from "../solo/labels";
+import { plainText } from "../markdown/plain-text";
+import { askSources, type AskSource } from "../solo/ask-sources";
+import { AskPostBack } from "../solo/AskPostBack";
+import type { OpenTarget } from "../navigation/targets";
 import { MessageAttachments, useAttachmentGroups } from "./MessageAttachments";
 import { TypingIndicator } from "./TypingIndicator";
 import { MessageComposer } from "./MessageComposer";
@@ -78,6 +82,7 @@ export function AskConversation({
   onDockDrag,
   onArchive,
   onOpenLink,
+  onPostBack,
 }: {
   session: RelaySession;
   channel: ChannelSummary;
@@ -96,7 +101,33 @@ export function AskConversation({
     | undefined;
   onArchive?: ((channel: ChannelSummary) => void) | undefined;
   onOpenLink(url: string): boolean;
+  onPostBack(target: OpenTarget): void;
 }) {
+  const savedSources = askSources(channel.description);
+  const sources = savedSources.map((source, index) => {
+    const message = source.messageId
+      ? session.channels
+          .window(source.channelId)
+          .rows.find((row) => row.id === source.messageId)
+      : undefined;
+    return {
+      ...source,
+      preview: message
+        ? plainText(message.content, { limit: 44 }) || undefined
+        : undefined,
+      position:
+        source.messageId &&
+        savedSources.some(
+          (other) =>
+            other !== source &&
+            other.channelId === source.channelId &&
+            !!other.messageId &&
+            !!other.threadRootId === !!source.threadRootId,
+        )
+          ? index + 1
+          : undefined,
+    };
+  });
   const preferences = session.sidebarPreferences;
   const sidebar = useSyncExternalStore(
     preferences.subscribe,
@@ -445,6 +476,8 @@ export function AskConversation({
                           agent={agent}
                           extensions={extensions}
                           onOpenLink={onOpenLink}
+                          sources={sources}
+                          onPostBack={onPostBack}
                         />
                       ))}
                       {latest && activity}
@@ -513,6 +546,8 @@ function AskMessage({
   agent,
   extensions,
   onOpenLink,
+  sources,
+  onPostBack,
 }: {
   row: ChannelMessage;
   enter: boolean;
@@ -521,6 +556,8 @@ function AskMessage({
   agent: Recipient;
   extensions?: ConversationExtensions | undefined;
   onOpenLink(url: string): boolean;
+  sources: readonly AskSource[];
+  onPostBack(target: OpenTarget): void;
 }) {
   const [enter] = useState(animateOnMount);
   const own = row.authorId === session.viewer;
@@ -574,6 +611,12 @@ function AskMessage({
           />
         )}
         {own && <DeliveryNotice row={row} retry={session.messages.retry} />}
+        <AskPostBack
+          session={session}
+          message={row}
+          sources={sources}
+          onStaged={onPostBack}
+        />
       </motion.div>
     </div>
   );
