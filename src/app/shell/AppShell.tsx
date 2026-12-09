@@ -41,7 +41,6 @@ import { MarkAllReadShortcut } from "./MarkAllReadShortcut";
 import type { Appearance } from "../../shared/theme/service";
 import { PageSearch, type SearchServices } from "./PageSearch";
 import { FindInPage } from "./FindInPage";
-import { BestieNavigationProvider } from "./BestieNavigation";
 import type { NavigationOpenOptions } from "../../features/navigation/controller";
 import { PanelFrame } from "../../features/panels/PanelFrame";
 import { useRelayConnection } from "../../features/relay/react";
@@ -53,17 +52,12 @@ const titleBarDragProps = macDesktop ? macTitleBarDragHandlers : {};
 
 export function AppShell(props: ComponentProps<typeof AppShellContent>) {
   return (
-    <BestieNavigationProvider
+    <ActivityNavigationProvider
       pages={props.pages}
       relay={props.communities.relay}
     >
-      <ActivityNavigationProvider
-        pages={props.pages}
-        relay={props.communities.relay}
-      >
-        <AppShellContent {...props} />
-      </ActivityNavigationProvider>
-    </BestieNavigationProvider>
+      <AppShellContent {...props} />
+    </ActivityNavigationProvider>
   );
 }
 

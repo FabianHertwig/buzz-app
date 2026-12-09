@@ -15,6 +15,19 @@ async function plugins(page) {
   await selectSettingsSection(page, "Manage plugins");
 }
 
+async function openBestieSetup(page, app) {
+  await openPage(page, "Messages");
+  await button(page, "Alpha").click();
+  // Saved plugin links retain setup, while the old pinned sidebar row is gone.
+  app.append(
+    "primary",
+    "alpha",
+    "[Bestie setup](buzz://plugin?id=buzz.bestie&page=bestie)",
+  );
+  await page.getByRole("link", { name: "Bestie setup", exact: true }).click();
+  return page.getByRole("region", { name: "Bestie", exact: true });
+}
+
 // An unseeded page exercises startup ordering: plugin storage must mark the
 // profile fresh before community initialization can create an install marker.
 test("cold app startup follows defaults and activates opt-in Bestie setup", async ({
@@ -44,13 +57,7 @@ test("cold app startup follows defaults and activates opt-in Bestie setup", asyn
   }, app.viewer);
   await fresh.reload();
   await expect.poll(choices).toEqual({});
-  await openPage(fresh, "Messages");
-  const destination = fresh
-    .getByRole("navigation", { name: "Pages", exact: true })
-    .getByRole("button", { name: "Create an agent", exact: true });
-  await expect(destination).toBeVisible();
-  await destination.click();
-  const setup = fresh.getByRole("region", { name: "Bestie" });
+  const setup = await openBestieSetup(fresh, app);
   await expect(
     setup.getByRole("heading", { name: "Create your first agent" }),
   ).toBeVisible();
@@ -126,7 +133,7 @@ test("an untouched client profile keeps its defaults and can opt in to Docs", as
 });
 
 // The shared fixture has partial settings and models an existing installation.
-// Representative app wiring: real catalogs -> Settings actions -> sidebar page,
+// Representative app wiring: real catalogs -> Settings actions -> saved link,
 // across reload. Choice permutations live in storage unit tests.
 test("an existing profile can opt in to Bestie and keep its choice across reload", async ({
   page,
@@ -157,12 +164,7 @@ test("an existing profile can opt in to Bestie and keep its choice across reload
       .locator(".shell-header")
       .getByRole("button", { name: "Create an agent", exact: true }),
   ).toHaveCount(0);
-  const destination = page
-    .getByRole("navigation", { name: "Pages", exact: true })
-    .getByRole("button", { name: "Create an agent", exact: true });
-  await expect(destination).toBeVisible();
-  await destination.click();
-  const bestiePage = page.getByRole("region", { name: "Bestie" });
+  const bestiePage = await openBestieSetup(page, app);
   await expect(bestiePage).toBeVisible();
   await expect(
     bestiePage.getByRole("heading", { name: "Create your first agent" }),

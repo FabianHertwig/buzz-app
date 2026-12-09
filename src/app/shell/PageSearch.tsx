@@ -1,6 +1,5 @@
+import { BESTIE_PAGE } from "./bestie-context";
 import { useSearchSettings } from "./SearchSettings";
-import { usePagePresentation } from "./BestieNavigation";
-import { isBestiePage, useBestieConversation } from "./bestie-context";
 import {
   useCallback,
   useEffect,
@@ -36,7 +35,11 @@ import type { ShortcutBindingsSnapshot } from "../../features/shortcuts/preferen
 import type { AppServices } from "../services";
 import { HOST_SHORTCUT_ORDER } from "../shortcuts";
 import { conversationFocusTarget } from "../focus-navigation";
-import { orderPages, shellPresentation } from "./presentation";
+import {
+  orderPages,
+  pagePresentation,
+  shellPresentation,
+} from "./presentation";
 import { matchName } from "../../features/search/match";
 import {
   DEFAULT_SEARCH_STEPS,
@@ -108,7 +111,6 @@ export function PageSearch({
   onSelect: (key: string, options?: { section?: string }) => void;
   services?: SearchServices | undefined;
 }) {
-  const pagePresentation = usePagePresentation();
   // The index fills while search is closed, from what the app receives.
   const deviceIndex = useDeviceIndex(services?.communities?.relay);
   const [open, setOpen] = useState(false);
@@ -134,18 +136,10 @@ export function PageSearch({
     services?.navigation?.subscribe ?? noSubscribe,
     () => services?.navigation?.snapshot().entry.target ?? null,
   );
-  const relaySession = useSyncExternalStore(
-    services?.communities?.relay.subscribe ?? noSubscribe,
-    () => services?.communities?.relay.snapshot().session,
-  );
-  const bestieChannelId = useBestieConversation(relaySession);
-  // The Bestie page presents its promoted DM, so it searches like that DM.
   const currentChannelId =
     currentTarget?.kind === "conversation"
       ? currentTarget.channelId
-      : isBestiePage(currentTarget)
-        ? bestieChannelId
-        : undefined;
+      : undefined;
   const input = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement>(null);
   const composerChannel = useRef<string | undefined>(undefined);
@@ -317,11 +311,13 @@ export function PageSearch({
   const needle = query.trim().toLowerCase();
   const searchPages: (Omit<SearchDestination, "run"> & { open: () => void })[] =
     [
-      ...orderPages(pages).map((page) => ({
-        key: page.key,
-        ...pagePresentation(page),
-        open: () => onSelect(page.key),
-      })),
+      ...orderPages(pages.filter((page) => page.key !== BESTIE_PAGE)).map(
+        (page) => ({
+          key: page.key,
+          ...pagePresentation(page),
+          open: () => onSelect(page.key),
+        }),
+      ),
       {
         key: "settings",
         ...shellPresentation.settings,

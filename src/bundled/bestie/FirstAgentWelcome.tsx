@@ -1,4 +1,6 @@
 import { useEffect, useSyncExternalStore } from "react";
+import type { RelaySession } from "../../features/relay/session";
+import { useListedChannel } from "../../features/relay/listed-channel";
 import { useAgentPortraitSource } from "../agents/AgentCard";
 import messageStyles from "../../features/messages/Messages.module.css";
 import { RobotIcon } from "../../shared/design-system/icons";
@@ -25,12 +27,12 @@ export function rememberFirstAgent(scope: string, agent: string) {
 
 export function useFirstAgentWelcome(
   scope: string,
-  agent: string,
-  channel: string,
+  agent: string | undefined,
+  channel: string | undefined,
 ) {
   const revision = useSyncExternalStore(
-    (listener) => subscribeView(scope, listener, key(agent)),
-    () => viewRevision(scope, key(agent)),
+    (listener) => subscribeView(scope, listener, key(agent ?? "")),
+    () => viewRevision(scope, key(agent ?? "")),
   );
   let savedChannel: string | null | undefined;
   try {
@@ -43,10 +45,61 @@ export function useFirstAgentWelcome(
     // A malformed or unavailable receipt supplies no first-creation evidence.
   }
   useEffect(() => {
-    if (savedChannel === null)
+    if (agent && channel && savedChannel === null)
       replaceView(scope, key(agent), revision, { channel });
   }, [scope, agent, channel, revision, savedChannel]);
-  return savedChannel === channel;
+  return !!agent && !!channel && savedChannel === channel;
+}
+
+/** Keep the optional first-agent welcome in its original, verified DM. */
+export function useFirstAgentIntroduction(
+  session: RelaySession,
+  scope: string,
+  channelId: string,
+) {
+  const agent = useListedChannel(session.channels, channelId, (channel) => {
+    if (
+      channel?.channelType !== "dm" ||
+      channel.cached ||
+      channel.archived ||
+      !session.viewer ||
+      !channel.members?.includes(session.viewer)
+    )
+      return;
+    const others = [...new Set(channel.members)].filter(
+      (key) => key !== session.viewer,
+    );
+    return others.length === 1 ? others[0] : undefined;
+  });
+  const welcome = useFirstAgentWelcome(
+    scope,
+    agent,
+    agent ? channelId : undefined,
+  );
+  const profile = useSyncExternalStore(session.profiles.subscribe, () =>
+    agent ? session.profiles.snapshot().get(agent) : undefined,
+  );
+  const managedName = useSyncExternalStore(
+    session.agentChoices.subscribe,
+    () => {
+      if (!agent) return;
+      const identity = session.agentChoices
+        .snapshot()
+        .identities.find((choice) => choice.pubkey === agent);
+      return identity?.managedName ?? identity?.name;
+    },
+  );
+  return welcome ? (
+    <FirstAgentWelcome
+      name={managedName || profile?.name || "Your agent"}
+      picture={profile?.picture}
+      community={
+        session.viewer
+          ? scope.slice(0, -(session.viewer.length + 1))
+          : undefined
+      }
+    />
+  ) : undefined;
 }
 
 /** Local app content using incoming-message presentation, never a relay row. */
@@ -92,9 +145,8 @@ export function FirstAgentWelcome({
             <div className={messageStyles.text}>
               <h3>Welcome to Buzz!</h3>
               <p>
-                Since I’m your first agent, you can find me at the top of the
-                left sidebar. As you create more agents, you can change who
-                shows up there by making a different one your Bestie.
+                Since I’m your first agent, you can find our conversation in
+                Direct messages.
               </p>
               <p>
                 In addition to any instructions you’ve given me during setup, I

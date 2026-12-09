@@ -20,14 +20,12 @@ import {
 } from "../../features/conversation/ContributionBoundary";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { PageIcon } from "./PageIcon";
-import { Avatar } from "../../shared/design-system/ui/Avatar";
-import { BestieUnreadBadge, usePagePresentation } from "./BestieNavigation";
+import { pagePresentation } from "./presentation";
 import {
   PopoverPopup,
   PopoverRoot,
   PopoverTrigger,
 } from "../../shared/design-system/ui/Popover";
-import { EmptyBestieAvatar } from "../../bundled/bestie/EmptyBestieAvatar";
 
 export function PageNavigation({
   pages,
@@ -41,12 +39,11 @@ export function PageNavigation({
   /** Show inactive page previews in this navigation surface on hover-capable devices. */
   previews?: boolean;
 }) {
-  const presentation = usePagePresentation();
   const hover = useHoverPointer();
   const previewed = (page: RegisteredPage) =>
     previews && hover && page.key !== selected;
   return pages.map((page) => {
-    const { label, icon, image, avatar, placeholder } = presentation(page);
+    const { label, icon, image } = pagePresentation(page);
     const Badge = page.badge;
     const badge = Badge && (
       <ContributionBoundary key={contributionKey(page)} fallback={null}>
@@ -57,30 +54,20 @@ export function PageNavigation({
       onSelect(page.key);
       document.getElementById("main-content")?.focus({ preventScroll: true });
     };
-    const pageIcon = placeholder ? (
-      <EmptyBestieAvatar key={page.key} compact />
-    ) : avatar ? (
-      <Avatar
-        key={page.key}
-        src={avatar.src}
-        alt=""
-        fallback={label}
-        shape={avatar.shape}
-        size="compact"
-      />
-    ) : page.key === ACTIVITY_PAGE ? (
-      <ActivityNavigationIcon key={page.key}>
-        <PageIcon icon={icon} image={image} size={16} strokeWidth={2.5} />
-      </ActivityNavigationIcon>
-    ) : (
-      <PageIcon
-        key={page.key}
-        icon={icon}
-        image={image}
-        size={16}
-        strokeWidth={2.5}
-      />
-    );
+    const pageIcon =
+      page.key === ACTIVITY_PAGE ? (
+        <ActivityNavigationIcon key={page.key}>
+          <PageIcon icon={icon} image={image} size={16} strokeWidth={2.5} />
+        </ActivityNavigationIcon>
+      ) : (
+        <PageIcon
+          key={page.key}
+          icon={icon}
+          image={image}
+          size={16}
+          strokeWidth={2.5}
+        />
+      );
     const item = (
       <NavigationItem
         key={page.key}
@@ -88,12 +75,7 @@ export function PageNavigation({
         selected={selected === page.key}
         label={label}
         variant="row"
-        trailing={
-          <>
-            {badge}
-            <BestieUnreadBadge pageKey={page.key} />
-          </>
-        }
+        trailing={badge}
         icon={<span className="shell-page-icon">{pageIcon}</span>}
       />
     );

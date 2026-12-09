@@ -202,7 +202,6 @@ import {
   useSidebarUnreadsFirst,
   useWaitingChannels,
 } from "./SidebarUnreadsFirst";
-import { useBestieConversation } from "../../app/shell/bestie-context";
 
 // Opening a DM quiets its row before read dwell; messages remain unread.
 function conversationUnread(snapshot: UnreadSnapshot) {
@@ -767,13 +766,6 @@ export function ChannelInventory({
     queries.channelKit.snapshot,
   );
   const hiddenDms = useHiddenDms(scope, queries, list);
-  const promotedDm = useBestieConversation(queries);
-  // Promotion is presentation, not hiding. Clear an earlier local removal so
-  // releasing this destination restores the ordinary DM row.
-  const showDm = hiddenDms.show;
-  useEffect(() => {
-    if (promotedDm) showDm([promotedDm]);
-  }, [promotedDm, showDm]);
   const lifecycle = queries.channelLifecycle;
   const dmVisibility = useSyncExternalStore(
     lifecycle.subscribe,
@@ -914,7 +906,6 @@ export function ChannelInventory({
     () =>
       channels.filter(
         (channel) =>
-          channel.id !== promotedDm &&
           !channel.huddle &&
           !channel.metadataPending &&
           // Identity archival changes discovery, never the conversation itself.
@@ -945,7 +936,6 @@ export function ChannelInventory({
     [
       channels,
       preparingDm,
-      promotedDm,
       regions.excluded,
       viewer,
       archivedKeys,

@@ -1,4 +1,8 @@
-import type { JsonValue, OpenTarget } from "../../features/navigation/targets";
+import type {
+  JsonValue,
+  NavigationScope,
+  OpenTarget,
+} from "../../features/navigation/targets";
 
 type BestiePageTarget = Extract<OpenTarget, { kind: "page" }>;
 export type BestieRoute = {
@@ -124,4 +128,39 @@ export function bestieDetailTarget(
   route: BestieDetailRoute,
 ): BestiePageTarget {
   return { ...target, route: { version: 1, params: { ...route } } };
+}
+
+/** Translate persisted Bestie view addresses to the shared conversation owner. */
+export function bestieConversationTarget(
+  params: JsonValue | undefined,
+  scope: NavigationScope,
+): Extract<OpenTarget, { kind: "conversation" }> | undefined {
+  const thread = bestieRoute(params);
+  const inline = bestieInlineRoute(params);
+  const detail = bestieDetailRoute(params);
+  const route = thread ?? inline ?? detail;
+  if (!route) return;
+  return {
+    version: 1,
+    kind: "conversation",
+    scope,
+    channelId: route.channelId,
+    ...(thread && {
+      // A legacy route always presented a thread, even when it named the
+      // root itself. Ordinary message targets may instead show that root in
+      // the timeline, so retain its explicit thread presentation.
+      inline: thread.threadRootId,
+      inlineMessage: thread.messageId,
+    }),
+    ...(inline && {
+      inline: inline.inline,
+      ...(inline.inlineMessage && { inlineMessage: inline.inlineMessage }),
+    }),
+    ...(detail && {
+      detail: {
+        target: detail.detail,
+        ...(detail.rootId && { rootId: detail.rootId }),
+      },
+    }),
+  };
 }

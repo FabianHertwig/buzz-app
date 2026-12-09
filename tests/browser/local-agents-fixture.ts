@@ -124,6 +124,19 @@ export const localAgentPlugin: BundledPlugin = {
         title: "Local tester",
         resumes: resumable,
         defaults: () => ({ config: {} }),
+        models: () => ({
+          current: "fixture-model",
+          models: [
+            {
+              id: "fixture-model",
+              label: "Fixture model",
+              efforts: [
+                { id: "low", label: "Low" },
+                { id: "high", label: "High" },
+              ],
+            },
+          ],
+        }),
         // The remote agent type's Activity tab, so published turns can be seen.
         tabs: [
           {

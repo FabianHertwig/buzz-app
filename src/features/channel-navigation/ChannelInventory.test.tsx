@@ -68,13 +68,10 @@ import {
   useChannelNavigation,
 } from "./ChannelNavigationState";
 import { readView, writeView } from "../../shared/view-state";
-import { BestieNavigationProvider } from "../../app/shell/BestieNavigation";
-import { PageNavigation } from "../../app/shell/PageNavigation";
 import { createAgentChoices } from "../agents/choices";
 import { createAgentLibrary } from "../agents/library";
 import { localAgentsFixture } from "../agents/local-testing";
-import { forgetDefaultAgent, setDefaultAgent } from "../solo/default-agent";
-import type { RegisteredPage } from "../pages/service";
+import { setDefaultAgent } from "../solo/default-agent";
 
 // The once-per-device sidebar tour is covered by its own tests.
 vi.mock("../../bundled/channels/SidebarTour", () => ({
@@ -3091,7 +3088,7 @@ it("opening a shared chat lists it once, with the viewer's chats", async () => {
     "solo",
   );
 });
-it("promotes exactly the Bestie DM, restores prior local removal, and releases it on replacement, deletion and plugin disable", async () => {
+it("keeps Bestie DMs in ordinary navigation and preserves explicit local hiding", async () => {
   const viewer = "a".repeat(64),
     pollen = "b".repeat(64),
     fizz = "c".repeat(64);
@@ -3143,102 +3140,42 @@ it("promotes exactly the Bestie DM, restores prior local removal, and releases i
   });
   await choices.refresh();
   h.session.agentChoices = choices;
-  const page: RegisteredPage = {
-    id: "bestie",
-    key: "buzz.bestie/bestie",
-    pluginId: "buzz.bestie",
-    revision: "bundled",
-    title: "Bestie",
-    primary: true,
-    component: () => null,
-  };
-  const relay: RelayData = {
-    snapshot: () => h.snapshot,
-    subscribe: () => () => {},
-    retry() {},
-    tryAgain() {},
-    disconnect() {},
-    async clearCache() {},
-  };
-  const tree = (enabled = true) => (
-    <BestieNavigationProvider pages={enabled ? [page] : []} relay={relay}>
-      {h.view(
-        "other-page",
-        <PageNavigation
-          pages={enabled ? [page] : []}
-          selected={page.key}
-          onSelect={() => {}}
-        />,
-      )}
-    </BestieNavigationProvider>
-  );
+  const tree = () => h.view("other-page", null);
   const row = (id: string) =>
     document.querySelector(`[data-channel-id="${id}"]`);
   const scope = h.session.scope;
-  // Previously removed locally, not a relay Hide or an authorization change.
-  writeView(scope, "hidden-dms", [
-    { id: "pollen-dm", baseline: null, knownIds: [] },
-  ]);
+  const hidden = [{ id: "pollen-dm", baseline: null, knownIds: [] }];
   setDefaultAgent(scope, pollen);
   try {
     const view = render(tree(), { reactStrictMode: true });
-    await screen.findByRole("button", { name: "Pollen" });
-    await waitFor(() => expect(row("fizz-dm")).not.toBeNull());
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
+    await waitFor(() => expect(row("pollen-dm")).not.toBeNull());
+    expect(row("fizz-dm")).not.toBeNull();
     expect(row("group-dm")).not.toBeNull();
     expect(row("namesake")).not.toBeNull();
-    await waitFor(() => expect(readView(scope, "hidden-dms", [])).toEqual([]));
-
     act(() => {
       setDefaultAgent(scope, fizz);
     });
-    await screen.findByRole("button", { name: "Fizz" });
     expect(row("pollen-dm")).not.toBeNull();
-    // Promotion immediately removes the DM from accessible navigation; its
-    // inert exit copy must also leave the DOM when the fade completes.
-    expect(screen.queryByRole("button", { name: "Fizz DM" })).toBeNull();
-    await waitFor(() => expect(row("fizz-dm")).toBeNull());
-    act(() => {
-      forgetDefaultAgent(fizz);
-    });
-    expect(
-      screen.getByRole("button", { name: "Create an agent" }),
-    ).toBeInTheDocument();
     expect(row("fizz-dm")).not.toBeNull();
 
+    // Bestie selection no longer overrides an ordinary local DM removal.
+    view.unmount();
+    writeView(scope, "hidden-dms", hidden);
+    const reopened = render(tree(), { reactStrictMode: true });
+    await waitFor(() => expect(row("pollen-dm")).toBeNull());
     act(() => {
       setDefaultAgent(scope, pollen);
     });
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
-    view.unmount();
-    const reopened = render(tree(), { reactStrictMode: true });
+    expect(readView(scope, "hidden-dms", [])).toEqual(hidden);
     await waitFor(() => expect(row("fizz-dm")).not.toBeNull());
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
-    reopened.rerender(tree(false));
-    expect(row("pollen-dm")).not.toBeNull();
+    expect(row("pollen-dm")).toBeNull();
     reopened.rerender(tree());
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
-    // A retained name is not enough to suppress a conversation whose exact
-    // membership or chosen-agent eligibility is no longer established.
-    h.publish("pollen-dm", { members: [viewer, pollen, fizz] });
-    expect(row("pollen-dm")).not.toBeNull();
-    h.publish("pollen-dm", { members: [viewer, pollen] });
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
-    // Source failure removes its candidates but does not release an explicit
-    // account choice whose exact verified DM still exists.
-    act(() => {
-      native.set({ status: "error", agents: [], error: "Agents unavailable" });
-    });
-    await waitFor(() => expect(row("pollen-dm")).toBeNull());
-    expect(screen.getByRole("button", { name: "Bestie" })).toBeInTheDocument();
-    // A settled successful inventory proving the saved agent is gone releases it.
-    act(() => {
-      native.set({ status: "ready", agents: [] });
-    });
-    expect(row("pollen-dm")).not.toBeNull();
-    expect(screen.getByRole("button", { name: "Bestie" })).toBeInTheDocument();
+    expect(row("pollen-dm")).toBeNull();
+    reopened.unmount();
+    writeView(scope, "hidden-dms", []);
+    render(tree(), { reactStrictMode: true });
+    await waitFor(() => expect(row("pollen-dm")).not.toBeNull());
     expect(h.session.channels.list().channels).toHaveLength(4);
-    expect(readView(scope, "hidden-dms", [])).toEqual([]);
   } finally {
     lifetime.abort();
     library.dispose();

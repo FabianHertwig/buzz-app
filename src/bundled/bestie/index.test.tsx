@@ -109,3 +109,57 @@ it("opens the existing new-agent dialog from the chooser", async () => {
   );
   expect(screen.getByRole("dialog", { name: "Create agent" })).toBeVisible();
 });
+
+it.each([
+  {
+    channelId: "original-dm",
+    messageId: "a".repeat(64),
+    threadRootId: "b".repeat(64),
+  },
+  {
+    channelId: "original-dm",
+    inline: "b".repeat(64),
+    inlineMessage: "a".repeat(64),
+  },
+  {
+    channelId: "original-dm",
+    detail: "profile://example",
+    rootId: "b".repeat(64),
+  },
+])(
+  "opens a saved Bestie content address in its original ordinary DM: %j",
+  async (params) => {
+    const h = await bestieFixture(native.invoke);
+    const Page = h.pages.snapshot()[0]?.component;
+    if (!Page) throw new Error("Missing Bestie compatibility page");
+    const resolve = vi.fn(() => true);
+    const navigation = {
+      target: {
+        version: 1,
+        kind: "page",
+        pluginId: "buzz.bestie",
+        pageId: "bestie",
+        route: { version: 1, params },
+      },
+      signal: new AbortController().signal,
+      resolve,
+      passThrough: () => () => {},
+      forSession: () => navigation,
+    } as unknown as import("../../features/navigation/service").PageNavigation;
+    render(<Page navigation={navigation} />);
+    await act(async () => {});
+    const expected =
+      "detail" in params
+        ? { detail: { target: params.detail, rootId: params.rootId } }
+        : "inline" in params
+          ? { inline: params.inline, inlineMessage: params.inlineMessage }
+          : { inline: params.threadRootId, inlineMessage: params.messageId };
+    expect(resolve).toHaveBeenCalledWith({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer: h.viewer, communityOrigin: COMMUNITY },
+      channelId: "original-dm",
+      ...expected,
+    });
+  },
+);

@@ -559,7 +559,7 @@ it("lists global pages in the Messages sidebar and keeps the conversation mounte
   ).toContainElement(nav);
   const rows = within(nav).getAllByRole("button");
   // Messages is the sidebar itself, so it has no row.
-  expect(rows.map((row) => row.textContent)).toEqual(["Reminders", "Bestie"]);
+  expect(rows.map((row) => row.textContent)).toEqual(["Reminders"]);
   expect(screen.getByRole("main")).toContainElement(draft);
   expect(screen.getByRole("button", { name: "Search Buzz" })).toHaveTextContent(
     "Search",
@@ -699,7 +699,7 @@ it("keeps one sidebar, listing every page, when a listed page supplies its own s
     within(sidebar).getByRole("button", { name: "Sidebar playground" }),
   ).toBeVisible();
   expect(screen.getByRole("button", { name: "Hide sidebar" })).toBeVisible();
-  expect(within(sidebar).getByRole("button", { name: "Bestie" })).toBeVisible();
+  expect(within(sidebar).queryByRole("button", { name: "Bestie" })).toBeNull();
   expect(
     screen.queryByRole("navigation", { name: "Apps dock" }),
   ).not.toBeInTheDocument();

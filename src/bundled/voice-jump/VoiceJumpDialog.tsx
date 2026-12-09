@@ -1,14 +1,12 @@
 import {
   type RefObject,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
   useState,
   useSyncExternalStore,
 } from "react";
-import { Avatar } from "../../shared/design-system/ui/Avatar";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { EmptyState } from "../../shared/design-system/ui/EmptyState";
@@ -39,11 +37,7 @@ import type { OpenTarget } from "../../features/navigation/targets";
 import type { Speech } from "../../features/speech/service";
 import { useDictation } from "../../features/speech/use-dictation";
 import { conversationFocusTarget } from "../../app/focus-navigation";
-import {
-  BESTIE_PAGE,
-  BestieNavigationContext,
-  type BestieMark,
-} from "../../app/shell/bestie-context";
+import { BESTIE_PAGE } from "../../app/shell/bestie-context";
 import { PageIcon } from "../../app/shell/PageIcon";
 import { orderPages, pagePresentation } from "../../app/shell/presentation";
 import {
@@ -82,13 +76,6 @@ function sessionKey(session: RelaySession): number {
     sessionIds.set(session, id);
   }
   return id;
-}
-
-function presentPage(page: RegisteredPage, bestie: BestieMark | undefined) {
-  return {
-    ...pagePresentation(page),
-    ...(page.key === BESTIE_PAGE ? bestie : undefined),
-  };
 }
 
 /** Say where to go: it listens as it opens, and the best match among the
@@ -208,7 +195,6 @@ function VoiceJumpBody({
     pagesReader.subscribe,
     pagesReader.snapshot,
   );
-  const bestie = useContext(BestieNavigationContext);
   const pageByKey = useMemo(
     () => new Map(pages.map((page) => [page.key, page])),
     [pages],
@@ -252,7 +238,7 @@ function VoiceJumpBody({
   };
   const placesNow = () =>
     (run.current.places ??= jumpPlaces(
-      sources(session, resolveName, pages, bestie, Boolean(scope)),
+      sources(session, resolveName, pages, Boolean(scope)),
     ));
   const ask = (said: string, community: string | undefined) => {
     const current = run.current;
@@ -517,7 +503,6 @@ function VoiceJumpBody({
                         ? pageByKey.get(place.pageKey)
                         : undefined
                     }
-                    bestie={bestie}
                     channel={
                       place.kind === "page"
                         ? undefined
@@ -547,14 +532,12 @@ function VoiceJumpBody({
 function VoiceJumpRow({
   place,
   page,
-  bestie,
   channel,
   probability,
   onChoose,
 }: {
   place: JumpPlace;
   page: RegisteredPage | undefined;
-  bestie: BestieMark | undefined;
   channel: ChannelSummary | undefined;
   probability: number;
   onChoose: () => void;
@@ -566,32 +549,22 @@ function VoiceJumpRow({
     </span>
   );
   if (place.kind === "page") {
-    const presented = page ? presentPage(page, bestie) : undefined;
+    const presented = page ? pagePresentation(page) : undefined;
     return (
       <NavigationItem
         variant="search"
         icon={
-          presented?.avatar ? (
-            <Avatar
-              alt=""
-              fallback={place.name}
-              src={presented.avatar.src}
-              size="small"
-              shape={presented.avatar.shape}
+          <span
+            className="search-peek-tile"
+            data-tone="page"
+            aria-hidden="true"
+          >
+            <PageIcon
+              icon={presented?.icon ?? BrowserIcon}
+              image={presented?.image}
+              size={15}
             />
-          ) : (
-            <span
-              className="search-peek-tile"
-              data-tone="page"
-              aria-hidden="true"
-            >
-              <PageIcon
-                icon={presented?.icon ?? BrowserIcon}
-                image={presented?.image}
-                size={15}
-              />
-            </span>
-          )
+          </span>
         }
         label={
           <>
@@ -656,7 +629,6 @@ function sources(
   session: RelaySession,
   resolveName: ReturnType<typeof useIdentityNames>,
   pages: readonly RegisteredPage[],
-  bestie: BestieMark | undefined,
   includeConversations: boolean,
 ) {
   const profiles = session.profiles.snapshot();
@@ -671,19 +643,19 @@ function sources(
         ).join(", ") || "Notes to self"
       : channel.name;
   return {
-    pages: orderPages(pages).map((page) => {
-      const presented = presentPage(page, bestie);
-      const about =
-        presented.detail ??
-        (presented.label !== page.title ? page.title : undefined);
-      return {
-        key: page.key,
-        pluginId: page.pluginId,
-        pageId: page.id,
-        name: presented.label,
-        ...(about ? { about } : {}),
-      };
-    }),
+    pages: orderPages(pages.filter((page) => page.key !== BESTIE_PAGE)).map(
+      (page) => {
+        const presented = pagePresentation(page);
+        const about = presented.label !== page.title ? page.title : undefined;
+        return {
+          key: page.key,
+          pluginId: page.pluginId,
+          pageId: page.id,
+          name: presented.label,
+          ...(about ? { about } : {}),
+        };
+      },
+    ),
     channels: includeConversations ? session.channels.list().channels : [],
     name,
     window: (channelId: string) => session.channels.window(channelId),

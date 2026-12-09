@@ -1,10 +1,8 @@
-import type { ReactNode } from "react";
+import { useEffect, useMemo, type ReactNode } from "react";
 import type { PluginModule } from "../../plugins/api";
 import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
 import { useSavedAgentState } from "../../features/solo/default-agent";
-import type { ConversationExtensions } from "../../features/conversation/contracts";
-import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 import type { Agents } from "../../features/agents/service";
 import type { RelayData } from "../../features/relay/service";
 import { useRelayConnection } from "../../features/relay/react";
@@ -18,7 +16,12 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import { BestieChooser } from "./BestieChooser";
 import { PinnedBestie } from "./PinnedBestie";
-import { bestieRoute, bestieDetailRoute, bestieInlineRoute } from "./routes";
+import {
+  bestieRoute,
+  bestieDetailRoute,
+  bestieInlineRoute,
+  bestieConversationTarget,
+} from "./routes";
 import { onBestieMade } from "../agents/BestieChoice";
 import { bestieTab, formerBestieTab } from "./BestieTab";
 import {
@@ -32,8 +35,6 @@ export const inject = [
   "relay",
   "navigation",
   "agents",
-  "conversation",
-  "panels",
   "settingsCards",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
@@ -60,7 +61,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     id: "bestie",
     title: "Bestie",
     layout: "workspace",
-    primary: true,
+    // Keep saved destinations and plugin links working, without a second DM view.
+    primary: false,
+    conversationNavigation: true,
     route: {
       version: 1,
       validate: (params) =>
@@ -74,8 +77,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
       <BestieDestination
         relay={ctx.relay}
         navigation={ctx.navigation}
-        extensions={ctx.conversation}
-        host={ctx}
         agents={ctx.agents}
         pageNavigation={pageNavigation}
       />
@@ -111,13 +112,37 @@ function BestieDestination({
 }: {
   relay: RelayData;
   navigation: Navigation;
-  extensions: ConversationExtensions;
-  host: ConversationHostServices;
   agents: Agents;
   pageNavigation?: PageNavigation | undefined;
 }) {
   const connection = useRelayConnection(relay);
   const saved = useSavedAgentState(connection.session, connection.scope ?? "");
+  const request = useMemo(
+    () => props.pageNavigation?.forSession(relay, connection),
+    [props.pageNavigation, relay, connection],
+  );
+  const target = request?.target;
+  const routed =
+    target?.kind === "page" &&
+    connection.status === "ready" &&
+    connection.viewer &&
+    connection.origin
+      ? bestieConversationTarget(
+          target.route?.params,
+          target.scope ?? {
+            viewer: connection.viewer,
+            communityOrigin: connection.origin,
+          },
+        )
+      : undefined;
+  useEffect(() => request?.passThrough(() => true), [request]);
+  useEffect(() => {
+    if (!routed || request?.signal.aborted) return;
+    if (!request?.resolve(routed)) void props.navigation.open(routed);
+  }, [request, routed, props.navigation]);
+  // PageView can mount before it supplies this visit's navigation. Wait for
+  // that address before opening the default DM, or a saved thread is lost.
+  if (routed || (saved.agent && !request)) return null;
   const established =
     connection.status === "ready" &&
     !!connection.viewer &&
@@ -174,11 +199,9 @@ function BestieDestination({
   return saved.agent ? (
     <PinnedBestie
       relay={relay}
-      host={props.host}
-      extensions={props.extensions}
       navigator={props.navigation}
       agents={props.agents}
-      navigation={props.pageNavigation}
+      navigation={request}
     />
   ) : (
     <BestieStatus>

@@ -153,7 +153,6 @@ import {
 } from "../../features/search/people-rank";
 import { peopleRelationships } from "../../features/profiles/relationships";
 import { knownAgentPubkeys } from "../../features/agents/known";
-import { useBestieConversation } from "./bestie-context";
 import { usePersonDirectory } from "./usePersonDirectory";
 import {
   isChannelUuid,
@@ -1649,7 +1648,6 @@ export function SearchResults({
   // One of the viewer's own agents leads with its "New chat" row. Its
   // existing chats follow that row, and its DM comes after them: chats, not
   // DMs, are where the viewer works with their agents.
-  const bestieDmId = useBestieConversation(session);
   const newChats = new Map(
     rankPeople(
       people.filter(({ agent }) => agent),
@@ -2089,45 +2087,10 @@ export function SearchResults({
       ),
     };
   };
-  // The viewer's Bestie is reached through its DM, so that DM follows its
-  // "New chat" row directly rather than its chats; other agents keep #1471's
-  // order. The row finds Bestie by any of its names (with or without "@"), so
-  // its DM comes from the eligible channels, after the hidden-DM rule but
-  // before the label match and the People cap, and shows only beside
-  // Bestie's shown "New chat" row. Top results keeps the two together where
-  // it cuts the Agents group short.
-  const bestieDm = channels.find(
-    (channel) =>
-      channel.id === bestieDmId &&
-      channel.channelType === "dm" &&
-      !channel.archived &&
-      !sidebarHidden(channel) &&
-      dmAgent(channel),
-  );
-  const bestieKey = personKey(bestieDm?.participants?.[0] ?? "");
-  const agentRows = rankedPeople
+  const agentResults = rankedPeople
     .filter(({ person }) => person.agent)
     .slice(0, PERSON_ROWS)
     .map(personDestination);
-  const bestieShown =
-    !!openAgentSession &&
-    !!bestieDm &&
-    agentRows.some(({ key }) => key === bestieKey);
-  const agentResults = agentRows.flatMap((row) =>
-    bestieShown && bestieDm && row.key === bestieKey
-      ? [
-          row,
-          {
-            ...conversationDestination(bestieDm),
-            score: row.score,
-            attached: true,
-          },
-        ]
-      : [row],
-  );
-  const dmResults = directMessageResults.filter(
-    (channel) => !bestieShown || channel.id !== bestieDm?.id,
-  );
   // People and the conversations you have with them are one list, in the
   // People order: a one-to-one DM is the closest relationship (band 0) and a
   // group DM the next (band 1), as the exact name and the earlier pick lead
@@ -2172,7 +2135,7 @@ export function SearchResults({
       })),
     // An archived DM never sets People's grade or lifts it above another
     // group's match.
-    ...dmResults.map((channel) => ({
+    ...directMessageResults.map((channel) => ({
       order: dmOrder(channel),
       recent: recency(channel),
       archived: archivedDm(channel),

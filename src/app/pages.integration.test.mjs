@@ -467,7 +467,6 @@ test("the app runtime exposes ready bundled pages and removes them on disable", 
       .find((page) => page.pluginId === "buzz.bestie");
     assert.equal(bestiePage.title, "Bestie");
     assert.equal(bestiePage.layout, "workspace");
-    assert.equal(bestiePage.primary, true);
     assert.match(
       renderToStaticMarkup(createElement(bestiePage.component)),
       /Choose a community to continue with your Bestie\./,

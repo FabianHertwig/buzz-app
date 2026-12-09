@@ -63,8 +63,9 @@ async function expectNonPaging(page, app, ahead = []) {
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 const companionLauncher = (page, name) =>
   button(page, name).and(page.locator("button[aria-expanded]"));
-// Every page is a row in the Messages sidebar's Plugins card.
-const destinationTitles = ["Create an agent", "Workflows"];
+// Primary pages are rows in the Messages sidebar's Plugins card.
+// Include the retired Bestie labels so a returning shortcut fails this check.
+const destinationTitles = ["Workflows"];
 const dockDestinations = (page, options = {}) =>
   page
     .getByRole("navigation", { name: "Pages", ...options })
@@ -143,7 +144,7 @@ async function link(page, app, target) {
     );
   });
 }
-async function shellFits(page, width, bestieLabel = "Create an agent") {
+async function shellFits(page, width) {
   // The Workflows page renders no toggle at wide widths, so settle only when
   // the drawer is in play.
   if (width <= 650) await settleShellToggle(page);
@@ -157,7 +158,7 @@ async function shellFits(page, width, bestieLabel = "Create an agent") {
     exact: true,
   });
   const destinations = dockDestinations(page);
-  await expect(destinations).toHaveText([bestieLabel, "Workflows"]);
+  await expect(destinations).toHaveText(destinationTitles);
   const sidebarBounds = await box(sidebar);
   // Pages, including the bundled Drafts & sent, are rows of the sidebar's
   // Plugins card. A row's draft count may follow its label.
@@ -165,11 +166,7 @@ async function shellFits(page, width, bestieLabel = "Create an agent") {
     .getByRole("navigation", { name: "Pages" })
     .getByRole("button", { name: /^Drafts & sent/ });
   await expect(drafts).toHaveText(/^Drafts & sent(?:\d+)?$/);
-  for (const destination of [
-    destinations.first(),
-    destinations.last(),
-    drafts,
-  ]) {
+  for (const destination of [destinations.first(), drafts]) {
     await destination.scrollIntoViewIfNeeded();
     await expect(destination).toBeInViewport();
     const bounds = await box(destination);
@@ -892,7 +889,7 @@ companionTest(
       [390, 400],
     ]) {
       await page.setViewportSize({ width, height });
-      await shellFits(page, width, "Bestie");
+      await shellFits(page, width);
       await expect(
         button(page, "Close Companion fixture panel"),
       ).toBeInViewport();

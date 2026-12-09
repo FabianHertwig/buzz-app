@@ -13,7 +13,6 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { PageSearch, type SearchServices } from "./PageSearch";
-import { BestieConversationContext } from "./bestie-context";
 import type { RegisteredPage } from "../../features/pages/service";
 import {
   createShortcutBindings,
@@ -435,10 +434,8 @@ it("opens conversation-scoped search with Command F and returns to overall searc
   }
 });
 
-/** A connected community whose promoted Bestie DM is with Pollen, beside an
- * ordinary DM with Ada, shown through the shell's Bestie projection, on a
- * navigation target that can change. */
-async function bestieSearch() {
+/** Search within an ordinary agent DM and an ordinary human DM. */
+async function conversationSearch() {
   const root = new Context();
   root.provide("pluginStatus", {
     isActive: () => true,
@@ -489,7 +486,7 @@ async function bestieSearch() {
   const community = { selected: "wss://relay.example", viewer: viewer.pubkey };
   let navigation = {
     entry: {
-      target: { kind: "page", pluginId: "buzz.bestie", pageId: "bestie" },
+      target: { kind: "conversation", channelId: bestieDm },
     },
   };
   const listeners = new Set<() => void>();
@@ -510,28 +507,21 @@ async function bestieSearch() {
       relay: { subscribe: () => () => {}, snapshot: () => connection },
     },
   } as unknown as SearchServices;
-  // In production, AppShell mounts BestieNavigationProvider above PageSearch,
-  // and both read the same relay (searchServices.communities.relay), so the
-  // context's session is the one search compares against. This stands in for it.
   render(
-    <BestieConversationContext
-      value={{ session: owner.session, channelId: bestieDm }}
-    >
-      <PageSearch
-        pages={[
-          {
-            key: "buzz.channels/channels",
-            pluginId: "buzz.channels",
-            id: "channels",
-            title: "Channels",
-            revision: "bundled",
-            component: () => null,
-          },
-        ]}
-        onSelect={vi.fn()}
-        services={services}
-      />
-    </BestieConversationContext>,
+    <PageSearch
+      pages={[
+        {
+          key: "buzz.channels/channels",
+          pluginId: "buzz.channels",
+          id: "channels",
+          title: "Channels",
+          revision: "bundled",
+          component: () => null,
+        },
+      ]}
+      onSelect={vi.fn()}
+      services={services}
+    />,
   );
   const apple = isApplePlatform(navigator.platform);
   return {
@@ -553,8 +543,8 @@ async function bestieSearch() {
   };
 }
 
-it("scopes Command F to the Bestie page's DM, from outside search and inside it, keeping the typed text", async () => {
-  const f = await bestieSearch();
+it("scopes Command F to the agent DM, from outside search and inside it, keeping the typed text", async () => {
+  const f = await conversationSearch();
   try {
     f.press("f");
     const scoped = await screen.findByRole("dialog", {
@@ -594,8 +584,8 @@ it("scopes Command F to the Bestie page's DM, from outside search and inside it,
   }
 });
 
-it("scopes Command F to another conversation, not the Bestie DM, while a Bestie DM exists", async () => {
-  const f = await bestieSearch();
+it("scopes Command F to another conversation, not the agent DM, while an agent DM exists", async () => {
+  const f = await conversationSearch();
   try {
     f.navigate({ kind: "conversation", channelId: f.adaDm });
     f.press("f");
@@ -617,8 +607,8 @@ it("scopes Command F to another conversation, not the Bestie DM, while a Bestie 
   }
 });
 
-it("opens nothing with Command F on another page while a Bestie DM exists", async () => {
-  const f = await bestieSearch();
+it("opens nothing with Command F on another page while an agent DM exists", async () => {
+  const f = await conversationSearch();
   try {
     f.navigate({ kind: "page", pluginId: "buzz.agents", pageId: "agents" });
     f.press("f");

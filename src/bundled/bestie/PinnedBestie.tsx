@@ -1,11 +1,8 @@
 import { useEffect, useState } from "react";
 import { AgentPortrait } from "../agents/AgentCard";
-import type { ConversationExtensions } from "../../features/conversation/contracts";
-import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
 import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { Agents } from "../../features/agents/service";
-import { messageViewKey } from "../../features/messages/view-key";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import {
   useChannelRoster,
@@ -26,21 +23,16 @@ import {
 } from "../../shared/design-system/ui/PanelHeader";
 import { bestieChat } from "./chat";
 import { BestieChooser } from "./BestieChooser";
-import { BestieConversation } from "./BestieConversation";
 
-/** Account-saved Besties use their canonical verified DM. When no choice is
+/** Compatibility entry: account-saved Besties open their ordinary verified DM. When no choice is
  * saved, the caller renders the Bestie chooser instead. */
 export function PinnedBestie({
   relay,
-  host,
-  extensions,
   navigator,
   agents,
   navigation,
 }: {
   relay: RelayData;
-  host: ConversationHostServices;
-  extensions: ConversationExtensions;
   navigator: Navigation;
   agents: Agents;
   navigation?: PageNavigation | undefined;
@@ -110,13 +102,9 @@ export function PinnedBestie({
         key={saved}
         session={session}
         scope={scope}
-        host={host}
-        extensions={extensions}
         navigator={navigator}
         navigation={navigation}
-        icon={icon}
-        agent={{ pubkey: saved, name, picture: identity?.avatar }}
-        community={connection.origin}
+        agent={{ pubkey: saved, name }}
         channel={channel}
       />
     );
@@ -197,13 +185,9 @@ export function PinnedBestie({
           key={agent.pubkey}
           session={session}
           scope={scope}
-          host={host}
-          extensions={extensions}
           navigator={navigator}
           navigation={navigation}
-          icon={icon}
-          agent={{ pubkey: agent.pubkey, name, picture: agent.avatar }}
-          community={connection.origin}
+          agent={{ pubkey: agent.pubkey, name }}
           channel={undefined}
         />
       );
@@ -224,31 +208,23 @@ export function PinnedBestie({
 function DirectMessage({
   session,
   scope,
-  host,
-  extensions,
   navigator,
   navigation,
   agent,
-  community,
-  icon,
   channel,
 }: {
   session: RelaySession;
   scope: string;
-  host: ConversationHostServices;
-  extensions: ConversationExtensions;
   navigator: Navigation;
   navigation?: PageNavigation | undefined;
-  agent: { pubkey: string; name: string; picture?: string | undefined };
-  community?: string | undefined;
-  icon: React.ReactNode;
+  agent: { pubkey: string; name: string };
   channel: ChannelSummary | undefined;
 }) {
   const [attempt, retry] = useState(0);
   const [error, setError] = useState<string>();
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry deliberately starts a fresh open attempt.
   useEffect(() => {
-    if (channel) return;
+    if (channel || !navigation || navigation.signal.aborted) return;
     const controller = new AbortController();
     setError(undefined);
     void (async () => {
@@ -272,23 +248,22 @@ function DirectMessage({
       }
     })();
     return () => controller.abort();
-  }, [session, agent.pubkey, channel, attempt]);
-  if (channel)
-    return (
-      <BestieConversation
-        key={messageViewKey(session, scope, channel.id)}
-        session={session}
-        scope={scope}
-        host={host}
-        extensions={extensions}
-        navigator={navigator}
-        navigation={navigation}
-        channel={channel}
-        agent={agent}
-        community={community}
-        icon={icon}
-      />
-    );
+  }, [session, agent.pubkey, channel, attempt, navigation]);
+  useEffect(() => {
+    if (!channel || !session.viewer || !navigation || navigation.signal.aborted)
+      return;
+    const target = {
+      version: 1,
+      kind: "conversation",
+      scope: {
+        viewer: session.viewer,
+        communityOrigin: scope.slice(0, -(session.viewer.length + 1)),
+      },
+      channelId: channel.id,
+    } as const;
+    // Resolve this visit in place, so Back never lands on a redirect loop.
+    if (!navigation.resolve(target)) void navigator.open(target);
+  }, [session, scope, channel, navigation, navigator]);
   if (error || attempt > 0)
     return (
       <Notice

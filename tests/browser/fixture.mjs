@@ -2203,6 +2203,25 @@ export const test = base.extend({
         ),
       );
     const acceptReadPublication = (community, event) => {
+      // An idempotent open may race a warm/cold roster refresh. Return only
+      // an already seeded exact DM; this fixture never creates one here.
+      if (event.kind === 41010) {
+        const requested = event.tags
+          .filter(([key]) => key === "p")
+          .map(([, key]) => key)
+          .sort();
+        const id = Object.entries(dmMembers).find(([, members]) => {
+          const keys = members
+            .map((member) =>
+              typeof member === "string" ? member : participants[member],
+            )
+            .sort();
+          return JSON.stringify(keys) === JSON.stringify(requested);
+        })?.[0];
+        expect(id, "an existing DM for these exact participants").toBeDefined();
+        return `response:${JSON.stringify({ channel_id: id })}`;
+      }
+
       expect(verifyEvent(event)).toBe(true);
       expect(event.pubkey).toBe(viewer);
       if (event.kind === 20002) {

@@ -452,6 +452,9 @@ if that desktop app is up and running.
 
 ## Agents
 
+- The existing Bestie conversation appears in **Direct messages**, with its
+  history, drafts and workspace filing intact. Saved Bestie links open that
+  same conversation. Bestie settings, memory and check-ins keep working.
 - **Create one** from **Agents → New agent**: pick a harness, a model and
   optionally instructions. A remote harness such as Builderlab needs no setup
   on this computer. Local harnesses need their sign-in or API key in

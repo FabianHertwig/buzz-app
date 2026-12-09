@@ -2,6 +2,6 @@
   "id": "buzz.bestie",
   "name": "Bestie",
   "apiVersion": 1,
-  "description": "Open the experimental Bestie companion workspace.",
+  "description": "Manage your Bestie’s memory, check-ins and channel access.",
   "discovery": { "category": "agent-tools" }
 }
