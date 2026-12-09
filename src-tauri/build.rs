@@ -243,6 +243,7 @@ fn main() {
             "plugin_recover",
             "plugin_host_secret_status",
             "plugin_host_secret_open_entry",
+            "plugin_host_secret_request_entry",
             "plugin_host_secret_clear",
             "plugin_host_secret_reset",
             "plugin_host_secret_entry_context",

@@ -17,6 +17,8 @@ export type {
   HostBytePostResponse,
   HostSavedBytes,
   HostMcpServer,
+  HostSecretEntryButtonOptions,
+  HostSecretEntryResult,
   HostSecrets,
   WebhookGatewayError,
   WebhookGatewayHost,

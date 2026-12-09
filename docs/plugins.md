@@ -78,10 +78,14 @@ publishers. Manage the file with `buzzodz plugin trust`.
 
 ### Saved credentials
 
-A plugin can declare credential slots in `host.secrets`. Each enabled plugin's
-details in Settings list them with **Set**, **Replace** and **Clear**. Buzz stores
-the values but doesn't add them to requests yet, so "Saved" means stored under the
-slot's current policy, not that the credential works.
+A plugin can declare credential slots in `host.secrets`. The plugin can show a
+host button that opens entry for one when the user activates it, and can clear
+it for a Disconnect. Each enabled plugin's
+details in Settings also list them with **Set**, **Replace** and **Clear**, for
+recovery or a plugin that doesn't ask. Buzz adds a
+value only to the plugin's requests that name its slot and match its origin,
+method and directory, then removes echoes of it from the text response. "Saved"
+means stored under the slot's current policy, not that the provider accepts it.
 
 Buzz reads these permissions from the installed package and leaves them out
 of the shared plugin list. Older versions can still manage other plugins,
@@ -135,6 +139,15 @@ would exceed it is refused until you clear another credential.
   values, which stay in the store, unreadable, until then.
 - A malformed item is unreadable, never treated as absent. Only an explicit
   reset clears it. Reading never creates an item.
+- A request checks the plugin's release before and after reading its
+  credential. At most four requests run at once.
+- A plugin change, page reload, sign-out, Clear or Reset before a request is
+  handed to the network stops it, and nothing is sent. After that, Buzz stops
+  waiting for the response and discards it; the outcome is unknown and nothing
+  is undone. A request already sent runs on its own copy of the value, so none
+  of them waits for it. A value saved meanwhile doesn't change a request
+  already sent: echoes of the value it was sent with are still replaced. A
+  plugin change found before its answer is chosen discards that answer too.
 - Sign out is recorded beside the app's data, shared by every copy using that
   data folder, and the next launch there finishes it: it deletes the departing
   identity's item for the plugin home, and Sign out and erase deletes every

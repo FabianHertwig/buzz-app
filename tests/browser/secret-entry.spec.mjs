@@ -463,14 +463,14 @@ test("the built form loads its own bundle and can reach nothing else", async ({
   expect(entry.unexpected).toEqual([]);
 });
 
-// Settings' credential rows, from production-built bytes of a test page: the
-// real rows and status adapter, with real browser input. Native IPC is faked
-// at its boundary, and this isn't the full Settings page or a native capture.
-const settings = test.extend({
-  rows: [
+// The main window's credential buttons, from production-built bytes: the real
+// HostService and Settings rows, with real browser input. Native IPC is faked
+// at its boundary; nothing here is a native capture.
+const main = test.extend({
+  buttons: [
     // biome-ignore lint/correctness/noEmptyPattern: Playwright reads a fixture's dependencies from this pattern.
     async ({}, use) => {
-      const directory = await mkdtemp(join(tmpdir(), "buzz-credential-rows-"));
+      const directory = await mkdtemp(join(tmpdir(), "buzz-credential-entry-"));
       let server;
       try {
         const config = {
@@ -508,15 +508,16 @@ const settings = test.extend({
   ],
 });
 
+const ENTRY = "plugin_host_secret_request_entry";
 const OPEN = "plugin_host_secret_open_entry";
 const BUSY = "Saved plugin credentials are in use";
 
 /** Native's stand-in: a form stays open until the test settles it, unless
- * `__instant` answers at once. Status comes from `__status`, and notices
- * go to listeners as Tauri's event plugin delivers them. */
-async function openSettings(
+ * `instant` answers at once. It records each real event that reaches a
+ * button, as the browser made it. */
+async function openButtons(
   page,
-  rows,
+  buttons,
   { mode = "light", viewer = "ready" } = {},
 ) {
   const errors = watchPageErrors(page);
@@ -531,6 +532,24 @@ async function openSettings(
       new URLSearchParams(location.search).get("refuseListen") ?? 0,
     );
     window.__unexpected = [];
+    window.__events = [];
+    for (const type of ["keydown", "keyup", "click"])
+      window.addEventListener(
+        type,
+        (event) => {
+          const button = event.target?.closest?.("button");
+          if (!button) return;
+          window.__events.push({
+            type,
+            key: event.key,
+            repeat: event.repeat,
+            trusted: event.isTrusted,
+            button: button.getAttribute("aria-label") ?? button.textContent,
+          });
+        },
+        { capture: true },
+      );
+    // Native's status notices: Tauri's event plugin, as listen() uses it.
     const callbacks = new Map();
     window.__listeners = new Map();
     window.__notify = (payload) => {
@@ -564,6 +583,7 @@ async function openSettings(
         if (command === "plugin_host_secret_status")
           return Promise.resolve(window.__status[args.slot] ?? "missing");
         if (
+          command === "plugin_host_secret_request_entry" ||
           command === "plugin_host_secret_open_entry" ||
           command === "plugin_host_secret_clear"
         ) {
@@ -578,7 +598,7 @@ async function openSettings(
       },
     };
   });
-  await page.goto(`${rows}?mode=${mode}&viewer=${viewer}`);
+  await page.goto(`${buttons}?mode=${mode}&viewer=${viewer}`);
   if (viewer === "ready") {
     await expect(
       page.getByRole("button", { name: "Set API key" }),
@@ -589,13 +609,13 @@ async function openSettings(
   }
   return errors;
 }
-const opened = (page) =>
+const opened = (page, command = ENTRY) =>
   page.evaluate(
     (command) =>
       window.__calls
         .filter((call) => call.command === command)
         .map((call) => call.args),
-    OPEN,
+    command,
   );
 /** Settles the oldest open form, or held Clear, as native would. */
 const settle = (page, answer) =>
@@ -605,7 +625,378 @@ const settle = (page, answer) =>
     if ("error" in answer) form.reject(answer.error);
     else form.resolve(answer.value);
   }, answer);
-const target = (slot) => ({ id: "example.one", revision: "rev", slot });
+const panel = (page, name) =>
+  page.getByRole("region", { name: `Plugin ${name}` });
+const connect = (page, name = "one") =>
+  panel(page, name).getByRole("button", { name: "Connect" });
+const results = (page, name = "one") =>
+  page
+    .getByRole("list", { name: `Plugin ${name} results` })
+    .getByRole("listitem");
+/** The control's own state, after it handled a result. */
+const idle = (control) =>
+  expect(control).not.toHaveAttribute("aria-busy", "true");
+const busy = (control) => expect(control).toHaveAttribute("aria-busy", "true");
+/** Waits until the browser delivered `count` events matching `match`. */
+const delivered = (page, match, count) =>
+  expect
+    .poll(() =>
+      page.evaluate(
+        (match) =>
+          window.__events.filter((event) =>
+            Object.entries(match).every(([key, value]) => event[key] === value),
+          ).length,
+        match,
+      ),
+    )
+    .toBe(count);
+const target = (slot, id = "example.one") => ({ id, revision: "rev", slot });
+// A plain host control: script clicks it, never a credential button.
+const control = (page, name, label) =>
+  panel(page, name)
+    .getByRole("button", { name: label })
+    .evaluate((button) => button.click());
+
+main(
+  "a plugin's button opens only its own slot, once per click, and reports how it ended",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
+    const one = connect(page);
+
+    // Rendering, re-reading `secrets`, status and unrelated input open nothing,
+    // and another plugin's button lends nothing.
+    await panel(page, "one").getByRole("button", { name: "Rerender" }).click();
+    await panel(page, "two")
+      .getByRole("button", { name: "Check status" })
+      .click();
+    await expect(panel(page, "two").getByText("Status: missing")).toBeVisible();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("a");
+    await panel(page, "one").getByRole("button", { name: "Disable" }).click();
+    await expect(one).toBeDisabled();
+    await panel(page, "one").getByRole("button", { name: "Enable" }).click();
+    await expect.poll(() => opened(page)).toEqual([]);
+
+    // One click, one form; clicks while it is open queue nothing. The
+    // callback's own script click can't open another.
+    await one.click();
+    await busy(one);
+    await one.click({ force: true });
+    await one.click({ force: true });
+    await expect.poll(() => opened(page)).toEqual([target("api")]);
+    await settle(page, { value: "cancelled" });
+    await expect(results(page)).toHaveText(["api: cancelled"]);
+    await idle(one);
+    await control(page, "one", "Rerender");
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect.poll(() => opened(page)).toHaveLength(1);
+
+    // Each native answer is reported once, as it was; a fresh click recovers.
+    for (const [answer, shown] of [
+      [{ value: "saved" }, "api: saved"],
+      [{ error: BUSY }, `api: error: ${BUSY}`],
+      [{ value: "cancelled" }, "api: cancelled"],
+    ]) {
+      const before = (await results(page).allTextContents()).length;
+      await one.click();
+      await busy(one);
+      await settle(page, answer);
+      await expect(results(page)).toHaveCount(before + 1);
+      await expect(results(page).last()).toHaveText(shown);
+      await idle(one);
+    }
+    // A form still open reports to the callback the plugin rendered last.
+    await one.click();
+    await busy(one);
+    await control(page, "one", "Note");
+    await settle(page, { value: "cancelled" });
+    await expect(results(page).last()).toHaveText("api: cancelled · noted");
+    await idle(one);
+    await expect.poll(() => opened(page)).toEqual(Array(5).fill(target("api")));
+    expect(await page.evaluate(() => window.__results.length)).toBe(5);
+    await delivered(
+      page,
+      { type: "click", trusted: true, button: "Connect" },
+      7,
+    );
+    // Plugin two's own button opens its own slot.
+    await connect(page, "two").click();
+    expect((await opened(page)).at(-1)).toEqual(target("api", "example.two"));
+    await settle(page, { value: "cancelled" });
+    await expect(results(page, "two")).toHaveText(["api: cancelled"]);
+    expect(await page.evaluate(() => window.__unexpected)).toEqual([]);
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
+main(
+  "Enter opens once per press, and a key held past a quick answer never reopens",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
+    const one = connect(page);
+    await one.focus();
+    await one.evaluate((button) => {
+      button.dataset.mounted = "first";
+    });
+
+    for (const [round, answer] of [
+      [1, { value: "cancelled" }],
+      [2, { error: BUSY }],
+    ]) {
+      await page.keyboard.down("Enter");
+      await busy(one);
+      await expect.poll(() => opened(page)).toHaveLength(round);
+      await settle(page, answer);
+      await expect(results(page)).toHaveCount(round);
+      await idle(one);
+      // A render while the key is held keeps the same button and its state.
+      await control(page, "one", "Rerender");
+      await expect(one).toHaveAttribute("data-mounted", "first");
+      await page.keyboard.down("Enter");
+      await page.keyboard.down("Enter");
+      await delivered(
+        page,
+        { type: "keydown", key: "Enter", repeat: true, trusted: true },
+        2 * round,
+      );
+      await expect.poll(() => opened(page)).toHaveLength(round);
+      await page.keyboard.up("Enter");
+      await expect(one).toBeFocused();
+    }
+    await expect(results(page)).toHaveText([
+      "api: cancelled",
+      `api: error: ${BUSY}`,
+    ]);
+
+    await page.keyboard.press("Enter");
+    await expect.poll(() => opened(page)).toHaveLength(3);
+    await settle(page, { value: "saved" });
+    await expect(results(page).last()).toHaveText("api: saved");
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
+main(
+  "Space opens on release only, and a press made while busy can't open once free",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
+    const one = connect(page);
+    await one.focus();
+
+    await page.keyboard.down("Space");
+    await page.keyboard.down("Space");
+    await page.keyboard.down("Space");
+    await delivered(
+      page,
+      { type: "keydown", key: " ", repeat: true, trusted: true },
+      2,
+    );
+    await expect.poll(() => opened(page)).toEqual([]);
+    await page.keyboard.up("Space");
+    await busy(one);
+    await expect.poll(() => opened(page)).toHaveLength(1);
+    await settle(page, { value: "cancelled" });
+    await idle(one);
+
+    // Pressed while a form is open, released after it closed: nothing, even
+    // when script presses the key again in between.
+    await one.click();
+    await busy(one);
+    await one.focus();
+    await page.keyboard.down("Space");
+    await settle(page, { value: "cancelled" });
+    await idle(one);
+    await one.evaluate((button) =>
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true }),
+      ),
+    );
+    await page.keyboard.up("Space");
+    await delivered(page, { type: "keyup", key: " ", trusted: true }, 2);
+    await expect.poll(() => opened(page)).toHaveLength(2);
+    // A press whose focus left and came back doesn't open on its release.
+    await page.keyboard.down("Space");
+    await page.keyboard.press("Tab");
+    await page.keyboard.press("Shift+Tab");
+    await expect(one).toBeFocused();
+    await page.keyboard.up("Space");
+    await delivered(page, { type: "keyup", key: " ", trusted: true }, 3);
+    await expect.poll(() => opened(page)).toHaveLength(2);
+
+    await page.keyboard.press("Space");
+    await expect.poll(() => opened(page)).toHaveLength(3);
+    await settle(page, { value: "saved" });
+    await expect(results(page)).toHaveText([
+      "api: cancelled",
+      "api: cancelled",
+      "api: saved",
+    ]);
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
+main(
+  "a result reaches only the plugin and slot that asked for it",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
+    const one = connect(page);
+    const empty = () =>
+      expect(page.evaluate(() => window.__results)).resolves.toEqual([]);
+    const stale = async (change, answer) => {
+      await one.click();
+      await busy(one);
+      await change();
+      // Changing what it stands for doesn't free the form it opened.
+      const shown = (await one.count()) > 0;
+      if (shown) await busy(one);
+      await settle(page, answer);
+      if (shown) await idle(one);
+      await empty();
+    };
+
+    // Another slot, and back again, before the answer.
+    await stale(() => control(page, "one", "Switch slot"), { value: "saved" });
+    await stale(
+      async () => {
+        await control(page, "one", "Switch slot");
+        await control(page, "one", "Switch slot");
+      },
+      { value: "saved" },
+    );
+    // Removed from the page before the answer.
+    await stale(() => control(page, "one", "Hide"), { error: BUSY });
+    await control(page, "one", "Show");
+    // The plugin stopped before the answer; its button stays on the page.
+    await stale(
+      async () => {
+        await control(page, "one", "Stop plugin");
+        await expect(
+          panel(page, "one").getByText("This plugin isn’t running"),
+        ).toBeVisible();
+      },
+      { value: "saved" },
+    );
+    await control(page, "one", "Start plugin");
+    await expect(
+      panel(page, "one").getByText("This plugin isn’t running"),
+    ).toHaveCount(0);
+    // The plugin stopped, and started again, before the answer.
+    await stale(
+      async () => {
+        await control(page, "one", "Stop plugin");
+        await expect(
+          panel(page, "one").getByText("This plugin isn’t running"),
+        ).toBeVisible();
+        await control(page, "one", "Start plugin");
+        await expect(
+          panel(page, "one").getByText("This plugin isn’t running"),
+        ).toHaveCount(0);
+      },
+      { value: "saved" },
+    );
+    await expect
+      .poll(() => opened(page))
+      .toEqual([
+        target("api"),
+        target("other"),
+        target("other"),
+        target("other"),
+        target("other"),
+      ]);
+
+    // A stopped plugin's last button opens nothing.
+    await control(page, "one", "Stop plugin");
+    await expect(
+      panel(page, "one").getByText("This plugin isn’t running"),
+    ).toBeVisible();
+    await one.click();
+    await idle(one);
+    await expect.poll(() => opened(page)).toHaveLength(5);
+    await empty();
+
+    // The new plugin's own click opens and hears its answer.
+    await control(page, "one", "Start plugin");
+    await expect(
+      panel(page, "one").getByText("This plugin isn’t running"),
+    ).toHaveCount(0);
+    await one.click();
+    await settle(page, { value: "cancelled" });
+    await expect(results(page)).toHaveText(["other: cancelled"]);
+    await expect.poll(() => opened(page)).toHaveLength(6);
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
+main(
+  "Settings opens one form per press, even when native answers at once",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
+    const set = page.getByRole("button", { name: "Set API key" });
+    const replace = page.getByRole("button", { name: "Replace Other key" });
+    await page.evaluate(() => {
+      window.__instant.plugin_host_secret_open_entry = undefined;
+    });
+    await set.focus();
+
+    await page.keyboard.down("Enter");
+    await expect.poll(() => opened(page, OPEN)).toEqual([target("api")]);
+    await idle(set);
+    await page.keyboard.down("Enter");
+    await page.keyboard.down("Enter");
+    await delivered(
+      page,
+      { type: "keydown", key: "Enter", repeat: true, trusted: true },
+      2,
+    );
+    await expect.poll(() => opened(page, OPEN)).toHaveLength(1);
+    await page.keyboard.up("Enter");
+    await page.keyboard.press("Enter");
+    await expect.poll(() => opened(page, OPEN)).toHaveLength(2);
+    await idle(set);
+
+    await page.keyboard.down("Space");
+    await page.keyboard.down("Space");
+    await delivered(
+      page,
+      { type: "keydown", key: " ", repeat: true, trusted: true },
+      1,
+    );
+    await expect.poll(() => opened(page, OPEN)).toHaveLength(2);
+    await page.keyboard.up("Space");
+    await expect.poll(() => opened(page, OPEN)).toHaveLength(3);
+    await idle(set);
+
+    // Held by native this time: the press settles at once, so the button
+    // stays usable while its form is open, and a fresh press only brings that
+    // form forward. Only the form's own ending reports, and its failure stays
+    // on its row.
+    await page.evaluate(() => {
+      delete window.__instant.plugin_host_secret_open_entry;
+    });
+    await replace.click();
+    await expect.poll(() => opened(page, OPEN)).toHaveLength(4);
+    await idle(replace);
+    await replace.focus();
+    await page.keyboard.press("Space");
+    await expect
+      .poll(() => opened(page, OPEN))
+      .toEqual([
+        target("api"),
+        target("api"),
+        target("api"),
+        target("other"),
+        target("other"),
+      ]);
+    await settle(page, { error: BUSY });
+    await expect(page.getByText(BUSY)).toBeVisible();
+    await settle(page, { value: null });
+    await expect(page.getByText(BUSY)).toBeVisible();
+    await idle(replace);
+    await expect.poll(() => opened(page)).toEqual([]);
+    expect(errors.unexplained()).toEqual([]);
+  },
+);
+
 const settingsRows = (page) => page.getByRole("region", { name: "Settings" });
 const statusReads = (page, slot) =>
   page.evaluate(
@@ -617,7 +1008,7 @@ const statusReads = (page, slot) =>
       ).length,
     slot,
   );
-/** Native's notice that a slot's status changed, for this plugin by default. */
+/** Native's notice that a slot's status changed, for plugin one by default. */
 const notify = (page, change = {}) =>
   page.evaluate(
     (change) =>
@@ -637,17 +1028,23 @@ const setStatus = (page, state) =>
     window.__status.api = state;
   }, state);
 
-settings(
-  "Settings reads a slot again when native says it changed, wherever its form ended",
-  async ({ page, rows }) => {
-    const errors = await openSettings(page, rows);
+main(
+  "Settings reads a slot again when native says it changed, wherever its form opened",
+  async ({ page, buttons }) => {
+    const errors = await openButtons(page, buttons);
     const settings = settingsRows(page);
     const set = settings.getByRole("button", { name: "Set API key" });
     const replace = settings.getByRole("button", { name: "Replace API key" });
     await expect.poll(() => listeners(page)).toBe(1);
 
-    // Changed elsewhere: native's notice is the only thing that says so.
+    // A plugin's own form: Settings stays usable, and native's notice is the
+    // only thing that tells it the slot changed.
+    await connect(page).click();
+    await busy(connect(page));
+    await expect(set).toBeEnabled();
     await setStatus(page, "saved");
+    await settle(page, { value: "saved" });
+    await expect(results(page)).toHaveText(["api: saved"]);
     await expect(set).toBeVisible();
     await notify(page);
     await expect(replace).toBeVisible();
@@ -671,51 +1068,74 @@ settings(
     await notify(page);
     await expect(set).toBeVisible();
 
-    // Settings closed while its form is open: reopened, it reads the slot,
-    // listens once, and hears how that form ended.
-    await set.click();
-    await expect.poll(() => opened(page)).toEqual([target("api")]);
-    await settings.getByRole("button", { name: "Close Settings" }).click();
-    await expect.poll(() => listeners(page)).toBe(0);
-    await settings.getByRole("button", { name: "Open Settings" }).click();
-    await expect(set).toBeEnabled();
-    await expect.poll(() => listeners(page)).toBe(1);
-
-    // That form is still open: this Settings' press only brings it forward
-    // and reports nothing.
+    // A form already open elsewhere: Settings' press only brings it forward
+    // and reports nothing; that form's own ending still reaches Settings.
+    await connect(page).click();
+    await busy(connect(page));
     await page.evaluate(() => {
       window.__instant.plugin_host_secret_open_entry = null;
     });
     await set.click();
-    await expect.poll(() => opened(page)).toHaveLength(2);
-    await expect(set).toBeEnabled();
+    await expect.poll(() => opened(page, OPEN)).toEqual([target("api")]);
+    await idle(set);
     await expect(settings.getByText("Not set", { exact: true })).toBeVisible();
     await setStatus(page, "saved");
     await settle(page, { value: "saved" });
     await notify(page);
     await expect(replace).toBeVisible();
 
-    // A remounted view listens once; the old view's listener is gone.
-    await settings.getByRole("button", { name: "Remount Settings" }).click();
+    // Settings opened after a form began still hears how it ended.
+    await settings.getByRole("button", { name: "Close Settings" }).click();
+    await expect.poll(() => listeners(page)).toBe(0);
+    await connect(page).click();
+    await busy(connect(page));
+    await settings.getByRole("button", { name: "Open Settings" }).click();
     await expect(replace).toBeVisible();
     await expect.poll(() => listeners(page)).toBe(1);
     await setStatus(page, "missing");
+    await settle(page, { value: "cancelled" });
     await notify(page);
     await expect(set).toBeVisible();
+
+    // A remounted view listens once; the old view's listener is gone.
+    await settings.getByRole("button", { name: "Remount Settings" }).click();
+    await expect(set).toBeVisible();
+    await expect.poll(() => listeners(page)).toBe(1);
+    await setStatus(page, "saved");
+    await notify(page);
+    await expect(replace).toBeVisible();
+
+    // The plugin's own Clear, with no form open: the notice its native
+    // worker sends once the Clear really ends moves Settings to Not set.
+    await page.evaluate(() => {
+      window.__instant.plugin_host_secret_clear = null;
+    });
+    await setStatus(page, "missing");
+    await control(page, "one", "Clear");
+    await expect
+      .poll(() => opened(page, "plugin_host_secret_clear"))
+      .toEqual([target("api")]);
+    await notify(page);
+    await expect(set).toBeVisible();
+    await expect(results(page)).toHaveText([
+      "api: saved",
+      "api: saved",
+      "api: cancelled",
+    ]);
     expect(await page.evaluate(() => window.__unexpected)).toEqual([]);
     expect(errors.unexplained()).toEqual([]);
   },
 );
 
 for (const colorScheme of ["light", "dark"]) {
-  settings(
+  main(
     `shows Settings' identity, listening and action failures (${colorScheme})`,
-    async ({ page, rows }, testInfo) => {
+    async ({ page, buttons }, testInfo) => {
       const preview = (name) =>
         settingsRows(page).screenshot({
           path: testInfo.outputPath(`settings-${name}-${colorScheme}.png`),
         });
-      const errors = await openSettings(page, rows, {
+      const errors = await openButtons(page, buttons, {
         mode: colorScheme,
         viewer: "none",
       });
@@ -733,7 +1153,7 @@ for (const colorScheme of ["light", "dark"]) {
       // Native refuses to listen once: Settings says so, still reads, and
       // Try again listens.
       await page.goto(
-        `${rows}?mode=${colorScheme}&viewer=ready&refuseListen=1`,
+        `${buttons}?mode=${colorScheme}&viewer=ready&refuseListen=1`,
       );
       const alert = settings.getByRole("alert");
       await expect(alert).toHaveText(
@@ -752,12 +1172,12 @@ for (const colorScheme of ["light", "dark"]) {
       // Its form stays usable while it is open, and a failure that comes
       // after Settings closed is there when Settings opens again.
       await set.click();
-      await expect(set).toBeEnabled();
+      await idle(set);
       await settings.getByRole("button", { name: "Close Settings" }).click();
       await settle(page, { error: BUSY });
       await settings.getByRole("button", { name: "Open Settings" }).click();
       await expect(settings.getByText(`${BUSY} · Not set`)).toBeVisible();
-      await expect(set).toBeEnabled();
+      await idle(set);
       await preview("action-error");
 
       // A Clear whose answer came too late says so; its worker's notice,

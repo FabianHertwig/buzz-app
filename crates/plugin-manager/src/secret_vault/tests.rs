@@ -598,6 +598,7 @@ fn a_signed_out_or_signing_out_process_touches_no_key() {
     assert_eq!(f.save(&api(), VALUE), Err(Error::SigningOut));
     assert_eq!(f.read(&api()), Err(Error::SigningOut));
     assert_eq!(f.vault.reset(A), Err(Error::SigningOut));
+    assert_eq!(f.vault.check(), Err(Error::SigningOut));
     f.keys.refuse.lock().unwrap().clear();
     f.custodian.retire().unwrap();
     f.save(&api(), VALUE).unwrap();
@@ -609,6 +610,7 @@ fn a_signed_out_or_signing_out_process_touches_no_key() {
     f.custodian.retire().unwrap();
     // A process that admitted custody before the sign-out stays fenced.
     assert_eq!(f.save(&api(), VALUE), Err(Error::Stale));
+    assert_eq!(f.vault.check(), Err(Error::Stale));
     assert!(!f.keys.has(&f.account(A)));
     f.reopen()
         .save(A, &f.profile, PLUGIN, &api(), VALUE)

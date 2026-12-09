@@ -1108,8 +1108,8 @@ impl Vault {
         &self.custodian
     }
 
-    /// `viewer`'s item, refusing while a sign-out is pending here, after one
-    /// finished since the baseline, or while one still owes deleting it.
+    /// `viewer`'s item, refusing as [`Self::check`] does, or while a finished
+    /// sign-out still owes deleting it.
     fn admit(&self, viewer: &str) -> Result<String> {
         let account = self.item(viewer)?;
         if self.custodian.owes(&self.home, viewer)? {
@@ -1125,13 +1125,19 @@ impl Vault {
         if !valid_viewer(viewer) {
             return Err(Error::Invalid("identity"));
         }
+        self.check()?;
+        Ok(account(&self.home, &self.custodian.id, viewer))
+    }
+    /// Refuses while a sign-out is pending here or after one finished since
+    /// the baseline.
+    pub fn check(&self) -> Result<()> {
         if self.custodian.pending()?.is_some() {
             return Err(Error::SigningOut);
         }
         if self.custodian.custody()? != self.custody {
             return Err(Error::Stale);
         }
-        Ok(account(&self.home, &self.custodian.id, viewer))
+        Ok(())
     }
 
     /// The saved credential for `slot` under its current policy. Never creates

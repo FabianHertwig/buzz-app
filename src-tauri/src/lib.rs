@@ -172,8 +172,8 @@ use host_request::{
 };
 use host_secrets::{
     plugin_host_secret_cancel, plugin_host_secret_clear, plugin_host_secret_entry_context,
-    plugin_host_secret_open_entry, plugin_host_secret_reset, plugin_host_secret_status,
-    plugin_host_secret_submit, HostSecrets,
+    plugin_host_secret_open_entry, plugin_host_secret_request_entry, plugin_host_secret_reset,
+    plugin_host_secret_status, plugin_host_secret_submit, HostSecrets,
 };
 use notifications::{notification_show, Notifications};
 #[cfg(target_os = "macos")]
@@ -922,6 +922,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         plugin_recover,
         plugin_host_secret_status,
         plugin_host_secret_open_entry,
+        plugin_host_secret_request_entry,
         plugin_host_secret_clear,
         plugin_host_secret_reset,
         plugin_host_secret_entry_context,

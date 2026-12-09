@@ -168,6 +168,19 @@ pub(crate) fn trusted_root_file() -> &'static std::path::Path {
         file.into_temp_path()
     })
 }
+/// A TLS acceptor serving that certificate, for a loopback HTTPS server.
+pub(crate) fn acceptor() -> tokio_rustls::TlsAcceptor {
+    let key =
+        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate().signing_key.serialize_der().into());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let server = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate().cert.der().clone()], key)
+        .unwrap();
+    tokio_rustls::TlsAcceptor::from(Arc::new(server))
+}
 pub(crate) fn trusted_connector() -> tokio_tungstenite::Connector {
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certificate().cert.der().clone()).unwrap();
@@ -201,15 +214,6 @@ pub(crate) async fn community(required: bool) -> Community {
     let viewer = host.viewer().await.unwrap();
     let relay = format!("wss://{authority}");
     let (adapter, token, _) = issuer(&viewer, &relay).await;
-    let key =
-        rustls::pki_types::PrivateKeyDer::Pkcs8(certificate().signing_key.serialize_der().into());
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
-    let server = rustls::ServerConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .with_no_client_auth()
-        .with_single_cert(vec![certificate().cert.der().clone()], key)
-        .unwrap();
     Community {
         fi: undiscovered(adapter, &relay),
         host,
@@ -217,7 +221,7 @@ pub(crate) async fn community(required: bool) -> Community {
         required,
         token,
         listener: Arc::new(listener),
-        acceptor: tokio_rustls::TlsAcceptor::from(Arc::new(server)),
+        acceptor: acceptor(),
     }
 }
 impl Community {

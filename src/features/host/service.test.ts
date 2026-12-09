@@ -1922,6 +1922,75 @@ it("renderer disposal suppresses an opted-in acknowledgement without claiming na
   );
 });
 
+it("sends credential requests only for the calling plugin's declared slot, pinned and never retried without it", async () => {
+  const root = new Context();
+  new HostService(root);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    return { host, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const undeclared = await start("example.none");
+  const response = { status: 200, headers: {}, body: "{}" };
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const input = {
+    url: "https://api.example.com/v1/items",
+    headers,
+    secretSlot: "api",
+  };
+  vi.mocked(invoke).mockResolvedValueOnce(response);
+  const pending = first.host.request(input);
+  headers.Accept = "text/plain";
+  await expect(pending).resolves.toEqual(response);
+  expect(invoke).toHaveBeenCalledExactlyOnceWith("plugin_host_request", {
+    id: "example.one",
+    revision: "example.one-rev",
+    request: { ...input, headers: { Accept: "application/json" } },
+  });
+
+  // A native host that predates credentials refuses the field; no fallback.
+  vi.mocked(invoke).mockRejectedValueOnce("unknown field `secretSlot`");
+  await expect(first.host.request(input)).rejects.toThrow("secretSlot");
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  await expect(
+    first.host.request({ ...input, secretSlot: "other" }),
+  ).rejects.toThrow("declare");
+  await expect(
+    first.host.request({ ...input, secretSlot: "" }),
+  ).rejects.toThrow("declare");
+  await expect(undeclared.host.request(input)).rejects.toThrow("declare");
+  await expect(
+    undeclared.host.requestOnce?.(
+      { ...input, method: "POST" },
+      { callId: crypto.randomUUID() },
+    ),
+  ).rejects.toThrow("declare");
+  expect(invoke).toHaveBeenCalledTimes(2);
+
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const running = first.host.request(input);
+  await first.fiber.dispose();
+  finish(response);
+  await expect(running).rejects.toThrow("outcome unknown");
+  await expect(first.host.request(input)).rejects.toThrow("running");
+  expect(invoke).toHaveBeenCalledTimes(3);
+});
+
 it("answers credential status and opens Settings only for the calling plugin's declared slot", async () => {
   const root = new Context();
   new HostService(root);
@@ -1996,6 +2065,90 @@ it("answers credential status and opens Settings only for the calling plugin's d
   await expect(second.secrets.status("api")).rejects.toThrow("desktop");
   expect(invoke).toHaveBeenCalledTimes(3);
   expect(open).toHaveBeenCalledTimes(3);
+});
+
+it("makes entry buttons and clears only for the calling plugin's declared credential, and a stopped plugin gets neither", async () => {
+  const root = new Context();
+  new HostService(root);
+  const open = vi.fn(async () => {});
+  root.provide("navigation", { open } as never);
+  const start = async (id: string, secretSlots?: readonly string[]) => {
+    let host!: Host;
+    const fiber = root
+      .extend({ pluginOwner: { id, revision: `${id}-rev`, secretSlots } })
+      .plugin({
+        inject: ["host"],
+        apply: (ctx: Context) => {
+          host = ctx.host;
+        },
+      });
+    await fiber;
+    if (!host.secrets) throw new Error("No secrets API");
+    return { host, secrets: host.secrets, fiber };
+  };
+  const first = await start("example.one", ["api"]);
+  const undeclared = await start("example.none");
+  const target = {
+    id: "example.one",
+    revision: "example.one-rev",
+    slot: "api",
+  };
+  const onResult = () => {};
+
+  // Making a button, or reading `secrets` again, opens nothing; each read
+  // makes the same kind of element, so a render keeps the same button.
+  const button = first.secrets.entryButton("api", {
+    label: "Connect",
+    onResult,
+  });
+  const again = first.host.secrets?.entryButton("api", {
+    label: "Connect",
+    onResult,
+  });
+  expect(again?.type).toBe(button.type);
+  expect(button.props).toMatchObject({ target, label: "Connect" });
+  expect(() =>
+    first.secrets.entryButton("other", { label: "Connect", onResult }),
+  ).toThrow("declare");
+  expect(() =>
+    undeclared.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("declare");
+  for (const options of [
+    { label: "", onResult },
+    { label: "Connect" },
+    undefined,
+  ])
+    expect(() => first.secrets.entryButton("api", options as never)).toThrow(
+      TypeError,
+    );
+
+  vi.mocked(invoke).mockResolvedValueOnce(undefined);
+  await expect(first.secrets.clear("api")).resolves.toBeUndefined();
+  await expect(undeclared.secrets.clear("api")).rejects.toThrow("declare");
+  expect(vi.mocked(invoke).mock.calls).toEqual([
+    ["plugin_host_secret_clear", target],
+  ]);
+  expect(open).not.toHaveBeenCalled();
+
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const clearing = first.secrets.clear("api");
+  await first.fiber.dispose();
+  finish(undefined);
+  await expect(clearing).rejects.toThrow("running");
+  expect(() =>
+    first.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("running");
+  vi.mocked(isTauri).mockReturnValue(false);
+  const other = await start("example.two", ["api"]);
+  expect(() =>
+    other.secrets.entryButton("api", { label: "Connect", onResult }),
+  ).toThrow("desktop");
+  expect(invoke).toHaveBeenCalledTimes(2);
 });
 
 function gatewayContext(

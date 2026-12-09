@@ -7,8 +7,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::sync::{Mutex, OnceLock};
 
+mod credential;
 mod public_image;
 mod public_page;
+mod scrub;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -159,6 +161,9 @@ pub(crate) struct HostRequest {
     headers: BTreeMap<String, String>,
     body: Option<String>,
     timeout_ms: Option<u64>,
+    /// A declared credential slot to send natively; text requests only.
+    #[serde(default)]
+    secret_slot: Option<String>,
 }
 
 impl HostRequest {
@@ -175,6 +180,12 @@ impl HostRequest {
                 },
                 self.body.as_deref().unwrap_or_default().as_bytes(),
                 timeout.as_bytes(),
+                if self.secret_slot.is_some() {
+                    b"some"
+                } else {
+                    b"none"
+                },
+                self.secret_slot.as_deref().unwrap_or_default().as_bytes(),
             ]
             .into_iter()
             .chain(
@@ -239,6 +250,9 @@ pub(crate) async fn plugin_host_request<R: tauri::Runtime>(
     request: HostRequest,
     once: Option<Once>,
 ) -> Result<HostResponse, String> {
+    if request.secret_slot.is_some() {
+        return credential_request(webview, manager, id, revision, request, once).await;
+    }
     let deadline = request_deadline(request.timeout_ms)?;
     let (url, method, headers) = validate_request(&request)?;
     let operation = async {
@@ -269,6 +283,44 @@ pub(crate) async fn plugin_host_request<R: tauri::Runtime>(
     tokio::time::timeout(deadline, operation)
         .await
         .map_err(|_| "Host request timed out")?
+}
+
+/// A request with a saved credential: its own task owns its admission, so
+/// the once envelope is consumed only at its handoff to the network.
+async fn credential_request<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    manager: tauri::State<'_, PluginManager>,
+    id: String,
+    revision: String,
+    request: HostRequest,
+    once: Option<Once>,
+) -> Result<HostResponse, String> {
+    use tauri::Manager as _;
+    let unavailable = || "Saved plugin credentials are unavailable".to_owned();
+    let secrets = webview
+        .try_state::<crate::host_secrets::HostSecrets>()
+        .ok_or_else(unavailable)?;
+    let identity = webview
+        .try_state::<crate::identity::IdentityHost>()
+        .ok_or_else(unavailable)?;
+    let manager = manager.0.clone().map_err(|_| unavailable())?;
+    let label = webview.label().to_owned();
+    let consume = once.map(|once| {
+        let (app, label, id, revision) = (
+            webview.app_handle().clone(),
+            label.clone(),
+            id.clone(),
+            revision.clone(),
+        );
+        Box::new(move |payload| {
+            app.state::<HostCalls>()
+                .consume(&label, "post", &id, &revision, &once, payload)
+        }) as credential::Consume
+    });
+    credential::send(
+        &secrets, manager, &identity, &label, id, revision, request, consume,
+    )
+    .await
 }
 
 const MAX_UPLOAD_METADATA: usize = 16 * 1024;
@@ -337,6 +389,7 @@ fn validate_byte_upload(upload: &ByteUpload, bytes: &[u8]) -> Result<reqwest::Ur
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: None,
+        secret_slot: None,
     })?;
     Ok(url)
 }
@@ -470,6 +523,7 @@ pub(crate) async fn plugin_host_post_bytes(
         headers: post.headers,
         body: None,
         timeout_ms: post.timeout_ms,
+        secret_slot: None,
     })?;
     let end = entered + deadline;
     let operation = async {
@@ -535,6 +589,7 @@ pub(crate) async fn plugin_host_request_bytes(
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: Some(timeout),
+        secret_slot: None,
     })?;
     let end = entered + Duration::from_millis(timeout);
     let operation = async {
@@ -588,6 +643,7 @@ pub(crate) async fn plugin_host_read_page(
         headers: BTreeMap::new(),
         body: None,
         timeout_ms: Some(timeout),
+        secret_slot: None,
     })?;
     let end = tokio::time::Instant::now() + Duration::from_millis(timeout);
     let operation = async {
@@ -690,6 +746,7 @@ pub(crate) async fn plugin_host_upload(
         headers: upload.headers.clone(),
         body: None,
         timeout_ms: None,
+        secret_slot: None,
     })?;
     let operation = async {
         let grants = with_manager(manager, move |manager| manager.host_grants(&id, &revision))
@@ -969,9 +1026,19 @@ pub(crate) fn client(protected: bool) -> Result<&'static reqwest::Client, String
         if protected {
             // No idle connections, so each one-time request opens its own
             // (reqwest is built without HTTP/2, so none are shared either).
-            builder
+            // Responses arrive as sent, so a credential's echoes can be checked.
+            let builder = builder
                 .retry(reqwest::retry::never())
                 .pool_max_idle_per_host(0)
+                .no_gzip()
+                .no_brotli()
+                .no_deflate()
+                .no_zstd();
+            // Tests' loopback servers use one self-signed root.
+            #[cfg(test)]
+            let builder =
+                builder.tls_certs_only([crate::federated_identity::testing::trusted_root()]);
+            builder
         } else {
             // A connection idle across sleep may be dead; open a new one.
             builder.pool_idle_timeout(Duration::from_secs(30))
@@ -1105,6 +1172,7 @@ mod tests {
             headers: BTreeMap::new(),
             body: Some("{}".into()),
             timeout_ms: None,
+            secret_slot: None,
         }
     }
 
@@ -1426,3 +1494,7 @@ mod byte_tests;
 #[cfg(test)]
 #[path = "host_request/user_agent_tests.rs"]
 mod user_agent_tests;
+
+#[cfg(test)]
+#[path = "host_request/credential_tests.rs"]
+mod credential_tests;

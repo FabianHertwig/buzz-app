@@ -99,7 +99,6 @@ it("shows each declared credential's state and never reports a failure as not se
       onRevealed={() => {}}
     />,
   );
-  expect(screen.getByText("Not used by requests yet.")).toBeVisible();
   expect(await within(row("API key")).findByText("Saved")).toBeVisible();
   expect(await within(row("Backup key")).findByText(BUSY)).toBeVisible();
   expect(await within(row("Old key")).findByText("Not set")).toBeVisible();
@@ -120,12 +119,9 @@ it("shows each declared credential's state and never reports a failure as not se
     slot: "api",
     viewer: VIEWER,
   });
+  // Only a trusted click opens the form; a real browser test covers it.
   await user.click(screen.getByRole("button", { name: "Set Old key" }));
-  expect(native.open).toHaveBeenCalledExactlyOnceWith({
-    id: "example.keys",
-    revision: "one",
-    slot: "old",
-  });
+  expect(native.open).not.toHaveBeenCalled();
 
   answers.backup = async () => "missing";
   await user.click(
@@ -359,17 +355,8 @@ it("keeps an action's failure beside the status it reads again afterwards", asyn
   expect(
     await within(row("API key")).findByText(`${UNSURE} · Not set`),
   ).toBeVisible();
-  // A form's own failure shows the same way, then the next action clears it.
-  native.open.mockRejectedValueOnce("This form is no longer open");
-  await user.click(screen.getByRole("button", { name: "Set API key" }));
-  expect(
-    await within(row("API key")).findByText(
-      "This form is no longer open · Not set",
-    ),
-  ).toBeVisible();
-  native.open.mockResolvedValueOnce("cancelled");
-  await user.click(screen.getByRole("button", { name: "Set API key" }));
-  expect(await within(row("API key")).findByText("Not set")).toBeVisible();
+  // A form's own failure shows the same way; only a trusted click opens one,
+  // so the browser test covers it.
 });
 
 it("reads once for a Clear that ends, from native's notice, and itself only while it can't listen", async () => {
@@ -456,12 +443,31 @@ it("keeps one listener when listening is tried again", async () => {
   expect(screen.queryByRole("alert")).toBeNull();
 });
 
-it("keeps its form usable while it is open and a late failure for when Settings comes back", async () => {
-  const user = userEvent.setup();
+it("keeps a form's late failure for when Settings comes back, for its own identity and revision", async () => {
   const native = credentials(async () => "missing");
   const entries = entryOutcomes();
   const LATE =
     "Buzz couldn't confirm the result in time; check the credential's status";
+  const target = {
+    viewer: VIEWER,
+    id: "example.keys",
+    revision: "one",
+    slot: "api",
+  };
+  const view = (revision: string) => (
+    <PluginCredentials
+      key={revision}
+      id="example.keys"
+      revision={revision}
+      slots={[slot("api", "API key")]}
+      viewer={VIEWER}
+      credentials={native}
+      entries={entries}
+      onRevealed={() => {}}
+    />
+  );
+  // Only a trusted click opens a form, so this starts one as Set does; the
+  // browser test presses Set itself.
   let fail!: (reason: string) => void;
   native.open.mockImplementationOnce(
     () =>
@@ -469,55 +475,33 @@ it("keeps its form usable while it is open and a late failure for when Settings 
         fail = reject;
       }),
   );
-  const view = (revision: string, viewer = VIEWER) => (
-    <PluginCredentials
-      key={JSON.stringify([viewer, revision])}
-      id="example.keys"
-      revision={revision}
-      slots={[slot("api", "API key")]}
-      viewer={viewer}
-      credentials={native}
-      entries={entries}
-      onRevealed={() => {}}
-    />
-  );
   const { unmount } = render(view("one"));
-  const set = await screen.findByRole("button", { name: "Set API key" });
-  await user.click(set);
-  // While the form is open, pressing Set again only brings it forward.
-  expect(set).toBeEnabled();
-  await user.click(set);
-  expect(native.open).toHaveBeenCalledTimes(2);
-  expect(screen.getByRole("button", { name: "Set API key" })).toBeEnabled();
+  expect(await screen.findByText("Not set")).toBeVisible();
+  const opened = entries.open(native, target);
   unmount();
-  await act(async () => fail(LATE));
-
+  await act(async () => {
+    fail(LATE);
+    await opened;
+  });
   render(view("one"));
   expect(
     await within(row("API key")).findByText(`${LATE} · Not set`),
   ).toBeVisible();
   // Bringing another form forward doesn't hide it; ending one does.
-  await user.click(screen.getByRole("button", { name: "Set API key" }));
+  await act(() => entries.open(native, target));
   expect(within(row("API key")).getByText(`${LATE} · Not set`)).toBeVisible();
+  native.open.mockResolvedValueOnce("cancelled");
+  await act(() => entries.open(native, target));
+  expect(screen.queryByText(LATE, { exact: false })).toBeNull();
+  // Another revision never shows it, and showing one forgets the old one's.
+  native.open.mockRejectedValueOnce(LATE);
+  await act(() => entries.open(native, target));
+  expect(screen.getByText(`${LATE} · Not set`)).toBeVisible();
   cleanup();
-  // Another revision, or identity, never shows it.
   render(view("two"));
   expect(await screen.findByText("Not set")).toBeVisible();
   expect(screen.queryByText(LATE, { exact: false })).toBeNull();
-  cleanup();
-  render(view("one"));
-  expect(await screen.findByText("Not set")).toBeVisible();
-  expect(screen.queryByText(LATE, { exact: false })).toBeNull();
-  native.open.mockResolvedValueOnce("saved");
-  await user.click(screen.getByRole("button", { name: "Set API key" }));
-  expect(
-    entries.failure({
-      viewer: VIEWER,
-      id: "example.keys",
-      revision: "one",
-      slot: "api",
-    }),
-  ).toBeUndefined();
+  expect(entries.failure(target)).toBeUndefined();
 });
 
 it("drops Reset's confirmation, failure and pending answer when the identity changes", async () => {

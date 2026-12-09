@@ -12,6 +12,7 @@ import {
   type SecretStatus,
   settingsEntries,
 } from "../features/host/secrets";
+import { CredentialEntryButton } from "../features/host/CredentialEntryButton";
 import { AlertDialog } from "../shared/design-system/ui/AlertDialog";
 import { Button } from "../shared/design-system/ui/Button";
 import { PreferenceRow } from "../shared/design-system/ui/PreferenceRow";
@@ -238,9 +239,6 @@ export function PluginCredentials({
       aria-labelledby="plugin-credentials-title"
     >
       <h3 id="plugin-credentials-title">Credentials</h3>
-      <p className="m-0 text-body-sm text-secondary">
-        Not used by requests yet.
-      </p>
       <SettingsGroup>
         {slots.map((slot) => {
           const row = rows[slot.id];
@@ -290,13 +288,14 @@ export function PluginCredentials({
                           Clear
                         </Button>
                       )}
-                      <Button
+                      <CredentialEntryButton
                         size="sm"
                         disabled={!!working || !viewer}
                         aria-label={`${row.state === "saved" ? "Replace" : "Set"} ${slot.label}`}
-                        // Stays usable while its form is open: pressing it
-                        // again only brings that form forward.
-                        onClick={() => {
+                        // Settles at once, so it stays usable while its form
+                        // is open: pressing it again only brings that form
+                        // forward.
+                        onActivate={async () => {
                           if (!viewer) return;
                           setRows((rows) => ({
                             ...rows,
@@ -312,7 +311,7 @@ export function PluginCredentials({
                         }}
                       >
                         {row.state === "saved" ? "Replace" : "Set"}
-                      </Button>
+                      </CredentialEntryButton>
                     </div>
                   ) : row?.error && !row.state ? (
                     <Button

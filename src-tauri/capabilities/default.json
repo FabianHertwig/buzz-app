@@ -152,6 +152,7 @@
     "allow-plugin-recover",
     "allow-plugin-host-secret-status",
     "allow-plugin-host-secret-open-entry",
+    "allow-plugin-host-secret-request-entry",
     "allow-plugin-host-secret-clear",
     "allow-plugin-host-secret-reset",
     "allow-plugin-host-run-command",
