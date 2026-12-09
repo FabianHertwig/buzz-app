@@ -1164,3 +1164,39 @@ it.each([
     expect(await wakes.recentActivity()).toHaveLength(kept ? 1 : 0);
   },
 );
+
+it("keeps where attention is stored", async () => {
+  const storage = memoryStorage();
+  await writeRecord(storage, { ...record, attentionStorage: "relay" });
+  expect(readRecords(storage)[pubkey]?.attentionStorage).toBe("relay");
+  await writeRecord(storage, record);
+  expect(readRecords(storage)[pubkey]).not.toHaveProperty("attentionStorage");
+});
+
+it("keeps the channel a move is adding the agent to, until it switches", async () => {
+  const storage = memoryStorage();
+  await writeRecord(storage, { ...record, attentionJoining: "channel" });
+  expect(readRecords(storage)[pubkey]?.attentionJoining).toBe("channel");
+  await writeRecord(storage, {
+    ...record,
+    attentionJoining: "channel",
+    attentionStorage: "relay",
+  });
+  expect(readRecords(storage)[pubkey]).not.toHaveProperty("attentionJoining");
+});
+
+it("keeps a move's staged heads and the removals it refused until they land", async () => {
+  const storage = memoryStorage();
+  const attentionStaged = { "watch/once": "a".repeat(64) };
+  const attentionRefused = { "watch/once": "a".repeat(64) };
+  await writeRecord(storage, {
+    ...record,
+    attentionJoining: "channel",
+    attentionStaged,
+    attentionRefused,
+  });
+  expect(readRecords(storage)[pubkey]).toMatchObject({
+    attentionStaged,
+    attentionRefused,
+  });
+});

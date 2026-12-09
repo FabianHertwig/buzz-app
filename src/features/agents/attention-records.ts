@@ -83,7 +83,8 @@ export const recordProblem = (
     );
   });
 
-const group = (value: AttentionValue) =>
+/** The limit group a value counts in (NIP-AP Limits). */
+export const group = (value: AttentionValue) =>
   value.type === "interest" ? "Interests" : "watches";
 
 /** Applies the rules across records to the `valid` ones: a watch whose
