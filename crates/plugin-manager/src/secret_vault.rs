@@ -51,7 +51,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use zeroize::Zeroizing;
 
 const VERSION: u32 = 1;
-/// Sign-out records name the cleanup they owe (2); older ones only hash it (1).
+/// Sign-out records name the cleanup they owe. Version 1 was never released and
+/// is refused like any other unknown version.
 const INTENT_VERSION: u32 = 2;
 const MAX_INTENT: u64 = 64 * 1024;
 const MAX_ENTRIES: usize = 256;
@@ -66,7 +67,6 @@ const KEY: usize = 32;
 const KEY_CHECK: &[u8] = b"buzz.plugin-vault.key-check.v1";
 const ENTRY: &[u8] = b"buzz.plugin-vault.entry.v1";
 const NAMESPACE: &[u8] = b"buzz.plugin-vault.namespace.v1";
-const CONTEXT: &[u8] = b"buzz.plugin-vault.sign-out-context.v1";
 const INTENT: &str = "sign-out.json";
 /// How long management waits for credential work, which is short unless an
 /// OS prompt is open, before reporting Busy.
@@ -123,7 +123,8 @@ pub enum Error {
     /// No credential is saved for this slot and policy.
     Missing,
     /// A credential is saved but can't be read: its key is missing, malformed
-    /// or different, or the row fails authentication. Reset clears it.
+    /// or different, or the row fails authentication. Reset clears it. Also a
+    /// vault folder another account could change, which nothing trusts.
     Unreadable,
     /// The OS key store refused or failed.
     Store(StoreError),
@@ -268,8 +269,8 @@ impl Root {
         self.owners().join(format!("{viewer}.vault"))
     }
     /// Create `dir` one folder at a time below the OS account's home,
-    /// refusing a link or file in the folders Buzz owns before creating
-    /// anything inside it.
+    /// refusing a link, a file or a folder another account could change in
+    /// the folders Buzz owns before creating anything inside it.
     fn ensure(&self, dir: &Path) -> Result<()> {
         let rest = dir
             .strip_prefix(&self.base)
@@ -301,9 +302,10 @@ impl Root {
         Ok(())
     }
     /// Whether `dir` is there, checking each folder from the OS account's
-    /// home down as `ensure` does: a missing one is absence, but a link or
-    /// file where Buzz keeps a folder is an error, so a missing record or
-    /// owners folder never hides one.
+    /// home down as `ensure` does: a missing one is absence, but a link, a
+    /// file or a folder another account could change where Buzz keeps a
+    /// folder is an error, so a missing record or owners folder never hides
+    /// one.
     fn found(&self, dir: &Path) -> Result<bool> {
         let rest = dir
             .strip_prefix(&self.base)
@@ -317,10 +319,13 @@ impl Root {
         }
         Ok(true)
     }
-    /// Whether `folder`, below the OS account's home, is a folder; absent is
-    /// `false`. `.buzz-foundation` is the OS user's to place, so it may link to
-    /// a folder elsewhere. Every folder Buzz makes inside it must be real:
-    /// cleanup lists and removes through them, so a link would lead it out.
+    /// Whether `folder`, below the OS account's home, is a private folder;
+    /// absent is `false`, and one another account could change is
+    /// [`Error::Unreadable`]. `.buzz-foundation` is the OS user's to place, so
+    /// it may link to a folder elsewhere; only that folder is checked, so the
+    /// route to it must be one other accounts can't replace. Every folder Buzz
+    /// makes inside it must be real: cleanup lists and removes through them,
+    /// so a link would lead it out.
     fn checked(&self, folder: &Path) -> Result<bool> {
         if folder.parent() == Some(self.base.as_path()) {
             followed_folder(folder)
@@ -377,19 +382,21 @@ impl Root {
     }
 
     /// The pending sign-out, if any. Malformed, oversized, or writable by
-    /// another account is `Some(None)`, never absence; failing to read it is
-    /// an error.
+    /// another account, as is any folder above it, is `Some(None)`, never
+    /// absence; failing to read it is an error.
     pub fn pending(&self) -> Result<Option<Option<Intent>>> {
-        if !self.found(&self.dir)? {
-            return Ok(None);
+        match self.found(&self.dir) {
+            Ok(true) => {}
+            Ok(false) => return Ok(None),
+            Err(Error::Unreadable) => return Ok(Some(None)),
+            Err(error) => return Err(error),
         }
         let path = self.dir.join(INTENT);
         let file = match open_nofollow(&path, false, false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.map_err(io)?,
         };
-        let private = private(&file.metadata().map_err(io)?)
-            && private(&fs::symlink_metadata(&self.dir).map_err(io)?);
+        let private = private(&file.metadata().map_err(io)?);
         let bytes = match read_bounded(file, MAX_INTENT) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(Some(None)),
@@ -657,14 +664,9 @@ pub struct Intent {
     pub owner: Option<String>,
     /// The app identifier it began under.
     pub identifier: String,
-    /// Version 1 only: a hash of where it began, so only a launch with the
-    /// same app identifier and storage folders can finish it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub context: Option<String>,
-    /// Version 2 only: the cleanup it owes, recorded and interpreted by the
-    /// native app, so any compatible launch can finish it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cleanup: Option<Cleanup>,
+    /// The cleanup it owes, recorded and interpreted by the native app, so any
+    /// compatible launch can finish it.
+    pub cleanup: Cleanup,
 }
 impl Intent {
     pub fn new(
@@ -680,17 +682,11 @@ impl Intent {
             remove_agents,
             owner,
             identifier,
-            context: None,
-            cleanup: Some(cleanup),
+            cleanup,
         }
     }
     fn valid(&self) -> bool {
-        let format = match self.version {
-            1 => self.cleanup.is_none() && self.context.as_deref().is_some_and(valid_hash),
-            INTENT_VERSION => self.context.is_none() && self.cleanup.is_some(),
-            _ => false,
-        };
-        format
+        self.version == INTENT_VERSION
             && self.owner.as_deref().is_none_or(valid_viewer)
             && (1..=255).contains(&self.identifier.len())
     }
@@ -1317,12 +1313,13 @@ fn private(_meta: &fs::Metadata) -> bool {
     true
 }
 
-/// Whether `path` is a real folder; absent is `false`, a link or file an error.
+/// Whether `path` is a real private folder; absent is `false`, a link or file
+/// an error, and a folder another account could change unreadable.
 fn real_folder(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io(error)),
-        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(meta) if meta.is_dir() => private_folder(&meta),
         Ok(_) => Err(Error::Invalid("a vault folder is a link or not a folder")),
     }
 }
@@ -1331,10 +1328,20 @@ fn real_folder(path: &Path) -> Result<bool> {
 /// to anything else, or to nothing, is an error.
 fn followed_folder(path: &Path) -> Result<bool> {
     match fs::metadata(path) {
-        Ok(meta) if meta.is_dir() => Ok(true),
+        Ok(meta) if meta.is_dir() => private_folder(&meta),
         Ok(_) => Err(Error::Invalid("a vault folder is not a folder")),
         Err(error) if error.kind() == ErrorKind::NotFound => real_folder(path),
         Err(error) => Err(io(error)),
+    }
+}
+
+/// An existing folder another account could change is never trusted, nor
+/// mistaken for a missing one.
+fn private_folder(meta: &fs::Metadata) -> Result<bool> {
+    if private(meta) {
+        Ok(true)
+    } else {
+        Err(Error::Unreadable)
     }
 }
 
@@ -1351,17 +1358,6 @@ fn random(bytes: &mut [u8]) -> Result<()> {
 }
 fn decode(text: &str) -> Option<Vec<u8>> {
     STANDARD.decode(text).ok()
-}
-/// Names where a sign-out began, from its app identifier and the folders its
-/// cleanup removes, so a launch elsewhere never runs it on its own data.
-pub fn context(identifier: &str, folders: &[&Path]) -> String {
-    let mut parts: Vec<&[u8]> = vec![CONTEXT, identifier.as_bytes()];
-    parts.extend(
-        folders
-            .iter()
-            .map(|path| path.as_os_str().as_encoded_bytes()),
-    );
-    hex(&digest(&parts))
 }
 fn frame(parts: &[&[u8]]) -> Vec<u8> {
     let mut out = Vec::new();

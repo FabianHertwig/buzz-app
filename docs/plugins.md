@@ -83,9 +83,12 @@ available yet. Saved values live
 outside every app data folder and profile, under the OS account's home in
 `.buzz-foundation/plugin-vaults/<build>/`, one vault per signed-in identity.
 `.buzz-foundation` may be a link to a folder of your choice, but the folders
-Buzz makes inside it can't be links. Every launch creates the build's folder and
-its lock file, even before anything is saved, so copies of Buzz can't sign out
-while another is running.
+Buzz makes inside it can't be links. On macOS and Linux, that folder and the
+ones Buzz makes in it must be yours and writable by no other account, or saved
+credentials are refused. Buzz checks those folders, not the path to them, so
+choose a location whose path other accounts can't replace. Every launch creates
+the build's folder and its lock file, even before anything is saved, so copies
+of Buzz can't sign out while another is running.
 Each value is encrypted with that identity's own key from the OS credential
 store, bound to its profile, plugin, slot and request policy. The plugin, slot,
 profile hash and identity stay readable so management can remove rows without
@@ -101,8 +104,7 @@ any key; that metadata is only checked for shape until a row is decrypted.
   before the rest of sign-out; other identities are left alone. Sign out and
   erase removes every identity's vault in that build. The sign-out is recorded
   with its cleanup, so the next launch of any copy of that build finishes it,
-  even one using different app storage. A sign-out recorded by an older Buzz
-  finishes only in a launch using the same app storage. Until it finishes,
+  even one using different app storage. Until it finishes,
   saved credentials refuse every use in every copy.
 - Each sign-out is also recorded where Buzz builds from before these vaults
   look, so an older build opened next still finishes it, removing the human key

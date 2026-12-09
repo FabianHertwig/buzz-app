@@ -1,20 +1,13 @@
 //! Test bridge to the real native manager; never reads the user's default profile.
 use buzzodz_plugins::secret_vault::{Build, Root};
-use buzzodz_plugins::{sign_release, Manager};
+use buzzodz_plugins::Manager;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-/// The public dummy key the manager's own tests sign with; never a saved identity.
-const TEST_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000001";
+use std::path::PathBuf;
 fn main() {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let home = PathBuf::from(&args[0]);
     assert!(home.is_absolute());
-    if args[1] == "sign" {
-        sign_release(Path::new(&args[2]), TEST_KEY).unwrap();
-        println!("{}", serde_json::json!({"signed": true}));
-        return;
-    }
     if args[1] == "hold-lock" {
         let profile = home.join("profiles/proof");
         fs::create_dir_all(&profile).unwrap();

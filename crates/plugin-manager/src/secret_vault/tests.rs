@@ -508,7 +508,7 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
     assert!(held.try_exclusive());
     f.root.commit_intent(&intent).unwrap();
     held.unlock().unwrap();
-    assert_eq!(f.root.pending().unwrap(), Some(Some(intent)));
+    assert_eq!(f.root.pending().unwrap(), Some(Some(intent.clone())));
     assert_eq!(
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::SigningOut)
@@ -530,23 +530,29 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
     );
     assert!(!f.keys.has(A));
     f.reopen().save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    // A malformed, oversized or unknown record is pending too, never absence.
+    // A malformed, oversized, unknown or unreleased record is pending too,
+    // never absence.
     let record = f.root.dir.join(INTENT);
-    let v1 = format!(
+    let current = String::from_utf8(serde_json::to_vec(&intent).unwrap()).unwrap();
+    fs::write(&record, &current).unwrap();
+    assert_eq!(f.root.pending().unwrap(), Some(Some(intent)));
+    let duplicated = current.replace(r#""wipe":false"#, r#""wipe":false,"wipe":true"#);
+    let unknown = current.replace(r#""version":2"#, r#""version":3"#);
+    let extra = current.replace(r#""identifier""#, r#""context":"","identifier""#);
+    let uncleaned = current.replace(r#","cleanup":{"policy":1}"#, "");
+    assert_ne!(uncleaned, current);
+    let unreleased = format!(
         r#"{{"version":1,"wipe":false,"removeAgents":false,"owner":null,"identifier":"app","context":"{}"}}"#,
         ns("context")
     );
-    fs::write(&record, &v1).unwrap();
-    assert!(matches!(f.root.pending().unwrap(), Some(Some(old)) if old.context.is_some()));
-    let duplicated = v1.replace(r#""wipe":false"#, r#""wipe":false,"wipe":true"#);
-    let unknown = v1.replace(r#""version":1"#, r#""version":3"#);
-    let both = v1.replace(r#""identifier""#, r#""cleanup":{},"identifier""#);
     let oversized = vec![b' '; MAX_INTENT as usize + 1];
     for bad in [
         b"{".to_vec(),
         duplicated.into(),
         unknown.into(),
-        both.into(),
+        extra.into(),
+        uncleaned.into(),
+        unreleased.into(),
         oversized,
     ] {
         fs::write(&record, &bad).unwrap();
@@ -575,10 +581,80 @@ fn a_sign_out_record_another_account_could_write_is_pending_but_never_trusted() 
     fs::set_permissions(&record, fs::Permissions::from_mode(0o622)).unwrap();
     assert_eq!(f.root.pending().unwrap(), Some(None));
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
-    fs::set_permissions(&f.root.dir, fs::Permissions::from_mode(0o777)).unwrap();
-    assert_eq!(f.root.pending().unwrap(), Some(None));
-    fs::set_permissions(&f.root.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let mode = |folder: &Path, mode| {
+        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    // Nor is a folder above it trusted, even where the record or the build's
+    // folder beneath it is missing; once private again, those are absence.
+    let vaults = f.root.dir.parent().unwrap().to_owned();
+    let top = f.root.base.join(".buzz-foundation");
+    let aside = f.root.base.join("aside");
+    for (folder, moved) in [
+        (&f.root.dir, None),
+        (&vaults, None),
+        (&top, None),
+        (&f.root.dir, Some(&record)),
+        (&top, Some(&f.root.dir)),
+    ] {
+        if let Some(moved) = moved {
+            fs::rename(moved, &aside).unwrap();
+        }
+        for unsafe_mode in [0o777, 0o720, 0o702] {
+            mode(folder, unsafe_mode);
+            assert_eq!(
+                f.root.pending().unwrap(),
+                Some(None),
+                "{folder:?} {unsafe_mode:o}"
+            );
+            mode(folder, 0o700);
+        }
+        if let Some(moved) = moved {
+            assert_eq!(f.root.pending().unwrap(), None);
+            fs::rename(&aside, moved).unwrap();
+        }
+    }
     assert_eq!(f.root.pending().unwrap(), Some(Some(intent())));
+}
+
+/// Where another account could change a vault folder, nothing is made in it
+/// and no key is added, even where nothing is saved below it yet.
+#[cfg(unix)]
+#[test]
+fn a_vault_folder_another_account_could_change_is_never_used() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let top = f.root.base.join(".buzz-foundation");
+    fs::create_dir(&top).unwrap();
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o777)).unwrap();
+    f.keys.calls();
+    assert_eq!(
+        f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Unreadable)
+    );
+    assert!(matches!(f.root.hold(), Err(Error::Unreadable)));
+    assert_eq!(f.root.custody(), Err(Error::Unreadable));
+    assert_eq!(f.root.pending().unwrap(), Some(None));
+    assert_eq!(fs::read_dir(&top).unwrap().count(), 0);
+    assert!(f.keys.calls().is_empty());
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    // A folder Buzz made, changed later, stops every use until it is private.
+    let owners = f.root.owners();
+    fs::set_permissions(&owners, fs::Permissions::from_mode(0o770)).unwrap();
+    f.keys.calls();
+    for result in [
+        f.vault.read(A, &ns("p"), PLUGIN, &api()).map(drop),
+        f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE),
+    ] {
+        assert_eq!(result, Err(Error::Unreadable));
+    }
+    assert!(f.keys.calls().is_empty());
+    assert_eq!(f.owner_files(), [format!("{A}.lock"), format!("{A}.vault")]);
+    fs::set_permissions(&owners, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        &f.vault.read(A, &ns("p"), PLUGIN, &api()).unwrap()[..],
+        VALUE
+    );
 }
 
 #[test]
@@ -823,6 +899,27 @@ fn a_linked_buzz_foundation_folder_is_trusted_and_nothing_below_it() {
     ));
     assert!(matches!(root.complete().err(), Some(Error::Invalid(_))));
     assert!(keys.calls().is_empty());
+    fs::remove_file(&build).unwrap();
+    fs::rename(chosen.path().join("moved"), &build).unwrap();
+    assert_eq!(root.pending().unwrap(), None);
+    // The folder it names must be private too: a link reaches it, so nothing
+    // checks the route there (see `Root::checked`).
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| {
+            fs::set_permissions(chosen.path(), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        mode(0o777);
+        assert_eq!(root.pending().unwrap(), Some(None));
+        assert!(matches!(root.hold(), Err(Error::Unreadable)));
+        assert_eq!(
+            vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+            Err(Error::Unreadable)
+        );
+        assert!(keys.calls().is_empty());
+        mode(0o700);
+        assert_eq!(root.pending().unwrap(), None);
+    }
     // A link to a file or to nothing is no folder.
     for target in [chosen.path().join("unrelated"), home.path().join("absent")] {
         fs::remove_file(&top).unwrap();

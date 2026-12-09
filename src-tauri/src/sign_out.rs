@@ -181,18 +181,6 @@ impl Paths {
     fn vault(&self) -> Result<&secret_vault::Root, secret_vault::Error> {
         self.vault.as_ref().map_err(Clone::clone)
     }
-    /// Where a sign-out begins and must finish: the identifier and what its cleanup touches.
-    fn context(&self) -> String {
-        let mut folders = vec![
-            self.app_data.as_path(),
-            &self.backups,
-            &self.media,
-            &self.ownership,
-            &self.finished,
-        ];
-        folders.extend(self.others.iter().map(PathBuf::as_path));
-        secret_vault::context(&self.identifier, &folders)
-    }
     /// Each wiped folder, and the children it keeps (the agent registries) unless agents go too.
     fn targets(&self, choices: Choices) -> Vec<(&Path, Kept)> {
         let kept = if choices.remove_agents { &[] } else { KEPT };
@@ -667,18 +655,14 @@ fn complete_recorded(
     })
 }
 
-/// The pending sign-out recorded with its cleanup, and the storage it names.
-/// Unreadable, untrusted, or naming storage policy 1 can't check stops the
-/// launch and removes nothing. One recorded with only a context, by an older
-/// Buzz, is left to `owed_here`.
+/// The pending sign-out and the storage its cleanup names. Unreadable,
+/// untrusted, or naming storage policy 1 can't check stops the launch and
+/// removes nothing.
 fn recorded_owed(paths: &Paths) -> Result<Option<(secret_vault::Intent, Paths)>, String> {
     let Some(intent) = pending_intent(paths)? else {
         return Ok(None);
     };
-    let Some(cleanup) = &intent.cleanup else {
-        return Ok(None);
-    };
-    let recorded = serde_json::from_str(cleanup.json())
+    let recorded = serde_json::from_str(intent.cleanup.json())
         .map_err(|_| "malformed sign-out cleanup")
         .and_then(|cleanup| paths.recorded(&intent.identifier, &cleanup))
         .map_err(|error| {
@@ -713,25 +697,17 @@ fn intended(owed: &secret_vault::Intent) -> Choices {
 }
 /// The sign-out this launch owes, once `replay` ran: one pending for this
 /// identifier and storage, committed by another copy since. One recorded for
-/// other storage is left for the next launch, which replays it. An older
-/// Buzz's, recorded with only a context, finishes only where that context
-/// matches; otherwise it stays, and saved plugin credentials refuse every use.
+/// other storage is left for the next launch, which replays it.
 fn owed_here(paths: &Paths) -> Result<Option<secret_vault::Intent>, String> {
     let Some(intent) = pending_intent(paths)? else {
         return Ok(None);
     };
     let here = intent.identifier == paths.identifier
-        && match &intent.cleanup {
-            Some(cleanup) => paths.recording().ok().as_ref() == Some(cleanup),
-            None => intent.context.as_deref() == Some(paths.context().as_str()),
-        };
-    match intent.cleanup {
-        _ if here => Ok(Some(intent)),
-        Some(_) => Err(SIGNING_OUT.into()),
-        None => {
-            eprintln!("buzz: a sign-out begun elsewhere is still pending");
-            Ok(None)
-        }
+        && paths.recording().ok().as_ref() == Some(&intent.cleanup);
+    if here {
+        Ok(Some(intent))
+    } else {
+        Err(SIGNING_OUT.into())
     }
 }
 
