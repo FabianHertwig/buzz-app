@@ -18226,6 +18226,7 @@ it.each([
             id: "channel",
             members,
           }),
+          prioritizeRosterRead() {},
           addAgents: vi.fn(),
         },
         agentActivity: {
