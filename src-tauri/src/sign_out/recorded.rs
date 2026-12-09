@@ -1,5 +1,5 @@
-//! The cleanup a sign-out owes, recorded with its intent beside saved plugin
-//! credentials, so a later launch finishes it even after Buzz moved its
+//! The cleanup a sign-out owes, recorded with its intent beside app data, so
+//! a later launch finishes it even after Buzz moved its
 //! storage, changed what it cleans up or lost the launch that began it.
 //!
 //! Only this native app writes it, from paths it resolved itself, into a
@@ -168,12 +168,12 @@ impl Paths {
             return Err("sign-out paired tools");
         }
         // No wiped folder may hold another, the locks and records beside app
-        // data, or saved plugin credentials.
+        // data, or any plugin home's saved credentials.
         let targets: Vec<&Path> = std::iter::once(app_data.as_path())
             .chain(others.iter().map(PathBuf::as_path))
             .chain([backups.as_path()])
             .collect();
-        let vault = self.vault().ok().map(|root| root.folder().to_owned());
+        let vault = self.domain.as_ref().ok().map(|domain| domain.folder());
         for (index, target) in targets.iter().enumerate() {
             let protected = targets
                 .iter()
@@ -202,7 +202,19 @@ impl Paths {
             identifier: identifier.to_owned(),
             service: self.service.clone(),
             pairing: cleanup.pairing.clone(),
-            vault: self.vault.clone(),
+            custodian: self
+                .custodian
+                .as_ref()
+                .map_err(Clone::clone)
+                .and_then(|custodian| {
+                    buzzodz_plugins::secret_vault::Custodian::new(
+                        &data,
+                        &self.service,
+                        custodian.build(),
+                    )
+                }),
+            domain: self.domain.clone(),
+            home: self.home.clone(),
             vault_keys: self.vault_keys.clone(),
             release: self.release.clone(),
         })

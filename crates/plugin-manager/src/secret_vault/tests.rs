@@ -5,6 +5,7 @@ use std::sync::mpsc;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Point {
+    Bind,
     Register,
     BeforeRename,
     AfterRename,
@@ -55,17 +56,20 @@ impl FakeKeys {
             None => Ok(()),
         }
     }
-    fn has(&self, viewer: &str) -> bool {
-        self.items.lock().unwrap().contains_key(&account(viewer))
+    fn has(&self, account: &str) -> bool {
+        self.items.lock().unwrap().contains_key(account)
     }
-    fn put(&self, viewer: &str, value: &[u8]) {
+    fn put(&self, account: &str, value: &[u8]) {
         self.items
             .lock()
             .unwrap()
-            .insert(account(viewer), value.to_vec());
+            .insert(account.into(), value.to_vec());
     }
-    fn refuse(&self, viewer: &str, error: StoreError) {
-        self.refuse.lock().unwrap().insert(account(viewer), error);
+    fn refuse(&self, account: &str, error: StoreError) {
+        self.refuse.lock().unwrap().insert(account.into(), error);
+    }
+    fn item(&self, account: &str) -> Vec<u8> {
+        self.items.lock().unwrap()[account].clone()
     }
     fn calls(&self) -> Vec<String> {
         std::mem::take(&mut self.calls.lock().unwrap())
@@ -102,28 +106,70 @@ impl Keys for FakeKeys {
     }
 }
 
+const SERVICE: &str = "buzz-test";
+
 struct Fixture {
-    _dir: tempfile::TempDir,
+    dir: tempfile::TempDir,
     root: Root,
+    custodian: Custodian,
     keys: Arc<FakeKeys>,
     vault: Vault,
 }
+/// A plugin home `home` and a native location `data` in a temporary folder,
+/// with the vault domain under its `os-home`.
 fn fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
-    let root = Root::at(dir.path().to_owned(), Build::Debug);
+    let root = Domain::at(dir.path().join("os-home"), Build::Debug)
+        .home(&dir.path().join("home"))
+        .unwrap();
+    let custodian = native(dir.path(), "data");
     let keys = Arc::new(FakeKeys::default());
-    let vault = Vault::open(root.clone(), keys.clone()).unwrap();
+    let vault = Vault::open(root.clone(), custodian.clone(), keys.clone(), 0);
     trace();
     Fixture {
-        _dir: dir,
+        dir,
         root,
+        custodian,
         keys,
         vault,
     }
 }
+fn native(dir: &Path, name: &str) -> Custodian {
+    let data = dir.join(name);
+    fs::create_dir_all(&data).unwrap();
+    Custodian::new(&data, SERVICE, Build::Debug).unwrap()
+}
 impl Fixture {
+    /// A fresh app at this native location, with its baseline read now.
     fn reopen(&self) -> Vault {
-        Vault::open(self.root.clone(), self.keys.clone()).unwrap()
+        self.at(&self.custodian)
+    }
+    fn at(&self, custodian: &Custodian) -> Vault {
+        let custody = self.root.custody().unwrap();
+        Vault::open(
+            self.root.clone(),
+            custodian.clone(),
+            self.keys.clone(),
+            custody,
+        )
+    }
+    fn account(&self, viewer: &str) -> String {
+        account(self.root.home(), viewer)
+    }
+    fn has(&self, viewer: &str) -> bool {
+        self.keys.has(&self.account(viewer))
+    }
+    fn put(&self, viewer: &str, value: &[u8]) {
+        self.keys.put(&self.account(viewer), value);
+    }
+    fn refuse(&self, viewer: &str, error: StoreError) {
+        self.keys.refuse(&self.account(viewer), error);
+    }
+    fn key(&self, viewer: &str) -> Vec<u8> {
+        self.keys.item(&self.account(viewer))
+    }
+    fn done(&self) -> Completion<'_> {
+        self.root.complete().unwrap().unwrap()
     }
     fn file(&self, viewer: &str) -> Option<Vec<u8>> {
         fs::read(self.root.owner_file(viewer)).ok()
@@ -182,7 +228,7 @@ fn saved_credentials_round_trip_encrypted_and_per_build() {
     );
     let bytes = f.file(A).unwrap();
     assert!(!bytes.windows(VALUE.len()).any(|w| w == VALUE));
-    let stored = f.keys.items.lock().unwrap()[&account(A)].clone();
+    let stored = f.key(A);
     assert_eq!(stored.len(), 44);
     assert_eq!(STANDARD.decode(&stored).unwrap().len(), KEY);
     // A second save under the same key adds a row; another profile is separate.
@@ -203,10 +249,13 @@ fn saved_credentials_round_trip_encrypted_and_per_build() {
     );
     // The release build shares neither the folder nor, in practice, the service.
     let release = Vault::open(
-        Root::at(f.root.base.clone(), Build::Release),
+        Domain::at(f.root.base.clone(), Build::Release)
+            .home(&f.dir.path().join("home"))
+            .unwrap(),
+        Custodian::new(&f.dir.path().join("data"), SERVICE, Build::Release).unwrap(),
         f.keys.clone(),
-    )
-    .unwrap();
+        0,
+    );
     assert_eq!(
         release.read(A, &ns("p"), PLUGIN, &api()),
         Err(Error::Missing)
@@ -275,7 +324,7 @@ fn moved_edited_or_differently_keyed_rows_never_read() {
     );
     // A different well-formed key: reads fail and saves write nothing.
     fs::write(f.root.owner_file(A), &original).unwrap();
-    f.keys.put(A, STANDARD.encode([7; KEY]).as_bytes());
+    f.put(A, STANDARD.encode([7; KEY]).as_bytes());
     assert_eq!(
         f.vault.read(A, &ns("p"), PLUGIN, &other),
         Err(Error::Unreadable)
@@ -290,7 +339,7 @@ fn moved_edited_or_differently_keyed_rows_never_read() {
         STANDARD.encode([7; 31]),
         format!("{}\n", STANDARD.encode([7; KEY])),
     ] {
-        f.keys.put(A, text.as_bytes());
+        f.put(A, text.as_bytes());
         assert_eq!(
             f.vault.read(A, &ns("p"), PLUGIN, &api()),
             Err(Error::Unreadable)
@@ -327,7 +376,7 @@ fn missing_or_refused_keys_never_create_or_reset() {
         StoreError::Ambiguous,
         StoreError::Unavailable,
     ] {
-        f.keys.refuse(A, error);
+        f.refuse(A, error);
         assert_eq!(
             f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
             Err(Error::Store(error))
@@ -336,7 +385,7 @@ fn missing_or_refused_keys_never_create_or_reset() {
     assert!(!f.keys.calls().iter().any(|call| call.starts_with("add")));
     // With no vault, a refused read is not absence either.
     assert_eq!(f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE), Ok(()));
-    f.keys.refuse(B, StoreError::Denied);
+    f.refuse(B, StoreError::Denied);
     fs::remove_file(f.root.owner_file(B)).unwrap();
     assert_eq!(
         f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE),
@@ -359,7 +408,7 @@ fn a_first_save_registers_its_owner_durably_before_adding_a_key() {
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Io(_))
     ));
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     assert!(!f.keys.calls().iter().any(|call| call.starts_with("add")));
     trace();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
@@ -379,12 +428,12 @@ fn a_first_save_that_stops_after_adding_its_key_is_still_erased() {
     let f = fixture();
     inject(Point::BeforeRename);
     assert!(f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).is_err());
-    assert!(f.keys.has(A));
+    assert!(f.has(A));
     assert_eq!(f.owner_files(), [format!("{A}.lock")]);
     // The key already saved is reused, never replaced.
-    let key = f.keys.items.lock().unwrap()[&account(A)].clone();
+    let key = f.key(A);
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    assert_eq!(f.keys.items.lock().unwrap()[&account(A)], key);
+    assert_eq!(f.key(A), key);
     // A key adopted after its owners folder was recreated is registered
     // again before its vault is published.
     fs::remove_dir_all(f.root.owners()).unwrap();
@@ -395,15 +444,11 @@ fn a_first_save_that_stops_after_adding_its_key_is_still_erased() {
     ));
     assert_eq!(f.root.read_owner(A).unwrap().map(|_| ()), None);
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    assert_eq!(f.keys.items.lock().unwrap()[&account(A)], key);
+    assert_eq!(f.key(A), key);
     // Stopping again: the stable owner name lets an erase find the key.
     fs::remove_file(f.root.owner_file(A)).unwrap();
-    f.root
-        .complete()
-        .unwrap()
-        .remove_all(f.keys.as_ref())
-        .unwrap();
-    assert!(!f.keys.has(A));
+    f.done().remove_all(f.keys.as_ref()).unwrap();
+    assert!(!f.has(A));
     assert!(f.owner_files().is_empty());
 }
 
@@ -423,13 +468,13 @@ fn abandoned_temporaries_block_a_new_key_and_are_never_promoted() {
         f.vault.read(A, &ns("p"), PLUGIN, &api()),
         Err(Error::Missing)
     );
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     // Reset clears them; then a new key is made only by the next save.
     f.vault.reset(A).unwrap();
     assert_eq!(f.owner_files(), [format!("{A}.lock")]);
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    assert!(f.keys.has(A));
+    assert!(f.has(A));
 }
 
 #[test]
@@ -475,7 +520,7 @@ fn a_running_save_holds_its_locks_until_it_returns() {
             Error::Busy
         );
         assert_eq!(f.root.manage().err(), Some(Error::Busy));
-        let fence = f.root.native().unwrap();
+        let fence = f.root.native(false).unwrap().unwrap();
         assert_eq!(try_lock(&fence, true), Err(Error::Busy));
         // Another identity can still save.
         f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
@@ -494,21 +539,27 @@ fn a_running_save_holds_its_locks_until_it_returns() {
     );
 }
 
-fn intent() -> Intent {
+fn intent(home: Option<&str>) -> Intent {
     let cleanup = Cleanup::new(&serde_json::json!({ "policy": 1 })).unwrap();
-    Intent::new(false, false, Some(A.into()), "app".into(), cleanup)
+    Intent::new(
+        false,
+        false,
+        Some(A.into()),
+        "app".into(),
+        home.map(String::from),
+        cleanup,
+    )
 }
 
 #[test]
 fn a_signed_out_or_signing_out_process_creates_nothing() {
     let f = fixture();
-    let intent = intent();
-    let held = f.root.hold().unwrap();
-    held.unlock().unwrap();
-    assert!(held.try_exclusive());
-    f.root.commit_intent(&intent).unwrap();
-    held.unlock().unwrap();
-    assert_eq!(f.root.pending().unwrap(), Some(Some(intent.clone())));
+    let intent = intent(Some(f.root.home()));
+    // The native location's record alone commits a sign-out, once.
+    assert!(f.custodian.commit(&intent).unwrap());
+    assert!(!f.custodian.commit(&intent).unwrap());
+    assert_eq!(f.custodian.pending().unwrap(), Some(Some(intent.clone())));
+    f.keys.calls();
     assert_eq!(
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::SigningOut)
@@ -517,30 +568,37 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
         f.vault.read(A, &ns("p"), PLUGIN, &api()),
         Err(Error::SigningOut)
     );
+    assert!(!f.root.folder().exists());
+    assert!(f.keys.calls().is_empty());
+    f.custodian.retire().unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert!(f.custodian.commit(&intent).unwrap());
     {
-        let done = f.root.complete().unwrap();
+        let done = f.done();
         done.retire_owner(f.keys.as_ref(), A).unwrap();
         done.advance_custody().unwrap();
-        done.retire_intent().unwrap();
     }
+    f.custodian.retire().unwrap();
     // A process that admitted custody before the sign-out stays fenced.
     assert_eq!(
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Stale)
     );
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     f.reopen().save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     // A malformed, oversized, unknown or unreleased record is pending too,
     // never absence.
-    let record = f.root.dir.join(INTENT);
+    let record = f.custodian.slot();
     let current = String::from_utf8(serde_json::to_vec(&intent).unwrap()).unwrap();
     fs::write(&record, &current).unwrap();
-    assert_eq!(f.root.pending().unwrap(), Some(Some(intent)));
+    assert_eq!(f.custodian.pending().unwrap(), Some(Some(intent)));
     let duplicated = current.replace(r#""wipe":false"#, r#""wipe":false,"wipe":true"#);
     let unknown = current.replace(r#""version":2"#, r#""version":3"#);
     let extra = current.replace(r#""identifier""#, r#""context":"","identifier""#);
     let uncleaned = current.replace(r#","cleanup":{"policy":1}"#, "");
+    let homeless = current.replace(f.root.home(), "not-a-home");
     assert_ne!(uncleaned, current);
+    assert_ne!(homeless, current);
     let unreleased = format!(
         r#"{{"version":1,"wipe":false,"removeAgents":false,"owner":null,"identifier":"app","context":"{}"}}"#,
         ns("context")
@@ -552,11 +610,12 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
         unknown.into(),
         extra.into(),
         uncleaned.into(),
+        homeless.into(),
         unreleased.into(),
         oversized,
     ] {
         fs::write(&record, &bad).unwrap();
-        assert_eq!(f.root.pending().unwrap(), Some(None));
+        assert_eq!(f.custodian.pending().unwrap(), Some(None));
         assert_eq!(
             f.vault.read(A, &ns("p"), PLUGIN, &api()),
             Err(Error::SigningOut)
@@ -565,55 +624,36 @@ fn a_signed_out_or_signing_out_process_creates_nothing() {
     // Failing to read it is neither absence nor a malformed record.
     fs::remove_file(&record).unwrap();
     fs::create_dir(&record).unwrap();
-    assert!(matches!(f.root.pending(), Err(Error::Io(_))));
+    assert!(matches!(f.custodian.pending(), Err(Error::Io(_))));
 }
 
+/// The record sits beside the native app's own sign-out marker, so it is as
+/// trusted as that folder; the record itself must be this account's.
 #[cfg(unix)]
 #[test]
 fn a_sign_out_record_another_account_could_write_is_pending_but_never_trusted() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
-    let held = f.root.hold().unwrap();
-    held.unlock().unwrap();
-    f.root.commit_intent(&intent()).unwrap();
-    held.unlock().unwrap();
-    let record = f.root.dir.join(INTENT);
+    let intent = intent(None);
+    f.custodian.commit(&intent).unwrap();
+    let record = f.custodian.slot();
     fs::set_permissions(&record, fs::Permissions::from_mode(0o622)).unwrap();
-    assert_eq!(f.root.pending().unwrap(), Some(None));
+    assert_eq!(f.custodian.pending().unwrap(), Some(None));
     fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
-    let mode = |folder: &Path, mode| {
-        fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
-    };
-    // Nor is a folder above it trusted, even where the record or the build's
-    // folder beneath it is missing; once private again, those are absence.
-    let vaults = f.root.dir.parent().unwrap().to_owned();
-    let top = f.root.base.join(".buzz-foundation");
-    let aside = f.root.base.join("aside");
-    for (folder, moved) in [
-        (&f.root.dir, None),
-        (&vaults, None),
-        (&top, None),
-        (&f.root.dir, Some(&record)),
-        (&top, Some(&f.root.dir)),
-    ] {
-        if let Some(moved) = moved {
-            fs::rename(moved, &aside).unwrap();
-        }
-        for unsafe_mode in [0o777, 0o720, 0o702] {
-            mode(folder, unsafe_mode);
-            assert_eq!(
-                f.root.pending().unwrap(),
-                Some(None),
-                "{folder:?} {unsafe_mode:o}"
-            );
-            mode(folder, 0o700);
-        }
-        if let Some(moved) = moved {
-            assert_eq!(f.root.pending().unwrap(), None);
-            fs::rename(&aside, moved).unwrap();
-        }
-    }
-    assert_eq!(f.root.pending().unwrap(), Some(Some(intent())));
+    assert_eq!(f.custodian.pending().unwrap(), Some(Some(intent.clone())));
+    // A link is never followed, even to a valid record.
+    let aside = f.dir.path().join("aside.json");
+    fs::rename(&record, &aside).unwrap();
+    std::os::unix::fs::symlink(&aside, &record).unwrap();
+    assert_eq!(f.custodian.pending().unwrap(), Some(None));
+    fs::remove_file(&record).unwrap();
+    assert_eq!(f.custodian.pending().unwrap(), None);
+    // Cooperating app identifiers at one native location share the record.
+    let other = Custodian::new(&f.dir.path().join("data"), SERVICE, Build::Debug).unwrap();
+    fs::rename(&aside, &record).unwrap();
+    assert_eq!(other.pending().unwrap(), Some(Some(intent)));
+    let release = Custodian::new(&f.dir.path().join("data"), SERVICE, Build::Release).unwrap();
+    assert_eq!(release.pending().unwrap(), None);
 }
 
 /// Where another account could change a vault folder, nothing is made in it
@@ -623,7 +663,12 @@ fn a_sign_out_record_another_account_could_write_is_pending_but_never_trusted() 
 fn a_vault_folder_another_account_could_change_is_never_used() {
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
-    let top = f.root.base.join(".buzz-foundation");
+    // The foundation folder older builds made is neither used nor an
+    // ancestor, even where it is group-writable as they could leave it.
+    let legacy = f.root.base.join(".buzz-foundation");
+    fs::create_dir_all(legacy.join("plugin-vaults")).unwrap();
+    fs::set_permissions(&legacy, fs::Permissions::from_mode(0o775)).unwrap();
+    let top = f.root.base.join(ROOT);
     fs::create_dir(&top).unwrap();
     fs::set_permissions(&top, fs::Permissions::from_mode(0o777)).unwrap();
     f.keys.calls();
@@ -631,13 +676,19 @@ fn a_vault_folder_another_account_could_change_is_never_used() {
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Unreadable)
     );
-    assert!(matches!(f.root.hold(), Err(Error::Unreadable)));
+    assert!(matches!(f.root.fence(), Err(Error::Unreadable)));
     assert_eq!(f.root.custody(), Err(Error::Unreadable));
-    assert_eq!(f.root.pending().unwrap(), Some(None));
+    assert_eq!(f.root.binding(), Err(Error::Unreadable));
     assert_eq!(fs::read_dir(&top).unwrap().count(), 0);
     assert!(f.keys.calls().is_empty());
     fs::set_permissions(&top, fs::Permissions::from_mode(0o700)).unwrap();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    let mode = fs::metadata(&legacy).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o775);
+    assert_eq!(
+        fs::read_dir(legacy.join("plugin-vaults")).unwrap().count(),
+        0
+    );
     // A folder Buzz made, changed later, stops every use until it is private.
     let owners = f.root.owners();
     fs::set_permissions(&owners, fs::Permissions::from_mode(0o770)).unwrap();
@@ -661,19 +712,20 @@ fn a_vault_folder_another_account_could_change_is_never_used() {
 fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
     let f = fixture();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    let intent = intent();
-    f.root.commit_intent(&intent).unwrap();
+    f.custodian.commit(&intent(Some(f.root.home()))).unwrap();
     let finish = |fault: Option<Point>| -> Result<()> {
         if let Some(point) = fault {
             inject(point);
         }
-        let done = f.root.complete()?;
-        done.retire_owner(f.keys.as_ref(), A)?;
-        done.advance_custody()?;
-        done.retire_intent()
+        {
+            let done = f.root.complete()?.ok_or(Error::Missing)?;
+            done.retire_owner(f.keys.as_ref(), A)?;
+            done.advance_custody()?;
+        }
+        f.custodian.retire()
     };
     // The key store refuses: nothing is deleted and the intent stays.
-    f.keys.refuse(A, StoreError::Denied);
+    f.refuse(A, StoreError::Denied);
     assert!(finish(None).is_err());
     assert!(f.file(A).is_some());
     f.refuse_clear();
@@ -681,7 +733,7 @@ fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
     assert_eq!(
         (
             f.root.custody().unwrap(),
-            f.root.pending().unwrap().is_some()
+            f.custodian.pending().unwrap().is_some()
         ),
         (0, true)
     );
@@ -689,17 +741,22 @@ fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
     assert_eq!(
         (
             f.root.custody().unwrap(),
-            f.root.pending().unwrap().is_some()
+            f.custodian.pending().unwrap().is_some()
         ),
         (1, true)
     );
     finish(None).unwrap();
     assert_eq!(
-        (f.root.custody().unwrap(), f.root.pending().unwrap()),
+        (f.root.custody().unwrap(), f.custodian.pending().unwrap()),
         (2, None)
     );
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     assert!(f.owner_files().is_empty());
+    // The binding and its controls outlive the cleanup.
+    assert_eq!(
+        f.root.binding().unwrap().unwrap().native(),
+        f.custodian.id()
+    );
 }
 impl Fixture {
     fn refuse_clear(&self) {
@@ -713,29 +770,25 @@ fn signing_out_or_resetting_one_identity_leaves_the_others_byte_for_byte() {
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     f.vault.save(B, &ns("p"), PLUGIN, &api(), b"bee").unwrap();
     let b_file = f.file(B).unwrap();
-    let b_key = f.keys.items.lock().unwrap()[&account(B)].clone();
+    let b_key = f.key(B);
     f.keys.calls();
     f.vault.reset(A).unwrap();
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     assert_eq!(
         f.vault.read(A, &ns("p"), PLUGIN, &api()),
         Err(Error::Missing)
     );
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    f.root
-        .complete()
-        .unwrap()
-        .retire_owner(f.keys.as_ref(), A)
-        .unwrap();
-    assert!(!f.keys.has(A));
+    f.done().retire_owner(f.keys.as_ref(), A).unwrap();
+    assert!(!f.has(A));
     assert_eq!(f.owner_files(), [format!("{B}.lock"), format!("{B}.vault")]);
     assert_eq!(f.file(B).unwrap(), b_file);
-    assert_eq!(f.keys.items.lock().unwrap()[&account(B)], b_key);
+    assert_eq!(f.key(B), b_key);
     assert!(!f
         .keys
         .calls()
         .iter()
-        .any(|call| call.ends_with(&account(B)) && !call.starts_with("read")));
+        .any(|call| call.ends_with(&f.account(B)) && !call.starts_with("read")));
 }
 
 #[test]
@@ -744,30 +797,30 @@ fn erasing_everything_finds_keys_by_file_name_and_reports_what_remains() {
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     fs::write(f.root.owner_file(A), b"not json").unwrap();
-    f.keys.refuse(B, StoreError::Denied);
-    let done = f.root.complete().unwrap();
+    f.refuse(B, StoreError::Denied);
+    let done = f.done();
     assert_eq!(
         done.remove_all(f.keys.as_ref()),
         Err(Error::Store(StoreError::Denied))
     );
-    assert!(!f.keys.has(A));
+    assert!(!f.has(A));
     assert_eq!(f.owner_files(), [format!("{B}.lock"), format!("{B}.vault")]);
     // A resumed erase finishes the rest.
     f.refuse_clear();
     done.remove_all(f.keys.as_ref()).unwrap();
     assert!(f.owner_files().is_empty());
-    assert!(!f.keys.has(B));
+    assert!(!f.has(B));
     // A name Buzz doesn't use is left alone; one it uses must be a file.
     fs::write(f.root.owners().join("stray"), b"").unwrap();
     done.remove_all(f.keys.as_ref()).unwrap();
     assert_eq!(f.owner_files(), ["stray"]);
     fs::create_dir(f.root.owner_file(A)).unwrap();
-    f.keys.put(A, &[0; KEY]);
+    f.put(A, &[0; KEY]);
     assert!(matches!(
         done.remove_all(f.keys.as_ref()),
         Err(Error::Invalid(_))
     ));
-    assert!(f.keys.has(A));
+    assert!(f.has(A));
 }
 
 #[test]
@@ -780,12 +833,8 @@ fn unrelated_files_and_another_identitys_invalid_vault_never_block_an_identity()
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     f.vault.reset(A).unwrap();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
-    f.root
-        .complete()
-        .unwrap()
-        .retire_owner(f.keys.as_ref(), A)
-        .unwrap();
-    assert!(!f.keys.has(A) && f.keys.has(c));
+    f.done().retire_owner(f.keys.as_ref(), A).unwrap();
+    assert!(!f.has(A) && f.has(c));
     assert_eq!(fs::read(f.root.owner_file(c)).unwrap(), b"{}");
     // An invalid slot ID is refused before anything changes, so the
     // identity's other credentials stay readable.
@@ -808,7 +857,7 @@ fn unrelated_files_and_another_identitys_invalid_vault_never_block_an_identity()
         .vault
         .save(d, &ns("p"), PLUGIN, &slot("", "https://x.example"), VALUE)
         .is_err());
-    assert!(!f.keys.has(d) && !f.root.owner_lock(d).exists());
+    assert!(!f.has(d) && !f.root.owner_lock(d).exists());
     // A recognized temporary of the identity itself must still be a file.
     fs::create_dir(f.root.owners().join(format!("{A}.vault.abc.tmp"))).unwrap();
     assert!(matches!(f.vault.reset(A), Err(Error::Invalid(_))));
@@ -820,21 +869,17 @@ fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes()
     use std::os::unix::fs::PermissionsExt;
     let f = fixture();
     let elsewhere = tempfile::tempdir().unwrap();
-    fs::create_dir_all(f.root.base.join(".buzz-foundation")).unwrap();
-    std::os::unix::fs::symlink(
-        elsewhere.path(),
-        f.root.base.join(".buzz-foundation/plugin-vaults"),
-    )
-    .unwrap();
+    fs::create_dir_all(f.root.base.join(ROOT)).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), f.root.base.join(ROOT).join("debug")).unwrap();
     assert!(matches!(
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Invalid(_))
     ));
-    // Nor does a missing record or count beneath it read as none.
-    assert!(matches!(f.root.pending(), Err(Error::Invalid(_))));
+    // Nor does a missing binding or count beneath it read as none.
+    assert!(matches!(f.root.binding(), Err(Error::Invalid(_))));
     assert!(matches!(f.root.custody(), Err(Error::Invalid(_))));
     assert_eq!(fs::read_dir(elsewhere.path()).unwrap().count(), 0);
-    fs::remove_file(f.root.base.join(".buzz-foundation/plugin-vaults")).unwrap();
+    fs::remove_file(f.root.base.join(ROOT).join("debug")).unwrap();
     // Created folders are private.
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     let mode = fs::metadata(f.root.owners()).unwrap().permissions().mode();
@@ -842,7 +887,7 @@ fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes()
     let target = elsewhere.path().join("record");
     fs::write(&target, b"kept").unwrap();
     std::os::unix::fs::symlink(&target, f.root.dir.join(CUSTODY)).unwrap();
-    let done = f.root.complete().unwrap();
+    let done = f.done();
     assert!(done.advance_custody().is_err());
     assert_eq!(fs::read(&target).unwrap(), b"kept");
     fs::remove_file(f.root.dir.join(CUSTODY)).unwrap();
@@ -854,44 +899,60 @@ fn a_linked_vault_folder_or_sign_out_record_is_refused_before_anything_changes()
         .permissions()
         .mode();
     assert_eq!(mode & 0o777, 0o600);
+    // A linked binding is no binding Buzz can trust, nor absence.
+    drop(done);
+    let binding = f.root.dir.join(BINDING);
+    fs::rename(&binding, elsewhere.path().join("binding")).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path().join("binding"), &binding).unwrap();
+    assert_eq!(f.root.binding(), Err(Error::Unavailable));
+    assert_eq!(
+        f.vault.read(A, &ns("p"), PLUGIN, &api()).map(drop),
+        Err(Error::Unavailable)
+    );
 }
 
-/// The OS user may keep `.buzz-foundation` elsewhere through a link; the
+/// The OS user may keep `.buzz-plugin-vaults` elsewhere through a link; the
 /// folders Buzz makes inside it still can't be links.
 #[cfg(unix)]
 #[test]
-fn a_linked_buzz_foundation_folder_is_trusted_and_nothing_below_it() {
+fn a_linked_vaults_folder_is_trusted_and_nothing_below_it() {
     use std::os::unix::fs::symlink;
     let home = tempfile::tempdir().unwrap();
     let chosen = tempfile::tempdir().unwrap();
     fs::write(chosen.path().join("unrelated"), b"kept").unwrap();
-    let top = home.path().join(".buzz-foundation");
+    let top = home.path().join(ROOT);
     symlink(chosen.path(), &top).unwrap();
-    let root = Root::at(home.path().to_owned(), Build::Debug);
+    let root = Domain::at(home.path().to_owned(), Build::Debug)
+        .home(&home.path().join("plugins"))
+        .unwrap();
+    let custodian = native(home.path(), "data");
     let keys = Arc::new(FakeKeys::default());
-    let vault = Vault::open(root.clone(), keys.clone()).unwrap();
+    let vault = Vault::open(root.clone(), custodian, keys.clone(), 0);
+    let account = account(root.home(), A);
     // Registration reaches disk before any key, through the link too.
     inject(Point::Register);
     assert!(matches!(
         vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Io(_))
     ));
-    assert!(!keys.has(A));
+    assert!(!keys.has(&account));
     vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
     assert_eq!(&vault.read(A, &ns("p"), PLUGIN, &api()).unwrap()[..], VALUE);
-    assert!(chosen.path().join("plugin-vaults/debug/owners").is_dir());
-    assert_eq!(root.pending().unwrap(), None);
-    let done = root.complete().unwrap();
-    done.retire_owner(keys.as_ref(), A).unwrap();
-    drop(done);
-    assert!(!keys.has(A));
+    let build = chosen.path().join("debug");
+    assert!(build.join(root.home()).join("owners").is_dir());
+    assert!(root.binding().unwrap().is_some());
+    root.complete()
+        .unwrap()
+        .unwrap()
+        .retire_owner(keys.as_ref(), A)
+        .unwrap();
+    assert!(!keys.has(&account));
     assert_eq!(fs::read(chosen.path().join("unrelated")).unwrap(), b"kept");
-    // A linked build folder is refused, even with no record beneath it.
-    let build = chosen.path().join("plugin-vaults/debug");
+    // A linked build folder is refused, even with nothing recorded beneath it.
     fs::rename(&build, chosen.path().join("moved")).unwrap();
     symlink(chosen.path().join("moved"), &build).unwrap();
     keys.calls();
-    assert!(matches!(root.pending(), Err(Error::Invalid(_))));
+    assert!(matches!(root.binding(), Err(Error::Invalid(_))));
     assert!(matches!(root.custody(), Err(Error::Invalid(_))));
     assert!(matches!(
         vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
@@ -901,7 +962,7 @@ fn a_linked_buzz_foundation_folder_is_trusted_and_nothing_below_it() {
     assert!(keys.calls().is_empty());
     fs::remove_file(&build).unwrap();
     fs::rename(chosen.path().join("moved"), &build).unwrap();
-    assert_eq!(root.pending().unwrap(), None);
+    assert!(root.binding().unwrap().is_some());
     // The folder it names must be private too: a link reaches it, so nothing
     // checks the route there (see `Root::checked`).
     {
@@ -910,22 +971,22 @@ fn a_linked_buzz_foundation_folder_is_trusted_and_nothing_below_it() {
             fs::set_permissions(chosen.path(), fs::Permissions::from_mode(mode)).unwrap();
         };
         mode(0o777);
-        assert_eq!(root.pending().unwrap(), Some(None));
-        assert!(matches!(root.hold(), Err(Error::Unreadable)));
+        assert_eq!(root.binding(), Err(Error::Unreadable));
+        assert!(matches!(root.fence(), Err(Error::Unreadable)));
         assert_eq!(
             vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
             Err(Error::Unreadable)
         );
         assert!(keys.calls().is_empty());
         mode(0o700);
-        assert_eq!(root.pending().unwrap(), None);
+        assert!(root.binding().unwrap().is_some());
     }
     // A link to a file or to nothing is no folder.
     for target in [chosen.path().join("unrelated"), home.path().join("absent")] {
         fs::remove_file(&top).unwrap();
         symlink(&target, &top).unwrap();
-        assert!(matches!(root.pending(), Err(Error::Invalid(_))));
-        assert!(matches!(root.hold().err(), Some(Error::Invalid(_))));
+        assert!(matches!(root.binding(), Err(Error::Invalid(_))));
+        assert!(matches!(root.fence().err(), Some(Error::Invalid(_))));
     }
     assert_eq!(fs::read(chosen.path().join("unrelated")).unwrap(), b"kept");
 }
@@ -940,17 +1001,20 @@ fn erasing_never_follows_a_linked_owners_folder() {
     for name in [format!("{A}.lock"), format!("{A}.vault")] {
         fs::write(target.join(name), b"kept").unwrap();
     }
-    fs::create_dir_all(f.root.dir.clone()).unwrap();
+    f.vault.save(B, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    f.done().retire_owner(f.keys.as_ref(), B).unwrap();
+    fs::remove_dir(f.root.owners()).unwrap();
     std::os::unix::fs::symlink(&target, f.root.owners()).unwrap();
-    f.keys.put(A, &[0; KEY]);
-    let done = f.root.complete().unwrap();
+    f.put(A, &[0; KEY]);
+    f.keys.calls();
+    let done = f.done();
     for result in [
         done.retire_owner(f.keys.as_ref(), A),
         done.remove_all(f.keys.as_ref()),
     ] {
         assert!(matches!(result, Err(Error::Invalid(_))));
     }
-    assert!(f.keys.calls().is_empty() && f.keys.has(A));
+    assert!(f.keys.calls().is_empty() && f.has(A));
     assert_eq!(
         fs::read(target.join(format!("{A}.vault"))).unwrap(),
         b"kept"
@@ -977,7 +1041,7 @@ fn management_purges_every_identity_without_reading_keys() {
             .unwrap();
     }
     // B's key is locked, and one of its unrelated rows fails authentication.
-    f.keys.refuse(B, StoreError::Denied);
+    f.refuse(B, StoreError::Denied);
     f.edit(B, |json| {
         let entries = json["entries"].as_array_mut().unwrap();
         let row = entries
@@ -1069,9 +1133,9 @@ fn management_purges_every_identity_without_reading_keys() {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
     }
     // Only Reset clears it, deleting its old key before a new save.
-    f.keys.put(B, &[0; KEY]);
+    f.put(B, &[0; KEY]);
     f.vault.reset(B).unwrap();
-    assert!(!f.keys.has(B) && f.file(B).is_none());
+    assert!(!f.has(B) && f.file(B).is_none());
     f.vault.save(B, &ns("q"), PLUGIN, &api(), VALUE).unwrap();
     let manage = f.root.manage().unwrap();
     manage.purge(&ns("q"), None, &[]).unwrap();
@@ -1100,4 +1164,236 @@ fn profile_namespaces_are_stable_and_distinct() {
     assert_ne!(namespace(&home, "other").unwrap(), before);
     assert_ne!(namespace(dir.path(), "default").unwrap(), before);
     assert!(namespace(&home, "Bad Profile").is_err());
+}
+
+#[test]
+fn a_home_nobody_saved_in_creates_nothing() {
+    let f = fixture();
+    f.keys.calls();
+    assert_eq!(
+        f.vault.read(A, &ns("p"), PLUGIN, &api()),
+        Err(Error::Missing)
+    );
+    f.vault.clear(A, &ns("p"), PLUGIN, "api").unwrap();
+    f.vault.reset(A).unwrap();
+    assert_eq!(f.root.custody().unwrap(), 0);
+    assert_eq!(f.root.binding().unwrap(), None);
+    assert!(f.root.fence().unwrap().is_none());
+    assert!(f.root.complete().unwrap().is_none());
+    let manage = f.root.manage().unwrap();
+    manage.admit().unwrap();
+    manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
+    drop(manage);
+    assert!(!f.root.base.exists());
+    assert!(f.keys.calls().is_empty());
+}
+
+#[test]
+fn the_first_save_binds_its_home_before_any_key_and_only_once() {
+    let f = fixture();
+    let other = native(f.dir.path(), "elsewhere");
+    // A first save that stops before its binding leaves only controls, so
+    // the same location can retry, and another can still be first.
+    inject(Point::Bind);
+    assert!(matches!(
+        f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Io(_))
+    ));
+    assert_eq!(f.root.binding().unwrap(), None);
+    assert!(f.keys.calls().is_empty());
+    assert!(f.root.control_only().unwrap());
+    trace();
+    inject(Point::Register);
+    assert!(f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).is_err());
+    let order = trace();
+    assert_eq!(
+        order.iter().filter(|p| *p == "Bind").count(),
+        1,
+        "{order:?}"
+    );
+    assert!(!order.iter().any(|p| p.starts_with("add")), "{order:?}");
+    // Bound even though that save failed: another location's saves, reads
+    // and resets are refused before any key operation.
+    let binding = f.root.binding().unwrap().unwrap();
+    assert_eq!(binding.native(), f.custodian.id());
+    let foreign = f.at(&other);
+    f.keys.calls();
+    assert_eq!(
+        foreign.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Foreign)
+    );
+    assert_eq!(
+        foreign.read(A, &ns("p"), PLUGIN, &api()),
+        Err(Error::Foreign)
+    );
+    assert_eq!(
+        foreign.clear(A, &ns("p"), PLUGIN, "api"),
+        Err(Error::Foreign)
+    );
+    assert_eq!(foreign.reset(A), Err(Error::Foreign));
+    assert!(f.keys.calls().is_empty());
+    // The same location retries; its binding is never rewritten.
+    let bytes = fs::read(f.root.dir.join(BINDING)).unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert_eq!(fs::read(f.root.dir.join(BINDING)).unwrap(), bytes);
+    assert!(!trace().iter().any(|p| p == "Bind"));
+    // A binding is published only where none is: a losing first save keeps
+    // the winner's.
+    assert!(!publish_new(&f.root.dir, BINDING, ".native-owner.", b"{}").unwrap());
+    assert_eq!(fs::read(f.root.dir.join(BINDING)).unwrap(), bytes);
+    assert!(f.root.control_only().is_ok_and(|only| !only));
+}
+
+#[test]
+fn an_unbound_folder_with_history_is_never_adopted() {
+    let f = fixture();
+    fs::create_dir_all(f.root.dir.join("owners")).unwrap();
+    f.keys.calls();
+    for result in [
+        f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+        f.vault.read(A, &ns("p"), PLUGIN, &api()).map(drop),
+        f.vault.reset(A),
+    ] {
+        assert_eq!(result, Err(Error::Unavailable));
+    }
+    assert!(matches!(f.root.manage(), Err(Error::Unavailable)));
+    assert!(f.keys.calls().is_empty());
+    assert_eq!(f.root.binding().unwrap(), None);
+    // A binding that doesn't describe this home is untrusted, not foreign.
+    fs::remove_dir(f.root.dir.join("owners")).unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    let path = f.root.dir.join(BINDING);
+    let good = fs::read_to_string(&path).unwrap();
+    for bad in [
+        good.replace(f.root.home(), &ns("other")),
+        good.replace(f.custodian.id(), &ns("other")),
+        good.replace(r#""version":1"#, r#""version":2"#),
+        "{".into(),
+    ] {
+        fs::write(&path, &bad).unwrap();
+        assert_eq!(f.root.binding(), Err(Error::Unavailable));
+        assert_eq!(
+            f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
+            Err(Error::Unavailable)
+        );
+    }
+}
+
+#[test]
+fn each_home_has_its_own_keys_and_ciphertext() {
+    let f = fixture();
+    let second = Domain::at(f.root.base.clone(), Build::Debug)
+        .home(&f.dir.path().join("second"))
+        .unwrap();
+    assert_ne!(second.home(), f.root.home());
+    let vault = Vault::open(second.clone(), f.custodian.clone(), f.keys.clone(), 0);
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    vault.save(A, &ns("p"), PLUGIN, &api(), b"second").unwrap();
+    let second_key = f.keys.item(&account(second.home(), A));
+    assert_ne!(f.key(A), second_key);
+    // Resetting or signing out one home leaves the other's key and file.
+    let second_file = fs::read(second.owner_file(A)).unwrap();
+    f.vault.reset(A).unwrap();
+    f.done().remove_all(f.keys.as_ref()).unwrap();
+    assert_eq!(f.keys.item(&account(second.home(), A)), second_key);
+    assert_eq!(fs::read(second.owner_file(A)).unwrap(), second_file);
+    assert_eq!(
+        &vault.read(A, &ns("p"), PLUGIN, &api()).unwrap()[..],
+        b"second"
+    );
+    // Ciphertext moved between homes doesn't open, even under the same key.
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    fs::copy(second.owner_file(A), f.root.owner_file(A)).unwrap();
+    f.put(A, &second_key);
+    assert_eq!(
+        f.vault.read(A, &ns("p"), PLUGIN, &api()),
+        Err(Error::Unreadable)
+    );
+    // Nor does a home's retired ciphertext open under its next key.
+    let retired = fs::read(second.owner_file(A)).unwrap();
+    vault.reset(A).unwrap();
+    vault.save(A, &ns("p"), PLUGIN, &api(), b"new").unwrap();
+    fs::write(second.owner_file(A), retired).unwrap();
+    assert_eq!(
+        vault.read(A, &ns("p"), PLUGIN, &api()),
+        Err(Error::Unreadable)
+    );
+}
+
+#[test]
+fn erasing_keeps_the_binding_so_only_its_location_saves_again() {
+    let f = fixture();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    f.custodian.commit(&intent(Some(f.root.home()))).unwrap();
+    {
+        let done = f.done();
+        done.remove_all(f.keys.as_ref()).unwrap();
+        done.advance_custody().unwrap();
+    }
+    f.custodian.retire().unwrap();
+    assert!(f.owner_files().is_empty());
+    assert_eq!(
+        f.root.binding().unwrap().unwrap().native(),
+        f.custodian.id()
+    );
+    // A new save after the record retired is not erased by it.
+    let next = f.reopen();
+    next.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert_eq!(f.custodian.pending().unwrap(), None);
+    assert_eq!(&next.read(A, &ns("p"), PLUGIN, &api()).unwrap()[..], VALUE);
+    let other = native(f.dir.path(), "elsewhere");
+    let foreign = f.at(&other);
+    assert_eq!(foreign.reset(A), Err(Error::Foreign));
+    assert_eq!(
+        foreign.save(B, &ns("p"), PLUGIN, &api(), VALUE),
+        Err(Error::Foreign)
+    );
+    assert!(f.has(A));
+}
+
+#[test]
+fn management_follows_the_binding_to_its_sign_out_record() {
+    let f = fixture();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    f.custodian.commit(&intent(Some(f.root.home()))).unwrap();
+    f.keys.calls();
+    // Removing rows still works; adding authority waits for the sign-out.
+    let manage = f.root.manage().unwrap();
+    assert_eq!(manage.admit(), Err(Error::SigningOut));
+    manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
+    drop(manage);
+    assert!(f.keys.calls().is_empty());
+    // An untrusted record there is pending too.
+    fs::write(f.custodian.slot(), b"{").unwrap();
+    assert_eq!(f.root.manage().unwrap().admit(), Err(Error::SigningOut));
+    f.custodian.retire().unwrap();
+    f.root.manage().unwrap().admit().unwrap();
+    // A second home bound to another location isn't fenced by this one's.
+    let second = Domain::at(f.root.base.clone(), Build::Debug)
+        .home(&f.dir.path().join("second"))
+        .unwrap();
+    let other = native(f.dir.path(), "elsewhere");
+    Vault::open(second.clone(), other, f.keys.clone(), 0)
+        .save(A, &ns("p"), PLUGIN, &api(), VALUE)
+        .unwrap();
+    f.custodian.commit(&intent(Some(f.root.home()))).unwrap();
+    second.manage().unwrap().admit().unwrap();
+}
+
+#[test]
+fn a_management_action_that_began_before_the_first_save_retries() {
+    let f = fixture();
+    let manage = f.root.manage().unwrap();
+    f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();
+    assert_eq!(manage.purge(&ns("p"), Some(PLUGIN), &[]), Err(Error::Busy));
+    drop(manage);
+    f.root
+        .manage()
+        .unwrap()
+        .purge(&ns("p"), Some(PLUGIN), &[])
+        .unwrap();
+    assert_eq!(
+        f.vault.read(A, &ns("p"), PLUGIN, &api()),
+        Err(Error::Missing)
+    );
 }

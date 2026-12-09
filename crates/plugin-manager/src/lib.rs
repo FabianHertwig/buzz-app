@@ -1440,27 +1440,25 @@ impl Credentials<'_> {
 }
 /// The OS account's folder for this build, whatever the plugin home.
 #[cfg(not(any(test, feature = "test-support")))]
-fn vault_root(_home: &Path) -> secret_vault::Result<secret_vault::Root> {
-    secret_vault::Root::os(secret_vault::Build::current())
+fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
+    secret_vault::Domain::os(secret_vault::Build::current())?.home(home)
 }
 /// Unit tests never touch the OS account's folder.
 #[cfg(test)]
 fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
-    Ok(secret_vault::Root::at(
-        home.join("test-os-home"),
-        secret_vault::Build::Debug,
-    ))
+    secret_vault::Domain::at(home.join("test-os-home"), secret_vault::Build::Debug).home(home)
 }
 /// Test builds of the library, CLI and fixtures never touch the OS account's
 /// folder either: only one named by [`TEST_VAULT_HOME`], else none at all, so
 /// anything that must purge saved credentials refuses.
 #[cfg(all(feature = "test-support", not(test)))]
-fn vault_root(_home: &Path) -> secret_vault::Result<secret_vault::Root> {
+fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
     std::env::var_os(TEST_VAULT_HOME)
         .map(PathBuf::from)
-        .filter(|home| home.is_absolute())
-        .map(|home| secret_vault::Root::at(home, secret_vault::Build::Debug))
-        .ok_or(secret_vault::Error::Unavailable)
+        .filter(|base| base.is_absolute())
+        .map(|base| secret_vault::Domain::at(base, secret_vault::Build::Debug))
+        .ok_or(secret_vault::Error::Unavailable)?
+        .home(home)
 }
 /// Where a `test-support` build keeps saved plugin credentials, standing in
 /// for the OS account's home.
@@ -1472,6 +1470,11 @@ fn slot_policies(manifest: &Manifest) -> Vec<(String, String)> {
         .host
         .as_ref()
         .map_or_else(Vec::new, |host| secret_vault::policies(&host.secrets))
+}
+/// The plugin home [`Manager::from_env`] opens given `home`: `BUZZODZ_HOME`
+/// when set, so the native app finds the same one.
+pub fn env_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    std::env::var_os("BUZZODZ_HOME").map(PathBuf::from).or(home)
 }
 impl Manager {
     /// Host control-plane location that protected workers must not modify.
@@ -1494,15 +1497,16 @@ impl Manager {
         home: PathBuf,
         profile: &str,
         safe_mode: bool,
-        vault: secret_vault::Root,
+        vault: secret_vault::Domain,
     ) -> Result<Self> {
-        Self::open_with(home, profile, safe_mode, Ok(vault))
+        let vault = vault.home(&home);
+        Self::open_with(home, profile, safe_mode, vault)
     }
     /// A manager for tests of other crates, its saved plugin credentials under `home`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_test(home: impl Into<PathBuf>, profile: &str) -> Result<Self> {
         let home = home.into();
-        let vault = secret_vault::Root::at(home.join("test-os-home"), secret_vault::Build::Debug);
+        let vault = secret_vault::Domain::at(home.join("test-os-home"), secret_vault::Build::Debug);
         Self::open_in(home, profile, false, vault)
     }
     fn open_with(
@@ -1544,7 +1548,7 @@ impl Manager {
     /// Opens the environment's plugin home, else `home`: the desktop passes its own app data folder.
     pub fn from_env(home: Option<PathBuf>) -> Result<Self> {
         Self::open(
-            std::env::var_os("BUZZODZ_HOME").map(PathBuf::from).or(home),
+            env_home(home),
             &std::env::var("BUZZODZ_PROFILE").unwrap_or_else(|_| "default".into()),
             std::env::var("BUZZODZ_SAFE_MODE").as_deref() == Ok("1"),
         )
@@ -1649,6 +1653,31 @@ impl Manager {
         let manage = vault.manage().map_err(String::from)?;
         let namespace = secret_vault::namespace(&self.home, &self.profile).map_err(String::from)?;
         Ok(Credentials { manage, namespace })
+    }
+    /// [`Self::credentials`] for an action that gives a plugin more authority:
+    /// refused while this home's native location is signing out.
+    fn credentials_granting(&self) -> Result<Credentials<'_>> {
+        let credentials = self.credentials()?;
+        credentials.manage.admit().map_err(String::from)?;
+        Ok(credentials)
+    }
+    /// [`Self::credentials`] for disabling or removing, which go ahead when
+    /// the vault, its binding or its native location can't be checked,
+    /// reporting it (the inner error); contention still refuses.
+    fn credentials_revoking(&self) -> Result<std::result::Result<Credentials<'_>, String>> {
+        let unavailable =
+            |error: &secret_vault::Error| format!("Couldn't check saved credentials: {error}");
+        let vault = match &self.vault {
+            Ok(vault) => vault,
+            Err(error) => return Ok(Err(unavailable(error))),
+        };
+        let manage = match vault.manage() {
+            Ok(manage) => manage,
+            Err(error @ secret_vault::Error::Busy) => return Err(error.into()),
+            Err(error) => return Ok(Err(unavailable(&error))),
+        };
+        let namespace = secret_vault::namespace(&self.home, &self.profile).map_err(String::from)?;
+        Ok(Ok(Credentials { manage, namespace }))
     }
     /// The saved identity's publisher, read now if trusting `publisher` needs
     /// it, before any lock is taken. Checks under the commit locks use the
@@ -1985,7 +2014,7 @@ impl Manager {
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         let revision = hash(bytes);
         // Every check passes under the locks before any saved credential goes.
-        let credentials = self.credentials()?;
+        let credentials = self.credentials_granting()?;
         let _lock = self.lock()?;
         let mut registry = self.read()?;
         let Some(enable) = check(&registry)? else {
@@ -2073,8 +2102,8 @@ impl Manager {
         let credentials = match action {
             // Where saved credentials can't be found, disabling and removing
             // still go ahead, reporting it; activation can't.
-            "disable" | "remove" if self.vault.is_err() => Err(self.credentials().err()),
-            "enable" | "disable" | "remove" | "rollback" => Ok(Some(self.credentials()?)),
+            "disable" | "remove" => self.credentials_revoking()?.map(Some).map_err(Some),
+            "enable" | "rollback" => Ok(Some(self.credentials_granting()?)),
             _ => Ok(None),
         };
         // Disabling and removing go ahead even if this fails: every later
@@ -2258,7 +2287,7 @@ impl Manager {
         }
         let revision = hash(&release.bytes);
         before_commit();
-        let credentials = self.credentials()?;
+        let credentials = self.credentials_granting()?;
         {
             // Every check passes under the locks before any saved credential goes.
             let _lock = self.lock()?;
@@ -2379,7 +2408,7 @@ impl Manager {
         {
             // Recovered plugins start over without any saved credential; none
             // can be saved again until the defaults are committed.
-            let credentials = self.credentials()?;
+            let credentials = self.credentials_granting()?;
             let _lock = self.lock()?;
             let path = self.root.join("registry.json");
             if path.exists() {
@@ -2667,6 +2696,20 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
+    /// A credential vault for `manager`'s home, at a native location in it,
+    /// with fake keys and the baseline read now.
+    fn test_vault(manager: &Manager) -> secret_vault::Vault {
+        let root = manager.vault.clone().unwrap();
+        let custodian =
+            secret_vault::Custodian::new(&manager.home, "buzz-test", root.build()).unwrap();
+        let custody = root.custody().unwrap();
+        secret_vault::Vault::open(
+            root,
+            custodian,
+            Arc::new(secret_vault::tests::FakeKeys::default()),
+            custody,
+        )
+    }
     fn sign_source(directory: &Path) {
         super::sign_release(directory, &"01".repeat(32)).unwrap();
     }
@@ -3885,7 +3928,7 @@ mod tests {
 
     #[test]
     fn saved_credentials_never_outlive_the_policy_or_plugin_they_were_saved_for() {
-        use secret_vault::{Error, Vault};
+        use secret_vault::Error;
         let temp = tempfile::tempdir().unwrap();
         let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
         let source = temp.path().join("build");
@@ -3904,12 +3947,7 @@ mod tests {
             let manifest: Manifest = serde_json::from_value(manifest).unwrap();
             manifest.host.unwrap().secrets.remove(0)
         };
-        let root = manager.vault.clone().unwrap();
-        let vault = Vault::open(
-            root.clone(),
-            Arc::new(secret_vault::tests::FakeKeys::default()),
-        )
-        .unwrap();
+        let vault = test_vault(&manager);
         let namespace = secret_vault::namespace(&manager.home, &manager.profile).unwrap();
         let owner = "a".repeat(64);
         let save = |slot| {
@@ -3984,7 +4022,7 @@ mod tests {
         // Another identity's invalid vault stays as it is, unusable, and
         // doesn't block activation.
         release("https://one.example", "API key");
-        let other = root_owner_file(temp.path(), &"b".repeat(64));
+        let other = root_owner_file(&manager, &"b".repeat(64));
         fs::create_dir_all(other.parent().unwrap()).unwrap();
         fs::write(&other, "{}").unwrap();
         manager.change("enable", "example.page").unwrap();
@@ -4041,6 +4079,16 @@ mod tests {
         );
         assert!(read(&one).is_ok());
         assert_eq!(current(), (revision, previous));
+        // While the home's native location signs out, nothing gains authority,
+        // but turning a plugin off still removes its rows.
+        let cleanup = secret_vault::Cleanup::new(&serde_json::json!({})).unwrap();
+        let intent = secret_vault::Intent::new(false, false, None, "app".into(), None, cleanup);
+        assert!(vault.custodian().commit(&intent).unwrap());
+        let refused = manager.change("enable", "example.page").err().unwrap();
+        assert!(refused.contains("signing out"), "{refused}");
+        manager.change("disable", "example.page").unwrap();
+        vault.custodian().retire().unwrap();
+        assert!(matches!(read(&one), Err(Error::Missing)));
     }
 
     #[test]
@@ -4071,9 +4119,9 @@ mod tests {
         let refused = manager.trust().check(Some(publisher), &own).unwrap_err();
         assert!(refused.contains("Plugin trust changed"), "{refused}");
     }
-    fn root_owner_file(home: &Path, owner: &str) -> PathBuf {
-        home.join("test-os-home/.buzz-foundation/plugin-vaults/debug/owners")
-            .join(format!("{owner}.vault"))
+    fn root_owner_file(manager: &Manager, owner: &str) -> PathBuf {
+        let root = manager.vault.as_ref().unwrap();
+        root.folder().join("owners").join(format!("{owner}.vault"))
     }
 
     #[test]
@@ -4527,7 +4575,7 @@ mod tests {
 
     #[test]
     fn a_rollback_to_a_version_that_needs_a_newer_buzz_is_refused() {
-        use secret_vault::{Error, Vault};
+        use secret_vault::Error;
         let temp = tempfile::tempdir().unwrap();
         let open = |version: &str| {
             Manager::open(Some(temp.path().into()), "test", false)
@@ -4569,11 +4617,7 @@ mod tests {
             Some("1.0.0")
         );
         newer.change("enable", "example.page").unwrap();
-        let vault = Vault::open(
-            newer.vault.clone().unwrap(),
-            Arc::new(secret_vault::tests::FakeKeys::default()),
-        )
-        .unwrap();
+        let vault = test_vault(&newer);
         let namespace = secret_vault::namespace(&newer.home, &newer.profile).unwrap();
         let owner = "a".repeat(64);
         vault

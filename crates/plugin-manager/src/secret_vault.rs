@@ -1,25 +1,47 @@
-//! Saved plugin credentials: one vault file and one OS key per signed-in
-//! identity and build, kept under the OS account's home, outside every profile,
-//! app data folder and plugin home, so all of them share one lifetime.
+//! Saved plugin credentials: one vault file and one OS key per plugin home,
+//! build and signed-in identity, kept in a private folder under the OS
+//! account's home, `.buzz-plugin-vaults/<build>/<home ID>`, outside every
+//! profile, app data folder and plugin home. The home ID is a hash of the
+//! plugin home's canonical path, so copies of Buzz using one plugin home share
+//! its credentials, and copies using another never see or delete them.
+//!
+//! Nothing here is created until a first attempted save. Startup, status,
+//! reads, Clear, Reset, management and sign-out only look: a home whose
+//! folder is entirely absent has nothing saved. A folder that is there but
+//! unsafe, unreadable or partly written is never mistaken for absence.
+//!
+//! The first save also binds the home, permanently, to the native data
+//! location that saved it (its data folder, human key service and build):
+//! `native-owner.json` is written once, never replaced, before any owner is
+//! registered or key added. Only native apps using that location can save,
+//! read, clear or reset here; any other copy, and the `buzzodz` CLI, can still
+//! manage plugins, removing rows without keys. Neither Reset nor an erase
+//! removes the binding, so a home whose native location moved or was lost
+//! can't use saved credentials again.
+//!
+//! A sign-out is recorded beside the native app's own data, one record per
+//! native location, never here (see [`Custodian`]). Management follows the
+//! binding to that record.
 //!
 //! An owner file keeps its routing metadata readable and encrypts only values.
 //! Each value is sealed with XChaCha20-Poly1305 under that owner's key, bound to
-//! the owner, vault, profile namespace, plugin, slot and policy. So management
-//! can remove an inactive identity's rows without its key, and a moved or
-//! edited row fails authentication when it is read. Readable metadata is
-//! checked for shape only: it is authenticated only by decrypting its row. The
-//! file's key check catches a different, well-formed key before any write. No
-//! whole-file MAC, rollback detection or metadata confidentiality is claimed.
+//! the home, owner, vault, profile namespace, plugin, slot and policy. So
+//! management can remove an inactive identity's rows without its key, and a
+//! moved or edited row fails authentication when it is read. Readable metadata
+//! is checked for shape only: it is authenticated only by decrypting its row.
+//! The file's key check catches a different, well-formed key before any write.
+//! No whole-file MAC, rollback detection or metadata confidentiality is claimed.
 //!
 //! Locks, always taken in this order and never waited for: `native.lock`
-//! (shared by every cooperating process while it can use custody, exclusive to
-//! commit or finish a sign-out), `catalog.lock` (shared by credential
-//! operations, exclusive to plugin management and sign-out completion), then an
-//! owner's lock. Plugin management takes the plugin registry's lock between
-//! the catalog and owner locks: while it holds the catalog alone, no
-//! credential operation holds an owner's lock. Contention is [`Error::Busy`].
-//! Because credential operations hold the catalog shared, any management
-//! action can be Busy, even for an unrelated plugin or identity.
+//! (shared by each credential operation and management action while it runs,
+//! exclusive to bind the home, sign out or finish a sign-out), `catalog.lock`
+//! (shared by credential operations, exclusive to plugin management and
+//! sign-out completion), then an owner's lock. Plugin management takes the
+//! plugin registry's lock between the catalog and owner locks: while it holds
+//! the catalog alone, no credential operation holds an owner's lock.
+//! Contention is [`Error::Busy`]. Because credential operations hold the
+//! catalog shared, any management action can be Busy, even for an unrelated
+//! plugin or identity.
 //!
 //! Reads never create a key. A saved row whose key is missing, denied, wrong or
 //! malformed is [`Error::Unreadable`], never absent; only an explicit Reset
@@ -29,12 +51,12 @@
 //! Durability: Unix syncs files and folders (`F_FULLFSYNC` on macOS), so
 //! names survive a crash or power loss. Windows flushes file contents and
 //! replaces files atomically within a folder, but can't flush folder entries:
-//! after an OS crash or power loss, a newly registered owner, a sign-out
-//! intent, the finished-sign-out count, a published vault or a removal may
-//! not have reached disk. Restarts and ordinary failures see what the disk
-//! kept, so a key whose owner's lock file was lost can outlive an erase. A
-//! failure after a vault file is renamed into place is [`Error::Uncertain`],
-//! never retried automatically.
+//! after an OS crash or power loss, a new binding, a newly registered owner,
+//! a sign-out record, the finished-sign-out count, a published vault or a
+//! removal may not have reached disk. Restarts and ordinary failures see what
+//! the disk kept, so a key whose owner's lock file was lost can outlive an
+//! erase. A failure after a vault file is renamed into place is
+//! [`Error::Uncertain`], never retried automatically.
 use crate::secret_slots::SecretSlot;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzz_credential_store::Error as StoreError;
@@ -67,7 +89,13 @@ const KEY: usize = 32;
 const KEY_CHECK: &[u8] = b"buzz.plugin-vault.key-check.v1";
 const ENTRY: &[u8] = b"buzz.plugin-vault.entry.v1";
 const NAMESPACE: &[u8] = b"buzz.plugin-vault.namespace.v1";
-const INTENT: &str = "sign-out.json";
+const HOME: &[u8] = b"buzz.plugin-vault.home.v1";
+const NATIVE: &[u8] = b"buzz.plugin-vault.native.v1";
+/// The home's permanent native location, written once by its first save.
+const BINDING: &str = "native-owner.json";
+const BINDING_VERSION: u32 = 1;
+const MAX_BINDING: u64 = 16 * 1024;
+const ROOT: &str = ".buzz-plugin-vaults";
 /// How long management waits for credential work, which is short unless an
 /// OS prompt is open, before reporting Busy.
 const MANAGE_WAIT: std::time::Duration = if cfg!(test) {
@@ -106,9 +134,10 @@ impl Build {
     }
 }
 
-/// The OS key store account of `viewer`'s key.
-pub fn account(viewer: &str) -> String {
-    format!("vault-kek-v1.{viewer}")
+/// The OS key store account of `viewer`'s key for the plugin home `home`
+/// (its home ID), so each home's keys are deleted only with that home.
+pub fn account(home: &str, viewer: &str) -> String {
+    format!("vault-kek-v1.{home}.{viewer}")
 }
 
 /// Sanitized outcomes; none carries a credential.
@@ -138,6 +167,9 @@ pub enum Error {
     Uncertain,
     /// The vault's folder can't be found or made durable here.
     Unavailable,
+    /// The plugin home's saved credentials belong to Buzz data kept
+    /// somewhere else; they can't be used, cleared or reset here.
+    Foreign,
     Io(String),
 }
 impl std::fmt::Display for Error {
@@ -162,6 +194,9 @@ impl std::fmt::Display for Error {
             Self::Unavailable => {
                 f.write_str("Saved plugin credentials are unavailable on this device")
             }
+            Self::Foreign => f.write_str(
+                "Saved plugin credentials in this plugin folder belong to Buzz data kept elsewhere",
+            ),
             Self::Io(error) => write!(f, "Saved plugin credentials: {error}"),
         }
     }
@@ -199,11 +234,27 @@ impl Keys for OsKeys {
 }
 
 /// The profile namespace: a hash of the plugin home and profile name, so
-/// profiles keep separate credentials in one owner's vault. A home not created
-/// yet resolves through its deepest existing folder, as it will once created.
+/// profiles keep separate credentials in one owner's vault.
 pub fn namespace(home: &Path, profile: &str) -> Result<String> {
     crate::valid_id(profile).map_err(|_| Error::Invalid("profile"))?;
-    let mut existing = home.to_path_buf();
+    let path = canonical(home)?;
+    Ok(hex(&digest(&[
+        NAMESPACE,
+        path.as_bytes(),
+        profile.as_bytes(),
+    ])))
+}
+
+/// The plugin home's ID: a hash of its canonical path, naming its folder and
+/// keys.
+pub fn home_id(home: &Path) -> Result<String> {
+    Ok(hex(&digest(&[HOME, canonical(home)?.as_bytes()])))
+}
+
+/// `path` with every link resolved. A folder not created yet resolves through
+/// its deepest existing one, as it will once created.
+fn canonical(path: &Path) -> Result<String> {
+    let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     let canonical = loop {
         match existing.canonicalize() {
@@ -216,26 +267,22 @@ pub fn namespace(home: &Path, profile: &str) -> Result<String> {
             Err(error) => return Err(io(error)),
         }
     };
-    let path = rest
-        .iter()
+    rest.iter()
         .rev()
-        .fold(canonical, |path, name| path.join(name));
-    let path = path.to_str().ok_or(Error::Unavailable)?;
-    Ok(hex(&digest(&[
-        NAMESPACE,
-        path.as_bytes(),
-        profile.as_bytes(),
-    ])))
+        .fold(canonical, |path, name| path.join(name))
+        .into_os_string()
+        .into_string()
+        .map_err(|_| Error::Unavailable)
 }
 
-/// One build's vault folder.
+/// Where one build keeps every plugin home's saved credentials, under the OS
+/// account's home.
 #[derive(Clone, Debug)]
-pub struct Root {
+pub struct Domain {
     base: PathBuf,
-    dir: PathBuf,
     build: Build,
 }
-impl Root {
+impl Domain {
     /// The build's folder under the OS account's home.
     pub fn os(build: Build) -> Result<Self> {
         let home = buzz_credential_store::os_account_home().map_err(|_| Error::Unavailable)?;
@@ -243,21 +290,55 @@ impl Root {
     }
     /// The build's folder under `home` instead; for tests.
     pub fn at(home: PathBuf, build: Build) -> Self {
-        let dir = home
-            .join(".buzz-foundation")
-            .join("plugin-vaults")
-            .join(build.name());
-        Self {
-            base: home,
-            dir,
-            build,
-        }
+        Self { base: home, build }
     }
+    pub fn build(&self) -> Build {
+        self.build
+    }
+    /// The folder holding every build's plugin homes.
+    pub fn folder(&self) -> PathBuf {
+        self.base.join(ROOT)
+    }
+    /// The folder of the plugin home `home`; nothing is created.
+    pub fn home(&self, home: &Path) -> Result<Root> {
+        self.recorded(&home_id(home)?)
+    }
+    /// The folder of the plugin home whose ID is `id`, as a sign-out recorded
+    /// it, wherever that home is now.
+    pub fn recorded(&self, id: &str) -> Result<Root> {
+        if !valid_hash(id) {
+            return Err(Error::Invalid("plugin home"));
+        }
+        Ok(Root {
+            dir: self.base.join(ROOT).join(self.build.name()).join(id),
+            base: self.base.clone(),
+            build: self.build,
+            home: id.into(),
+        })
+    }
+}
+
+/// One plugin home's vault folder in one build.
+#[derive(Clone, Debug)]
+pub struct Root {
+    base: PathBuf,
+    dir: PathBuf,
+    build: Build,
+    home: String,
+}
+impl Root {
     pub fn build(&self) -> Build {
         self.build
     }
     pub fn folder(&self) -> &Path {
         &self.dir
+    }
+    /// The plugin home's ID.
+    pub fn home(&self) -> &str {
+        &self.home
+    }
+    pub fn domain(&self) -> Domain {
+        Domain::at(self.base.clone(), self.build)
     }
     fn owners(&self) -> PathBuf {
         self.dir.join("owners")
@@ -321,7 +402,7 @@ impl Root {
     }
     /// Whether `folder`, below the OS account's home, is a private folder;
     /// absent is `false`, and one another account could change is
-    /// [`Error::Unreadable`]. `.buzz-foundation` is the OS user's to place, so
+    /// [`Error::Unreadable`]. `.buzz-plugin-vaults` is the OS user's to place, so
     /// it may link to a folder elsewhere; only that folder is checked, so the
     /// route to it must be one other accounts can't replace. Every folder Buzz
     /// makes inside it must be real: cleanup lists and removes through them,
@@ -334,19 +415,25 @@ impl Root {
         }
     }
     /// A lock file, opened writable since some platforms lock exclusively
-    /// only through a writable handle; created only when `create`.
+    /// only through a writable handle. Only `create` makes it, or any folder
+    /// above it; otherwise a missing file or folder is `None`.
     fn lock_file(&self, path: &Path, create: bool) -> Result<Option<File>> {
-        self.ensure(path.parent().ok_or(Error::Unavailable)?)?;
+        let parent = path.parent().ok_or(Error::Unavailable)?;
+        if create {
+            self.ensure(parent)?;
+        } else if !self.found(parent)? {
+            return Ok(None);
+        }
         match open_nofollow(path, create, true) {
             Ok(file) => Ok(Some(file)),
             Err(error) if !create && error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(io(error)),
         }
     }
-    fn native(&self) -> Result<File> {
-        self.lock_file(&self.dir.join("native.lock"), true)
-            .map(|file| file.expect("created"))
+    fn native(&self, create: bool) -> Result<Option<File>> {
+        self.lock_file(&self.dir.join("native.lock"), create)
     }
+    /// Only taken once the home's folder is there.
     fn catalog(&self, exclusive: bool) -> Result<Lock> {
         let file = self
             .lock_file(&self.dir.join("catalog.lock"), true)?
@@ -354,21 +441,93 @@ impl Root {
         Lock::take(file, exclusive)
     }
 
-    /// Hold the lifetime fence shared, as every cooperating native app does
-    /// while it runs; Busy while a sign-out holds it.
-    pub fn hold(&self) -> Result<Lifetime> {
-        let lifetime = self.lifetime()?;
-        try_lock(&lifetime.0, false)?;
-        Ok(lifetime)
-    }
-    /// The lifetime fence, not yet locked, for a launch that waits its turn.
-    pub fn lifetime(&self) -> Result<Lifetime> {
-        self.native().map(Lifetime)
+    /// The native location this home is bound to; `None` while nothing was
+    /// ever saved here. A binding that can't be read or trusted is
+    /// [`Error::Unavailable`], never absence or another location.
+    pub fn binding(&self) -> Result<Option<Binding>> {
+        if !self.found(&self.dir)? {
+            return Ok(None);
+        }
+        let file = match open_nofollow(&self.dir.join(BINDING), false, false) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            other => other.map_err(|_| Error::Unavailable)?,
+        };
+        if !private(&file.metadata().map_err(io)?) {
+            return Err(Error::Unavailable);
+        }
+        let bytes = read_bounded(file, MAX_BINDING).map_err(|_| Error::Unavailable)?;
+        serde_json::from_slice::<Binding>(&bytes)
+            .ok()
+            .filter(|binding| binding.valid(self))
+            .map(Some)
+            .ok_or(Error::Unavailable)
     }
 
-    /// How many vault-aware sign-outs have finished. A process compares it
-    /// after taking the lifetime fence again: a change means its identity was
-    /// signed out meanwhile.
+    /// Whether the home's folder holds nothing beyond what a first save
+    /// leaves before its binding is written: its two lock files and binding
+    /// temporaries. Anything else, such as owners or a finished sign-out,
+    /// means history this home can't account for without its binding.
+    fn control_only(&self) -> Result<bool> {
+        let entries = fs::read_dir(&self.dir).map_err(io)?;
+        for (count, entry) in entries.enumerate() {
+            if count >= MAX_DIR_ENTRIES {
+                return Ok(false);
+            }
+            let entry = entry.map_err(io)?;
+            let name = entry.file_name();
+            let known = name.to_str().is_some_and(|name| {
+                name == "native.lock"
+                    || name == "catalog.lock"
+                    || (name.starts_with(".native-owner.") && name.ends_with(".tmp"))
+            });
+            if !known || !entry.file_type().map_err(io)?.is_file() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether this home has nothing saved: its folder absent, or holding only
+    /// an interrupted first save's controls. Any other unbound folder is
+    /// [`Error::Unavailable`].
+    fn unsaved(&self) -> Result<()> {
+        if self.found(&self.dir)? && !self.control_only()? {
+            return Err(Error::Unavailable);
+        }
+        Ok(())
+    }
+
+    /// Bind this home to `custodian` on its first attempted save, or confirm
+    /// it is bound there already. The binding is written once, under
+    /// `native.lock` alone, and reaches disk before any owner is registered.
+    fn bind(&self, custodian: &Custodian) -> Result<()> {
+        if let Some(binding) = self.binding()? {
+            return binding.admits(custodian);
+        }
+        self.ensure(&self.dir)?;
+        let native = self.native(true)?.expect("created");
+        try_lock(&native, true)?;
+        let _native = Lock(native);
+        if let Some(binding) = self.binding()? {
+            return binding.admits(custodian);
+        }
+        if !self.control_only()? {
+            return Err(Error::Unavailable);
+        }
+        let binding = Binding::new(self, custodian);
+        let bytes = serde_json::to_vec(&binding).map_err(|e| Error::Io(e.to_string()))?;
+        #[cfg(test)]
+        tests::fault(tests::Point::Bind)?;
+        if !publish_new(&self.dir, BINDING, ".native-owner.", &bytes)? {
+            // Another save bound it first.
+            return self.binding()?.ok_or(Error::Unavailable)?.admits(custodian);
+        }
+        self.sync_ancestors(&self.dir)
+    }
+
+    /// How many sign-outs of this home have finished. A credential operation
+    /// compares it with the count its native app started with: a change means
+    /// its identity was signed out meanwhile.
     pub fn custody(&self) -> Result<u64> {
         if !self.found(&self.dir)? {
             return Ok(0);
@@ -381,77 +540,95 @@ impl Root {
         }
     }
 
-    /// The pending sign-out, if any. Malformed, oversized, or writable by
-    /// another account, as is any folder above it, is `Some(None)`, never
-    /// absence; failing to read it is an error.
-    pub fn pending(&self) -> Result<Option<Option<Intent>>> {
-        match self.found(&self.dir) {
-            Ok(true) => {}
-            Ok(false) => return Ok(None),
-            Err(Error::Unreadable) => return Ok(Some(None)),
-            Err(error) => return Err(error),
-        }
-        let path = self.dir.join(INTENT);
-        let file = match open_nofollow(&path, false, false) {
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            other => other.map_err(io)?,
+    /// Take `native.lock` alone for a sign-out that cleans up this home, so
+    /// no credential operation or management action runs until it finishes.
+    /// `None` when nothing was ever saved here.
+    pub fn fence(&self) -> Result<Option<Fence>> {
+        let Some(native) = self.native(false)? else {
+            return self.unsaved().map(|()| None);
         };
-        let private = private(&file.metadata().map_err(io)?);
-        let bytes = match read_bounded(file, MAX_INTENT) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(Some(None)),
-            Err(error) => return Err(io(error)),
-        };
-        Ok(Some(
-            serde_json::from_slice::<Intent>(&bytes)
-                .ok()
-                .filter(|intent| private && intent.valid()),
-        ))
+        try_lock(&native, true)?;
+        Ok(Some(Fence(Lock(native))))
     }
 
-    /// Durably record a sign-out. The caller holds the lifetime fence alone.
-    pub fn commit_intent(&self, intent: &Intent) -> Result<()> {
-        if !intent.valid() {
-            return Err(Error::Invalid("sign-out"));
-        }
-        let bytes = serde_json::to_vec(intent).map_err(|e| Error::Io(e.to_string()))?;
-        if bytes.len() as u64 > MAX_INTENT {
-            return Err(Error::Invalid("sign-out size"));
-        }
-        self.ensure(&self.dir)?;
-        publish(&self.dir, INTENT, ".", &bytes)?;
-        self.sync_ancestors(&self.dir)
-    }
-
-    /// Take the catalog alone to finish a sign-out. The caller holds the
-    /// lifetime fence alone, so no cooperating process uses custody.
-    pub fn complete(&self) -> Result<Completion<'_>> {
-        Ok(Completion {
+    /// Take `native.lock` and the catalog alone to finish a sign-out; `None`
+    /// when nothing was ever saved here.
+    pub fn complete(&self) -> Result<Option<Completion<'_>>> {
+        let Some(fence) = self.fence()? else {
+            return Ok(None);
+        };
+        Ok(Some(Completion {
             root: self,
             _catalog: self.catalog(true)?,
-        })
+            _fence: fence,
+        }))
     }
 
-    /// Take the catalog alone for a plugin management action. Actions in this
-    /// process wait for each other; one in another process, or a credential
-    /// in use, is waited for briefly, then Busy.
+    /// [`Self::complete`] for a sign-out recorded by `custodian`: `None`
+    /// unless this home is bound to it, as only its own credentials are its
+    /// to remove. A binding that can't be read is an error, never another
+    /// location.
+    pub fn complete_for(&self, custodian: &Custodian) -> Result<Option<Completion<'_>>> {
+        // The binding is written holding `native.lock`, so without it nothing is bound.
+        let Some(native) = self.native(false)? else {
+            return Ok(None);
+        };
+        try_lock(&native, true)?;
+        let fence = Fence(Lock(native));
+        match self.binding()? {
+            Some(binding) if binding.admits(custodian).is_ok() => Ok(Some(Completion {
+                root: self,
+                _catalog: self.catalog(true)?,
+                _fence: fence,
+            })),
+            _ => Ok(None),
+        }
+    }
+
+    /// Take the catalog alone for a plugin management action, with
+    /// `native.lock` shared. Actions in this process wait for each other; one
+    /// in another process, a sign-out or a credential in use, is waited for
+    /// briefly, then Busy. A home with nothing saved has nothing to hold.
+    /// The binding is followed to its native location's sign-out record:
+    /// see [`Management::admit`].
     pub fn manage(&self) -> Result<Management<'_>> {
         static MANAGING: Mutex<()> = Mutex::new(());
         let process = MANAGING.lock().unwrap_or_else(|e| e.into_inner());
         let start = std::time::Instant::now();
         loop {
-            let attempt = self.native().and_then(|native| {
+            let attempt = self.native(false).and_then(|native| {
+                let Some(native) = native else {
+                    self.unsaved()?;
+                    return Ok(None);
+                };
                 try_lock(&native, false)?;
-                Ok((Lock(native), self.catalog(true)?))
+                let native = Lock(native);
+                let catalog = self.catalog(true)?;
+                let route = match self.binding()? {
+                    None => {
+                        self.unsaved()?;
+                        Route::Unbound
+                    }
+                    Some(binding) => match Custodian::recorded(&binding).pending()? {
+                        None => Route::Clear,
+                        Some(_) => Route::SigningOut,
+                    },
+                };
+                Ok(Some((native, catalog, route)))
             });
             match attempt {
-                Ok((native, catalog)) => {
+                Ok(held) => {
+                    let (native, catalog, route) = match held {
+                        Some((native, catalog, route)) => (Some(native), Some(catalog), route),
+                        None => (None, None, Route::Unbound),
+                    };
                     return Ok(Management {
                         root: self,
+                        route,
                         _catalog: catalog,
                         _native: native,
                         _process: process,
-                    })
+                    });
                 }
                 Err(Error::Busy) if start.elapsed() < MANAGE_WAIT => {
                     std::thread::sleep(std::time::Duration::from_millis(25));
@@ -587,7 +764,7 @@ impl Root {
 
     /// Delete `viewer`'s key, confirming it is absent, then its vault.
     fn retire(&self, keys: &dyn Keys, viewer: &str, temps: &[PathBuf]) -> Result<()> {
-        match keys.delete(&account(viewer)) {
+        match keys.delete(&account(&self.home, viewer)) {
             Ok(()) | Err(StoreError::Absent) => {}
             Err(error) => return Err(Error::Store(error)),
         }
@@ -637,21 +814,181 @@ pub fn valid_viewer(viewer: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// The lifetime fence one native app holds, shared, for as long as it runs.
-/// Sign-out lets go and takes it alone, as with the instance locks.
-pub struct Lifetime(File);
-#[allow(clippy::incompatible_msrv)] // `File` locking is Rust 1.89, this crate's MSRV.
-impl Lifetime {
-    pub fn unlock(&self) -> std::io::Result<()> {
-        self.0.unlock()
+/// A home's permanent native location: the data folder, human key service
+/// and build whose native app made its first save. Written once, never
+/// replaced or removed.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Binding {
+    version: u32,
+    build: Build,
+    home: String,
+    native: String,
+    data: String,
+    service: String,
+}
+impl Binding {
+    fn new(root: &Root, custodian: &Custodian) -> Self {
+        Self {
+            version: BINDING_VERSION,
+            build: root.build,
+            home: root.home.clone(),
+            native: custodian.id.clone(),
+            data: custodian.data.clone(),
+            service: custodian.service.clone(),
+        }
     }
-    pub fn try_exclusive(&self) -> bool {
-        self.0.try_lock().is_ok()
+    fn valid(&self, root: &Root) -> bool {
+        self.version == BINDING_VERSION
+            && self.build == root.build
+            && self.home == root.home
+            && valid_service(&self.service)
+            && self.native == native_id(&self.data, &self.service, self.build)
     }
-    pub fn try_shared(&self) -> bool {
-        self.0.try_lock_shared().is_ok()
+    /// The native location's ID.
+    pub fn native(&self) -> &str {
+        &self.native
+    }
+    /// Whether `custodian` is this home's native location; any other is
+    /// [`Error::Foreign`].
+    pub fn admits(&self, custodian: &Custodian) -> Result<()> {
+        if self.native == custodian.id {
+            Ok(())
+        } else {
+            Err(Error::Foreign)
+        }
     }
 }
+
+fn valid_service(service: &str) -> bool {
+    (1..=255).contains(&service.len())
+        && service
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+}
+fn native_id(data: &str, service: &str, build: Build) -> String {
+    hex(&digest(&[
+        NATIVE,
+        data.as_bytes(),
+        service.as_bytes(),
+        build.name().as_bytes(),
+    ]))
+}
+
+/// A native location: the folder holding its apps' data folders, its human
+/// key service and its build. Every app identifier there shares one sign-out
+/// record beside their data, `.<service>.plugin-sign-out.<build>.json`,
+/// the only record that commits a sign-out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Custodian {
+    data: String,
+    service: String,
+    build: Build,
+    id: String,
+}
+impl Custodian {
+    pub fn new(data: &Path, service: &str, build: Build) -> Result<Self> {
+        if !valid_service(service) {
+            return Err(Error::Invalid("key service"));
+        }
+        let data = canonical(data)?;
+        Ok(Self {
+            id: native_id(&data, service, build),
+            data,
+            service: service.into(),
+            build,
+        })
+    }
+    /// The native location a home's binding names.
+    pub fn recorded(binding: &Binding) -> Self {
+        Self {
+            data: binding.data.clone(),
+            service: binding.service.clone(),
+            build: binding.build,
+            id: binding.native.clone(),
+        }
+    }
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+    pub fn build(&self) -> Build {
+        self.build
+    }
+    fn name(&self) -> String {
+        format!(
+            ".{}.plugin-sign-out.{}.json",
+            self.service,
+            self.build.name()
+        )
+    }
+    /// The sign-out record's path.
+    pub fn slot(&self) -> PathBuf {
+        Path::new(&self.data).join(self.name())
+    }
+
+    /// The pending sign-out, if any. Malformed, oversized, a link or writable
+    /// by another account is `Some(None)`, never absence; failing to read it
+    /// is an error.
+    pub fn pending(&self) -> Result<Option<Option<Intent>>> {
+        let file = match open_nofollow(&self.slot(), false, false) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) if error.raw_os_error() == Some(libc_eloop()) => return Ok(Some(None)),
+            other => other.map_err(io)?,
+        };
+        let private = private(&file.metadata().map_err(io)?);
+        let bytes = match read_bounded(file, MAX_INTENT) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => return Ok(Some(None)),
+            Err(error) => return Err(io(error)),
+        };
+        Ok(Some(
+            serde_json::from_slice::<Intent>(&bytes)
+                .ok()
+                .filter(|intent| private && intent.valid()),
+        ))
+    }
+
+    /// Durably record a sign-out, never replacing one: `false` when one is
+    /// already recorded. The caller holds the native locks alone.
+    pub fn commit(&self, intent: &Intent) -> Result<bool> {
+        if !intent.valid() {
+            return Err(Error::Invalid("sign-out"));
+        }
+        let bytes = serde_json::to_vec(intent).map_err(|e| Error::Io(e.to_string()))?;
+        if bytes.len() as u64 > MAX_INTENT {
+            return Err(Error::Invalid("sign-out size"));
+        }
+        publish_new(
+            Path::new(&self.data),
+            &self.name(),
+            &format!("{}.", self.name()),
+            &bytes,
+        )
+    }
+
+    /// Remove the sign-out record, last, after everything it owed is done.
+    pub fn retire(&self) -> Result<()> {
+        #[cfg(test)]
+        tests::fault(tests::Point::Retire)?;
+        match fs::remove_file(self.slot()) {
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            other => other.map_err(io)?,
+        }
+        sync_dir(Path::new(&self.data)).map_err(io)
+    }
+}
+
+#[cfg(unix)]
+fn libc_eloop() -> i32 {
+    libc::ELOOP
+}
+#[cfg(not(unix))]
+fn libc_eloop() -> i32 {
+    -1
+}
+
+/// A home's `native.lock`, held alone by a sign-out until it exits.
+pub struct Fence(#[allow(dead_code)] Lock);
 
 /// A sign-out in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -664,6 +1001,9 @@ pub struct Intent {
     pub owner: Option<String>,
     /// The app identifier it began under.
     pub identifier: String,
+    /// The plugin home whose credentials it removes: the one this native
+    /// location's app used, if it is bound here.
+    pub home: Option<String>,
     /// The cleanup it owes, recorded and interpreted by the native app, so any
     /// compatible launch can finish it.
     pub cleanup: Cleanup,
@@ -674,6 +1014,7 @@ impl Intent {
         remove_agents: bool,
         owner: Option<String>,
         identifier: String,
+        home: Option<String>,
         cleanup: Cleanup,
     ) -> Self {
         Self {
@@ -682,12 +1023,14 @@ impl Intent {
             remove_agents,
             owner,
             identifier,
+            home,
             cleanup,
         }
     }
     fn valid(&self) -> bool {
         self.version == INTENT_VERSION
             && self.owner.as_deref().is_none_or(valid_viewer)
+            && self.home.as_deref().is_none_or(valid_hash)
             && (1..=255).contains(&self.identifier.len())
     }
 }
@@ -714,10 +1057,11 @@ impl PartialEq for Cleanup {
 }
 impl Eq for Cleanup {}
 
-/// Exclusive ownership for finishing a sign-out.
+/// Exclusive ownership of one home for finishing a sign-out.
 pub struct Completion<'a> {
     root: &'a Root,
     _catalog: Lock,
+    _fence: Fence,
 }
 impl Completion<'_> {
     /// Delete `viewer`'s key and vault, leaving every other identity alone.
@@ -732,7 +1076,7 @@ impl Completion<'_> {
         self.reclaim(viewer)
     }
 
-    /// Delete every identity's key and vault in this build. Each key comes
+    /// Delete every identity's key and vault in this home. Each key comes
     /// from its file's name, so a malformed vault never hides one. Continues
     /// past a failure and returns the first; some identities may be erased.
     pub fn remove_all(&self, keys: &dyn Keys) -> Result<()> {
@@ -750,7 +1094,7 @@ impl Completion<'_> {
     }
 
     /// Lock files go once the key and data are gone; nothing else can hold
-    /// one while the lifetime fence is held alone.
+    /// one while `native.lock` is held alone.
     fn reclaim(&self, viewer: &str) -> Result<()> {
         match fs::remove_file(self.root.owner_lock(viewer)) {
             Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -759,7 +1103,8 @@ impl Completion<'_> {
         sync_existing(&self.root.owners())
     }
 
-    /// Record that a sign-out finished. Repeating it on a retry is harmless.
+    /// Record that a sign-out of this home finished. Repeating it on a retry
+    /// is harmless.
     pub fn advance_custody(&self) -> Result<()> {
         #[cfg(test)]
         tests::fault(tests::Point::Custody)?;
@@ -770,27 +1115,37 @@ impl Completion<'_> {
             .map_err(io)?;
         sync_dir(&self.root.dir).map_err(io)
     }
+}
 
-    /// Remove the pending sign-out, after everything it owed is done.
-    pub fn retire_intent(&self) -> Result<()> {
-        #[cfg(test)]
-        tests::fault(tests::Point::Retire)?;
-        match fs::remove_file(self.root.dir.join(INTENT)) {
-            Err(error) if error.kind() == ErrorKind::NotFound => {}
-            other => other.map_err(io)?,
-        }
-        sync_dir(&self.root.dir).map_err(io)
-    }
+/// Where a home's native location stands, as a management action saw it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Route {
+    /// Nothing was ever saved here.
+    Unbound,
+    Clear,
+    /// A sign-out is pending there, or its record can't be trusted.
+    SigningOut,
 }
 
 /// Exclusive ownership for one plugin management action.
 pub struct Management<'a> {
     root: &'a Root,
-    _catalog: Lock,
-    _native: Lock,
+    route: Route,
+    _catalog: Option<Lock>,
+    _native: Option<Lock>,
     _process: MutexGuard<'static, ()>,
 }
 impl Management<'_> {
+    /// Refuse an action that would give a plugin more authority, such as
+    /// enabling, installing, updating or recovering it, while the home's
+    /// native location is signing out. Removing rows is always allowed.
+    pub fn admit(&self) -> Result<()> {
+        match self.route {
+            Route::SigningOut => Err(Error::SigningOut),
+            Route::Unbound | Route::Clear => Ok(()),
+        }
+    }
+
     /// Remove `plugin`'s rows in `namespace` from every identity's vault,
     /// except those for a `(slot, policy hash)` in `keep`; all of the
     /// namespace's rows when `plugin` is `None`. Never reads a key. Other rows
@@ -805,6 +1160,15 @@ impl Management<'_> {
         plugin: Option<&str>,
         keep: &[(String, String)],
     ) -> Result<()> {
+        if self._native.is_none() {
+            // Nothing was saved when this action began. A save binds the home
+            // before checking the registry, so one that began since may have
+            // seen the plugin before this action changed it: Busy, to retry.
+            return match self.root.native(false)? {
+                Some(_) => Err(Error::Busy),
+                None => Ok(()),
+            };
+        }
         let mut outcome = Ok(());
         for (viewer, files) in self.root.list(None)? {
             if !files.vault {
@@ -855,38 +1219,66 @@ pub fn policies(slots: &[SecretSlot]) -> Vec<(String, String)> {
         .collect()
 }
 
-/// One process's credential custody: its key store and the sign-out count
-/// it admitted custody at.
+/// One native app's credential custody for one plugin home: the native
+/// location it runs at, its key store and the sign-out count its native app
+/// started with. That baseline is fixed when the app starts, never read again
+/// here: a later count differs only after this home was signed out.
 pub struct Vault {
     root: Root,
+    custodian: Custodian,
     keys: Arc<dyn Keys>,
     custody: u64,
 }
 impl Vault {
-    pub fn open(root: Root, keys: Arc<dyn Keys>) -> Result<Self> {
-        let custody = root.custody()?;
-        Ok(Self {
+    pub fn open(root: Root, custodian: Custodian, keys: Arc<dyn Keys>, custody: u64) -> Self {
+        Self {
             root,
+            custodian,
             keys,
             custody,
-        })
+        }
     }
     pub fn root(&self) -> &Root {
         &self.root
     }
+    pub fn custodian(&self) -> &Custodian {
+        &self.custodian
+    }
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            home: &self.root.home,
+            native: &self.custodian.id,
+        }
+    }
 
-    /// The lifetime fence and catalog, refusing while a sign-out is pending or
-    /// after one finished since this process admitted custody.
-    fn admit(&self) -> Result<(Lock, Lock)> {
-        let native = self.root.native()?;
+    /// `native.lock` shared and the catalog, refusing another native
+    /// location's home, a pending sign-out here or one finished since the
+    /// baseline. `None` when nothing was ever saved in this home.
+    fn admit(&self) -> Result<Option<(Lock, Lock)>> {
+        let Some(native) = self.root.native(false)? else {
+            return self.unsaved().map(|()| None);
+        };
         try_lock(&native, false)?;
-        if self.root.pending()?.is_some() {
+        let native = Lock(native);
+        match self.root.binding()? {
+            Some(binding) => binding.admits(&self.custodian)?,
+            None => return self.unsaved().map(|()| None),
+        }
+        self.current()?;
+        Ok(Some((native, self.root.catalog(false)?)))
+    }
+    fn unsaved(&self) -> Result<()> {
+        self.root.unsaved()?;
+        self.current()
+    }
+    fn current(&self) -> Result<()> {
+        if self.custodian.pending()?.is_some() {
             return Err(Error::SigningOut);
         }
         if self.root.custody()? != self.custody {
             return Err(Error::Stale);
         }
-        Ok((Lock(native), self.root.catalog(false)?))
+        Ok(())
     }
     fn owner(&self, viewer: &str, exclusive: bool, create: bool) -> Result<Option<(Lock, File)>> {
         if !valid_viewer(viewer) {
@@ -900,7 +1292,7 @@ impl Vault {
     }
 
     fn read_key(&self, viewer: &str) -> Result<Kek> {
-        match self.keys.read(&account(viewer)) {
+        match self.keys.read(&account(&self.root.home, viewer)) {
             Ok(bytes) => Kek::decode(&bytes),
             Err(StoreError::Absent | StoreError::Corrupt) => Err(Error::Unreadable),
             Err(error) => Err(Error::Store(error)),
@@ -908,7 +1300,7 @@ impl Vault {
     }
 
     /// The saved credential for `slot` under its current policy. Never creates
-    /// a key; a row saved under another policy is missing.
+    /// anything; a row saved under another policy is missing.
     pub fn read(
         &self,
         viewer: &str,
@@ -916,7 +1308,9 @@ impl Vault {
         plugin: &str,
         slot: &SecretSlot,
     ) -> Result<Zeroizing<Vec<u8>>> {
-        let _admitted = self.admit()?;
+        let Some(_admitted) = self.admit()? else {
+            return Err(Error::Missing);
+        };
         let Some(_owner) = self.owner(viewer, false, false)? else {
             return Err(Error::Missing);
         };
@@ -928,12 +1322,18 @@ impl Vault {
             .filter(|e| e.policy_hash == slot.policy_hash())
             .ok_or(Error::Missing)?;
         let kek = self.read_key(viewer)?;
-        owner.verify(&kek)?;
-        kek.open(&owner.entry_aad(entry), &entry.nonce, &entry.ciphertext)
+        owner.verify(&kek, self.scope())?;
+        kek.open(
+            &owner.entry_aad(entry, self.scope()),
+            &entry.nonce,
+            &entry.ciphertext,
+        )
     }
 
-    /// Save `value` for `slot`, replacing any saved one. Only a first save with
-    /// no vault or temporaries creates a key, after registering the owner.
+    /// Save `value` for `slot`, replacing any saved one. The first attempted
+    /// save in a home binds it to this native location; only a first save
+    /// with no vault or temporaries creates a key, after registering the
+    /// owner.
     pub fn save(
         &self,
         viewer: &str,
@@ -952,17 +1352,23 @@ impl Vault {
         if !valid_hash(namespace) {
             return Err(Error::Invalid("namespace"));
         }
-        let _admitted = self.admit()?;
+        if !valid_viewer(viewer) {
+            return Err(Error::Invalid("identity"));
+        }
+        let _admitted = self.admit_saving()?;
         let (_owner, lock) = self.owner(viewer, true, true)?.expect("created");
         let (mut owner, kek) = match self.root.read_owner(viewer)? {
             Some(owner) => {
                 let kek = self.read_key(viewer)?;
-                owner.verify(&kek)?;
+                owner.verify(&kek, self.scope())?;
                 (owner, kek)
             }
             None => {
                 let kek = self.first_key(viewer, &lock)?;
-                (OwnerFile::new(self.root.build, viewer, &kek)?, kek)
+                (
+                    OwnerFile::new(self.root.build, viewer, &kek, self.scope())?,
+                    kek,
+                )
             }
         };
         owner
@@ -979,18 +1385,28 @@ impl Vault {
             nonce: String::new(),
             ciphertext: String::new(),
         };
-        let sealed = kek.seal(&owner.entry_aad(&entry), value)?;
+        let sealed = kek.seal(&owner.entry_aad(&entry, self.scope()), value)?;
         (entry.nonce, entry.ciphertext) = (sealed.nonce, sealed.ciphertext);
         owner.entries.push(entry);
         self.root.write_owner(viewer, &owner)
+    }
+
+    /// Admission for a save, binding a home with nothing saved first.
+    fn admit_saving(&self) -> Result<(Lock, Lock)> {
+        if let Some(admitted) = self.admit()? {
+            return Ok(admitted);
+        }
+        self.root.bind(&self.custodian)?;
+        self.admit()?.ok_or(Error::Unavailable)
     }
 
     /// The key for a vault that doesn't exist yet: the saved one when a first
     /// save stopped after adding it, else a new one, but only with no
     /// temporaries left and once the owner is durably registered.
     fn first_key(&self, viewer: &str, lock: &File) -> Result<Kek> {
+        let account = account(&self.root.home, viewer);
         // Only confirmed absence may create; anything else is never absence.
-        match self.keys.read(&account(viewer)) {
+        match self.keys.read(&account) {
             // Registered before its first vault too: the owners folder may
             // have been recreated since the key was added.
             Ok(bytes) => {
@@ -1007,7 +1423,7 @@ impl Vault {
         }
         self.root.register(lock)?;
         let (kek, text) = Kek::generate()?;
-        match self.keys.add(&account(viewer), text.as_bytes()) {
+        match self.keys.add(&account, text.as_bytes()) {
             Ok(()) => Ok(kek),
             Err(StoreError::Occupied) => self.read_key(viewer),
             Err(error) => Err(Error::Store(error)),
@@ -1016,7 +1432,9 @@ impl Vault {
 
     /// Remove one slot's credential; never reads a key.
     pub fn clear(&self, viewer: &str, namespace: &str, plugin: &str, slot: &str) -> Result<()> {
-        let _admitted = self.admit()?;
+        let Some(_admitted) = self.admit()? else {
+            return Ok(());
+        };
         let Some(_owner) = self.owner(viewer, true, false)? else {
             return Ok(());
         };
@@ -1033,14 +1451,25 @@ impl Vault {
         self.root.write_owner(viewer, &owner)
     }
 
-    /// Delete `viewer`'s key, then every credential it saved in this build,
-    /// across profiles. No new key is made until the next save.
+    /// Delete `viewer`'s key, then every credential it saved in this home,
+    /// across profiles. No new key is made until the next save. A home with
+    /// nothing saved has nothing to reset.
     pub fn reset(&self, viewer: &str) -> Result<()> {
-        let _admitted = self.admit()?;
+        let Some(_admitted) = self.admit()? else {
+            return Ok(());
+        };
         let _owner = self.owner(viewer, true, true)?;
         let temps = self.root.temps(viewer)?;
         self.root.retire(self.keys.as_ref(), viewer, &temps)
     }
+}
+
+/// What every sealed value is bound to besides its own row: the plugin home
+/// and the native location that saved it.
+#[derive(Clone, Copy)]
+struct Scope<'a> {
+    home: &'a str,
+    native: &'a str,
 }
 
 /// An owner's vault file.
@@ -1071,7 +1500,7 @@ struct Entry {
     ciphertext: String,
 }
 impl OwnerFile {
-    fn new(build: Build, viewer: &str, kek: &Kek) -> Result<Self> {
+    fn new(build: Build, viewer: &str, kek: &Kek, scope: Scope<'_>) -> Result<Self> {
         let mut id = [0; 16];
         random(&mut id)?;
         let mut owner = Self {
@@ -1082,7 +1511,7 @@ impl OwnerFile {
             key_check: Sealed::default(),
             entries: Vec::new(),
         };
-        owner.key_check = kek.seal(&owner.header_aad(), KEY_CHECK)?;
+        owner.key_check = kek.seal(&owner.header_aad(scope), KEY_CHECK)?;
         Ok(owner)
     }
     /// Shape only: this authenticates nothing.
@@ -1124,20 +1553,24 @@ impl OwnerFile {
         }
         Ok(())
     }
-    fn header_aad(&self) -> Vec<u8> {
+    fn header_aad(&self, scope: Scope<'_>) -> Vec<u8> {
         frame(&[
             KEY_CHECK,
             &self.version.to_be_bytes(),
             self.build.name().as_bytes(),
+            scope.home.as_bytes(),
+            scope.native.as_bytes(),
             self.owner.as_bytes(),
             self.vault_id.as_bytes(),
         ])
     }
-    fn entry_aad(&self, entry: &Entry) -> Vec<u8> {
+    fn entry_aad(&self, entry: &Entry, scope: Scope<'_>) -> Vec<u8> {
         frame(&[
             ENTRY,
             &self.version.to_be_bytes(),
             self.build.name().as_bytes(),
+            scope.home.as_bytes(),
+            scope.native.as_bytes(),
             self.owner.as_bytes(),
             self.vault_id.as_bytes(),
             entry.namespace.as_bytes(),
@@ -1147,9 +1580,9 @@ impl OwnerFile {
         ])
     }
     /// Whether `kek` is this vault's key.
-    fn verify(&self, kek: &Kek) -> Result<()> {
+    fn verify(&self, kek: &Kek, scope: Scope<'_>) -> Result<()> {
         let check = kek.open(
-            &self.header_aad(),
+            &self.header_aad(scope),
             &self.key_check.nonce,
             &self.key_check.ciphertext,
         )?;
@@ -1213,7 +1646,7 @@ impl Kek {
 }
 
 struct Lock(File);
-#[allow(clippy::incompatible_msrv)] // `File` locking; see `Lifetime`.
+#[allow(clippy::incompatible_msrv)] // `File` locking is Rust 1.89, this crate's MSRV.
 impl Lock {
     fn take(file: File, exclusive: bool) -> Result<Self> {
         try_lock(&file, exclusive)?;
@@ -1289,6 +1722,27 @@ fn publish(dir: &Path, name: &str, prefix: &str, bytes: &[u8]) -> Result<()> {
     #[cfg(test)]
     tests::fault(tests::Point::AfterRename).map_err(|_| Error::Uncertain)?;
     sync_dir(dir).map_err(|_| Error::Uncertain)
+}
+
+/// Create `dir/name` with `bytes` unless it exists, through a private
+/// temporary named with `prefix`, then sync `dir`: `false` when it existed.
+/// A failure after the file appears is [`Error::Uncertain`].
+fn publish_new(dir: &Path, name: &str, prefix: &str, bytes: &[u8]) -> Result<bool> {
+    let mut temp = tempfile::Builder::new()
+        .prefix(prefix)
+        .suffix(".tmp")
+        .tempfile_in(dir)
+        .map_err(io)?;
+    temp.write_all(bytes)
+        .and_then(|()| temp.as_file().sync_all())
+        .map_err(io)?;
+    match temp.persist_noclobber(dir.join(name)) {
+        Ok(_) => {}
+        Err(error) if error.error.kind() == ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(io(error.error)),
+    }
+    sync_dir(dir).map_err(|_| Error::Uncertain)?;
+    Ok(true)
 }
 
 /// Flush a folder's entries where the platform can; elsewhere only file

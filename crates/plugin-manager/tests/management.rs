@@ -1,4 +1,4 @@
-use buzzodz_plugins::secret_vault::{Build, Root};
+use buzzodz_plugins::secret_vault::{Build, Domain};
 use buzzodz_plugins::{bundled_manifests, sign_release, Manager};
 use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder as _};
 use nostr::key::SecretKey;
@@ -9,7 +9,7 @@ use std::{fs, path::PathBuf};
 /// under its own home, never in the OS account's folder.
 fn open(home: Option<PathBuf>, profile: &str, safe_mode: bool) -> Result<Manager, String> {
     let home = home.expect("each test supplies its home");
-    let vault = Root::at(home.join("test-os-home"), Build::Debug);
+    let vault = Domain::at(home.join("test-os-home"), Build::Debug);
     Manager::open_in(home, profile, safe_mode, vault)
 }
 fn buzzodz(home: &Path) -> std::process::Command {

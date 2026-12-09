@@ -1,5 +1,5 @@
 //! Test bridge to the real native manager; never reads the user's default profile.
-use buzzodz_plugins::secret_vault::{Build, Root};
+use buzzodz_plugins::secret_vault::{Build, Domain};
 use buzzodz_plugins::Manager;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
@@ -27,7 +27,7 @@ fn main() {
     }
     // Saved plugin credentials stay in this home too, where the CLI finds them
     // through BUZZODZ_TEST_VAULT_HOME.
-    let vault = Root::at(home.join("test-os-home"), Build::Debug);
+    let vault = Domain::at(home.join("test-os-home"), Build::Debug);
     let manager = Manager::open_in(home, "proof", false, vault).unwrap();
     let result = match args[1].as_str() {
         "catalog" => {
