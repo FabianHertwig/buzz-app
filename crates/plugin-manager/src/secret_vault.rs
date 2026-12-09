@@ -552,24 +552,24 @@ impl Root {
 
     /// Take `native.lock` and the catalog alone to finish a sign-out recorded
     /// by `custodian`, so no credential operation or management action runs
-    /// until it finishes. `None` when nothing was ever saved here, or this
-    /// home is bound to another native location, as only its own credentials
-    /// are its to remove. A binding that is missing from a home with history,
-    /// or can't be read, is an error, never absence or another location.
+    /// until it finishes. `None` when this home is bound to another native
+    /// location, as only its own credentials are its to remove. A sign-out
+    /// names only a home that was bound, or might have been, so one whose
+    /// folder, lock or binding is now missing or can't be read is
+    /// [`Error::Unavailable`], never absence or another location.
     pub fn complete_for(&self, custodian: &Custodian) -> Result<Option<Completion<'_>>> {
-        let Some(native) = self.native(false)? else {
-            return self.unsaved().map(|()| None);
-        };
+        let native = self.native(false)?.ok_or(Error::Unavailable)?;
         try_lock(&native, true)?;
         let fence = Fence(Lock(native));
-        match self.binding()? {
-            Some(binding) if binding.admits(custodian).is_ok() => Ok(Some(Completion {
-                root: self,
-                _catalog: self.catalog(true)?,
-                _fence: fence,
-            })),
-            _ => Ok(None),
+        let binding = self.binding()?.ok_or(Error::Unavailable)?;
+        if binding.admits(custodian).is_err() {
+            return Ok(None);
         }
+        Ok(Some(Completion {
+            root: self,
+            _catalog: self.catalog(true)?,
+            _fence: fence,
+        }))
     }
 
     /// Take the catalog alone for a plugin management action, with

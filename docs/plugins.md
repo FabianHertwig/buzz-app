@@ -148,10 +148,13 @@ only checked for shape until a row is decrypted.
   can leave keys you meant to erase.
 - If a plugin home's credentials folder can't be checked, or has lost a file
   its first save made, Buzz still opens, but that home's saved credentials are
-  unavailable and signing out is refused, removing nothing. If that happens
-  once a sign-out is recorded, Buzz doesn't start until it can finish removing
-  them. Restoring an older copy of these folders isn't detected: Buzz works
-  from what it finds.
+  unavailable. Signing out still finishes: removing saved credentials is its
+  only optional step. If a credential is in use, the credential store refuses,
+  or the folder is damaged or missing, Buzz removes your key and local data as
+  usual, warns that some saved credentials may remain, and opens without using
+  any until it opens again. It won't try to remove them again, so restoring
+  their storage, or signing in again later, could make them usable. Restoring
+  an older copy of these folders isn't detected: Buzz works from what it finds.
 - On macOS and Linux, files and folders are synced before a first key is
   created, so an erase finds every key even after a crash or power loss. Windows
   flushes files but can't flush folder entries: after a Windows crash or power

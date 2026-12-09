@@ -2551,18 +2551,9 @@ fn an_erase_removes_every_identitys_saved_credentials_by_file_name() {
 }
 
 #[test]
-fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
+fn a_failed_local_step_keeps_the_intent_and_the_retry_finishes_every_step() {
     let (_dir, paths, keys) = with_credentials();
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
-    // The key store refuses: nothing local is touched yet.
-    keys.refuse_delete.store(true, Ordering::SeqCst);
-    assert_eq!(
-        boot(&paths, no_agents, |_| panic!("the human key waits")).err(),
-        Some(FAILED.into())
-    );
-    assert!(keys.has(OWNER_A));
-    assert!(intent(&paths).is_some() && paths.marker.exists());
-    keys.refuse_delete.store(false, Ordering::SeqCst);
     // The local cleanup fails after the credentials went: still owed, not
     // counted, and still marked for an older Buzz.
     assert_eq!(
@@ -2573,68 +2564,168 @@ fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
     assert!(intent(&paths).is_some() && paths.marker.exists());
     assert_eq!(home(&paths).custody().unwrap(), 0);
     assert_eq!(finished(&paths.finished).unwrap(), 0);
-    // The local cleanup finishes but custody can't advance: the marker goes
-    // with the local work, and the intent alone is left.
-    let custody = home(&paths).folder().join("custody-finished");
-    fs::create_dir(&custody).unwrap();
-    assert_eq!(
-        boot(&paths, no_agents, |_| Ok(())).err(),
-        Some(FAILED.into())
-    );
-    fs::remove_dir(&custody).unwrap();
-    assert!(intent(&paths).is_some() && !paths.marker.exists());
-    assert_eq!(finished(&paths.finished).unwrap(), 1);
-    // The retry finishes from the intent alone.
-    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), None);
     assert_eq!(intent(&paths), None);
-    assert_eq!(home(&paths).custody().unwrap(), 1);
-    // The local cleanup ran again, so it counts again: not one per sign-out.
-    assert_eq!(finished(&paths.finished).unwrap(), 2);
     assert!(!paths.marker.exists());
+    assert_eq!(home(&paths).custody().unwrap(), 1);
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
     assert!(keys.has(OWNER_B));
     assert_eq!(of(&vault_files(&paths), OWNER_A), Vec::new());
 }
 
 #[test]
-fn a_saved_home_missing_a_control_keeps_its_credentials_and_what_its_sign_out_owes() {
+fn credentials_that_cant_be_removed_are_left_and_the_sign_out_still_finishes() {
+    let (_dir, paths, keys) = with_credentials();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    // The key store refuses: the rest finishes, and says what may remain.
+    keys.refuse_delete.store(true, Ordering::SeqCst);
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    keys.refuse_delete.store(false, Ordering::SeqCst);
+    assert_eq!(instance.warning(), Some(LEFT));
+    assert!(keys.has(OWNER_A));
+    assert_eq!(intent(&paths), None);
+    assert!(!paths.marker.exists());
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+    drop(instance);
+    // Never retried, and only that launch says so.
+    let instance = boot(&paths, no_agents, |_| panic!("signed out once")).unwrap();
+    assert_eq!(instance.warning(), None);
+    assert!(keys.has(OWNER_A));
+    drop(instance);
+    // Custody can't advance once the credentials went: the same.
+    sign_out_as(&paths, PLAIN, Some(OWNER_B));
+    let custody = home(&paths).folder().join("custody-finished");
+    fs::remove_file(&custody).unwrap();
+    fs::create_dir(&custody).unwrap();
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), Some(LEFT));
+    assert!(!keys.has(OWNER_B));
+    assert_eq!(intent(&paths), None);
+    assert_eq!(finished(&paths.finished).unwrap(), 2);
+}
+
+#[test]
+fn credentials_in_use_are_never_removed_under_their_lock() {
+    let (_dir, paths, keys) = with_credentials();
+    let before = vault_files(&paths);
+    let managing = home(&paths).manage().unwrap();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    drop(managing);
+    assert_eq!(instance.warning(), Some(LEFT));
+    assert_eq!(intent(&paths), None);
+    assert!(keys.has(OWNER_A));
+    assert_eq!(vault_files(&paths), before);
+    assert_eq!(home(&paths).custody().unwrap(), 0);
+}
+
+#[test]
+fn an_erase_that_left_credentials_never_repeats_on_what_comes_after() {
+    let (_dir, paths, keys) = with_credentials();
+    sign_out_as(&paths, WIPE, Some(OWNER_A));
+    keys.refuse_delete.store(true, Ordering::SeqCst);
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    keys.refuse_delete.store(false, Ordering::SeqCst);
+    assert_eq!(instance.warning(), Some(LEFT));
+    assert!(!paths.app_data.join("archive.sqlite3").exists());
+    drop(instance);
+    // A new identity's data, and its key, outlast every later launch.
+    fs::create_dir_all(&paths.app_data).unwrap();
+    fs::write(paths.app_data.join("archive.sqlite3"), "new").unwrap();
+    for _ in 0..2 {
+        let instance = boot(&paths, no_agents, |_| panic!("the new key stays")).unwrap();
+        assert_eq!(instance.warning(), None);
+        drop(instance);
+    }
+    assert_eq!(
+        fs::read(paths.app_data.join("archive.sqlite3")).unwrap(),
+        b"new"
+    );
+    assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
+}
+
+#[test]
+fn once_incomplete_a_launch_stays_so() {
+    use Removal::{Done, Incomplete};
+    assert_eq!(Done.and(Done), Done);
+    assert_eq!(Done.and(Incomplete), Incomplete);
+    assert_eq!(Incomplete.and(Done), Incomplete);
+    assert_eq!(Incomplete.and(Incomplete), Incomplete);
+}
+
+#[test]
+fn a_sign_out_of_a_home_missing_a_control_finishes_and_leaves_its_credentials() {
     let (dir, paths, keys) = with_credentials();
     let folder = home(&paths).folder().to_owned();
     let before = vault_files(&paths);
     let lose = |control: &str| fs::rename(folder.join(control), dir.path().join(control)).unwrap();
     let restore =
         |control: &str| fs::rename(dir.path().join(control), folder.join(control)).unwrap();
-    // Without its binding, a home with saved credentials isn't one with
-    // nothing saved, so signing out refuses rather than leave them behind.
-    lose("native-owner.json");
-    let refused = run(prepare(
-        &paths,
-        PLAIN,
-        || Ok((Some(OWNER_A.to_owned()), ())),
-        || async { panic!("nothing is revoked") },
-        || panic!("signing stays open"),
-        || async { Ok(()) },
-    ));
-    assert_eq!(refused, Err(refuse(NOT_PREPARED)));
-    assert_eq!(intent(&paths), None);
-    restore("native-owner.json");
-    sign_out_as(&paths, PLAIN, Some(OWNER_A));
-    // A control lost once the sign-out is recorded stops its cleanup, and is
-    // never recreated: the record, keys and files stay for a retry.
-    for control in ["native.lock", "native-owner.json"] {
-        lose(control);
-        assert_eq!(
-            boot(&paths, no_agents, |_| panic!("the human key waits")).err(),
-            Some(FAILED.into())
-        );
-        assert!(!folder.join(control).exists());
-        assert!(intent(&paths).is_some());
+    let left = |paths: &Paths| {
+        let instance = boot(paths, no_agents, |_| Ok(())).unwrap();
+        assert_eq!(instance.warning(), Some(LEFT));
+        assert_eq!(intent(paths), None);
         assert!(keys.has(OWNER_A));
-        assert_eq!(vault_files(&paths), before);
+    };
+    // Without its binding, a home with saved credentials isn't one with
+    // nothing saved, so the sign-out names it.
+    lose("native-owner.json");
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    assert!(matches!(
+        intent(&paths),
+        Some(Some(owed)) if owed.home.as_deref() == Some(home(&paths).home())
+    ));
+    left(&paths);
+    assert!(!folder.join("native-owner.json").exists());
+    restore("native-owner.json");
+    assert_eq!(vault_files(&paths), before);
+    // A control lost once the sign-out is recorded is never recreated.
+    for control in ["native.lock", "native-owner.json"] {
+        sign_out_as(&paths, PLAIN, Some(OWNER_A));
+        lose(control);
+        left(&paths);
+        assert!(!folder.join(control).exists());
         restore(control);
+        assert_eq!(vault_files(&paths), before);
     }
-    drop(boot(&paths, no_agents, |_| Ok(())).unwrap());
-    assert_eq!(intent(&paths), None);
+    // Nor is a home that went entirely, or left only its first save's controls.
+    let away = dir.path().join("away");
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    fs::rename(&folder, &away).unwrap();
+    left(&paths);
+    assert!(!folder.exists());
+    fs::rename(&away, &folder).unwrap();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    fs::rename(&folder, &away).unwrap();
+    fs::create_dir(&folder).unwrap();
+    fs::copy(away.join("native.lock"), folder.join("native.lock")).unwrap();
+    left(&paths);
+    assert!(!folder.join("native-owner.json").exists());
+    fs::remove_dir_all(&folder).unwrap();
+    fs::rename(&away, &folder).unwrap();
+    assert_eq!(vault_files(&paths), before);
+    // Restored, they are removed by the next sign-out.
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), None);
     assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
+}
+
+#[test]
+fn a_plugin_home_that_cant_be_found_is_left_out_of_a_sign_out() {
+    let (_dir, mut paths, keys) = with_credentials();
+    let found = std::mem::replace(&mut paths.home, Err(secret_vault::Error::Unavailable));
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    assert!(matches!(intent(&paths), Some(Some(owed)) if owed.home.is_none()));
+    // A launch that still can't find it can't tell what remains.
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), Some(LEFT));
+    assert_eq!(intent(&paths), None);
+    drop(instance);
+    paths.home = found;
+    assert!(keys.has(OWNER_A));
+    assert_eq!(read_saved(&paths, OWNER_A).unwrap(), SAVED_VALUE);
 }
 
 /// Storage another launch keeps in another data folder, with the same
@@ -3011,17 +3102,13 @@ fn a_plugin_vault_folder_others_could_change_only_disables_saved_credentials() {
         home(&paths).custody(),
         Err(secret_vault::Error::Unreadable)
     ));
-    // Signing out can't tell where this home is bound, so it removes nothing.
-    let refused = run(prepare(
-        &paths,
-        PLAIN,
-        || Ok((Some(OWNER_A.to_owned()), ())),
-        || async { panic!("nothing is revoked") },
-        || panic!("signing stays open"),
-        || async { Ok(()) },
-    ));
-    assert_eq!(refused, Err(refuse(NOT_PREPARED)));
+    // Signing out can't tell where this home is bound, so it finishes without
+    // removing them, and says so.
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), Some(LEFT));
     assert_eq!(intent(&paths), None);
+    // Fixed, they can be used again.
     set(0o700);
     assert!(keys.has(OWNER_A));
     assert_eq!(read_saved(&paths, OWNER_A).unwrap(), SAVED_VALUE);

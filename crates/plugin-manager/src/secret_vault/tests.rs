@@ -1190,7 +1190,11 @@ fn a_home_nobody_saved_in_creates_nothing() {
     f.vault.reset(A).unwrap();
     assert_eq!(f.root.custody().unwrap(), 0);
     assert_eq!(f.root.binding().unwrap(), None);
-    assert!(f.root.complete_for(&f.custodian).unwrap().is_none());
+    // A sign-out never names such a home, so one now missing is unavailable.
+    assert!(matches!(
+        f.root.complete_for(&f.custodian),
+        Err(Error::Unavailable)
+    ));
     let manage = f.root.manage().unwrap();
     manage.admit().unwrap();
     manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
