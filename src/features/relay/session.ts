@@ -492,7 +492,9 @@ export function createRelaySession(
               if (event.kind === 40100) {
                 const id = event.tags.find((t) => t[0] === "h")?.[1];
                 if (!id) throw new Error("Canvas has no channel");
-                await channelWrites.refreshMembership(id, signal);
+                await channelWrites.refreshMembership(id, {
+                  writeSignal: signal,
+                });
                 signal.throwIfAborted();
                 validateCanvasWrite(event);
               }

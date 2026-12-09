@@ -3636,7 +3636,9 @@ function Composer({
     explicit: readonly string[],
     fromPill = false,
   ) {
-    const channel = await session.channelWrites.refreshMembership(channelId);
+    const channel = await session.channelWrites.refreshMembership(channelId, {
+      interactive: true,
+    });
     if (!currentAdmission())
       throw new Error("The session changed. Review its channel and retry.");
     // The pill stands in only while the chat is the viewer and agents; a

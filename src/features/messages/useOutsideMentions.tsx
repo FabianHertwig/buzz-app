@@ -310,7 +310,11 @@ export function useOutsideMentions({
     // Undo may only take back what this send granted: an agent someone else
     // added meanwhile is already a member and gets no toast.
     const roster = agentsJoining.length
-      ? (await session.channelWrites.refreshMembership(channelId)).members
+      ? (
+          await session.channelWrites.refreshMembership(channelId, {
+            interactive: true,
+          })
+        ).members
       : undefined;
     changed();
     const granted = agentsJoining.filter(

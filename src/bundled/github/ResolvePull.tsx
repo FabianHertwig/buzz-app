@@ -123,7 +123,9 @@ function SessionResolve({
     running.current = true;
     setBusy(true);
     try {
-      const fresh = await session.channelWrites.refreshMembership(channelId);
+      const fresh = await session.channelWrites.refreshMembership(channelId, {
+        interactive: true,
+      });
       await session.agentChoices.refresh();
       if (!alive.current) return;
       const current = session.agentChoices.snapshot();

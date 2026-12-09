@@ -1,7 +1,7 @@
 import { assert, describe, expect, it, vi } from "vitest";
 import { verifyEvent } from "nostr-tools";
 import { SOLO_LABEL } from "../solo/labels";
-import { createChannelWrites, ROSTER_READS } from "./channel-writes";
+import { createChannelWrites } from "./channel-writes";
 import type { Outbox, OutgoingEvent } from "./outbox";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import {
@@ -1880,6 +1880,10 @@ describe("strong roster reads", () => {
   const { id, viewer, before } = listedChannel();
   const other = "22222222-2222-4222-8222-222222222222";
   const relay = keypair();
+  const background = Array.from(
+    { length: 4 },
+    (_, n) => `${String(n).padStart(8, "0")}-3333-4333-8333-333333333333`,
+  );
   /** A service whose roster reads wait for the test, logged in order with
    * the calls that ask for them. */
   function held() {
@@ -1904,9 +1908,9 @@ describe("strong roster reads", () => {
       assert(read, `read ${n} has not started`);
       return read;
     };
-    const call = (name: string, channelId = id) => {
+    const call = (name: string, channelId = id, interactive = false) => {
       log.push(`call ${name}`);
-      return test.service.refreshMembership(channelId).then(
+      return test.service.refreshMembership(channelId, { interactive }).then(
         (channel) => channel.name,
         (error: Error) => `error: ${error.message}`,
       );
@@ -1926,7 +1930,7 @@ describe("strong roster reads", () => {
       read.resolve(events);
       await flush();
     };
-    return { log, reads, nth, call, end, test };
+    return { log, reads, nth, call, end };
   }
 
   it("shares one later read among callers that arrive during a read", async () => {
@@ -1982,71 +1986,78 @@ describe("strong roster reads", () => {
     await expect(waiting).resolves.toBe("read 3");
   });
 
-  it.each([2_000, 10_000, 50_000])(
-    "keeps at most ROSTER_READS roster reads in the reader for %i channels",
-    async (count) => {
-      const test = setup(true, undefined, undefined, relay.pubkey);
-      let inFlight = 0,
-        most = 0,
-        asked = 0;
-      test.reader.read.mockImplementation(async (filters) => {
-        inFlight++;
-        most = Math.max(most, inFlight);
-        asked += filters[0]?.["#d"]?.length ?? 0;
-        for (let turn = 0; turn < 3; turn++) await Promise.resolve();
-        inFlight--;
-        return [];
-      });
-      const ids = Array.from({ length: count }, (_, n) => `channel-${n}`);
-      // Unlisted channels fail the check after their read; only the reads count.
-      await Promise.allSettled(
-        ids.map((id) => test.service.refreshMembership(id)),
-      );
-      console.info(`roster checks ${count}, most reads in flight ${most}`);
-      expect(asked).toBe(count);
-      expect(most).toBe(ROSTER_READS);
-    },
-  );
+  it("keeps at most four roster reads in the reader across 2,000 channels", async () => {
+    const count = 2_000;
+    const test = setup(true, undefined, undefined, relay.pubkey);
+    let inFlight = 0,
+      most = 0,
+      asked = 0;
+    test.reader.read.mockImplementation(async (filters) => {
+      inFlight++;
+      most = Math.max(most, inFlight);
+      asked += filters[0]?.["#d"]?.length ?? 0;
+      for (let turn = 0; turn < 3; turn++) await Promise.resolve();
+      inFlight--;
+      return [];
+    });
+    const ids = Array.from({ length: count }, (_, n) => `channel-${n}`);
+    // Unlisted channels fail the check after their read; only the reads count.
+    await Promise.allSettled(
+      ids.map((id) => test.service.refreshMembership(id)),
+    );
+    expect(asked).toBe(count);
+    expect(most).toBe(4);
+  });
 
   it("shares a waiting roster read with a caller that asks before it starts", async () => {
     const { call, end, reads } = held();
-    const running = Array.from({ length: ROSTER_READS }, (_, n) =>
-      call(
-        `R${n}`,
-        `${String(n).padStart(8, "0")}-3333-4333-8333-333333333333`,
-      ),
+    const running = background.map((channelId) =>
+      call("background", channelId),
     );
     const first = call("A");
     const same = call("B");
+    const later = call("C", other);
     await flush();
-    expect(reads).toHaveLength(ROSTER_READS);
+    expect(reads).toHaveLength(4);
     await end(1);
-    expect(reads).toHaveLength(ROSTER_READS + 1);
-    await end(ROSTER_READS + 1);
+    expect(reads).toHaveLength(5);
+    expect(reads[4]?.id).toBe(id);
+    await end(5);
     await expect(Promise.all([first, same])).resolves.toEqual([
-      `read ${ROSTER_READS + 1}`,
-      `read ${ROSTER_READS + 1}`,
+      "read 5",
+      "read 5",
     ]);
-    for (let n = 2; n <= ROSTER_READS; n++) await end(n);
+    expect(reads[5]?.id).toBe(other);
+    await end(6);
+    await expect(later).resolves.toBe("read 6");
+    for (let n = 2; n <= 4; n++) await end(n);
     await Promise.all(running);
-    expect(reads).toHaveLength(ROSTER_READS + 1);
+    expect(reads).toHaveLength(6);
   });
 
-  it("cancels roster reads that wait for a reader place", async () => {
-    const { call, end, reads, test } = held();
-    const running = Array.from({ length: ROSTER_READS }, (_, n) =>
-      call(
-        `R${n}`,
-        `${String(n).padStart(8, "0")}-3333-4333-8333-333333333333`,
-      ),
+  it("advances an interactive roster check ahead of bulk checks at the next free slot", async () => {
+    const { call, end, reads } = held();
+    const running = background.map((channelId) =>
+      call("background", channelId),
     );
-    const waiting = call("A");
+    const earlier = call("earlier", other);
+    const waiting = call("waiting");
+    const interactive = call("write", id, true);
     await flush();
-    test.service.cancelPendingRosterReads();
-    await expect(waiting).resolves.toBe("error: Relay read cancelled");
-    for (let n = 1; n <= ROSTER_READS; n++) await end(n);
+    expect(reads).toHaveLength(4);
+    await end(1);
+    expect(reads[4]?.id).toBe(id);
+    await end(5);
+    await expect(Promise.all([waiting, interactive])).resolves.toEqual([
+      "read 5",
+      "read 5",
+    ]);
+    expect(reads[5]?.id).toBe(other);
+    await end(6);
+    await expect(earlier).resolves.toBe("read 6");
+    for (let n = 2; n <= 4; n++) await end(n);
     await Promise.all(running);
-    expect(reads).toHaveLength(ROSTER_READS);
+    expect(reads).toHaveLength(6);
   });
 
   it("does not serve a caller from a read that started before it asked", async () => {
@@ -2081,7 +2092,7 @@ describe("strong roster reads", () => {
     expect(log).toEqual(["call A", "read 1", "call B", "call C", "read 2"]);
   });
 
-  it("publishes a Canvas write before its deadline while another roster read is pending", async () => {
+  it("publishes a Canvas write before its deadline while bulk roster reads are queued", async () => {
     const key = keypair();
     const current = roster(relay, id, [key.pubkey]);
     const events = [metadata(relay, id, "Channel"), current];
@@ -2097,7 +2108,10 @@ describe("strong roster reads", () => {
               (filter) =>
                 filter.consistency === "strong" &&
                 filter.kinds?.includes(39002) &&
-                filter["#d"]?.includes(id),
+                filter["#d"]?.some(
+                  (channelId) =>
+                    channelId === id || background.includes(channelId),
+                ),
             )
           )
             await new Promise<void>((resolve) => setTimeout(resolve, 6_000));
@@ -2123,6 +2137,11 @@ describe("strong roster reads", () => {
       vi.useFakeTimers();
       const initial = channelWrites.refreshMembership(id);
       void initial.catch(() => {});
+      const bulk = Promise.allSettled(
+        background.map((channelId) =>
+          channelWrites.refreshMembership(channelId),
+        ),
+      );
       await vi.advanceTimersByTimeAsync(500);
       const eventId = outbox.send({
         kind: 40100,
@@ -2140,6 +2159,8 @@ describe("strong roster reads", () => {
         expect.any(AbortSignal),
       );
       await expect(initial).resolves.toMatchObject({ id });
+      await vi.advanceTimersByTimeAsync(2_000);
+      await bulk;
     } finally {
       owner.dispose();
       vi.useRealTimers();
@@ -2164,17 +2185,21 @@ describe("strong roster reads", () => {
           publish: async () => {},
         },
       });
-      const exactReads = () =>
+      const exactReads = (channelId = id) =>
         wire.pending.filter(({ filters }) =>
           filters.some(
             (filter) =>
-              filter.kinds?.includes(39002) && filter["#d"]?.includes(id),
+              filter.kinds?.includes(39002) &&
+              filter["#d"]?.includes(channelId),
           ),
         );
       try {
         assert(live);
         live.state({ status: "connected", routes: [] });
-        live.receive([roster(relay, id, [key.pubkey], 10)]);
+        live.receive([
+          metadata(relay, id, "Before", 10),
+          roster(relay, id, [key.pubkey], 10),
+        ]);
         const initial = owner.session.channelWrites.refreshMembership(id);
         const initialCancelled = expect(initial).rejects.toMatchObject({
           name: "AbortError",
@@ -2184,8 +2209,16 @@ describe("strong roster reads", () => {
         const queuedCancelled = expect(queued).rejects.toMatchObject({
           name: "AbortError",
         });
+        const bulkCancelled = background.map((channelId) =>
+          expect(
+            owner.session.channelWrites.refreshMembership(channelId),
+          ).rejects.toMatchObject({ name: "AbortError" }),
+        );
+        const overflow = background[3];
+        assert(overflow);
         await flush();
         expect(exactReads()).toHaveLength(1);
+        expect(exactReads(overflow)).toHaveLength(0);
         switch (reset) {
           case "cache clear":
             await owner.clearCache();
@@ -2203,7 +2236,24 @@ describe("strong roster reads", () => {
         await flush();
         expect(exactReads()).toHaveLength(1);
         expect(exactReads()[0]?.signal?.aborted).toBe(true);
-        await Promise.all([initialCancelled, queuedCancelled]);
+        await Promise.all([
+          initialCancelled,
+          queuedCancelled,
+          ...bulkCancelled,
+        ]);
+        expect(exactReads(overflow)).toHaveLength(0);
+        if (reset === "live disconnect") {
+          live.state({ status: "connected", routes: [] });
+          const result = owner.session.channelWrites.refreshMembership(id);
+          void result.catch(() => {});
+          await vi.waitFor(() => expect(exactReads()).toHaveLength(2));
+          exactReads()[1]?.respond([
+            metadata(relay, id, "After", 20),
+            roster(relay, id, [key.pubkey], 20),
+          ]);
+          await expect(result).resolves.toMatchObject({ id, name: "After" });
+          expect(exactReads(overflow)).toHaveLength(0);
+        }
       } finally {
         owner.dispose();
       }

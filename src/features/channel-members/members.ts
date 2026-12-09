@@ -285,7 +285,11 @@ async function addOneMember(
   await outbox.ready();
   checkAccess();
   // This existing session operation verifies the connected relay's signed roster.
-  await session.channelWrites.refreshMembership(channelId);
+  const refreshMembership = () =>
+    session.channelWrites.refreshMembership(channelId, {
+      interactive: intent.migration === undefined,
+    });
+  await refreshMembership();
   checkAccess();
   const journal = receipts ?? outbox;
   // Only a roster-confirmed prior addition may be superseded by explicit Add.
@@ -368,7 +372,7 @@ async function addOneMember(
     intent.confirmed = false;
     await waitForAddition(journal, id, signal);
     check();
-    await session.channelWrites.refreshMembership(channelId);
+    await refreshMembership();
     check();
     if (!channel()?.members?.includes(pubkey))
       throw new Error(
@@ -434,7 +438,7 @@ async function addOneMember(
             signal,
           );
           // Finish the fresh membership check while the original is recoverable.
-          await session.channelWrites.refreshMembership(channelId);
+          await refreshMembership();
           check();
           return recorded ? "recorded" : undefined;
         },
@@ -725,9 +729,11 @@ async function addMemberBatch(
       !(soloParticipant && knownAgent(session, key)),
   );
   if (eligible.length < 2) return confirmed;
-  const before = allowed()
-    ? await attempt(() => session.channelWrites.refreshMembership(channelId))
-    : undefined;
+  const refreshMembership = () =>
+    session.channelWrites.refreshMembership(channelId, {
+      interactive: migration === undefined,
+    });
+  const before = allowed() ? await attempt(refreshMembership) : undefined;
   signal.throwIfAborted();
   if (!before || !allowed()) return confirmed;
   const groups = new Map<string | undefined, string[]>();
@@ -752,10 +758,7 @@ async function addMemberBatch(
         for (let start = 0; start < keys.length; start += batchLimit) {
           // Each later write reads the roster again, so it never names someone
           // admitted meanwhile, whose role an explicit one would overwrite.
-          if (dispatched)
-            roster = await attempt(() =>
-              session.channelWrites.refreshMembership(channelId),
-            );
+          if (dispatched) roster = await attempt(refreshMembership);
           if (!roster || !allowed()) break;
           const recipients = keys.slice(start, start + batchLimit).filter(
             (key) =>
@@ -895,9 +898,7 @@ async function addMemberBatch(
           // For ordinary additions, a refusal or unknown result leaves the roster to decide.
           await attempt(() => waitForAddition(outbox, id, signal));
         }
-    const after = sent
-      ? await attempt(() => session.channelWrites.refreshMembership(channelId))
-      : before;
+    const after = sent ? await attempt(refreshMembership) : before;
     for (const key of eligible)
       if (after?.members?.includes(key)) confirmed.add(key);
     return confirmed;
