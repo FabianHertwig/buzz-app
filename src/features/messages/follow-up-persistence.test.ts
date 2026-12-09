@@ -346,6 +346,7 @@ it.each([
   "direct send",
   "second row after removal",
   "direct send after removal",
+  "direct send after removal before the roster read",
 ])(
   "publishes on Send while bulk roster checks are waiting (%s)",
   async (state) => {
@@ -358,7 +359,8 @@ it.each([
     );
     const direct = state.startsWith("direct send");
     const second = state.startsWith("second row");
-    const removed = state.endsWith("after removal");
+    const removed = state.includes("after removal");
+    const beforeRosterRead = state.endsWith("before the roster read");
     const initial = fixture();
     const first = !direct || removed ? initial.enqueue() : undefined;
     const nextText = "Second follow-up";
@@ -370,6 +372,7 @@ it.each([
       channelId: string;
       respond: (events: RelayEvent[]) => void;
     }[] = [];
+    const controller = new AbortController();
     const writes = createChannelWrites(
       h.owner.outbox,
       h.session.channels,
@@ -379,20 +382,22 @@ it.each([
           return new Promise((respond) => reads.push({ channelId, respond }));
         },
       },
-      new AbortController().signal,
+      controller.signal,
       undefined,
       undefined,
       undefined,
       relay.pubkey,
     );
     let validations = 0;
+    const rosterGate = Promise.withResolvers<void>();
     vi.spyOn(
       h.session.channelWrites,
       "prioritizeRosterRead",
     ).mockImplementation(writes.prioritizeRosterRead);
     vi.spyOn(h.session.channelWrites, "refreshMembership").mockImplementation(
-      (channelId, options) => {
+      async (channelId, options) => {
         validations++;
+        if (beforeRosterRead && validations === 1) await rosterGate.promise;
         return writes.refreshMembership(channelId, options);
       },
     );
@@ -433,6 +438,7 @@ it.each([
         if (!button) throw new Error("Send button is missing");
         fireEvent.click(button);
       }
+      rosterGate.resolve();
       const events = [
         metadata(relay, message.channelId, "Chat"),
         roster(relay, message.channelId, [viewer, agent]),
@@ -465,6 +471,8 @@ it.each([
       });
       await vi.waitFor(() => expect(h.queue.snapshot()).toEqual([]));
     } finally {
+      controller.abort();
+      rosterGate.resolve();
       writes.cancelPendingRosterReads();
       for (const read of reads) read.respond([]);
       await bulk;

@@ -540,13 +540,12 @@ function createQueue(session: RelaySession) {
       // Remove may cancel its own validation; other windows still need the lock.
       validating.add(entry.id);
       if (entry.beforeRelease)
-        await entry.beforeRelease(
-          () =>
-            passing.has(entry.id) ||
-            entries.some(
-              (item) =>
-                item.channelId === entry.channelId && requested.has(item.id),
-            ),
+        await entry.beforeRelease(() =>
+          entries.some(
+            (item) =>
+              item.channelId === entry.channelId &&
+              (passing.has(item.id) || requested.has(item.id)),
+          ),
         );
       validating.delete(entry.id);
       const owner =
