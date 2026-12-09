@@ -380,109 +380,6 @@ it.each([
   expect(screen.queryByRole("button", { name })).toBeNull();
 });
 
-const copy = (
-  managed?: NonNullable<
-    NonNullable<
-      NonNullable<PluginManifest["host"]>["processes"]
-    >[number]["managed"]
-  >,
-  origins = ["https://downloads.example"],
-): PluginManifest => ({
-  ...manifest(false),
-  host: {
-    networkOrigins: origins,
-    processes: [{ id: "tool", program: "tool", ...(managed && { managed }) }],
-  },
-});
-it("shows a managed copy's folder, entry and download origins", async () => {
-  render(
-    <PluginAccessReview
-      manifest={copy({
-        dir: "tool",
-        entry: "bin/tool",
-        envPresence: ["KEY"],
-        envFolders: ["TOOL_HOME"],
-      })}
-    />,
-  );
-  fireEvent.click(screen.getByRole("button", { name: /Start tool/ }));
-  await waitFor(() =>
-    expect(screen.getByText("tool/<version>/bin/tool")).toBeVisible(),
-  );
-  expect(
-    screen.getAllByText("https://downloads.example")[0],
-  ).toBeInTheDocument();
-  expect(screen.getByText("KEY")).toBeVisible();
-  expect(screen.getByText("TOOL_HOME")).toBeVisible();
-});
-it.each([
-  ["adding", undefined, { dir: "tool" }, undefined],
-  ["changing", { dir: "tool" }, { dir: "tool", entry: "other" }, undefined],
-  [
-    "adding a folder variable to",
-    { dir: "tool" },
-    { dir: "tool", envFolders: ["TOOL_HOME"] },
-    undefined,
-  ],
-  [
-    "widening the origins of",
-    { dir: "tool" },
-    { dir: "tool" },
-    ["https://other.example"],
-  ],
-] as const)(
-  "counts %s a managed copy as changed access",
-  (_, before, after, origins) => {
-    render(
-      <PluginAccessReview
-        manifest={copy(after, origins && [...origins])}
-        previousManifest={copy(before)}
-      />,
-    );
-    expect(
-      within(
-        screen.getByRole("region", { name: "Changed declarations" }),
-      ).getByRole("button", { name: /Start tool/ }),
-    ).toBeVisible();
-  },
-);
-
-const harness = (chosen: boolean): PluginManifest => ({
-  ...manifest(false),
-  host: { processes: [{ id: "harness", program: "harness", chosen }] },
-});
-it("shows a chosen process as any program the plugin names", async () => {
-  render(<PluginAccessReview manifest={harness(true)} />);
-  fireEvent.click(
-    screen.getByRole("button", {
-      name: /Start any program the plugin names/,
-    }),
-  );
-  await waitFor(() =>
-    expect(
-      screen.getByText(
-        /by name on PATH or by its path, with any arguments and standard input, using your account’s full access/,
-      ),
-    ).toBeVisible(),
-  );
-  expect(
-    screen.queryByText(/Allows further arguments/),
-  ).not.toBeInTheDocument();
-  expect(screen.queryByText("harness")).not.toBeInTheDocument();
-});
-it("counts choosing the program as changed access", () => {
-  render(
-    <PluginAccessReview
-      manifest={harness(true)}
-      previousManifest={harness(false)}
-    />,
-  );
-  expect(
-    within(
-      screen.getByRole("region", { name: "Changed declarations" }),
-    ).getByRole("button", { name: /Start any program the plugin names/ }),
-  ).toBeVisible();
-
 type Slot = NonNullable<NonNullable<PluginManifest["host"]>["secrets"]>[number];
 const ORIGINS = ["https://a.example.com", "https://b.example.com"];
 const slot = (overrides: Partial<Slot> = {}): Slot => ({
@@ -682,4 +579,108 @@ it("shows a changed slot's previous and new scope side by side", async () => {
   expect(details).toHaveTextContent(
     /Previously.*https:\/\/b\.example\.com.*Methods: any.*Bearer <credential>.*After this update.*GET.*X-API-Key.*the credential alone/,
   );
+});
+
+const copy = (
+  managed?: NonNullable<
+    NonNullable<
+      NonNullable<PluginManifest["host"]>["processes"]
+    >[number]["managed"]
+  >,
+  origins = ["https://downloads.example"],
+): PluginManifest => ({
+  ...manifest(false),
+  host: {
+    networkOrigins: origins,
+    processes: [{ id: "tool", program: "tool", ...(managed && { managed }) }],
+  },
+});
+it("shows a managed copy's folder, entry and download origins", async () => {
+  render(
+    <PluginAccessReview
+      manifest={copy({
+        dir: "tool",
+        entry: "bin/tool",
+        envPresence: ["KEY"],
+        envFolders: ["TOOL_HOME"],
+      })}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Start tool/ }));
+  await waitFor(() =>
+    expect(screen.getByText("tool/<version>/bin/tool")).toBeVisible(),
+  );
+  expect(
+    screen.getAllByText("https://downloads.example")[0],
+  ).toBeInTheDocument();
+  expect(screen.getByText("KEY")).toBeVisible();
+  expect(screen.getByText("TOOL_HOME")).toBeVisible();
+});
+it.each([
+  ["adding", undefined, { dir: "tool" }, undefined],
+  ["changing", { dir: "tool" }, { dir: "tool", entry: "other" }, undefined],
+  [
+    "adding a folder variable to",
+    { dir: "tool" },
+    { dir: "tool", envFolders: ["TOOL_HOME"] },
+    undefined,
+  ],
+  [
+    "widening the origins of",
+    { dir: "tool" },
+    { dir: "tool" },
+    ["https://other.example"],
+  ],
+] as const)(
+  "counts %s a managed copy as changed access",
+  (_, before, after, origins) => {
+    render(
+      <PluginAccessReview
+        manifest={copy(after, origins && [...origins])}
+        previousManifest={copy(before)}
+      />,
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: "Changed declarations" }),
+      ).getByRole("button", { name: /Start tool/ }),
+    ).toBeVisible();
+  },
+);
+
+const harness = (chosen: boolean): PluginManifest => ({
+  ...manifest(false),
+  host: { processes: [{ id: "harness", program: "harness", chosen }] },
+});
+it("shows a chosen process as any program the plugin names", async () => {
+  render(<PluginAccessReview manifest={harness(true)} />);
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: /Start any program the plugin names/,
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByText(
+        /by name on PATH or by its path, with any arguments and standard input, using your account’s full access/,
+      ),
+    ).toBeVisible(),
+  );
+  expect(
+    screen.queryByText(/Allows further arguments/),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText("harness")).not.toBeInTheDocument();
+});
+it("counts choosing the program as changed access", () => {
+  render(
+    <PluginAccessReview
+      manifest={harness(true)}
+      previousManifest={harness(false)}
+    />,
+  );
+  expect(
+    within(
+      screen.getByRole("region", { name: "Changed declarations" }),
+    ).getByRole("button", { name: /Start any program the plugin names/ }),
+  ).toBeVisible();
 });

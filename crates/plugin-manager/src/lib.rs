@@ -134,6 +134,9 @@ pub struct HostGrants {
     /// HTTPS address, one hop at a time, with no cookies; never its HTML.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_pages: bool,
+    /// Credential slots, each with the requests its credential may be sent with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub secrets: Vec<secret_slots::SecretSlot>,
     /// `host.webhookGateway` may read the gateway a community advertises in
     /// its NIP-11 `webhook_gateway_api` and PUT integration settings there,
     /// signed as the user.
@@ -143,9 +146,6 @@ pub struct HostGrants {
     /// Every plugin can read them without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub device_setting_writes: bool,
-    /// Credential slots, each with the requests its credential may be sent with.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub secrets: Vec<secret_slots::SecretSlot>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -1417,12 +1417,12 @@ pub struct Manager {
     packaged_fetch: std::sync::Arc<std::sync::Mutex<managed::PackagedFetch>>,
     automatic: automatic::Session,
     policy_signer: Option<String>,
-    /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
-    buzz_version: Option<BuzzVersion>,
     /// Where saved plugin credentials live, or why that folder can't be found.
     /// Unfound is never empty: credentials may have been saved there, so
     /// nothing that must purge them first can go ahead.
     vault: secret_vault::Result<secret_vault::Root>,
+    /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
+    buzz_version: Option<BuzzVersion>,
 }
 /// Exclusive credential management for one action in one profile.
 struct Credentials<'a> {
@@ -1528,9 +1528,9 @@ impl Manager {
             automatic: Default::default(),
             policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
                 .then(|| managed::PACKAGED_SIGNER.to_owned()),
-            buzz_version: None,
             vault,
             home,
+            buzz_version: None,
         })
     }
     /// Refuse to install a plugin, or update, reload or roll one back, when its
@@ -4527,6 +4527,7 @@ mod tests {
 
     #[test]
     fn a_rollback_to_a_version_that_needs_a_newer_buzz_is_refused() {
+        use secret_vault::{Error, Vault};
         let temp = tempfile::tempdir().unwrap();
         let open = |version: &str| {
             Manager::open(Some(temp.path().into()), "test", false)
@@ -4536,32 +4537,53 @@ mod tests {
         let source = temp.path().join("build");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
-        let install = |manager: &Manager, min: &str| {
-            fs::write(
-                source.join("manifest.json"),
-                format!(
-                    r#"{{"id":"example.page","name":"Example","apiVersion":1,"minBuzzVersion":"{min}"}}"#
-                ),
-            )
-            .unwrap();
+        // Each version authorizes its credential for a different origin, so
+        // rolling back would purge the current one.
+        let install = |manager: &Manager, min: &str, origin: &str| {
+            let manifest = serde_json::json!({
+                "id": "example.page", "name": "Example", "apiVersion": 1,
+                "minBuzzVersion": min,
+                "host": {"commands": [], "networkOrigins": [origin], "secrets": [{
+                    "id": "api", "label": "API key", "origins": [origin],
+                    "header": "authorization", "scheme": "Bearer"}]}
+            });
+            fs::write(source.join("manifest.json"), manifest.to_string()).unwrap();
             sign_source(&source);
-            manager
+            let revision = manager
                 .install(&source)
                 .unwrap()
                 .plugins
                 .into_iter()
                 .find(|plugin| plugin.manifest.id == "example.page")
                 .unwrap()
-                .revision
+                .revision;
+            let manifest: Manifest = serde_json::from_value(manifest).unwrap();
+            (revision, manifest.host.unwrap().secrets.remove(0))
         };
         // Installed and updated on Buzz 1.5, then rolled back on Buzz 1.4.
         let newer = open("1.5.0");
-        install(&newer, "1.5.0");
-        let current = install(&newer, "1.0.0");
+        install(&newer, "1.5.0", "https://one.example");
+        let (current, slot) = install(&newer, "1.0.0", "https://two.example");
         assert_eq!(
             plugin_info(&newer).manifest.min_buzz_version.as_deref(),
             Some("1.0.0")
         );
+        newer.change("enable", "example.page").unwrap();
+        let vault = Vault::open(
+            newer.vault.clone().unwrap(),
+            Arc::new(secret_vault::tests::FakeKeys::default()),
+        )
+        .unwrap();
+        let namespace = secret_vault::namespace(&newer.home, &newer.profile).unwrap();
+        let owner = "a".repeat(64);
+        vault
+            .save(&owner, &namespace, "example.page", &slot, b"sk-test-DUMMY")
+            .unwrap();
+        let read = || {
+            vault
+                .read(&owner, &namespace, "example.page", &slot)
+                .map(drop)
+        };
         let older = open("1.4.0");
         let error = older.change("rollback", "example.page").err().unwrap();
         assert!(error.contains("needs Buzz 1.5.0 or later"), "{error}");
@@ -4573,20 +4595,22 @@ mod tests {
             .find(|plugin| plugin.manifest.id == "example.page")
             .unwrap();
         assert_eq!(plugin.revision, current);
-        assert!(plugin.previous.is_some());
-        // The Buzz it needs can still roll back.
-        let rolled_back = newer
-            .change("rollback", "example.page")
+        let previous = plugin.previous.unwrap();
+        // The refused rollback removes no saved credential.
+        assert!(read().is_ok());
+        // The Buzz it needs can still roll back, which purges as usual.
+        newer.change("rollback", "example.page").unwrap();
+        let plugin = newer
+            .catalog()
             .unwrap()
             .plugins
             .into_iter()
             .find(|plugin| plugin.manifest.id == "example.page")
             .unwrap();
+        assert_eq!(plugin.revision, previous);
         // The catalog reports the restored revision's minimum.
-        assert_eq!(
-            rolled_back.manifest.min_buzz_version.as_deref(),
-            Some("1.5.0")
-        );
+        assert_eq!(plugin.manifest.min_buzz_version.as_deref(), Some("1.5.0"));
+        assert!(matches!(read(), Err(Error::Missing)));
     }
 
     #[test]

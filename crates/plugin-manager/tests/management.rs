@@ -1623,7 +1623,7 @@ fn saved_states_matching_the_current_default_become_unset_once() {
         .to_string(),
     )
     .unwrap();
-    let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+    let manager = open(Some(home.path().into()), "test", false).unwrap();
     manager.catalog().unwrap();
     assert_eq!(
         saved_overrides(&root),
@@ -1634,7 +1634,7 @@ fn saved_states_matching_the_current_default_become_unset_once() {
     );
     // Later choices that match a default are kept rather than cleared again.
     manager.change("disable", "buzz.usage").unwrap();
-    Manager::open(Some(home.path().into()), "test", false)
+    open(Some(home.path().into()), "test", false)
         .unwrap()
         .catalog()
         .unwrap();
@@ -2099,7 +2099,7 @@ fn bundled_docs_upgrade_preserves_the_signed_external_install_and_bundled_choice
         fs::write(&path, serde_json::to_vec(&registry).unwrap()).unwrap();
 
         for _ in 0..2 {
-            let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            let reopened = open(Some(home.path().into()), "test", false).unwrap();
             let catalog = reopened.catalog().unwrap();
             let bundled = catalog
                 .plugins
