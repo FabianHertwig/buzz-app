@@ -433,7 +433,7 @@ export function createChannelWrites(
       interactive = false,
       writeSignal,
     }: {
-      interactive?: boolean;
+      interactive?: boolean | (() => boolean);
       writeSignal?: AbortSignal;
     } = {},
   ) {
@@ -446,7 +446,11 @@ export function createChannelWrites(
     // immediately so it cannot spend that deadline waiting for a prior read.
     const events = await (writeSignal
       ? readRoster(id, relayAuthor, AbortSignal.any([signal, writeSignal]))
-      : strongRoster(id, relayAuthor, interactive));
+      : strongRoster(
+          id,
+          relayAuthor,
+          typeof interactive === "function" ? interactive() : interactive,
+        ));
     const channel =
       channels.list().channels.find((item) => item.id === id) ??
       channels.get?.(id);

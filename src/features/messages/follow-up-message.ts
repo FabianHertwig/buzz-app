@@ -32,7 +32,7 @@ export function followUpMessage(
         );
       const channel = await session.channelWrites.refreshMembership(
         message.channelId,
-        { interactive: interactive() },
+        { interactive },
       );
       if (message.recipients.some((key) => !channel.members?.includes(key)))
         throw new Error(

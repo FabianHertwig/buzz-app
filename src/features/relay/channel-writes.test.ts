@@ -1738,26 +1738,70 @@ describe("starting a Solo chat", () => {
     expect(test.channels.abandon).not.toHaveBeenCalled();
   });
 
-  it("reads a starting chat's roster only once the relay has its create", async () => {
-    const test = setup(true, undefined, undefined, "b".repeat(64));
-    test.setItems([{ event, delivery: "sending" }]);
-    const roster = () =>
-      (
-        test.reader.read.mock.calls as unknown as [{ kinds?: number[] }[]][]
-      ).filter(([filters]) =>
-        filters.some((filter) => filter.kinds?.includes(39002)),
-      ).length;
-    const { ready } = test.service.start(id, "Work", [agent]);
-    const membership = test.service.refreshMembership(id);
-    membership.catch(() => {});
-    await flush();
-    expect(roster()).toBe(0);
-    test.setItems([{ event, delivery: "accepted" }]);
-    for (const fn of test.listeners) fn();
-    await ready;
-    await membership.catch(() => {});
-    expect(roster()).toBe(1);
-  });
+  it.each([false, true])(
+    "checks for a Send after waiting for chat creation (%s)",
+    async (send) => {
+      const relay = keypair();
+      const test = setup(true, undefined, undefined, relay.pubkey);
+      test.setItems([{ event, delivery: "sending" }]);
+      test.resolve.mockImplementation(async () => {
+        test.setList(listed([viewer, agent]));
+      });
+      const reads: {
+        id: string;
+        respond: (events: RelayEvent[]) => void;
+      }[] = [];
+      test.reader.read.mockImplementation(
+        (filters) =>
+          new Promise((respond) => {
+            const channelId = filters[0]?.["#d"]?.[0];
+            assert(channelId);
+            reads.push({ id: channelId, respond });
+          }),
+      );
+      const bulk = Promise.allSettled(
+        Array.from({ length: 5 }, (_, n) =>
+          test.service.refreshMembership(`bulk-${n}`),
+        ),
+      );
+      const { ready } = test.service.start(id, "Work", [agent]);
+      let interactive = false;
+      const membership = test.service.refreshMembership(id, {
+        interactive: () => interactive,
+      });
+      void membership.catch(() => {});
+      try {
+        await flush();
+        expect(reads.map((read) => read.id)).toEqual([
+          "bulk-0",
+          "bulk-1",
+          "bulk-2",
+          "bulk-3",
+        ]);
+        interactive = send;
+        test.setItems([{ event, delivery: "accepted" }]);
+        for (const fn of test.listeners) fn();
+        await ready;
+        await flush();
+        reads[0]?.respond([]);
+        if (!send) {
+          await vi.waitFor(() => expect(reads[4]?.id).toBe("bulk-4"));
+          reads[4]?.respond([]);
+        }
+        const next = send ? 4 : 5;
+        await vi.waitFor(() => expect(reads[next]?.id).toBe(id));
+        reads[next]?.respond([
+          metadata(relay, id, "Work"),
+          roster(relay, id, [viewer, agent]),
+        ]);
+        await expect(membership).resolves.toMatchObject({ id });
+      } finally {
+        test.service.cancelPendingRosterReads();
+        for (const read of reads) read.respond([]);
+        await bulk;
+      }
+    },
+  );
 
   it("drops the pending chat when the relay refuses the create", async () => {
     const test = setup();

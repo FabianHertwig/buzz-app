@@ -339,8 +339,8 @@ it("restores ordered payloads in the same account/community without automaticall
   ).toEqual(["Second"]);
 });
 
-it.each(["restored", "already releasing"])(
-  "publishes a queued follow-up on Send while bulk roster checks are waiting (%s)",
+it.each(["restored", "already releasing", "second row", "direct send"])(
+  "publishes on Send while bulk roster checks are waiting (%s)",
   async (state) => {
     vi.stubGlobal(
       "ResizeObserver",
@@ -349,8 +349,12 @@ it.each(["restored", "already releasing"])(
         disconnect() {}
       },
     );
+    const direct = state === "direct send";
+    const second = state === "second row";
     const initial = fixture();
-    const id = initial.enqueue();
+    if (!direct) initial.enqueue();
+    const nextText = "Second follow-up";
+    if (second) initial.enqueue({ ...message, text: nextText });
     const h = state === "restored" ? fixture() : initial;
     await h.owner.ready;
     const relay = keypair();
@@ -373,14 +377,14 @@ it.each(["restored", "already releasing"])(
       undefined,
       relay.pubkey,
     );
-    let validating = false;
+    let validations = 0;
     vi.spyOn(
       h.session.channelWrites,
       "prioritizeRosterRead",
     ).mockImplementation(writes.prioritizeRosterRead);
     vi.spyOn(h.session.channelWrites, "refreshMembership").mockImplementation(
       (channelId, options) => {
-        validating = true;
+        validations++;
         return writes.refreshMembership(channelId, options);
       },
     );
@@ -391,41 +395,65 @@ it.each(["restored", "already releasing"])(
     );
     try {
       await vi.waitFor(() => expect(reads).toHaveLength(4));
-      render(
-        createElement(QueuedFollowUps, {
-          session: h.session,
-          channelId: message.channelId,
-          disabled: false,
-          focusComposer() {},
-        }),
-      );
       let slot = 0;
-      if (state === "already releasing") {
+      if (state === "already releasing" || second) {
         h.finish();
-        await vi.waitFor(() => expect(validating).toBe(true));
+        await vi.waitFor(() => expect(validations).toBe(1));
         // Automatic release leaves the earlier bulk check first.
         reads[slot++]?.respond([]);
         await vi.waitFor(() => expect(reads[4]?.channelId).toBe("bulk-4"));
       }
-      fireEvent.click(screen.getByRole("button", { name: "Send" }));
-      await vi.waitFor(() => expect(validating).toBe(true));
+      if (direct) {
+        h.finish();
+        h.enqueue();
+      } else {
+        render(
+          createElement(QueuedFollowUps, {
+            session: h.session,
+            channelId: message.channelId,
+            disabled: false,
+            focusComposer() {},
+          }),
+        );
+        const button = screen.getAllByRole("button", { name: "Send" })[
+          second ? 1 : 0
+        ];
+        if (!button) throw new Error("Send button is missing");
+        fireEvent.click(button);
+      }
+      const events = [
+        metadata(relay, message.channelId, "Chat"),
+        roster(relay, message.channelId, [viewer, agent]),
+      ];
+      await vi.waitFor(() => expect(validations).toBe(1));
       reads[slot]?.respond([]);
       await vi.waitFor(() =>
         expect(reads[4 + slot]?.channelId).toBe(message.channelId),
       );
-      reads[4 + slot]?.respond([
-        metadata(relay, message.channelId, "Chat"),
-        roster(relay, message.channelId, [viewer, agent]),
-      ]);
+      reads[4 + slot]?.respond(events);
       await vi.waitFor(() =>
-        expect(h.publish).toHaveBeenCalledExactlyOnceWith(
+        expect(h.publish).toHaveBeenNthCalledWith(
+          1,
           expect.objectContaining({ kind: 9, content: message.text }),
           expect.any(AbortSignal),
         ),
       );
-      await vi.waitFor(() =>
-        expect(followUpStorage(scope).has(id)).toBe(false),
-      );
+      if (second) {
+        await vi.waitFor(() => expect(validations).toBe(2));
+        reads[2]?.respond([]);
+        await vi.waitFor(() =>
+          expect(reads[7]?.channelId).toBe(message.channelId),
+        );
+        reads[7]?.respond(events);
+        await vi.waitFor(() =>
+          expect(h.publish).toHaveBeenNthCalledWith(
+            2,
+            expect.objectContaining({ kind: 9, content: nextText }),
+            expect.any(AbortSignal),
+          ),
+        );
+      }
+      await vi.waitFor(() => expect(h.queue.snapshot()).toEqual([]));
     } finally {
       writes.cancelPendingRosterReads();
       for (const read of reads) read.respond([]);

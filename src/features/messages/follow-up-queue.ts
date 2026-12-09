@@ -540,7 +540,14 @@ function createQueue(session: RelaySession) {
       // Remove may cancel its own validation; other windows still need the lock.
       validating.add(entry.id);
       if (entry.beforeRelease)
-        await entry.beforeRelease(() => requested.has(entry.id));
+        await entry.beforeRelease(
+          () =>
+            passing.has(entry.id) ||
+            entries.some(
+              (item) =>
+                item.channelId === entry.channelId && requested.has(item.id),
+            ),
+        );
       validating.delete(entry.id);
       const owner =
         storage && entry.message ? await storage.owner() : undefined;
@@ -1140,7 +1147,13 @@ function createQueue(session: RelaySession) {
       const entry = entries.find((item) => item.id === id);
       if (entry) {
         requested.set(id, beforePublish);
-        if (validating.has(id)) entry.prioritizeRelease?.();
+        // An earlier row can be holding the chat lock while it validates.
+        entries
+          .find(
+            (item) =>
+              item.channelId === entry.channelId && validating.has(item.id),
+          )
+          ?.prioritizeRelease?.();
         void release(entry);
       }
     },
