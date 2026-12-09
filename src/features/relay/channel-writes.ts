@@ -39,6 +39,11 @@ function pause(ms: number, signal: AbortSignal) {
   });
 }
 
+/** The most strong roster reads in the relay reader at once. Checks of many
+ * channels, as after a reconnect, wait unsent beyond it, so the reader's queue
+ * does not grow with the number of channels. */
+export const ROSTER_READS = 4;
+
 /** Channel write commands use the same durable outbox and connection lifetime. */
 export function createChannelWrites(
   outbox: Outbox | undefined,
@@ -323,6 +328,9 @@ export function createChannelWrites(
   }
   type Roster = readonly RelayEvent[];
   type RosterRead = {
+    /** The read, before it has a reader place. Until then it starts after
+     * every caller that asks, so a new caller can share it. */
+    waiting?: Promise<Roster>;
     next?: {
       promise: Promise<Roster>;
       settle: (read: Promise<Roster>) => void;
@@ -338,6 +346,7 @@ export function createChannelWrites(
   function strongRoster(id: string, author: string): Promise<Roster> {
     const held = rosterReads.get(id);
     if (!held) return startRoster(id, author);
+    if (held.waiting) return held.waiting;
     if (!held.next) {
       let settle!: (read: Promise<Roster>) => void;
       let reject!: (error: DOMException) => void;
@@ -352,13 +361,44 @@ export function createChannelWrites(
   function startRoster(id: string, author: string) {
     const held: RosterRead = {};
     rosterReads.set(id, held);
-    const running = readRoster(id, author, signal);
+    let started = false;
+    const running = queuedRoster(id, author, () => {
+      started = true;
+      delete held.waiting;
+    });
+    if (!started) held.waiting = running;
     const ended = () => {
       if (held.next) held.next.settle(startRoster(id, author));
       else rosterReads.delete(id);
     };
     running.then(ended, ended);
     return running;
+  }
+  /** Strong roster reads waiting for one of the ROSTER_READS reader places,
+   * in the order they were asked for. */
+  const waitingRosters: { start: () => void; reject: (e: unknown) => void }[] =
+    [];
+  let rosterReadsInFlight = 0;
+  function queuedRoster(
+    id: string,
+    author: string,
+    started: () => void,
+  ): Promise<Roster> {
+    return new Promise<Roster>((resolve, reject) => {
+      const start = () => {
+        started();
+        rosterReadsInFlight++;
+        const running = readRoster(id, author, signal);
+        const ended = () => {
+          rosterReadsInFlight--;
+          waitingRosters.shift()?.start();
+        };
+        running.then(ended, ended);
+        resolve(running);
+      };
+      if (rosterReadsInFlight < ROSTER_READS) start();
+      else waitingRosters.push({ start, reject });
+    });
   }
   async function readRoster(id: string, author: string, signal: AbortSignal) {
     // Read metadata alongside the roster to catch missed archive or unarchive
@@ -377,6 +417,8 @@ export function createChannelWrites(
   // These callers have not entered the relay reader, so its invalidation
   // cannot reach them. Retire them with the reads already in the reader.
   function cancelPendingRosterReads() {
+    for (const waiting of waitingRosters.splice(0))
+      waiting.reject(new DOMException("Relay read cancelled", "AbortError"));
     for (const held of rosterReads.values()) {
       held.next?.reject(new DOMException("Relay read cancelled", "AbortError"));
       delete held.next;

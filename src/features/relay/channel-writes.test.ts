@@ -1,7 +1,7 @@
 import { assert, describe, expect, it, vi } from "vitest";
 import { verifyEvent } from "nostr-tools";
 import { SOLO_LABEL } from "../solo/labels";
-import { createChannelWrites } from "./channel-writes";
+import { createChannelWrites, ROSTER_READS } from "./channel-writes";
 import type { Outbox, OutgoingEvent } from "./outbox";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import {
@@ -1926,7 +1926,7 @@ describe("strong roster reads", () => {
       read.resolve(events);
       await flush();
     };
-    return { log, reads, nth, call, end };
+    return { log, reads, nth, call, end, test };
   }
 
   it("shares one later read among callers that arrive during a read", async () => {
@@ -1980,6 +1980,73 @@ describe("strong roster reads", () => {
     await expect(first).resolves.toBe("read 1");
     await end(3);
     await expect(waiting).resolves.toBe("read 3");
+  });
+
+  it.each([2_000, 10_000, 50_000])(
+    "keeps at most ROSTER_READS roster reads in the reader for %i channels",
+    async (count) => {
+      const test = setup(true, undefined, undefined, relay.pubkey);
+      let inFlight = 0,
+        most = 0,
+        asked = 0;
+      test.reader.read.mockImplementation(async (filters) => {
+        inFlight++;
+        most = Math.max(most, inFlight);
+        asked += filters[0]?.["#d"]?.length ?? 0;
+        for (let turn = 0; turn < 3; turn++) await Promise.resolve();
+        inFlight--;
+        return [];
+      });
+      const ids = Array.from({ length: count }, (_, n) => `channel-${n}`);
+      // Unlisted channels fail the check after their read; only the reads count.
+      await Promise.allSettled(
+        ids.map((id) => test.service.refreshMembership(id)),
+      );
+      console.info(`roster checks ${count}, most reads in flight ${most}`);
+      expect(asked).toBe(count);
+      expect(most).toBe(ROSTER_READS);
+    },
+  );
+
+  it("shares a waiting roster read with a caller that asks before it starts", async () => {
+    const { call, end, reads } = held();
+    const running = Array.from({ length: ROSTER_READS }, (_, n) =>
+      call(
+        `R${n}`,
+        `${String(n).padStart(8, "0")}-3333-4333-8333-333333333333`,
+      ),
+    );
+    const first = call("A");
+    const same = call("B");
+    await flush();
+    expect(reads).toHaveLength(ROSTER_READS);
+    await end(1);
+    expect(reads).toHaveLength(ROSTER_READS + 1);
+    await end(ROSTER_READS + 1);
+    await expect(Promise.all([first, same])).resolves.toEqual([
+      `read ${ROSTER_READS + 1}`,
+      `read ${ROSTER_READS + 1}`,
+    ]);
+    for (let n = 2; n <= ROSTER_READS; n++) await end(n);
+    await Promise.all(running);
+    expect(reads).toHaveLength(ROSTER_READS + 1);
+  });
+
+  it("cancels roster reads that wait for a reader place", async () => {
+    const { call, end, reads, test } = held();
+    const running = Array.from({ length: ROSTER_READS }, (_, n) =>
+      call(
+        `R${n}`,
+        `${String(n).padStart(8, "0")}-3333-4333-8333-333333333333`,
+      ),
+    );
+    const waiting = call("A");
+    await flush();
+    test.service.cancelPendingRosterReads();
+    await expect(waiting).resolves.toBe("error: Relay read cancelled");
+    for (let n = 1; n <= ROSTER_READS; n++) await end(n);
+    await Promise.all(running);
+    expect(reads).toHaveLength(ROSTER_READS);
   });
 
   it("does not serve a caller from a read that started before it asked", async () => {
