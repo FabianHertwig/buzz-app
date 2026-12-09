@@ -169,7 +169,7 @@ impl Fixture {
         self.keys.item(&self.account(viewer))
     }
     fn done(&self) -> Completion<'_> {
-        self.root.complete().unwrap().unwrap()
+        self.root.complete_for(&self.custodian).unwrap().unwrap()
     }
     fn file(&self, viewer: &str) -> Option<Vec<u8>> {
         fs::read(self.root.owner_file(viewer)).ok()
@@ -676,7 +676,10 @@ fn a_vault_folder_another_account_could_change_is_never_used() {
         f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Unreadable)
     );
-    assert!(matches!(f.root.fence(), Err(Error::Unreadable)));
+    assert!(matches!(
+        f.root.complete_for(&f.custodian),
+        Err(Error::Unreadable)
+    ));
     assert_eq!(f.root.custody(), Err(Error::Unreadable));
     assert_eq!(f.root.binding(), Err(Error::Unreadable));
     assert_eq!(fs::read_dir(&top).unwrap().count(), 0);
@@ -718,7 +721,7 @@ fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
             inject(point);
         }
         {
-            let done = f.root.complete()?.ok_or(Error::Missing)?;
+            let done = f.root.complete_for(&f.custodian)?.ok_or(Error::Missing)?;
             done.retire_owner(f.keys.as_ref(), A)?;
             done.advance_custody()?;
         }
@@ -941,7 +944,7 @@ fn a_linked_vaults_folder_is_trusted_and_nothing_below_it() {
     let build = chosen.path().join("debug");
     assert!(build.join(root.home()).join("owners").is_dir());
     assert!(root.binding().unwrap().is_some());
-    root.complete()
+    root.complete_for(vault.custodian())
         .unwrap()
         .unwrap()
         .retire_owner(keys.as_ref(), A)
@@ -958,7 +961,10 @@ fn a_linked_vaults_folder_is_trusted_and_nothing_below_it() {
         vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
         Err(Error::Invalid(_))
     ));
-    assert!(matches!(root.complete().err(), Some(Error::Invalid(_))));
+    assert!(matches!(
+        root.complete_for(vault.custodian()).err(),
+        Some(Error::Invalid(_))
+    ));
     assert!(keys.calls().is_empty());
     fs::remove_file(&build).unwrap();
     fs::rename(chosen.path().join("moved"), &build).unwrap();
@@ -972,7 +978,10 @@ fn a_linked_vaults_folder_is_trusted_and_nothing_below_it() {
         };
         mode(0o777);
         assert_eq!(root.binding(), Err(Error::Unreadable));
-        assert!(matches!(root.fence(), Err(Error::Unreadable)));
+        assert!(matches!(
+            root.complete_for(vault.custodian()),
+            Err(Error::Unreadable)
+        ));
         assert_eq!(
             vault.save(A, &ns("p"), PLUGIN, &api(), VALUE),
             Err(Error::Unreadable)
@@ -986,7 +995,10 @@ fn a_linked_vaults_folder_is_trusted_and_nothing_below_it() {
         fs::remove_file(&top).unwrap();
         symlink(&target, &top).unwrap();
         assert!(matches!(root.binding(), Err(Error::Invalid(_))));
-        assert!(matches!(root.fence().err(), Some(Error::Invalid(_))));
+        assert!(matches!(
+            root.complete_for(vault.custodian()).err(),
+            Some(Error::Invalid(_))
+        ));
     }
     assert_eq!(fs::read(chosen.path().join("unrelated")).unwrap(), b"kept");
 }
@@ -1178,8 +1190,7 @@ fn a_home_nobody_saved_in_creates_nothing() {
     f.vault.reset(A).unwrap();
     assert_eq!(f.root.custody().unwrap(), 0);
     assert_eq!(f.root.binding().unwrap(), None);
-    assert!(f.root.fence().unwrap().is_none());
-    assert!(f.root.complete().unwrap().is_none());
+    assert!(f.root.complete_for(&f.custodian).unwrap().is_none());
     let manage = f.root.manage().unwrap();
     manage.admit().unwrap();
     manage.purge(&ns("p"), Some(PLUGIN), &[]).unwrap();
@@ -1257,8 +1268,19 @@ fn an_unbound_folder_with_history_is_never_adopted() {
         assert_eq!(result, Err(Error::Unavailable));
     }
     assert!(matches!(f.root.manage(), Err(Error::Unavailable)));
+    // Nor is it absence to a sign-out, with or without its `native.lock`.
+    assert_eq!(f.root.binding(), Err(Error::Unavailable));
+    assert!(matches!(
+        f.root.complete_for(&f.custodian),
+        Err(Error::Unavailable)
+    ));
+    fs::write(f.root.dir.join("native.lock"), b"").unwrap();
+    assert!(matches!(
+        f.root.complete_for(&f.custodian),
+        Err(Error::Unavailable)
+    ));
     assert!(f.keys.calls().is_empty());
-    assert_eq!(f.root.binding().unwrap(), None);
+    fs::remove_file(f.root.dir.join("native.lock")).unwrap();
     // A binding that doesn't describe this home is untrusted, not foreign.
     fs::remove_dir(f.root.dir.join("owners")).unwrap();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();

@@ -34,7 +34,7 @@
 //!
 //! Locks, always taken in this order and never waited for: `native.lock`
 //! (shared by each credential operation and management action while it runs,
-//! exclusive to bind the home, sign out or finish a sign-out), `catalog.lock`
+//! exclusive to bind the home or finish a sign-out), `catalog.lock`
 //! (shared by credential operations, exclusive to plugin management and
 //! sign-out completion), then an owner's lock. Plugin management takes the
 //! plugin registry's lock between the catalog and owner locks: while it holds
@@ -442,12 +442,25 @@ impl Root {
     }
 
     /// The native location this home is bound to; `None` while nothing was
-    /// ever saved here. A binding that can't be read or trusted is
+    /// ever saved here. A binding that can't be read or trusted, or a missing
+    /// one in a folder holding more than a first save's controls, is
     /// [`Error::Unavailable`], never absence or another location.
     pub fn binding(&self) -> Result<Option<Binding>> {
         if !self.found(&self.dir)? {
             return Ok(None);
         }
+        if let Some(binding) = self.read_binding()? {
+            return Ok(Some(binding));
+        }
+        if self.control_only()? {
+            return Ok(None);
+        }
+        // A first save publishes its binding before anything else, so this
+        // folder was bound: by a save that finished since the read above, or
+        // by one whose binding is now lost.
+        self.read_binding()?.map(Some).ok_or(Error::Unavailable)
+    }
+    fn read_binding(&self) -> Result<Option<Binding>> {
         let file = match open_nofollow(&self.dir.join(BINDING), false, false) {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             other => other.map_err(|_| Error::Unavailable)?,
@@ -511,9 +524,6 @@ impl Root {
         if let Some(binding) = self.binding()? {
             return binding.admits(custodian);
         }
-        if !self.control_only()? {
-            return Err(Error::Unavailable);
-        }
         let binding = Binding::new(self, custodian);
         let bytes = serde_json::to_vec(&binding).map_err(|e| Error::Io(e.to_string()))?;
         #[cfg(test)]
@@ -540,38 +550,15 @@ impl Root {
         }
     }
 
-    /// Take `native.lock` alone for a sign-out that cleans up this home, so
-    /// no credential operation or management action runs until it finishes.
-    /// `None` when nothing was ever saved here.
-    pub fn fence(&self) -> Result<Option<Fence>> {
+    /// Take `native.lock` and the catalog alone to finish a sign-out recorded
+    /// by `custodian`, so no credential operation or management action runs
+    /// until it finishes. `None` when nothing was ever saved here, or this
+    /// home is bound to another native location, as only its own credentials
+    /// are its to remove. A binding that is missing from a home with history,
+    /// or can't be read, is an error, never absence or another location.
+    pub fn complete_for(&self, custodian: &Custodian) -> Result<Option<Completion<'_>>> {
         let Some(native) = self.native(false)? else {
             return self.unsaved().map(|()| None);
-        };
-        try_lock(&native, true)?;
-        Ok(Some(Fence(Lock(native))))
-    }
-
-    /// Take `native.lock` and the catalog alone to finish a sign-out; `None`
-    /// when nothing was ever saved here.
-    pub fn complete(&self) -> Result<Option<Completion<'_>>> {
-        let Some(fence) = self.fence()? else {
-            return Ok(None);
-        };
-        Ok(Some(Completion {
-            root: self,
-            _catalog: self.catalog(true)?,
-            _fence: fence,
-        }))
-    }
-
-    /// [`Self::complete`] for a sign-out recorded by `custodian`: `None`
-    /// unless this home is bound to it, as only its own credentials are its
-    /// to remove. A binding that can't be read is an error, never another
-    /// location.
-    pub fn complete_for(&self, custodian: &Custodian) -> Result<Option<Completion<'_>>> {
-        // The binding is written holding `native.lock`, so without it nothing is bound.
-        let Some(native) = self.native(false)? else {
-            return Ok(None);
         };
         try_lock(&native, true)?;
         let fence = Fence(Lock(native));
@@ -605,10 +592,7 @@ impl Root {
                 let native = Lock(native);
                 let catalog = self.catalog(true)?;
                 let route = match self.binding()? {
-                    None => {
-                        self.unsaved()?;
-                        Route::Unbound
-                    }
+                    None => Route::Unbound,
                     Some(binding) => match Custodian::recorded(&binding).pending()? {
                         None => Route::Clear,
                         Some(_) => Route::SigningOut,
@@ -987,8 +971,8 @@ fn libc_eloop() -> i32 {
     -1
 }
 
-/// A home's `native.lock`, held alone by a sign-out until it exits.
-pub struct Fence(#[allow(dead_code)] Lock);
+/// A home's `native.lock`, held alone while a sign-out's cleanup finishes.
+struct Fence(#[allow(dead_code)] Lock);
 
 /// A sign-out in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -1001,8 +985,8 @@ pub struct Intent {
     pub owner: Option<String>,
     /// The app identifier it began under.
     pub identifier: String,
-    /// The plugin home whose credentials it removes: the one this native
-    /// location's app used, if it is bound here.
+    /// The plugin home this native location's app used, if anything was
+    /// saved there. Its credentials are removed only if it is bound here.
     pub home: Option<String>,
     /// The cleanup it owes, recorded and interpreted by the native app, so any
     /// compatible launch can finish it.

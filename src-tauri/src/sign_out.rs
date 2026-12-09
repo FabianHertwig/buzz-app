@@ -1213,7 +1213,8 @@ where
     };
     // Only a home checked to hold nothing is left out. A home bound elsewhere
     // keeps its credentials, which this launch can't use; one whose binding
-    // can't be read might be bound here.
+    // can't be read, or is missing where something was saved, might be bound
+    // here.
     let home = match paths
         .home
         .clone()

@@ -2595,6 +2595,48 @@ fn a_failed_step_keeps_the_intent_and_the_retry_finishes_every_step() {
     assert_eq!(of(&vault_files(&paths), OWNER_A), Vec::new());
 }
 
+#[test]
+fn a_saved_home_missing_a_control_keeps_its_credentials_and_what_its_sign_out_owes() {
+    let (dir, paths, keys) = with_credentials();
+    let folder = home(&paths).folder().to_owned();
+    let before = vault_files(&paths);
+    let lose = |control: &str| fs::rename(folder.join(control), dir.path().join(control)).unwrap();
+    let restore =
+        |control: &str| fs::rename(dir.path().join(control), folder.join(control)).unwrap();
+    // Without its binding, a home with saved credentials isn't one with
+    // nothing saved, so signing out refuses rather than leave them behind.
+    lose("native-owner.json");
+    let refused = run(prepare(
+        &paths,
+        PLAIN,
+        || Ok((Some(OWNER_A.to_owned()), ())),
+        || async { panic!("nothing is revoked") },
+        || panic!("signing stays open"),
+        || async { Ok(()) },
+    ));
+    assert_eq!(refused, Err(refuse(NOT_PREPARED)));
+    assert_eq!(intent(&paths), None);
+    restore("native-owner.json");
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    // A control lost once the sign-out is recorded stops its cleanup, and is
+    // never recreated: the record, keys and files stay for a retry.
+    for control in ["native.lock", "native-owner.json"] {
+        lose(control);
+        assert_eq!(
+            boot(&paths, no_agents, |_| panic!("the human key waits")).err(),
+            Some(FAILED.into())
+        );
+        assert!(!folder.join(control).exists());
+        assert!(intent(&paths).is_some());
+        assert!(keys.has(OWNER_A));
+        assert_eq!(vault_files(&paths), before);
+        restore(control);
+    }
+    drop(boot(&paths, no_agents, |_| Ok(())).unwrap());
+    assert_eq!(intent(&paths), None);
+    assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
+}
+
 /// Storage another launch keeps in another data folder, with the same
 /// plugin home, bound there: the credentials of A and B are saved from it.
 fn elsewhere(dir: &Path, paths: &Paths, keys: &Arc<MemoryKeys>) -> Paths {
@@ -2947,7 +2989,7 @@ fn a_copy_that_let_go_while_another_finished_a_sign_out_exits() {
     instance.begin(PLAIN).unwrap();
     // A launch elsewhere finished one of this plugin home meanwhile.
     home(&paths)
-        .complete()
+        .complete_for(paths.custodian().unwrap())
         .unwrap()
         .unwrap()
         .advance_custody()

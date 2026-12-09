@@ -146,10 +146,12 @@ only checked for shape until a row is decrypted.
   be trusted. Leave it in place and ask for help in the Buzz community.
   Deleting, renaming or changing the permissions of the record or vault folder
   can leave keys you meant to erase.
-- If a plugin home's credentials folder can't be checked, Buzz still opens,
-  but that home's saved credentials are unavailable and signing out is refused,
-  removing nothing. Restoring an older copy of these folders isn't detected:
-  Buzz works from what it finds.
+- If a plugin home's credentials folder can't be checked, or has lost a file
+  its first save made, Buzz still opens, but that home's saved credentials are
+  unavailable and signing out is refused, removing nothing. If that happens
+  once a sign-out is recorded, Buzz doesn't start until it can finish removing
+  them. Restoring an older copy of these folders isn't detected: Buzz works
+  from what it finds.
 - On macOS and Linux, files and folders are synced before a first key is
   created, so an erase finds every key even after a crash or power loss. Windows
   flushes files but can't flush folder entries: after a Windows crash or power
