@@ -1,11 +1,19 @@
 // @vitest-environment jsdom
-import { cleanup as cleanupUI, render, screen } from "@testing-library/react";
+import {
+  cleanup as cleanupUI,
+  fireEvent,
+  render,
+  screen,
+} from "@testing-library/react";
 import { QueuedFollowUps } from "./QueuedFollowUps";
 import { createElement } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { finalizeEvent, getPublicKey } from "nostr-tools";
 import type { LocalWork } from "../agents/local-activity";
 import type { RelaySession } from "../relay/session";
+import { createChannelWrites } from "../relay/channel-writes";
+import type { RelayEvent } from "../relay/events";
+import { keypair, metadata, roster } from "../relay/testing";
 import {
   createOutbox,
   PublishRejected,
@@ -170,7 +178,7 @@ function fixture(
         return () => channelListeners.delete(listener);
       },
     },
-    channelWrites: { refreshMembership: refresh },
+    channelWrites: { refreshMembership: refresh, prioritizeRosterRead() {} },
     agentChoices: {
       subscribe: (listener: () => void) => {
         listeners.add(listener);
@@ -330,6 +338,101 @@ it("restores ordered payloads in the same account/community without automaticall
       .map((row) => row.text),
   ).toEqual(["Second"]);
 });
+
+it.each(["restored", "already releasing"])(
+  "publishes a queued follow-up on Send while bulk roster checks are waiting (%s)",
+  async (state) => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const initial = fixture();
+    const id = initial.enqueue();
+    const h = state === "restored" ? fixture() : initial;
+    await h.owner.ready;
+    const relay = keypair();
+    const reads: {
+      channelId: string;
+      respond: (events: RelayEvent[]) => void;
+    }[] = [];
+    const writes = createChannelWrites(
+      h.owner.outbox,
+      h.session.channels,
+      {
+        read(filters) {
+          const channelId = filters[0]?.["#d"]?.[0] ?? "";
+          return new Promise((respond) => reads.push({ channelId, respond }));
+        },
+      },
+      new AbortController().signal,
+      undefined,
+      undefined,
+      undefined,
+      relay.pubkey,
+    );
+    let validating = false;
+    vi.spyOn(
+      h.session.channelWrites,
+      "prioritizeRosterRead",
+    ).mockImplementation(writes.prioritizeRosterRead);
+    vi.spyOn(h.session.channelWrites, "refreshMembership").mockImplementation(
+      (channelId, options) => {
+        validating = true;
+        return writes.refreshMembership(channelId, options);
+      },
+    );
+    const bulk = Promise.allSettled(
+      Array.from({ length: 6 }, (_, n) =>
+        writes.refreshMembership(`bulk-${n}`),
+      ),
+    );
+    try {
+      await vi.waitFor(() => expect(reads).toHaveLength(4));
+      render(
+        createElement(QueuedFollowUps, {
+          session: h.session,
+          channelId: message.channelId,
+          disabled: false,
+          focusComposer() {},
+        }),
+      );
+      let slot = 0;
+      if (state === "already releasing") {
+        h.finish();
+        await vi.waitFor(() => expect(validating).toBe(true));
+        // Automatic release leaves the earlier bulk check first.
+        reads[slot++]?.respond([]);
+        await vi.waitFor(() => expect(reads[4]?.channelId).toBe("bulk-4"));
+      }
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+      await vi.waitFor(() => expect(validating).toBe(true));
+      reads[slot]?.respond([]);
+      await vi.waitFor(() =>
+        expect(reads[4 + slot]?.channelId).toBe(message.channelId),
+      );
+      reads[4 + slot]?.respond([
+        metadata(relay, message.channelId, "Chat"),
+        roster(relay, message.channelId, [viewer, agent]),
+      ]);
+      await vi.waitFor(() =>
+        expect(h.publish).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({ kind: 9, content: message.text }),
+          expect.any(AbortSignal),
+        ),
+      );
+      await vi.waitFor(() =>
+        expect(followUpStorage(scope).has(id)).toBe(false),
+      );
+    } finally {
+      writes.cancelPendingRosterReads();
+      for (const read of reads) read.respond([]);
+      await bulk;
+    }
+  },
+);
 
 it("restores a queued message's chips and signs them on the recovered send", async () => {
   const token = {

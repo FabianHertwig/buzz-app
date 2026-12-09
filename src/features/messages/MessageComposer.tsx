@@ -4547,8 +4547,7 @@ function Composer({
           {
             ...message,
             message,
-            beforeRelease: send.beforeRelease,
-            ready: send.ready,
+            ...send,
             publish: (recovery) => {
               if (compactingNow(recipients))
                 throw new Error(

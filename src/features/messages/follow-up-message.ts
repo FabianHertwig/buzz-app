@@ -23,7 +23,7 @@ export function followUpMessage(
         )
       );
     },
-    async beforeRelease() {
+    async beforeRelease(interactive = () => false) {
       if (message.forward)
         source = await resolveForward(
           session,
@@ -32,11 +32,15 @@ export function followUpMessage(
         );
       const channel = await session.channelWrites.refreshMembership(
         message.channelId,
+        { interactive: interactive() },
       );
       if (message.recipients.some((key) => !channel.members?.includes(key)))
         throw new Error(
           "A queued recipient is no longer a member of this chat.",
         );
+    },
+    prioritizeRelease() {
+      session.channelWrites.prioritizeRosterRead(message.channelId);
     },
     publish(recovery?: OutboxRecovery) {
       const channel = session.channels

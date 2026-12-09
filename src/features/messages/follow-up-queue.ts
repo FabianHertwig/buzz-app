@@ -28,7 +28,8 @@ type Entry = {
   predecessorRemoved?: boolean;
   sending?: boolean;
   ready?(): boolean;
-  beforeRelease?(): Promise<void>;
+  beforeRelease?(interactive: () => boolean): Promise<void>;
+  prioritizeRelease?(): void;
   beforePublish?(): void;
   onSend?(id: string): void;
   error?: string;
@@ -538,7 +539,8 @@ function createQueue(session: RelaySession) {
       // This window owns the lock, but has not started an Outbox handoff.
       // Remove may cancel its own validation; other windows still need the lock.
       validating.add(entry.id);
-      if (entry.beforeRelease) await entry.beforeRelease();
+      if (entry.beforeRelease)
+        await entry.beforeRelease(() => requested.has(entry.id));
       validating.delete(entry.id);
       const owner =
         storage && entry.message ? await storage.owner() : undefined;
@@ -1138,6 +1140,7 @@ function createQueue(session: RelaySession) {
       const entry = entries.find((item) => item.id === id);
       if (entry) {
         requested.set(id, beforePublish);
+        if (validating.has(id)) entry.prioritizeRelease?.();
         void release(entry);
       }
     },

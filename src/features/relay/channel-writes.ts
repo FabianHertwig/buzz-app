@@ -345,6 +345,16 @@ export function createChannelWrites(
     (read.interactive ? interactiveRosters : waitingRosters).push(read);
     admitRoster();
   }
+  function prioritizeRosterRead(id: string) {
+    const held = rosterReads.get(id);
+    const pending = held?.pending;
+    if (!held || !pending || pending.interactive) return;
+    pending.interactive = true;
+    if (!held.running) {
+      waitingRosters.splice(waitingRosters.indexOf(pending), 1);
+      enqueueRoster(pending);
+    }
+  }
   /** Callers can share the next read, since it starts after all of them ask.
    * Keep reads for one channel serial so replies cannot arrive out of order. */
   function strongRoster(
@@ -360,13 +370,7 @@ export function createChannelWrites(
     const held = channel;
     if (held.pending) {
       const pending = held.pending;
-      if (interactive && !pending.interactive) {
-        pending.interactive = true;
-        if (!held.running) {
-          waitingRosters.splice(waitingRosters.indexOf(pending), 1);
-          enqueueRoster(pending);
-        }
-      }
+      if (interactive) prioritizeRosterRead(id);
       return pending.promise;
     }
     let start!: () => void;
@@ -859,6 +863,7 @@ export function createChannelWrites(
     available,
     addAgents,
     refreshMembership,
+    prioritizeRosterRead,
     cancelPendingRosterReads,
     memberChannels,
     listsMember,
