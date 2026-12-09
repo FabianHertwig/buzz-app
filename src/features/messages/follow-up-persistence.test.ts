@@ -343,6 +343,7 @@ it.each([
   "restored",
   "already releasing",
   "second row",
+  "second row in another window",
   "direct send",
   "second row after removal",
   "direct send after removal",
@@ -361,11 +362,13 @@ it.each([
     const second = state.startsWith("second row");
     const removed = state.includes("after removal");
     const beforeRosterRead = state.endsWith("before the roster read");
+    const anotherWindow = state.endsWith("in another window");
     const initial = fixture();
     const first = !direct || removed ? initial.enqueue() : undefined;
     const nextText = "Second follow-up";
     if (second) initial.enqueue({ ...message, text: nextText });
     const h = state === "restored" ? fixture() : initial;
+    const sender = anotherWindow ? fixture() : h;
     await h.owner.ready;
     const relay = keypair();
     const reads: {
@@ -393,10 +396,9 @@ it.each([
     const rosterGate = new Promise<void>((resolve) => {
       allowRosterRead = resolve;
     });
-    vi.spyOn(
-      h.session.channelWrites,
-      "prioritizeRosterRead",
-    ).mockImplementation(writes.prioritizeRosterRead);
+    const promoteInHolder = vi
+      .spyOn(h.session.channelWrites, "prioritizeRosterRead")
+      .mockImplementation(writes.prioritizeRosterRead);
     vi.spyOn(h.session.channelWrites, "refreshMembership").mockImplementation(
       async (channelId, options) => {
         validations++;
@@ -429,7 +431,7 @@ it.each([
       } else {
         render(
           createElement(QueuedFollowUps, {
-            session: h.session,
+            session: sender.session,
             channelId: message.channelId,
             disabled: false,
             focusComposer() {},
@@ -442,6 +444,10 @@ it.each([
         fireEvent.click(button);
       }
       allowRosterRead();
+      if (anotherWindow)
+        await vi.waitFor(() =>
+          expect(promoteInHolder).toHaveBeenCalledWith(message.channelId),
+        );
       const events = [
         metadata(relay, message.channelId, "Chat"),
         roster(relay, message.channelId, [viewer, agent]),
@@ -452,6 +458,19 @@ it.each([
         expect(reads[4 + slot]?.channelId).toBe(message.channelId),
       );
       reads[4 + slot]?.respond(events);
+      if (anotherWindow) {
+        await vi.waitFor(() => {
+          expect(h.publish).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ kind: 9, content: message.text }),
+            expect.any(AbortSignal),
+          );
+          expect(sender.publish).toHaveBeenCalledExactlyOnceWith(
+            expect.objectContaining({ kind: 9, content: nextText }),
+            expect.any(AbortSignal),
+          );
+        });
+        return;
+      }
       if (second || removed) {
         await vi.waitFor(() => expect(validations).toBe(2));
         reads[2]?.respond([]);

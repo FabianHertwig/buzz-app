@@ -46,6 +46,12 @@ export const followUpRecovery = (id: string) => ({
 /** Separate view records avoid overwriting another conversation/window's queue. */
 export function followUpStorage(scope: string) {
   const key = (id: string) => prefix + id;
+  const rosterPriority = (channelId: string) =>
+    typeof BroadcastChannel === "undefined"
+      ? undefined
+      : new BroadcastChannel(
+          JSON.stringify(["buzz-follow-up-roster", scope, channelId]),
+        );
   let owner: Promise<string> | undefined;
   return {
     owner() {
@@ -156,6 +162,16 @@ export function followUpStorage(scope: string) {
     claim(channelId: string, handoff: FollowUpHandoff) {
       if (!writeView(scope, `follow-up-handoff:${channelId}`, handoff))
         throw new Error("Could not save queued message ordering. Try again.");
+    },
+    onRosterPriority(channelId: string, listener: () => void) {
+      const channel = rosterPriority(channelId);
+      if (channel) channel.onmessage = listener;
+      return () => channel?.close();
+    },
+    requestRosterPriority(channelId: string) {
+      const channel = rosterPriority(channelId);
+      channel?.postMessage(null);
+      channel?.close();
     },
     async lockChat<T>(channelId: string, run: () => Promise<T>) {
       if (!navigator.locks)

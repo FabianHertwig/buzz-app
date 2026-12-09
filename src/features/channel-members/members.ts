@@ -287,7 +287,10 @@ async function addOneMember(
   // This existing session operation verifies the connected relay's signed roster.
   const refreshMembership = () =>
     session.channelWrites.refreshMembership(channelId, {
-      interactive: intent.migration === undefined,
+      interactive:
+        intent.migration === undefined ||
+        intent.retry === true ||
+        intent.batchReceipt !== undefined,
     });
   await refreshMembership();
   checkAccess();
@@ -731,7 +734,7 @@ async function addMemberBatch(
   if (eligible.length < 2) return confirmed;
   const refreshMembership = () =>
     session.channelWrites.refreshMembership(channelId, {
-      interactive: migration === undefined,
+      interactive: migration === undefined || batchReceipt !== undefined,
     });
   const before = allowed() ? await attempt(refreshMembership) : undefined;
   signal.throwIfAborted();
