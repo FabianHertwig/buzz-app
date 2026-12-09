@@ -339,7 +339,14 @@ it("restores ordered payloads in the same account/community without automaticall
   ).toEqual(["Second"]);
 });
 
-it.each(["restored", "already releasing", "second row", "direct send"])(
+it.each([
+  "restored",
+  "already releasing",
+  "second row",
+  "direct send",
+  "second row after removal",
+  "direct send after removal",
+])(
   "publishes on Send while bulk roster checks are waiting (%s)",
   async (state) => {
     vi.stubGlobal(
@@ -349,10 +356,11 @@ it.each(["restored", "already releasing", "second row", "direct send"])(
         disconnect() {}
       },
     );
-    const direct = state === "direct send";
-    const second = state === "second row";
+    const direct = state.startsWith("direct send");
+    const second = state.startsWith("second row");
+    const removed = state.endsWith("after removal");
     const initial = fixture();
-    if (!direct) initial.enqueue();
+    const first = !direct || removed ? initial.enqueue() : undefined;
     const nextText = "Second follow-up";
     if (second) initial.enqueue({ ...message, text: nextText });
     const h = state === "restored" ? fixture() : initial;
@@ -389,23 +397,27 @@ it.each(["restored", "already releasing", "second row", "direct send"])(
       },
     );
     const bulk = Promise.allSettled(
-      Array.from({ length: 6 }, (_, n) =>
+      Array.from({ length: 7 }, (_, n) =>
         writes.refreshMembership(`bulk-${n}`),
       ),
     );
     try {
       await vi.waitFor(() => expect(reads).toHaveLength(4));
       let slot = 0;
-      if (state === "already releasing" || second) {
+      if (state === "already releasing" || second || removed) {
         h.finish();
         await vi.waitFor(() => expect(validations).toBe(1));
         // Automatic release leaves the earlier bulk check first.
         reads[slot++]?.respond([]);
         await vi.waitFor(() => expect(reads[4]?.channelId).toBe("bulk-4"));
       }
+      if (removed) {
+        if (!first) throw new Error("Queued message is missing");
+        h.queue.remove(first);
+      }
       if (direct) {
         h.finish();
-        h.enqueue();
+        h.enqueue(removed ? { ...message, text: nextText } : message);
       } else {
         render(
           createElement(QueuedFollowUps, {
@@ -416,7 +428,7 @@ it.each(["restored", "already releasing", "second row", "direct send"])(
           }),
         );
         const button = screen.getAllByRole("button", { name: "Send" })[
-          second ? 1 : 0
+          second && !removed ? 1 : 0
         ];
         if (!button) throw new Error("Send button is missing");
         fireEvent.click(button);
@@ -431,28 +443,26 @@ it.each(["restored", "already releasing", "second row", "direct send"])(
         expect(reads[4 + slot]?.channelId).toBe(message.channelId),
       );
       reads[4 + slot]?.respond(events);
-      await vi.waitFor(() =>
-        expect(h.publish).toHaveBeenNthCalledWith(
-          1,
-          expect.objectContaining({ kind: 9, content: message.text }),
-          expect.any(AbortSignal),
-        ),
-      );
-      if (second) {
+      if (second || removed) {
         await vi.waitFor(() => expect(validations).toBe(2));
         reads[2]?.respond([]);
         await vi.waitFor(() =>
           expect(reads[7]?.channelId).toBe(message.channelId),
         );
         reads[7]?.respond(events);
-        await vi.waitFor(() =>
-          expect(h.publish).toHaveBeenNthCalledWith(
-            2,
-            expect.objectContaining({ kind: 9, content: nextText }),
-            expect.any(AbortSignal),
-          ),
-        );
       }
+      const sent = removed ? [nextText] : [message.text];
+      if (second && !removed) sent.push(nextText);
+      await vi.waitFor(() => {
+        expect(h.publish).toHaveBeenCalledTimes(sent.length);
+        sent.forEach((content, index) => {
+          expect(h.publish).toHaveBeenNthCalledWith(
+            index + 1,
+            expect.objectContaining({ kind: 9, content }),
+            expect.any(AbortSignal),
+          );
+        });
+      });
       await vi.waitFor(() => expect(h.queue.snapshot()).toEqual([]));
     } finally {
       writes.cancelPendingRosterReads();

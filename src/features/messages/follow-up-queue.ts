@@ -932,7 +932,11 @@ function createQueue(session: RelaySession) {
       }
       entries = [...entries, { ...entry, id, createdAt, admitted: true }];
       // It only revalidates first, so a hold does not keep it.
-      if (clear) passing.add(id);
+      if (clear) {
+        passing.add(id);
+        // A removed row can still hold the chat lock during validation.
+        entry.prioritizeRelease?.();
+      }
       watch();
       emit();
       pump();
@@ -1147,13 +1151,7 @@ function createQueue(session: RelaySession) {
       const entry = entries.find((item) => item.id === id);
       if (entry) {
         requested.set(id, beforePublish);
-        // An earlier row can be holding the chat lock while it validates.
-        entries
-          .find(
-            (item) =>
-              item.channelId === entry.channelId && validating.has(item.id),
-          )
-          ?.prioritizeRelease?.();
+        entry.prioritizeRelease?.();
         void release(entry);
       }
     },
