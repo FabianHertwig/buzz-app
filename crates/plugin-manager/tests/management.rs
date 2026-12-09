@@ -485,6 +485,41 @@ fn readme_and_icon_are_versioned_read_on_demand_and_preserved_by_rollback() {
 }
 
 #[test]
+fn an_installed_plugin_packages_into_a_folder_that_installs_as_the_same_plugin() {
+    let (temp, manager, source) = fixture();
+    for name in ["plugin.artifact.json", "plugin.signature.json"] {
+        fs::remove_file(source.join(name)).unwrap();
+    }
+    fs::write(source.join("README.md"), "# Example").unwrap();
+    fs::write(source.join("icon.png"), png(64, 64)).unwrap();
+    let preview = buzzodz_plugins::imports::prepare_folder(&source).unwrap();
+    let revision = preview.preview.candidates[0].revision.clone();
+    preview
+        .install(&manager, &preview.preview.token, ".")
+        .unwrap();
+
+    let files = manager.package("example.page", &revision).unwrap();
+    let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["manifest.json", "plugin.js", "README.md", "icon.png"]
+    );
+    let copy = temp.path().join("copy");
+    fs::create_dir(&copy).unwrap();
+    for (name, bytes) in &files {
+        fs::write(copy.join(name), bytes).unwrap();
+    }
+    assert_eq!(
+        fs::read(copy.join("plugin.js")).unwrap(),
+        fs::read(source.join("plugin.js")).unwrap()
+    );
+    let again = buzzodz_plugins::imports::prepare_folder(&copy).unwrap();
+    assert_eq!(again.preview.candidates[0].manifest.id, "example.page");
+    // A release that is no longer the installed one is not handed on.
+    assert!(manager.package("example.page", &"0".repeat(64)).is_err());
+}
+
+#[test]
 fn package_assets_are_optional_and_reject_invalid_boundaries() {
     let (_temp, manager, source) = fixture();
     let installed = manager.install(&source).unwrap();

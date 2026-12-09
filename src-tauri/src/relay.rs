@@ -44,6 +44,8 @@ mod media_stream;
 pub(crate) use media_stream::{media_stream_base, MediaStream};
 mod project_git;
 pub(crate) use project_git::{relay_project_git, relay_project_git_cancel};
+pub(crate) mod plugin_store;
+pub(crate) use plugin_store::relay_plugin_store_merge;
 type Result<T> = std::result::Result<T, String>;
 const MAX_BODY: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 16 * 1024 * 1024;
@@ -473,6 +475,10 @@ fn validate_event(community: &str, event: &EventTemplate) -> Result<()> {
     } else if matches!(event.kind, 9030..=9032) {
         if !valid_member_command(event) {
             return Err("Invalid member change".into());
+        }
+    } else if matches!(event.kind, 1618 | 1631 | 1632) {
+        if !plugin_store::valid_event(event) {
+            return Err("Invalid plugin store event".into());
         }
     } else if !matches!(
         event.kind,

@@ -1225,11 +1225,15 @@ export const test = base.extend({
         });
         return [sign(13534, [["member", viewer, "member"]])];
       }
-      // The Community Marketplace's shelf of member repositories.
+      // The Community Marketplace looks for the community's plugin store:
+      // its announcement and whether that was deleted. There is none here.
       if (
-        filter.limit === 200 &&
-        filter.kinds?.length === 1 &&
-        [30617, 30618].includes(filter.kinds[0])
+        (filter.kinds?.length === 1 &&
+          filter.kinds[0] === 30617 &&
+          filter["#d"]?.[0] === "plugin-store") ||
+        (filter.kinds?.length === 1 &&
+          filter.kinds[0] === 5 &&
+          filter["#a"]?.every((address) => address.endsWith(":plugin-store")))
       )
         return [];
       if (filter.kinds?.includes(30617) || filter.kinds?.includes(30621)) {

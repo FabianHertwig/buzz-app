@@ -138,6 +138,10 @@ a.bm-button { text-decoration: none; }
 .bm-check-found .bm-note { overflow-wrap: anywhere; }
 .bm-check-description { color: var(--text-subtle); }
 .bm-actions { display: flex; justify-content: flex-end; gap: var(--space-2); }
+.bm-pending { display: grid; gap: var(--space-2); margin: 0; padding: 0; list-style: none; }
+.bm-pending-item { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); border-radius: var(--radius-panel); background: var(--surface-panel); }
+.bm-pending-text { display: flex; flex-direction: column; gap: var(--space-1); min-width: 0; }
+.bm-pending-manifest { margin: var(--space-2) 0 0; max-height: 240px; overflow: auto; font-family: var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 900px) { .bm-detail { grid-template-columns: 1fr; } .bm-aside { position: static; } }
 @media (max-width: 720px) { .bm-header { flex-wrap: wrap; } }
 .bm-flags { gap: var(--space-2); }

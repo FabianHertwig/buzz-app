@@ -96,6 +96,32 @@ import {
   type SignatureVerifier,
 } from "./events";
 
+/**
+ * The community's plugin store, a git repository on its relay. `submit` pushes
+ * the installed release of a plugin to a branch of its own; `merge`, for the
+ * store's keeper, puts that plugin's folder on the store's default branch.
+ * Both fail with the relay's `status`. `writer` signs only the submission and
+ * its decision.
+ */
+export type PluginStoreHost = Readonly<{
+  submit(
+    owner: string,
+    plugin: { id: string; revision: string },
+    signal: AbortSignal,
+  ): Promise<{
+    commit: string;
+    branch: string;
+    clone: string;
+    manifest: string;
+  }>;
+  merge(
+    owner: string,
+    submission: { plugin: string; commit: string; manifest: string },
+    signal: AbortSignal,
+  ): Promise<{ commit: string }>;
+  writer: RelayWriter;
+}>;
+
 /** Relay connection. Implementations verify signatures; callers never see raw JSON. */
 export interface RelayWriter {
   readonly kinds?: readonly number[];
@@ -131,6 +157,7 @@ export interface ReadTransport {
   readonly artifactIncremental?: ArtifactIncrementalReader;
   readonly artifactSummaries?: ArtifactSummaryReader;
   readonly projectGit?: RepoGit;
+  readonly pluginStore?: PluginStoreHost;
   readonly readAgentMemories?: MemoryReader;
   /** Session-scoped owner proof, not an arbitrary signing capability. */
   readonly authorizeAgentLog?: (

@@ -188,6 +188,23 @@ export async function nativeRelayRequest(
   }
 }
 
+/** A submission to the community's plugin store, and its keeper's decision. */
+const PLUGIN_STORE_KINDS = [1618, 1631, 1632];
+async function pluginStoreCall<T>(
+  command: "plugin_store_submit" | "relay_plugin_store_merge",
+  args: Record<string, unknown>,
+  signal: AbortSignal,
+): Promise<T> {
+  signal.throwIfAborted();
+  const result = await invoke<{ status: number; body: string }>(command, args);
+  signal.throwIfAborted();
+  if (result.status !== 200)
+    throw Object.assign(new Error("Plugin store refused"), {
+      status: result.status,
+    });
+  return JSON.parse(result.body) as T;
+}
+
 function nativeResponse(result: {
   status: number;
   headers: Record<string, string>;
@@ -680,6 +697,39 @@ export async function connectNativeTransport(
       "identity-archive",
       validateArchiveRequestTemplate,
     ),
+    pluginStore: {
+      submit: (owner, plugin, signal) =>
+        pluginStoreCall(
+          "plugin_store_submit",
+          { community: origin, owner, ...plugin },
+          signal,
+        ),
+      merge: (owner, { plugin, commit, manifest }, signal) =>
+        pluginStoreCall(
+          "relay_plugin_store_merge",
+          { community: origin, owner, plugin, commit, manifest },
+          signal,
+        ),
+      writer: {
+        kinds: PLUGIN_STORE_KINDS,
+        async sign(event: EventTemplate, signal: AbortSignal) {
+          if (!PLUGIN_STORE_KINDS.includes(event.kind))
+            throw new Error("Not a plugin store event");
+          const signed = await writer.sign(event, signal);
+          if (signed.kind !== event.kind || signed.pubkey !== transport.viewer)
+            throw new Error("Invalid plugin store signature");
+          return signed;
+        },
+        async publish(event: RelayEvent, signal: AbortSignal) {
+          if (
+            !PLUGIN_STORE_KINDS.includes(event.kind) ||
+            event.pubkey !== transport.viewer
+          )
+            throw new Error("Not this viewer's plugin store event");
+          return (await writer.publish(event, signal)) ?? "";
+        },
+      },
+    },
     // Artifact saves go straight to the relay, which accepts a replay of an
     // already-accepted revision, so they skip `writer`'s 15-minute retry
     // block below. Signing applies the artifact size bound.

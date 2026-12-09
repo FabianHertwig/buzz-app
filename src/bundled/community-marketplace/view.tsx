@@ -39,13 +39,12 @@ import {
   loadCommunity,
   relayOf,
   repositoryHeads,
-  repositoryOf,
-  SHARE_PROMPT,
   shortKey,
   subscribeAccess,
 } from "./community";
 import pluginManifest from "./manifest.json";
 import { createMarkdown } from "./markdown";
+import { createPending } from "./pending";
 import {
   type CheckedSource,
   checkSource,
@@ -143,7 +142,7 @@ export const starLabel = (count: number) =>
 
 export const trustLabel = (listing: Listing) =>
   shared(listing)
-    ? "Shared here · not reviewed"
+    ? "Approved by this community"
     : listing.official
       ? "Official"
       : listing.verified
@@ -152,7 +151,7 @@ export const trustLabel = (listing: Listing) =>
 // A verified card carries the mark on its name instead of a label beside its author.
 export const cardTrustLabel = (listing: Listing) =>
   shared(listing)
-    ? "Shared here"
+    ? "Community store"
     : listing.official
       ? "Official"
       : listing.verified
@@ -236,6 +235,7 @@ export function createViews(
   };
   const noSubscription = () => () => {};
   const relay = relayOf(ctx);
+  const Pending = createPending(ctx, relay);
   const useInstallationStatus = (listing: Listing): InstallationStatus => {
     const subscribeStatus = React.useCallback(
       (listener: () => void) => {
@@ -772,16 +772,14 @@ export function createViews(
         body: (
           <>
             <p className="bm-dialog-lede">
-              Push a plugin you run in Buzz to a git repository in one of this
-              community's channels. It then shows under From this community, to
-              the people in that channel.
+              Add your plugin to Buzz from its folder and try it. When you are
+              happy with it, open Settings, then Plugins, and choose Submit to
+              community store from the plugin's menu.
             </p>
             <p className="bm-dialog-lede">
-              The repository needs the built <code>manifest.json</code> and{" "}
-              <code>plugin.js</code>, at its root or in a folder. Your agent can
-              do it for you. Ask it in the channel:
+              The community's owner decides whether it joins the store. Once
+              approved it shows under From this community for everyone here.
             </p>
-            <Copy value={SHARE_PROMPT} />
           </>
         ),
         actions: (
@@ -1086,15 +1084,19 @@ export function createViews(
   function Browse({
     index,
     community,
+    access,
     onManual,
     onAdd,
     sharedQuery,
+    onApproved,
   }: {
     index: Index;
     community: readonly Listing[];
+    access: string;
     onManual(listing: Listing): void;
     onAdd(): void;
     sharedQuery?: string | undefined;
+    onApproved(): void;
   }) {
     const [localQuery, setQuery] = useState("");
     const embedded = useContext(MarketplaceNavigation);
@@ -1234,6 +1236,7 @@ export function createViews(
             />
           </label>
         )}
+        <Pending access={access} onApproved={onApproved} />
         {embedded?.renderGroup && sharedQuery !== undefined ? (
           renderGroups()
         ) : (
@@ -1275,7 +1278,8 @@ export function createViews(
         </div>
         {shared(listing) ? (
           <span className="bm-note">
-            Not scanned. Only public listings get the automated scan.
+            Approved by this community's owner. Only public listings get the
+            automated scan.
           </span>
         ) : audit.flags.length ? (
           <ul className="bm-flags">
@@ -1301,7 +1305,7 @@ export function createViews(
         ) : null}
         <span className="bm-note">
           {shared(listing)
-            ? "A member keeps this plugin in a git repository on this community. Only people who can read that repository see it, and nobody has reviewed it."
+            ? "This plugin is in this community's store. The community's owner approved it."
             : listing.official
               ? "Published by Block."
               : listing.verified
@@ -1509,6 +1513,7 @@ export function createViews(
     const [manual, setManual] = useState<Listing | null>(null);
     const [adding, setAdding] = useState(false);
     const [localCommunity, setCommunity] = useState<readonly Listing[]>([]);
+    const [approved, setApproved] = useState(0);
     useEffect(() => {
       if (sharedDetail) return;
       let current = true;
@@ -1527,8 +1532,11 @@ export function createViews(
         sharedDetail ? () => {} : subscribeAccess(relay, listener),
       () => (sharedDetail ? "" : accessKey(relay)),
     );
+    const shown = React.useRef("");
     useEffect(() => {
-      setCommunity([]);
+      // An approval re-reads the store without first emptying the shelf.
+      if (shown.current !== access) setCommunity([]);
+      shown.current = access;
       if (!access) return;
       let controller = new AbortController();
       let heard: ReadonlyMap<string, string> | null = null;
@@ -1557,11 +1565,7 @@ export function createViews(
         const changed = new Set<string>();
         for (const id of new Set([...before.keys(), ...next.keys()]))
           if (before.get(id) !== next.get(id)) changed.add(id);
-        if (!changed.size) return;
-        setCommunity((listings) =>
-          listings.filter((item) => !changed.has(repositoryOf(item) ?? "")),
-        );
-        refresh();
+        if (changed.size) refresh();
       };
       const poll = () => {
         if (!document.hidden) void check();
@@ -1574,7 +1578,7 @@ export function createViews(
         document.removeEventListener("visibilitychange", poll);
         controller.abort();
       };
-    }, [access]);
+    }, [access, approved]);
     useEffect(() => {
       publish?.({ state: localState, community: localCommunity });
     }, [publish, localState, localCommunity]);
@@ -1632,9 +1636,11 @@ export function createViews(
               <Browse
                 index={state.index}
                 community={community}
+                access={access}
                 onManual={setManual}
                 onAdd={() => setAdding(true)}
                 sharedQuery={embedded?.query}
+                onApproved={() => setApproved((count) => count + 1)}
               />
             </>
           )}

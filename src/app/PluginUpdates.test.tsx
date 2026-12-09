@@ -24,6 +24,7 @@ import {
   PluginUpdatesMenu,
 } from "./PluginUpdates";
 import { PluginMenu } from "./PluginMenu";
+import type { StoreSession } from "../plugins/community-store";
 import { ToastProvider } from "../shared/design-system/ui/Toast";
 import {
   MenuRoot,
@@ -2716,4 +2717,172 @@ it("notes once what the policy installed or updated automatically", async () => 
     kind: "settings",
     section: "plugins",
   });
+});
+
+function communityStore() {
+  const relay = "e".repeat(64);
+  const owner = "a".repeat(64);
+  const viewer = "b".repeat(64);
+  const events = [
+    {
+      id: "1".repeat(64),
+      pubkey: relay,
+      kind: 13534,
+      created_at: 1_800_000_000,
+      tags: [["member", owner, "owner"]],
+      content: "",
+    },
+    {
+      id: "2".repeat(64),
+      pubkey: owner,
+      kind: 30617,
+      created_at: 1_800_000_001,
+      tags: [["d", "plugin-store"]],
+      content: "",
+    },
+  ];
+  const submit = vi.fn(async () => ({
+    commit: "c".repeat(40),
+    branch: "submissions/example.notes/cccccccccccc",
+    clone: "https://relay.example/git/store",
+    manifest: JSON.stringify({ id: "example.notes", name: "Notes" }),
+  }));
+  const publish = vi.fn(async () => {});
+  const session = {
+    relayAuthor: relay,
+    viewer,
+    read: async (filters: readonly { kinds?: number[] }[]) =>
+      events.filter((event) =>
+        filters.some((filter) => filter.kinds?.includes(event.kind)),
+      ),
+    pluginStore: {
+      submit,
+      merge: vi.fn(),
+      writer: {
+        sign: vi.fn(async (template: object) => ({
+          ...template,
+          id: "3".repeat(64),
+          pubkey: viewer,
+        })),
+        publish,
+      },
+    },
+  } as unknown as StoreSession;
+  return { session, submit, publish, owner };
+}
+const fromFolder = () => {
+  const f = fixture();
+  f.plugin.updateSource = { root: "/plugins", path: "notes" };
+  return f;
+};
+const openMenu = () =>
+  fireEvent.click(screen.getByRole("button", { name: "More plugin actions" }));
+
+it("offers to submit only a plugin added from a folder, where the community's store can take it", async () => {
+  const store = communityStore().session;
+  const cloned = fixture();
+  const first = render(
+    <PluginMenu
+      plugin={cloned.plugin}
+      plugins={cloned.manager}
+      busy={false}
+      store={store}
+    />,
+  );
+  openMenu();
+  await screen.findByRole("menuitem", { name: "Delete" });
+  expect(
+    screen.queryByRole("menuitem", { name: "Submit to community store" }),
+  ).not.toBeInTheDocument();
+  first.unmount();
+
+  const f = fromFolder();
+  const second = render(
+    <PluginMenu
+      plugin={f.plugin}
+      plugins={f.manager}
+      busy={false}
+      store={{ ...store, pluginStore: undefined }}
+    />,
+  );
+  openMenu();
+  await screen.findByRole("menuitem", { name: "Delete" });
+  expect(
+    screen.queryByRole("menuitem", { name: "Submit to community store" }),
+  ).not.toBeInTheDocument();
+  second.unmount();
+
+  render(
+    <PluginMenu
+      plugin={f.plugin}
+      plugins={f.manager}
+      busy={false}
+      store={store}
+    />,
+  );
+  openMenu();
+  expect(
+    await screen.findByRole("menuitem", { name: "Submit to community store" }),
+  ).toBeInTheDocument();
+});
+
+it("sends the installed version to the store once confirmed, and says it awaits approval", async () => {
+  const f = fromFolder();
+  const { session, submit, publish, owner } = communityStore();
+  render(
+    <PluginMenu
+      plugin={f.plugin}
+      plugins={f.manager}
+      busy={false}
+      store={session}
+    />,
+  );
+  openMenu();
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Submit to community store" }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "Submit Notes to the community store?",
+  });
+  expect(submit).not.toHaveBeenCalled();
+  fireEvent.click(within(dialog).getByRole("button", { name: "Submit" }));
+  expect(
+    await screen.findByRole("dialog", { name: "Sent for approval" }),
+  ).toBeInTheDocument();
+  expect(submit).toHaveBeenCalledWith(
+    owner,
+    { id: "example.notes", revision: "old" },
+    expect.any(AbortSignal),
+  );
+  expect(publish).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: 1618 }),
+    expect.any(AbortSignal),
+  );
+});
+
+it("says why the store refused a submission, and lets it be sent again", async () => {
+  const f = fromFolder();
+  const { session, submit, publish } = communityStore();
+  submit.mockRejectedValueOnce(
+    Object.assign(new Error("refused"), { status: 409 }),
+  );
+  render(
+    <PluginMenu
+      plugin={f.plugin}
+      plugins={f.manager}
+      busy={false}
+      store={session}
+    />,
+  );
+  openMenu();
+  fireEvent.click(
+    await screen.findByRole("menuitem", { name: "Submit to community store" }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Submit" }));
+  expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+    "The store already has this version of the plugin.",
+  );
+  expect(publish).not.toHaveBeenCalled();
+  expect(within(dialog).getByRole("button", { name: "Submit" })).toBeEnabled();
 });

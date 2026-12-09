@@ -21,8 +21,7 @@ import {
   npub,
   pluginFolders,
   repositoryHeads,
-  repositoryOf,
-  SHARE_PROMPT,
+  STORE,
   shortKey,
 } from "./community";
 import { apply } from "./index";
@@ -33,11 +32,15 @@ beforeEach(() => {
   desktop.tauri = true;
 });
 
+const RELAY = "e".repeat(64);
 const OWNER = "a".repeat(64);
 const VIEWER = "b".repeat(64);
+const MEMBER = "f".repeat(64);
 const COMMIT = "c".repeat(40);
 const OTHER_COMMIT = "d".repeat(40);
+const MERGED = "9".repeat(40);
 const ORIGIN = "https://relay.example";
+const ADDRESS = `30617:${OWNER}:${STORE}`;
 const manifest = (overrides: Record<string, unknown> = {}) =>
   JSON.stringify({
     id: "example.shelf",
@@ -47,94 +50,151 @@ const manifest = (overrides: Record<string, unknown> = {}) =>
     ...overrides,
   });
 
-type Repo = {
-  owner?: string;
-  dtag: string;
-  branch?: string | null;
-  movedAfterTree?: boolean;
-  files: Record<string, string>;
-  readme?: string;
-  fails?: boolean | string;
-  hidden?: boolean;
-  deleted?: boolean;
-  channel?: string;
-  at?: number;
+type Event = {
+  id: string;
+  pubkey: string;
+  kind: number;
+  created_at: number;
+  tags: string[][];
+  content: string;
 };
+type Filter = {
+  kinds?: number[];
+  authors?: string[];
+  limit?: number;
+  "#d"?: string[];
+  "#a"?: string[];
+  "#e"?: string[];
+};
+let serial = 0;
+const event = (
+  pubkey: string,
+  kind: number,
+  tags: string[][],
+  content = "",
+): Event => ({
+  id: (++serial).toString(16).padStart(64, "0"),
+  pubkey,
+  kind,
+  created_at: 1_800_000_000 + serial,
+  tags,
+  content,
+});
+const roster = () =>
+  event(RELAY, 13534, [
+    ["member", OWNER, "owner"],
+    ["member", VIEWER, "member"],
+    ["member", MEMBER, "member"],
+  ]);
+const announce = (author = OWNER) => event(author, 30617, [["d", STORE]]);
+const removal = (author = OWNER) =>
+  event(author, 5, [["a", `30617:${author}:${STORE}`]]);
+const submission = (
+  author: string,
+  overrides: Record<string, unknown>,
+  commit = OTHER_COMMIT,
+) =>
+  event(
+    author,
+    1618,
+    [
+      ["a", ADDRESS],
+      ["p", OWNER],
+      ["c", commit],
+    ],
+    manifest(overrides),
+  );
+const approval = (of: Event, author = OWNER) =>
+  event(author, 1631, [
+    ["e", of.id, "", "root"],
+    ["a", ADDRESS],
+  ]);
+const plugin = (id: string, overrides: Record<string, unknown> = {}) => ({
+  [`${id}/manifest.json`]: manifest({ id, ...overrides }),
+  [`${id}/plugin.js`]: "",
+});
+
 function relayWith(
-  repos: Repo[],
   options: {
+    events?: Event[];
+    files?: Record<string, string>;
+    viewer?: string;
     status?: string;
     git?: boolean;
-    names?: Record<string, string>;
     origin?: string;
     hold?: Promise<void>;
+    branch?: string | null;
+    hashes?: boolean;
+    movedAfterTree?: boolean;
+    fails?: true | string;
+    readme?: string;
   } = {},
 ) {
+  const events = options.events ?? [roster(), announce()];
+  const files = options.files ?? plugin("example.shelf");
+  const viewer = options.viewer ?? VIEWER;
+  const state = { fails: options.fails, head: COMMIT };
   let channelList = { channels: [{ id: "alpha" }, { id: "beta" }] };
   const channelListeners = new Set<() => void>();
-  const events = () =>
-    repos.flatMap((repo, index) => {
-      if (repo.hidden) return [];
-      const base = {
-        pubkey: repo.owner ?? OWNER,
-        created_at: repo.at ?? 1_800_000_000 + index,
-      };
-      return [
-        {
-          ...base,
-          kind: 30617,
-          tags: [
-            ["d", repo.dtag],
-            ...(repo.channel ? [["buzz-channel", repo.channel]] : []),
-          ],
-        },
-        ...(repo.deleted
-          ? [
-              {
-                ...base,
-                created_at: base.created_at + 1,
-                kind: 5,
-                tags: [["a", `30617:${base.pubkey}:${repo.dtag}`]],
-              },
-            ]
-          : []),
-      ];
-    });
   const running = { now: 0, most: 0 };
   const read = vi.fn(
-    async (input: {
-      owner: string;
-      dtag: string;
-      commit?: string;
-      path?: string;
-    }) => {
-      const repo = repos.find(
-        (entry) =>
-          (entry.owner ?? OWNER) === input.owner && entry.dtag === input.dtag,
-      );
-      if (
-        !repo ||
-        repo.fails === true ||
-        (repo.fails && repo.fails === input.path)
-      )
+    async (input: { owner: string; dtag: string; path?: string }) => {
+      if (state.fails === true || (state.fails && state.fails === input.path))
         throw new Error("denied");
       running.most = Math.max(running.most, ++running.now);
       await new Promise((resolve) => setTimeout(resolve, 1));
       running.now--;
       await options.hold;
       return {
-        head: repo.movedAfterTree && input.path ? OTHER_COMMIT : COMMIT,
-        branch: repo.branch === undefined ? "main" : repo.branch,
-        files: Object.entries(repo.files).map(([path, text]) => ({
+        head: options.movedAfterTree && input.path ? OTHER_COMMIT : state.head,
+        branch: options.branch === undefined ? "main" : options.branch,
+        files: Object.entries(files).map(([path, text]) => ({
           path,
           size: text.length,
+          ...(options.hashes ? { hash: `blob:${text}` } : {}),
         })),
-        readme: repo.readme ?? null,
-        file: input.path ? { content: repo.files[input.path] ?? null } : null,
+        readme: options.readme ?? null,
+        file: input.path ? { content: files[input.path] ?? null } : null,
       };
     },
   );
+  const tagged = (item: Event, filter: Filter, name: "d" | "a" | "e") =>
+    !filter[`#${name}`] ||
+    item.tags.some(
+      (tag) => tag[0] === name && filter[`#${name}`]!.includes(tag[1]!),
+    );
+  const query = vi.fn(async (filters: readonly Filter[]) =>
+    filters.flatMap((filter) =>
+      events
+        .filter(
+          (item) =>
+            (!filter.kinds || filter.kinds.includes(item.kind)) &&
+            (!filter.authors || filter.authors.includes(item.pubkey)) &&
+            tagged(item, filter, "d") &&
+            tagged(item, filter, "a") &&
+            tagged(item, filter, "e"),
+        )
+        .sort((a, b) => b.created_at - a.created_at)
+        .slice(0, filter.limit ?? events.length),
+    ),
+  );
+  const pluginStore = {
+    submit: vi.fn(),
+    merge: vi.fn(async (_owner: string, _submission: unknown) => ({
+      commit: MERGED,
+    })),
+    writer: {
+      sign: vi.fn(async (template: Omit<Event, "id" | "pubkey">) => ({
+        ...event(viewer, template.kind, template.tags, template.content),
+      })),
+      publish: vi.fn(async (signed: Event) => {
+        events.push(signed);
+      }),
+    },
+  };
   const session = {
+    relayAuthor: RELAY,
+    viewer,
     channels: {
       list: () => channelList,
       subscribeList: (listener: () => void) => {
@@ -142,25 +202,16 @@ function relayWith(
         return () => channelListeners.delete(listener);
       },
     },
-    read: vi.fn(async (filters: readonly { kinds: number[] }[]) =>
-      events().filter((event) =>
-        filters.some((filter) => filter.kinds.includes(event.kind)),
-      ),
-    ),
-    ...(options.git === false ? {} : { projectGit: { read } }),
-    profiles: {
-      snapshot: () =>
-        new Map(
-          Object.entries(options.names ?? {}).map(([pubkey, name]) => [
-            pubkey,
-            { name },
-          ]),
-        ),
-    },
+    read: query,
+    ...(options.git === false ? {} : { projectGit: { read }, pluginStore }),
   };
   return {
     read,
     running,
+    events,
+    files,
+    state,
+    pluginStore,
     setChannels(ids: string[]) {
       channelList = { channels: ids.map((id) => ({ id })) };
       for (const listener of channelListeners) listener();
@@ -169,7 +220,7 @@ function relayWith(
       snapshot: () => ({
         status: options.status ?? "ready",
         origin: options.origin ?? ORIGIN,
-        viewer: VIEWER,
+        viewer,
         session,
       }),
     },
@@ -181,6 +232,39 @@ const contextWith = (relay: unknown) =>
   }) as never;
 const load = (relay: unknown) =>
   loadCommunity(contextWith(relay), new AbortController().signal);
+
+function page(
+  relay: unknown,
+  requestInstall = vi.fn(async (_source: unknown) => "installed"),
+) {
+  const registered: {
+    component: React.ComponentType<{ navigation?: { target: unknown } }>;
+  }[] = [];
+  const services: Record<string, unknown> = {
+    relay,
+    pluginInstaller: { requestInstall },
+  };
+  apply({
+    react: React,
+    effect: vi.fn(),
+    pages: {
+      register: vi.fn((entry) => registered.push(entry)),
+      subscribe: vi.fn(() => () => {}),
+      snapshot: () => [],
+    },
+    navigation: { open: vi.fn(async () => ({ status: "opened" as const })) },
+    host: {
+      request: vi.fn(async (input: { url: string }) => {
+        if (input.url !== INDEX_URL) throw new Error(`unexpected ${input.url}`);
+        return { status: 200, headers: {}, body: JSON.stringify(demoFixture) };
+      }),
+    },
+    reflect: { get: (name: string) => services[name] },
+  } as never);
+  return { Page: registered[0]!.component, requestInstall };
+}
+const settle = () =>
+  act(async () => new Promise((resolve) => setTimeout(resolve, 20)));
 
 afterEach(() => {
   cleanup();
@@ -439,387 +523,194 @@ describe("keys and origins", () => {
 });
 
 describe("loadCommunity", () => {
-  it("lists built plugins from readable repositories, on the branch the Git snapshot names", async () => {
-    const { relay } = relayWith(
-      [
-        {
-          dtag: "shelf",
-          branch: "trunk",
-          files: { "manifest.json": manifest(), "plugin.js": "" },
-          readme: "# Shelf",
-        },
-        { dtag: "notes", files: { "README.md": "" } },
-        { dtag: "secret", files: {}, fails: true },
-        {
-          dtag: "mine",
-          owner: VIEWER,
-          files: {
-            "manifest.json": manifest({ id: "example.mine", name: "Mine" }),
-            "plugin.js": "",
-          },
-        },
-      ],
-      { names: { [OWNER]: "Ada" } },
-    );
-    const listings = await load(relay);
-    expect(
-      listings.map((listing) => [
-        listing.name,
-        listing.author,
-        listing.source.ref,
-      ]),
-    ).toEqual([
-      ["Mine", { member: "you", npub: npub(VIEWER) }, "main"],
-      ["Shelf", { member: "Ada", npub: npub(OWNER) }, "trunk"],
-    ]);
-    expect(listings[1]!.description).toBe("# Shelf");
-  });
-
-  it("lists folders whose names differ only in punctuation, each on its own route", async () => {
-    const { relay } = relayWith([
-      {
-        dtag: "tools",
-        files: {
-          "foo-bar/manifest.json": manifest({
-            id: "example.dash",
-            name: "Dash",
-          }),
-          "foo-bar/plugin.js": "",
-          "foo/bar/manifest.json": manifest({
-            id: "example.slash",
-            name: "Slash",
-          }),
-          "foo/bar/plugin.js": "",
-        },
+  it("lists each plugin folder of the owner's store, on the branch and commit the Git snapshot names", async () => {
+    const { relay, read } = relayWith({
+      files: {
+        ...plugin("example.shelf"),
+        ...plugin("example.notes", { name: "Notes" }),
+        "README.md": "About the store.",
       },
-      {
-        dtag: "tools-foo",
-        files: {
-          "bar/manifest.json": manifest({ id: "example.other", name: "Other" }),
-          "bar/plugin.js": "",
-        },
-      },
-    ]);
-    const listings = await load(relay);
-    expect(listings.map((listing) => listing.name).sort()).toEqual([
-      "Dash",
-      "Other",
-      "Slash",
-    ]);
-    expect(new Set(listings.map((listing) => listing.slug)).size).toBe(3);
-  });
-
-  it("leaves out a repository whose announcement was deleted", async () => {
-    const { relay } = relayWith([
-      {
-        dtag: "gone",
-        deleted: true,
-        files: { "manifest.json": manifest(), "plugin.js": "" },
-      },
-      {
-        dtag: "kept",
-        files: {
-          "manifest.json": manifest({ id: "example.kept", name: "Kept" }),
-          "plugin.js": "",
-        },
-      },
-    ]);
-    expect((await load(relay)).map((listing) => listing.name)).toEqual([
-      "Kept",
-    ]);
-  });
-
-  it("keeps what it read from a repository when a later read fails", async () => {
-    const built = (id: string) => ({
-      [`${id}/manifest.json`]: manifest({ id: `example.${id}`, name: id }),
-      [`${id}/plugin.js`]: "",
+      readme: "About the store.",
     });
-    const { relay } = relayWith([
-      {
-        dtag: "shelf",
-        files: { ...built("a"), ...built("b") },
-        fails: "b/manifest.json",
-      },
-    ]);
-    expect((await load(relay)).map((listing) => listing.name)).toEqual(["a"]);
-  });
-
-  it("uses the newest announcement of a repository", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const { relay } = relayWith([
-      { dtag: "shelf", files, at: 1_800_000_000 },
-      { dtag: "shelf", files, at: 1_800_000_500 },
-    ]);
     const listings = await load(relay);
-    expect(listings).toHaveLength(1);
-    expect(listings[0]!.updatedAt).toBe(
-      new Date(1_800_000_500_000).toISOString(),
+    expect(listings.map((listing) => listing.name)).toEqual(["Notes", "Shelf"]);
+    expect(listings[1]).toMatchObject({
+      id: "example.shelf",
+      author: { member: "this community", npub: npub(OWNER) },
+      source: {
+        repository: `${ORIGIN}/git/${OWNER}/${STORE}`,
+        ref: "main",
+        commit: COMMIT,
+        path: "example.shelf",
+      },
+    });
+    // A plugin in a folder never borrows the store's README.
+    expect(listings[1]!.description).toBeUndefined();
+    expect(read.mock.calls.every(([input]) => input.owner === OWNER)).toBe(
+      true,
     );
   });
 
-  it("skips repositories whose name can't go in an install address, without reading them", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const { relay, read } = relayWith([
-      { dtag: "bad/name", files },
-      { dtag: "bad name", files },
-      { dtag: "fine", files },
-    ]);
-    expect(
-      (await load(relay)).map((listing) => listing.source.repository),
-    ).toEqual([`${ORIGIN}/git/${OWNER}/fine`]);
-    expect(
-      read.mock.calls.some(([input]) => input.dtag.startsWith("bad")),
-    ).toBe(false);
+  it("prefers a store the relay signs over the owner's", async () => {
+    const { relay, read } = relayWith({
+      events: [roster(), announce(), announce(RELAY)],
+    });
+    const [listing] = await load(relay);
+    expect(listing!.source.repository).toBe(`${ORIGIN}/git/${RELAY}/${STORE}`);
+    expect(read.mock.calls.every(([input]) => input.owner === RELAY)).toBe(
+      true,
+    );
   });
 
-  it("skips a repository whose snapshot has no usable default branch", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const { relay } = relayWith([
-      { dtag: "detached", branch: null, files },
-      { dtag: "odd-branch", branch: "a..b", files },
-      { dtag: "fine", branch: "release", files },
-    ]);
-    expect(
-      (await load(relay)).map((listing) => [
-        listing.source.repository,
-        listing.source.ref,
-      ]),
-    ).toEqual([[`${ORIGIN}/git/${OWNER}/fine`, "release"]]);
-  });
-
-  it("reads each manifest as one file at HEAD, never as a commit diff", async () => {
-    const { relay, read } = relayWith([
-      {
-        dtag: "shelf",
-        files: { "manifest.json": manifest(), "plugin.js": "" },
-      },
-    ]);
-    expect(await load(relay)).toHaveLength(1);
-    expect(read.mock.calls.every(([input]) => !("commit" in input))).toBe(true);
-    expect(read.mock.calls.some(([input]) => input.path)).toBe(true);
-  });
-
-  it("drops a manifest read after HEAD moved past the commit it lists", async () => {
-    const { relay } = relayWith([
-      {
-        dtag: "shelf",
-        movedAfterTree: true,
-        files: { "manifest.json": manifest(), "plugin.js": "" },
-      },
-    ]);
-    expect(await load(relay)).toEqual([]);
-  });
-
-  it("lists nothing from a community that isn't on TLS", async () => {
-    const repos = [
-      {
-        dtag: "shelf",
-        files: { "manifest.json": manifest(), "plugin.js": "" },
-      },
-    ];
-    const { relay, read } = relayWith(repos, { origin: "ws://relay.example" });
+  it("ignores a repository of the store's name that another member keeps", async () => {
+    const { relay, read } = relayWith({
+      events: [roster(), announce(MEMBER), announce(VIEWER)],
+    });
     expect(await load(relay)).toEqual([]);
     expect(read).not.toHaveBeenCalled();
-    expect(
-      (
-        await load(relayWith(repos, { origin: "wss://relay.example" }).relay)
-      )[0]!.source.repository,
-    ).toBe(`${ORIGIN}/git/${OWNER}/shelf`);
   });
 
-  it("caps repositories per member and in all, reads two at a time, and puts yours first", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const flood = Array.from({ length: 30 }, (_, index) => ({
-      dtag: `spam-${index}`,
-      files,
-      at: 1_900_000_000 + index,
-    }));
-    const others = Array.from({ length: 50 }, (_, index) => ({
-      owner: index.toString(16).padStart(4, "0").padEnd(64, "0"),
-      dtag: "shelf",
-      files,
-      at: 1_800_000_000 + index,
-    }));
-    const mine = { owner: VIEWER, dtag: "mine", files, at: 1_700_000_000 };
-    const { relay, running } = relayWith([...flood, ...others, mine]);
+  it("lists nothing once the store's announcement is deleted", async () => {
+    const { relay, read } = relayWith({
+      events: [roster(), announce(), removal()],
+    });
+    expect(await load(relay)).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("does not let a member delete the owner's store", async () => {
+    const { relay } = relayWith({
+      events: [roster(), announce(), event(MEMBER, 5, [["a", ADDRESS]])],
+    });
+    expect(await load(relay)).toHaveLength(1);
+  });
+
+  it("reads the tree once and each manifest as one file at HEAD, never at a commit", async () => {
+    const { relay, read } = relayWith();
+    await load(relay);
+    expect(read.mock.calls.map(([input]) => input)).toEqual([
+      { owner: OWNER, dtag: STORE },
+      { owner: OWNER, dtag: STORE, path: "example.shelf/manifest.json" },
+    ]);
+  });
+
+  it("drops a manifest read after HEAD moved past the commit it lists, and does not remember it", async () => {
+    const { relay, read } = relayWith({ movedAfterTree: true });
+    expect(await load(relay)).toEqual([]);
+    expect(await load(relay)).toEqual([]);
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("lists nothing from a store whose snapshot has no usable default branch", async () => {
+    expect(await load(relayWith({ branch: null }).relay)).toEqual([]);
+  });
+
+  it("keeps what it read when a later read fails", async () => {
+    const { relay } = relayWith({
+      files: {
+        ...plugin("example.shelf"),
+        ...plugin("example.notes", { name: "Notes" }),
+      },
+      fails: "example.notes/manifest.json",
+    });
+    expect((await load(relay)).map((listing) => listing.name)).toEqual([
+      "Shelf",
+    ]);
+  });
+
+  it("is empty when the store itself can't be read", async () => {
+    expect(await load(relayWith({ fails: true }).relay)).toEqual([]);
+  });
+
+  it("remembers manifests by content, so a merge re-reads only the plugin it changed", async () => {
+    const { relay, read, files, state } = relayWith({
+      hashes: true,
+      files: {
+        ...plugin("example.shelf"),
+        ...plugin("example.notes", { name: "Notes" }),
+      },
+    });
+    await load(relay);
+    expect(read).toHaveBeenCalledTimes(3);
+    state.head = OTHER_COMMIT;
+    files["example.notes/manifest.json"] = manifest({
+      id: "example.notes",
+      name: "Notes 2",
+    });
     const listings = await load(relay);
-    expect(listings).toHaveLength(40);
-    expect(listings[0]!.author).toEqual({ member: "you", npub: npub(VIEWER) });
-    expect(
-      listings.filter((listing) => listing.source.repository.includes(OWNER)),
-    ).toHaveLength(5);
+    expect(read.mock.calls.slice(3).map(([input]) => input.path)).toEqual([
+      undefined,
+      "example.notes/manifest.json",
+    ]);
+    expect(listings.map((listing) => listing.name)).toEqual([
+      "Notes 2",
+      "Shelf",
+    ]);
+    expect(listings[1]!.source.commit).toBe(OTHER_COMMIT);
+  });
+
+  it("reads a manifest once per commit where the host names no content", async () => {
+    const { relay, read } = relayWith();
+    await load(relay);
+    await load(relay);
+    expect(read.mock.calls.map(([input]) => input.path)).toEqual([
+      undefined,
+      "example.shelf/manifest.json",
+      undefined,
+    ]);
+  });
+
+  it("lists at most sixty plugins, reading two at a time", async () => {
+    const files = Object.assign(
+      {},
+      ...Array.from({ length: 70 }, (_, index) =>
+        plugin(`example.p${String(index).padStart(2, "0")}`),
+      ),
+    );
+    const { relay, read, running } = relayWith({ files });
+    expect(await load(relay)).toHaveLength(60);
+    expect(read).toHaveBeenCalledTimes(61);
     expect(running.most).toBe(2);
   });
 
-  it("reads a manifest once per commit, so a refresh only re-reads each tree", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const { relay, read } = relayWith([
-      { dtag: "one", files },
-      { dtag: "two", files },
-    ]);
-    const manifestReads = () =>
-      read.mock.calls.filter(([input]) => input.path).length;
-    expect(await load(relay)).toHaveLength(2);
-    expect(read).toHaveBeenCalledTimes(4);
-    expect(await load(relay)).toHaveLength(2);
-    expect(read).toHaveBeenCalledTimes(6);
-    expect(manifestReads()).toBe(2);
-  });
-
-  it("does not remember a manifest read after HEAD moved", async () => {
-    const files = { "manifest.json": manifest(), "plugin.js": "" };
-    const { relay, read } = relayWith([
-      { dtag: "one", files, movedAfterTree: true },
-    ]);
-    expect(await load(relay)).toHaveLength(0);
-    expect(await load(relay)).toHaveLength(0);
-    expect(read.mock.calls.filter(([input]) => input.path)).toHaveLength(2);
-  });
-
-  it("stops reading after a fixed number of reads in one refresh, keeping what it has", async () => {
-    const repos = Array.from({ length: 30 }, (_, index) => ({
-      owner: index.toString(16).padStart(4, "0").padEnd(64, "0"),
-      dtag: "shelf",
-      files: Object.fromEntries(
-        [0, 1, 2, 3].flatMap((plugin) => [
-          [`p${plugin}/manifest.json`, manifest()],
-          [`p${plugin}/plugin.js`, ""],
-        ]),
-      ),
-      at: 1_800_000_000 + index,
-    }));
-    const { relay, read } = relayWith(repos);
-    const listings = await load(relay);
-    expect(read).toHaveBeenCalledTimes(80);
-    expect(listings).toHaveLength(50);
-    expect(new Set(listings.map((listing) => repositoryOf(listing))).size).toBe(
-      30,
-    );
-  });
-
-  it("reads every repository's tree and first manifest before spending reads on more folders", async () => {
-    const repos = Array.from({ length: 40 }, (_, index) => ({
-      owner: index.toString(16).padStart(4, "0").padEnd(64, "0"),
-      dtag: "shelf",
-      files: Object.fromEntries(
-        [0, 1, 2].flatMap((plugin) => [
-          [`p${plugin}/manifest.json`, manifest()],
-          [`p${plugin}/plugin.js`, ""],
-        ]),
-      ),
-      at: 1_800_000_000 + index,
-    }));
-    const { relay, read } = relayWith(repos);
-    const listings = await load(relay);
-    const reads = read.mock.calls.map(([input]) => input);
-    for (const repo of repos) {
-      const mine = reads.filter((input) => input.owner === repo.owner);
-      expect(mine.some((input) => !input.path)).toBe(true);
-      expect(mine.some((input) => input.path === "p0/manifest.json")).toBe(
-        true,
-      );
-    }
-    expect(read).toHaveBeenCalledTimes(80);
-    expect(listings).toHaveLength(40);
-  });
-
-  it("skips a manifest over the size cap without reading it, and more than eight plugins in one repository", async () => {
-    const built = (id: string, text = manifest({ id: `example.${id}` })) => ({
-      [`${id}/manifest.json`]: text,
-      [`${id}/plugin.js`]: "",
-    });
-    const big = relayWith([
-      {
-        dtag: "shelf",
-        files: {
-          ...built("big", manifest({ pad: "x".repeat(256 * 1024) })),
-          ...built("ok"),
-        },
-      },
-    ]);
-    expect((await load(big.relay)).map((listing) => listing.id)).toEqual([
-      "example.ok",
-    ]);
-    expect(
-      big.read.mock.calls.some(([input]) => input.path === "big/manifest.json"),
-    ).toBe(false);
-    const many = Object.assign(
-      {},
-      ...Array.from({ length: 12 }, (_, index) =>
-        built(`p${String(index).padStart(2, "0")}`),
-      ),
-    );
-    expect(
-      await load(relayWith([{ dtag: "shelf", files: many }]).relay),
-    ).toHaveLength(8);
+  it("lists nothing from a community that isn't on TLS", async () => {
+    const { relay, read } = relayWith({ origin: "http://relay.example" });
+    expect(await load(relay)).toEqual([]);
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("is empty when the community isn't ready or this Buzz can't read repositories", async () => {
-    const repos = [
-      {
-        dtag: "shelf",
-        files: { "manifest.json": manifest(), "plugin.js": "" },
-      },
-    ];
-    expect(
-      await load(relayWith(repos, { status: "connecting" }).relay),
-    ).toEqual([]);
-    expect(await load(relayWith(repos, { git: false }).relay)).toEqual([]);
+    expect(await load(relayWith({ status: "connecting" }).relay)).toEqual([]);
+    expect(await load(relayWith({ git: false }).relay)).toEqual([]);
     expect(await load(undefined)).toEqual([]);
   });
 });
 
-describe("From this community", () => {
-  function page(
-    relay: unknown,
-    requestInstall = vi.fn(async (_source: unknown) => "installed"),
-  ) {
-    const registered: {
-      component: React.ComponentType<{ navigation?: { target: unknown } }>;
-    }[] = [];
-    const services: Record<string, unknown> = {
-      relay,
-      pluginInstaller: { requestInstall },
-    };
-    const open = vi.fn(async () => ({ status: "opened" as const }));
-    apply({
-      react: React,
-      effect: vi.fn(),
-      pages: {
-        register: vi.fn((entry) => registered.push(entry)),
-        subscribe: vi.fn(() => () => {}),
-        snapshot: () => [],
-      },
-      navigation: { open },
-      host: {
-        request: vi.fn(async (input: { url: string }) => {
-          if (input.url !== INDEX_URL)
-            throw new Error(`unexpected ${input.url}`);
-          return {
-            status: 200,
-            headers: {},
-            body: JSON.stringify(demoFixture),
-          };
-        }),
-      },
-      reflect: { get: (name: string) => services[name] },
-    } as never);
-    return { Page: registered[0]!.component, requestInstall, open };
-  }
-  const shelf = () =>
-    relayWith(
-      [
-        {
-          dtag: "shelf",
-          files: { "manifest.json": manifest(), "plugin.js": "" },
-          readme: "About the shelf.",
-        },
-      ],
-      { names: { [OWNER]: "Ada" } },
+describe("what the store says now", () => {
+  it("changes when a submission is approved, and is empty once the store is deleted", async () => {
+    const { relay, events } = relayWith();
+    const context = contextWith(relay);
+    const before = await repositoryHeads(context);
+    expect([...before!.keys()]).toEqual([`${OWNER}/${STORE}`]);
+    expect(await repositoryHeads(context)).toEqual(before);
+    events.push(approval(submission(MEMBER, { id: "example.notes" })));
+    const merged = await repositoryHeads(context);
+    expect(merged!.get(`${OWNER}/${STORE}`)).not.toBe(
+      before!.get(`${OWNER}/${STORE}`),
     );
+    events.push(removal());
+    expect((await repositoryHeads(context))!.size).toBe(0);
+  });
 
-  it("shows shared plugins above the public ones and installs from the relay repository", async () => {
-    const { Page, requestInstall } = page(shelf().relay);
+  it("is unavailable when the community isn't ready", async () => {
+    const { relay } = relayWith({ status: "connecting" });
+    expect(await repositoryHeads(contextWith(relay))).toBeNull();
+  });
+});
+
+describe("From this community", () => {
+  it("shows the store's plugins above the public ones and installs from the store's folder", async () => {
+    const { Page, requestInstall } = page(relayWith().relay);
     await act(async () => render(<Page />));
     const heading = await screen.findByRole("heading", {
       name: "From this community",
@@ -830,41 +721,37 @@ describe("From this community", () => {
     expect(
       heading.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    expect(within(card).getByText(/by Ada/)).toBeTruthy();
-    expect(within(card).getByTitle(npub(OWNER)).textContent).toBe(
-      shortKey(npub(OWNER)),
-    );
-    expect(within(card).getByText("Shared here").getAttribute("title")).toBe(
-      "Shared here · not reviewed",
-    );
+    expect(within(card).getByText(/by this community/)).toBeTruthy();
     await act(async () =>
       fireEvent.click(
         within(card).getByRole("button", { name: "Add to Buzz" }),
       ),
     );
     expect(requestInstall).toHaveBeenCalledWith({
-      repository: `${ORIGIN}/git/${OWNER}/shelf`,
+      repository: `${ORIGIN}/git/${OWNER}/${STORE}`,
       reference: "main",
       commit: COMMIT,
-      path: ".",
+      path: "example.shelf",
     });
   });
 
-  it("has no shelf when nothing is shared", async () => {
-    const { Page } = page(relayWith([]).relay);
+  it("has no shelf when the community has no store", async () => {
+    const { Page } = page(relayWith({ events: [roster()] }).relay);
     await act(async () => render(<Page />));
     await screen.findByRole("heading", {
       name: "Community Marketplace",
       level: 1,
     });
+    await settle();
     expect(
       screen.queryByRole("heading", { name: "From this community" }),
     ).toBeNull();
   });
 
-  it("says on the listing page that it is unscanned and unreviewed", async () => {
-    const listing = (await load(shelf().relay))[0]!;
-    const { Page } = page(shelf().relay);
+  it("says on the listing page that the community's owner approved it", async () => {
+    const { relay } = relayWith();
+    const listing = (await load(relay))[0]!;
+    const { Page } = page(relay);
     await act(async () =>
       render(
         <Page
@@ -876,17 +763,17 @@ describe("From this community", () => {
       await screen.findByRole("heading", { name: "Shelf", level: 1 }),
     ).toBeTruthy();
     const audit = screen.getByLabelText("Audit");
-    expect(within(audit).getByText("Shared here · not reviewed")).toBeTruthy();
-    expect(within(audit).getByText(/Not scanned/)).toBeTruthy();
+    expect(
+      within(audit).getByText(
+        "This plugin is in this community's store. The community's owner approved it.",
+      ),
+    ).toBeTruthy();
     expect(within(audit).queryByText(/hasn't cleared/)).toBeNull();
-    expect(screen.getByText("About the shelf.")).toBeTruthy();
-    expect(screen.getByText(npub(OWNER))).toBeTruthy();
   });
 
-  it("opens the public listing when a shelf listing claims its slug", async () => {
+  it("opens the public listing when a store listing claims its slug", async () => {
     const publicListing = demoFixture.plugins[0]!;
-    const { relay } = shelf();
-    const { Page } = page(relay);
+    const { Page } = page(relayWith().relay);
     await act(async () =>
       render(
         <Page
@@ -902,203 +789,12 @@ describe("From this community", () => {
         level: 1,
       }),
     ).toBeTruthy();
-    expect(
-      within(screen.getByLabelText("Audit")).queryByText(
-        "Shared here · not reviewed",
-      ),
-    ).toBeNull();
-  });
-});
-
-describe("channel access", () => {
-  const pageFor = (relay: unknown) => {
-    const registered: {
-      component: React.ComponentType<{ navigation?: { target: unknown } }>;
-    }[] = [];
-    apply({
-      react: React,
-      effect: vi.fn(),
-      pages: {
-        register: vi.fn((entry) => registered.push(entry)),
-        subscribe: vi.fn(() => () => {}),
-        snapshot: () => [],
-      },
-      navigation: { open: vi.fn() },
-      host: {
-        request: vi.fn(async () => ({
-          status: 200,
-          headers: {},
-          body: JSON.stringify(demoFixture),
-        })),
-      },
-      reflect: {
-        get: (name: string) => (name === "relay" ? relay : undefined),
-      },
-    } as never);
-    return registered[0]!.component;
-  };
-  const repos: Repo[] = [
-    {
-      dtag: "shelf",
-      files: { "manifest.json": manifest(), "plugin.js": "" },
-      readme: "About the shelf.",
-    },
-  ];
-
-  it("clears the shelf, a listing page and its README when access to the repository is lost", async () => {
-    const shared = [{ ...repos[0]! }];
-    const { relay, setChannels } = relayWith(shared);
-    const listing = (await load(relay))[0]!;
-    const Page = pageFor(relay);
-    await act(async () =>
-      render(
-        <Page
-          navigation={{ target: { route: { params: { slug: listing.slug } } } }}
-        />,
-      ),
-    );
-    expect(await screen.findByText("About the shelf.")).toBeTruthy();
-    shared[0]!.hidden = true;
-    await act(async () => setChannels(["alpha"]));
-    expect(screen.queryByText("About the shelf.")).toBeNull();
-    expect(
-      await screen.findByRole("heading", {
-        name: "Community Marketplace",
-        level: 1,
-      }),
-    ).toBeTruthy();
-    expect(
-      screen.queryByRole("heading", { name: "From this community" }),
-    ).toBeNull();
-  });
-
-  it("ignores a read that finishes after access changed", async () => {
-    let release: () => void = () => {};
-    const hold = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const shared = [{ ...repos[0]! }];
-    const { relay, setChannels } = relayWith(shared, { hold });
-    const Page = pageFor(relay);
-    await act(async () => render(<Page />));
-    await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
-    shared[0]!.hidden = true;
-    await act(async () => setChannels(["alpha"]));
-    await act(async () => {
-      release();
-      await new Promise((resolve) => setTimeout(resolve, 20));
-    });
-    expect(
-      screen.queryByRole("heading", { name: "From this community" }),
-    ).toBeNull();
-    expect(
-      screen.queryByText("Shelf", { selector: ".bm-card-name" }),
-    ).toBeNull();
-  });
-
-  describe("when only the repository announcement changes", () => {
-    beforeEach(() => {
-      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
-    });
-    afterEach(() => {
-      vi.useRealTimers();
-    });
-    const tick = () =>
-      act(async () => {
-        await vi.advanceTimersByTimeAsync(30_000);
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-    const detail = async (relay: unknown, slug: string) => {
-      const Page = pageFor(relay);
-      await act(async () =>
-        render(
-          <Page navigation={{ target: { route: { params: { slug } } } }} />,
-        ),
-      );
-    };
-
-    it("clears a listing and its README when its repository is deleted, though the channel list never changed", async () => {
-      const shared = [{ ...repos[0]! }];
-      const { relay } = relayWith(shared);
-      const listing = (await load(relay))[0]!;
-      await detail(relay, listing.slug);
-      expect(await screen.findByText("About the shelf.")).toBeTruthy();
-      shared[0]!.deleted = true;
-      await tick();
-      expect(screen.queryByText("About the shelf.")).toBeNull();
-      expect(
-        await screen.findByRole("heading", {
-          name: "Community Marketplace",
-          level: 1,
-        }),
-      ).toBeTruthy();
-    });
-
-    it("drops a listing whose repository moved to a channel this person can't read", async () => {
-      const shared = [{ ...repos[0]! }];
-      const { relay, read } = relayWith(shared);
-      const listing = (await load(relay))[0]!;
-      await detail(relay, listing.slug);
-      expect(await screen.findByText("About the shelf.")).toBeTruthy();
-      shared[0]!.channel = "private";
-      shared[0]!.fails = true;
-      shared[0]!.at = 1_800_000_100;
-      const reads = read.mock.calls.length;
-      await tick();
-      expect(read.mock.calls.length).toBeGreaterThan(reads);
-      expect(screen.queryByText("About the shelf.")).toBeNull();
-    });
-
-    it("leaves the shelf alone while nothing was announced anew", async () => {
-      const { relay, read } = relayWith(repos);
-      const Page = pageFor(relay);
-      await act(async () => render(<Page />));
-      await screen.findByRole("heading", { name: "From this community" });
-      const reads = read.mock.calls.length;
-      await tick();
-      expect(read.mock.calls.length).toBe(reads);
-      expect(
-        screen.getByRole("heading", { name: "From this community" }),
-      ).toBeTruthy();
-    });
-
-    it("discards a read still pending when its repository is withdrawn", async () => {
-      let release: () => void = () => {};
-      const hold = new Promise<void>((resolve) => {
-        release = resolve;
-      });
-      const shared = [{ ...repos[0]! }];
-      const { relay } = relayWith(shared, { hold });
-      const Page = pageFor(relay);
-      await act(async () => render(<Page />));
-      await act(async () => new Promise((resolve) => setTimeout(resolve, 10)));
-      shared[0]!.deleted = true;
-      await tick();
-      await act(async () => {
-        release();
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      });
-      expect(
-        screen.queryByRole("heading", { name: "From this community" }),
-      ).toBeNull();
-    });
-
-    it("stops asking once the page is gone", async () => {
-      const { relay, read } = relayWith(repos);
-      const Page = pageFor(relay);
-      const view = render(<Page />);
-      await screen.findByRole("heading", { name: "From this community" });
-      view.unmount();
-      const reads = read.mock.calls.length;
-      await tick();
-      expect(read.mock.calls.length).toBe(reads);
-    });
   });
 
   it("browses the shelf, with a note, for a link copied before routes carried the whole key", async () => {
-    const { relay } = relayWith(repos);
+    const { relay } = relayWith();
     const listing = (await load(relay))[0]!;
-    const Page = pageFor(relay);
+    const { Page } = page(relay);
     await act(async () =>
       render(
         <Page
@@ -1112,65 +808,11 @@ describe("channel access", () => {
       await screen.findByRole("heading", { name: "From this community" }),
     ).toBeTruthy();
     expect(screen.getByRole("status").textContent).toMatch(/out of date/);
-    expect(screen.queryByText("About the shelf.")).toBeNull();
-  });
-
-  it("opens a listing directly from its hashed route", async () => {
-    const { relay } = relayWith(repos);
-    const listing = (await load(relay))[0]!;
-    const Page = pageFor(relay);
-    await act(async () =>
-      render(
-        <Page
-          navigation={{
-            target: { route: { params: { slug: listing.slug } } },
-          }}
-        />,
-      ),
-    );
-    expect(await screen.findByText("About the shelf.")).toBeTruthy();
-    expect(screen.queryByRole("status")).toBeNull();
-  });
-
-  it("opens neither of two listings for a link that fits both old routes", async () => {
-    const { relay } = relayWith([
-      {
-        dtag: "tools",
-        files: {
-          "foo-bar/manifest.json": manifest({
-            id: "example.dash",
-            name: "Dash",
-          }),
-          "foo-bar/plugin.js": "",
-          "foo/bar/manifest.json": manifest({
-            id: "example.slash",
-            name: "Slash",
-          }),
-          "foo/bar/plugin.js": "",
-        },
-        readme: "About tools.",
-      },
-    ]);
-    const listings = await load(relay);
-    expect(new Set(listings.map(legacySlugOf)).size).toBe(1);
-    expect(listings).toHaveLength(2);
-    const ambiguous = legacySlugOf(listings[0]!);
-    const Page = pageFor(relay);
-    await act(async () =>
-      render(
-        <Page
-          navigation={{ target: { route: { params: { slug: ambiguous } } } }}
-        />,
-      ),
-    );
-    expect(
-      await screen.findByRole("heading", { name: "From this community" }),
-    ).toBeTruthy();
   });
 
   it("reads again when the channels change, without waiting for the connection to", async () => {
-    const { relay, setChannels, read } = relayWith(repos);
-    const Page = pageFor(relay);
+    const { relay, setChannels, read } = relayWith();
+    const { Page } = page(relay);
     await act(async () => render(<Page />));
     await screen.findByRole("heading", { name: "From this community" });
     const reads = read.mock.calls.length;
@@ -1178,57 +820,259 @@ describe("channel access", () => {
     await screen.findByRole("heading", { name: "From this community" });
     expect(read.mock.calls.length).toBeGreaterThan(reads);
   });
+
+  it("ignores a read that finishes after the store is gone", async () => {
+    let release: () => void = () => {};
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const { relay, events, setChannels } = relayWith({ hold });
+    const { Page } = page(relay);
+    await act(async () => render(<Page />));
+    await settle();
+    events.push(removal());
+    await act(async () => setChannels(["alpha"]));
+    await act(async () => {
+      release();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(
+      screen.queryByText("Shelf", { selector: ".bm-card-name" }),
+    ).toBeNull();
+  });
+
+  describe("while the page stays open", () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+    const tick = () =>
+      act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+
+    it("shows a plugin approved elsewhere without being reopened", async () => {
+      const { relay, events, files } = relayWith();
+      const { Page } = page(relay);
+      await act(async () => render(<Page />));
+      await screen.findByRole("heading", { name: "From this community" });
+      Object.assign(files, plugin("example.notes", { name: "Jotter" }));
+      events.push(approval(submission(MEMBER, { id: "example.notes" })));
+      await tick();
+      expect(
+        await screen.findByText("Jotter", { selector: ".bm-card-name" }),
+      ).toBeTruthy();
+      expect(
+        screen.getByText("Shelf", { selector: ".bm-card-name" }),
+      ).toBeTruthy();
+    });
+
+    it("clears the shelf when the store is deleted", async () => {
+      const { relay, events } = relayWith();
+      const { Page } = page(relay);
+      await act(async () => render(<Page />));
+      await screen.findByRole("heading", { name: "From this community" });
+      events.push(removal());
+      await tick();
+      expect(
+        screen.queryByRole("heading", { name: "From this community" }),
+      ).toBeNull();
+    });
+
+    it("leaves the shelf alone while the store says nothing new", async () => {
+      const { relay, read } = relayWith();
+      const { Page } = page(relay);
+      await act(async () => render(<Page />));
+      await screen.findByRole("heading", { name: "From this community" });
+      const reads = read.mock.calls.length;
+      await tick();
+      expect(read.mock.calls.length).toBe(reads);
+      expect(
+        screen.getByRole("heading", { name: "From this community" }),
+      ).toBeTruthy();
+    });
+
+    it("stops asking once the page is gone", async () => {
+      const { relay, events, read } = relayWith();
+      const { Page } = page(relay);
+      const view = render(<Page />);
+      await screen.findByRole("heading", { name: "From this community" });
+      view.unmount();
+      const reads = read.mock.calls.length;
+      events.push(approval(submission(MEMBER, { id: "example.notes" })));
+      await tick();
+      expect(read.mock.calls.length).toBe(reads);
+    });
+  });
 });
 
-describe("repository announcements", () => {
-  const files = { "manifest.json": manifest(), "plugin.js": "" };
+describe("Waiting for approval", () => {
+  const waiting = () => {
+    const notes = submission(MEMBER, {
+      id: "example.notes",
+      name: "Jotter",
+      description: "Keeps notes.",
+    });
+    const timer = submission(VIEWER, { id: "example.timer", name: "Timer" });
+    return { notes, timer, events: [roster(), announce(), notes, timer] };
+  };
+  const open = async (viewer: string, events: Event[]) => {
+    const fixture = relayWith({ viewer, events });
+    const { Page } = page(fixture.relay);
+    await act(async () => render(<Page />));
+    await screen.findByRole("heading", { name: "From this community" });
+    await settle();
+    return fixture;
+  };
+  const row = (name: string) =>
+    screen
+      .getByText(name, { selector: ".bm-pending .bm-card-name" })
+      .closest("li") as HTMLElement;
 
-  it("changes what it says about a repository when it moves channel, and drops it when deleted", async () => {
-    const shared: Repo[] = [{ dtag: "shelf", files }];
-    const { relay } = relayWith(shared);
-    const context = contextWith(relay);
-    const before = await repositoryHeads(context);
-    expect([...before!.keys()]).toEqual([`${OWNER}/shelf`]);
-    expect(await repositoryHeads(context)).toEqual(before);
-    shared[0]!.channel = "elsewhere";
-    const moved = await repositoryHeads(context);
-    expect(moved!.get(`${OWNER}/shelf`)).not.toBe(
-      before!.get(`${OWNER}/shelf`),
+  it("shows the owner every submission, with what it asks for and both decisions", async () => {
+    const { notes, events } = waiting();
+    await open(OWNER, events);
+    expect(
+      screen.getByRole("heading", { name: "Waiting for approval" }),
+    ).toBeTruthy();
+    const item = row("Jotter");
+    expect(item.textContent).toContain("Keeps notes.");
+    expect(item.textContent).toContain("example.notes");
+    expect(item.querySelector("pre")!.textContent).toBe(notes.content);
+    expect(within(item).getByRole("button", { name: "Approve" })).toBeTruthy();
+    expect(within(item).getByRole("button", { name: "Decline" })).toBeTruthy();
+    expect(
+      within(row("Timer")).getByRole("button", { name: "Approve" }),
+    ).toBeTruthy();
+  });
+
+  it("shows a member only their own, which they can withdraw but not approve", async () => {
+    const { timer, events } = waiting();
+    const { pluginStore, events: published } = await open(VIEWER, events);
+    expect(
+      screen.queryByText("Jotter", { selector: ".bm-pending .bm-card-name" }),
+    ).toBeNull();
+    const item = row("Timer");
+    expect(item.textContent).toContain("sent by you");
+    expect(within(item).queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(item.querySelector("pre")).toBeNull();
+    await act(async () =>
+      fireEvent.click(within(item).getByRole("button", { name: "Withdraw" })),
     );
-    shared[0]!.deleted = true;
-    expect((await repositoryHeads(context))!.size).toBe(0);
+    expect(pluginStore.merge).not.toHaveBeenCalled();
+    expect(published.at(-1)).toMatchObject({
+      kind: 1632,
+      pubkey: VIEWER,
+      tags: expect.arrayContaining([["e", timer.id, "", "root"]]),
+    });
+    expect(
+      screen.queryByRole("heading", { name: "Waiting for approval" }),
+    ).toBeNull();
   });
 
-  it("is unavailable when the community isn't ready", async () => {
-    const { relay } = relayWith([], { status: "connecting" });
-    expect(await repositoryHeads(contextWith(relay))).toBeNull();
+  it("shows nothing to a member who sent nothing, or once everything is decided", async () => {
+    const { notes, timer, events } = waiting();
+    await open(MEMBER, [
+      ...events,
+      event(OWNER, 1632, [["e", notes.id, "", "root"]]),
+    ]);
+    expect(
+      screen.queryByRole("heading", { name: "Waiting for approval" }),
+    ).toBeNull();
+    cleanup();
+    await open(OWNER, [
+      ...events,
+      approval(notes),
+      event(OWNER, 1632, [["e", timer.id, "", "root"]]),
+    ]);
+    expect(
+      screen.queryByRole("heading", { name: "Waiting for approval" }),
+    ).toBeNull();
+  });
+
+  it("approves by merging exactly what was shown, records it, and puts the plugin on the shelf", async () => {
+    const { notes, events } = waiting();
+    const fixture = await open(OWNER, events);
+    fixture.pluginStore.merge.mockImplementation(async () => {
+      Object.assign(fixture.files, plugin("example.notes", { name: "Jotter" }));
+      return { commit: MERGED };
+    });
+    await act(async () =>
+      fireEvent.click(
+        within(row("Jotter")).getByRole("button", { name: "Approve" }),
+      ),
+    );
+    expect(fixture.pluginStore.merge).toHaveBeenCalledTimes(1);
+    expect(fixture.pluginStore.merge.mock.calls[0]!.slice(0, 2)).toEqual([
+      OWNER,
+      expect.objectContaining({
+        plugin: "example.notes",
+        commit: OTHER_COMMIT,
+        manifest: notes.content,
+      }),
+    ]);
+    expect(fixture.events.at(-1)).toMatchObject({
+      kind: 1631,
+      pubkey: OWNER,
+      tags: [
+        ["e", notes.id, "", "root"],
+        ["p", MEMBER],
+        ["a", ADDRESS],
+        ["merge-commit", MERGED],
+      ],
+    });
+    expect(
+      await screen.findByText("Jotter", { selector: ".bm-card .bm-card-name" }),
+    ).toBeTruthy();
+    expect(
+      screen.queryByText("Jotter", { selector: ".bm-pending .bm-card-name" }),
+    ).toBeNull();
+    expect(row("Timer")).toBeTruthy();
+  });
+
+  it("declines without touching the store", async () => {
+    const { notes, events } = waiting();
+    const fixture = await open(OWNER, events);
+    await act(async () =>
+      fireEvent.click(
+        within(row("Jotter")).getByRole("button", { name: "Decline" }),
+      ),
+    );
+    expect(fixture.pluginStore.merge).not.toHaveBeenCalled();
+    expect(fixture.events.at(-1)).toMatchObject({
+      kind: 1632,
+      tags: expect.arrayContaining([["e", notes.id, "", "root"]]),
+    });
+    expect(
+      screen.queryByText("Jotter", { selector: ".bm-pending .bm-card-name" }),
+    ).toBeNull();
+  });
+
+  it("says why an approval failed, records nothing, and keeps it waiting", async () => {
+    const { events } = waiting();
+    const fixture = await open(OWNER, events);
+    fixture.pluginStore.merge.mockRejectedValue(
+      Object.assign(new Error("refused"), { status: 409 }),
+    );
+    await act(async () =>
+      fireEvent.click(
+        within(row("Jotter")).getByRole("button", { name: "Approve" }),
+      ),
+    );
+    expect(screen.getByRole("alert").textContent).toBe(
+      "This submission is not what was shown. Nothing was added.",
+    );
+    expect(fixture.pluginStore.writer.publish).not.toHaveBeenCalled();
+    expect(row("Jotter")).toBeTruthy();
   });
 });
 
-describe("Add your plugin, with a community to share in", () => {
+describe("Add your plugin, with a community store", () => {
   async function dialogWith(relay: unknown) {
-    const registered: { component: React.ComponentType }[] = [];
-    apply({
-      react: React,
-      effect: vi.fn(),
-      pages: {
-        register: vi.fn((entry) => registered.push(entry)),
-        subscribe: vi.fn(() => () => {}),
-        snapshot: () => [],
-      },
-      navigation: { open: vi.fn() },
-      host: {
-        request: vi.fn(async () => ({
-          status: 200,
-          headers: {},
-          body: JSON.stringify(demoFixture),
-        })),
-      },
-      reflect: {
-        get: (name: string) => (name === "relay" ? relay : undefined),
-      },
-    } as never);
-    const Page = registered[0]!.component;
+    const { Page } = page(relay);
     await act(async () => render(<Page />));
     fireEvent.click(
       await screen.findByRole("button", { name: "Add your plugin" }),
@@ -1236,20 +1080,23 @@ describe("Add your plugin, with a community to share in", () => {
     return screen.getByRole("dialog", { name: "Add your plugin" });
   }
 
-  it("leads with sharing in this community and a request to hand an agent", async () => {
-    const dialog = await dialogWith(relayWith([]).relay);
+  it("leads with this community: try it from its folder, then submit it for the owner to approve", async () => {
+    const dialog = await dialogWith(relayWith().relay);
     expect(
       within(dialog)
         .getByRole("button", { name: "This community" })
         .getAttribute("aria-pressed"),
     ).toBe("true");
+    expect(dialog.textContent).toContain("Submit to community store");
+    expect(dialog.textContent).toContain(
+      "The community's owner decides whether it joins the store.",
+    );
     expect(dialog.textContent).toContain("From this community");
-    expect(within(dialog).getByTitle(SHARE_PROMPT)).toBeTruthy();
     expect(within(dialog).queryByRole("textbox")).toBeNull();
   });
 
   it("keeps what is typed in the public form", async () => {
-    const dialog = await dialogWith(relayWith([]).relay);
+    const dialog = await dialogWith(relayWith().relay);
     fireEvent.click(within(dialog).getByRole("button", { name: "Everyone" }));
     const [repository] = within(dialog).getAllByRole(
       "textbox",
@@ -1262,7 +1109,7 @@ describe("Add your plugin, with a community to share in", () => {
   });
 
   it("offers only the public form when this Buzz can't read repositories", async () => {
-    const dialog = await dialogWith(relayWith([], { git: false }).relay);
+    const dialog = await dialogWith(relayWith({ git: false }).relay);
     expect(
       within(dialog).queryByRole("button", { name: "This community" }),
     ).toBeNull();

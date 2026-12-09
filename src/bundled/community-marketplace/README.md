@@ -10,8 +10,12 @@ Browse open Buzz plugins from public Git repositories and add them to Buzz.
 
 ---
 
-The listing comes from the public index at `raw.githubusercontent.com/block/buzz-plugins/index`. If it can't be reached, the marketplace shows a snapshot that ships with Buzz and says so. **Add** on the page checks a public GitHub repository for a built manifest and plugin before you ask for it to be listed for everyone, and explains how to share a plugin with this community.
+The listing comes from the public index at `raw.githubusercontent.com/block/buzz-plugins/index`. If it can't be reached, the marketplace shows a snapshot that ships with Buzz and says so. **Add** on the page checks a public GitHub repository for a built manifest and plugin before you ask for it to be listed for everyone, and explains how to submit a plugin to this community's store.
 
-When the community's relay serves git repositories, a **From this community** shelf lists the plugins members keep in them, read from the relay's signed repository announcements. Their owners are not vetted, so each one is checked before it can be added.
+A community can keep its own store. **From this community** lists the plugins in it, and anyone in the community can add one.
+
+To put a plugin in the store, add it to Buzz from its folder and try it. Then, in **Settings → Plugins**, open the plugin's menu and choose **Submit to community store**. That sends the version you have installed to the community's owner. They see it under **Waiting for approval**, where they can read what it asks for and choose **Approve** or **Decline**. Once approved it is in the store for everyone; you can withdraw a submission until then.
+
+The store is a git repository named `plugin-store` on the community's relay, with one folder for each plugin. A relay that keeps the store itself signs its announcement; elsewhere the store is the repository of that name kept by the community's owner. A submission is a branch in that repository, and approving it replaces only that plugin's folder on the main branch.
 
 The plugin may connect only to `api.github.com` and `raw.githubusercontent.com`. It runs nothing on your computer and reads none of your files.

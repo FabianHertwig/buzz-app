@@ -19,7 +19,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::{oneshot, watch, Semaphore},
     time::Instant,
@@ -154,6 +154,54 @@ async fn read_repository(
     response
 }
 
+/// One authorized session in an isolated repository for `url`, removed after
+/// every outcome, for the plugin store's writes. It shares the reads' slots.
+pub(super) async fn with_repository<T>(
+    host: &IdentityHost,
+    fi: &FederatedIdentity,
+    url: &str,
+    timeout: Duration,
+    env: Vec<(OsString, OsString)>,
+    work: impl AsyncFnOnce(&Git) -> Read<T>,
+) -> Result<Read<T>> {
+    let assertion = super::evidence(
+        host,
+        Some(fi),
+        &url::Url::parse(url).map_err(|_| "Invalid repository")?,
+    )
+    .await?;
+    let deadline = Instant::now() + timeout;
+    let (_running, stop) = watch::channel(false);
+    let outcome = async {
+        let _slot = tokio::select! {
+            slot = READS.acquire() => slot.map_err(|_| "Repository is busy")?,
+            status = stopped(deadline, stop.clone()) => return Ok(Err(status)),
+        };
+        let header = sign(host, url).await?;
+        super::admit(host, Some(fi), assertion.as_ref()).await?;
+        let directory = tempfile::Builder::new()
+            .prefix("buzz-plugin-store-")
+            .tempdir()
+            .map_err(|_| "Repository is unavailable")?;
+        let mut git = Git::new(
+            directory.path(),
+            &git_headers(header, assertion.as_ref()),
+            url,
+            deadline,
+            stop,
+        );
+        git.env.extend(env);
+        let outcome = work(&git).await;
+        remove(directory).await;
+        Ok(outcome)
+    }
+    .await;
+    if let Some(authorization) = assertion.as_ref() {
+        fi.admit_response(host, authorization, false).await?;
+    }
+    outcome
+}
+
 fn git_headers(mut proof: String, authorization: Option<&Authorization>) -> String {
     if let Some(header) = authorization.and_then(Authorization::header) {
         proof.push_str(&format!("\n{}: {}", super::HEADER, header));
@@ -276,12 +324,12 @@ fn stored(path: &Path) -> u64 {
 }
 
 /// Failures are HTTP-like statuses; Git's argv and stderr never leave this module.
-type Read<T> = std::result::Result<T, u16>;
+pub(super) type Read<T> = std::result::Result<T, u16>;
 
-struct Git {
+pub(super) struct Git {
     program: Option<PathBuf>,
     directory: PathBuf,
-    env: Vec<(OsString, OsString)>,
+    pub(super) env: Vec<(OsString, OsString)>,
     deadline: Instant,
     stop: watch::Receiver<bool>,
     store_bytes: u64,
@@ -393,7 +441,12 @@ impl Git {
 
     /// Stdout and stored objects are bounded. On failure, timeout or cancellation the whole
     /// process tree (remote helpers, index-pack) is killed and Git is reaped before returning.
-    async fn run(&self, args: &[&str]) -> Read<Vec<u8>> {
+    pub(super) async fn run(&self, args: &[&str]) -> Read<Vec<u8>> {
+        self.run_with(args, None).await
+    }
+
+    /// `run`, with `input` as Git's standard input.
+    pub(super) async fn run_with(&self, args: &[&str], input: Option<&[u8]>) -> Read<Vec<u8>> {
         if self.retired() {
             return Err(CANCELLED);
         }
@@ -406,7 +459,11 @@ impl Git {
             .current_dir(&self.directory)
             .env_clear()
             .envs(self.env.iter().map(|(k, v)| (k, v)))
-            .stdin(Stdio::null())
+            .stdin(if input.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
@@ -430,7 +487,13 @@ impl Git {
             armed: true,
         };
         let stdout = child.stdout.take().ok_or(502u16)?;
+        let stdin = child.stdin.take();
         let finished = async {
+            // Git answers these commands only after reading all of its input.
+            if let (Some(mut stdin), Some(input)) = (stdin, input) {
+                stdin.write_all(input).await.map_err(|_| 502u16)?;
+                stdin.shutdown().await.map_err(|_| 502u16)?;
+            }
             let mut output = Vec::new();
             stdout
                 .take(READ_BYTES as u64 + 1)
@@ -648,6 +711,28 @@ async fn content(git: &Git, file: Option<&File>) -> Read<Option<String>> {
     Ok((!bytes.contains(&0))
         .then(|| String::from_utf8(bytes).ok())
         .flatten())
+}
+
+/// Production configuration with only file transport re-enabled, so Git runs offline.
+#[cfg(test)]
+pub(super) fn offline(directory: &Path) -> Git {
+    static STOP: OnceLock<watch::Sender<bool>> = OnceLock::new();
+    let mut git = Git::new(
+        directory,
+        "Authorization: Nostr test",
+        "https://example.test/repo.git",
+        Instant::now() + Duration::from_secs(60),
+        STOP.get_or_init(|| watch::channel(false).0).subscribe(),
+    );
+    let key = git
+        .env
+        .iter()
+        .find(|(_, v)| v == "protocol.allow")
+        .map(|(k, _)| k.to_string_lossy().replace("KEY", "VALUE"))
+        .unwrap();
+    let key = OsString::from(key);
+    git.env.iter_mut().find(|(k, _)| *k == key).unwrap().1 = "always".into();
+    git
 }
 
 #[cfg(test)]

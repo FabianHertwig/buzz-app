@@ -385,6 +385,10 @@ demos when available. A publisher listing link or artifact install link opens
 the overview over your current view. Choose **Install** to review the access
 the plugin requests before confirming. Marketplace connects to `api.github.com`
 and `raw.githubusercontent.com` for public listings.
+The Marketplace also lists the plugins in the community's own store. To put one
+there, add your plugin from a folder, then choose **Submit to community store**
+from its menu in **Manage plugins**. The community's owner approves or declines
+it in the Marketplace under **Waiting for approval**.
 
 The Notes reader is no longer bundled. When it becomes available in the
 Marketplace, install and enable it on desktop to restore **Shared notes**.

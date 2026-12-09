@@ -14,6 +14,7 @@ import { Button } from "../shared/design-system/ui/Button";
 import { AlertDialog } from "../shared/design-system/ui/AlertDialog";
 import { Dialog } from "../shared/design-system/ui/Dialog";
 import { PluginAccessReview } from "./PluginAccessReview";
+import { type StoreSession, submitPlugin } from "../plugins/community-store";
 
 export function PluginMenu({
   plugin,
@@ -23,6 +24,7 @@ export function PluginMenu({
   toggle,
   onRemoved,
   openUpdateSettings = false,
+  store,
 }: {
   plugin: PluginInfo;
   plugins: PluginManager;
@@ -31,6 +33,8 @@ export function PluginMenu({
   onRemoved?: () => void;
   toggle?: { label: string; disabled: boolean; run(): void };
   openUpdateSettings?: boolean;
+  /** The current community, when its plugin store can take a submission. */
+  store?: StoreSession | undefined;
 }) {
   const deleteTrigger = useRef<HTMLButtonElement>(null);
   const cancelDelete = useRef<HTMLButtonElement>(null);
@@ -43,6 +47,14 @@ export function PluginMenu({
   const [rollingBack, setRollingBack] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [showAccess, setShowAccess] = useState(false);
+  const [submission, setSubmission] = useState<
+    "confirm" | "sending" | "sent" | { error: string } | null
+  >(null);
+  // A plugin this person added from a folder: theirs to send.
+  const submittable =
+    !!store?.pluginStore &&
+    !!plugin.updateSource &&
+    "root" in plugin.updateSource;
   if (plugin.source !== "external") return null;
   return (
     <>
@@ -67,7 +79,7 @@ export function PluginMenu({
           align="end"
           aria-label="Plugin actions"
           finalFocus={
-            confirmDelete || confirmRollback || showAccess
+            confirmDelete || confirmRollback || showAccess || submission
               ? false
               : deleteTrigger
           }
@@ -92,6 +104,11 @@ export function PluginMenu({
                 Check for updates automatically
               </MenuCheckboxItem>
             )}
+          {submittable && (
+            <MenuItem disabled={busy} onClick={() => setSubmission("confirm")}>
+              Submit to community store
+            </MenuItem>
+          )}
           {toggle && (
             <MenuItem disabled={toggle.disabled} onClick={toggle.run}>
               {toggle.label}
@@ -131,6 +148,72 @@ export function PluginMenu({
       >
         <PluginAccessReview manifest={plugin.manifest} />
       </Dialog>
+      {submission && store && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open && submission !== "sending") setSubmission(null);
+          }}
+          title={
+            submission === "sent"
+              ? "Sent for approval"
+              : `Submit ${plugin.manifest.name} to the community store?`
+          }
+          finalFocus={deleteTrigger}
+          actions={
+            submission === "sent" ? (
+              <Button onClick={() => setSubmission(null)}>Done</Button>
+            ) : (
+              <>
+                <Button
+                  disabled={submission === "sending"}
+                  onClick={() => setSubmission(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  variant="prominent"
+                  disabled={submission === "sending"}
+                  onClick={async () => {
+                    setSubmission("sending");
+                    try {
+                      await submitPlugin(
+                        store,
+                        {
+                          id: plugin.manifest.id,
+                          revision: plugin.revision,
+                        },
+                        new AbortController().signal,
+                      );
+                      setSubmission("sent");
+                    } catch (error) {
+                      setSubmission({
+                        error:
+                          error instanceof Error && error.message
+                            ? error.message
+                            : "The plugin wasn’t sent. Try again.",
+                      });
+                    }
+                  }}
+                >
+                  Submit
+                </Button>
+              </>
+            )
+          }
+        >
+          <p className="text-body-sm">
+            {submission === "sent"
+              ? "The community’s owner decides whether it joins the store. Until then it stays on your computer only."
+              : "This sends the version you have installed now to the community’s owner. If they approve it, everyone in this community can install it from the store."}
+          </p>
+          {typeof submission === "object" && (
+            <p role="alert" className="error text-body-sm">
+              {submission.error}
+            </p>
+          )}
+        </Dialog>
+      )}
       {confirmRollback && (
         <AlertDialog
           title={`Roll back ${plugin.manifest.name}?`}

@@ -121,11 +121,11 @@ use relay::{
     relay_agent_resolve, relay_channel_publish, relay_channel_sign, relay_decode_read_state,
     relay_decode_reminders, relay_decode_sidebar, relay_decode_thread_follows,
     relay_direct_message, relay_git_authorization, relay_http, relay_http_cancel, relay_kit_decode,
-    relay_kit_prepare, relay_kit_sign, relay_project_git, relay_project_git_cancel,
-    relay_publish_read_state, relay_publish_thread_follows, relay_sign, relay_sign_read_state,
-    relay_sign_reminder, relay_sign_sidebar, relay_sign_thread_follows, relay_upload,
-    relay_upload_begin, relay_upload_cancel, relay_upload_chunk, relay_verify_signatures,
-    relay_workflow_runs,
+    relay_kit_prepare, relay_kit_sign, relay_plugin_store_merge, relay_project_git,
+    relay_project_git_cancel, relay_publish_read_state, relay_publish_thread_follows, relay_sign,
+    relay_sign_read_state, relay_sign_reminder, relay_sign_sidebar, relay_sign_thread_follows,
+    relay_upload, relay_upload_begin, relay_upload_cancel, relay_upload_chunk,
+    relay_verify_signatures, relay_workflow_runs,
 };
 use relay::{huddle_close, huddle_open, huddle_pcm, huddle_touch, Huddles};
 mod terminal;
@@ -743,6 +743,30 @@ async fn plugin_module(
 ) -> Result<String, String> {
     with_manager(manager, move |m| m.module(&id, &revision)).await
 }
+/// Submits the installed release of a plugin, as this person runs it, to the
+/// community's plugin store.
+#[tauri::command]
+async fn plugin_store_submit(
+    manager: tauri::State<'_, PluginManager>,
+    host: tauri::State<'_, identity::IdentityHost>,
+    fi: tauri::State<'_, federated_identity::FederatedIdentity>,
+    community: String,
+    owner: String,
+    id: String,
+    revision: String,
+) -> Result<relay::RelayResponse, String> {
+    let plugin = id.clone();
+    let files = with_manager(manager, move |m| m.package(&plugin, &revision)).await?;
+    relay::plugin_store::submit(
+        host.inner(),
+        fi.inner(),
+        &community,
+        &owner.to_ascii_lowercase(),
+        &id,
+        files,
+    )
+    .await
+}
 #[tauri::command]
 async fn plugin_recover(
     manager: tauri::State<'_, PluginManager>,
@@ -828,6 +852,8 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         relay_admin::attachment::relay_admin_save_attachment,
         relay_project_git,
         relay_project_git_cancel,
+        relay_plugin_store_merge,
+        plugin_store_submit,
         relay_git_authorization,
         relay_channel_sign,
         relay_channel_publish,

@@ -1893,6 +1893,39 @@ impl Manager {
             icon_jpg: artifact.icon_jpg,
         })
     }
+    /// The installed release as the files a plugin folder holds, by name, so
+    /// it can be handed on exactly as this person runs it.
+    pub fn package(&self, id: &str, revision: &str) -> Result<Vec<(&'static str, Vec<u8>)>> {
+        valid_id(id)?;
+        valid_hash(revision)?;
+        let artifact = {
+            let _lock = self.lock()?;
+            let r = self.read()?;
+            let p = r.installed.get(id).ok_or("Plugin is not installed")?;
+            if p.current != revision {
+                return Err("Plugin was updated; refresh the catalog".into());
+            }
+            self.artifact(id, revision, p.current_signature.as_ref())?
+        };
+        let mut manifest = serde_json::to_vec_pretty(&artifact.manifest).map_err(err)?;
+        manifest.push(b'\n');
+        let mut files = vec![
+            ("manifest.json", manifest),
+            ("plugin.js", artifact.code.into_bytes()),
+        ];
+        if let Some(readme) = artifact.readme {
+            files.push(("README.md", readme.into_bytes()));
+        }
+        for (name, icon) in [
+            ("icon.png", artifact.icon_png),
+            ("icon.jpg", artifact.icon_jpg),
+        ] {
+            if let Some(icon) = icon {
+                files.push((name, BASE64.decode(icon).map_err(err)?));
+            }
+        }
+        Ok(files)
+    }
     pub fn host_grants(&self, id: &str, revision: &str) -> Result<HostGrants> {
         if revision == "bundled" {
             let plugin = self

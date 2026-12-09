@@ -2952,6 +2952,7 @@ export function createRelaySession(
     workflowAuthority: transport?.archiveAuthority,
     authorizeAgentLog: transport?.authorizeAgentLog,
     authorizeGit: transport?.authorizeGit,
+    pluginStore: transport?.pluginStore,
     scope: readScope,
     gifs: transport ? communityGifs(readScope) : undefined,
     ownerMentions:
