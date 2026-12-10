@@ -28,6 +28,7 @@ import { createMessages } from "./messages";
 import { createRelaySession } from "./session";
 import { NeedsHistoryChoice } from "./direct-messages";
 import { hasEventProof } from "./events";
+import { runtimePerformance } from "../developer/runtime-performance";
 
 const progressChannels = new Map<string, (message: unknown) => void>();
 vi.mock("@tauri-apps/api/core", () => ({
@@ -1856,6 +1857,98 @@ it("reads the complete snapshot and activity through the native query route", as
   await expect(
     transport.channelActivity?.(["bad/channel"], signal),
   ).rejects.toThrow("Activity filter rejected");
+});
+
+it("uses the native session verifier and numeric work counters for snapshots", async () => {
+  discovery = {
+    read_state_snapshot: {
+      version: 1,
+      community_id: "11111111-1111-4111-8111-111111111111",
+    },
+  };
+  const transport = await connectNativeTransport(community);
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const events = Array.from({ length: 256 }, (_, index) =>
+    signed(viewer, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: viewer.pubkey,
+    community_id: "11111111-1111-4111-8111-111111111111",
+    snapshot_id: "a".repeat(64),
+    events: snapshotEvents,
+  });
+  respond = () => ({ body: envelope(events) });
+  const work = vi.spyOn(runtimePerformance, "work");
+  try {
+    const accepted = await transport.readStateSnapshot(
+      signal,
+      "synthetic",
+      "foreground",
+    );
+    expect(accepted.map((event) => event.id)).toEqual(
+      events.map((event) => event.id),
+    );
+    const firstVerifierCall = vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "relay_verify_signatures")
+      .at(-1);
+    assert.exists(firstVerifierCall);
+    expect(firstVerifierCall[1]).toMatchObject({
+      claims: expect.arrayContaining([expect.any(Object)]),
+    });
+    expect((firstVerifierCall[1] as { claims: unknown[] }).claims).toHaveLength(
+      events.length,
+    );
+    const batches = work.mock.calls.filter(
+      ([stage]) => stage === "verify.read",
+    );
+    expect(batches.reduce((sum, [, , count]) => sum + count, 0)).toBe(
+      events.length,
+    );
+    expect(
+      batches.every(
+        ([, duration]) => Number.isFinite(duration) && duration >= 0,
+      ),
+    ).toBe(true);
+
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+    ).resolves.toHaveLength(events.length);
+    expect(
+      vi
+        .mocked(invoke)
+        .mock.calls.filter(
+          ([command]) => command === "relay_verify_signatures",
+        ),
+    ).toHaveLength(1);
+
+    const first = events[0];
+    assert.exists(first);
+    const forged = { ...first, sig: "0".repeat(128) };
+    respond = () => ({ body: envelope([forged]) });
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+    ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+    const foreign = signed(keypair(), {
+      kind: 30078,
+      content: "fictional foreign principal",
+      tags: [["d", "fixture-foreign"]],
+    });
+    respond = () => ({ body: envelope([foreign]) });
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+    ).rejects.toThrow("Snapshot contains another principal or kind");
+  } finally {
+    work.mockRestore();
+  }
 });
 
 it("prepares HEIC and video in the native upload without dev-broker fetches", async () => {

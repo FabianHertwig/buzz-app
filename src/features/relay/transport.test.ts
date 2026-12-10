@@ -26,6 +26,7 @@ import {
   verifyTestSignatures,
 } from "./testing";
 import { formatItemTimestamp } from "../../shared/datetime";
+import { runtimePerformance } from "../developer/runtime-performance";
 const key = keypair();
 afterEach(() => vi.unstubAllGlobals());
 it.each([
@@ -1161,4 +1162,96 @@ it("broker transport chunks /verify-signatures requests, exposes verifyStored, a
   queryCancel.abort(new DOMException("Read cancelled", "AbortError"));
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(verifySignal?.aborted).toBe(true);
+});
+
+it("uses the broker session verifier and numeric work counters for snapshots", async () => {
+  const relay = keypair();
+  const communityId = "11111111-1111-4111-8111-111111111111";
+  const events = Array.from({ length: 256 }, (_, index) =>
+    signed(key, {
+      kind: 30078,
+      content: `fixture-${index}`,
+      tags: [["d", `fixture-${String(index).padStart(3, "0")}`]],
+    }),
+  );
+  const envelope = (snapshotEvents: readonly unknown[]) => ({
+    read_state_snapshot: 1,
+    complete: true,
+    pubkey: key.pubkey,
+    community_id: communityId,
+    snapshot_id: "b".repeat(64),
+    events: snapshotEvents,
+  });
+  let queryReply: unknown = envelope(events);
+  const verifyCalls: { claims: unknown[] }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/session"))
+        return Response.json({
+          viewer: key.pubkey,
+          relayAuthor: relay.pubkey,
+          readStateCommunity: communityId,
+        });
+      if (url.endsWith("/query")) return Response.json(queryReply);
+      if (url.endsWith("/verify-signatures")) {
+        const claims = (JSON.parse(String(init?.body)) as { claims: unknown[] })
+          .claims;
+        verifyCalls.push({ claims });
+        return Response.json(nativeSignatureChecks({ claims }));
+      }
+      throw new Error(`unexpected fetch ${url}`);
+    }),
+  );
+  const transport = await connectBrokerTransport();
+  assert.exists(transport.readStateSnapshot);
+  const signal = new AbortController().signal;
+  const work = vi.spyOn(runtimePerformance, "work");
+  try {
+    const accepted = await transport.readStateSnapshot(
+      signal,
+      "synthetic",
+      "foreground",
+    );
+    expect(accepted.map((event) => event.id)).toEqual(
+      events.map((event) => event.id),
+    );
+    expect(verifyCalls).toHaveLength(1);
+    expect(verifyCalls[0]?.claims).toHaveLength(events.length);
+    const batches = work.mock.calls.filter(
+      ([stage]) => stage === "verify.read",
+    );
+    expect(batches.reduce((sum, [, , count]) => sum + count, 0)).toBe(
+      events.length,
+    );
+    expect(
+      batches.every(
+        ([, duration]) => Number.isFinite(duration) && duration >= 0,
+      ),
+    ).toBe(true);
+
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-warm", "foreground"),
+    ).resolves.toHaveLength(events.length);
+    expect(verifyCalls).toHaveLength(1);
+
+    const first = events[0];
+    assert.exists(first);
+    queryReply = envelope([{ ...first, sig: "0".repeat(128) }]);
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-invalid", "foreground"),
+    ).rejects.toThrow("Relay supplied a malformed or invalidly signed event");
+
+    const foreign = signed(relay, {
+      kind: 30078,
+      content: "fictional foreign principal",
+      tags: [["d", "fixture-foreign"]],
+    });
+    queryReply = envelope([foreign]);
+    await expect(
+      transport.readStateSnapshot(signal, "synthetic-scope", "foreground"),
+    ).rejects.toThrow("Snapshot contains another principal or kind");
+  } finally {
+    work.mockRestore();
+  }
 });
