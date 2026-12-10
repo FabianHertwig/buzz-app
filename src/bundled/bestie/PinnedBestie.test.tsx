@@ -47,6 +47,7 @@ import { setThreadPlacementPreference } from "../../features/messages/thread-pre
 import { readView, writeView } from "../../shared/view-state";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { providerNamed } from "../../features/agents/provider-name";
+import { SOLO_LABEL } from "../../features/solo/labels";
 import { rememberFirstAgent } from "./FirstAgentWelcome";
 import type { OwnerWelcome } from "./owner-welcome";
 import { welcomedChat } from "./chat";
@@ -125,6 +126,7 @@ const pollenArtwork = agentAvatars[0];
 if (!pollenArtwork) throw new Error("Fixture needs bundled agent artwork");
 const { url: pollenPicture, preview: pollenPreview } = pollenArtwork;
 const pollenDM = "11111111-1111-4111-8111-111111111111";
+const pollenSolo = "55555555-5555-4555-8555-555555555555";
 const fizzDM = "22222222-2222-4222-8222-222222222222";
 const libraryDM = "33333333-3333-4333-8333-333333333333";
 const empty: readonly never[] = [];
@@ -148,6 +150,7 @@ async function fixture({
   withReply = false,
   hasOlder = false,
   hosted = false,
+  solo = false,
   account,
 }: {
   failed?: boolean;
@@ -159,6 +162,7 @@ async function fixture({
   withReply?: boolean;
   hasOlder?: boolean;
   hosted?: boolean;
+  solo?: boolean;
   account?: {
     read(): Promise<string | null>;
     write(agent: string | null): Promise<void>;
@@ -367,6 +371,25 @@ async function fixture({
     owner.dispose();
   });
   const send = vi.fn<typeof owner.session.messages.send>(() => "d".repeat(64));
+  const resumeStart = vi.fn<typeof owner.session.channelWrites.resumeStart>(
+    () => undefined,
+  );
+  const start = vi.fn(
+    (id: string, name: string, members: readonly string[]) => {
+      discovery.set(id, [
+        metadata(relayKey, id, name, undefined, [
+          ["t", "stream"],
+          ["t", SOLO_LABEL],
+          ["private"],
+        ]),
+        roster(relayKey, id, [viewer.pubkey, ...members]),
+      ]);
+      return {
+        create: "",
+        ready: owner.session.channels.resolve?.([id]) ?? Promise.resolve(),
+      };
+    },
+  ) as unknown as typeof owner.session.channelWrites.start;
   let channelListOverride:
     | ReturnType<typeof owner.session.channels.list>
     | undefined;
@@ -387,6 +410,7 @@ async function fixture({
     },
     agentChoices,
     messages: { ...owner.session.messages, send },
+    channelWrites: { ...owner.session.channelWrites, start, resumeStart },
   };
   let snapshot = {
     status: "ready" as const,
@@ -435,14 +459,27 @@ async function fixture({
     navigation: { open: vi.fn() },
   } as unknown as ConversationHostServices;
   const enqueue = vi.fn<OwnerWelcome["enqueue"]>(
-    async ({ pubkey, channel }) => ({
+    async ({ pubkey, channel, solo: id }) => ({
       agent: pubkey,
-      channel,
+      ...(channel ? { channel } : {}),
+      ...(id ? { solo: id } : {}),
       state: "pending",
     }),
   );
+  const reserveSolo = vi.fn<NonNullable<OwnerWelcome["reserveSolo"]>>(
+    async ({ pubkey }) => ({ agent: pubkey, solo: pollenSolo }),
+  );
   const hostedTypes = [
-    { key: "test/hosted", remote: { welcome: { claim: vi.fn(), enqueue } } },
+    {
+      key: "test/hosted",
+      remote: {
+        welcome: {
+          claim: vi.fn(),
+          enqueue,
+          ...(solo ? { reserveSolo } : {}),
+        },
+      },
+    },
   ];
   const hostedAgents = new Map(
     [pollen, fizz].map((pubkey) => [pubkey, { pubkey, type: "test/hosted" }]),
@@ -455,6 +492,9 @@ async function fixture({
   } as unknown as Agents;
   return {
     enqueue,
+    reserveSolo,
+    start,
+    resumeStart,
     addDM: dm,
     setChannelList(next: ReturnType<typeof owner.session.channels.list>) {
       channelListOverride = next;
@@ -644,6 +684,64 @@ describe("a first hosted agent", () => {
     f.choose(pollen);
     return f;
   }
+
+  describe("whose provider reserves the owner's Solo", () => {
+    it("makes it before the owner types and has the provider greet there, not in a DM", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(f.start).toHaveBeenCalledExactlyOnceWith(
+        pollenSolo,
+        "Getting started",
+        [pollen],
+        undefined,
+        true,
+      );
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.enqueue).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          pubkey: pollen,
+          community: "wss://test.example",
+          solo: pollenSolo,
+        }),
+      );
+      expect(f.enqueue.mock.calls[0]?.[0]).not.toHaveProperty("channel");
+      expect(f.send).not.toHaveBeenCalled();
+      expect(readView(f.scope, welcomed, null)).toBe(pollenSolo);
+    });
+
+    it("reopens the same Solo after a restart, without making a second", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      cleanup();
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(f.start).toHaveBeenCalledOnce();
+      expect(f.open).not.toHaveBeenCalled();
+    });
+
+    it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      f.reserveSolo.mockRejectedValue(new Error("Provider unreachable"));
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      expect(
+        await screen.findByText("Provider unreachable", {}, slow),
+      ).toBeVisible();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(f.start).not.toHaveBeenCalled();
+      f.reserveSolo.mockResolvedValue({ agent: pollen, solo: pollenSolo });
+      await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(f.start).toHaveBeenCalledOnce();
+    });
+  });
 
   it("has its provider greet the verified DM once, with no local welcome or Say hi", async () => {
     const f = await hostedFirst();

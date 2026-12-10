@@ -1759,6 +1759,46 @@ describe("starting a Solo chat", () => {
     expect(roster()).toBe(1);
   });
 
+  describe("after a restart", () => {
+    const saved = signed(keypair(), {
+      kind: 9007,
+      content: "",
+      created_at: 1_700_000_000,
+      tags: [
+        ["h", id],
+        ["name", "Work"],
+      ],
+    });
+
+    it("follows a create the relay has not acknowledged, once, until it lands", async () => {
+      const test = setup();
+      test.setItems([{ event: saved, delivery: "sending" }]);
+      const ready = test.service.resumeStart(id);
+      expect(ready).toBeDefined();
+      expect(test.service.resumeStart(id)).toBe(ready);
+      expect(test.service.starting(id)).toBe(ready);
+      test.setItems([{ event: saved, delivery: "accepted" }]);
+      for (const fn of test.listeners) fn();
+      await expect(ready).resolves.toBeUndefined();
+      await flush();
+      expect(test.service.resumeStart(id)).toBeUndefined();
+      expect(test.outbox.send).not.toHaveBeenCalled();
+    });
+
+    it("leaves a create the relay acknowledged or refused, and one for another chat", () => {
+      const test = setup();
+      for (const item of [
+        { event: saved, delivery: "accepted" as const },
+        { event: saved, delivery: "seen" as const },
+        { event: saved, delivery: "failed" as const, refused: true as const },
+        { event, delivery: "sending" as const },
+      ]) {
+        test.setItems([item]);
+        expect(test.service.resumeStart(id)).toBeUndefined();
+      }
+    });
+  });
+
   it("drops the pending chat when the relay refuses the create", async () => {
     const test = setup();
     test.setItems([{ event, delivery: "failed" }]);

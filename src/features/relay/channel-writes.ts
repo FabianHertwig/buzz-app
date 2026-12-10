@@ -980,6 +980,28 @@ export function createChannelWrites(
     starting(id: string): Promise<void> | undefined {
       return starts.get(id);
     },
+    /** `starting`, also for a create this device saved before a restart that
+     * the relay has not yet acknowledged. */
+    resumeStart(id: string): Promise<void> | undefined {
+      const active = starts.get(id);
+      if (active) return active;
+      const saved = (receipts ?? outbox)
+        ?.snapshot()
+        .find(
+          (item) =>
+            item.event.kind === 9007 &&
+            !item.refused &&
+            (item.delivery === "sending" || item.delivery === "unknown") &&
+            item.event.tags.some(
+              ([name, value]) => name === "h" && value === id,
+            ),
+        );
+      if (!saved) return;
+      const ready = created(saved.event.id);
+      starts.set(id, ready);
+      void ready.catch(() => {}).finally(() => starts.delete(id));
+      return ready;
+    },
     /** The Canvas a chat this device is starting will have ("" for none),
      * until its save lands: what a local agent's first turn reads, without
      * waiting for the relay. */

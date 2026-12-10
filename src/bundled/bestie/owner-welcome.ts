@@ -97,7 +97,7 @@ export function useOwnerWelcome({
         .then(
           (claim) => ({
             claimed: claim.agent,
-            claimedChat: claim.channel,
+            claimedChat: claim.solo ?? claim.channel,
             unclaimed: false,
           }),
           (reason: unknown) => {

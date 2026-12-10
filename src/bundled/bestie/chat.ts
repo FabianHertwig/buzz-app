@@ -34,7 +34,8 @@ export function useWelcomedChat(
 }
 
 /** The verified one-to-one DM with this Bestie, `preferred` while it is one,
- * else the most recent. Solo chats stay separate. */
+ * else the most recent. The private Solo the Bestie's provider greeted the
+ * owner in counts only as `preferred`; other Solo chats stay separate. */
 export function bestieChat(
   channels: readonly ChannelSummary[],
   viewer: string | undefined,
@@ -42,16 +43,23 @@ export function bestieChat(
   preferred?: string,
 ) {
   if (!viewer || !bestie) return;
+  const exact = (channel: ChannelSummary) =>
+    !channel.cached &&
+    !channel.archived &&
+    viewerMember(channel, viewer) &&
+    onlyOther(channel.members, viewer) === bestie;
   const chats = channels.filter(
-    (channel) =>
-      channel.channelType === "dm" &&
-      !channel.cached &&
-      !channel.archived &&
-      viewerMember(channel, viewer) &&
-      onlyOther(channel.members, viewer) === bestie,
+    (channel) => channel.channelType === "dm" && exact(channel),
   );
   return (
     chats.find((channel) => channel.id === preferred) ??
+    channels.find(
+      (channel) =>
+        channel.id === preferred &&
+        channel.channelType === "solo" &&
+        channel.private &&
+        exact(channel),
+    ) ??
     chats
       .sort(
         (a, b) =>

@@ -635,6 +635,7 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v3/beekeeper/attest-agent",
     "v3/beekeeper/get-owner-welcome",
     "v3/beekeeper/enqueue-owner-welcome",
+    "v3/beekeeper/reserve-owner-solo",
     "v3/beekeeper/list-agents",
     "v3/beekeeper/get-model-catalog",
     "v3/beekeeper/cancel-agent-turn",
@@ -3788,6 +3789,7 @@ mod tests {
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/register-agent")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/get-owner-welcome")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/enqueue-owner-welcome")));
+            assert!(operations.contains(&format!("POST {base}v3/beekeeper/reserve-owner-solo")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/get-agent-turn-status")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/list-agent-sessions")));
             assert!(operations.contains(&format!(

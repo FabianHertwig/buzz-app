@@ -6,6 +6,7 @@ import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { Agents } from "../../features/agents/service";
 import { messageViewKey } from "../../features/messages/view-key";
+import { useAgent } from "../../features/agents/react";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import {
   useChannelRoster,
@@ -27,6 +28,8 @@ import {
 import { bestieChat, useWelcomedChat } from "./chat";
 import { BestieChooser } from "./BestieChooser";
 import { BestieConversation } from "./BestieConversation";
+import { useProviderGreets } from "./FirstAgentWelcome";
+import { openOwnerSolo } from "./owner-solo";
 
 /** Account-saved Besties use their canonical verified DM. When no choice is
  * saved, the caller renders the Bestie chooser instead. */
@@ -251,6 +254,9 @@ function DirectMessage({
 }) {
   const [attempt, retry] = useState(0);
   const [error, setError] = useState<string>();
+  const greets = useProviderGreets(scope, agent.pubkey);
+  const welcome = useAgent(agents, agent.pubkey)?.type?.remote?.welcome;
+  const provider = greets ? welcome : undefined;
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry deliberately starts a fresh open attempt.
   useEffect(() => {
     if (channel) return;
@@ -266,6 +272,18 @@ function DirectMessage({
           throw new Error(
             "This agent is no longer available in this community.",
           );
+        const solo =
+          provider && community
+            ? await openOwnerSolo({
+                session,
+                scope,
+                community,
+                agent: agent.pubkey,
+                welcome: provider,
+                signal: controller.signal,
+              })
+            : undefined;
+        if (solo) return;
         await session.directMessages.open([agent.pubkey], controller.signal);
       } catch (reason) {
         if (!controller.signal.aborted)
@@ -277,7 +295,7 @@ function DirectMessage({
       }
     })();
     return () => controller.abort();
-  }, [session, agent.pubkey, channel, attempt]);
+  }, [session, scope, community, agent.pubkey, provider, channel, attempt]);
   if (channel)
     return (
       <BestieConversation

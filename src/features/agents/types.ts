@@ -1456,17 +1456,28 @@ export type RemoteAgentType = Readonly<{
     claim(
       input: Readonly<{ community: string; signal: AbortSignal }>,
     ): Promise<WelcomeClaim | undefined>;
-    /** Claims `pubkey`'s DM `channel` for the owner's welcome, and resolves
-     * with the claim actually kept: an existing claim for this owner and
-     * community wins, so its agent may not be `pubkey`. */
+    /** Claims `pubkey`'s DM `channel`, or the private Solo `solo` reserved
+     * by {@link reserveSolo}, for the owner's welcome, and resolves with the
+     * claim actually kept: an existing claim for this owner and community
+     * wins, so its agent may not be `pubkey`. */
     enqueue(
       input: Readonly<{
         pubkey: string;
         community: string;
-        channel: string;
+        signal: AbortSignal;
+      }> &
+        ({ channel: string; solo?: never } | { solo: string; channel?: never }),
+    ): Promise<WelcomeClaim>;
+    /** Reserves the id of the owner's private Solo with `pubkey`, the same
+     * one for every call and device. Resolves with no answer when the
+     * provider has no Solo welcome, so the DM welcome is used instead. */
+    reserveSolo?(
+      input: Readonly<{
+        pubkey: string;
+        community: string;
         signal: AbortSignal;
       }>,
-    ): Promise<WelcomeClaim>;
+    ): Promise<SoloReservation | undefined>;
   }>;
   /** Stops it and deletes its key. An agent already gone counts as removed. */
   remove(
@@ -1477,9 +1488,12 @@ export type RemoteAgentType = Readonly<{
  * them in, and where that is. */
 export type WelcomeClaim = Readonly<{
   agent: string;
-  channel: string;
   state: string;
-}>;
+}> &
+  Readonly<{ channel?: string; solo?: string }>;
+/** The agent that holds the owner's Solo in a community, and the Solo's id
+ * when it holds one: another agent may already be the owner's first. */
+export type SoloReservation = Readonly<{ agent: string; solo?: string }>;
 /** A hosted agent's instructions, read and replaced through its provider. */
 export type HostedInstructions = Readonly<{
   get(signal?: AbortSignal): Promise<string>;

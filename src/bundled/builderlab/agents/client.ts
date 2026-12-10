@@ -4,7 +4,10 @@ import { retryRead } from "../../../features/relay/read-retry";
 import { abortable } from "../../../features/agent-harness/session-scope";
 import { invoke } from "@tauri-apps/api/core";
 import { nativeIdentityEnabled } from "../../../features/identity/service";
-import type { WelcomeClaim } from "../../../features/agents/service";
+import type {
+  SoloReservation,
+  WelcomeClaim,
+} from "../../../features/agents/service";
 import {
   AdoptExistingAgent,
   AgentNotFound,
@@ -106,17 +109,31 @@ function modelSelectionStatus(
   }
 }
 
+const PUBKEY = /^[0-9a-f]{64}$/;
+const named = (value: unknown) =>
+  typeof value === "string" && value ? value : undefined;
+
 function ownerWelcome(result: Record<string, unknown>): WelcomeClaim {
-  const { agent_pubkey: agent, channel_id: channel, state } = result;
-  if (
-    typeof agent !== "string" ||
-    !/^[0-9a-f]{64}$/.test(agent) ||
-    typeof channel !== "string" ||
-    !channel
-  )
+  const { agent_pubkey: agent, state } = result;
+  const channel = named(result.channel_id);
+  const solo = named(result.solo_id);
+  if (typeof agent !== "string" || !PUBKEY.test(agent) || !(channel || solo))
     throw new Error("Builderlab returned an invalid welcome.");
   // Protobuf JSON can omit an enum's default value.
-  return { agent, channel, state: state === undefined ? "" : String(state) };
+  return {
+    agent,
+    state: state === undefined ? "" : String(state),
+    ...(channel ? { channel } : {}),
+    ...(solo ? { solo } : {}),
+  };
+}
+
+function soloReservation(result: Record<string, unknown>): SoloReservation {
+  const { agent_pubkey: agent } = result;
+  if (typeof agent !== "string" || !PUBKEY.test(agent))
+    throw new Error("Builderlab returned an invalid Solo reservation.");
+  const solo = named(result.solo_id);
+  return { agent, ...(solo ? { solo } : {}) };
 }
 
 export const MAX_INSTRUCTIONS_LENGTH = 20_000;
@@ -717,7 +734,12 @@ export function createAgentClient(
      * rejects with {@link AdoptExistingAgent} when another agent is the
      * owner's first agent there but has no claim yet. */
     async enqueueOwnerWelcome(
-      welcome: Readonly<{ pubkey: string; community: string; channel: string }>,
+      welcome: Readonly<{
+        pubkey: string;
+        community: string;
+        channel?: string;
+        solo?: string;
+      }>,
       signal: AbortSignal,
     ): Promise<WelcomeClaim> {
       const result = await request(
@@ -725,13 +747,45 @@ export function createAgentClient(
         {
           agent_pubkey: welcome.pubkey,
           community_url: welcome.community,
-          channel_id: welcome.channel,
+          ...(welcome.solo
+            ? { solo_id: welcome.solo }
+            : { channel_id: welcome.channel }),
         },
         signal,
         true,
       );
       if (result.use_existing === true) throw existingAgent(result);
       return ownerWelcome(result);
+    },
+    /** Reserves the owner's Solo for `pubkey`, or resolves with no answer
+     * from a provider that predates it. Another agent may already hold it. */
+    async reserveOwnerSolo(
+      reservation: Readonly<{ pubkey: string; community: string }>,
+      signal: AbortSignal,
+    ): Promise<SoloReservation | undefined> {
+      try {
+        return soloReservation(
+          await request(
+            "reserve-owner-solo",
+            {
+              agent_pubkey: reservation.pubkey,
+              community_url: reservation.community,
+            },
+            signal,
+            true,
+          ),
+        );
+      } catch (reason) {
+        if (
+          reason instanceof Error &&
+          "status" in reason &&
+          (reason.status === 404 ||
+            reason.status === 405 ||
+            reason.status === 501)
+        )
+          return undefined;
+        throw reason;
+      }
     },
     async delete(
       agent: Pick<RemoteAgent, "id">,

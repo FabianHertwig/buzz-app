@@ -26,6 +26,11 @@ already-verified exact DM stays usable; opening a missing one still requires a
 selectable agent. Known-archived agents and agents confirmed absent from a complete
 inventory do not keep a pinned conversation.
 
+A first hosted agent whose provider reserves the owner's Solo opens that private
+Solo instead, which Bestie makes before the owner types (see the Builderlab
+README); it is the canonical conversation only while this device remembers it as
+the greeted chat, and the DM rules above apply otherwise.
+
 The page uses the ordinary conversation owners for history, drafts, sending,
 threads and unread state. `BestieConversation` owns the local welcome. Its
 workspace reuses Messages’ tab state and tab host, with a retained main
