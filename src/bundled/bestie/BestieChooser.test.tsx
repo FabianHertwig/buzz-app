@@ -606,6 +606,56 @@ it("doesn't report an adopted claim as remembered when its greeted DM can't be s
   expect(type.remote.welcome.claim).toHaveBeenCalledTimes(1);
 });
 
+it("doesn't report an adopted claim as remembered when its greeted Solo can't be saved, and a retry reuses the claim without creating anything", async () => {
+  const solo = "55555555-5555-4555-8555-555555555555";
+  const type = welcomeType(
+    async () => ({ ...claim, channel: solo, solo }) as never,
+  );
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 2);
+  const set = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.includes("bestie-owner-welcome")) throw new Error("full");
+      return set.call(this, key, value);
+    });
+  f.mount();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Create an agent" }));
+  expect(await screen.findByRole("alert", {}, slow)).toHaveTextContent(
+    "couldn’t be saved",
+  );
+  expect(welcomedChat(scope, pollen)).toBeUndefined();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Create an agent" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Finish creation" }),
+  ).not.toBeInTheDocument();
+  expect(type.remote.welcome.enqueue).not.toHaveBeenCalled();
+
+  full.mockRestore();
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByRole(
+    "alertdialog",
+    { name: "Use Pollen as your bestie?" },
+    slow,
+  );
+  expect(welcomedChat(scope, pollen)).toBe(solo);
+  await user.click(screen.getByRole("button", { name: "Use as bestie" }));
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(
+    screen.queryByRole("button", { name: "Finish creation" }),
+  ).not.toBeInTheDocument();
+  expect(type.remote.welcome.enqueue).not.toHaveBeenCalled();
+  expect(type.remote.welcome.claim).toHaveBeenCalledTimes(1);
+});
+
 it("saves the agent another device won the first-agent reservation with, once it appears, without asking again", async () => {
   const f = fixture(async () => {}, [], "hosted");
   const reads = appearsOnRead(f, 2);
