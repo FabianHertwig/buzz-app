@@ -1490,7 +1490,20 @@ export type WelcomeClaim = Readonly<{
   agent: string;
   state: string;
 }> &
-  Readonly<{ channel?: string; solo?: string }>;
+  Readonly<{
+    channel?: string;
+    solo?: string;
+    /** A Solo claim's onboarding progress, which the provider alone changes. */
+    onboarding?: OwnerOnboarding;
+  }>;
+/** Where the owner is in a Solo claim's onboarding, as the provider holds it. */
+export type OwnerOnboarding = Readonly<{
+  status: "ACTIVE" | "COMPLETED" | "OPTED_OUT";
+  /** The first step still open, such as "AVATAR". */
+  next?: string;
+  revision: number;
+  goal?: string;
+}>;
 /** The agent that holds the owner's Solo in a community, and the Solo's id
  * when it holds one: another agent may already be the owner's first. */
 export type SoloReservation = Readonly<{ agent: string; solo?: string }>;

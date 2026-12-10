@@ -1283,6 +1283,51 @@ it("reads a Solo claim, and enqueues for a reserved Solo by its id instead of a 
     state: "",
   });
 });
+it("reads a Solo claim's onboarding progress, ignoring fields it does not know", async () => {
+  const h = await fixture();
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({
+      agent_pubkey: row.agent_pubkey,
+      solo_id: "55555555-5555-4555-8555-555555555555",
+      onboarding: {
+        status: "ACTIVE",
+        steps: [{ step: "NAME", status: "DONE", extra: true }],
+        next_step: "AVATAR",
+        revision: "3",
+        goal: "plan a trip",
+        later_field: 1,
+      },
+    }),
+  );
+  expect(
+    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
+  ).toEqual({
+    status: "ACTIVE",
+    next: "AVATAR",
+    revision: 3,
+    goal: "plan a trip",
+  });
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({
+      agent_pubkey: row.agent_pubkey,
+      solo_id: "55555555-5555-4555-8555-555555555555",
+      onboarding: { status: "COMPLETED", revision: 9 },
+    }),
+  );
+  expect(
+    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
+  ).toEqual({ status: "COMPLETED", revision: 9 });
+  vi.mocked(h.host.request).mockResolvedValueOnce(
+    response({ ...claimed, onboarding: { status: "SOMETHING_NEW" } }),
+  );
+  expect(
+    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
+  ).toBeUndefined();
+  vi.mocked(h.host.request).mockResolvedValueOnce(response(claimed));
+  expect(
+    (await h.client.ownerWelcome("wss://agent.example", h.signal))?.onboarding,
+  ).toBeUndefined();
+});
 it("reserves the owner's Solo, naming the agent that holds it, and reads a provider without the route as none", async () => {
   const h = await fixture();
   const solo = "55555555-5555-4555-8555-555555555555";

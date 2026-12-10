@@ -5,6 +5,7 @@ import { abortable } from "../../../features/agent-harness/session-scope";
 import { invoke } from "@tauri-apps/api/core";
 import { nativeIdentityEnabled } from "../../../features/identity/service";
 import type {
+  OwnerOnboarding,
   SoloReservation,
   WelcomeClaim,
 } from "../../../features/agents/service";
@@ -113,10 +114,35 @@ const PUBKEY = /^[0-9a-f]{64}$/;
 const named = (value: unknown) =>
   typeof value === "string" && value ? value : undefined;
 
+const ONBOARDING_STATUSES = ["ACTIVE", "COMPLETED", "OPTED_OUT"] as const;
+
+/** Protobuf JSON carries an int64 as a string. */
+const revision = (value: unknown) => {
+  const number = typeof value === "string" ? Number(value) : value;
+  return typeof number === "number" && Number.isSafeInteger(number)
+    ? number
+    : undefined;
+};
+
+function onboardingOf(value: unknown): OwnerOnboarding | undefined {
+  if (!value || typeof value !== "object") return undefined;
+  const { status, next_step: next, goal } = value as Record<string, unknown>;
+  const counted = revision((value as Record<string, unknown>).revision) ?? 0;
+  const known = ONBOARDING_STATUSES.find((item) => item === status);
+  if (!known) return undefined;
+  return {
+    status: known,
+    revision: counted,
+    ...(typeof next === "string" && next ? { next } : {}),
+    ...(typeof goal === "string" && goal ? { goal } : {}),
+  };
+}
+
 function ownerWelcome(result: Record<string, unknown>): WelcomeClaim {
   const { agent_pubkey: agent, state } = result;
   const channel = named(result.channel_id);
   const solo = named(result.solo_id);
+  const onboarding = onboardingOf(result.onboarding);
   if (typeof agent !== "string" || !PUBKEY.test(agent) || !(channel || solo))
     throw new Error("Builderlab returned an invalid welcome.");
   // Protobuf JSON can omit an enum's default value.
@@ -125,6 +151,7 @@ function ownerWelcome(result: Record<string, unknown>): WelcomeClaim {
     state: state === undefined ? "" : String(state),
     ...(channel ? { channel } : {}),
     ...(solo ? { solo } : {}),
+    ...(onboarding ? { onboarding } : {}),
   };
 }
 

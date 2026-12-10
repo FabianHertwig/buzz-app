@@ -87,3 +87,20 @@ it("still rejects more than 32 recipients", () => {
   );
   expect(() => messages.send("c", "hello", many)).toThrow(/at most 32/);
 });
+
+it("sends a message with extra tags beside its mention, as an owner's command", () => {
+  const { messages, tags } = setup([viewer, agent], "solo");
+  messages.sendTagged(
+    "c",
+    "Skip the avatar step.",
+    [agent],
+    [["onboarding", "skip", "AVATAR"]],
+  );
+  expect(tags()).toEqual(
+    expect.arrayContaining([
+      ["h", "c"],
+      ["p", agent],
+      ["onboarding", "skip", "AVATAR"],
+    ]),
+  );
+});
