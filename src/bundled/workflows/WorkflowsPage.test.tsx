@@ -2327,7 +2327,9 @@ it("keeps a linked workflow waiting through a held and a failed read, then opens
         error: "Couldn't read workflow data. Try again.",
       }),
     );
-    expect(await screen.findByText(/Workflow discovery paused/)).toBeVisible();
+    expect(
+      await screen.findByRole("button", { name: "Retry workflow discovery" }),
+    ).toBeVisible();
     expect(detailShown()).toBeNull();
     // Neither answered the visit: had one reported the workflow missing,
     // nothing would open it now.
