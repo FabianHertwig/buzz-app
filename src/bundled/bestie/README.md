@@ -31,6 +31,14 @@ Solo instead, which Bestie makes before the owner types (see the Builderlab
 README); it is the canonical conversation only while this device remembers it as
 the greeted chat, and the DM rules above apply otherwise.
 
+Beside that Solo, until the owner presses **Skip setup** (kept on this device),
+a **Set up Buzz** strip offers three optional steps, each starting only from its
+button: **Choose an avatar** opens the existing avatar editor; **Find channels**
+searches public channels the owner has not joined and **Preview** opens the
+existing read-only preview, whose own **Join** is the only thing that joins; and
+**Invite teammates** asks first and only then opens Settings → Membership, which
+can create an invite link.
+
 The page uses the ordinary conversation owners for history, drafts, sending,
 threads and unread state. `BestieConversation` owns the local welcome. Its
 workspace reuses Messages’ tab state and tab host, with a retained main

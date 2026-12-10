@@ -95,6 +95,7 @@ import { useOwnerWelcome } from "./owner-welcome";
 import { OwnerSetup } from "./OwnerSetup";
 import { dismissOwnerSetup, useOwnerSetupDismissed } from "./owner-setup";
 import { useWelcomedChat } from "./chat";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
 import styles from "./PinnedBestie.module.css";
 
 /** Bestie owns its pinned destination; Messages owns conversation tabs and readers. */
@@ -818,6 +819,14 @@ export function BestieConversation({
                                         kind: "conversation",
                                         scope: setupScope,
                                         channelId,
+                                      })
+                                    }
+                                    onOpenInvite={() =>
+                                      openTarget({
+                                        version: 1,
+                                        kind: "settings",
+                                        section: MEMBERSHIP_SECTION,
+                                        scope: setupScope,
                                       })
                                     }
                                     onDismiss={() =>

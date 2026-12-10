@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import type { Agent, Agents } from "../../features/agents/service";
@@ -42,6 +42,7 @@ function fixture(withAgent = true) {
     },
   } as unknown as ComposerSession;
   const onPreview = vi.fn();
+  const onOpenInvite = vi.fn();
   const onDismiss = vi.fn();
   render(
     <OwnerSetup
@@ -49,16 +50,18 @@ function fixture(withAgent = true) {
       agent={withAgent ? ({ pubkey: "b".repeat(64) } as Agent) : undefined}
       agents={{} as Agents}
       onPreview={onPreview}
+      onOpenInvite={onOpenInvite}
       onDismiss={onDismiss}
     />,
   );
-  return { searchPublic, onPreview, onDismiss };
+  return { searchPublic, onPreview, onOpenInvite, onDismiss };
 }
 
 it("starts nothing on its own: no search, preview, invite or dialog until the owner asks", () => {
   const f = fixture();
   expect(f.searchPublic).not.toHaveBeenCalled();
   expect(f.onPreview).not.toHaveBeenCalled();
+  expect(f.onOpenInvite).not.toHaveBeenCalled();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
 });
@@ -80,6 +83,36 @@ it("previews a public channel the owner searched for, and offers no Join of its 
     screen.getByRole("button", { name: "Preview #announcements" }),
   );
   expect(f.onPreview).toHaveBeenCalledExactlyOnceWith(announcements.id);
+});
+
+it("opens the invite settings only after the owner confirms", async () => {
+  const f = fixture();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Invite teammates" }),
+  );
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog).toHaveTextContent("can create an invite link");
+  expect(f.onOpenInvite).not.toHaveBeenCalled();
+  await userEvent.click(screen.getByRole("button", { name: "Not now" }));
+  await waitFor(() =>
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
+  );
+  await userEvent.click(
+    screen.getByRole("button", { name: "Invite teammates" }),
+  );
+  await screen.findByRole("alertdialog");
+  await userEvent.keyboard("{Escape}");
+  await waitFor(() =>
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
+  );
+  expect(f.onOpenInvite).not.toHaveBeenCalled();
+  await userEvent.click(
+    screen.getByRole("button", { name: "Invite teammates" }),
+  );
+  await userEvent.click(
+    await screen.findByRole("button", { name: "Open invite settings" }),
+  );
+  expect(f.onOpenInvite).toHaveBeenCalledOnce();
 });
 
 it("opens the avatar picker on request, and every step can be skipped", async () => {

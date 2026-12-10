@@ -725,7 +725,7 @@ describe("a first hosted agent", () => {
       expect(f.open).not.toHaveBeenCalled();
     });
 
-    it("offers optional setup beside the greeting, previews nothing until asked, and ends with Skip setup", async () => {
+    it("offers optional setup beside the greeting: a channel preview or the sharing settings only when asked and confirmed, and Skip setup to end it", async () => {
       const f = await fixture({ hosted: true, solo: true });
       rememberFirstAgent(f.scope, pollen);
       f.choose(pollen);
@@ -767,6 +767,21 @@ describe("a first hosted agent", () => {
         expect.objectContaining({
           kind: "conversation",
           channelId: announcements.id,
+        }),
+      );
+      open.mockClear();
+      await userEvent.click(
+        within(setup).getByRole("button", { name: "Invite teammates" }),
+      );
+      await screen.findByRole("alertdialog");
+      expect(open).not.toHaveBeenCalled();
+      await userEvent.click(
+        screen.getByRole("button", { name: "Open invite settings" }),
+      );
+      expect(open).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "settings",
+          section: "buzz.moderation/membership",
         }),
       );
       await userEvent.click(

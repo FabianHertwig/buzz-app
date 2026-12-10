@@ -3,23 +3,30 @@ import type { Agent, Agents } from "../../features/agents/service";
 import { usePublicChannelSearch } from "../../features/channels/usePublicChannelSearch";
 import type { CommunityReader } from "../../features/communities/service";
 import type { ComposerSession } from "../../features/messages/composer-session";
-import { HashIcon, ImageIcon } from "../../shared/design-system/icons";
+import {
+  HashIcon,
+  ImageIcon,
+  TicketIcon,
+} from "../../shared/design-system/icons";
+import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
 import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { AgentIdentityDialog } from "../agents/AgentIdentityDialog";
 
-type Step = "avatar" | "channels";
+type Step = "avatar" | "channels" | "invite";
 
 /** Optional setup beside the owner's first conversation. Each step starts only
  * from its own button, and the whole strip can be dismissed: channels are only
- * previewed here, where the ordinary preview offers Join. */
+ * previewed here, where the ordinary preview offers Join, and the sharing
+ * settings, which can mint a link, open only after the owner confirms. */
 export function OwnerSetup({
   session,
   agent,
   agents,
   communities,
   onPreview,
+  onOpenInvite,
   onDismiss,
 }: {
   session: ComposerSession;
@@ -27,11 +34,13 @@ export function OwnerSetup({
   agents: Agents;
   communities?: CommunityReader | undefined;
   onPreview(channelId: string): void;
+  onOpenInvite(): void;
   onDismiss(): void;
 }) {
   const [step, setStep] = useState<Step>();
   const [query, setQuery] = useState("");
   const avatarTrigger = useRef<HTMLButtonElement>(null);
+  const inviteTrigger = useRef<HTMLButtonElement>(null);
   const found = usePublicChannelSearch(session, query, step === "channels");
   const toggle = (next: Step) =>
     setStep((current) => (current === next ? undefined : next));
@@ -55,6 +64,10 @@ export function OwnerSetup({
         <Button size="sm" onClick={() => toggle("channels")}>
           <HashIcon size={14} aria-hidden="true" />
           Find channels
+        </Button>
+        <Button ref={inviteTrigger} size="sm" onClick={() => setStep("invite")}>
+          <TicketIcon size={14} aria-hidden="true" />
+          Invite teammates
         </Button>
         <Button size="sm" variant="ghost" onClick={onDismiss}>
           Skip setup
@@ -107,6 +120,28 @@ export function OwnerSetup({
           communities={communities}
           finalFocus={avatarTrigger}
           onClose={() => setStep(undefined)}
+        />
+      )}
+      {step === "invite" && (
+        <AlertDialog
+          title="Open invite settings?"
+          description="Opening them can create an invite link for this community."
+          finalFocus={inviteTrigger}
+          onClose={() => setStep(undefined)}
+          actions={
+            <>
+              <Button onClick={() => setStep(undefined)}>Not now</Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setStep(undefined);
+                  onOpenInvite();
+                }}
+              >
+                Open invite settings
+              </Button>
+            </>
+          }
         />
       )}
     </section>
