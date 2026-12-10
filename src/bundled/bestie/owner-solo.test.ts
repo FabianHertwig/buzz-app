@@ -175,3 +175,21 @@ it("shares one run between overlapping callers, and starts a fresh one once the 
   await expect(open(d, welcome)).resolves.toBe(solo);
   expect(d.start).toHaveBeenCalledOnce();
 });
+
+it("does not report the Solo as remembered when its receipt can't be saved, and the next try finishes without starting another", async () => {
+  const d = device();
+  const welcome = provider({ agent, solo });
+  const set = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.includes("bestie-owner-welcome")) throw new Error("full");
+      return set.call(this, key, value);
+    });
+  await expect(open(d, welcome)).rejects.toThrow("couldn’t be saved");
+  expect(readView(scope, welcomed, null)).toBeNull();
+  full.mockRestore();
+  await expect(open(d, welcome)).resolves.toBe(solo);
+  expect(readView(scope, welcomed, null)).toBe(solo);
+  expect(d.start).toHaveBeenCalledOnce();
+});

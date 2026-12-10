@@ -1088,6 +1088,38 @@ describe("a first hosted agent", () => {
       );
     });
 
+    it("keeps its own welcome retryable when the receipt can't be saved, then greets once on a later visit", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      const set = Storage.prototype.setItem;
+      const full = vi
+        .spyOn(Storage.prototype, "setItem")
+        .mockImplementation(function (this: Storage, key, value) {
+          if (key.includes("bestie-owner-welcome")) throw new Error("full");
+          return set.call(this, key, value);
+        });
+      f.mount();
+      expect(
+        await screen.findByRole("button", { name: "Try again" }, slow),
+      ).toBeVisible();
+      expect(f.open).not.toHaveBeenCalled();
+      expect(readView(f.scope, welcomed, null)).toBeNull();
+      full.mockRestore();
+      await userEvent.click(screen.getByRole("button", { name: "Try again" }));
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(readView(f.scope, welcomed, null)).toBe(pollenSolo);
+      expect(f.start).toHaveBeenCalledOnce();
+      expect(f.open).not.toHaveBeenCalled();
+      cleanup();
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(f.start).toHaveBeenCalledOnce();
+      expect(f.enqueue.mock.calls.every(([input]) => "solo" in input)).toBe(
+        true,
+      );
+    });
+
     it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {
       const f = await fixture({ hosted: true, solo: true });
       f.reserveSolo.mockRejectedValue(new Error("Provider unreachable"));

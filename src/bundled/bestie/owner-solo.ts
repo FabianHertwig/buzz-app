@@ -85,7 +85,8 @@ export function openOwnerSolo({
     });
     if (claim.agent !== agent || claim.solo !== reservation.solo)
       return undefined;
-    rememberWelcomedChat(scope, agent, reservation.solo);
+    if (!rememberWelcomedChat(scope, agent, reservation.solo))
+      throw new Error("Your chat couldn’t be saved on this device. Try again.");
     return reservation.solo;
   })().finally(() => {
     if (running.get(key)?.work === work) running.delete(key);
