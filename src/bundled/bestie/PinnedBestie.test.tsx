@@ -725,6 +725,27 @@ describe("a first hosted agent", () => {
       expect(f.open).not.toHaveBeenCalled();
     });
 
+    it("offers optional setup beside the greeting, which Skip setup ends for good", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      const setup = await screen.findByRole("region", { name: "Set up Buzz" });
+      await userEvent.click(
+        within(setup).getByRole("button", { name: "Skip setup" }),
+      );
+      expect(
+        screen.queryByRole("region", { name: "Set up Buzz" }),
+      ).not.toBeInTheDocument();
+      cleanup();
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(
+        screen.queryByRole("region", { name: "Set up Buzz" }),
+      ).not.toBeInTheDocument();
+    });
+
     it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {
       const f = await fixture({ hosted: true, solo: true });
       f.reserveSolo.mockRejectedValue(new Error("Provider unreachable"));
@@ -761,6 +782,9 @@ describe("a first hosted agent", () => {
     ).not.toBeInTheDocument();
     expect(
       screen.queryByRole("button", { name: "Say hi" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("region", { name: "Set up Buzz" }),
     ).not.toBeInTheDocument();
     expect(f.send).not.toHaveBeenCalled();
     act(() => f.updateRelay({ status: "connecting" }));

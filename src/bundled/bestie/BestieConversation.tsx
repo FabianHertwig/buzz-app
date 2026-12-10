@@ -91,6 +91,9 @@ import {
   useProviderGreets,
 } from "./FirstAgentWelcome";
 import { useOwnerWelcome } from "./owner-welcome";
+import { OwnerSetup } from "./OwnerSetup";
+import { dismissOwnerSetup, useOwnerSetupDismissed } from "./owner-setup";
+import { useWelcomedChat } from "./chat";
 import styles from "./PinnedBestie.module.css";
 
 /** Bestie owns its pinned destination; Messages owns conversation tabs and readers. */
@@ -122,7 +125,12 @@ export function BestieConversation({
   const bestie = agent.name;
   const welcome = useFirstAgentWelcome(scope, agent.pubkey, channel.id);
   const greets = useProviderGreets(scope, agent.pubkey);
-  const remote = useAgent(agents, agent.pubkey)?.type?.remote?.welcome;
+  const setupDismissed = useOwnerSetupDismissed(scope, agent.pubkey);
+  const greetedSolo =
+    useWelcomedChat(scope, agent.pubkey) === channel.id &&
+    channel.channelType === "solo";
+  const known = useAgent(agents, agent.pubkey);
+  const remote = known?.type?.remote?.welcome;
   const provider = greets ? remote : undefined;
   useOwnerWelcome({
     session,
@@ -790,6 +798,15 @@ export function BestieConversation({
                                   marksRead
                                   onOpenThread={openThread}
                                 />
+                                {greetedSolo && !setupDismissed && (
+                                  <OwnerSetup
+                                    agent={known?.agent}
+                                    agents={agents}
+                                    onDismiss={() =>
+                                      dismissOwnerSetup(scope, agent.pubkey)
+                                    }
+                                  />
+                                )}
                                 <ConversationComposer
                                   label={`Message ${bestie}`}
                                   shown={
