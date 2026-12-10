@@ -37,7 +37,13 @@ export function useDeletion(agents: Agents, agent: Agent): Deletion {
     if (!check) return;
     const controller = new AbortController();
     // Another account answers for itself: wait for it.
-    const stop = check.watch(() => {
+    const stop = check.watch((allowed) => {
+      // A new answer for this agent applies as it is; only another account
+      // needs asking again.
+      if (allowed !== undefined) {
+        setAnswer({ key: agent.key, allowed });
+        return;
+      }
       setAnswer(undefined);
       setEpoch((count) => count + 1);
     });
