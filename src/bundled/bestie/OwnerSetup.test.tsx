@@ -11,7 +11,7 @@ import type {
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import type { OnboardingCommand } from "./onboarding-command";
-import { forgetPreviews } from "./setup-previews";
+import { forgetInviteHandoff, forgetPreviews } from "./setup-previews";
 import { OwnerSetup } from "./OwnerSetup";
 
 vi.mock("../agents/AgentIdentityDialog", () => ({
@@ -107,8 +107,10 @@ function fixture(
   options: { agent?: boolean } = {},
 ) {
   forgetPreviews(scope, agentKey);
+  forgetInviteHandoff(scope, agentKey);
   const relay = fakeSession();
   const onPreview = vi.fn();
+  const onOpenInvite = vi.fn();
   const send = vi.fn((_command: OnboardingCommand) => "e".repeat(64));
   const retry = vi.fn();
   const failure = vi.fn((_id: string): string | undefined => undefined);
@@ -120,6 +122,7 @@ function fixture(
       scope={scope}
       agentKey={agentKey}
       onPreview={onPreview}
+      onOpenInvite={onOpenInvite}
       progress={shown}
       refresh={refresh}
       commands={commands}
@@ -135,6 +138,7 @@ function fixture(
   return {
     relay,
     onPreview,
+    onOpenInvite,
     send,
     retry,
     failure,
@@ -352,5 +356,50 @@ it("reports a join only after the owner previewed the channel and the relay conf
     action: "done",
     step: "CHANNELS",
     channel: { id: travel.id, name: travel.name },
+  });
+});
+
+it("opens the invite settings only after the owner confirms, and that alone leaves the invite step open", async () => {
+  const f = fixture(withGoal("INVITE"));
+  expect(
+    screen.queryByRole("button", { name: "I’m done inviting" }),
+  ).not.toBeInTheDocument();
+  await user().click(screen.getByRole("button", { name: "Invite teammates" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog).toHaveTextContent(
+    "Open invite settings to create an invite link.",
+  );
+  expect(f.onOpenInvite).not.toHaveBeenCalled();
+
+  await user().click(screen.getByRole("button", { name: "Not now" }));
+  await user().click(screen.getByRole("button", { name: "Invite teammates" }));
+  await screen.findByRole("alertdialog");
+  await user().keyboard("{Escape}");
+  expect(f.onOpenInvite).not.toHaveBeenCalled();
+  expect(
+    screen.queryByRole("button", { name: "I’m done inviting" }),
+  ).not.toBeInTheDocument();
+
+  await user().click(screen.getByRole("button", { name: "Invite teammates" }));
+  await user().click(
+    await screen.findByRole("button", { name: "Open invite settings" }),
+  );
+  expect(f.onOpenInvite).toHaveBeenCalledOnce();
+  expect(f.send).not.toHaveBeenCalled();
+  expect(
+    screen.getByRole("button", { name: "Skip the invite step" }),
+  ).toBeVisible();
+});
+
+it("completes the invite step only on the owner's separate, explicit done command after the handoff", async () => {
+  const f = fixture(withGoal("INVITE"));
+  await user().click(screen.getByRole("button", { name: "Invite teammates" }));
+  await user().click(
+    await screen.findByRole("button", { name: "Open invite settings" }),
+  );
+  await user().click(screen.getByRole("button", { name: "I’m done inviting" }));
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+    action: "done",
+    step: "INVITE",
   });
 });

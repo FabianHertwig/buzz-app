@@ -31,13 +31,29 @@ Solo instead, which Bestie makes before the owner types (see the Builderlab
 README); it is the canonical conversation only while this device remembers it as
 the greeted chat, and the DM rules above apply otherwise.
 
-Beside that Solo, until the owner presses **Skip setup** (kept on this device),
-a **Set up Buzz** strip offers three optional steps, each starting only from its
-button: **Choose an avatar** opens the existing avatar editor; **Find channels**
-searches public channels the owner has not joined and **Preview** opens the
-existing read-only preview, whose own **Join** is the only thing that joins; and
-**Invite teammates** asks first and only then opens Settings → Membership, which
-can create an invite link.
+The Solo is only the Bestie conversation while this run has checked it: the
+provider's claim must name it for this agent, and a strong relay read must show
+exactly the owner and the agent in a private Solo, on open and when Buzz regains
+focus. A Solo that fails is forgotten and Bestie returns to the DM.
+
+Beside that Solo a **Set up Buzz** strip shows the next step of the provider's
+`onboarding` progress (read from `get-owner-welcome`, again on open and focus),
+and nothing else: it keeps no device-local state, so every device and every
+restart agree. Each press posts an owner-signed message in the Solo that carries
+an `onboarding` tag (`done`, `skip`, `later` or `stop`, see
+`onboarding-command.ts`), which the provider validates and applies whether or
+not the agent takes a turn. The strip stays pending until the provider's
+revision moves; a failed send or a silent provider shows Retry, which sends the
+same signed event again. **Choose an avatar** opens the existing editor and sends
+`done` once it has saved. **Search channels** suggests public channels from the
+read-only directory that fit the saved goal, with typed search beside them;
+**Preview** opens the existing read-only preview, whose own **Join** is the only
+thing that joins, and `done` is sent once the relay shows the owner joined a
+channel they previewed. **Invite teammates** asks first and only then opens
+Settings → Membership, which can create an invite link; that hands over and does
+not complete the step, which the explicit **I’m done inviting** does. Every step
+has **Skip** and **Later**, and **Stop setup** ends onboarding after a
+confirmation.
 
 The page uses the ordinary conversation owners for history, drafts, sending,
 threads and unread state. `BestieConversation` owns the local welcome. Its

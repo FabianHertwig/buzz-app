@@ -165,7 +165,10 @@ it for the owner's private Solo before the owner types, makes that Solo under
 the id the provider returns (the same one for every call and device, so a retry,
 a restart or a second device reopens it), and enqueues the welcome with
 `solo_id` instead of a DM `channel_id`; a provider without the route, or
-one naming another agent, keeps the DM welcome. A first agent's registration carries `first_agent` and the
+one naming another agent, keeps the DM welcome. For a Solo claim
+`get-owner-welcome` also returns a read-only `onboarding` object (status, next
+step, revision, goal) that the desktop shows and never writes: the owner's
+progress changes only through owner-signed `onboarding` messages in the Solo. A first agent's registration carries `first_agent` and the
 community, which Beekeeper reserves per owner and community when it supports
 it, so a second device adopts the first device's agent (`USE_EXISTING` on
 register, `FIRST_AGENT_TAKEN` on attest); without that support two agents can

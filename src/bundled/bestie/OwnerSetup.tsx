@@ -8,7 +8,11 @@ import type { CommunityReader } from "../../features/communities/service";
 import { usePublicChannelSearch } from "../../features/channels/usePublicChannelSearch";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import { HashIcon, ImageIcon } from "../../shared/design-system/icons";
+import {
+  HashIcon,
+  ImageIcon,
+  TicketIcon,
+} from "../../shared/design-system/icons";
 import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
@@ -17,7 +21,9 @@ import { AgentIdentityDialog } from "../agents/AgentIdentityDialog";
 import { stepLabel, type OnboardingStepName } from "./onboarding-command";
 import {
   forgetPreviews,
+  markInviteHandoff,
   rememberPreview,
+  useInviteHandoff,
   useJoinedPreview,
 } from "./setup-previews";
 import { useChannelSuggestions } from "./useChannelSuggestions";
@@ -79,6 +85,7 @@ export function OwnerSetup({
   agents,
   communities,
   onPreview,
+  onOpenInvite,
 }: {
   session: RelaySession;
   scope: string;
@@ -91,14 +98,19 @@ export function OwnerSetup({
   communities?: CommunityReader | undefined;
   /** Opens the channel's read-only preview, whose own Join is the only way in. */
   onPreview(channelId: string): void;
+  /** Opens the sharing settings, where an invite link can be created. */
+  onOpenInvite(): void;
 }) {
   const run = useOnboardingRun({ progress, refresh, commands });
   const [choosing, setChoosing] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [inviting, setInviting] = useState(false);
+  const handedOff = useInviteHandoff(scope, agentKey);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const avatarTrigger = useRef<HTMLButtonElement>(null);
   const stopTrigger = useRef<HTMLButtonElement>(null);
+  const inviteTrigger = useRef<HTMLButtonElement>(null);
   const step = stepOf(progress?.next);
   const finding = progress?.status === "ACTIVE" && step === "CHANNELS";
   const suggested = useChannelSuggestions(session, progress?.goal, finding);
@@ -133,6 +145,26 @@ export function OwnerSetup({
           >
             <ImageIcon size={14} aria-hidden="true" />
             Choose an avatar
+          </Button>
+        )}
+        {step === "INVITE" && (
+          <Button
+            ref={inviteTrigger}
+            size="sm"
+            disabled={busy}
+            onClick={() => setInviting(true)}
+          >
+            <TicketIcon size={14} aria-hidden="true" />
+            Invite teammates
+          </Button>
+        )}
+        {step === "INVITE" && handedOff && (
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() => run.start({ action: "done", step: "INVITE" })}
+          >
+            I’m done inviting
           </Button>
         )}
         {step === "CHANNELS" && (
@@ -228,6 +260,29 @@ export function OwnerSetup({
           finalFocus={avatarTrigger}
           onSaved={() => run.start({ action: "done", step: "AVATAR" })}
           onClose={() => setChoosing(false)}
+        />
+      )}
+      {inviting && (
+        <AlertDialog
+          title="Open invite settings?"
+          description="Open invite settings to create an invite link."
+          finalFocus={inviteTrigger}
+          onClose={() => setInviting(false)}
+          actions={
+            <>
+              <Button onClick={() => setInviting(false)}>Not now</Button>
+              <Button
+                variant="primary"
+                onClick={() => {
+                  setInviting(false);
+                  markInviteHandoff(scope, agentKey);
+                  onOpenInvite();
+                }}
+              >
+                Open invite settings
+              </Button>
+            </>
+          }
         />
       )}
       {stopping && (

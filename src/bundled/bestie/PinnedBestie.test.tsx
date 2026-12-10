@@ -961,6 +961,62 @@ describe("a first hosted agent", () => {
         expect(f.provider.posted).toEqual([]);
       });
 
+      it("hands over to the invite settings only once confirmed, leaves the step open, and completes it on the explicit done message", async () => {
+        const f = await fixture({ hosted: true, solo: true });
+        rememberFirstAgent(f.scope, pollen);
+        f.choose(pollen);
+        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
+        f.provider.apply([["onboarding", "skip", "CHANNELS"]]);
+        const open = vi.fn(f.navigator.open);
+        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
+        const setup = await screen.findByRole(
+          "region",
+          { name: "Set up Buzz" },
+          slow,
+        );
+
+        await userEvent.click(
+          await within(setup).findByRole("button", {
+            name: "Invite teammates",
+          }),
+        );
+        await screen.findByRole("alertdialog");
+        expect(open).not.toHaveBeenCalled();
+        await userEvent.click(
+          screen.getByRole("button", { name: "Open invite settings" }),
+        );
+        expect(open).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            kind: "settings",
+            section: "buzz.moderation/membership",
+          }),
+        );
+        expect(f.provider.posted).toEqual([]);
+        expect(f.provider.progress().next).toBe("INVITE");
+        expect(
+          within(setup).getByRole("button", { name: "Skip the invite step" }),
+        ).toBeVisible();
+
+        await userEvent.click(
+          within(setup).getByRole("button", { name: "I’m done inviting" }),
+        );
+        expect(f.provider.posted).toEqual([
+          {
+            channelId: pollenSolo,
+            text: "I'm done inviting.",
+            mentions: [pollen],
+            tags: [["onboarding", "done", "INVITE"]],
+          },
+        ]);
+        await waitFor(
+          () =>
+            expect(
+              screen.queryByRole("region", { name: "Set up Buzz" }),
+            ).not.toBeInTheDocument(),
+          slow,
+        );
+      });
+
       it("ends the strip when onboarding completes, and writes no device-local setup key", async () => {
         const f = await mounted();
         for (const step of ["AVATAR", "CHANNELS", "INVITE"])

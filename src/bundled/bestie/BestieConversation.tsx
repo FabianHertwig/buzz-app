@@ -52,6 +52,7 @@ import {
 } from "../../features/messages/view-layer";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { Navigation } from "../../features/navigation/controller";
+import { MEMBERSHIP_SECTION } from "../../features/communities/CommunityPickerItem";
 import type { OpenTarget } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import { targetKey } from "../../features/navigation/targets";
@@ -850,6 +851,14 @@ export function BestieConversation({
                                         kind: "conversation",
                                         scope: setupScope,
                                         channelId,
+                                      })
+                                    }
+                                    onOpenInvite={() =>
+                                      openTarget({
+                                        version: 1,
+                                        kind: "settings",
+                                        section: MEMBERSHIP_SECTION,
+                                        scope: setupScope,
                                       })
                                     }
                                     progress={onboarding.progress}
