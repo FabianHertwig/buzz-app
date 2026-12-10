@@ -868,8 +868,9 @@ computer running Buzz, then select **Retry upload**.
   opens again; after that, restored storage or a later sign-in could make
   them usable.
 - **A sign-out from another data folder couldn't finish**: some plugin
-  credentials it named may not have been removed yet. Buzz tries again the
-  next time it opens.
+  credentials may remain. Buzz tries that sign-out again the next time it
+  opens, but it won't automatically remove credentials left by sign-outs
+  that already finished; restoring their storage could make them usable.
 - **Buzz needs a newer version of macOS**: the Mac's web engine is older than
   Safari 17.4. Install every update in Software Update, including Safari on
   macOS 12 or 13, then reopen Buzz.

@@ -49,8 +49,9 @@ const LINKED: &str = "Erasing is unavailable because a Buzz storage folder is a 
 const DEV_WIPE: &str = "Erasing is unavailable in development builds because they share agent keys with the installed Buzz";
 const LEFT: &str = "Signed out, but some saved plugin credentials may not have been removed. \
     Buzz won't try again, and restoring their storage could make them usable.";
-const UNFINISHED: &str = "A sign-out from another data folder couldn't finish, so some saved \
-    plugin credentials may not have been removed yet.";
+const UNFINISHED: &str = "A sign-out from another data folder couldn't finish. Some saved plugin \
+    credentials may remain. Buzz won't automatically remove leftovers from completed sign-outs; \
+    restoring their storage could make them usable.";
 pub(crate) mod legacy_identifier;
 mod recorded;
 // TEMPORARY agents rename: remove after 2026-10-18; see the migration module.
