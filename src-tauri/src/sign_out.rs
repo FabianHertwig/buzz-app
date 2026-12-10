@@ -49,6 +49,8 @@ const LINKED: &str = "Erasing is unavailable because a Buzz storage folder is a 
 const DEV_WIPE: &str = "Erasing is unavailable in development builds because they share agent keys with the installed Buzz";
 const LEFT: &str = "Signed out, but some saved plugin credentials may not have been removed. \
     Buzz won't try again, and restoring their storage could make them usable.";
+const UNFINISHED: &str = "A sign-out from another data folder couldn't finish, so some saved \
+    plugin credentials may not have been removed yet.";
 pub(crate) mod legacy_identifier;
 mod recorded;
 // TEMPORARY agents rename: remove after 2026-10-18; see the migration module.
@@ -265,8 +267,8 @@ fn real_dir(path: &Path) -> std::io::Result<bool> {
 /// `elsewhere` is whether one was pending at launch. `home` is the plugin
 /// home and `custody` its finished count at launch, `None` where it couldn't
 /// be read; these are compared the same way. `left` is whether a sign-out
-/// this launch finished couldn't remove every saved plugin credential it
-/// named: then none is used until Buzz opens again.
+/// this launch finished or tried couldn't remove every saved plugin
+/// credential it named: then none is used until Buzz opens again.
 pub(crate) struct Instance {
     locks: Mutex<Locks>,
     marker: PathBuf,
@@ -277,7 +279,7 @@ pub(crate) struct Instance {
     elsewhere: bool,
     home: Option<secret_vault::Root>,
     custody: Option<u64>,
-    left: bool,
+    left: Removal,
 }
 struct Locks {
     key: File,
@@ -291,9 +293,13 @@ fn custody(home: Option<&secret_vault::Root>) -> Option<u64> {
 // `File` locking is Rust 1.89; credential-store and plugin-manager already need it.
 #[allow(clippy::incompatible_msrv)]
 impl Instance {
-    /// What to say once before any window opens, if anything.
+    /// What to say once Buzz is up, if anything.
     pub(crate) fn warning(&self) -> Option<&'static str> {
-        self.left.then_some(LEFT)
+        match self.left {
+            Removal::Done => None,
+            Removal::Incomplete => Some(LEFT),
+            Removal::Unfinished => Some(UNFINISHED),
+        }
     }
     /// Admit this instance's one sign-out, holding the locks it needs alone.
     fn begin(&self, choices: Choices) -> Result<(), Failure> {
@@ -437,8 +443,15 @@ pub(crate) fn boot(
     let all = open_lock(&paths.lock)?;
     // Before anything here is moved, copied or read: the sign-out may be of
     // this storage, or of storage this launch no longer uses.
-    let mut removal = replay(paths, custodian, &mut remove_agent_keys, &mut remove_key)?;
-    removal = removal.and(routed(
+    let mut removal = Removal::Done;
+    replay(
+        paths,
+        custodian,
+        &mut removal,
+        &mut remove_agent_keys,
+        &mut remove_key,
+    )?;
+    removal = removal.max(routed(
         paths,
         custodian,
         &mut remove_agent_keys,
@@ -515,6 +528,7 @@ pub(crate) fn boot(
                         paths,
                         custodian,
                         owed,
+                        &mut removal,
                         &mut remove_agent_keys,
                         &mut remove_key,
                     )
@@ -524,14 +538,13 @@ pub(crate) fn boot(
                         agents_stopped(&paths.ownership)?;
                     }
                     finish(paths, choices, &mut remove_agent_keys, &mut remove_key)
-                        .map(|()| Removal::Done)
                 }
-                (None, None) => Ok(Removal::Done),
+                (None, None) => Ok(()),
             };
-            removal = removal.and(done.map_err(|error| {
+            done.map_err(|error| {
                 eprintln!("buzz: sign out did not finish: {error}");
                 FAILED.to_owned()
-            })?);
+            })?;
         }
         if wipe {
             all.unlock().map_err(failed)?;
@@ -556,7 +569,7 @@ pub(crate) fn boot(
         custodian: custodian.clone(),
         custody: custody(home.as_ref()),
         home,
-        left: removal == Removal::Incomplete,
+        left: removal,
         locks: Mutex::new(Locks { key, all }),
     })
 }
@@ -594,14 +607,15 @@ fn failed(error: std::io::Error) -> String {
 /// Finish each sign-out recorded in `slot` with its cleanup, wherever its
 /// launch kept its storage, holding that storage's locks alone as its own
 /// launch would have: the key lock, and the all-Buzz lock for an erase.
+/// `removal` keeps what each attempt left, even one that fails after.
 #[allow(clippy::incompatible_msrv)] // `File` locking; see `Instance`.
 fn replay(
     paths: &Paths,
     slot: &secret_vault::Custodian,
+    removal: &mut Removal,
     remove_agent_keys: &mut impl FnMut(&Path) -> Result<(), String>,
     remove_key: &mut impl FnMut(&Paths) -> Result<(), String>,
-) -> Result<Removal, String> {
-    let mut removal = Removal::Done;
+) -> Result<(), String> {
     while let Some((owed, recorded)) = recorded_owed(paths, slot)? {
         data_folder(&recorded)?;
         let key = open_lock(&recorded.key_lock)?;
@@ -636,24 +650,25 @@ fn replay(
                 &recorded,
                 slot,
                 &owed,
+                &mut *removal,
                 &mut *remove_agent_keys,
                 &mut *remove_key,
             ),
-            other => other.map(|_| Removal::Done),
+            other => other.map(drop),
         };
         let released = if owed.wipe { all.unlock() } else { Ok(()) }.and_then(|()| key.unlock());
-        removal = removal.and(done?);
+        done?;
         released.map_err(failed)?;
         handoff();
     }
-    Ok(removal)
+    Ok(())
 }
 
 /// Finish a sign-out recorded where this launch's plugin home is bound to
 /// another data folder, if it removes this home's credentials: its own
 /// launch may never open again. This launch doesn't take that home's
 /// credentials over; until the sign-out finishes they stay unavailable, so
-/// a failure here only says why.
+/// a failure here only says why, and that some may remain.
 fn routed(
     paths: &Paths,
     custodian: &secret_vault::Custodian,
@@ -676,19 +691,28 @@ fn routed(
     if !ours {
         return Removal::Done;
     }
-    replay(paths, &slot, remove_agent_keys, remove_key).unwrap_or_else(|error| {
-        eprintln!("buzz: another data folder's sign-out did not finish: {error}");
-        Removal::Done
-    })
+    let mut removal = Removal::Done;
+    match replay(paths, &slot, &mut removal, remove_agent_keys, remove_key) {
+        Ok(()) => removal,
+        Err(error) => {
+            eprintln!("buzz: another data folder's sign-out did not finish: {error}");
+            // Still recorded, so it is tried again: never say it finished.
+            match removal {
+                Removal::Done => Removal::Done,
+                _ => Removal::Unfinished,
+            }
+        }
+    }
 }
 
 fn complete_recorded(
     recorded: &Paths,
     slot: &secret_vault::Custodian,
     owed: &secret_vault::Intent,
+    removal: &mut Removal,
     remove_agent_keys: impl FnOnce(&Path) -> Result<(), String>,
     remove_key: impl FnOnce(&Paths) -> Result<(), String>,
-) -> Result<Removal, String> {
+) -> Result<(), String> {
     // A marker an older Buzz left there for another sign-out.
     if pending(&recorded.marker)?.is_some_and(|choices| choices != intended(owed)) {
         return Err(INCOMPATIBLE.into());
@@ -696,7 +720,7 @@ fn complete_recorded(
     if owed.wipe {
         agents_stopped(&recorded.ownership)?;
     }
-    complete(recorded, slot, owed, remove_agent_keys, remove_key).map_err(|error| {
+    complete(recorded, slot, owed, removal, remove_agent_keys, remove_key).map_err(|error| {
         eprintln!("buzz: sign out did not finish: {error}");
         FAILED.to_owned()
     })
@@ -782,22 +806,15 @@ fn completing<'a>(
     outcome.unwrap_or(Err(secret_vault::Error::Busy))
 }
 
-/// What a finished sign-out left of the saved plugin credentials it named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// What this launch's sign-outs left of the saved plugin credentials they
+/// named. Only ever raised: once some may remain, a launch stays so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Removal {
     Done,
     /// Some may remain: they couldn't be found, locked or removed.
     Incomplete,
-}
-impl Removal {
-    /// Once incomplete, a launch stays so whatever finishes after.
-    fn and(self, other: Self) -> Self {
-        if self == Self::Incomplete {
-            self
-        } else {
-            other
-        }
-    }
+    /// Some may remain from another data folder's sign-out, still recorded.
+    Unfinished,
 }
 
 /// Finish a new-format sign-out: the departing identity's saved plugin
@@ -806,19 +823,20 @@ impl Removal {
 /// custody count, so a copy that let go of its locks meanwhile exits; the
 /// record goes last. Only the local cleanup and the record can fail it: it
 /// is kept, and a retry repeats every step. The credentials are optional:
-/// a failure there leaves them and is reported, never retried.
+/// a failure there leaves them and raises `removal`, even when the sign-out
+/// then fails; once the record goes, it is never retried.
 fn complete(
     paths: &Paths,
     slot: &secret_vault::Custodian,
     owed: &secret_vault::Intent,
+    removal: &mut Removal,
     remove_agent_keys: impl FnOnce(&Path) -> Result<(), String>,
     remove_key: impl FnOnce(&Paths) -> Result<(), String>,
-) -> Result<Removal, String> {
-    let mut removal = Removal::Done;
+) -> Result<(), String> {
     let mut optional = |result: Result<(), secret_vault::Error>| {
         if let Err(error) = result {
             eprintln!("buzz: saved plugin credentials may remain: {error}");
-            removal = Removal::Incomplete;
+            *removal = (*removal).max(Removal::Incomplete);
         }
     };
     let root = owed
@@ -858,8 +876,7 @@ fn complete(
         optional(completion.advance_custody());
     }
     slot.retire()
-        .map_err(|error| format!("remove the sign-out record: {error}"))?;
-    Ok(removal)
+        .map_err(|error| format!("remove the sign-out record: {error}"))
 }
 
 /// `finish` appends to the finished record without syncing it, as shipped; a
@@ -1005,7 +1022,8 @@ pub(crate) fn exit_with(message: &str) -> ! {
     std::process::exit(1)
 }
 
-/// Shown once `boot` and the key's removal finish, before any window opens.
+/// Shown from setup, once the event loop runs: a dialog before it would
+/// create the macOS application first, without the event handling it needs.
 pub(crate) fn warn(message: &str) {
     eprintln!("buzz: {message}");
     rfd::MessageDialog::new()

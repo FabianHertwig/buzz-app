@@ -2646,15 +2646,6 @@ fn an_erase_that_left_credentials_never_repeats_on_what_comes_after() {
 }
 
 #[test]
-fn once_incomplete_a_launch_stays_so() {
-    use Removal::{Done, Incomplete};
-    assert_eq!(Done.and(Done), Done);
-    assert_eq!(Done.and(Incomplete), Incomplete);
-    assert_eq!(Incomplete.and(Done), Incomplete);
-    assert_eq!(Incomplete.and(Incomplete), Incomplete);
-}
-
-#[test]
 fn a_sign_out_of_a_home_missing_a_control_finishes_and_leaves_its_credentials() {
     let (dir, paths, keys) = with_credentials();
     let folder = home(&paths).folder().to_owned();
@@ -2803,6 +2794,30 @@ fn a_sign_out_where_this_plugin_home_is_bound_finishes_from_this_launch_before_i
     );
     assert!(matches!(refused, Err(secret_vault::Error::Foreign)));
     save_credentials(&elsewhere);
+}
+
+#[test]
+fn a_sign_out_from_another_data_folder_that_cant_finish_still_says_what_may_remain() {
+    let (dir, paths, keys) = with_keys();
+    let elsewhere = elsewhere(dir.path(), &paths, &keys);
+    sign_out_as(&elsewhere, PLAIN, Some(OWNER_A));
+    // Its credentials can't be removed, then neither can its key: this
+    // launch still opens, and says some may remain without claiming it finished.
+    keys.refuse_delete.store(true, Ordering::SeqCst);
+    let instance = boot(&paths, no_agents, |_| Err("denied".into())).unwrap();
+    keys.refuse_delete.store(false, Ordering::SeqCst);
+    assert_eq!(instance.warning(), Some(UNFINISHED));
+    assert!(intent(&elsewhere).is_some() && elsewhere.marker.exists());
+    assert!(keys.has(OWNER_A));
+    assert_eq!(home(&paths).custody().unwrap(), 0);
+    let refused = credentials(&paths).read(OWNER_B, &"c".repeat(64), SAVED_PLUGIN, &saved_slot());
+    assert!(matches!(refused, Err(secret_vault::Error::Foreign)));
+    drop(instance);
+    // Still recorded, so the next launch finishes it.
+    let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    assert_eq!(instance.warning(), None);
+    assert_eq!(intent(&elsewhere), None);
+    assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
 }
 
 #[test]

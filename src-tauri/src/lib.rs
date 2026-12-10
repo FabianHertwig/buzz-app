@@ -1081,9 +1081,9 @@ pub fn run() {
     });
     // A pending Sign out finishes before any window, webview storage, service or
     // identity read; if it can't, Buzz explains and exits without opening. If
-    // only saved plugin credentials couldn't all be removed, it says so and opens.
+    // only saved plugin credentials couldn't all be removed, it opens and says so.
     let instance = sign_out::Paths::resolve(&context.config().identifier).map(|paths| {
-        let instance = sign_out::boot(
+        sign_out::boot(
             &paths,
             |app_data| {
                 sign_out::remove_local_agents(
@@ -1103,12 +1103,9 @@ pub fn run() {
             sign_out::forget_signed_out_key(&instance, &paths, identity::remove_current_key)
                 .map(|()| instance)
         })
-        .unwrap_or_else(|message| sign_out::exit_with(&message));
-        if let Some(message) = instance.warning() {
-            sign_out::warn(message);
-        }
-        instance
+        .unwrap_or_else(|message| sign_out::exit_with(&message))
     });
+    let left = instance.as_ref().and_then(sign_out::Instance::warning);
     let federated_identity = federated_identity::FederatedIdentity::new()
         .unwrap_or_else(|message| sign_out::exit_with(&message));
     let identity = IdentityHost::default();
@@ -1146,6 +1143,9 @@ pub fn run() {
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
         .setup(move |app| {
+            if let Some(message) = left {
+                sign_out::warn(message);
+            }
             #[cfg(target_os = "linux")]
             {
                 use gtk::prelude::GtkSettingsExt;

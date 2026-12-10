@@ -867,6 +867,9 @@ computer running Buzz, then select **Retry upload**.
   Buzz won't try again. Saved plugin credentials stay unavailable until Buzz
   opens again; after that, restored storage or a later sign-in could make
   them usable.
+- **A sign-out from another data folder couldn't finish**: some plugin
+  credentials it named may not have been removed yet. Buzz tries again the
+  next time it opens.
 - **Buzz needs a newer version of macOS**: the Mac's web engine is older than
   Safari 17.4. Install every update in Software Update, including Safari on
   macOS 12 or 13, then reopen Buzz.
