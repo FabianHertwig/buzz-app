@@ -909,6 +909,58 @@ describe("a first hosted agent", () => {
         expect(f.provider.posted).toEqual([]);
       });
 
+      it("previews a public channel only when asked, and the preview opens as an ordinary conversation target", async () => {
+        const f = await fixture({ hosted: true, solo: true });
+        rememberFirstAgent(f.scope, pollen);
+        f.choose(pollen);
+        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
+        const announcements = {
+          id: "66666666-6666-4666-8666-666666666666",
+          name: "announcements",
+          channelType: "stream" as const,
+          readOnly: true as const,
+        };
+        const realGet = f.session.channels.get?.bind(f.session.channels);
+        Object.assign(f.session.channels, {
+          searchPublic: async () => ({
+            channels: [announcements],
+            partial: false,
+          }),
+          matchPublic: () => [announcements],
+          get: (id: string) =>
+            id === announcements.id ? announcements : realGet?.(id),
+        });
+        const open = vi.fn(f.navigator.open);
+        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
+        const setup = await screen.findByRole(
+          "region",
+          { name: "Set up Buzz" },
+          slow,
+        );
+        await userEvent.click(
+          await within(setup).findByRole("button", { name: "Search channels" }),
+        );
+        await userEvent.type(
+          within(setup).getByRole("searchbox", {
+            name: "Search public channels",
+          }),
+          "ann",
+        );
+        expect(open).not.toHaveBeenCalled();
+        await userEvent.click(
+          await within(setup).findByRole("button", {
+            name: "Preview #announcements",
+          }),
+        );
+        expect(open).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            kind: "conversation",
+            channelId: announcements.id,
+          }),
+        );
+        expect(f.provider.posted).toEqual([]);
+      });
+
       it("ends the strip when onboarding completes, and writes no device-local setup key", async () => {
         const f = await mounted();
         for (const step of ["AVATAR", "CHANNELS", "INVITE"])

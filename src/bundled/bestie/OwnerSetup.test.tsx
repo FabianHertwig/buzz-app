@@ -8,7 +8,10 @@ import type {
   Agents,
   OwnerOnboarding,
 } from "../../features/agents/service";
+import type { ChannelSummary } from "../../features/relay/contracts";
+import type { RelaySession } from "../../features/relay/session";
 import type { OnboardingCommand } from "./onboarding-command";
+import { forgetPreviews } from "./setup-previews";
 import { OwnerSetup } from "./OwnerSetup";
 
 vi.mock("../agents/AgentIdentityDialog", () => ({
@@ -49,10 +52,63 @@ const active = (next: string | undefined, revision = 1): OwnerOnboarding => ({
   ...(next ? { next } : {}),
 });
 
+const viewer = "a".repeat(64);
+const scope = `https://test.example:${viewer}`;
+const agentKey = "b".repeat(64);
+const travel: ChannelSummary = {
+  id: "11111111-1111-4111-8111-111111111111",
+  name: "travel-planning",
+  description: "Trips and itineraries",
+  channelType: "stream",
+  readOnly: true,
+};
+const cooking: ChannelSummary = {
+  id: "22222222-2222-4222-8222-222222222222",
+  name: "cooking",
+  channelType: "stream",
+  readOnly: true,
+};
+
+function fakeSession() {
+  let channels: ChannelSummary[] = [];
+  const listeners = new Set<() => void>();
+  const searchPublic = vi.fn(async () => ({
+    channels: [cooking],
+    partial: false,
+  }));
+  const session = {
+    viewer,
+    channels: {
+      list: () => ({ status: "ready", channels }),
+      subscribeList: (listener: () => void) => {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+      browseDirectory: () => [travel, cooking],
+      readDirectory: vi.fn(async () => ({ partial: false })),
+      subscribeDirectory: () => () => {},
+      searchPublic,
+      matchPublic: () => [cooking],
+      get: (id: string) => (id === cooking.id ? cooking : undefined),
+    },
+  } as unknown as RelaySession;
+  return {
+    session,
+    searchPublic,
+    setChannels(next: ChannelSummary[]) {
+      channels = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
 function fixture(
   progress: OwnerOnboarding | undefined,
   options: { agent?: boolean } = {},
 ) {
+  forgetPreviews(scope, agentKey);
+  const relay = fakeSession();
+  const onPreview = vi.fn();
   const send = vi.fn((_command: OnboardingCommand) => "e".repeat(64));
   const retry = vi.fn();
   const failure = vi.fn((_id: string): string | undefined => undefined);
@@ -60,6 +116,10 @@ function fixture(
   const commands = { send, retry, failure };
   const element = (shown: OwnerOnboarding | undefined) => (
     <OwnerSetup
+      session={relay.session}
+      scope={scope}
+      agentKey={agentKey}
+      onPreview={onPreview}
       progress={shown}
       refresh={refresh}
       commands={commands}
@@ -73,6 +133,8 @@ function fixture(
   );
   const view = render(element(progress));
   return {
+    relay,
+    onPreview,
     send,
     retry,
     failure,
@@ -219,4 +281,76 @@ it("offers no avatar button for an agent it cannot read yet, but still a skip", 
   expect(
     screen.getByRole("button", { name: "Skip the avatar step" }),
   ).toBeVisible();
+});
+
+const withGoal = (next: string, goal = "plan a trip"): OwnerOnboarding => ({
+  status: "ACTIVE",
+  revision: 2,
+  next,
+  goal,
+});
+
+it("suggests public channels that fit the saved goal, as previews with no Join of their own", async () => {
+  const f = fixture(withGoal("CHANNELS"));
+  const cards = await screen.findByRole("list", {
+    name: "Channels that fit your goal",
+  });
+  expect(cards).toHaveTextContent("#travel-planning");
+  expect(cards).not.toHaveTextContent("#cooking");
+  expect(
+    screen.queryByRole("button", { name: /join/i }),
+  ).not.toBeInTheDocument();
+  await user().click(
+    screen.getByRole("button", { name: "Preview #travel-planning" }),
+  );
+  expect(f.onPreview).toHaveBeenCalledExactlyOnceWith(travel.id);
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("offers typed search beside the suggestions, and no suggestions without a goal", async () => {
+  const f = fixture({ status: "ACTIVE", revision: 2, next: "CHANNELS" });
+  expect(
+    screen.queryByRole("list", { name: "Channels that fit your goal" }),
+  ).not.toBeInTheDocument();
+  expect(f.relay.searchPublic).not.toHaveBeenCalled();
+  await user().click(screen.getByRole("button", { name: "Search channels" }));
+  await user().type(
+    screen.getByRole("searchbox", { name: "Search public channels" }),
+    "coo",
+  );
+  await act(() => vi.advanceTimersByTimeAsync(500));
+  await user().click(
+    await screen.findByRole("button", { name: "Preview #cooking" }),
+  );
+  expect(f.onPreview).toHaveBeenCalledExactlyOnceWith(cooking.id);
+});
+
+it("reports a join only after the owner previewed the channel and the relay confirms they joined it", async () => {
+  const f = fixture(withGoal("CHANNELS"));
+  await user().click(
+    await screen.findByRole("button", { name: "Preview #travel-planning" }),
+  );
+  f.relay.setChannels([{ ...travel }]);
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(f.send).not.toHaveBeenCalled();
+
+  f.relay.setChannels([
+    {
+      id: cooking.id,
+      name: "cooking",
+      channelType: "stream",
+      members: [viewer],
+    },
+  ]);
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(f.send).not.toHaveBeenCalled();
+
+  const { readOnly: _readOnly, ...joined } = travel;
+  f.relay.setChannels([{ ...joined, members: [viewer] }]);
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+    action: "done",
+    step: "CHANNELS",
+    channel: { id: travel.id, name: travel.name },
+  });
 });

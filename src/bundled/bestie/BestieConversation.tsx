@@ -52,6 +52,7 @@ import {
 } from "../../features/messages/view-layer";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { Navigation } from "../../features/navigation/controller";
+import type { OpenTarget } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import { targetKey } from "../../features/navigation/targets";
 import { buzzLinkTarget } from "../../features/navigation/buzz-links";
@@ -364,6 +365,14 @@ export function BestieConversation({
         ...(entry.rootId && { rootId: entry.rootId }),
       }),
     );
+  };
+  const setupScope = {
+    viewer: session.viewer ?? "",
+    communityOrigin: scope.slice(0, -65),
+  };
+  const openTarget = (target: OpenTarget) => {
+    if (session.viewer && ownsCurrentVisit())
+      openFromTab(navigator, target, "main");
   };
   const openLink = (url: string, pane?: "main" | "side") => {
     if (!session.viewer) return false;
@@ -832,6 +841,17 @@ export function BestieConversation({
                                 />
                                 {greetedSolo && (
                                   <OwnerSetup
+                                    session={session}
+                                    scope={scope}
+                                    agentKey={agent.pubkey}
+                                    onPreview={(channelId) =>
+                                      openTarget({
+                                        version: 1,
+                                        kind: "conversation",
+                                        scope: setupScope,
+                                        channelId,
+                                      })
+                                    }
                                     progress={onboarding.progress}
                                     refresh={onboarding.refresh}
                                     commands={commands}

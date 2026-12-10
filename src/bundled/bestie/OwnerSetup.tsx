@@ -1,16 +1,64 @@
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   Agent,
   Agents,
   OwnerOnboarding,
 } from "../../features/agents/service";
 import type { CommunityReader } from "../../features/communities/service";
-import { ImageIcon } from "../../shared/design-system/icons";
+import { usePublicChannelSearch } from "../../features/channels/usePublicChannelSearch";
+import type { ChannelSummary } from "../../features/relay/contracts";
+import type { RelaySession } from "../../features/relay/session";
+import { HashIcon, ImageIcon } from "../../shared/design-system/icons";
 import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
+import { ScrollRow } from "../../shared/design-system/ui/ScrollRow";
+import { SearchField } from "../../shared/design-system/ui/SearchField";
 import { AgentIdentityDialog } from "../agents/AgentIdentityDialog";
 import { stepLabel, type OnboardingStepName } from "./onboarding-command";
+import {
+  forgetPreviews,
+  rememberPreview,
+  useJoinedPreview,
+} from "./setup-previews";
+import { useChannelSuggestions } from "./useChannelSuggestions";
 import { useOnboardingRun, type CommandSender } from "./useOnboardingRun";
+
+type PreviewTarget = Pick<ChannelSummary, "id" | "name" | "description">;
+
+function ChannelCards({
+  label,
+  channels,
+  onPreview,
+}: {
+  label: string;
+  channels: readonly PreviewTarget[];
+  onPreview(channel: PreviewTarget): void;
+}) {
+  return (
+    <ScrollRow as="ul" aria-label={label} className="gap-2">
+      {channels.map((channel) => (
+        <li
+          key={channel.id}
+          className="flex w-56 shrink-0 flex-col gap-1 rounded-lg border border-subtle p-3"
+        >
+          <strong className="text-label">#{channel.name}</strong>
+          {channel.description && (
+            <p className="m-0 line-clamp-2 text-body-sm text-subtle">
+              {channel.description}
+            </p>
+          )}
+          <Button
+            size="sm"
+            aria-label={`Preview #${channel.name}`}
+            onClick={() => onPreview(channel)}
+          >
+            Preview
+          </Button>
+        </li>
+      ))}
+    </ScrollRow>
+  );
+}
 
 const STEPS: readonly OnboardingStepName[] = ["AVATAR", "CHANNELS", "INVITE"];
 const stepOf = (next: string | undefined) =>
@@ -21,28 +69,53 @@ const stepOf = (next: string | undefined) =>
  * and every press is a signed message the provider applies: the strip waits
  * for the provider's progress to move before it shows anything changed. */
 export function OwnerSetup({
+  session,
+  scope,
+  agentKey,
   progress,
   refresh,
   commands,
   agent,
   agents,
   communities,
+  onPreview,
 }: {
+  session: RelaySession;
+  scope: string;
+  agentKey: string;
   progress: OwnerOnboarding | undefined;
   refresh(): Promise<OwnerOnboarding | undefined>;
   commands: CommandSender;
   agent: Agent | undefined;
   agents: Agents;
   communities?: CommunityReader | undefined;
+  /** Opens the channel's read-only preview, whose own Join is the only way in. */
+  onPreview(channelId: string): void;
 }) {
   const run = useOnboardingRun({ progress, refresh, commands });
   const [choosing, setChoosing] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const [query, setQuery] = useState("");
   const avatarTrigger = useRef<HTMLButtonElement>(null);
   const stopTrigger = useRef<HTMLButtonElement>(null);
   const step = stepOf(progress?.next);
+  const finding = progress?.status === "ACTIVE" && step === "CHANNELS";
+  const suggested = useChannelSuggestions(session, progress?.goal, finding);
+  const found = usePublicChannelSearch(session, query, finding && searching);
+  const joined = useJoinedPreview(session, scope, agentKey);
+  const idle = !run.pending && !run.error;
+  useEffect(() => {
+    if (!joined || !finding || !idle) return;
+    forgetPreviews(scope, agentKey);
+    run.start({ action: "done", step: "CHANNELS", channel: joined });
+  }, [joined, finding, idle, scope, agentKey, run.start]);
   if (progress?.status !== "ACTIVE" || !step) return null;
   const busy = run.pending;
+  const preview = (channel: PreviewTarget) => {
+    rememberPreview(scope, agentKey, channel);
+    onPreview(channel.id);
+  };
   return (
     <section
       aria-label="Set up Buzz"
@@ -60,6 +133,16 @@ export function OwnerSetup({
           >
             <ImageIcon size={14} aria-hidden="true" />
             Choose an avatar
+          </Button>
+        )}
+        {step === "CHANNELS" && (
+          <Button
+            size="sm"
+            disabled={busy}
+            onClick={() => setSearching((open) => !open)}
+          >
+            <HashIcon size={14} aria-hidden="true" />
+            Search channels
           </Button>
         )}
         <Button
@@ -88,6 +171,36 @@ export function OwnerSetup({
           Stop setup
         </Button>
       </div>
+      {step === "CHANNELS" && suggested.length > 0 && (
+        <ChannelCards
+          label="Channels that fit your goal"
+          channels={suggested}
+          onPreview={preview}
+        />
+      )}
+      {step === "CHANNELS" && searching && (
+        <div className="flex flex-col gap-2">
+          <SearchField
+            label="Search public channels"
+            placeholder="Search public channels"
+            variant="compact"
+            value={query}
+            onValueChange={setQuery}
+          />
+          {found.error && (
+            <p role="alert" className="m-0 text-body-sm text-danger">
+              {found.error}
+            </p>
+          )}
+          {found.channels.length > 0 && (
+            <ChannelCards
+              label="Public channels"
+              channels={found.channels}
+              onPreview={preview}
+            />
+          )}
+        </div>
+      )}
       {busy && (
         <p role="status" className="m-0 text-body-sm text-subtle">
           Saving…
