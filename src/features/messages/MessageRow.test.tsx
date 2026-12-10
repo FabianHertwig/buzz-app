@@ -3,6 +3,7 @@ import {
   createLocalAgentActivity,
   REPLY_CORRELATION_MS,
 } from "../agents/local-activity";
+import { readFileSync } from "node:fs";
 import {
   Activity,
   Profiler,
@@ -74,6 +75,7 @@ import {
   selectMessage,
 } from "./message-selection";
 import { ReplySummary } from "./ReplySummary";
+import styles from "./Messages.module.css";
 import { setClockPreference } from "../../shared/clock-preference";
 import {
   formatFullTimestamp,
@@ -4871,12 +4873,16 @@ it("shows a plugin mark on a grouped message, once, outside its hidden byline", 
     expect(mark().closest(".sr-only")).toBeNull();
     expect(mark().parentElement?.querySelector("time")).not.toBeNull();
     cleanup();
-    // A marker with nothing to show is no longer announced.
+    // A marker with nothing to show leaves an empty line, which collapses.
+    // jsdom applies no CSS, so the stylesheet's rule is read directly.
     marked = false;
-    renderDom(<MessageRow {...props} layout="continuation" />);
+    const { container } = renderDom(
+      <MessageRow {...props} layout="continuation" />,
+    );
+    expect(container.querySelector(`.${styles.marks}`)).toBeEmptyDOMElement();
     expect(
-      screen.queryByRole("img", { name: "Reminder set for later" }),
-    ).toBeNull();
+      readFileSync("src/features/messages/Messages.module.css", "utf8"),
+    ).toMatch(/\.marks:empty\s*\{\s*display:\s*none;\s*\}/);
   } finally {
     cleanup();
   }
