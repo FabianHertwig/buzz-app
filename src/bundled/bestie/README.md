@@ -49,9 +49,12 @@ same signed event again. **Choose an avatar** opens the existing editor and send
 read-only directory that fit the saved goal, with typed search beside them;
 **Preview** opens the existing read-only preview, whose own **Join** is the only
 thing that joins, and `done` is sent once the relay shows the owner joined a
-channel they previewed. **Invite teammates** asks first and only then opens
+channel they previewed. Open channels the owner is already in are listed too,
+each with **I joined this**, so Channels can be finished after a restart; the
+provider checks the membership itself, and this never joins anything. **Invite teammates** asks first and only then opens
 Settings → Membership, which can create an invite link; that hands over and does
-not complete the step, which the explicit **I’m done inviting** does. Every step
+not complete the step, which the explicit **I’m done inviting** does; that
+button shows whenever the provider's next step is Invite, restart or not. Every step
 has **Skip** and **Later**, and **Stop setup** ends onboarding after a
 confirmation.
 

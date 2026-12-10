@@ -49,27 +49,3 @@ export function useJoinedPreview(
     : undefined;
   return joined && name ? { id: joined, name } : undefined;
 }
-
-const handedOff = new Set<string>();
-const handoffListeners = new Set<() => void>();
-
-/** The owner confirmed opening the invite settings, which only hands them
- * over: it does not make the invite step done. Kept in memory while Buzz runs. */
-export function markInviteHandoff(scope: string, agent: string) {
-  handedOff.add(key(scope, agent));
-  for (const listener of [...handoffListeners]) listener();
-}
-
-export function useInviteHandoff(scope: string, agent: string) {
-  return useSyncExternalStore(
-    (listener) => {
-      handoffListeners.add(listener);
-      return () => void handoffListeners.delete(listener);
-    },
-    () => handedOff.has(key(scope, agent)),
-  );
-}
-
-export function forgetInviteHandoff(scope: string, agent: string) {
-  handedOff.delete(key(scope, agent));
-}

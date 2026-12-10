@@ -11,7 +11,7 @@ import type {
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import type { OnboardingCommand } from "./onboarding-command";
-import { forgetInviteHandoff, forgetPreviews } from "./setup-previews";
+import { forgetPreviews } from "./setup-previews";
 import { OwnerSetup } from "./OwnerSetup";
 
 vi.mock("../agents/AgentIdentityDialog", () => ({
@@ -70,7 +70,7 @@ const cooking: ChannelSummary = {
 };
 
 function fakeSession() {
-  let channels: ChannelSummary[] = [];
+  let list = { status: "ready", channels: [] as ChannelSummary[] };
   const listeners = new Set<() => void>();
   const searchPublic = vi.fn(async () => ({
     channels: [cooking],
@@ -79,7 +79,8 @@ function fakeSession() {
   const session = {
     viewer,
     channels: {
-      list: () => ({ status: "ready", channels }),
+      list: () => list,
+      ensureList: () => {},
       subscribeList: (listener: () => void) => {
         listeners.add(listener);
         return () => void listeners.delete(listener);
@@ -96,7 +97,7 @@ function fakeSession() {
     session,
     searchPublic,
     setChannels(next: ChannelSummary[]) {
-      channels = next;
+      list = { status: "ready", channels: next };
       for (const listener of listeners) listener();
     },
   };
@@ -107,7 +108,6 @@ function fixture(
   options: { agent?: boolean } = {},
 ) {
   forgetPreviews(scope, agentKey);
-  forgetInviteHandoff(scope, agentKey);
   const relay = fakeSession();
   const onPreview = vi.fn();
   const onOpenInvite = vi.fn();
@@ -361,9 +361,6 @@ it("reports a join only after the owner previewed the channel and the relay conf
 
 it("opens the invite settings only after the owner confirms, and that alone leaves the invite step open", async () => {
   const f = fixture(withGoal("INVITE"));
-  expect(
-    screen.queryByRole("button", { name: "I’m done inviting" }),
-  ).not.toBeInTheDocument();
   await user().click(screen.getByRole("button", { name: "Invite teammates" }));
   const dialog = await screen.findByRole("alertdialog");
   expect(dialog).toHaveTextContent(
@@ -376,9 +373,6 @@ it("opens the invite settings only after the owner confirms, and that alone leav
   await screen.findByRole("alertdialog");
   await user().keyboard("{Escape}");
   expect(f.onOpenInvite).not.toHaveBeenCalled();
-  expect(
-    screen.queryByRole("button", { name: "I’m done inviting" }),
-  ).not.toBeInTheDocument();
 
   await user().click(screen.getByRole("button", { name: "Invite teammates" }));
   await user().click(
@@ -391,15 +385,92 @@ it("opens the invite settings only after the owner confirms, and that alone leav
   ).toBeVisible();
 });
 
-it("completes the invite step only on the owner's separate, explicit done command after the handoff", async () => {
+it("offers I'm done inviting whenever invite is the provider's next step, even on a fresh mount, and sends done only when pressed", async () => {
   const f = fixture(withGoal("INVITE"));
-  await user().click(screen.getByRole("button", { name: "Invite teammates" }));
-  await user().click(
-    await screen.findByRole("button", { name: "Open invite settings" }),
-  );
+  const done = screen.getByRole("button", { name: "I’m done inviting" });
+  expect(done).toBeVisible();
+  expect(f.send).not.toHaveBeenCalled();
+  cleanup();
+
+  const g = fixture(withGoal("INVITE"));
   await user().click(screen.getByRole("button", { name: "I’m done inviting" }));
-  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+  expect(g.send).toHaveBeenCalledExactlyOnceWith({
     action: "done",
     step: "INVITE",
   });
+  cleanup();
+
+  fixture(withGoal("CHANNELS"));
+  expect(
+    screen.queryByRole("button", { name: "I’m done inviting" }),
+  ).not.toBeInTheDocument();
+});
+
+const joinedTravel: ChannelSummary = {
+  id: travel.id,
+  name: travel.name,
+  channelType: "stream",
+  members: [viewer],
+};
+
+it("lists the open channels the owner is already in, and confirming one sends done for it, as after a restart", async () => {
+  const f = fixture(withGoal("CHANNELS", "plan something"));
+  f.relay.setChannels([
+    joinedTravel,
+    { id: "dm-1", name: "dm", channelType: "dm", members: [viewer, agentKey] },
+    {
+      id: "p-1",
+      name: "secret",
+      channelType: "stream",
+      private: true,
+      members: [viewer],
+    },
+    {
+      id: "s-1",
+      name: "solo",
+      channelType: "solo",
+      private: true,
+      members: [viewer, agentKey],
+    },
+    { ...cooking, members: [viewer] },
+  ]);
+  const cards = await screen.findByRole("list", {
+    name: "Channels you are already in",
+  });
+  expect(cards).toHaveTextContent("#travel-planning");
+  expect(cards).not.toHaveTextContent("#secret");
+  expect(cards).not.toHaveTextContent("#solo");
+  expect(cards).not.toHaveTextContent("#dm");
+  expect(f.send).not.toHaveBeenCalled();
+
+  await user().click(
+    screen.getByRole("button", { name: "I joined #travel-planning" }),
+  );
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+    action: "done",
+    step: "CHANNELS",
+    channel: { id: travel.id, name: travel.name },
+  });
+  expect(f.onPreview).not.toHaveBeenCalled();
+});
+
+it("shows no already-joined list outside the channels step, and joins nothing itself", async () => {
+  const f = fixture(withGoal("AVATAR"));
+  f.relay.setChannels([joinedTravel]);
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(
+    screen.queryByRole("list", { name: "Channels you are already in" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /join/i }),
+  ).not.toBeInTheDocument();
+});
+
+it("suggests only channels the directory names, never anything taken from the goal", async () => {
+  fixture(withGoal("CHANNELS", "kayaking in patagonia"));
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(
+    screen.queryByRole("list", { name: "Channels that fit your goal" }),
+  ).not.toBeInTheDocument();
+  expect(screen.queryByText(/kayaking|patagonia/i)).not.toBeInTheDocument();
 });

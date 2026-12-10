@@ -491,9 +491,9 @@ if that desktop app is up and running.
   chat Buzz makes for you, not a DM. Beside it, **Set up Buzz** shows the next
   optional step the provider reports, so every device agrees: **Choose an
   avatar**; **Search channels** (it suggests public channels that fit your goal
-  and previews them, and you press **Join** in the preview to join); and
+  and previews them, and you press **Join** in the preview to join; channels you are already in offer **I joined this**); and
   **Invite teammates** (it asks first, then opens the invite settings, which can
-  create a link; afterwards **I’m done inviting** records it). Each step also
+  create a link; **I’m done inviting** records it whenever Invite is your next step). Each step also
   has **Skip** and **Later**, and **Stop setup** ends setup for good after you
   confirm. Each press posts a short message from you in the chat, which the
   provider records, and the strip changes only once it has.

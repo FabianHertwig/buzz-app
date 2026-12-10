@@ -975,8 +975,24 @@ describe("a first hosted agent", () => {
           slow,
         );
 
-        await userEvent.click(
+        expect(
           await within(setup).findByRole("button", {
+            name: "I’m done inviting",
+          }),
+        ).toBeVisible();
+        cleanup();
+        render(f.element({ renderedNavigator: { ...f.navigator, open } }));
+        const remounted = await screen.findByRole(
+          "region",
+          { name: "Set up Buzz" },
+          slow,
+        );
+        await within(remounted).findByRole("button", {
+          name: "I’m done inviting",
+        });
+        expect(f.provider.posted).toEqual([]);
+        await userEvent.click(
+          await within(remounted).findByRole("button", {
             name: "Invite teammates",
           }),
         );
@@ -994,11 +1010,13 @@ describe("a first hosted agent", () => {
         expect(f.provider.posted).toEqual([]);
         expect(f.provider.progress().next).toBe("INVITE");
         expect(
-          within(setup).getByRole("button", { name: "Skip the invite step" }),
+          within(remounted).getByRole("button", {
+            name: "Skip the invite step",
+          }),
         ).toBeVisible();
 
         await userEvent.click(
-          within(setup).getByRole("button", { name: "I’m done inviting" }),
+          within(remounted).getByRole("button", { name: "I’m done inviting" }),
         );
         expect(f.provider.posted).toEqual([
           {

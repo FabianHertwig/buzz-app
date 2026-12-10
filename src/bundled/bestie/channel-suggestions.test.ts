@@ -54,3 +54,16 @@ it("keeps at most the limit", () => {
   );
   expect(suggestChannels("trip", many, new Set())).toHaveLength(3);
 });
+
+it("only ever returns channels from the directory, whatever the goal says", () => {
+  const found = suggestChannels(
+    "kayaking patagonia trip",
+    directory,
+    new Set(),
+  );
+  expect(found.every((item) => directory.includes(item))).toBe(true);
+  expect(found.map((item) => item.name)).not.toContain("kayaking");
+  expect(suggestChannels("kayaking patagonia", directory, new Set())).toEqual(
+    [],
+  );
+});

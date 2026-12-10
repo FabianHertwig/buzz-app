@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   Agent,
   Agents,
@@ -7,6 +7,8 @@ import type {
 import type { CommunityReader } from "../../features/communities/service";
 import { usePublicChannelSearch } from "../../features/channels/usePublicChannelSearch";
 import type { ChannelSummary } from "../../features/relay/contracts";
+import { useChannelRoster } from "../../features/relay/react";
+import { viewerMember } from "../../features/relay/membership";
 import type { RelaySession } from "../../features/relay/session";
 import {
   HashIcon,
@@ -21,9 +23,7 @@ import { AgentIdentityDialog } from "../agents/AgentIdentityDialog";
 import { stepLabel, type OnboardingStepName } from "./onboarding-command";
 import {
   forgetPreviews,
-  markInviteHandoff,
   rememberPreview,
-  useInviteHandoff,
   useJoinedPreview,
 } from "./setup-previews";
 import { useChannelSuggestions } from "./useChannelSuggestions";
@@ -34,11 +34,13 @@ type PreviewTarget = Pick<ChannelSummary, "id" | "name" | "description">;
 function ChannelCards({
   label,
   channels,
-  onPreview,
+  action,
+  onAct,
 }: {
   label: string;
   channels: readonly PreviewTarget[];
-  onPreview(channel: PreviewTarget): void;
+  action: "Preview" | "I joined this";
+  onAct(channel: PreviewTarget): void;
 }) {
   return (
     <ScrollRow as="ul" aria-label={label} className="gap-2">
@@ -55,10 +57,10 @@ function ChannelCards({
           )}
           <Button
             size="sm"
-            aria-label={`Preview #${channel.name}`}
-            onClick={() => onPreview(channel)}
+            aria-label={`${action === "Preview" ? "Preview" : "I joined"} #${channel.name}`}
+            onClick={() => onAct(channel)}
           >
-            Preview
+            {action}
           </Button>
         </li>
       ))}
@@ -69,6 +71,29 @@ function ChannelCards({
 const STEPS: readonly OnboardingStepName[] = ["AVATAR", "CHANNELS", "INVITE"];
 const stepOf = (next: string | undefined) =>
   STEPS.find((step) => step === next);
+
+/** The open channels the owner already belongs to, which they can confirm as
+ * joined without joining anything: the provider checks the membership itself. */
+function useJoinedChannels(session: RelaySession, enabled: boolean) {
+  const roster = useChannelRoster(session.channels);
+  return useMemo(
+    () =>
+      enabled
+        ? roster.channels.filter(
+            (channel) =>
+              (channel.channelType === "stream" ||
+                channel.channelType === "forum") &&
+              !channel.private &&
+              !channel.archived &&
+              !channel.readOnly &&
+              !channel.cached &&
+              !channel.pending &&
+              viewerMember(channel, session.viewer),
+          )
+        : [],
+    [roster.channels, session.viewer, enabled],
+  );
+}
 
 /** The owner's optional setup beside their first conversation. It shows only
  * what the provider says is next, so it agrees across devices and restarts,
@@ -105,7 +130,6 @@ export function OwnerSetup({
   const [choosing, setChoosing] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [inviting, setInviting] = useState(false);
-  const handedOff = useInviteHandoff(scope, agentKey);
   const [searching, setSearching] = useState(false);
   const [query, setQuery] = useState("");
   const avatarTrigger = useRef<HTMLButtonElement>(null);
@@ -116,6 +140,7 @@ export function OwnerSetup({
   const suggested = useChannelSuggestions(session, progress?.goal, finding);
   const found = usePublicChannelSearch(session, query, finding && searching);
   const joined = useJoinedPreview(session, scope, agentKey);
+  const already = useJoinedChannels(session, finding);
   const idle = !run.pending && !run.error;
   useEffect(() => {
     if (!joined || !finding || !idle) return;
@@ -158,7 +183,7 @@ export function OwnerSetup({
             Invite teammates
           </Button>
         )}
-        {step === "INVITE" && handedOff && (
+        {step === "INVITE" && (
           <Button
             size="sm"
             disabled={busy}
@@ -207,7 +232,22 @@ export function OwnerSetup({
         <ChannelCards
           label="Channels that fit your goal"
           channels={suggested}
-          onPreview={preview}
+          action="Preview"
+          onAct={preview}
+        />
+      )}
+      {step === "CHANNELS" && already.length > 0 && (
+        <ChannelCards
+          label="Channels you are already in"
+          channels={already}
+          action="I joined this"
+          onAct={(channel) =>
+            run.start({
+              action: "done",
+              step: "CHANNELS",
+              channel: { id: channel.id, name: channel.name },
+            })
+          }
         />
       )}
       {step === "CHANNELS" && searching && (
@@ -228,7 +268,8 @@ export function OwnerSetup({
             <ChannelCards
               label="Public channels"
               channels={found.channels}
-              onPreview={preview}
+              action="Preview"
+              onAct={preview}
             />
           )}
         </div>
@@ -275,7 +316,6 @@ export function OwnerSetup({
                 variant="primary"
                 onClick={() => {
                   setInviting(false);
-                  markInviteHandoff(scope, agentKey);
                   onOpenInvite();
                 }}
               >
