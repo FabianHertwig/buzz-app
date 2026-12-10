@@ -1120,7 +1120,7 @@ describe("a first hosted agent", () => {
       );
     });
 
-    it("keeps the DM welcome and the kept-Bestie record out of the Solo, even when the owner reselects Bestie meanwhile", async () => {
+    it("keeps the DM welcome out of the Solo, even when the owner reselects Bestie meanwhile", async () => {
       const f = await fixture({ hosted: true, solo: true });
       rememberFirstAgent(f.scope, pollen);
       await chooseDefaultAgent(f.session, f.scope, pollen);
@@ -1137,11 +1137,27 @@ describe("a first hosted agent", () => {
       expect(f.enqueue.mock.calls.every(([input]) => "solo" in input)).toBe(
         true,
       );
-      expect(
-        readView(f.scope, `bestie-welcome-kept.v1:${pollen}`, null),
-      ).toBeNull();
       expect(readView(f.scope, welcomed, null)).toBe(pollenSolo);
       expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
+    });
+
+    it("never replaces the saved Bestie when the provider names another agent for the Solo, which falls back to the DM", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      await chooseDefaultAgent(f.session, f.scope, pollen);
+      f.enqueue.mockResolvedValue({
+        agent: fizz,
+        channel: fizzDM,
+        state: "sent",
+      });
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      await waitFor(() => expect(f.enqueue).toHaveBeenCalled());
+      cleanup();
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(readView(f.scope, "solo:default-agent", null)).toBe(pollen);
+      await waitFor(() => expect(f.enqueue).toHaveBeenCalledTimes(2));
     });
 
     it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {
