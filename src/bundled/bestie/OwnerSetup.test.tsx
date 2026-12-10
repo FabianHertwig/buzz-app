@@ -1,16 +1,34 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
-import type { Agent, Agents } from "../../features/agents/service";
-import type { ChannelSummary } from "../../features/relay/contracts";
-import type { ComposerSession } from "../../features/messages/composer-session";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import type {
+  Agent,
+  Agents,
+  OwnerOnboarding,
+} from "../../features/agents/service";
+import type { OnboardingCommand } from "./onboarding-command";
 import { OwnerSetup } from "./OwnerSetup";
 
 vi.mock("../agents/AgentIdentityDialog", () => ({
-  AgentIdentityDialog: ({ onClose }: { onClose(): void }) => (
+  AgentIdentityDialog: ({
+    onClose,
+    onSaved,
+  }: {
+    onClose(): void;
+    onSaved?(): void;
+  }) => (
     <div role="dialog" aria-label="Change avatar">
+      <button
+        type="button"
+        onClick={() => {
+          onSaved?.();
+          onClose();
+        }}
+      >
+        Save avatar
+      </button>
       <button type="button" onClick={onClose}>
         Close avatar
       </button>
@@ -18,120 +36,187 @@ vi.mock("../agents/AgentIdentityDialog", () => ({
   ),
 }));
 
-afterEach(cleanup);
+beforeEach(() => vi.useFakeTimers({ shouldAdvanceTime: true }));
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+  localStorage.clear();
+});
 
-const announcements: ChannelSummary = {
-  id: "11111111-1111-4111-8111-111111111111",
-  name: "announcements",
-  description: "News for everyone",
-  channelType: "stream",
-  readOnly: true,
-};
+const active = (next: string | undefined, revision = 1): OwnerOnboarding => ({
+  status: "ACTIVE",
+  revision,
+  ...(next ? { next } : {}),
+});
 
-function fixture(withAgent = true) {
-  const searchPublic = vi.fn(async () => ({
-    channels: [announcements],
-    partial: false,
-  }));
-  const session = {
-    channels: {
-      searchPublic,
-      matchPublic: () => [announcements],
-      get: (id: string) =>
-        id === announcements.id ? announcements : undefined,
-    },
-  } as unknown as ComposerSession;
-  const onPreview = vi.fn();
-  const onOpenInvite = vi.fn();
-  const onDismiss = vi.fn();
-  render(
+function fixture(
+  progress: OwnerOnboarding | undefined,
+  options: { agent?: boolean } = {},
+) {
+  const send = vi.fn((_command: OnboardingCommand) => "e".repeat(64));
+  const retry = vi.fn();
+  const failure = vi.fn((_id: string): string | undefined => undefined);
+  const refresh = vi.fn(async () => progress);
+  const commands = { send, retry, failure };
+  const element = (shown: OwnerOnboarding | undefined) => (
     <OwnerSetup
-      session={session}
-      agent={withAgent ? ({ pubkey: "b".repeat(64) } as Agent) : undefined}
+      progress={shown}
+      refresh={refresh}
+      commands={commands}
+      agent={
+        options.agent === false
+          ? undefined
+          : ({ pubkey: "b".repeat(64) } as Agent)
+      }
       agents={{} as Agents}
-      onPreview={onPreview}
-      onOpenInvite={onOpenInvite}
-      onDismiss={onDismiss}
-    />,
+    />
   );
-  return { searchPublic, onPreview, onOpenInvite, onDismiss };
+  const view = render(element(progress));
+  return {
+    send,
+    retry,
+    failure,
+    refresh,
+    rerender: (shown: OwnerOnboarding | undefined) =>
+      view.rerender(element(shown)),
+  };
 }
 
-it("starts nothing on its own: no search, preview, invite or dialog until the owner asks", () => {
-  const f = fixture();
-  expect(f.searchPublic).not.toHaveBeenCalled();
-  expect(f.onPreview).not.toHaveBeenCalled();
-  expect(f.onOpenInvite).not.toHaveBeenCalled();
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
-});
+const user = () => userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
+const strip = () => screen.queryByRole("region", { name: "Set up Buzz" });
 
-it("previews a public channel the owner searched for, and offers no Join of its own", async () => {
-  const f = fixture();
-  await userEvent.click(screen.getByRole("button", { name: "Find channels" }));
-  await userEvent.type(
-    screen.getByRole("searchbox", { name: "Search public channels" }),
-    "ann",
-  );
-  const card = await screen.findByRole("listitem");
-  expect(card).toHaveTextContent("#announcements");
-  expect(card).toHaveTextContent("News for everyone");
+it("shows only the provider's next step, and nothing until it has progress or once it ends", () => {
+  fixture(undefined);
+  expect(strip()).not.toBeInTheDocument();
+  cleanup();
+  for (const shown of [
+    { status: "COMPLETED" as const, revision: 4 },
+    { status: "OPTED_OUT" as const, revision: 4 },
+    active("NAME"),
+    active("GOAL"),
+    active(undefined),
+  ]) {
+    fixture(shown);
+    expect(strip()).not.toBeInTheDocument();
+    cleanup();
+  }
+  fixture(active("AVATAR"));
+  expect(strip()).toBeVisible();
   expect(
-    screen.queryByRole("button", { name: /join/i }),
-  ).not.toBeInTheDocument();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Preview #announcements" }),
-  );
-  expect(f.onPreview).toHaveBeenCalledExactlyOnceWith(announcements.id);
-});
-
-it("opens the invite settings only after the owner confirms", async () => {
-  const f = fixture();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Invite teammates" }),
-  );
-  const dialog = await screen.findByRole("alertdialog");
-  expect(dialog).toHaveTextContent("can create an invite link");
-  expect(f.onOpenInvite).not.toHaveBeenCalled();
-  await userEvent.click(screen.getByRole("button", { name: "Not now" }));
-  await waitFor(() =>
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
-  );
-  await userEvent.click(
-    screen.getByRole("button", { name: "Invite teammates" }),
-  );
-  await screen.findByRole("alertdialog");
-  await userEvent.keyboard("{Escape}");
-  await waitFor(() =>
-    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
-  );
-  expect(f.onOpenInvite).not.toHaveBeenCalled();
-  await userEvent.click(
-    screen.getByRole("button", { name: "Invite teammates" }),
-  );
-  await userEvent.click(
-    await screen.findByRole("button", { name: "Open invite settings" }),
-  );
-  expect(f.onOpenInvite).toHaveBeenCalledOnce();
-});
-
-it("opens the avatar picker on request, and every step can be skipped", async () => {
-  const f = fixture();
-  await userEvent.click(
     screen.getByRole("button", { name: "Choose an avatar" }),
-  );
-  await userEvent.click(
-    await screen.findByRole("button", { name: "Close avatar" }),
-  );
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
-  await userEvent.click(screen.getByRole("button", { name: "Skip setup" }));
-  expect(f.onDismiss).toHaveBeenCalledOnce();
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Skip the avatar step" }),
+  ).toBeVisible();
+  expect(screen.getByRole("button", { name: "Later" })).toBeVisible();
+  expect(screen.getByRole("button", { name: "Stop setup" })).toBeVisible();
 });
 
-it("offers no avatar step for an agent it cannot read yet", () => {
-  fixture(false);
+it("posts nothing until a button is pressed, and writes no local key", async () => {
+  const f = fixture(active("AVATAR"));
+  expect(f.send).not.toHaveBeenCalled();
+  await user().click(screen.getByRole("button", { name: "Later" }));
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({ action: "later" });
+  expect(localStorage.length).toBe(0);
+});
+
+it("sends a per-step skip, and stays pending until the provider's revision moves", async () => {
+  const f = fixture(active("AVATAR", 3));
+  await user().click(
+    screen.getByRole("button", { name: "Skip the avatar step" }),
+  );
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+    action: "skip",
+    step: "AVATAR",
+  });
+  expect(screen.getByRole("status")).toHaveTextContent("Saving…");
+  expect(screen.getByRole("button", { name: "Later" })).toBeDisabled();
+
+  await act(() => vi.advanceTimersByTimeAsync(5_000));
+  expect(f.refresh).toHaveBeenCalled();
+  expect(screen.getByRole("status")).toHaveTextContent("Saving…");
+
+  f.refresh.mockResolvedValue(active("CHANNELS", 4));
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  f.rerender(active("CHANNELS", 4));
+  expect(
+    screen.getByRole("button", { name: "Skip the channels step" }),
+  ).toBeVisible();
+});
+
+it("shows an error when the provider never shows the change, and Retry sends the same signed event again", async () => {
+  const f = fixture(active("AVATAR", 3));
+  await user().click(screen.getByRole("button", { name: "Later" }));
+  await act(() => vi.advanceTimersByTimeAsync(31_000));
+
+  const alert = screen.getByRole("alert");
+  expect(alert).toHaveTextContent("hasn’t seen this take effect");
+  await user().click(screen.getByRole("button", { name: "Retry" }));
+  expect(f.retry).toHaveBeenCalledExactlyOnceWith("e".repeat(64));
+  expect(f.send).toHaveBeenCalledOnce();
+  expect(screen.getByRole("status")).toHaveTextContent("Saving…");
+});
+
+it("shows a failed delivery and retries the same event; a send that never left retries by sending", async () => {
+  const f = fixture(active("AVATAR", 3));
+  f.failure.mockReturnValue("The relay refused it.");
+  await user().click(screen.getByRole("button", { name: "Later" }));
+  await act(() => vi.advanceTimersByTimeAsync(1_500));
+  expect(screen.getByRole("alert")).toHaveTextContent("The relay refused it.");
+  f.failure.mockReturnValue(undefined);
+  await user().click(screen.getByRole("button", { name: "Retry" }));
+  expect(f.retry).toHaveBeenCalledExactlyOnceWith("e".repeat(64));
+  expect(f.send).toHaveBeenCalledOnce();
+  cleanup();
+
+  const g = fixture(active("AVATAR", 3));
+  g.send.mockImplementationOnce(() => {
+    throw new Error("You can’t write here.");
+  });
+  await user().click(screen.getByRole("button", { name: "Later" }));
+  expect(screen.getByRole("alert")).toHaveTextContent("You can’t write here.");
+  await user().click(screen.getByRole("button", { name: "Retry" }));
+  expect(g.send).toHaveBeenCalledTimes(2);
+  expect(g.retry).not.toHaveBeenCalled();
+});
+
+it("sends the avatar done command only after the avatar has saved", async () => {
+  const f = fixture(active("AVATAR"));
+  await user().click(screen.getByRole("button", { name: "Choose an avatar" }));
+  await user().click(screen.getByRole("button", { name: "Close avatar" }));
+  expect(f.send).not.toHaveBeenCalled();
+
+  await user().click(screen.getByRole("button", { name: "Choose an avatar" }));
+  await user().click(screen.getByRole("button", { name: "Save avatar" }));
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({
+    action: "done",
+    step: "AVATAR",
+  });
+});
+
+it("ends setup only after a confirmation that says it is for good", async () => {
+  const f = fixture(active("AVATAR"));
+  await user().click(screen.getByRole("button", { name: "Stop setup" }));
+  const dialog = await screen.findByRole("alertdialog");
+  expect(dialog).toHaveTextContent("ends setup for good");
+  await user().click(screen.getByRole("button", { name: "Keep setting up" }));
+  expect(f.send).not.toHaveBeenCalled();
+
+  await user().click(screen.getByRole("button", { name: "Stop setup" }));
+  await screen.findByRole("alertdialog");
+  await user().click(
+    screen.getAllByRole("button", { name: "Stop setup" }).at(-1) as HTMLElement,
+  );
+  expect(f.send).toHaveBeenCalledExactlyOnceWith({ action: "stop" });
+});
+
+it("offers no avatar button for an agent it cannot read yet, but still a skip", () => {
+  fixture(active("AVATAR"), { agent: false });
   expect(
     screen.queryByRole("button", { name: "Choose an avatar" }),
   ).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Skip setup" })).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Skip the avatar step" }),
+  ).toBeVisible();
 });

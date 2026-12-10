@@ -140,6 +140,59 @@ function deferred() {
   });
   return { promise, resolve };
 }
+/** The provider's side of a Solo claim's onboarding: it applies the owner's
+ * signed command messages, from any device, and reports the result. */
+function soloProvider() {
+  const order = ["AVATAR", "CHANNELS", "INVITE"];
+  const state = {
+    status: "ACTIVE" as "ACTIVE" | "COMPLETED" | "OPTED_OUT",
+    revision: 1,
+    answered: [] as string[],
+  };
+  const posted: {
+    channelId: string;
+    text: string;
+    mentions: readonly string[];
+    tags: readonly (readonly string[])[];
+  }[] = [];
+  let held: (() => void)[] | undefined;
+  const apply = (tags: readonly (readonly string[])[]) => {
+    const [, action, step] = tags.find(([name]) => name === "onboarding") ?? [];
+    if (state.status !== "ACTIVE") return;
+    if (action === "stop") state.status = "OPTED_OUT";
+    else if ((action === "skip" || action === "done") && step)
+      state.answered.push(step);
+    state.revision += 1;
+    if (order.every((item) => state.answered.includes(item)))
+      state.status = "COMPLETED";
+  };
+  return {
+    posted,
+    apply,
+    hold() {
+      held = [];
+    },
+    release() {
+      const pending = held ?? [];
+      held = undefined;
+      for (const run of pending) run();
+    },
+    receive(message: (typeof posted)[number]) {
+      posted.push(message);
+      if (held) held.push(() => apply(message.tags));
+      else apply(message.tags);
+    },
+    progress() {
+      const next = order.find((step) => !state.answered.includes(step));
+      return {
+        status: state.status,
+        revision: state.revision,
+        ...(next ? { next } : {}),
+      };
+    },
+  };
+}
+
 async function fixture({
   failed = false,
   localFailed = false,
@@ -422,7 +475,12 @@ async function fixture({
       },
     },
     agentChoices,
-    messages: { ...owner.session.messages, send },
+    messages: {
+      ...owner.session.messages,
+      send,
+      sendTagged: (...args: Parameters<typeof sendTagged>) =>
+        sendTagged(...args),
+    },
     channelWrites: { ...owner.session.channelWrites, start, resumeStart },
   };
   let snapshot = {
@@ -482,8 +540,27 @@ async function fixture({
   const reserveSolo = vi.fn<NonNullable<OwnerWelcome["reserveSolo"]>>(
     async ({ pubkey }) => ({ agent: pubkey, solo: pollenSolo }),
   );
+  const provider = soloProvider();
   const claim = vi.fn<OwnerWelcome["claim"]>(async () =>
-    solo ? { agent: pollen, solo: pollenSolo, state: "SENT" } : undefined,
+    solo
+      ? {
+          agent: pollen,
+          solo: pollenSolo,
+          state: "SENT",
+          onboarding: provider.progress(),
+        }
+      : undefined,
+  );
+  const sendTagged = vi.fn(
+    (
+      channelId: string,
+      text: string,
+      mentions: readonly string[],
+      tags: readonly (readonly string[])[],
+    ) => {
+      provider.receive({ channelId, text, mentions, tags });
+      return "c".repeat(64);
+    },
   );
   const hostedTypes = [
     {
@@ -509,6 +586,7 @@ async function fixture({
   return {
     enqueue,
     claim,
+    provider,
     reserveSolo,
     start,
     resumeStart,
@@ -748,78 +826,107 @@ describe("a first hosted agent", () => {
       expect(f.open).not.toHaveBeenCalled();
     });
 
-    it("offers optional setup beside the greeting: a channel preview or the sharing settings only when asked and confirmed, and Skip setup to end it", async () => {
-      const f = await fixture({ hosted: true, solo: true });
-      rememberFirstAgent(f.scope, pollen);
-      f.choose(pollen);
-      const announcements = {
-        id: "66666666-6666-4666-8666-666666666666",
-        name: "announcements",
-        channelType: "stream" as const,
-        readOnly: true as const,
-      };
-      const realGet = f.session.channels.get?.bind(f.session.channels);
-      Object.assign(f.session.channels, {
-        searchPublic: async () => ({
-          channels: [announcements],
-          partial: false,
-        }),
-        matchPublic: () => [announcements],
-        get: (id: string) =>
-          id === announcements.id ? announcements : realGet?.(id),
+    describe("its optional setup", () => {
+      async function mounted() {
+        const f = await fixture({ hosted: true, solo: true });
+        rememberFirstAgent(f.scope, pollen);
+        f.choose(pollen);
+        f.mount();
+        await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+        await screen.findByRole("region", { name: "Set up Buzz" }, slow);
+        return f;
+      }
+      const focus = () =>
+        act(() => void window.dispatchEvent(new Event("focus")));
+
+      it("posts exactly the signed owner message for a press, shows the next step only once the provider does, and posts nothing unpressed", async () => {
+        const f = await mounted();
+        expect(f.provider.posted).toEqual([]);
+
+        await userEvent.click(
+          screen.getByRole("button", { name: "Skip the avatar step" }),
+        );
+
+        expect(f.provider.posted).toEqual([
+          {
+            channelId: pollenSolo,
+            text: "Skip the avatar step.",
+            mentions: [pollen],
+            tags: [["onboarding", "skip", "AVATAR"]],
+          },
+        ]);
+        expect(
+          await screen.findByRole(
+            "button",
+            { name: "Skip the channels step" },
+            slow,
+          ),
+        ).toBeVisible();
+        expect(f.provider.posted).toHaveLength(1);
       });
-      const open = vi.fn(f.navigator.open);
-      render(f.element({ renderedNavigator: { ...f.navigator, open } }));
-      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      const setup = await screen.findByRole("region", { name: "Set up Buzz" });
-      expect(open).not.toHaveBeenCalled();
-      await userEvent.click(
-        within(setup).getByRole("button", { name: "Find channels" }),
-      );
-      await userEvent.type(
-        within(setup).getByRole("searchbox", {
-          name: "Search public channels",
-        }),
-        "ann",
-      );
-      await userEvent.click(
-        await within(setup).findByRole("button", {
-          name: "Preview #announcements",
-        }),
-      );
-      expect(open).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: "conversation",
-          channelId: announcements.id,
-        }),
-      );
-      open.mockClear();
-      await userEvent.click(
-        within(setup).getByRole("button", { name: "Invite teammates" }),
-      );
-      await screen.findByRole("alertdialog");
-      expect(open).not.toHaveBeenCalled();
-      await userEvent.click(
-        screen.getByRole("button", { name: "Open invite settings" }),
-      );
-      expect(open).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: "settings",
-          section: "buzz.moderation/membership",
-        }),
-      );
-      await userEvent.click(
-        within(setup).getByRole("button", { name: "Skip setup" }),
-      );
-      expect(
-        screen.queryByRole("region", { name: "Set up Buzz" }),
-      ).not.toBeInTheDocument();
-      cleanup();
-      f.mount();
-      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
-      expect(
-        screen.queryByRole("region", { name: "Set up Buzz" }),
-      ).not.toBeInTheDocument();
+
+      it("keeps the strip pending while the provider has not applied the command", async () => {
+        const f = await mounted();
+        f.provider.hold();
+        await userEvent.click(screen.getByRole("button", { name: "Later" }));
+
+        await act(() => new Promise((resolve) => setTimeout(resolve, 2_500)));
+        const strip = screen.getByRole("region", { name: "Set up Buzz" });
+        expect(within(strip).getByRole("status")).toHaveTextContent("Saving…");
+        expect(
+          within(strip).getByRole("button", { name: "Skip the avatar step" }),
+        ).toBeDisabled();
+
+        f.provider.release();
+        await waitFor(
+          () =>
+            expect(within(strip).queryByRole("status")).not.toBeInTheDocument(),
+          slow,
+        );
+        expect(f.provider.posted).toHaveLength(1);
+      });
+
+      it("follows the provider across devices: a step answered or setup stopped elsewhere shows here on focus", async () => {
+        const f = await mounted();
+
+        f.provider.apply([["onboarding", "skip", "AVATAR"]]);
+        focus();
+        await screen.findByRole(
+          "button",
+          { name: "Skip the channels step" },
+          slow,
+        );
+
+        f.provider.apply([["onboarding", "stop"]]);
+        focus();
+        await waitFor(
+          () =>
+            expect(
+              screen.queryByRole("region", { name: "Set up Buzz" }),
+            ).not.toBeInTheDocument(),
+          slow,
+        );
+        expect(f.provider.posted).toEqual([]);
+      });
+
+      it("ends the strip when onboarding completes, and writes no device-local setup key", async () => {
+        const f = await mounted();
+        for (const step of ["AVATAR", "CHANNELS", "INVITE"])
+          f.provider.apply([["onboarding", "skip", step]]);
+        focus();
+        await waitFor(
+          () =>
+            expect(
+              screen.queryByRole("region", { name: "Set up Buzz" }),
+            ).not.toBeInTheDocument(),
+          slow,
+        );
+        expect(
+          Object.keys(localStorage).filter((key) =>
+            key.includes("owner-setup"),
+          ),
+        ).toEqual([]);
+      });
     });
 
     it("checks the Solo against the claim and the relay's roster each time it opens, and falls back to the DM when either no longer holds", async () => {
