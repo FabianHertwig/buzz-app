@@ -59,7 +59,7 @@ impl SecretSlot {
                 field(item.as_bytes());
             }
         }
-        format!("{:x}", digest.finalize())
+        hex::encode(digest.finalize())
     }
 }
 
