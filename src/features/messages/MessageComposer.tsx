@@ -5500,7 +5500,6 @@ function Composer({
                 threadRootId ?? "",
                 editing.target?.id ?? "",
               ].join("\n")}
-              suppressed={() => !!completion.keys.current}
               session={session}
               scope={scope}
               channelId={channelId}
