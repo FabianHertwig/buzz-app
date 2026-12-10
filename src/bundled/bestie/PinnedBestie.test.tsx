@@ -725,13 +725,50 @@ describe("a first hosted agent", () => {
       expect(f.open).not.toHaveBeenCalled();
     });
 
-    it("offers optional setup beside the greeting, which Skip setup ends for good", async () => {
+    it("offers optional setup beside the greeting, previews nothing until asked, and ends with Skip setup", async () => {
       const f = await fixture({ hosted: true, solo: true });
       rememberFirstAgent(f.scope, pollen);
       f.choose(pollen);
-      f.mount();
+      const announcements = {
+        id: "66666666-6666-4666-8666-666666666666",
+        name: "announcements",
+        channelType: "stream" as const,
+        readOnly: true as const,
+      };
+      Object.assign(f.session.channels, {
+        searchPublic: async () => ({
+          channels: [announcements],
+          partial: false,
+        }),
+        matchPublic: () => [announcements],
+        get: (id: string) =>
+          id === announcements.id ? announcements : undefined,
+      });
+      const open = vi.fn(f.navigator.open);
+      render(f.element({ renderedNavigator: { ...f.navigator, open } }));
       await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
       const setup = await screen.findByRole("region", { name: "Set up Buzz" });
+      expect(open).not.toHaveBeenCalled();
+      await userEvent.click(
+        within(setup).getByRole("button", { name: "Find channels" }),
+      );
+      await userEvent.type(
+        within(setup).getByRole("searchbox", {
+          name: "Search public channels",
+        }),
+        "ann",
+      );
+      await userEvent.click(
+        await within(setup).findByRole("button", {
+          name: "Preview #announcements",
+        }),
+      );
+      expect(open).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          kind: "conversation",
+          channelId: announcements.id,
+        }),
+      );
       await userEvent.click(
         within(setup).getByRole("button", { name: "Skip setup" }),
       );
