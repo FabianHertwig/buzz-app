@@ -242,8 +242,21 @@ async function fixture({
           filters.some((f) =>
             f.kinds?.some((kind) => kind === 39000 || kind === 39002),
           )
-        )
-          return [...discovery.values()].flat();
+        ) {
+          const wanted = filters.flatMap((filter) => filter["#d"] ?? []);
+          const kinds = filters.flatMap((filter) => filter.kinds ?? []);
+          const everything = [...discovery.values()].flat();
+          return wanted.length
+            ? everything.filter(
+                (event) =>
+                  kinds.includes(event.kind) &&
+                  event.tags.some(
+                    ([name, value]) =>
+                      name === "d" && wanted.includes(value ?? ""),
+                  ),
+              )
+            : everything;
+        }
         const history = filters.find((filter) => filter.top_level);
         if (history?.before_id) {
           olderStarted();
@@ -469,12 +482,15 @@ async function fixture({
   const reserveSolo = vi.fn<NonNullable<OwnerWelcome["reserveSolo"]>>(
     async ({ pubkey }) => ({ agent: pubkey, solo: pollenSolo }),
   );
+  const claim = vi.fn<OwnerWelcome["claim"]>(async () =>
+    solo ? { agent: pollen, solo: pollenSolo, state: "SENT" } : undefined,
+  );
   const hostedTypes = [
     {
       key: "test/hosted",
       remote: {
         welcome: {
-          claim: vi.fn(),
+          claim,
           enqueue,
           ...(solo ? { reserveSolo } : {}),
         },
@@ -492,12 +508,19 @@ async function fixture({
   } as unknown as Agents;
   return {
     enqueue,
+    claim,
     reserveSolo,
     start,
     resumeStart,
     addDM: dm,
     setChannelList(next: ReturnType<typeof owner.session.channels.list>) {
       channelListOverride = next;
+    },
+    relayRoster(id: string, members: readonly string[]) {
+      discovery.set(id, [
+        ...(discovery.get(id) ?? []).filter((event) => event.kind !== 39002),
+        roster(relayKey, id, [viewer.pubkey, ...members], 1_700_000_100),
+      ]);
     },
     changeRoster(id: string, members: readonly string[]) {
       const list = owner.session.channels.list();
@@ -735,6 +758,7 @@ describe("a first hosted agent", () => {
         channelType: "stream" as const,
         readOnly: true as const,
       };
+      const realGet = f.session.channels.get?.bind(f.session.channels);
       Object.assign(f.session.channels, {
         searchPublic: async () => ({
           channels: [announcements],
@@ -742,7 +766,7 @@ describe("a first hosted agent", () => {
         }),
         matchPublic: () => [announcements],
         get: (id: string) =>
-          id === announcements.id ? announcements : undefined,
+          id === announcements.id ? announcements : realGet?.(id),
       });
       const open = vi.fn(f.navigator.open);
       render(f.element({ renderedNavigator: { ...f.navigator, open } }));
@@ -796,6 +820,39 @@ describe("a first hosted agent", () => {
       expect(
         screen.queryByRole("region", { name: "Set up Buzz" }),
       ).not.toBeInTheDocument();
+    });
+
+    it("checks the Solo against the claim and the relay's roster each time it opens, and falls back to the DM when either no longer holds", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      expect(f.claim).toHaveBeenCalled();
+      cleanup();
+
+      f.claim.mockResolvedValue({
+        agent: fizz,
+        solo: pollenSolo,
+        state: "SENT",
+      });
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      await waitFor(() => expect(f.open).toHaveBeenCalled());
+      expect(readView(f.scope, welcomed, null)).not.toBe(pollenSolo);
+    });
+
+    it("stops treating the Solo as Bestie when its roster gains a member", async () => {
+      const f = await fixture({ hosted: true, solo: true });
+      rememberFirstAgent(f.scope, pollen);
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" }, slow);
+      f.relayRoster(pollenSolo, [pollen, fizz]);
+      act(() => window.dispatchEvent(new Event("focus")));
+      await waitFor(() =>
+        expect(readView(f.scope, welcomed, null)).not.toBe(pollenSolo),
+      );
     });
 
     it("keeps the owner out of a DM and offers Try again when the reservation fails", async () => {

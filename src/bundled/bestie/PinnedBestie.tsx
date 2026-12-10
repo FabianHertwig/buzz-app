@@ -30,6 +30,8 @@ import { BestieChooser } from "./BestieChooser";
 import { BestieConversation } from "./BestieConversation";
 import { useProviderGreets } from "./FirstAgentWelcome";
 import { openOwnerSolo } from "./owner-solo";
+import { useSoloVerdict } from "./solo-verdict";
+import { useOwnerSoloCheck } from "./useOwnerSoloCheck";
 
 /** Account-saved Besties use their canonical verified DM. When no choice is
  * saved, the caller renders the Bestie chooser instead. */
@@ -63,13 +65,36 @@ export function PinnedBestie({
     : undefined;
   const channels = useChannelRoster(session.channels);
   const welcomed = useWelcomedChat(scope, saved);
+  const welcome = useAgent(agents, saved ?? "")?.type?.remote?.welcome;
+  const solo = channels.channels.find(
+    (item) => item.id === welcomed && item.channelType === "solo",
+  )?.id;
+  const check = useOwnerSoloCheck({
+    session,
+    scope,
+    community: connection.origin,
+    agent: saved,
+    solo,
+    welcome,
+  });
+  const verdict = useSoloVerdict(scope, saved, solo);
+  // The Solo stands in for the DM only while this run has checked it against
+  // the provider's claim and the relay's roster; until then nothing opens.
+  const checking = !!solo && verdict === undefined;
   // Match promotion: incomplete discovery cannot strand a verified existing DM.
   // Only a selectable agent below may open a conversation that is missing.
   const channel =
     saved &&
+    !checking &&
     !choices.archives.archived.includes(saved) &&
     (agent || choices.status !== "ready" || !choices.complete)
-      ? bestieChat(channels.channels, viewer, saved, welcomed)
+      ? bestieChat(
+          channels.channels,
+          viewer,
+          saved,
+          welcomed,
+          verdict === "verified",
+        )
       : undefined;
   const identity = agent ?? known;
   const name = identity ? (identity.managedName ?? identity.name) : "Bestie";
@@ -211,6 +236,7 @@ export function PinnedBestie({
           agent={{ pubkey: agent.pubkey, name, picture: agent.avatar }}
           community={connection.origin}
           channel={undefined}
+          checking={checking ? check : undefined}
         />
       );
   }
@@ -239,6 +265,7 @@ function DirectMessage({
   community,
   icon,
   channel,
+  checking,
 }: {
   session: RelaySession;
   scope: string;
@@ -251,6 +278,8 @@ function DirectMessage({
   community?: string | undefined;
   icon: React.ReactNode;
   channel: ChannelSummary | undefined;
+  /** The owner's Solo is being checked, so no DM is opened meanwhile. */
+  checking?: { error: string | undefined; retry(): void } | undefined;
 }) {
   const [attempt, retry] = useState(0);
   const [error, setError] = useState<string>();
@@ -259,7 +288,7 @@ function DirectMessage({
   const provider = greets ? welcome : undefined;
   // biome-ignore lint/correctness/useExhaustiveDependencies: Retry deliberately starts a fresh open attempt.
   useEffect(() => {
-    if (channel) return;
+    if (channel || checking) return;
     const controller = new AbortController();
     setError(undefined);
     void (async () => {
@@ -295,7 +324,16 @@ function DirectMessage({
       }
     })();
     return () => controller.abort();
-  }, [session, scope, community, agent.pubkey, provider, channel, attempt]);
+  }, [
+    session,
+    scope,
+    community,
+    agent.pubkey,
+    provider,
+    channel,
+    checking,
+    attempt,
+  ]);
   if (channel)
     return (
       <BestieConversation
@@ -312,6 +350,22 @@ function DirectMessage({
         community={community}
         icon={icon}
       />
+    );
+  if (checking)
+    return checking.error ? (
+      <Notice
+        title="Couldn’t check this conversation"
+        description={checking.error}
+        announce="alert"
+        action={<Button onClick={checking.retry}>Try again</Button>}
+      />
+    ) : (
+      <LoadingRegion pending label={`Checking your chat with ${agent.name}…`}>
+        <Notice
+          title="Checking your conversation…"
+          description={`Confirming your private chat with ${agent.name}.`}
+        />
+      </LoadingRegion>
     );
   if (error || attempt > 0)
     return (

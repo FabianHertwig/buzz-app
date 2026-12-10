@@ -2,6 +2,7 @@ import type { RelaySession } from "../../features/relay/session";
 import { ChatNotStarted } from "../../features/relay/channel-writes";
 import { wssOrigin } from "../../features/communities/destination";
 import { rememberWelcomedChat } from "./chat";
+import { soloVerdict } from "./solo-verdict";
 import type { OwnerWelcome } from "./owner-welcome";
 
 export const OWNER_SOLO_TITLE = "Getting started";
@@ -73,6 +74,8 @@ export function openOwnerSolo({
       signal,
     });
     if (reservation?.agent !== agent || !reservation.solo) return undefined;
+    if (soloVerdict(scope, agent, reservation.solo) === "rejected")
+      return undefined;
     await ensureSolo(session, reservation.solo, agent, signal);
     const claim = await welcome.enqueue({
       pubkey: agent,
@@ -89,4 +92,53 @@ export function openOwnerSolo({
   });
   running.set(key, { signal, work });
   return work;
+}
+
+const sameMembers = (
+  members: readonly string[] | undefined,
+  expected: string[],
+) =>
+  !!members &&
+  new Set(members).size === expected.length &&
+  expected.every((key) => members.includes(key));
+
+/** Whether `solo` is, right now, the private Solo the provider's claim names
+ * for this owner and `agent`: the claim must say so, and a strong read of the
+ * relay's roster must show exactly the two of them. Neither the remembered id
+ * nor the cached list is trusted. A check that cannot be made throws. */
+export async function verifyOwnerSolo({
+  session,
+  community,
+  agent,
+  solo,
+  welcome,
+  signal,
+}: {
+  session: RelaySession;
+  community: string;
+  agent: string;
+  solo: string;
+  welcome: OwnerWelcome;
+  signal: AbortSignal;
+}): Promise<boolean> {
+  const claim = await welcome.claim({
+    community: wssOrigin(community),
+    signal,
+  });
+  if (claim?.agent !== agent || claim.solo !== solo) return false;
+  if (
+    !(await session.channels.refreshRoster?.(solo, {
+      signal,
+      consistency: "strong",
+    }))
+  )
+    throw new Error("Buzz couldn’t confirm who is in this chat.");
+  const channel = session.channels.get?.(solo);
+  return (
+    channel?.channelType === "solo" &&
+    !!channel.private &&
+    !channel.archived &&
+    !!session.viewer &&
+    sameMembers(channel.members, [session.viewer, agent])
+  );
 }

@@ -7,6 +7,7 @@ import {
 import { agentAvatars } from "../../features/agents/avatar-packs";
 import { identityPicture } from "../../shared/avatar-source";
 import { bestieChat, useWelcomedChat } from "../../bundled/bestie/chat";
+import { useSoloVerdict } from "../../bundled/bestie/solo-verdict";
 import { UnreadBadge } from "../../bundled/channels/UnreadBadge";
 import channelStyles from "../../bundled/channels/Channels.module.css";
 import { useAgentChoices } from "../../features/agents/use-choices";
@@ -61,11 +62,17 @@ export function BestieNavigationProvider({
       ? saved
       : undefined;
   const welcomed = useWelcomedChat(scope, promoted);
+  const verdict = useSoloVerdict(scope, promoted, welcomed);
   const channelId = useSyncExternalStore(
     session.channels.subscribeList,
     () =>
-      bestieChat(session.channels.list().channels, viewer, promoted, welcomed)
-        ?.id,
+      bestieChat(
+        session.channels.list().channels,
+        viewer,
+        promoted,
+        welcomed,
+        verdict === "verified",
+      )?.id,
   );
   const bestie = agent?.pubkey;
   const generation = useProfileGeneration(session.profiles);

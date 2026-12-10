@@ -122,6 +122,7 @@ export function useOwnerWelcome({
             session.viewer,
             agent,
             greeted,
+            true,
           )?.id !== greeted
         )
           throw new Error("The greeted DM isn't available here yet.");
