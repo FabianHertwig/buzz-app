@@ -1,3 +1,4 @@
+import { channelMention, channelMentionSupported } from "./channel-mention";
 import { cachedByteSize } from "./budget";
 import { viewerMember } from "./membership";
 import type { ProfileQueries } from "./profile-directory";
@@ -98,7 +99,7 @@ export function rowUnread(
 
 export type MessageAttention = Readonly<{
   status: "unknown" | "ineligible" | "eligible";
-  category?: "mention" | "direct" | "thread";
+  category?: "mention" | "channel-wide" | "direct" | "thread";
   /** The event mentions the viewer, excluding trusted workflow-owner attribution. */
   mentioned?: boolean;
   rootId?: string;
@@ -686,11 +687,15 @@ export function createUnread({
     /** The reply's canonical marked root, which explicit follows key on. */
     threadRootId: string | undefined;
     mentioned: boolean;
+    channelWide: boolean;
     broadcast: boolean;
     /** Signed `audience=agents`: coordination between agents, which people
      * see quietly. It never counts or earns attention. */
     quiet: boolean;
   };
+  // Acceptance-time membership evidence exists only for newly delivered live
+  // events. It is deliberately not inferred from replay or persisted history.
+  let liveChannelMentions = new WeakSet<RelayEvent>();
   let indexed = false;
   // Rows folded from the indexed events, so read marks reuse them.
   const foldedRows = new Map<string, readonly ChannelMessage[]>();
@@ -836,6 +841,8 @@ export function createUnread({
       parentId,
       threadRootId: reference?.rootId,
       mentioned: mentionsViewer(event),
+      channelWide:
+        channelMention(event) === "people" && liveChannelMentions.has(event),
       broadcast: event.tags.some(
         ([name, value]) => name === "broadcast" && value === "1",
       ),
@@ -980,10 +987,18 @@ export function createUnread({
       joined.has(conversationKey(channelId, parentId))
     );
   };
+  let mutedChannels: ReadonlySet<string> = new Set();
+  const channelWide = (entry: Evidence) =>
+    entry.channelWide &&
+    channelMentionSupported(channelById(entry.channelId)?.channelType) &&
+    !profiles?.snapshot().get(viewer)?.isAgent;
+  const channelWideAttention = (entry: Evidence) =>
+    channelWide(entry) && !mutedChannels.has(entry.channelId);
   /** A reply that lights its thread in channel activity. Also sending a reply
    * to the channel shows it in the timeline, not in the viewer's threads. */
   const activityEvidence = (entry: Evidence) =>
-    entry.mentioned || conversation(entry);
+    entry.mentioned ||
+    (channelWide(entry) ? channelWideAttention(entry) : conversation(entry));
   /** Top-level posts always count. A reply counts only in the viewer's own
    * conversations, or when it is a DM, mentions the viewer, or is broadcast.
    * Quiet agent messages never count. */
@@ -992,6 +1007,7 @@ export function createUnread({
     (!entry.parentId ||
       dm ||
       entry.mentioned ||
+      channelWide(entry) ||
       entry.broadcast ||
       conversation(entry));
   /** Retained evidence cannot tell whether this reply is in one of the
@@ -1001,6 +1017,7 @@ export function createUnread({
     !!entry.parentId &&
     !dm &&
     !entry.mentioned &&
+    !channelWide(entry) &&
     !conversation(entry) &&
     chosen(entry) === undefined &&
     !lookups.get(conversationKey(entry.channelId, entry.parentId))?.done;
@@ -1238,14 +1255,18 @@ export function createUnread({
       ? "direct"
       : entry.mentioned
         ? "mention"
-        : conversation(entry)
-          ? "thread"
-          : undefined;
+        : channelWide(entry)
+          ? channelWideAttention(entry)
+            ? "channel-wide"
+            : undefined
+          : conversation(entry)
+            ? "thread"
+            : undefined;
   }
   /** Read by its own receipt, never by a timestamp cut: attention, and
    * broadcasts, which the timeline shows apart from their thread. */
   function priority(entry: Evidence, dm: boolean) {
-    return !!category(entry, dm) || entry.broadcast;
+    return !!category(entry, dm) || channelWide(entry) || entry.broadcast;
   }
   function attention(
     channelId: string,
@@ -1478,7 +1499,8 @@ export function createUnread({
       // broadcast alone is not one.
       if (!evidence.parentId) {
         if (
-          category(evidence, dm) === "mention" &&
+          (category(evidence, dm) === "mention" ||
+            category(evidence, dm) === "channel-wide") &&
           isUnread(evidence, state, dm)
         )
           mentions.push(
@@ -1505,7 +1527,8 @@ export function createUnread({
         ? true
         : current?.participating;
       const mention =
-        category(evidence, dm) === "mention" &&
+        (category(evidence, dm) === "mention" ||
+          category(evidence, dm) === "channel-wide") &&
         (!current?.mention ||
           event.created_at > current.mention.createdAt ||
           (event.created_at === current.mention.createdAt &&
@@ -1854,6 +1877,9 @@ export function createUnread({
           content: row.content,
           // A patch shows as raw text, so it binds no one.
           mentions: row.diff ? [] : row.mentions,
+          ...(row.channelMention && !row.diff
+            ? { channelMention: row.channelMention }
+            : {}),
           ...(row.mentionReferences && !row.diff
             ? { mentionReferences: row.mentionReferences }
             : {}),
@@ -2204,7 +2230,13 @@ export function createUnread({
     } else if (!localBases.size) return;
     endCoveredLocal();
   });
+  let viewerIsAgent = !!profiles?.snapshot().get(viewer)?.isAgent;
   const stopProfiles = profiles?.subscribe(() => {
+    const nextViewerIsAgent = !!profiles?.snapshot().get(viewer)?.isAgent;
+    if (nextViewerIsAgent !== viewerIsAgent) {
+      viewerIsAgent = nextViewerIsAgent;
+      publish();
+    }
     const owner = profiles.owner;
     if (
       !owner ||
@@ -2259,8 +2291,10 @@ export function createUnread({
     const owners = channelOwnership((targetId) => retained.get(targetId));
     for (const [id, event] of retained) {
       const channels = owners(event);
-      if (!channels || [...channels].some((channel) => !allowed(channel)))
+      if (!channels || [...channels].some((channel) => !allowed(channel))) {
+        liveChannelMentions.delete(event);
         events.delete(id);
+      }
     }
     indexed = false;
     for (const id of inboxChannels.keys())
@@ -2870,6 +2904,7 @@ export function createUnread({
     const fits = () =>
       events.size < EVIDENCE_LOW_EVENTS && bytes + size <= EVIDENCE_LOW_BYTES;
     const drop = (event: RelayEvent) => {
+      liveChannelMentions.delete(event);
       if (!events.delete(event.id)) return;
       bytes -= eventBytes(event);
       if (contentKind(event)) {
@@ -2906,11 +2941,12 @@ export function createUnread({
     const owners = channelOwnership((targetId) => retained.get(targetId));
     for (const [id, event] of retained)
       if (!owners(event)) {
+        liveChannelMentions.delete(event);
         events.delete(id);
         bytes -= eventBytes(event);
       }
   }
-  function accept(batch: readonly RelayEvent[]) {
+  function accept(batch: readonly RelayEvent[], live = false) {
     if (closed) return false;
     retract(batch);
     const changed = new Set<string>();
@@ -2929,6 +2965,7 @@ export function createUnread({
       const size = eventBytes(event);
       if (size > EVIDENCE_BYTES) {
         events.clear();
+        liveChannelMentions = new WeakSet();
         indexed = false;
         forget();
         known.clear();
@@ -2945,6 +2982,16 @@ export function createUnread({
       if (events.size >= EVIDENCE_EVENTS || bytes + size > EVIDENCE_BYTES) {
         evictOldest(size);
         evicted = true;
+      }
+      if (
+        live &&
+        channelMention(event) &&
+        channelMentionSupported(
+          channelById(channelOf(event) ?? "")?.channelType,
+        )
+      ) {
+        const age = Date.now() - event.created_at * 1000;
+        if (age >= -30000 && age <= 120000) liveChannelMentions.add(event);
       }
       events.set(event.id, event);
       bytes += size;
@@ -4011,6 +4058,16 @@ export function createUnread({
     },
   });
   return {
+    setMutedChannels(next: readonly string[]) {
+      const changed = new Set(
+        [...mutedChannels, ...next].filter(
+          (id) => mutedChannels.has(id) !== next.includes(id),
+        ),
+      );
+      if (!changed.size) return;
+      mutedChannels = new Set(next);
+      publish(changed);
+    },
     capability,
     // Private session evidence lookup; never seeds timeline windows or grants access.
     // Reference-only auxiliaries inherit every owning channel through the same
@@ -4088,6 +4145,7 @@ export function createUnread({
       repairAgain = requested;
       indexed = false;
       events.clear();
+      liveChannelMentions = new WeakSet();
       inboxChannels.clear();
       forget();
       known.clear();
@@ -4121,6 +4179,7 @@ export function createUnread({
       activitySnapshots.clear();
       activityDirty.clear();
       events.clear();
+      liveChannelMentions = new WeakSet();
       clearInboxTimer();
       inboxSnapshot = undefined;
       inboxDirty = true;

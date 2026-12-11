@@ -1205,6 +1205,7 @@ it("plays the selected per-category sound once delivery is accepted", async () =
   t.service.updatePreferences({
     sounds: {
       mention: "ping",
+      "channel-wide": "doo",
       direct: "unison",
       thread: "doop",
       agent: "doodone",

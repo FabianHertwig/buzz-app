@@ -1073,7 +1073,11 @@ function MessageRowContent({
         : undefined,
     [row.forward, row.attachments],
   );
-  const { edited: _forwardEdited, ...forwardDisplayRow } = displayRow;
+  const {
+    edited: _forwardEdited,
+    channelMention: _forwardChannelMention,
+    ...forwardDisplayRow
+  } = displayRow;
   const forwardNote = timeReply?.content ?? row.forward?.note;
   const body =
     bodyContent ??

@@ -2767,3 +2767,15 @@ it("memoizes PreparedMessageMarkdown across live updates and invalidates on edit
   expect(markdownRenders).toHaveBeenCalledTimes(beforeEdit + 1);
   expect(screen.getByText("Updated").tagName).toBe("STRONG");
 });
+
+it("binds everyone only with its original audience marker, outside code and escapes", () => {
+  const content = "@everyone `@everyone` \\@everyone @everyoneElse";
+  const plain = render(content);
+  expect(plain).not.toContain("Alerted the people in this channel");
+  const bound = render(content, { patch: { channelMention: "people" } });
+  expect(bound.match(/Alerted the people in this channel/g)).toHaveLength(1);
+  expect(bound).toContain("@everyoneElse");
+  expect(
+    render(content, { patch: { channelMention: "people", edited: true } }),
+  ).not.toContain("Alerted the people in this channel");
+});

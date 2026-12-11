@@ -200,6 +200,8 @@ export type ChannelMessage = Readonly<{
   attachmentSeams?: readonly number[];
   /** Pubkeys named by signed `p` tags. Identity never comes from prose. */
   mentions: readonly string[];
+  /** Original signed channel-wide audience; never inferred from the body. */
+  channelMention?: "people";
   /** Signed two-field mention tags bind display only; never notification recipients. */
   mentionReferences?: readonly string[];
   /** Frozen display labels inside a forwarded copy; never notification intent. */

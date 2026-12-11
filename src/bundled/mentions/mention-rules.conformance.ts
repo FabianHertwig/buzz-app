@@ -16,6 +16,12 @@ export type FixtureChoice = {
 };
 export type MentionConformance = {
   version: number;
+  channelWide: {
+    name: string;
+    kind: number;
+    tags: string[][];
+    expected: "people" | null;
+  }[];
   matching: {
     name: string;
     label: string;

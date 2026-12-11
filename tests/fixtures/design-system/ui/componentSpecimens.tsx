@@ -1,3 +1,4 @@
+import { ChannelMentionChip } from "../../../../src/shared/design-system/ui/ChannelMentionChip";
 import { SidebarNavigation } from "../../../../src/shared/design-system/ui/SidebarNavigation";
 import { LoadingRegion } from "../../../../src/shared/design-system/ui/LoadingRegion";
 import {
@@ -1809,6 +1810,21 @@ function InlineChipSpecimen() {
 
   return (
     <div className="component-specimen-stack">
+      <SpecimenGroup
+        label="Channel-wide mention"
+        code={
+          '<ChannelMentionChip label="@everyone" title="Channel-wide mention" />'
+        }
+      >
+        <div className="component-specimen-row">
+          <ChannelMentionChip label="@everyone" title="Channel-wide mention" />
+          <ChannelMentionChip
+            label="@everyone"
+            title="Channel-wide mention"
+            self
+          />
+        </div>
+      </SpecimenGroup>
       <SpecimenGroup
         label="Kinds"
         code={`<div className="flex flex-wrap items-center gap-4">

@@ -15,6 +15,7 @@ import { messageNotificationText } from "./content";
 
 const labels = {
   mention: "Mentions",
+  "channel-wide": "Channel-wide mentions",
   direct: "Direct messages",
   thread: "Thread replies",
 };

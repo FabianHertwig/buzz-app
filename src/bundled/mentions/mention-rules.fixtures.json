@@ -2265,5 +2265,109 @@
         }
       }
     ]
-  }
+  },
+  "channelWide": [
+    {
+      "name": "people marker",
+      "kind": 9,
+      "tags": [["h", "chan-1"], ["mention-all", "people"]],
+      "expected": "people"
+    },
+    {
+      "name": "structured non-kind-9 message ignored",
+      "kind": 40002,
+      "tags": [["h", "chan-1"], ["mention-all", "people"]],
+      "expected": null
+    },
+    {
+      "name": "plain text has no audience",
+      "kind": 9,
+      "tags": [["h", "chan-1"]],
+      "expected": null
+    },
+    {
+      "name": "future audience ignored",
+      "kind": 9,
+      "tags": [["h", "chan-1"], ["mention-all", "agents"]],
+      "expected": null
+    },
+    {
+      "name": "extra fields ignored",
+      "kind": 9,
+      "tags": [["h", "chan-1"], ["mention-all", "people", "extra"]],
+      "expected": null
+    },
+    {
+      "name": "duplicates address once",
+      "kind": 9,
+      "tags": [
+        ["h", "chan-1"],
+        ["mention-all", "people"],
+        ["mention-all", "people"]
+      ],
+      "expected": "people"
+    },
+    {
+      "name": "unknown values do not replace a valid audience",
+      "kind": 9,
+      "tags": [
+        ["h", "chan-1"],
+        ["mention-all", "future"],
+        ["mention-all", "people"]
+      ],
+      "expected": "people"
+    },
+    {
+      "name": "edit never addresses",
+      "kind": 40003,
+      "tags": [["h", "chan-1"], ["mention-all", "people"]],
+      "expected": null
+    },
+    {
+      "name": "channel copy stays inert",
+      "kind": 9,
+      "tags": [
+        ["h", "chan-1"],
+        ["mention-all", "people"],
+        [
+          "buzz:sent-from-thread",
+          "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ]
+      ],
+      "expected": null
+    },
+    {
+      "name": "quoted forward metadata is not addressing",
+      "kind": 9,
+      "tags": [
+        ["h", "chan-1"],
+        ["buzz:forward", "{\"tags\":[[\"mention-all\",\"people\"]]}"]
+      ],
+      "expected": null
+    },
+    {
+      "name": "non-chat kind ignored",
+      "kind": 7,
+      "tags": [["h", "chan-1"], ["mention-all", "people"]],
+      "expected": null
+    },
+    {
+      "name": "missing channel scope",
+      "kind": 9,
+      "tags": [["mention-all", "people"]],
+      "expected": null
+    },
+    {
+      "name": "empty channel scope",
+      "kind": 9,
+      "tags": [["h", ""], ["mention-all", "people"]],
+      "expected": null
+    },
+    {
+      "name": "ambiguous channel scope",
+      "kind": 9,
+      "tags": [["h", "chan-1"], ["h", "chan-2"], ["mention-all", "people"]],
+      "expected": null
+    }
+  ]
 }

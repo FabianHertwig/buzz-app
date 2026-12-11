@@ -30,7 +30,7 @@ it.each([
 ])("saved sound choices round-trip: %j", (sounds) => {
   expect(
     parsePreferences(JSON.parse(JSON.stringify({ ...stored, sounds }))).sounds,
-  ).toEqual(sounds);
+  ).toEqual({ ...DEFAULT_NOTIFICATION_PREFERENCES.sounds, ...sounds });
 });
 
 it.each([["ping"], [null], [[]]])(
@@ -51,6 +51,7 @@ it("a sound name this build lacks falls back to the default for its category onl
   });
   expect(sounds).toEqual({
     mention: DEFAULT_SOUND,
+    "channel-wide": "doo",
     direct: DEFAULT_SOUND,
     thread: DEFAULT_SOUND,
     agent: "doodone",

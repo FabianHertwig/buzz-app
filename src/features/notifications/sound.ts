@@ -30,6 +30,7 @@ export const DEFAULT_SOUND: SoundName = "flutter";
 export type CategorySounds = Readonly<Record<NotificationCategory, SoundName>>;
 export const DEFAULT_CATEGORY_SOUNDS: CategorySounds = Object.freeze({
   mention: DEFAULT_SOUND,
+  "channel-wide": "doo",
   direct: DEFAULT_SOUND,
   thread: DEFAULT_SOUND,
   agent: DEFAULT_SOUND,
@@ -39,6 +40,7 @@ export const DEFAULT_CATEGORY_SOUNDS: CategorySounds = Object.freeze({
 export const CATEGORY_SOUND_LABELS: Record<NotificationCategory, string> = {
   direct: "Direct messages",
   mention: "@Mentions",
+  "channel-wide": "Channel-wide mentions",
   thread: "Thread replies",
   agent: "Solo chat completions",
 };
@@ -48,6 +50,7 @@ export const RECOMMENDED_SOUND_BY_CATEGORY: Record<
 > = {
   direct: "unison",
   mention: "ping",
+  "channel-wide": "doo",
   thread: "doop",
   agent: "doodone",
 };

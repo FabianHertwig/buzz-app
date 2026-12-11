@@ -31,6 +31,20 @@
       color var(--duration-state) var(--easing-state);
   }
 
+  /* Group mentions reuse the mention pairing, including host overrides in
+     own bubbles, forwarded messages and code insets. */
+  .inline-chip[data-mention-kind] {
+    border-radius: var(--radius-pill);
+    color: var(--mention-text, var(--text-mention));
+    background: var(--mention-fill, var(--affordance-mention));
+    user-select: text;
+  }
+
+  .inline-chip[data-mention-self] {
+    color: var(--mention-text, var(--text-mention-self));
+    background: var(--mention-fill, var(--affordance-mention-self));
+  }
+
   .inline-chip[data-kind="person"],
   .inline-chip[data-kind="agent"] {
     border-radius: var(--mention-radius, var(--radius-pill));

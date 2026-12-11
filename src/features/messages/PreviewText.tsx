@@ -1,3 +1,4 @@
+import { ChannelMention } from "./ChannelMention";
 import {
   useLayoutEffect,
   useMemo,
@@ -45,10 +46,19 @@ import {
  * it, attachments already projected out, and its signed identities. */
 export type PreviewMentions = Pick<
   ChannelMessage,
-  "content" | "mentions" | "mentionReferences" | "edited" | "attachmentSeams"
+  | "content"
+  | "mentions"
+  | "mentionReferences"
+  | "edited"
+  | "attachmentSeams"
+  | "channelMention"
 >;
 
-type Part = { text: string; target?: string | undefined };
+type Part = {
+  text: string;
+  target?: string | undefined;
+  channelMention?: boolean;
+};
 
 /** Every identity a preview may name, for reading their profiles. */
 export const mentionedIds = (mentioned: PreviewMentions) => [
@@ -199,6 +209,7 @@ function flatParts(
   content: string,
   seams: readonly number[] | undefined,
   labels: Labels,
+  channelMention?: "people",
 ): Part[] | undefined {
   if (content.length > LONGEST_BODY) return undefined;
   const prepared = preparedMarkdown(content);
@@ -208,6 +219,7 @@ function flatParts(
       content,
       mentions: labels.map((label) => label.id),
       mentionLabels: labels,
+      ...(channelMention ? { channelMention } : {}),
       ...(seams ? { attachmentSeams: seams } : {}),
     },
     undefined,
@@ -230,19 +242,26 @@ function flatParts(
       },
     },
   );
-  if (!protectedContent.parts.some((part) => part.target)) return undefined;
+  if (
+    !protectedContent.parts.some((part) => part.target || part.channelMention)
+  )
+    return undefined;
   const parts: Part[] = [];
   let [plain, at] = ["", 0];
   for (const match of flat.matchAll(placeholderPattern(protectedContent))) {
     const part = protectedContent.parts[Number(match[1])];
     plain += flat.slice(at, match.index);
     at = match.index + match[0].length;
-    if (!part?.target) {
+    if (!part?.target && !part?.channelMention) {
       plain += part?.text ?? match[0];
       continue;
     }
     if (plain) parts.push({ text: plain });
-    parts.push({ text: flatChip(part.text), target: part.target });
+    parts.push({
+      text: flatChip(part.text),
+      target: part.target,
+      ...(part.channelMention ? { channelMention: true } : {}),
+    });
     plain = "";
   }
   plain += flat.slice(at);
@@ -323,12 +342,13 @@ export function PreviewText({
   const directory = useReferenceDirectory(session);
   const resolveName = useChannelIdentityNames(session, channelId);
   const { content, edited, attachmentSeams: seams } = mentions;
+  const channelMention = !edited ? mentions.channelMention : undefined;
   const hasMentions =
     !edited &&
     (mentions.mentions.length > 0 ||
       (mentions.mentionReferences?.length ?? 0) > 0);
   const hasBuzzLink = /buzz:\/\//i.test(text);
-  const mayBind = hasMentions || hasBuzzLink;
+  const mayBind = hasMentions || hasBuzzLink || !!channelMention;
   // Plain previews without mentions or Buzz links never parse Markdown, so
   // skip scroll-pane geometry reads, IntersectionObserver, and the sync 2nd render.
   const shown = useNearScreen(mayBind);
@@ -350,14 +370,33 @@ export function PreviewText({
     if (!shown.near) return [{ text }];
     const parsed: Labels = edited ? [] : JSON.parse(labels);
     const named = parsed.length > 0 && mayName(text, parsed);
-    if (!named && !/buzz:\/\//i.test(text)) return [{ text }];
+    if (!named && !channelMention && !/buzz:\/\//i.test(text))
+      return [{ text }];
     const bound = named ? parsed : [];
-    const key = JSON.stringify([bound, seams, content, full, text, start]);
+    const key = JSON.stringify([
+      bound,
+      seams,
+      content,
+      full,
+      text,
+      start,
+      channelMention,
+    ]);
     return recentParts(key, () => {
-      const flat = flatParts(content, seams, bound);
+      const flat = flatParts(content, seams, bound, channelMention);
       return (flat && previewParts(flat, full, text, start)) ?? [{ text }];
     });
-  }, [shown.near, edited, labels, content, seams, full, text, start]);
+  }, [
+    shown.near,
+    edited,
+    labels,
+    content,
+    seams,
+    full,
+    text,
+    start,
+    channelMention,
+  ]);
   // Code points before each part, as `matches` count them.
   let point = 0;
   const shownParts = parts.map((part) => {
@@ -371,6 +410,18 @@ export function PreviewText({
       part.target && !profileKey(part.target)
         ? channelForLink(part.target, directory.channels)
         : undefined;
+    if (part.channelMention) {
+      const chip = (
+        <ChannelMention key={start} session={session} channelId={channelId} />
+      );
+      return positions?.length ? (
+        <mark key={start} className="search-match">
+          {chip}
+        </mark>
+      ) : (
+        chip
+      );
+    }
     if (!part.target || (!profileKey(part.target) && !channel))
       return (
         <MatchedLabel key={start} label={part.text} positions={positions} />

@@ -84,6 +84,7 @@ type Candidate = {
 };
 const categories = Object.freeze([
   { key: "mention", label: "Mentions" },
+  { key: "channel-wide", label: "Channel-wide mentions" },
   { key: "direct", label: "Direct messages" },
   { key: "thread", label: "Thread replies" },
   { key: "agent", label: "Solo chat completions" },

@@ -8,6 +8,7 @@ import {
 /** Desired account-local policy is separate from system permission. */
 export const NOTIFICATION_CATEGORIES = [
   "mention",
+  "channel-wide",
   "direct",
   "thread",
   "agent",
@@ -32,6 +33,7 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferences =
     sounds: DEFAULT_CATEGORY_SOUNDS,
     categories: Object.freeze({
       mention: true,
+      "channel-wide": true,
       direct: true,
       thread: true,
       agent: true,

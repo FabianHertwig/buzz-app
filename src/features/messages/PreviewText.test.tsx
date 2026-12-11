@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, within } from "@testing-library/react";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { afterEach, expect, it, vi } from "vitest";
 import { eventMentions, searchText } from "../../app/shell/useSearchMessages";
@@ -770,4 +770,24 @@ it("shows a mentioned profile's safe avatar in a preview chip and keeps the icon
   expect(unsafe?.querySelector("img")).toBeNull();
   expect(unsafe?.querySelector("svg")).not.toBeNull();
   expect(media).toHaveBeenCalledWith("https://example.org/tomb.png", "small");
+});
+
+it("search previews bind the channel marker without turning quoted text or code into addressing", () => {
+  const event = {
+    kind: 9,
+    content: "@everyone update",
+    tags: [
+      ["h", "room"],
+      ["mention-all", "people"],
+    ],
+  };
+  const view = preview(event.content, eventMentions(event));
+  expect(
+    within(view).getByTitle("Alerted the people in this channel"),
+  ).toHaveTextContent("@everyone");
+  cleanup();
+  const literal = preview("@everyone update", { mentions: [] });
+  expect(
+    within(literal).queryByTitle("Alerted the people in this channel"),
+  ).toBeNull();
 });

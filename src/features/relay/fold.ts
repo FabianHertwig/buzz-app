@@ -1,3 +1,4 @@
+import { channelMention } from "./channel-mention";
 import { readForward } from "./forwarded-message";
 import { workflowOwner } from "./workflow-attribution";
 import type { CustomEmoji } from "./emoji";
@@ -572,6 +573,7 @@ export function foldMessages(
             ),
           ),
         ]),
+        ...(channelMention(event) ? { channelMention: "people" as const } : {}),
         mentions: freezeArray([
           ...new Set(
             event.tags.flatMap(([name, value]) =>

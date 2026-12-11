@@ -1667,3 +1667,42 @@ describe("link preview dismissal edits", () => {
     expect(row?.edited).toBeUndefined();
   });
 });
+
+it.each(mentionConformance.channelWide)(
+  "channel-wide reader: $name",
+  ({ kind, tags, expected }) => {
+    const event = signed(alice, {
+      kind,
+      tags,
+      content: "@everyone",
+      created_at: 10,
+    });
+    const [row] = foldMessages(channel, relay.pubkey, [event]);
+    expect(row?.channelMention ?? null).toBe(expected);
+  },
+);
+
+it("edits preserve original channel addressing and cannot add it", () => {
+  for (const addressed of [true, false]) {
+    const original = message(
+      alice,
+      channel,
+      addressed ? "@everyone original" : "original",
+      10,
+      addressed ? [["mention-all", "people"]] : [],
+    );
+    const edit = signed(alice, {
+      kind: 40003,
+      created_at: 11,
+      content: "@everyone changed",
+      tags: [
+        ["h", channel],
+        ["e", original.id],
+        ["mention-all", "people"],
+      ],
+    });
+    const [row] = foldMessages(channel, relay.pubkey, [original, edit]);
+    expect(row?.channelMention).toBe(addressed ? "people" : undefined);
+    expect(row?.edited).toBe(true);
+  }
+});

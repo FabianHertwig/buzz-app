@@ -1,3 +1,4 @@
+import { ChannelMention } from "./ChannelMention";
 import { useChannelIdentityNames } from "../identity-names/react";
 import {
   createContext,
@@ -104,6 +105,7 @@ type InlinePart = {
   text: string;
   target?: string | undefined;
   literal?: boolean;
+  channelMention?: boolean;
 };
 export type ProtectedContent = {
   content: string;
@@ -121,6 +123,7 @@ export function protectInlineContent(
     | "attachmentSeams"
     | "mentions"
     | "mentionReferences"
+    | "channelMention"
     | "mentionLabels"
     | "emoji"
   >,
@@ -208,6 +211,18 @@ export function protectInlineContent(
             }),
           );
           const replacements = [
+            ...(!urlPart && row.channelMention === "people" && !row.edited
+              ? [
+                  ...part.matchAll(
+                    /(?<![\p{L}\p{N}_@\\])@everyone(?![\p{L}\p{N}_])/gu,
+                  ),
+                ].map((match) => ({
+                  start: match.index,
+                  end: match.index + match[0].length,
+                  literal: undefined,
+                  channelMention: true,
+                }))
+              : []),
             ...(urlPart
               ? []
               : Array.from(emojiMatches(part, row.emoji ?? []), (match) => ({
@@ -249,9 +264,11 @@ export function protectInlineContent(
               "spoiler" in match
                 ? `<${prefix}spoiler${placeholder.end}>`
                 : token(
-                    match.literal
-                      ? { text: match.literal, literal: true }
-                      : { text: part.slice(match.start, match.end) },
+                    "channelMention" in match
+                      ? { text: "@everyone", channelMention: true }
+                      : match.literal
+                        ? { text: match.literal, literal: true }
+                        : { text: part.slice(match.start, match.end) },
                   );
             end = match.end;
           }
@@ -288,6 +305,7 @@ function inlineProtectionKey(
   const emoji = row.emoji?.map(({ shortcode, url }) => [shortcode, url]);
   return JSON.stringify([
     row.edited === true,
+    row.channelMention,
     row.mentionLabels,
     row.attachmentSeams,
     mentions,
@@ -479,7 +497,7 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
         )) {
           plain += child.value.slice(end, match.index);
           const part = protectedContent.parts[Number(match[1])];
-          if (part?.target || part?.literal) {
+          if (part?.target || part?.literal || part?.channelMention) {
             if (plain) parts.push({ text: plain });
             parts.push(part);
             plain = "";
@@ -497,6 +515,9 @@ function remarkInlineContent(protectedContent: ProtectedContent) {
             hProperties: {
               "data-inline-text": part.text,
               ...(part.literal ? { "data-literal-text": "true" } : {}),
+              ...(part.channelMention
+                ? { "data-channel-mention": "true" }
+                : {}),
               ...(part.target ? { "data-profile-target": part.target } : {}),
             },
           },
@@ -848,6 +869,16 @@ const PreparedMessageMarkdown = memo(function PreparedMessageMarkdown({
           "data-profile-target"?: unknown;
           "data-literal-text"?: unknown;
         };
+        if (
+          (props as Record<string, unknown>)["data-channel-mention"] === "true"
+        )
+          return (
+            <ChannelMention
+              session={session}
+              channelId={row.channelId}
+              messageId={row.id}
+            />
+          );
         const profile = renderProfile(text, target, true);
         if (profile) return profile;
         return typeof text === "string" ? (

@@ -1134,7 +1134,7 @@ export function createRelaySession(
           if (closed || epoch !== accessEpoch) return;
           reads.accept(visible);
           threadFollows.accept(visible);
-          unread.accept(visible);
+          unread.accept(visible, provenance?.phase === "live");
           // The outbox matches exact local IDs. An own workflow-deletion echo
           // can acknowledge delivery without entering retained views or watches.
           writes?.observe([...visible, ...events.filter(ownWorkflowDeletion)]);
@@ -4829,6 +4829,14 @@ export function createRelaySession(
     },
   });
   listenForControl();
+  const refreshMentionMute = () => {
+    const preferences = sidebarPreferences.queries.snapshot();
+    if (!preferences.cached)
+      unread.setMutedChannels(preferences.data?.muted ?? []);
+  };
+  const stopMentionMute =
+    sidebarPreferences.queries.subscribe(refreshMentionMute);
+  refreshMentionMute();
   let activityRosterKey: string | undefined;
   const refreshChannelActivity = () => {
     if (closed || !transport?.channelActivity) return;
@@ -4939,6 +4947,7 @@ export function createRelaySession(
       stopActivityRoster();
       stopActivityPreferences();
       sidebarHeads.clear();
+      stopMentionMute();
       sidebarPreferences.dispose();
       // Before requests.dispose(): lifecycle rereads retired shared reads
       // until its own controllers abort.

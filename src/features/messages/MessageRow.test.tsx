@@ -7631,3 +7631,31 @@ it("keeps focus on a selected message row when its menu closes with Escape", asy
     cleanup();
   }
 });
+
+it("an everyone forwarding caption never binds the copied body as a new alert", () => {
+  const note = "@everyone update";
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Original Author",
+    createdAt: 1,
+    content: "@everyone original",
+  };
+  const view = renderMessage({
+    row: {
+      ...row,
+      content: note,
+      channelMention: "people",
+      forward: { note, snapshot },
+    },
+  });
+  try {
+    expect(
+      view.getAllByTitle("Alerted the people in this channel"),
+    ).toHaveLength(1);
+    expect(view.container).toHaveTextContent("@everyone original");
+  } finally {
+    view.unmount();
+  }
+});

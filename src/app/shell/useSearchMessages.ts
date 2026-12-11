@@ -1,3 +1,4 @@
+import { channelMention } from "../../features/relay/channel-mention";
 import { plainText } from "../../features/markdown/plain-text";
 import { workflowOwner } from "../../features/relay/workflow-attribution";
 import {
@@ -113,13 +114,15 @@ export function eventMentions(event: IndexedEvent): PreviewMentions {
   const mentionReferences = keys(
     (tag) => tag.length === 2 && tag[0] === "mention",
   );
-  if (!mentions.length && !mentionReferences.length)
+  const audience = channelMention(event);
+  if (!mentions.length && !mentionReferences.length && !audience)
     return { content: eventText(event), mentions };
   const { content, seams } = eventBody(event);
   return {
     content,
     mentions,
     mentionReferences,
+    ...(audience ? { channelMention: audience } : {}),
     ...(seams.length ? { attachmentSeams: seams } : {}),
   };
 }
