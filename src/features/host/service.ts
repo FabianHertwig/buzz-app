@@ -1658,8 +1658,14 @@ function mcpError(id: unknown, error: unknown) {
 
 /** `host`'s file writes, for a bundled plugin: the host refuses them to any
  * other. */
+/** The writes a non-desktop host such as buzz-agent-host gives its bundled
+ * plugins, by host. */
+const otherFileWrites = new WeakMap<Host, HostFileWrites>();
+export function provideBundledFileWrites(host: Host, writes: HostFileWrites) {
+  otherFileWrites.set(host, writes);
+}
 export function bundledFileWrites(host: Host): HostFileWrites | undefined {
-  if (!(host instanceof HostService)) return undefined;
+  if (!(host instanceof HostService)) return otherFileWrites.get(host);
   return {
     writeFile: host.writeFile.bind(host),
     copyFile: host.copyFile.bind(host),

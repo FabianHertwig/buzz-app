@@ -9,7 +9,7 @@ import { type ComponentType, createElement } from "react";
 import { pubkeyOf } from "../../features/agents/membership";
 import { ownerReads, readyAgentReads } from "../../features/agents/reads";
 import { withProviderWords } from "../../features/agents/failure-words";
-import { PROTECTED_NEEDS, refusedByBuzz } from "./auth";
+import { ClaudeAuth, PROTECTED_NEEDS, refusedByBuzz } from "./auth";
 import { type ClaudeTurnRecovery, formatClaudeTurnError } from "./turn-errors";
 import type { PluginModule } from "../../plugins/api";
 import { ClaudeLogoIcon } from "../../shared/design-system/icons";
@@ -92,8 +92,13 @@ export const inject = [
   "settingsCards",
 ];
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start `claude`; no unusable type elsewhere.
-  if (!isTauri() || !/Mac|Linux|Win/i.test(navigator.platform)) return;
+  // Only the desktop app and buzz-agent-host can start `claude`; no
+  // unusable type elsewhere.
+  if (
+    !(isTauri() && /Mac|Linux|Win/i.test(navigator.platform)) &&
+    !ctx.host.headless
+  )
+    return;
   const { agents, host } = ctx;
   const typeKey = `${ctx.pluginOwner?.id ?? "buzz.claude-code"}/${TYPE_ID}`;
   const files = host.readFile?.bind(host);
@@ -110,7 +115,22 @@ export const apply: PluginModule["apply"] = (ctx) => {
   // and Usage.
   const native = calls && claudeNative(calls);
   const spawn = host.spawn && calls && withClaude(host.spawn.bind(host), calls);
-  const setup = new ClaudeSetup(spawn, (input) => host.request(input), native);
+  const setup = new ClaudeSetup(
+    spawn,
+    (input) => host.request(input),
+    native,
+    // buzz-agent-host's key is the operator's `ANTHROPIC_API_KEY`, which its
+    // host gives each `claude` that asks for the saved key.
+    host.headless && calls
+      ? new ClaudeAuth(spawn, native, {
+          status: () => calls.envPresent("claude", "ANTHROPIC_API_KEY"),
+          save: () =>
+            Promise.reject(new Error("Set ANTHROPIC_API_KEY on the host")),
+          clear: () =>
+            Promise.reject(new Error("Unset ANTHROPIC_API_KEY on the host")),
+        })
+      : undefined,
+  );
   // Older replacement auth implementations need not provide key management.
   const { Settings } = setup.auth as {
     Settings?: ComponentType<{

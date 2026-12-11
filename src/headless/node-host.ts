@@ -4,12 +4,28 @@
 // environment, so there is no managed copy or login flow.
 import { type ChildProcess, spawn as start } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { mkdir, readFile, realpath, stat } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  readlink,
+  realpath,
+  rename,
+  rm,
+  stat,
+  symlink,
+  utimes,
+  writeFile,
+} from "node:fs/promises";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
-import { isAbsolute, resolve } from "node:path";
+import { arch, platform } from "node:process";
+import { isAbsolute, join, resolve } from "node:path";
 import type {
   Host,
+  HostFileWrites,
+  HostManaged,
   HostMcpServer,
   HostProcess,
   HostProcessOptions,
@@ -19,7 +35,11 @@ import type {
 /** What each manifest process id starts here. */
 const PROGRAMS: Readonly<Record<string, readonly string[]>> = {
   goose: [process.env.GOOSE_BIN ?? "goose", "acp"],
+  codex: [process.env.CODEX_BIN ?? "codex"],
+  claude: [process.env.CLAUDE_BIN ?? "claude"],
 };
+/** The one install on PATH, as the version every managed process reports. */
+const INSTALLED = "installed";
 const MAX_BODY = 16 * 1024 * 1024;
 
 const expand = (path: string, cwd?: string): string =>
@@ -58,12 +78,23 @@ export function spawn(id: string, options: HostProcessOptions = {}) {
   const env: Record<string, string | undefined> = { ...process.env };
   for (const [name, value] of Object.entries(options.env ?? {}))
     env[name] = value ?? undefined;
+  // The operator's key is the saved one here, so it is set after `env`.
+  if (options.secrets?.includes("anthropic-api-key"))
+    env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
   const [command = "", ...args] = program;
   const child = start(command, [...args, ...(options.args ?? [])], {
     cwd: options.cwd && expand(options.cwd),
     env,
-    stdio: ["pipe", "pipe", "inherit"],
+    stdio: ["pipe", "pipe", "pipe"],
   });
+  child.stdout
+    ?.setEncoding("utf8")
+    .on("data", (data: string) => options.onStdout?.(data));
+  child.stderr
+    ?.setEncoding("utf8")
+    .on("data", (data: string) =>
+      options.onStderr ? options.onStderr(data) : process.stderr.write(data),
+    );
   return Promise.resolve(processOf(child));
 }
 
@@ -110,7 +141,93 @@ export function serveMcp(handler: McpHandler): Promise<HostMcpServer> {
   });
 }
 
-export const nodeHost: Host = {
+/** One lock per name, for this process only. */
+function locks() {
+  const held = new Map<string, Promise<void>>();
+  return async (name: string) => {
+    while (held.has(name)) await held.get(name);
+    let release = () => {};
+    held.set(name, new Promise<void>((done) => (release = done)));
+    return async () => {
+      held.delete(name);
+      release();
+    };
+  };
+}
+
+/** Managed processes as the one install on PATH: nothing to download,
+ * switch or prune. */
+function managed(): HostManaged {
+  const lock = locks();
+  return {
+    install: () => Promise.resolve("already-installed"),
+    current: () => Promise.resolve(INSTALLED),
+    use: () =>
+      Promise.resolve({ previous: INSTALLED, pruned: [], skipped: [] }),
+    lock: (processId, name) => lock(`${processId}/${name}`),
+  };
+}
+
+const missing = (error: unknown) =>
+  (error as NodeJS.ErrnoException).code === "ENOENT"
+    ? new Error(`No such file: ${(error as NodeJS.ErrnoException).path}`)
+    : error;
+
+/** The file writes bundled harnesses get, kept off `Host`. */
+export const nodeFileWrites: HostFileWrites = {
+  async writeFile(path, bytes) {
+    const temp = `${path}.${randomBytes(6).toString("hex")}.tmp`;
+    await writeFile(temp, bytes, { mode: 0o600 });
+    await rename(temp, path);
+  },
+  async copyFile(from, to, options = {}) {
+    const source = options.followFrom ? await realpath(from) : from;
+    const before = await stat(to).catch(() => undefined);
+    if (options.noClobber && before) return false;
+    if (
+      options.unchanged &&
+      (before?.size !== options.unchanged.size ||
+        before.mtimeMs !== options.unchanged.mtimeMs)
+    )
+      return false;
+    if (options.replaceLink) await rm(to, { force: true });
+    let bytes = await readFile(source);
+    if (options.ensureTrailingNewline && bytes.length && bytes.at(-1) !== 10)
+      bytes = Buffer.concat([bytes, Buffer.from("\n")]);
+    await nodeFileWrites.writeFile(to, bytes);
+    if (options.keepMtime) {
+      const { atime, mtime } = await stat(source);
+      await utimes(to, atime, mtime);
+    }
+    return true;
+  },
+  removeFile: (path) => rm(path, { force: true }),
+  deletePrivate: (path) => rm(path, { recursive: true, force: true }),
+  async link(target, path) {
+    await symlink(target, path).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    });
+  },
+};
+
+/** Files under `dir`, at any depth, whose names end in `suffix`. */
+async function listFiles(
+  dir: string,
+  { suffix }: Readonly<{ suffix: string }>,
+) {
+  const entries = await readdir(dir, { recursive: true, withFileTypes: true });
+  return Promise.all(
+    entries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(suffix))
+      .map(async (entry) => {
+        const path = join(entry.parentPath, entry.name);
+        return { path, mtimeMs: (await stat(path)).mtimeMs };
+      }),
+  );
+}
+
+/** The `Host` of a buzz-agent-host whose private folders are under `root`. */
+export const nodeHost = (root: string): Host => ({
   headless: true,
   runCommand: () => Promise.resolve(null),
   async request({ url, method, headers, body, timeoutMs = 30_000 }) {
@@ -130,7 +247,11 @@ export const nodeHost: Host = {
   spawn,
   serveMcp,
   readFile: async (path, options) =>
-    new Uint8Array(await readFile(expand(path, options?.cwd))),
+    new Uint8Array(
+      await readFile(expand(path, options?.cwd)).catch((error) => {
+        throw missing(error);
+      }),
+    ),
   async resolveDirectory(path, options) {
     const full = expand(path);
     if (!isAbsolute(full)) throw new Error("Not an absolute path");
@@ -151,4 +272,51 @@ export const nodeHost: Host = {
         "all_proxy",
       ].some((name) => process.env[name]),
     }),
-};
+  managed: managed(),
+  platform: () =>
+    Promise.resolve({
+      os:
+        platform === "darwin"
+          ? "macos"
+          : platform === "win32"
+            ? "windows"
+            : platform,
+      arch: arch === "arm64" ? "aarch64" : arch === "x64" ? "x86_64" : arch,
+    }),
+  envFolder: (_processId, name) => {
+    const value = process.env[name];
+    return Promise.resolve(value && isAbsolute(value) ? value : null);
+  },
+  envPresent: (_processId, name) => Promise.resolve(!!process.env[name]),
+  async privateFolder(name) {
+    const path = join(root, "private", name);
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    return path;
+  },
+  async stat(path) {
+    const found = await stat(expand(path)).catch((error) => {
+      throw missing(error);
+    });
+    if (!found.isFile()) throw new Error(`${path} is not a file`);
+    const { size, mtimeMs, ctimeMs, dev, ino } = found;
+    return { size, mtimeMs, ctimeMs, fileId: `${dev}:${ino}` };
+  },
+  async readFilePage(path, start, end) {
+    const file = await open(expand(path)).catch((error) => {
+      throw missing(error);
+    });
+    try {
+      const bytes = new Uint8Array(Math.max(0, end - start));
+      const { bytesRead } = await file.read(bytes, 0, bytes.length, start);
+      return {
+        bytes: bytes.subarray(0, bytesRead),
+        size: (await file.stat()).size,
+      };
+    } finally {
+      await file.close();
+    }
+  },
+  listFiles: (dir, options) => listFiles(expand(dir), options),
+  listEntries: (dir) => readdir(expand(dir)),
+  readLink: (path) => readlink(expand(path)).catch(() => null),
+});

@@ -82,15 +82,14 @@ async function ownConnection(spawn: Spawn): Promise<Connection | undefined> {
 
 /** The native store never returns saved credentials to setup or Settings.
  * Native code injects the key into the Claude processes that request it. */
-const nativeStore = ():
-  | Readonly<{
-      /** Whether a key is saved. */
-      status(): Promise<boolean>;
-      /** Saves the key without echoing it. */
-      save(key: string): Promise<void>;
-      clear(): Promise<void>;
-    }>
-  | undefined =>
+export type KeyStore = Readonly<{
+  /** Whether a key is saved. */
+  status(): Promise<boolean>;
+  /** Saves the key without echoing it. */
+  save(key: string): Promise<void>;
+  clear(): Promise<void>;
+}>;
+const nativeStore = (): KeyStore | undefined =>
   isTauri()
     ? {
         status: async () => (await invoke("claude_api_key_status")) === true,
@@ -134,8 +133,10 @@ export class ClaudeAuth {
   constructor(
     private readonly spawn: Spawn | undefined,
     private readonly native?: Pick<ClaudeNative, "reviewHome">,
+    /** Where the key is kept; native code by default. */
+    store: KeyStore | undefined = nativeStore(),
   ) {
-    this.store = spawn ? nativeStore() : undefined;
+    this.store = spawn ? store : undefined;
   }
 
   /** Optional management UI for this build's authentication method. */

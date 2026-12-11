@@ -3,8 +3,11 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { nip19 } from "nostr-tools";
 import { hexToBytes } from "nostr-tools/utils";
+import * as claudeCode from "../bundled/claude-code";
+import * as codex from "../bundled/codex";
 import * as goose from "../bundled/goose";
 import { AgentsService } from "../features/agents/service";
+import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
 import { connectAgent } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
@@ -12,7 +15,7 @@ import { AgentStore } from "./agent-store";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
-import { nodeHost } from "./node-host";
+import { nodeFileWrites, nodeHost } from "./node-host";
 
 /** How often each agent checks whether its relay archived it. */
 const ARCHIVE_CHECK_MS = 60_000;
@@ -53,10 +56,16 @@ export async function run(root: string) {
       },
     });
   globalThis.localStorage ??= fileStorage(join(root, "local-storage.json"));
-  ctx.provide("host", nodeHost);
-  // No review worker or settings page here.
-  ctx.provide("agentProtection", { registerModels: () => () => {} });
-  ctx.provide("settingsCards", { has: () => false });
+  const host = nodeHost(root);
+  provideBundledFileWrites(host, nodeFileWrites);
+  ctx.provide("host", host);
+  // No settings page or navigation here; the agents service brings its own
+  // agent protection.
+  ctx.provide("settingsCards", {
+    has: () => false,
+    register: () => () => {},
+  });
+  ctx.provide("navigation", { open: () => {}, dismiss: () => {} });
   const native = headlessNative(() => agents, root);
   const service = new AgentsService(
     ctx,
@@ -71,9 +80,17 @@ export async function run(root: string) {
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
   );
   await service.refresh();
-  ctx
-    .extend({ pluginOwner: bundledOwner({ id: "buzz.goose" }) } as never)
-    .plugin({ name: "buzz.goose", inject: goose.inject, apply: goose.apply });
+  for (const [id, harness] of [
+    ["buzz.goose", goose],
+    ["buzz.codex", codex],
+    ["buzz.claude-code", claudeCode],
+  ] as const)
+    ctx
+      .extend({ pluginOwner: bundledOwner({ id }) } as never)
+      .plugin({ name: id, inject: harness.inject, apply: harness.apply });
+  await new Promise((done) => setTimeout(done));
+  const loaded = service.types().map((type) => type.key);
+  console.log(`Harnesses: ${loaded.join(", ") || "none"}`);
   const stops = await Promise.all(
     agents.map(async (agent) => {
       const secret = agent.key.startsWith("nsec1")

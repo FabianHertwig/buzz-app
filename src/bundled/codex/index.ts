@@ -35,8 +35,9 @@ const unavailable = <T>(read: Promise<T> | undefined) =>
   read ?? Promise.reject(new Error("Codex transcripts are desktop only"));
 
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start `codex`; no unusable type elsewhere.
-  if (!isTauri()) return;
+  // Only the desktop app and buzz-agent-host can start `codex`; no unusable
+  // type elsewhere.
+  if (!isTauri() && !ctx.host.headless) return;
   const launcher = codexLauncher(ctx.host);
   const spawn = launcher?.spawn;
   const readFile = ctx.host.readFile?.bind(ctx.host);
