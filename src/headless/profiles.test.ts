@@ -52,13 +52,31 @@ it("test_every_profile_accepted_keeps_the_batch", async () => {
 it("test_one_refused_profile_removes_the_whole_batch", async () => {
   const agents = await store();
   const paired = batch();
+  const fetcher = relay(paired.agents[1]?.pubkey);
   await expect(
-    acceptBatch(
-      paired,
-      agents,
-      "https://relay.test",
-      relay(paired.agents[1]?.pubkey),
-    ),
+    acceptBatch(paired, agents, "https://relay.test", fetcher),
   ).rejects.toThrow("refused Two's profile: blocked");
   expect(await agents.list()).toEqual([]);
+  const sent = fetcher.mock.calls.map(
+    ([, init]) =>
+      JSON.parse(String((init as RequestInit).body)) as {
+        id: string;
+        pubkey: string;
+        kind: number;
+        content: string;
+        created_at: number;
+        tags: string[][];
+      },
+  );
+  for (const agent of [paired.agents[0], paired.agents[2]]) {
+    const mine = sent.filter((event) => event.pubkey === agent?.pubkey);
+    const [profile, empty, deletion] = mine;
+    expect(mine.map((event) => event.kind)).toEqual([0, 0, 5]);
+    expect(empty?.content).toBe("{}");
+    expect(empty?.created_at).toBe((profile?.created_at ?? 0) + 1);
+    expect(deletion?.tags).toContainEqual(["e", empty?.id]);
+  }
+  expect(
+    sent.filter((event) => event.pubkey === paired.agents[1]?.pubkey),
+  ).toHaveLength(1);
 });
