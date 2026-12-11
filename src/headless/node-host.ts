@@ -146,25 +146,33 @@ const message = (line: string): Record<string, unknown> | undefined => {
  * `turn/completed`, a Claude Code `user` message until its `result`. */
 export class Turns {
   private readonly prompts = new Set<unknown>();
-  private codex = 0;
-  private claude = 0;
+  /** Codex `turn/start` requests not yet answered. */
+  private readonly starts = new Set<unknown>();
+  private codex = false;
+  /** Claude folds steering into the open turn, which one `result` ends. */
+  private claude = false;
   get open() {
-    return this.prompts.size + this.codex + this.claude > 0;
+    return this.prompts.size > 0 || this.codex || this.claude;
   }
   sent(line: string) {
     const sent = message(line);
     if (sent?.method === "session/prompt" && sent.id !== undefined)
       this.prompts.add(sent.id);
-    else if (sent?.method === "turn/start") this.codex++;
-    else if (sent?.type === "user") this.claude++;
+    else if (sent?.method === "turn/start") {
+      this.codex = true;
+      this.starts.add(sent.id);
+    } else if (sent?.type === "user") this.claude = true;
   }
   heard(line: string) {
     const heard = message(line);
-    if (heard?.method === "turn/completed")
-      this.codex = Math.max(0, this.codex - 1);
-    else if (heard?.type === "result")
-      this.claude = Math.max(0, this.claude - 1);
-    else if (heard && heard.method === undefined) this.prompts.delete(heard.id);
+    if (heard?.method === "turn/completed") this.codex = false;
+    else if (heard?.type === "result") this.claude = false;
+    else if (heard && heard.method === undefined) {
+      this.prompts.delete(heard.id);
+      // A refused `turn/start` never opens its turn.
+      if (this.starts.delete(heard.id) && heard.error !== undefined)
+        this.codex = false;
+    }
   }
 }
 

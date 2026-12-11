@@ -153,3 +153,14 @@ it("test_crashes_of_a_working_tool_trip_the_breaker_but_probes_do_not", async ()
   const probed = await startTool("probe", fail, process.env, {}, LIMITS);
   await probed.kill();
 });
+
+it("test_a_steered_claude_turn_or_a_refused_codex_start_closes", async () => {
+  const { Turns } = await import("./node-host");
+  const turns = new Turns();
+  turns.sent('{"type":"user"}');
+  turns.sent('{"type":"user"}');
+  turns.heard('{"type":"result"}');
+  turns.sent('{"id":7,"method":"turn/start"}');
+  turns.heard('{"id":7,"error":{"message":"busy"}}');
+  expect(turns.open).toBe(false);
+});

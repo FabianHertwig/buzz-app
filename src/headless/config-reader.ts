@@ -109,7 +109,7 @@ export function readConfig(input: ConfigReaderInput) {
       .catch(warn("The agent's config channel"));
     // A failed lookup keeps what is bound; only an answer changes it.
     if (channel === null || signal.aborted) return;
-    if (own && own !== channel?.id) sync.unbind(own);
+    if (own && (own !== channel?.id || channel?.archived)) sync.unbind(own);
     own = undefined;
     if (!channel) return setBinding({});
     if (channel.archived) {
