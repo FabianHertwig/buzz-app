@@ -1,5 +1,7 @@
 import { createInterface } from "node:readline/promises";
+import { communityDestination } from "../features/communities/destination";
 import { AgentStore } from "./agent-store";
+import { acceptBatch } from "./profiles";
 import { pairAsTarget, parsePairingLink } from "./nip-ab";
 import { readPairingPayload } from "./pairing-payload";
 
@@ -20,6 +22,10 @@ const root = process.env.BUZZ_AGENT_HOST_DATA ?? "/data";
 async function pair(link: string | undefined) {
   if (!link) throw new Error(USAGE);
   const parsed = parsePairingLink(link);
+  // The payload names no community: the agents join this one.
+  const relay = process.env.BUZZ_RELAY_URL;
+  if (!relay) throw new Error("Set BUZZ_RELAY_URL to the community's relay");
+  const origin = communityDestination(relay).url;
   const store = new AgentStore(root);
   // Before the code, so a busy host fails fast.
   const release = await store.lock();
@@ -38,7 +44,7 @@ async function pair(link: string | undefined) {
       },
       async receive(message) {
         try {
-          await store.save(await readPairingPayload(message));
+          await acceptBatch(await readPairingPayload(message), store, origin);
           return true;
         } catch (error) {
           console.error(`Not added: ${(error as Error).message}`);
