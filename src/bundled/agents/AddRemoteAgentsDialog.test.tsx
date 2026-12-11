@@ -84,3 +84,35 @@ it("lists the agents only once the server confirms them", async () => {
   );
   expect(await screen.findByText(/Added Scout\./)).toBeTruthy();
 });
+
+it("offers pairing again with the same rows once the code expires", async () => {
+  open(native({ phase: "expired" }));
+  fireEvent.change(screen.getByLabelText("Agent 1 name"), {
+    target: { value: "Scout" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair server" }));
+  expect(await screen.findByText(/The pairing code expired/)).toBeTruthy();
+  expect(screen.getByLabelText("Agent 1 name")).toHaveProperty(
+    "value",
+    "Scout",
+  );
+  expect(screen.getByRole("button", { name: "Pair server" })).toHaveProperty(
+    "disabled",
+    false,
+  );
+});
+
+it("retries a failed listing over the agents the server holds", async () => {
+  const addRemoteAgents = vi
+    .fn(async () => {})
+    .mockRejectedValueOnce(new Error("relay down"));
+  open(native({ phase: "added", agents: added }), addRemoteAgents);
+  fireEvent.change(screen.getByLabelText("Agent 1 name"), {
+    target: { value: "Scout" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair server" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByText(/Added Scout\./)).toBeTruthy();
+  expect(addRemoteAgents).toHaveBeenCalledTimes(2);
+  expect(addRemoteAgents).toHaveBeenLastCalledWith(added);
+});

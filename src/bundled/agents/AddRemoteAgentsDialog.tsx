@@ -1,6 +1,13 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import type { Agents } from "../../features/agents/types";
 import {
+  type AddedAgent,
   type AgentRow,
   createPairingClient,
   nativePairing,
@@ -39,24 +46,38 @@ export function AddRemoteAgentsDialog({
   const [open, setOpen] = useState(true);
   const [rows, setRows] = useState<AgentRow[]>(() => [newRow()]);
   const [error, setError] = useState<string>();
-  const [listed, setListed] = useState(false);
+  const [listing, setListing] = useState<"running" | "done" | "failed">();
   const [copied, setCopied] = useState<boolean>();
   useEffect(() => () => void pairing.cancel(true), [pairing]);
-  // Listing and config channels follow only a confirmed `complete`.
-  useEffect(() => {
-    if (state.phase !== "added") return;
-    agents.addRemoteAgents(state.agents).then(
-      () => setListed(true),
-      (cause) => setError(String(cause)),
+  // The server already holds these agents, so a failed listing is retried
+  // over the same pubkeys rather than paired again.
+  const list = (added: readonly AddedAgent[]) => {
+    setError(undefined);
+    setListing("running");
+    agents.addRemoteAgents(added).then(
+      () => setListing("done"),
+      (cause) => {
+        setError(cause instanceof Error ? cause.message : String(cause));
+        setListing("failed");
+      },
     );
-  }, [state, agents]);
+  };
+  // Listing and config channels follow only a confirmed `complete`, once.
+  const listed = useRef<readonly AddedAgent[]>(undefined);
+  useEffect(() => {
+    if (state.phase !== "added" || listed.current === state.agents) return;
+    listed.current = state.agents;
+    list(state.agents);
+  });
 
   const names = rows.map((row) => row.name.trim());
   const ready =
     names.every(
       (name) => name && new TextEncoder().encode(name).length <= 64,
     ) && new Set(names).size === names.length;
-  const editing = ["idle", "cancelled", "error"].includes(state.phase);
+  const editing = ["idle", "cancelled", "error", "expired"].includes(
+    state.phase,
+  );
   const update = (index: number, row: Partial<AgentRow>) =>
     setRows(rows.map((old, at) => (at === index ? { ...old, ...row } : old)));
 
@@ -84,7 +105,7 @@ export function AddRemoteAgentsDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => !next && setOpen(false)}
+      onOpenChange={(next) => !next && listing !== "running" && setOpen(false)}
       onOpenChangeComplete={(next) => !next && onClose()}
       title="Add remote agents"
       description="Create agents that run on your own server with buzz-agent-host. Their keys go to the server over an encrypted pairing and aren’t kept here."
@@ -93,13 +114,30 @@ export function AddRemoteAgentsDialog({
           <Button variant="prominent" disabled={!ready} onClick={start}>
             Pair server
           </Button>
+        ) : state.phase === "added" ? (
+          listing === "failed" ? (
+            <Button variant="prominent" onClick={() => list(state.agents)}>
+              Retry
+            </Button>
+          ) : (
+            <Button
+              disabled={listing === "running"}
+              onClick={() => setOpen(false)}
+            >
+              Done
+            </Button>
+          )
         ) : (
-          <Button onClick={() => setOpen(false)}>
-            {state.phase === "added" ? "Done" : "Cancel"}
-          </Button>
+          <Button onClick={() => setOpen(false)}>Cancel</Button>
         )
       }
     >
+      {state.phase === "expired" && (
+        <p role="status" className="m-0 text-body-sm">
+          The pairing code expired before your server joined. Pair again to send
+          these agents.
+        </p>
+      )}
       {editing && (
         <div className="flex flex-col gap-3">
           {rows.map((row, index) => (
@@ -182,6 +220,11 @@ export function AddRemoteAgentsDialog({
           Sending your agents to the server…
         </p>
       )}
+      {state.phase === "cancelling" && (
+        <p role="status" className="text-body-sm text-muted">
+          Cancelling…
+        </p>
+      )}
       {state.phase === "uncertain" && (
         <p role="status" className="text-body-sm">
           The agents were sent, but the server didn’t confirm. Run{" "}
@@ -191,9 +234,11 @@ export function AddRemoteAgentsDialog({
       )}
       {state.phase === "added" && (
         <p role="status" className="text-body-sm">
-          {listed
+          {listing === "done"
             ? `Added ${state.agents.map((agent) => agent.name).join(", ")}. Restart buzz-agent-host run on your server to bring them online.`
-            : "Adding your agents…"}
+            : listing === "failed"
+              ? "Your server has these agents, but they couldn’t be added to Buzz."
+              : "Adding your agents…"}
         </p>
       )}
       {(error || state.phase === "error") && (

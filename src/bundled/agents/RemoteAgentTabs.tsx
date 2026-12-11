@@ -1,5 +1,6 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { AgentConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
+import type { ConfigBase } from "../../features/agents/community-config";
 import type {
   Agent,
   Agents,
@@ -63,23 +64,41 @@ const fieldOf = (agent: Agent, name: string) => {
   return typeof value === "string" ? value : "";
 };
 
-/** Saves `config` as the next revision of the heads the tab opened. */
-function useSave(agents: Pick<Agents, "save">, agent: Agent) {
-  const [base] = useState(agent.configBase);
+/** A form over the agent's synced config: while clean it shows the config
+ * as it arrives; the first edit pins the heads it was made over, and Save
+ * revises those, so a stale edit conflicts instead of overwriting. */
+function useDraft<T>(agents: Pick<Agents, "save">, agent: Agent, synced: T) {
+  const [draft, setDraft] = useState<{
+    value: T;
+    base: ConfigBase | undefined;
+  }>();
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
+  const edit = (value: T) =>
+    setDraft({ value, base: draft ? draft.base : agent.configBase });
   const save = async (config: object) => {
+    const base = draft?.base;
     setSaving(true);
     setError("");
     try {
       await agents.save(agent.key, { config, ...(base && { base }) });
+      setDraft(undefined);
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       setSaving(false);
     }
   };
-  return { save, saving, error };
+  return {
+    value: draft ? draft.value : synced,
+    dirty: !!draft,
+    // Nothing to revise until its config has arrived here.
+    locked: !!agent.configProblem,
+    edit,
+    save,
+    saving,
+    error,
+  };
 }
 
 function Instructions({
@@ -89,26 +108,29 @@ function Instructions({
   agents: Pick<Agents, "save">;
   agent: Agent;
 }) {
-  const [text, setText] = useState(() => fieldOf(agent, "instructions"));
-  const { save, saving, error } = useSave(agents, agent);
+  const form = useDraft(agents, agent, fieldOf(agent, "instructions"));
   return (
     <form
       className="flex flex-col gap-3"
       onSubmit={(event) => {
         event.preventDefault();
-        void save({ ...(agent.config as object), instructions: text });
+        void form.save({
+          ...(agent.config as object),
+          instructions: form.value,
+        });
       }}
     >
       <Textarea
         aria-label="Instructions"
-        value={text}
+        value={form.value}
         rows={10}
-        onChange={(event) => setText(event.target.value)}
+        disabled={form.locked}
+        onChange={(event) => form.edit(event.target.value)}
       />
       <SaveRow
-        saving={saving}
-        error={error}
-        disabled={text === fieldOf(agent, "instructions")}
+        saving={form.saving}
+        error={form.error}
+        disabled={form.locked || !form.dirty}
       />
     </form>
   );
@@ -123,15 +145,14 @@ function Settings({
   agent: Agent;
   schema: NonNullable<RegisteredAgentType["syncedSettings"]>["schema"];
 }) {
-  const [values, setValues] = useState(() =>
+  const form = useDraft(
+    agents,
+    agent,
     Object.fromEntries(
       Object.keys(schema).map((name) => [name, fieldOf(agent, name)]),
     ),
   );
-  const { save, saving, error } = useSave(agents, agent);
-  const changed = Object.entries(values).some(
-    ([name, value]) => value !== fieldOf(agent, name),
-  );
+  const values = form.value;
   return (
     <form
       className="flex flex-col gap-3"
@@ -144,7 +165,7 @@ function Settings({
             value || undefined,
           ]),
         );
-        void save({ ...(agent.config as object), ...set });
+        void form.save({ ...(agent.config as object), ...set });
       }}
     >
       {Object.entries(schema).map(([name, rule]) => (
@@ -154,8 +175,9 @@ function Settings({
             <Input
               aria-label={name}
               value={values[name] ?? ""}
+              disabled={form.locked}
               onChange={(event) =>
-                setValues({ ...values, [name]: event.target.value })
+                form.edit({ ...values, [name]: event.target.value })
               }
             />
           ) : (
@@ -169,14 +191,19 @@ function Settings({
                   options: rule.map((value) => ({ value, label: value })),
                 },
               ]}
+              disabled={form.locked}
               onValueChange={(value: string) =>
-                setValues({ ...values, [name]: value })
+                form.edit({ ...values, [name]: value })
               }
             />
           )}
         </div>
       ))}
-      <SaveRow saving={saving} error={error} disabled={!changed} />
+      <SaveRow
+        saving={form.saving}
+        error={form.error}
+        disabled={form.locked || !form.dirty}
+      />
     </form>
   );
 }
@@ -185,12 +212,13 @@ function Teams({
   agents,
   agent,
 }: {
-  agents: Pick<Agents, "snapshot">;
+  agents: Pick<Agents, "snapshot" | "subscribe">;
   agent: Agent;
 }) {
-  const teams = agents
-    .snapshot()
-    .teams.filter((team) => team.members.includes(agent.pubkey));
+  const snapshot = useSyncExternalStore(agents.subscribe, agents.snapshot);
+  const teams = snapshot.teams.filter((team) =>
+    team.members.includes(agent.pubkey),
+  );
   return teams.length ? (
     <ul className="m-0 flex list-none flex-col gap-1 p-0 text-body-sm">
       {teams.map((team) => (

@@ -33061,7 +33061,7 @@ it("lists agents a server took over pairing with the self-hosted tag", async () 
   );
 });
 
-it("keeps a self-hosted agent's name with its server", async () => {
+it("renames a self-hosted agent through its listing", async () => {
   const { service } = await setup({
     listed: [
       record(sibling, {
@@ -33074,9 +33074,25 @@ it("keeps a self-hosted agent's name with its server", async () => {
     ],
   });
   await vi.waitFor(() => expect(service.find(sibling)?.selfHosted).toBe(true));
-  await expect(service.save(sibling, { name: "New" })).rejects.toThrow(
-    "Its server keeps its name and picture",
+  records.publish.mockClear();
+  await service.save(sibling, { name: "New" });
+  // Its listing is its profile's source; its server mirrors it.
+  expect(records.publish).toHaveBeenCalledWith(
+    expect.anything(),
+    expect.objectContaining({
+      pubkey: sibling,
+      name: "New",
+      runtime: "buzz.goose/goose",
+      prior: expect.objectContaining({
+        tags: expect.arrayContaining([["remote", "self-hosted"]]),
+      }),
+    }),
+    expect.any(AbortSignal),
   );
+  expect(service.find(sibling)).toMatchObject({
+    name: "New",
+    selfHosted: true,
+  });
 });
 
 it("binds a self-hosted agent from its listing alone, and saves its config", async () => {

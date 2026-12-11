@@ -106,45 +106,78 @@ pub(super) async fn agents(
 fn agent_payload(
     signed: Vec<(Keys, Vec<String>, AgentRow)>,
 ) -> Result<(Zeroizing<String>, Vec<AddedAgent>), String> {
-    let mut entries = Vec::with_capacity(signed.len());
-    let mut added = Vec::with_capacity(signed.len());
-    for (keys, auth, row) in signed {
-        let pubkey = keys.public_key().to_hex();
-        let nsec = Zeroizing::new(
-            keys.secret_key()
-                .to_bech32()
-                .map_err(|_| "Couldn’t prepare the agents.")?,
-        );
-        entries.push(serde_json::json!({
-            "pubkey": pubkey, "nsec": *nsec, "auth": auth,
-            "name": row.name, "tool": row.tool,
-        }));
-        added.push(AddedAgent {
+    // Borrowed throughout, so the only copies of each key are the zeroized ones.
+    #[derive(serde::Serialize)]
+    struct Entry<'a> {
+        pubkey: &'a str,
+        nsec: &'a str,
+        auth: &'a [String],
+        name: &'a str,
+        tool: &'a str,
+    }
+    #[derive(serde::Serialize)]
+    struct Inner<'a> {
+        app: &'a str,
+        version: u8,
+        agents: Vec<Entry<'a>>,
+    }
+    #[derive(serde::Serialize)]
+    struct Message<'a> {
+        r#type: &'a str,
+        payload_type: &'a str,
+        payload: &'a str,
+    }
+    let pubkeys: Vec<String> = signed
+        .iter()
+        .map(|(keys, ..)| keys.public_key().to_hex())
+        .collect();
+    let nsecs = signed
+        .iter()
+        .map(|(keys, ..)| keys.secret_key().to_bech32().map(Zeroizing::new))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| "Couldn’t prepare the agents.")?;
+    let agents = signed
+        .iter()
+        .zip(&pubkeys)
+        .zip(&nsecs)
+        .map(|(((_, auth, row), pubkey), nsec)| Entry {
             pubkey,
-            name: row.name,
-            tool: row.tool,
-        });
-    }
-    let inner = Zeroizing::new(
-        serde_json::json!({
-            "app": "xyz.block.buzz.remote-agents", "version": 1, "agents": entries,
+            nsec,
+            auth,
+            name: &row.name,
+            tool: &row.tool,
         })
-        .to_string(),
+        .collect();
+    let inner = Zeroizing::new(
+        serde_json::to_string(&Inner {
+            app: "xyz.block.buzz.remote-agents",
+            version: 1,
+            agents,
+        })
+        .map_err(|_| "Couldn’t prepare the agents.")?,
     );
-    for entry in &mut entries {
-        if let Some(serde_json::Value::String(nsec)) = entry.get_mut("nsec") {
-            zeroize::Zeroize::zeroize(nsec);
-        }
-    }
     let message = Zeroizing::new(
-        serde_json::json!({"type": "payload", "payload_type": "custom", "payload": *inner})
-            .to_string(),
+        serde_json::to_string(&Message {
+            r#type: "payload",
+            payload_type: "custom",
+            payload: &inner,
+        })
+        .map_err(|_| "Couldn’t prepare the agents.")?,
     );
     if message.len() > MAX_AGENT_MESSAGE {
         return Err(
             "These agents’ names are too long to send together. Shorten them or add fewer.".into(),
         );
     }
+    let added = signed
+        .into_iter()
+        .zip(pubkeys)
+        .map(|((_, _, row), pubkey)| AddedAgent {
+            pubkey,
+            name: row.name,
+            tool: row.tool,
+        })
+        .collect();
     Ok((inner, added))
 }
 #[cfg(test)]

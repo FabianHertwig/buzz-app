@@ -506,9 +506,14 @@ async fn exchange_loop(
                         Decision::Confirm => {
                             // Agent keys exist only once the owner has confirmed.
                             if let Some(rows) = exchange.agents.take() {
-                                let (payload, added) = identity::agents(host, viewer.to_owned(), rows)
-                                    .await
-                                    .map_err(Failure::Rejected)?;
+                                let (payload, added) = match identity::agents(host, viewer.to_owned(), rows).await {
+                                    Ok(prepared) => prepared,
+                                    Err(message) => {
+                                        // Tell the server now, before any key is sent.
+                                        abort(exchange, socket).await;
+                                        return Err(Failure::Rejected(message));
+                                    }
+                                };
                                 exchange.payload = Some(payload);
                                 exchange.added = Some(added);
                             }

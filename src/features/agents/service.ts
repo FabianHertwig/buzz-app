@@ -4923,6 +4923,26 @@ export class AgentsService extends Service implements Agents {
     const { agents, running } = this.snapshot();
     return [...agents, ...running].find((item) => item.key === key);
   }
+  private async renameSelfHosted(identity: AgentIdentity, change: AgentChange) {
+    const origin = originOf(identity.relay);
+    const binding = this.bindingOf(identity);
+    const listing = origin && this.rowOf(origin, identity.pubkey);
+    if (!origin || !binding || !listing)
+      throw new Error("Its community isn't connected");
+    const name = change.name?.trim() || listing.name;
+    const picture =
+      change.picture === undefined
+        ? listing.picture
+        : change.picture || undefined;
+    await this.writeListing(origin, binding, {
+      pubkey: identity.pubkey,
+      name,
+      ...(picture ? { picture } : {}),
+      runtime: listing.runtime ?? identity.type,
+      selfHosted: true,
+      prior: listing.prior,
+    });
+  }
   private async saveAs(
     key: AgentKey,
     change: AgentChange,
@@ -4931,8 +4951,9 @@ export class AgentsService extends Service implements Agents {
     const identity = this.liveMember(key);
     const selfHosted = !identity && this.selfHostedIdentity(pubkeyOf(key));
     if (selfHosted) {
+      // Its listing is its profile's source: its server mirrors it.
       if (change.name !== undefined || change.picture !== undefined)
-        throw new Error("Its server keeps its name and picture");
+        await this.renameSelfHosted(selfHosted, change);
       if (change.config !== undefined)
         await this.saveSynced(
           selfHosted,
@@ -6809,12 +6830,12 @@ export class AgentsService extends Service implements Agents {
     return done ? undefined : stillArchived(identity.name);
   }
 
-  /** Lists agents a server took over pairing as self-hosted, each with its
-   * config channel. */
+  /** Lists agents a server took over pairing as self-hosted. Its server
+   * published each one's profile, with the owner's auth tag, before reporting
+   * success, so its config coordinator can make it a member of its config
+   * channel as soon as the listing names it. */
   async addRemoteAgents(added: readonly AddedAgent[]) {
     const binding = this.selectedBinding();
-    const { signal } = binding.controller;
-    const channels = attentionChannels(binding);
     for (const { pubkey, name, tool } of added) {
       await this.writeListing(binding.origin, binding, {
         pubkey,
@@ -6823,28 +6844,20 @@ export class AgentsService extends Service implements Agents {
         selfHosted: true,
         prior: { content: {}, tags: [[...SELF_HOSTED]] },
       });
-      // Its server published its profile, with the owner's auth tag, before
-      // reporting success, so it can be a member now: its config waits for it.
-      const channel = await channels?.ensure(
-        "agent-config",
-        agentSubject(pubkey),
-        `${name} config`,
-        signal,
-      );
-      if (!channel) continue;
-      const member = await channels?.addMember(channel.id, pubkey, signal);
-      if (member?.status !== "confirmed")
-        throw new Error(member?.error ?? `${name} wasn't added to its config`);
     }
   }
   /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
    * and leaves its channels, then archives its config channel. Its server
-   * stops it on seeing the archive. */
+   * stops it on seeing the archive. A failure keeps it listed, so Remove can
+   * run again. */
   private removeSelfHosted(agent: Agent) {
     return this.exclusive(agent.pubkey, async () => {
-      const binding = this.selectedBinding();
+      const origin = originOf(agent.relay);
+      const binding = this.bindingOf(agent);
+      const listing = origin && this.rowOf(origin, agent.pubkey);
+      if (!origin || !binding || !listing)
+        throw new Error("Its community isn't connected");
       const { signal } = binding.controller;
-      // A pending agent has never published its profile.
       await removeRelayAgent(
         binding.session,
         binding.viewer,
@@ -6853,20 +6866,19 @@ export class AgentsService extends Service implements Agents {
         this.consent(agent, binding),
         true,
       );
-      this.unlist(binding.origin, agent.pubkey);
+      // Unlisted first, so no attach makes it a member again meanwhile.
+      this.unlist(origin, agent.pubkey);
       this.update();
-      const channels = attentionChannels(binding);
       try {
-        const config = await channels?.find(
-          "agent-config",
-          agentSubject(agent.pubkey),
-          signal,
-        );
-        if (config && !config.archived)
-          await channels?.archive(config.id, signal);
+        await this.communityConfigs.get(origin)?.remove(agent.pubkey, signal);
       } catch (error) {
-        console.warn(`Agent ${agent.name} config was not archived`, error);
+        this.setRow(origin, agent.pubkey, listing);
+        this.update();
+        throw new Error(
+          `${agent.name} was removed, but its config wasn't archived: ${message(error).replace(/\.$/, "")}. Try again.`,
+        );
       }
+      await this.handOnHosted(agent, binding);
     });
   }
   /** Has a hosted agent's provider remove it, then takes it out of the
@@ -7724,6 +7736,7 @@ export class AgentsService extends Service implements Agents {
       prior.relay === fields.relay &&
       prior.place === fields.place &&
       prior.unfinished === fields.unfinished &&
+      prior.selfHosted === fields.selfHosted &&
       prior.protectionRevision === fields.protectionRevision &&
       prior.protection === fields.protection &&
       prior.strandedError === strandedError &&
@@ -7980,7 +7993,8 @@ export class AgentsService extends Service implements Agents {
         (identity) => originOf(identity.relay) === origin,
       ),
       ...this.listedAgents(origin).filter(
-        (agent) => agent.place === "hosted" && !agent.unfinished,
+        (agent) =>
+          (agent.place === "hosted" || agent.selfHosted) && !agent.unfinished,
       ),
     ];
   }
