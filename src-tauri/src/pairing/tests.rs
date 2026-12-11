@@ -27,6 +27,8 @@ fn entry() -> (Exchange, Keys, buzz_pairing::QrPayload, String) {
     let mut exchange = Exchange {
         session,
         payload: Some(Zeroizing::new("identity-fixture".into())),
+        agents: None,
+        added: None,
     };
     let offer = raw(
         &target,
@@ -157,6 +159,8 @@ fn legacy_phone_still_needs_explicit_desktop_confirmation() {
     let mut exchange = Exchange {
         session,
         payload: Some(Zeroizing::new("fixture".into())),
+        agents: None,
+        added: None,
     };
     assert!(matches!(
         exchange.receive(&offer).unwrap().status,
@@ -326,6 +330,8 @@ fn mismatched_legacy_code_sends_user_denied_without_exporting() {
     let mut exchange = Exchange {
         session,
         payload: Some(Zeroizing::new("fixture".into())),
+        agents: None,
+        added: None,
     };
     exchange.receive(&offer).unwrap();
     let event = exchange
@@ -386,6 +392,8 @@ async fn cancellation_notifies_a_known_peer_before_transfer_and_waits_for_teardo
         let result = exchange_until_deadline(
             ExchangeContext {
                 pairing: &owner,
+                host: &crate::identity::IdentityHost::default(),
+                viewer: "",
                 id: "live",
                 relay_url: &url::Url::parse("wss://relay.test").unwrap(),
                 pending: vec![],
@@ -448,6 +456,8 @@ async fn cancellation_after_transfer_closes_without_aborting_the_importing_phone
         let result = exchange_until_deadline(
             ExchangeContext {
                 pairing: &owner,
+                host: &crate::identity::IdentityHost::default(),
+                viewer: "",
                 id: "live",
                 relay_url: &url::Url::parse("wss://relay.test").unwrap(),
                 pending: vec![],
@@ -507,6 +517,8 @@ async fn native_deadline_expires_without_a_peer_or_an_abort() {
     let result = exchange_until_deadline(
         ExchangeContext {
             pairing: &Pairing::default(),
+            host: &crate::identity::IdentityHost::default(),
+            viewer: "",
             id: "live",
             relay_url: &url::Url::parse("wss://relay.test").unwrap(),
             pending: vec![],
@@ -602,11 +614,15 @@ async fn delayed_subscription_expires_before_sidecar_connection_cap() {
         let mut exchange = Exchange {
             session,
             payload: Some(Zeroizing::new("fixture".into())),
+            agents: None,
+            added: None,
         };
         let (_tx, mut rx) = mpsc::channel(1);
         exchange_until_deadline(
             ExchangeContext {
                 pairing: &Pairing::default(),
+                host: &crate::identity::IdentityHost::default(),
+                viewer: "",
                 id: "live",
                 relay_url: &relay_url,
                 pending,
@@ -654,11 +670,15 @@ async fn early_connection_loss_is_error_before_publication_and_uncertain_after()
         let mut exchange = Exchange {
             session,
             payload: Some(Zeroizing::new("fixture".into())),
+            agents: None,
+            added: None,
         };
         drop(server);
         let result = exchange_until_deadline(
             ExchangeContext {
                 pairing: &manager,
+                host: &crate::identity::IdentityHost::default(),
+                viewer: "",
                 id: "live",
                 relay_url: &url::Url::parse("wss://relay.test").unwrap(),
                 pending: vec![],
@@ -720,6 +740,8 @@ async fn sign_out_blocks_a_prepared_payload_and_any_later_attempt() {
         let result = exchange_loop(
             ExchangeContext {
                 pairing: &owner,
+                host: &crate::identity::IdentityHost::default(),
+                viewer: "",
                 id: "live",
                 relay_url: &url::Url::parse("wss://relay.test").unwrap(),
                 pending: vec![],
@@ -760,4 +782,99 @@ async fn sign_out_blocks_a_prepared_payload_and_any_later_attempt() {
         .admit(attempt("late", late.clone(), CancellationToken::new(), tx))
         .is_err());
     assert!(!manager.mark_payload_sent("late"));
+}
+
+#[tokio::test]
+async fn agent_keys_are_made_only_on_confirmation_and_only_public_parts_are_kept() {
+    use futures_util::{SinkExt, StreamExt};
+    let (mut exchange, target, qr, _) = entry();
+    exchange.payload = None;
+    exchange.agents = Some(vec![AgentRow {
+        name: "Scout".into(),
+        tool: "buzz.codex/codex".into(),
+    }]);
+    let host = crate::identity::IdentityHost::fixture();
+    let viewer = host.viewer().await.unwrap();
+    let (mut socket, mut server) = local_sockets().await;
+    let (tx, mut rx) = mpsc::channel(1);
+    let manager = Pairing::default();
+    *manager.0.lock().unwrap() = Some(Active {
+        id: "live".into(),
+        cancel: CancellationToken::new(),
+        finished: CancellationToken::new(),
+        confirm: tx.clone(),
+        status: Status::Transferring,
+        payload_sent: false,
+    });
+    let task = tokio::spawn(async move {
+        let mut auth = relay::Authentication::default();
+        exchange_loop(
+            ExchangeContext {
+                pairing: &manager,
+                host: &host,
+                viewer: &viewer,
+                id: "live",
+                relay_url: &url::Url::parse("wss://relay.test").unwrap(),
+                pending: vec![],
+            },
+            &mut exchange,
+            &mut socket,
+            &mut auth,
+            &mut rx,
+        )
+        .await
+    });
+    tx.send(Decision::Confirm).await.unwrap();
+    let mut plaintexts = vec![];
+    let mut source = None;
+    for _ in 0..2 {
+        let frame = server.next().await.unwrap().unwrap();
+        let json: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        let event = serde_json::from_value::<Event>(json[1].clone()).unwrap();
+        source = Some(event.pubkey);
+        plaintexts.push(
+            nostr::nips::nip44::decrypt(target.secret_key(), &qr.source_pubkey, &event.content)
+                .unwrap(),
+        );
+    }
+    let message: serde_json::Value = serde_json::from_str(&plaintexts[1]).unwrap();
+    assert_eq!(message["payload_type"], "custom");
+    let payload: serde_json::Value =
+        serde_json::from_str(message["payload"].as_str().unwrap()).unwrap();
+    let agent = &payload["agents"][0];
+    assert_eq!(agent["name"], "Scout");
+    let pubkey = agent["pubkey"].as_str().unwrap().to_owned();
+    // The target's completion, as the pairing relay delivers it.
+    let source_pubkey = source.unwrap();
+    let content = nostr::nips::nip44::encrypt(
+        target.secret_key(),
+        &source_pubkey,
+        serde_json::to_string(&PairingMessage::Complete { success: true }).unwrap(),
+        nostr::nips::nip44::Version::V2,
+    )
+    .unwrap();
+    let done = EventBuilder::new(Kind::Custom(buzz_pairing::session::KIND_PAIRING), content)
+        .tags([Tag::public_key(source_pubkey)])
+        .finalize(&target)
+        .unwrap();
+    server
+        .send(tokio_tungstenite::tungstenite::Message::Text(
+            serde_json::json!(["EVENT", "pair", done])
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let added = task.await.unwrap().unwrap().unwrap();
+    assert_eq!(
+        added,
+        vec![AddedAgent {
+            pubkey,
+            name: "Scout".into(),
+            tool: "buzz.codex/codex".into(),
+        }]
+    );
+    assert!(!serde_json::to_string(&Status::Added { agents: added })
+        .unwrap()
+        .contains("nsec"));
 }

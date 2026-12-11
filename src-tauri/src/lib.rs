@@ -798,6 +798,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         input_mute::input_mute_device,
         pairing::pairing_account,
         pairing::pairing_start,
+        pairing::pairing_start_agents,
         pairing::pairing_status,
         pairing::pairing_confirm,
         pairing::pairing_deny,

@@ -1,4 +1,5 @@
 mod identity;
+use identity::{AddedAgent, AgentRow};
 mod relay;
 
 use buzz_pairing::{AbortReason, PairingSession, PayloadType, SessionState};
@@ -20,13 +21,24 @@ use zeroize::Zeroizing;
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum Status {
     Connecting,
-    Qr { svg: String, uri: String },
-    Code { code: String },
+    Qr {
+        svg: String,
+        uri: String,
+    },
+    Code {
+        code: String,
+    },
     Transferring,
     Complete,
+    /// A remote-agent batch the server stored: what the app keeps of each agent.
+    Added {
+        agents: Vec<AddedAgent>,
+    },
     Expired,
     Uncertain,
-    Error { message: String },
+    Error {
+        message: String,
+    },
     Cancelled,
 }
 #[derive(Clone, Copy)]
@@ -57,7 +69,7 @@ fn stop(active: &mut Option<Active>) -> Option<(CancellationToken, Status)> {
     }
     if !matches!(
         old.status,
-        Status::Complete | Status::Uncertain | Status::Error { .. }
+        Status::Complete | Status::Added { .. } | Status::Uncertain | Status::Error { .. }
     ) {
         old.status = Status::Uncertain;
     }
@@ -212,6 +224,18 @@ pub fn pairing_confirm(pairing: tauri::State<'_, Pairing>, id: String) -> Result
 pub fn pairing_deny(pairing: tauri::State<'_, Pairing>, id: String) -> Result<(), String> {
     decide(&pairing, &id, Decision::Deny)
 }
+/// What a pairing sends: the owner's account to their phone, or new agents'
+/// keys to a server that runs them.
+enum Source {
+    Account,
+    Agents(Vec<AgentRow>),
+}
+/// Whose pairing it is, through which community, and what it sends.
+struct Request {
+    viewer: String,
+    origin: url::Url,
+    source: Source,
+}
 #[tauri::command]
 pub fn pairing_start(
     pairing: tauri::State<'_, Pairing>,
@@ -219,6 +243,37 @@ pub fn pairing_start(
     id: String,
     viewer: String,
     community: String,
+) -> Result<(), String> {
+    start(&pairing, &host, id, viewer, community, Source::Account)
+}
+/// Starts adding remote agents: their keys are made only once the owner
+/// confirms the code, and only their public parts are kept.
+#[tauri::command]
+pub fn pairing_start_agents(
+    pairing: tauri::State<'_, Pairing>,
+    host: tauri::State<'_, crate::identity::IdentityHost>,
+    id: String,
+    viewer: String,
+    community: String,
+    agents: Vec<AgentRow>,
+) -> Result<(), String> {
+    identity::check_rows(&agents)?;
+    start(
+        &pairing,
+        &host,
+        id,
+        viewer,
+        community,
+        Source::Agents(agents),
+    )
+}
+fn start(
+    pairing: &Pairing,
+    host: &crate::identity::IdentityHost,
+    id: String,
+    viewer: String,
+    community: String,
+    source: Source,
 ) -> Result<(), String> {
     if id.len() != 36 || !id.bytes().all(|c| c.is_ascii_hexdigit() || c == b'-') {
         return Err("Unsupported pairing request.".into());
@@ -238,12 +293,25 @@ pub fn pairing_start(
         status: Status::Connecting,
         payload_sent: false,
     })?;
-    let host = host.inner().clone();
-    let pairing = pairing.inner().clone();
+    let host = host.clone();
+    let pairing = pairing.clone();
     tauri::async_runtime::spawn(async move {
-        let result = guard(run(&pairing, &host, &id, viewer, origin, rx, &cancel)).await;
+        let result = guard(run(
+            &pairing,
+            &host,
+            &id,
+            Request {
+                viewer,
+                origin,
+                source,
+            },
+            rx,
+            &cancel,
+        ))
+        .await;
         match result {
-            Ok(()) => pairing.update(&id, Status::Complete),
+            Ok(Some(agents)) => pairing.update(&id, Status::Added { agents }),
+            Ok(None) => pairing.update(&id, Status::Complete),
             Err(Failure::Expired) => pairing.expire(&id),
             Err(failure) => {
                 let ambiguous = matches!(failure, Failure::Transport(_));
@@ -275,9 +343,8 @@ impl From<&str> for Failure {
     }
 }
 
-async fn guard(
-    future: impl std::future::Future<Output = Result<(), Failure>>,
-) -> Result<(), Failure> {
+type Outcome = Result<Option<Vec<AddedAgent>>, Failure>;
+async fn guard(future: impl std::future::Future<Output = Outcome>) -> Outcome {
     std::panic::AssertUnwindSafe(future)
         .catch_unwind()
         .await
@@ -290,16 +357,22 @@ async fn run(
     pairing: &Pairing,
     host: &crate::identity::IdentityHost,
     id: &str,
-    viewer: String,
-    origin: url::Url,
+    Request {
+        viewer,
+        origin,
+        source,
+    }: Request,
     mut confirm: mpsc::Receiver<Decision>,
     cancel: &CancellationToken,
-) -> Result<(), Failure> {
+) -> Outcome {
     let origin_string = origin.as_str().trim_end_matches('/').to_string();
-    let payload = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => return Ok(()),
-        result = identity::prepare(host, viewer, origin_string) => result?,
+    let (payload, agents) = match source {
+        Source::Account => tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(None),
+            result = identity::prepare(host, viewer.clone(), origin_string) => (Some(result?), None),
+        },
+        Source::Agents(rows) => (None, Some(rows)),
     };
     let setup = async {
         let relay_url = relay::discover(&origin).await?;
@@ -313,7 +386,9 @@ async fn run(
         Ok::<_, Failure>((
             Exchange {
                 session,
-                payload: Some(payload),
+                payload,
+                agents,
+                added: None,
             },
             socket,
             relay_url,
@@ -326,7 +401,7 @@ async fn run(
     };
     let (mut exchange, mut socket, relay_url, pending, mut auth, svg, uri, connection_started) = tokio::select! {
         biased;
-        _ = cancel.cancelled() => return Ok(()),
+        _ = cancel.cancelled() => return Ok(None),
         result = tokio::time::timeout(Duration::from_secs(35), setup) =>
             result.map_err(|_| Failure::Transport("Pairing setup timed out. Check your connection and try again.".into()))??,
     };
@@ -337,6 +412,8 @@ async fn run(
     exchange_until_deadline(
         ExchangeContext {
             pairing,
+            host,
+            viewer: &viewer,
             id,
             relay_url: &relay_url,
             pending,
@@ -365,6 +442,8 @@ fn exchange_deadline(
 
 struct ExchangeContext<'a> {
     pairing: &'a Pairing,
+    host: &'a crate::identity::IdentityHost,
+    viewer: &'a str,
     id: &'a str,
     relay_url: &'a url::Url,
     pending: Vec<Event>,
@@ -378,16 +457,16 @@ async fn exchange_until_deadline(
     confirm: &mut mpsc::Receiver<Decision>,
     cancel: &CancellationToken,
     deadline: tokio::time::Instant,
-) -> Result<(), Failure> {
+) -> Outcome {
     tokio::select! {
         biased;
         _ = cancel.cancelled() => {
             // Once transfer construction has consumed the payload, publication may
             // already have reached the phone. An abort would interrupt its import.
-            if exchange.payload.is_some() {
+            if exchange.payload.is_some() || exchange.agents.is_some() {
                 abort(exchange, socket).await;
             }
-            Ok(())
+            Ok(None)
         }
         _ = tokio::time::sleep_until(deadline) => Err(Failure::Expired),
         result = exchange_loop(context, exchange, socket, auth, confirm) => result,
@@ -407,9 +486,11 @@ async fn exchange_loop(
     socket: &mut relay::Socket,
     auth: &mut relay::Authentication,
     confirm: &mut mpsc::Receiver<Decision>,
-) -> Result<(), Failure> {
+) -> Outcome {
     let ExchangeContext {
         pairing,
+        host,
+        viewer,
         id,
         relay_url,
         pending,
@@ -422,7 +503,17 @@ async fn exchange_loop(
             loop {
                 let output = tokio::select! {
                     Some(decision) = confirm.recv() => match decision {
-                        Decision::Confirm => exchange.confirm().map_err(Failure::Rejected)?,
+                        Decision::Confirm => {
+                            // Agent keys exist only once the owner has confirmed.
+                            if let Some(rows) = exchange.agents.take() {
+                                let (payload, added) = identity::agents(host, viewer.to_owned(), rows)
+                                    .await
+                                    .map_err(Failure::Rejected)?;
+                                exchange.payload = Some(payload);
+                                exchange.added = Some(added);
+                            }
+                            exchange.confirm().map_err(Failure::Rejected)?
+                        }
                         Decision::Deny => {
                             if exchange.session.state() != SessionState::Confirming {
                                 return Err(Failure::Rejected("This comparison is no longer available.".into()));
@@ -449,7 +540,7 @@ async fn exchange_loop(
                 // that the phone did not receive and import this payload.
                 if !pairing.mark_payload_sent(id) {
                     abort(exchange, socket).await;
-                    return Ok(());
+                    return Ok(None);
                 }
             }
             relay::send(socket, &event).await?;
@@ -457,7 +548,7 @@ async fn exchange_loop(
         }
         if let Some(status) = output.status {
             if status == Status::Complete {
-                return Ok(());
+                return Ok(exchange.added.take());
             }
             if let Status::Error { message } = status {
                 return Err(Failure::Rejected(message));
@@ -470,6 +561,9 @@ async fn exchange_loop(
 struct Exchange {
     session: PairingSession,
     payload: Option<Zeroizing<String>>,
+    /// Agents to make once the owner confirms, then the ones sent.
+    agents: Option<Vec<AgentRow>>,
+    added: Option<Vec<AddedAgent>>,
 }
 #[derive(Default)]
 struct Output {
@@ -500,7 +594,12 @@ impl Exchange {
     }
     fn receive(&mut self, event: &Event) -> Result<Output, String> {
         if self.session.handle_abort(event).is_ok() {
-            return Err("Pairing was cancelled on your phone. Try again when you’re ready.".into());
+            return Err(if self.added.is_some() || self.agents.is_some() {
+                "The server cancelled adding the agents. Try again when you’re ready."
+            } else {
+                "Pairing was cancelled on your phone. Try again when you’re ready."
+            }
+            .into());
         }
         if let Ok(code) = self.session.handle_offer(event) {
             return Ok(Output {
@@ -517,7 +616,12 @@ impl Exchange {
                 })
             }
             Err(_) if self.session.state() == SessionState::Aborted => {
-                return Err("Your phone couldn’t save the account. Try pairing again.".into())
+                return Err(if self.added.is_some() {
+                    "The server didn’t add the agents, so none were added. Check `buzz-agent-host` on the server and try again."
+                } else {
+                    "Your phone couldn’t save the account. Try pairing again."
+                }
+                .into())
             }
             Err(_) => {}
         }
