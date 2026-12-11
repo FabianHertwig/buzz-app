@@ -28,9 +28,8 @@
 /* Anchored to the whole composer, the popover takes its width on narrow
    windows, rising from it as a sheet. */
 .popover {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  display: flex;
+  flex-direction: column;
   max-height: inherit;
 }
 .popover > header {
@@ -40,6 +39,7 @@
   padding: var(--space-2) var(--space-3) 0;
 }
 .body {
+  flex: 1;
   min-height: 0;
   padding: var(--space-2);
   overflow-y: auto;
@@ -120,6 +120,7 @@
 }
 .footer {
   display: grid;
+  flex-shrink: 0;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-4) var(--space-3);
   border-top: 1px solid var(--border-standard);
@@ -153,6 +154,10 @@
   padding: var(--space-3);
   border: 1px solid var(--border-standard);
   border-radius: var(--radius-card);
+}
+.preview:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
 }
 .blockText {
   margin: 0;

@@ -2,7 +2,7 @@
 // next turn here carries besides the message, read from the same functions
 // its harness builds the turn with. It only shows them; each row's jump
 // opens the screen that already edits that source.
-import { useContext, useRef, useState, type ReactNode } from "react";
+import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeftIcon,
   ArrowUpRightIcon,
@@ -222,6 +222,12 @@ function rows(
   return { yours, plugins, empty };
 }
 
+/** Names as one phrase: "Honey", "Honey and Juniper", "A, B and C". */
+const together = (names: readonly string[]) =>
+  names.length < 3
+    ? names.join(" and ")
+    : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+
 function GroupLabel({ children }: { children: ReactNode }) {
   return (
     <h3 className={`${styles.groupLabel} text-caption text-subtle`}>
@@ -259,12 +265,24 @@ export function ComposerInstructions({
   const [base, setBase] = useState(false);
   const [workspace, setWorkspace] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
+  const back = useRef<HTMLButtonElement>(null);
+  const rowButtons = useRef(new Map<string, HTMLButtonElement>());
+  const returnTo = useRef<string>(undefined);
+  // Drilling in and Back each replace the focused button, so focus moves to
+  // Back, then returns to the row it came from.
+  useEffect(() => {
+    if (drill) back.current?.focus();
+    else if (returnTo.current) {
+      rowButtons.current.get(returnTo.current)?.focus();
+      returnTo.current = undefined;
+    }
+  }, [drill]);
   if (!open || !agents.length) return null;
   const nameOf = (pubkey: string) =>
     addressed.find((agent) => agent.pubkey === pubkey)?.name ||
     known?.find(pubkey)?.name ||
     "This agent";
-  const canvasEditable = !!session && !place.root;
+  const canvasEditable = !!session?.canvas?.available && !place.root;
   const listed = agents.map((agent) => {
     const name = nameOf(agent.pubkey);
     return {
@@ -279,12 +297,18 @@ export function ComposerInstructions({
   const first = listed[0];
   const current = listed[Math.min(index, listed.length - 1)] ?? first;
   if (!first || !current) return null;
-  const label =
-    first.count === undefined
+  // The trigger speaks for every listed agent; agents on other devices have
+  // no count to add.
+  const local = listed.filter((agent) => agent.count !== undefined);
+  const total = local.reduce((sum, agent) => sum + (agent.count ?? 0), 0);
+  const localNames = together(local.map((agent) => agent.name));
+  const label = !local.length
+    ? listed.length === 1
       ? `${first.name} runs on another device`
-      : first.count
-        ? `${first.count} instruction block${first.count === 1 ? "" : "s"} for ${first.name}`
-        : `No extra instructions for ${first.name}`;
+      : `${together(listed.map((agent) => agent.name))} run on other devices`
+    : total
+      ? `${total} instruction block${total === 1 ? "" : "s"} for ${localNames}`
+      : `No extra instructions for ${localNames}`;
   const all = current.rows && [...current.rows.yours, ...current.rows.plugins];
   const block = drill ? all?.find((row) => row.id === drill) : undefined;
   const title = block ? block.title : `Instructions for ${current.name}`;
@@ -310,7 +334,14 @@ export function ComposerInstructions({
       key={item.id}
       type="button"
       className={styles.row}
-      onClick={() => setDrill(item.id)}
+      ref={(node) => {
+        if (node) rowButtons.current.set(item.id, node);
+        else rowButtons.current.delete(item.id);
+      }}
+      onClick={() => {
+        returnTo.current = item.id;
+        setDrill(item.id);
+      }}
     >
       <span className={styles.rowIcon}>
         <BlockIcon kind={item.kind} />
@@ -336,6 +367,13 @@ export function ComposerInstructions({
           if (!next) return;
           setDrill(undefined);
           setBase(false);
+          // Open on the first agent that has something to show.
+          setIndex(
+            Math.max(
+              0,
+              listed.findIndex((agent) => agent.count),
+            ),
+          );
           refresh();
         }}
       >
@@ -355,19 +393,15 @@ export function ComposerInstructions({
                   <StackIcon
                     size={18}
                     aria-hidden="true"
-                    className={first.count ? undefined : styles.muted}
+                    className={total ? undefined : styles.muted}
                   />
                 }
               />
             }
           />
-          {!!first.count && (
+          {!!total && (
             <span className={styles.badge} aria-hidden="true">
-              <CountBadge
-                count={first.count}
-                label={label}
-                placement="corner"
-              />
+              <CountBadge count={total} label={label} placement="corner" />
             </span>
           )}
         </span>
@@ -385,6 +419,7 @@ export function ComposerInstructions({
               navigation={
                 block ? (
                   <IconButton
+                    ref={back}
                     size="sm"
                     aria-label="Back to all instructions"
                     title="Back"
@@ -417,11 +452,16 @@ export function ComposerInstructions({
               {block ? (
                 <div className={styles.detail}>
                   <p className="text-caption text-subtle">{block.source}</p>
-                  <div className={styles.preview}>
+                  <section
+                    className={styles.preview}
+                    aria-label={`${block.title} text`}
+                    // biome-ignore lint/a11y/noNoninteractiveTabindex: The scroll owner must support keyboard scrolling.
+                    tabIndex={0}
+                  >
                     <p className={`${styles.blockText} text-body-sm`}>
                       {block.text}
                     </p>
-                  </div>
+                  </section>
                   <div className={styles.detailActions}>
                     {jumpButton(block.jump)}
                   </div>
@@ -497,11 +537,16 @@ export function ComposerInstructions({
                   )}
                 </button>
                 {base && (
-                  <div className={styles.preview}>
+                  <section
+                    className={styles.preview}
+                    aria-label="Base Buzz instructions"
+                    // biome-ignore lint/a11y/noNoninteractiveTabindex: The scroll owner must support keyboard scrolling.
+                    tabIndex={0}
+                  >
                     <p className={`${styles.blockText} text-body-sm`}>
                       {current.blocks.composeBase()}
                     </p>
-                  </div>
+                  </section>
                 )}
               </div>
             )}
@@ -517,6 +562,7 @@ export function ComposerInstructions({
             id: place.channelId,
             name: channelName,
           }}
+          finalFocus={trigger}
           close={() => {
             setWorkspace(false);
             // The Canvas may have changed: read it again.

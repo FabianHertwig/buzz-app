@@ -77,15 +77,19 @@ test("tagging an agent shows its instructions, a block's text and a jump to edit
   await popover.screenshot({ path: testInfo.outputPath("dark.png") });
   await page.emulateMedia({ colorScheme: "light" });
 
-  await popover.getByRole("button", { name: /^Agent instructions/ }).click();
+  // Keyboard focus stays in the popover through drilling in and Back.
+  const agentRow = popover.getByRole("button", { name: /^Agent instructions/ });
+  await agentRow.focus();
+  await page.keyboard.press("Enter");
   const detail = page.getByRole("dialog", { name: "Agent instructions" });
   await expect(
     detail.getByText("Keep replies under five lines."),
   ).toBeVisible();
-  await detail
-    .getByRole("button", { name: "Back to all instructions" })
-    .click();
-  await popover.getByRole("button", { name: /^Agent instructions/ }).click();
+  const back = detail.getByRole("button", { name: "Back to all instructions" });
+  await expect(back).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(agentRow).toBeFocused();
+  await agentRow.click();
   await detail
     .getByRole("button", { name: /Edit in Honey’s settings/ })
     .click();

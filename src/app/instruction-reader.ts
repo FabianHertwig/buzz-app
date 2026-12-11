@@ -47,9 +47,10 @@ export function instructionReader(services: AppServices): InstructionReader {
             kind: "page",
             pluginId: "buzz.agents",
             pageId: "agents",
-            ...(jump.id
-              ? { route: { version: 1, params: { team: jump.id } } }
-              : {}),
+            route: {
+              version: 1,
+              params: jump.id ? { team: jump.id } : { tab: "teams" },
+            },
           });
         case "plugin":
           return settings("plugins", jump.id);
