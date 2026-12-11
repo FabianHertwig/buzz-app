@@ -1029,3 +1029,84 @@ it.each(["sidebar", "topbar"] as const)(
     }
   },
 );
+
+it("moves pinned sidebar pages into the sticky pinned navigation slot and returns them when unpinned", async () => {
+  const user = userEvent.setup();
+  const current = createServices();
+  services = current;
+  const pages = [
+    { id: "channels", pluginId: "buzz.channels", title: "Messages" },
+    { id: "inbox", pluginId: "buzz.inbox", title: "Activity" },
+    { id: "reminders", pluginId: "buzz.reminders", title: "Reminders" },
+  ].map((page) => ({
+    ...page,
+    key: `${page.pluginId}/${page.id}`,
+    revision: "1",
+    primary: true,
+    placement: "sidebar" as const,
+    component: () => <div>{page.title}</div>,
+  }));
+  render(
+    <ToastProvider>
+      <AppShell
+        pages={pages}
+        selected="buzz.channels/channels"
+        navigationAttempt=""
+        onSelect={() => {}}
+        tone="default"
+        sidebar={(links, _creation, pinnedNavigation) => (
+          <aside aria-label="Sidebar">
+            <div data-testid="sticky-header">{pinnedNavigation}</div>
+            <div data-testid="scroll-body">{links}</div>
+          </aside>
+        )}
+        communities={current.communities}
+        accountActions={current.accountActions}
+        appearance={testAppearance}
+      >
+        Page content
+      </AppShell>
+    </ToastProvider>,
+  );
+
+  const scrollBody = screen.getByTestId("scroll-body");
+  const stickyHeader = screen.getByTestId("sticky-header");
+  const activity = within(scrollBody).getByRole("button", { name: "Activity" });
+  expect(
+    within(stickyHeader).queryByRole("navigation", { name: "Pinned pages" }),
+  ).toBeNull();
+
+  await user.hover(activity);
+  await user.click(
+    await within(scrollBody).findByRole("button", {
+      name: "Pin Activity to top",
+    }),
+  );
+
+  const pinnedNav = within(stickyHeader).getByRole("navigation", {
+    name: "Pinned pages",
+  });
+  const pinnedActivity = within(pinnedNav).getByRole("button", {
+    name: "Activity",
+  });
+  expect(
+    within(scrollBody).queryByRole("button", { name: "Activity" }),
+  ).toBeNull();
+  expect(
+    within(scrollBody).getByRole("button", { name: "Reminders" }),
+  ).toBeVisible();
+
+  await user.hover(pinnedActivity);
+  await user.click(
+    await within(pinnedNav).findByRole("button", {
+      name: "Unpin Activity from top",
+    }),
+  );
+
+  expect(
+    within(stickyHeader).queryByRole("navigation", { name: "Pinned pages" }),
+  ).toBeNull();
+  expect(
+    within(scrollBody).getByRole("button", { name: "Activity" }),
+  ).toBeVisible();
+});

@@ -11,6 +11,8 @@ import type { SidebarSectionSources } from "../channel-navigation/SidebarSection
 export type SidebarContextProps = {
   target: OpenTarget;
   children?: ReactNode;
+  /** Sidebar items pinned to stay visible above the scrolling list. */
+  pinnedNavigation?: ReactNode;
   creationAction?: ReactNode;
   Frame: ComponentType<
     ComponentProps<typeof SidebarFrame> & {

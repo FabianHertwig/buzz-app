@@ -1,6 +1,7 @@
 import { useToastClearance } from "../../shared/design-system/ui/Toast";
 import { ActivityNavigationProvider } from "./ActivityNavigation";
 import { PageNavigation } from "./PageNavigation";
+import { usePinnedSidebarPages } from "../../features/sidebar/sidebar-pins";
 import {
   navigationOwner,
   listsInSidebar,
@@ -124,7 +125,11 @@ function AppShellContent({
   workspace?: boolean;
   /** Centered modal frame below window chrome. */
   workspaceRef?: Ref<HTMLDivElement>;
-  sidebar?: (pages: ReactNode, creationAction: ReactNode) => ReactNode;
+  sidebar?: (
+    pages: ReactNode,
+    creationAction: ReactNode,
+    pinnedNavigation?: ReactNode,
+  ) => ReactNode;
   /** Plugin ids pinned to the Plugins card, in order; undefined lists every page. */
   pluginPins?: readonly string[] | undefined;
   /** The Plugins card's last row, which opens every plugin. */
@@ -298,6 +303,7 @@ function AppShellContent({
     }
     setNavigationOpen(false);
   }, [navigationAttempt]);
+  const stickyPagePins = usePinnedSidebarPages();
   // Toggling the sidebar changes only this shell's own state. Keep the
   // navigation element stable across those renders so React skips the whole
   // sidebar subtree instead of re-rendering every row on each click.
@@ -308,20 +314,45 @@ function AppShellContent({
       pluginPins,
       selected,
     );
+    const pinnedOrder = new Map(
+      stickyPagePins.pinned.map((key, index) => [key, index]),
+    );
+    const stickySidebarPages = sidebarPages
+      .filter((page) => pinnedOrder.has(page.key))
+      .sort(
+        (a, b) => (pinnedOrder.get(a.key) ?? 0) - (pinnedOrder.get(b.key) ?? 0),
+      );
+    const scrollingSidebarPages = sidebarPages.filter(
+      (page) => !pinnedOrder.has(page.key),
+    );
+    const pinnedNavigation =
+      stickySidebarPages.length > 0 ? (
+        <nav aria-label="Pinned pages" className="shell-pages">
+          <PageNavigation
+            pages={stickySidebarPages}
+            selected={selected}
+            onSelect={onSelect}
+            previews
+            stickyPins={stickyPagePins}
+          />
+        </nav>
+      ) : null;
     const content = sidebar
       ? sidebar(
-          (sidebarPages.length > 0 || !!allPlugins) && (
+          (scrollingSidebarPages.length > 0 || !!allPlugins) && (
             <nav aria-label="Pages" className="shell-pages">
               <PageNavigation
-                pages={sidebarPages}
+                pages={scrollingSidebarPages}
                 selected={selected}
                 onSelect={onSelect}
                 previews
+                stickyPins={stickyPagePins}
               />
               {allPlugins}
             </nav>
           ),
           creationInNavigation ? <div ref={setCreationContainer} /> : null,
+          pinnedNavigation,
         )
       : null;
     return content;
@@ -333,6 +364,7 @@ function AppShellContent({
     creationInNavigation,
     pluginPins,
     allPlugins,
+    stickyPagePins,
   ]);
   return (
     <div

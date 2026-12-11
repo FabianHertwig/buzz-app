@@ -715,12 +715,17 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
     !!workspace.page?.sidebar ||
     !!resolveSidebarContext(sidebarContexts, conversationTarget, sidebarOwner);
   const sidebar = useCallback(
-    (pageNavigation: ReactNode, creationAction: ReactNode) => {
+    (
+      pageNavigation: ReactNode,
+      creationAction: ReactNode,
+      pinnedNavigation?: ReactNode,
+    ) => {
       const common = {
         registry: services.sidebarSections,
         owner: sidebarOwner,
         scope: connection.scope ?? "disconnected",
         children: pageNavigation,
+        pinnedNavigation,
         creationAction,
       };
       return ownSidebar ? (

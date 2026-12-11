@@ -27,19 +27,41 @@ import {
   PopoverRoot,
   PopoverTrigger,
 } from "../../shared/design-system/ui/Popover";
+import {
+  ContextMenuRoot,
+  ContextMenuTrigger,
+  MenuIcon,
+  MenuItem,
+  MenuPopup,
+} from "../../shared/design-system/ui/Menu";
+import { IconButton } from "../../shared/design-system/ui/IconButton";
+import {
+  PinFilledIcon,
+  PinIcon,
+  PinOffIcon,
+} from "../../shared/design-system/icons";
 import { EmptyBestieAvatar } from "../../bundled/bestie/EmptyBestieAvatar";
+import styles from "./PageNavigation.module.css";
+
+export type PageStickyPins = Readonly<{
+  isPinned(pageKey: string): boolean;
+  toggle(pageKey: string): void;
+}>;
 
 export function PageNavigation({
   pages,
   selected,
   onSelect,
   previews = false,
+  stickyPins,
 }: {
   pages: readonly RegisteredPage[];
   selected: string;
   onSelect(key: string, options?: Pick<NavigationOpenOptions, "focus">): void;
   /** Show inactive page previews in this navigation surface on hover-capable devices. */
   previews?: boolean;
+  /** Allow pinning page rows to stay visible above the scrolling sidebar. */
+  stickyPins?: PageStickyPins | undefined;
 }) {
   const presentation = usePagePresentation();
   const hover = useHoverPointer();
@@ -97,7 +119,7 @@ export function PageNavigation({
         icon={<span className="shell-page-icon">{pageIcon}</span>}
       />
     );
-    return page.preview ? (
+    const row = page.preview ? (
       <PagePreview
         key={page.key}
         page={page}
@@ -110,7 +132,119 @@ export function PageNavigation({
     ) : (
       item
     );
+    if (!stickyPins) return row;
+    return (
+      <PinnablePageRow
+        key={page.key}
+        pageKey={page.key}
+        label={label}
+        pinned={stickyPins.isPinned(page.key)}
+        onToggle={() => stickyPins.toggle(page.key)}
+      >
+        {row}
+      </PinnablePageRow>
+    );
   });
+}
+
+function PinnablePageRow({
+  pageKey,
+  label,
+  pinned,
+  onToggle,
+  children,
+}: {
+  pageKey: string;
+  label: string;
+  pinned: boolean;
+  onToggle: () => void;
+  children: ReactElement;
+}) {
+  const [active, setActive] = useState(false);
+  const leaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelLeave = () => {
+    if (leaveTimer.current !== null) {
+      clearTimeout(leaveTimer.current);
+      leaveTimer.current = null;
+    }
+  };
+  useEffect(
+    () => () => {
+      if (leaveTimer.current !== null) {
+        clearTimeout(leaveTimer.current);
+      }
+    },
+    [],
+  );
+  const enter = () => {
+    cancelLeave();
+    setActive(true);
+  };
+  const leave = (event: {
+    currentTarget: EventTarget & HTMLDivElement;
+    relatedTarget: EventTarget | null;
+  }) => {
+    if (
+      event.relatedTarget instanceof Node &&
+      event.currentTarget.contains(event.relatedTarget)
+    ) {
+      return;
+    }
+    cancelLeave();
+    leaveTimer.current = setTimeout(() => {
+      leaveTimer.current = null;
+      setActive(false);
+    }, 0);
+  };
+  const pinLabel = pinned ? `Unpin ${label} from top` : `Pin ${label} to top`;
+  return (
+    <ContextMenuRoot>
+      <ContextMenuTrigger
+        render={
+          // biome-ignore lint/a11y/noStaticElementInteractions: Tracks hover and focus to reveal the row's pin action button.
+          <div
+            className={styles.pageRow}
+            data-page-pin-row={pageKey}
+            data-page-pinned={pinned || undefined}
+            onMouseOver={enter}
+            onMouseOut={leave}
+            onFocus={enter}
+            onBlur={leave}
+          />
+        }
+      >
+        {children}
+        {active && (
+          <IconButton
+            size="compact"
+            data-page-pin-action=""
+            aria-label={pinLabel}
+            title={pinned ? "Unpin from top" : "Pin to top"}
+            aria-pressed={pinned}
+            icon={
+              pinned ? (
+                <PinFilledIcon size={15} aria-hidden="true" />
+              ) : (
+                <PinIcon size={15} aria-hidden="true" />
+              )
+            }
+            onClick={(event) => {
+              event.stopPropagation();
+              onToggle();
+            }}
+          />
+        )}
+      </ContextMenuTrigger>
+      <MenuPopup aria-label={`Actions for ${label}`}>
+        <MenuItem onClick={onToggle}>
+          <MenuIcon>
+            {pinned ? <PinOffIcon size={14} /> : <PinIcon size={14} />}
+          </MenuIcon>
+          {pinned ? "Unpin from top" : "Pin to top"}
+        </MenuItem>
+      </MenuPopup>
+    </ContextMenuRoot>
+  );
 }
 
 const hoverQuery = "(hover: hover) and (pointer: fine)";

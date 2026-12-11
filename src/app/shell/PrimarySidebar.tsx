@@ -76,6 +76,7 @@ export function PrimarySidebar({
   target,
   scope,
   children,
+  pinnedNavigation,
   creationAction,
   replacement,
   pendingReplacement = false,
@@ -86,6 +87,7 @@ export function PrimarySidebar({
   target: OpenTarget;
   scope: string;
   children: ReactNode;
+  pinnedNavigation?: ReactNode;
   creationAction?: ReactNode;
   replacement?: Omit<PageSidebar, "children"> | undefined;
   pendingReplacement?: boolean;
@@ -169,6 +171,7 @@ export function PrimarySidebar({
       {() => (
         <Component
           target={target}
+          pinnedNavigation={pinnedNavigation}
           creationAction={creationAction}
           Frame={SidebarContextFrame}
           renderSections={(props) => (

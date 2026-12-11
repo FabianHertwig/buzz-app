@@ -1,0 +1,76 @@
+.pageRow {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.pageRow > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
+.pageRow [data-page-pin-action] {
+  flex-shrink: 0;
+  width: var(--sidebar-row-action-size, calc(var(--space-6) + var(--space-1)));
+  height: var(--sidebar-row-action-size, calc(var(--space-6) + var(--space-1)));
+  min-height: 0;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .pageRow {
+    --page-pin-reserve: var(
+      --sidebar-row-action-size,
+      calc(var(--space-6) + var(--space-1))
+    );
+  }
+
+  .pageRow [data-page-pin-action] {
+    position: absolute;
+    inset-inline-end: var(--sidebar-row-action-end, var(--space-1));
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  .pageRow:hover [data-page-pin-action],
+  :where(html[data-keyboard-navigation])
+    .pageRow:has(:focus-visible)
+    [data-page-pin-action] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+
+  /* Shift trailing badges clear of the revealed pin action without layout reflow. */
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  .pageRow:hover :global(.navigation-item-trailing),
+  :where(html[data-keyboard-navigation]) .pageRow:has(:focus-visible)
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  :global(.navigation-item-trailing) {
+    transform: translateX(calc(-1 * var(--page-pin-reserve)));
+  }
+
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  .pageRow:dir(rtl):hover :global(.navigation-item-trailing),
+  :where(html[data-keyboard-navigation]) .pageRow:dir(rtl):has(:focus-visible)
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  :global(.navigation-item-trailing) {
+    transform: translateX(var(--page-pin-reserve));
+  }
+
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  .pageRow:hover :global(.navigation-item-label),
+  :where(html[data-keyboard-navigation]) .pageRow:has(:focus-visible)
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  :global(.navigation-item-label) {
+    clip-path: inset(0 var(--page-pin-reserve) 0 0);
+  }
+
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  .pageRow:dir(rtl):hover :global(.navigation-item-label),
+  :where(html[data-keyboard-navigation]) .pageRow:dir(rtl):has(:focus-visible)
+  /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+  :global(.navigation-item-label) {
+    clip-path: inset(0 0 0 var(--page-pin-reserve));
+  }
+}

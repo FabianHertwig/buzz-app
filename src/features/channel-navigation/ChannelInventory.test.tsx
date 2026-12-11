@@ -5989,3 +5989,54 @@ it("retries a workspace's failed All filter under its saved key", async () => {
     ).getByRole("menuitemradio", { name: "All" }),
   ).toHaveAttribute("aria-checked", "true");
 });
+
+it("pins a channel to the sticky header above the scrolling list and unpins it back to its section", async () => {
+  const preferences = createSidebarPreferencesStore({
+    read: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+    }),
+    available: true,
+    write: async () => ({ sections: [], assignments: {} }),
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  const user = userEvent.setup();
+  const { container } = render(h.view("alpha"));
+
+  const beta = await screen.findByRole("button", { name: "beta" });
+  expect(container.querySelector("[data-sidebar-pinned]")).toBeNull();
+
+  fireEvent.contextMenu(beta);
+  await user.click(await screen.findByRole("menuitem", { name: "Pin to top" }));
+
+  const pinnedRegion = container.querySelector<HTMLElement>(
+    "[data-sidebar-pinned]",
+  );
+  if (!pinnedRegion) throw new Error("Expected pinned sidebar region");
+  const pinnedBeta = within(pinnedRegion).getByRole("button", {
+    name: "beta",
+  });
+  // Rendered once: moved out of the scrolling section into the sticky header.
+  expect(screen.getAllByRole("button", { name: "beta" })).toHaveLength(1);
+  expect(pinnedBeta.closest("[data-sidebar-section]")).toHaveAttribute(
+    "data-sidebar-section",
+    "pinned",
+  );
+
+  fireEvent.contextMenu(pinnedBeta);
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Unpin from top" }),
+  );
+
+  expect(container.querySelector("[data-sidebar-pinned]")).toBeNull();
+  expect(
+    screen
+      .getByRole("button", { name: "beta" })
+      .closest("[data-sidebar-section]"),
+  ).toHaveAttribute("data-sidebar-section", "channels");
+  preferences.dispose();
+});

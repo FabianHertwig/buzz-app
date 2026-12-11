@@ -21,6 +21,7 @@ import { SidebarList } from "../../features/channel-navigation/SidebarList";
 import { SidebarTour } from "./SidebarTour";
 import { SidebarUnread } from "./SidebarUnread";
 import { SidebarSection } from "./SidebarSection";
+import { SidebarCardFrame } from "./SidebarCardFrame";
 import { SIDEBAR_PAGES_SECTION } from "../../features/relay/sidebar-preferences";
 import { sidebarSectionTitle } from "./sidebar-sections";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -98,6 +99,7 @@ export type MessagesSidebarProps = Pick<
   sidebarRows?: SidebarRows | undefined;
   target: OpenTarget;
   children: ReactNode;
+  pinnedNavigation?: ReactNode;
   creationAction?: ReactNode;
 };
 
@@ -168,20 +170,35 @@ function ScopedSidebar({
       {props.creationAction}
     </div>
   );
-  const header = (
-    <>
-      {restriction && props.sidebarScope && (
-        <div className={styles.sidebarControls}>
-          <div className={styles.sidebarScope}>
-            <RestrictionBanner
-              entry={restriction}
-              registry={props.sidebarScope}
-            />
+  const sidebarHeader = (pinnedChannels?: ReactNode) => {
+    const hasPinned = !!(props.pinnedNavigation || pinnedChannels);
+    if (!restriction && !hasPinned) return undefined;
+    return (
+      <>
+        {restriction && props.sidebarScope && (
+          <div className={styles.sidebarControls}>
+            <div className={styles.sidebarScope}>
+              <RestrictionBanner
+                entry={restriction}
+                registry={props.sidebarScope}
+              />
+            </div>
           </div>
-        </div>
-      )}
-    </>
-  );
+        )}
+        {hasPinned && (
+          <div className={styles.pinnedRegion} data-sidebar-pinned="">
+            <SidebarCardFrame sectionKey="pinned" headerless>
+              <div className={styles.pinnedItems}>
+                {props.pinnedNavigation}
+                {pinnedChannels}
+              </div>
+            </SidebarCardFrame>
+          </div>
+        )}
+      </>
+    );
+  };
+  const header = sidebarHeader();
   // Without a community the pages keep their Plugins card, as in one.
   const [pagesOpen, setPagesOpen] = useState(true);
   return (
@@ -213,6 +230,7 @@ function ScopedSidebar({
             workspaceComposition,
             dmPreviews,
             frame,
+            pinned,
             before,
             content,
             team,
@@ -274,7 +292,7 @@ function ScopedSidebar({
                         resizable
                         cards
                         label="Sidebar"
-                        header={header}
+                        header={sidebarHeader(pinned)}
                         footer={footer}
                         {...frame}
                         launchPending={
