@@ -2,6 +2,7 @@ import { createInterface } from "node:readline/promises";
 import { nip19 } from "nostr-tools";
 import { communityDestination } from "../features/communities/destination";
 import { AgentStore } from "./agent-store";
+import { toolStatus } from "./node-host";
 import { acceptBatch } from "./profiles";
 import { pairAsTarget, parsePairingLink } from "./nip-ab";
 import { readPairingPayload } from "./pairing-payload";
@@ -69,10 +70,16 @@ async function pair(link: string | undefined) {
 async function status() {
   const agents = await new AgentStore(root).entries();
   if (!agents.length) return console.log("No agents on this host.");
-  for (const agent of agents)
-    console.log(
-      `${agent.pubkey}  ${agent.tool}  ${agent.name}${agent.removed ? "  (removed)" : ""}`,
-    );
+  const tools = new Map<string, Promise<string>>();
+  for (const agent of agents) {
+    const id =
+      agent.tool.split("/")[1] === "claude-code"
+        ? "claude"
+        : (agent.tool.split("/")[1] ?? "");
+    if (!tools.has(agent.tool)) tools.set(agent.tool, toolStatus(id));
+    const state = agent.removed ? "removed" : await tools.get(agent.tool);
+    console.log(`${agent.pubkey}  ${agent.tool}  ${agent.name}  (${state})`);
+  }
 }
 
 /** An agent's hex pubkey, from hex or `npub1…`. */

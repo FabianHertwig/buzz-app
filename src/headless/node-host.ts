@@ -2,7 +2,11 @@
 // files and a loopback MCP server, from Node instead of the desktop's native
 // side. One install of each harness is on PATH, and credentials come from the
 // environment, so there is no managed copy or login flow.
-import { type ChildProcess, spawn as start } from "node:child_process";
+import {
+  type ChildProcess,
+  execFile,
+  spawn as start,
+} from "node:child_process";
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   mkdir,
@@ -18,6 +22,7 @@ import {
   utimes,
   writeFile,
 } from "node:fs/promises";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
 import { homedir } from "node:os";
 import { arch, platform } from "node:process";
@@ -57,6 +62,40 @@ const PINNED: Readonly<Record<string, Record<string, string>>> = {
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
   },
 };
+
+/** What `status` reports for a tool: whether its program runs, and whether
+ * the credentials it signs in with are set. */
+const SIGN_IN: Readonly<Record<string, RegExp>> = {
+  goose: /^GOOSE_PROVIDER$/,
+  codex: /^(OPENAI_API_KEY|CODEX_API_KEY)$/,
+  claude: /^ANTHROPIC_API_KEY$/,
+};
+export function toolStatus(
+  id: string,
+  from: NodeJS.ProcessEnv = process.env,
+): Promise<"ready" | "missing" | "signed out"> {
+  const [command = ""] = PROGRAMS[id] ?? [];
+  return new Promise((done) =>
+    execFile(command, ["--version"], { env: toolEnv(id, from) }, (error) =>
+      done(
+        error
+          ? "missing"
+          : Object.keys(from).some(
+                (name) => SIGN_IN[id]?.test(name) && from[name],
+              ) ||
+              (id === "codex" &&
+                existsSync(
+                  join(
+                    from.CODEX_HOME ?? join(homedir(), ".codex"),
+                    "auth.json",
+                  ),
+                ))
+            ? "ready"
+            : "signed out",
+      ),
+    ),
+  );
+}
 
 /** The environment one tool is started with. */
 export function toolEnv(
@@ -115,8 +154,7 @@ function processOf(
   let stopping = false;
   const exited = new Promise<number | null>((done) => {
     child.once("exit", (code) => {
-      if (!stopping && code !== 0)
-        crashes.get(id)?.push(Date.now());
+      if (!stopping && code !== 0) crashes.get(id)?.push(Date.now());
       done(code);
     });
     child.once("error", () => done(null));

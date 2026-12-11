@@ -22,8 +22,10 @@ function memoryOutbox(): OutboxStorage {
   };
 }
 
-/** How long `dispose` leaves the offline presence to reach the relay. */
-const OFFLINE_GRACE_MS = 2000;
+/** How long `dispose` leaves the offline presence to reach the relay: the
+ * relay admits one presence per 5 seconds (`presenceSent` in live.ts), so an
+ * online sent just before has to clear that wait first. */
+const OFFLINE_GRACE_MS = 7000;
 
 /** A running agent's presence: online, renewed each minute by the session,
  * until `offline`. */

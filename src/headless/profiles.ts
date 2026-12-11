@@ -19,6 +19,20 @@ export async function acceptBatch(
   fetcher: typeof fetch = fetch,
 ) {
   await store.save(batch);
+  try {
+    await publish(batch, store, origin, fetcher);
+  } finally {
+    // The keys are on disk now, or gone again: no copy stays in memory.
+    for (const agent of batch.agents) agent.secret.fill(0);
+  }
+}
+
+async function publish(
+  batch: PairedBatch,
+  store: AgentStore,
+  origin: string,
+  fetcher: typeof fetch,
+) {
   const accepted: {
     signer: Signer;
     profile: { id: string; created_at: number };
