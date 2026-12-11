@@ -279,7 +279,9 @@ export const apply: PluginModule["apply"] = (ctx) => {
     // up to date; that is also when a first copy is downloaded.
     const was = needed;
     needed = running.some((agent) => !agents.executionBinding(agent.key));
-    if (was === undefined || (needed && !was)) void setup.update(needed);
+    // buzz-agent-host's tools are pinned: it only looks for them.
+    if (was === undefined || (needed && !was))
+      void (host.headless ? setup.check() : setup.update(needed));
   };
   // One spare session waits for whichever running agent needs it next.
   if (spawn) {
@@ -287,12 +289,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
     const unsubscribeDefaults = providerDefaults.subscribe(sync);
     const unsubscribeAuth = setup.onCredentials(() => runtime.restart());
     sync();
-    const timer = setInterval(
-      () => void setup.update(needed ?? false),
-      UPDATE_MS,
-    );
+    const timer =
+      !host.headless &&
+      setInterval(() => void setup.update(needed ?? false), UPDATE_MS);
     ctx.effect(() => () => {
-      clearInterval(timer);
+      if (timer) clearInterval(timer);
       unsubscribe();
       unsubscribeDefaults();
       unsubscribeAuth();

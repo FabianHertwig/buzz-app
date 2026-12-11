@@ -11,7 +11,8 @@ it("test_archived_agent_is_removed_once", async () => {
     const archives = {
       supported: true,
       refresh: vi.fn(async () => {}),
-      state: () => archived ? ("archived" as const) : ("not-archived" as const),
+      state: () =>
+        archived ? ("archived" as const) : ("not-archived" as const),
     };
     const removed = vi.fn(async () => {});
     watchArchive(archives, pubkey, removed);

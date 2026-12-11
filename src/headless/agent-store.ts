@@ -94,7 +94,9 @@ export class AgentStore {
       (await this.entries()).map((grant) => grant.pubkey),
     );
     if (batch.agents.some((agent) => present.has(agent.pubkey)))
-      throw new Error("An agent in the batch is already on this host or was removed from it");
+      throw new Error(
+        "An agent in the batch is already on this host or was removed from it",
+      );
     const tmp = join(this.root, ".tmp");
     await mkdir(tmp, { recursive: true });
     try {

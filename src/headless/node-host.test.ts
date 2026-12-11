@@ -10,7 +10,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it } from "vitest";
 import { codexLauncher } from "../bundled/codex/launcher";
-import { nodeFileWrites, nodeHost, serveMcp, spawn } from "./node-host";
+import {
+  nodeFileWrites,
+  nodeHost,
+  serveMcp,
+  spawn,
+  toolEnv,
+} from "./node-host";
 
 it("test_serve_mcp_answers_only_its_token", async () => {
   const server = await serveMcp(async (message) => ({
@@ -53,4 +59,25 @@ it("test_codex_home_links_to_the_operators_codex_home", async () => {
   } finally {
     delete process.env.CODEX_HOME;
   }
+});
+
+it("test_each_tool_gets_only_its_own_variables", () => {
+  const from = {
+    PATH: "/bin",
+    HTTPS_PROXY: "http://proxy",
+    OPENAI_API_KEY: "openai",
+    ANTHROPIC_API_KEY: "anthropic",
+    BUZZ_AGENT_SECRET: "never",
+  };
+  expect(toolEnv("codex", from)).toEqual({
+    PATH: "/bin",
+    HTTPS_PROXY: "http://proxy",
+    OPENAI_API_KEY: "openai",
+  });
+  expect(toolEnv("claude", from)).toMatchObject({
+    ANTHROPIC_API_KEY: "anthropic",
+    DISABLE_AUTOUPDATER: "1",
+  });
+  expect(toolEnv("claude", from)).not.toHaveProperty("OPENAI_API_KEY");
+  expect(toolEnv("goose", from)).not.toHaveProperty("BUZZ_AGENT_SECRET");
 });

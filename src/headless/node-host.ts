@@ -3,7 +3,7 @@
 // side. One install of each harness is on PATH, and credentials come from the
 // environment, so there is no managed copy or login flow.
 import { type ChildProcess, spawn as start } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { randomBytes, timingSafeEqual } from "node:crypto";
 import {
   mkdir,
   open,
@@ -40,22 +40,96 @@ const PROGRAMS: Readonly<Record<string, readonly string[]>> = {
 };
 /** The one install on PATH, as the version every managed process reports. */
 const INSTALLED = "installed";
+/** Variables every tool gets: locale, paths, TLS and proxies. */
+const BASELINE =
+  /^(PATH|HOME|USER|SHELL|TERM|TZ|TMPDIR|LANG|LC_\w+|XDG_\w+|SSL_CERT_(FILE|DIR)|NODE_EXTRA_CA_CERTS|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
+/** Each tool's own variables, on top of the baseline. */
+const OWN: Readonly<Record<string, RegExp>> = {
+  goose:
+    /^(GOOSE_\w+|(OPENAI|ANTHROPIC|DATABRICKS|GOOGLE|GEMINI|AZURE_OPENAI|OPENROUTER|OLLAMA|LITELLM|XAI|GROQ|AWS)_\w+)$/,
+  codex: /^(CODEX_\w+|OPENAI_\w+)$/,
+  claude: /^(CLAUDE_\w+|ANTHROPIC_\w+)$/,
+};
+/** Pinned tools never update themselves here. */
+const PINNED: Readonly<Record<string, Record<string, string>>> = {
+  claude: {
+    DISABLE_AUTOUPDATER: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+  },
+};
+
+/** The environment one tool is started with. */
+export function toolEnv(
+  id: string,
+  from: NodeJS.ProcessEnv = process.env,
+): Record<string, string | undefined> {
+  const own = OWN[id];
+  const env: Record<string, string | undefined> = {};
+  for (const [name, value] of Object.entries(from))
+    if (BASELINE.test(name) || own?.test(name)) env[name] = value;
+  return { ...env, ...PINNED[id] };
+}
 const MAX_BODY = 16 * 1024 * 1024;
+/** Unattended safeguards: a runaway output line, a tool that goes quiet
+ * after it was sent work, and one that keeps crashing. */
+const MAX_LINE = 10 * 1024 * 1024;
+const TURN_IDLE_MS = 30 * 60_000;
+const CRASHES = 5;
+const CRASH_WINDOW_MS = 10 * 60_000;
+const crashes = new Map<string, number[]>();
+
+/** Refuses a tool that crashed `CRASHES` times in the last window. */
+function breaker(id: string, now = Date.now()) {
+  const recent = (crashes.get(id) ?? []).filter(
+    (at) => now - at < CRASH_WINDOW_MS,
+  );
+  crashes.set(id, recent);
+  if (recent.length >= CRASHES)
+    throw new Error(
+      `${id} crashed ${CRASHES} times in ten minutes; waiting before starting it again`,
+    );
+}
 
 const expand = (path: string, cwd?: string): string =>
   path.startsWith("~/")
     ? resolve(homedir(), path.slice(2))
     : resolve(cwd ? expand(cwd) : homedir(), path);
 
-function processOf(child: ChildProcess): HostProcess {
+/** Signals the tool's whole process group, so its children stop too. */
+function signal(child: ChildProcess, name: NodeJS.Signals) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  try {
+    if (child.pid && process.platform !== "win32")
+      process.kill(-child.pid, name);
+    else child.kill(name);
+  } catch {
+    child.kill(name);
+  }
+}
+
+function processOf(
+  child: ChildProcess,
+  id: string,
+  idle: () => void,
+): HostProcess {
+  let stopping = false;
   const exited = new Promise<number | null>((done) => {
-    child.once("exit", (code) => done(code));
+    child.once("exit", (code) => {
+      if (!stopping && code !== 0)
+        crashes.get(id)?.push(Date.now());
+      done(code);
+    });
     child.once("error", () => done(null));
   });
   const write = (data: string) =>
-    new Promise<void>((done, fail) =>
-      child.stdin?.write(data, (error) => (error ? fail(error) : done())),
-    );
+    new Promise<void>((done, fail) => {
+      idle();
+      child.stdin?.write(data, (error) => (error ? fail(error) : done()));
+    });
+  const stop = (name: NodeJS.Signals) => {
+    stopping = true;
+    signal(child, name);
+  };
   return {
     write,
     end: async (data) => {
@@ -63,8 +137,8 @@ function processOf(child: ChildProcess): HostProcess {
       child.stdin?.end();
     },
     kill: async () => {
-      child.kill("SIGTERM");
-      const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+      stop("SIGTERM");
+      const timer = setTimeout(() => stop("SIGKILL"), 5000);
       await exited;
       clearTimeout(timer);
     },
@@ -75,7 +149,12 @@ function processOf(child: ChildProcess): HostProcess {
 export function spawn(id: string, options: HostProcessOptions = {}) {
   const program = PROGRAMS[id];
   if (!program) return Promise.reject(new Error(`No process ${id} here`));
-  const env: Record<string, string | undefined> = { ...process.env };
+  try {
+    breaker(id);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const env = toolEnv(id);
   for (const [name, value] of Object.entries(options.env ?? {}))
     env[name] = value ?? undefined;
   // The operator's key is the saved one here, so it is set after `env`.
@@ -85,27 +164,52 @@ export function spawn(id: string, options: HostProcessOptions = {}) {
   const child = start(command, [...args, ...(options.args ?? [])], {
     cwd: options.cwd && expand(options.cwd),
     env,
+    detached: process.platform !== "win32",
     stdio: ["pipe", "pipe", "pipe"],
   });
-  child.stdout
-    ?.setEncoding("utf8")
-    .on("data", (data: string) => options.onStdout?.(data));
+  // Sent work, a tool must say something within TURN_IDLE_MS.
+  let quiet: ReturnType<typeof setTimeout> | undefined;
+  const halt = (why: string) => {
+    process.stderr.write(`${id}: ${why}; stopping it\n`);
+    signal(child, "SIGKILL");
+  };
+  const idle = () => {
+    clearTimeout(quiet);
+    quiet = setTimeout(
+      () => halt("no output for 30 minutes of a turn"),
+      TURN_IDLE_MS,
+    );
+  };
+  child.once("exit", () => clearTimeout(quiet));
+  let line = 0;
+  child.stdout?.setEncoding("utf8").on("data", (data: string) => {
+    clearTimeout(quiet);
+    const end = data.lastIndexOf("\n");
+    line = end < 0 ? line + data.length : data.length - end - 1;
+    if (line > MAX_LINE) return halt("an output line passed 10 MB");
+    options.onStdout?.(data);
+  });
   child.stderr
     ?.setEncoding("utf8")
     .on("data", (data: string) =>
       options.onStderr ? options.onStderr(data) : process.stderr.write(data),
     );
-  return Promise.resolve(processOf(child));
+  return Promise.resolve(processOf(child, id, idle));
 }
 
 /** A Streamable HTTP MCP endpoint answering each POST with one JSON body. */
 export function serveMcp(handler: McpHandler): Promise<HostMcpServer> {
   const token = randomBytes(32).toString("hex");
+  const expected = Buffer.from(`Bearer ${token}`);
+  const authorized = (header: string | undefined) => {
+    const given = Buffer.from(header ?? "");
+    return given.length === expected.length && timingSafeEqual(given, expected);
+  };
   const server = createServer(async (request, response) => {
     if (
       request.method !== "POST" ||
       request.url !== "/mcp" ||
-      request.headers.authorization !== `Bearer ${token}`
+      !authorized(request.headers.authorization)
     ) {
       response.writeHead(request.method === "POST" ? 401 : 405).end();
       return;
@@ -134,7 +238,11 @@ export function serveMcp(handler: McpHandler): Promise<HostMcpServer> {
       done({
         url: `http://127.0.0.1:${port}/mcp`,
         headers: [{ name: "Authorization", value: `Bearer ${token}` }],
-        close: () => new Promise((stopped) => server.close(() => stopped())),
+        close: () =>
+          new Promise((stopped) => {
+            server.close(() => stopped());
+            server.closeAllConnections();
+          }),
         closed,
       });
     });

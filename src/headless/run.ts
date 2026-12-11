@@ -112,7 +112,9 @@ export async function run(root: string) {
       live.session.archives,
       agent.pubkey,
       async () => {
-        console.log(`${agent.name} was removed from the community; stopping it`);
+        console.log(
+          `${agent.name} was removed from the community; stopping it`,
+        );
         await store.retire(agent.pubkey);
         agents = agents.filter((item) => item.pubkey !== agent.pubkey);
         await shutdown();
