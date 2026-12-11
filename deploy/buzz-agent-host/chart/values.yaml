@@ -1,0 +1,8 @@
+image:
+  repository: buzz-agent-host
+  tag: latest
+# The community's relay, wss:// or https://.
+relayUrl: ""
+# Harness credentials, as environment variables from an existing Secret.
+envFromSecret: ""
+storage: 1Gi

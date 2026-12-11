@@ -1,0 +1,33 @@
+# One replica: the host's agents, keys and pair lock live on one volume.
+# Pair with: kubectl exec -it <pod> -- node /opt/buzz-agent-host/buzz-agent-host.mjs pair '<link>'
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ .Release.Name }}
+spec:
+  replicas: 1
+  serviceName: {{ .Release.Name }}
+  selector:
+    matchLabels: { app: {{ .Release.Name }} }
+  template:
+    metadata:
+      labels: { app: {{ .Release.Name }} }
+    spec:
+      securityContext: { fsGroup: 1000 }
+      containers:
+        - name: host
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          env:
+            - name: BUZZ_RELAY_URL
+              value: {{ required "relayUrl is required" .Values.relayUrl | quote }}
+          {{- with .Values.envFromSecret }}
+          envFrom:
+            - secretRef: { name: {{ . }} }
+          {{- end }}
+          volumeMounts:
+            - { name: data, mountPath: /data }
+  volumeClaimTemplates:
+    - metadata: { name: data }
+      spec:
+        accessModes: [ReadWriteOnce]
+        resources: { requests: { storage: {{ .Values.storage }} } }

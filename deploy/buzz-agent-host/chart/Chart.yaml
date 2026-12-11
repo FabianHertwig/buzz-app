@@ -1,0 +1,5 @@
+apiVersion: v2
+name: buzz-agent-host
+description: An example chart that runs a Buzz owner's agents on their own relay connections.
+type: application
+version: 0.1.0
