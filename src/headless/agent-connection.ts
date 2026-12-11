@@ -60,13 +60,15 @@ export async function connectAgent(
     undefined,
     liveReplayLag(info),
   );
-  const session = createRelaySession(transport, {
+  const created = createRelaySession(transport, {
     outboxStorage: memoryOutbox(),
   });
+  await created.restore();
   return {
     origin,
     viewer: transport.viewer ?? (await signer.getPublicKey()),
     scope: transportPartition(transport),
-    session,
+    session: created.session,
+    dispose: () => created.dispose(),
   };
 }

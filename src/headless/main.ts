@@ -1,0 +1,95 @@
+import { createInterface } from "node:readline/promises";
+import { AgentStore } from "./agent-store";
+import { pairAsTarget, parsePairingLink } from "./nip-ab";
+import { readPairingPayload } from "./pairing-payload";
+
+// `buzz-agent-host`: runs a Buzz owner's agents on a server, each connected to
+// its community as itself. `pair` receives agents from the owner's app over
+// NIP-AB; `run` runs them; `status` lists them; `remove` deletes one.
+
+const USAGE = `Usage:
+  buzz-agent-host pair '<nostrpair://… link from the Buzz app>'
+  buzz-agent-host run
+  buzz-agent-host status
+  buzz-agent-host remove <agent pubkey>
+
+Agents and their keys live in $BUZZ_AGENT_HOST_DATA (default /data).`;
+
+const root = process.env.BUZZ_AGENT_HOST_DATA ?? "/data";
+
+async function pair(link: string | undefined) {
+  if (!link) throw new Error(USAGE);
+  const parsed = parsePairingLink(link);
+  const store = new AgentStore(root);
+  // Before the code, so a busy host fails fast.
+  const release = await store.lock();
+  try {
+    const stored = await pairAsTarget(parsed, {
+      async confirm(code) {
+        const prompt = createInterface({
+          input: process.stdin,
+          output: process.stdout,
+        });
+        const answer = await prompt.question(
+          `Does the Buzz app show ${code}? [y/N] `,
+        );
+        prompt.close();
+        return /^y(es)?$/i.test(answer.trim());
+      },
+      async receive(message) {
+        try {
+          await store.save(await readPairingPayload(message));
+          return true;
+        } catch (error) {
+          console.error(`Not added: ${(error as Error).message}`);
+          return false;
+        }
+      },
+    });
+    if (!stored) throw new Error("No agents were added");
+    console.log("Agents added. Start them with: buzz-agent-host run");
+  } finally {
+    await release();
+  }
+}
+
+async function status() {
+  const agents = await new AgentStore(root).list();
+  if (!agents.length) return console.log("No agents on this host.");
+  for (const agent of agents)
+    console.log(`${agent.pubkey}  ${agent.tool}  ${agent.name}`);
+}
+
+async function remove(pubkey: string | undefined) {
+  if (!pubkey || !/^[0-9a-f]{64}$/.test(pubkey)) throw new Error(USAGE);
+  const store = new AgentStore(root);
+  const release = await store.lock();
+  try {
+    if (!(await store.list()).some((agent) => agent.pubkey === pubkey))
+      throw new Error("No such agent on this host");
+    await store.remove(pubkey);
+    console.log("Removed. Restart `run` to stop it if it's running.");
+  } finally {
+    await release();
+  }
+}
+
+async function main([command, argument]: readonly string[]) {
+  switch (command) {
+    case "pair":
+      return pair(argument);
+    case "run":
+      return (await import("./run")).run(root);
+    case "status":
+      return status();
+    case "remove":
+      return remove(argument);
+    default:
+      throw new Error(USAGE);
+  }
+}
+
+main(process.argv.slice(2)).catch((error: Error) => {
+  console.error(error.message);
+  process.exit(1);
+});
