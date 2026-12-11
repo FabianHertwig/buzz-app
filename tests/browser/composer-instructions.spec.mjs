@@ -64,10 +64,11 @@ test("tagging an agent shows its instructions, a block's text and a jump to edit
   await picker.locator(`[data-mention-choice="${honey}"]`).click();
   await expect(picker).toHaveCount(0);
 
-  await expect(trigger).toHaveAccessibleName("4 instruction blocks for Honey");
+  await expect(trigger).toHaveAccessibleName("5 instruction blocks for Honey");
   await trigger.click();
   const popover = page.getByRole("dialog", { name: "Instructions for Honey" });
   await expect(popover.getByText("Set by you")).toBeVisible();
+  await expect(popover.getByText("Kept by Honey")).toBeVisible();
   await expect(popover.getByText("From plugins")).toBeVisible();
   await expect(
     popover.getByText("Base instructions not customized"),
@@ -97,6 +98,22 @@ test("tagging an agent shows its instructions, a block's text and a jump to edit
   expect(
     await page.evaluate(() => window.mentionFixture.instructionJumps),
   ).toEqual([{ kind: "agent", pubkey: honey }]);
+
+  // The agent's core memory reads the same way, and opens its Memory tab.
+  await trigger.click();
+  await popover.getByRole("button", { name: /^Agent memory/ }).click();
+  const memory = page.getByRole("dialog", { name: "Agent memory" });
+  await expect(
+    memory.getByText("I keep the example.org launch checklist current."),
+  ).toBeVisible();
+  await memory.getByRole("button", { name: /Open in Honey’s memory/ }).click();
+  await expect(memory).toHaveCount(0);
+  expect(
+    await page.evaluate(() => window.mentionFixture.instructionJumps),
+  ).toEqual([
+    { kind: "agent", pubkey: honey },
+    { kind: "memory", pubkey: honey },
+  ]);
 
   // A narrow window: the popover spans the window above the composer, as
   // a sheet rising from it.

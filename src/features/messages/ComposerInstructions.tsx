@@ -6,6 +6,7 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import {
   ArrowLeftIcon,
   ArrowUpRightIcon,
+  BrainIcon,
   CaretDownIcon,
   CaretRightIcon,
   CaretUpIcon,
@@ -45,7 +46,14 @@ import type { RelaySession } from "../relay/session";
 import { WorkspaceSettings } from "../solo/WorkspaceSettings";
 import styles from "./ComposerInstructions.module.css";
 
-type Kind = "canvas" | "agent" | "team" | "plugin" | "conversation" | "base";
+type Kind =
+  | "canvas"
+  | "agent"
+  | "team"
+  | "memory"
+  | "plugin"
+  | "conversation"
+  | "base";
 /** Where a row's Edit or Add goes: a host screen, or this chat's Workspace
  * settings, which open here. */
 type Jump = InstructionJump | Readonly<{ kind: "canvas" }>;
@@ -55,7 +63,9 @@ type Row = Readonly<{
   title: string;
   source: string;
   text: string;
-  jump: Readonly<{ label: string; to: Jump }>;
+  /** `verb` names what the screen does with it: Edit, or Open for memory,
+   * which its agent keeps. */
+  jump: Readonly<{ label: string; to: Jump; verb?: "Open" }>;
 }>;
 type EmptyRow = Readonly<{
   id: string;
@@ -83,6 +93,8 @@ function BlockIcon({ kind }: { kind: Kind }) {
       return <RobotIcon {...props} />;
     case "team":
       return <UsersIcon {...props} />;
+    case "memory":
+      return <BrainIcon {...props} />;
     case "plugin":
       return <PuzzleIcon {...props} />;
     case "conversation":
@@ -101,11 +113,17 @@ function rows(
   canvasEditable: boolean,
 ) {
   const yours: Row[] = [];
+  const kept: Row[] = [];
   const plugins: Row[] = [];
   const empty: EmptyRow[] = [];
   const agentSettings = {
     label: `${name}’s settings`,
     to: { kind: "agent", pubkey },
+  } as const;
+  const memory = {
+    label: `${name}’s memory`,
+    to: { kind: "memory", pubkey },
+    verb: "Open",
   } as const;
   for (const block of read.blocks)
     switch (block.kind) {
@@ -144,6 +162,16 @@ function rows(
               ...(block.teams[0] ? { id: block.teams[0].id } : {}),
             },
           },
+        });
+        break;
+      case "memory":
+        kept.push({
+          id: "memory",
+          kind: "memory",
+          title: "Agent memory",
+          source: "Core memory",
+          text: block.text,
+          jump: memory,
         });
         break;
       case "plugin":
@@ -212,6 +240,13 @@ function rows(
       text: "Not on a team",
       action: { label: "Add", to: { kind: "team" } },
     });
+  if (read.memory === null)
+    empty.push({
+      id: "memory",
+      kind: "memory",
+      text: "No core memory yet",
+      action: { label: "Open", to: memory.to },
+    });
   if (!owner.length)
     empty.push({
       id: "base",
@@ -219,7 +254,7 @@ function rows(
       text: "Base instructions not customized",
       action: { label: "Customize", to: { kind: "base" } },
     });
-  return { yours, plugins, empty };
+  return { yours, kept, plugins, empty };
 }
 
 /** Names as one phrase: "Honey", "Honey and Juniper", "A, B and C". */
@@ -309,7 +344,11 @@ export function ComposerInstructions({
     : total
       ? `${total} instruction block${total === 1 ? "" : "s"} for ${localNames}`
       : `No extra instructions for ${localNames}`;
-  const all = current.rows && [...current.rows.yours, ...current.rows.plugins];
+  const all = current.rows && [
+    ...current.rows.yours,
+    ...current.rows.kept,
+    ...current.rows.plugins,
+  ];
   const block = drill ? all?.find((row) => row.id === drill) : undefined;
   const title = block ? block.title : `Instructions for ${current.name}`;
   const go = (to: Jump) => {
@@ -325,7 +364,7 @@ export function ComposerInstructions({
         type="button"
         onClick={() => go(jump.to)}
       >
-        Edit in {jump.label}
+        {jump.verb ?? "Edit"} in {jump.label}
         <ArrowUpRightIcon size={14} aria-hidden="true" />
       </Button>
     );
@@ -482,6 +521,12 @@ export function ComposerInstructions({
                     <section className={styles.group}>
                       <GroupLabel>Set by you</GroupLabel>
                       {current.rows.yours.map(row)}
+                    </section>
+                  )}
+                  {current.rows.kept.length > 0 && (
+                    <section className={styles.group}>
+                      <GroupLabel>Kept by {current.name}</GroupLabel>
+                      {current.rows.kept.map(row)}
                     </section>
                   )}
                   {current.rows.plugins.length > 0 && (

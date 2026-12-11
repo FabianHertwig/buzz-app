@@ -294,11 +294,12 @@ export type InstructionReader = Readonly<{
   /** Opens the screen where the owner edits a block's source. */
   open(jump: InstructionJump): void;
 }>;
-/** A screen that edits an instruction block's source: an agent's settings,
- * a team (or Teams, for none), a plugin's settings, or Agent setup's base
- * instructions. */
+/** A screen that edits or shows an instruction block's source: an agent's
+ * settings or its Memory tab, a team (or Teams, for none), a plugin's
+ * settings, or Agent setup's base instructions. */
 export type InstructionJump =
   | Readonly<{ kind: "agent"; pubkey: string }>
+  | Readonly<{ kind: "memory"; pubkey: string }>
   | Readonly<{ kind: "team"; id?: string }>
   | Readonly<{ kind: "plugin"; id: string }>
   | Readonly<{ kind: "base" }>;

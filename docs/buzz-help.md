@@ -591,9 +591,10 @@ if that desktop app is up and running.
 - **What an agent's next turn carries.** Tag one of your agents in the
   composer, then open the stack button beside Send. It lists the
   instructions that turn carries besides your message: the Solo chat's
-  Canvas, the agent's own instructions, its team, plugin instructions and any
-  changed base instructions. Its count shows on the button. Open a row to
-  read it in full, or use **Edit in …** to go where it is set. An agent that
+  Canvas, the agent's own instructions, its team, its core memory, plugin
+  instructions and any changed base instructions. Its count shows on the
+  button. Open a row to read it in full, or use **Edit in …** (for memory,
+  **Open in …’s memory**) to go where it is set. An agent that
   runs on another device builds its instructions there, so they aren't listed.
 - **Sessions.** By default an agent starts a fresh conversation for each
   thread. Its settings can make it one per channel or one per community.

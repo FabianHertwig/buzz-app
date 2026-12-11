@@ -1,4 +1,4 @@
-import { agentTarget } from "../bundled/agents/routes";
+import { agentMemoryTarget, agentTarget } from "../bundled/agents/routes";
 import type { InstructionReader } from "../features/agents/react";
 import { communityDestination } from "../features/communities/destination";
 import { ownerName } from "../plugins/owner";
@@ -41,6 +41,8 @@ export function instructionReader(services: AppServices): InstructionReader {
       switch (jump.kind) {
         case "agent":
           return void navigation.open(agentTarget(jump.pubkey));
+        case "memory":
+          return void navigation.open(agentMemoryTarget(jump.pubkey));
         case "team":
           return void navigation.open({
             version: 1,

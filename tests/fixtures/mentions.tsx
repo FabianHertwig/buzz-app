@@ -586,6 +586,7 @@ const instructionReader: InstructionReader = {
   sources: (pubkey) =>
     pubkey === first.pubkey
       ? {
+          member: pubkey,
           plugins: [
             {
               plugin: "example.tasks",
@@ -609,6 +610,8 @@ const instructionReader: InstructionReader = {
           facts: { scope: "thread", place: "conversation" },
           solo: false,
           elsewhere: false,
+          memory: async () =>
+            "I am Honey. I keep the example.org launch checklist current.",
         }
       : undefined,
   subscribe: () => () => {},
