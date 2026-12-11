@@ -61,6 +61,7 @@ import { AgentInventoryDrag, DraggableAgentRow } from "./AgentInventoryDrag";
 import { useAgentOrder } from "./agent-order";
 import { AgentCreateDialog, TypeIcon } from "./AgentCreateDialog";
 import { AddRemoteAgentsDialog } from "./AddRemoteAgentsDialog";
+import { RemoteAgentTabs } from "./RemoteAgentTabs";
 import { NewAgentTile } from "./NewAgentTile";
 import type { ChannelChoice } from "../../features/agents/attention";
 import {
@@ -1789,6 +1790,7 @@ function AgentPeek({
             It runs on your own server with buzz-agent-host, which holds its
             key.
           </p>
+          <RemoteAgentTabs agents={agents} agent={agent} type={type} />
           <AgentDelete agents={agents} agent={agent} onRemoved={onRemoved} />
         </>
       ) : agent.place === "elsewhere" ? (

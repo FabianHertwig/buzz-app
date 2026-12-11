@@ -425,6 +425,9 @@ export class CommunityChanged extends Error {
 }
 
 /** Whether `value` can be sent as JSON, as every session's tool list is. */
+/** Equal as their JSON: a listed agent's config is rebuilt each update. */
+const sameJson = (a: unknown, b: unknown) =>
+  JSON.stringify(a) === JSON.stringify(b);
 const serializable = (value: unknown) => {
   try {
     JSON.stringify(value);
@@ -4796,7 +4799,8 @@ export class AgentsService extends Service implements Agents {
   }
 
   configHistory = (key: AgentKey): ConfigHistory | undefined => {
-    const agent = this.liveMember(key);
+    const agent =
+      this.liveMember(key) ?? this.selfHostedIdentity(pubkeyOf(key));
     const pubkey = pubkeyOf(key);
     const config = agent && this.communityConfigs.get(this.configHome(agent));
     const sides = config?.history(pubkey);
@@ -4925,6 +4929,20 @@ export class AgentsService extends Service implements Agents {
     onRevision?: (side: Side, revision: string) => void,
   ) {
     const identity = this.liveMember(key);
+    const selfHosted = !identity && this.selfHostedIdentity(pubkeyOf(key));
+    if (selfHosted) {
+      if (change.name !== undefined || change.picture !== undefined)
+        throw new Error("Its server keeps its name and picture");
+      if (change.config !== undefined)
+        await this.saveSynced(
+          selfHosted,
+          change.config as object,
+          change.base,
+          onRevision,
+        );
+      this.update();
+      return;
+    }
     // A hosted agent's key is its pubkey.
     if (!identity)
       return this.exclusive(key, () => this.saveHosted(key, change));
@@ -7634,7 +7652,11 @@ export class AgentsService extends Service implements Agents {
             owner: binding.viewer,
             relay,
             ...(row.selfHosted
-              ? { place: "elsewhere" as const, selfHosted: true as const }
+              ? {
+                  place: "elsewhere" as const,
+                  selfHosted: true as const,
+                  ...this.selfHostedConfig(row.pubkey),
+                }
               : {
                   place: types.get(row.runtime)?.remote
                     ? ("hosted" as const)
@@ -7678,7 +7700,8 @@ export class AgentsService extends Service implements Agents {
       | "selfHosted"
       | "protection"
       | "protectionRevision"
-    >,
+    > &
+      Partial<Pick<Agent, "config" | "configBase" | "configProblem">>,
   ): Agent {
     const origin = originOf(fields.relay);
     const scope = origin && this.bound.get(origin)?.binding?.scope;
@@ -7698,7 +7721,10 @@ export class AgentsService extends Service implements Agents {
       prior.unfinished === fields.unfinished &&
       prior.protectionRevision === fields.protectionRevision &&
       prior.protection === fields.protection &&
-      prior.strandedError === strandedError
+      prior.strandedError === strandedError &&
+      sameJson(prior.config, fields.config) &&
+      sameJson(prior.configBase, fields.configBase) &&
+      prior.configProblem === fields.configProblem
     )
       return prior;
     const agent: Agent = Object.freeze({
@@ -7710,7 +7736,7 @@ export class AgentsService extends Service implements Agents {
       skipped: EMPTY,
       timers: EMPTY,
       attentionEnabled: false,
-      config: undefined,
+      config: fields.config,
     });
     this.shown.set(fields.pubkey, agent);
     return agent;
@@ -8354,7 +8380,39 @@ export class AgentsService extends Service implements Agents {
   }
   /** Whether the agent is still a member of its home community. */
   private homeRemains(pubkey: string) {
-    return this.liveRows(pubkey).some((row) => row.key === pubkey);
+    return (
+      this.liveRows(pubkey).some((row) => row.key === pubkey) ||
+      !!this.selfHostedIdentity(pubkey)
+    );
+  }
+  /** A listed self-hosted agent as the identity its config syncs under: it
+   * has no local row, and its home is the community that lists it. */
+  private selfHostedIdentity(pubkey: string): AgentIdentity | undefined {
+    for (const [origin, { binding }] of this.bound) {
+      const row = binding && this.rowOf(origin, pubkey);
+      if (binding && row?.selfHosted && row.runtime)
+        return {
+          pubkey,
+          relay: wssOf(binding.origin),
+          owner: binding.viewer,
+          type: row.runtime,
+          name: row.name,
+          deleted: false,
+        };
+    }
+    return undefined;
+  }
+  /** A self-hosted agent's synced config, as its tabs show and save it. */
+  private selfHostedConfig(pubkey: string) {
+    const identity = this.selfHostedIdentity(pubkey);
+    const editor = identity && this.editorConfig(identity, {});
+    return editor
+      ? {
+          config: editor.config,
+          configBase: editor.base,
+          ...(editor.problem && { configProblem: editor.problem }),
+        }
+      : {};
   }
   /** Which config sides the agent has synced: its home community's binding. */
   private configBinding(
@@ -9314,6 +9372,14 @@ export class AgentsService extends Service implements Agents {
               agent,
               (this.records[agent.pubkey] ?? agent).config as object,
             ),
+          )
+          .concat(
+            this.rowsOf(origin)
+              .filter((row) => row.selfHosted && row.runtime)
+              .flatMap((row) => {
+                const identity = this.selfHostedIdentity(row.pubkey);
+                return identity ? [this.configAgent(identity, {})] : [];
+              }),
           ),
       );
 

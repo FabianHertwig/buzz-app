@@ -33060,3 +33060,21 @@ it("lists agents a server took over pairing with the self-hosted tag", async () 
     expect.any(AbortSignal),
   );
 });
+
+it("keeps a self-hosted agent's name with its server", async () => {
+  const { service } = await setup({
+    listed: [
+      record(sibling, {
+        tags: [
+          ["d", sibling],
+          ["runtime", "buzz.goose/goose"],
+          ["remote", "self-hosted"],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(service.find(sibling)?.selfHosted).toBe(true));
+  await expect(service.save(sibling, { name: "New" })).rejects.toThrow(
+    "Its server keeps its name and picture",
+  );
+});

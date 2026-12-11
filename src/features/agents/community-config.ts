@@ -429,6 +429,9 @@ export function agentConfigs(
       return;
     }
     // The agent reads its own config (NIP-AP), so it is a member first.
+    // A self-hosted agent has no profile until its server connects it, so
+    // `owns` refuses it here and its config stays unbound. Whether its
+    // owner's listing may stand in is Will's call (access control).
     const member = await channels.addMember(channel.id, agent.pubkey, signal);
     if (member.status !== "confirmed")
       throw new Error(member.error ?? "The agent's membership is unconfirmed");
