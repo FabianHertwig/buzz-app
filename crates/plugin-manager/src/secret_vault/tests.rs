@@ -353,6 +353,28 @@ fn moved_edited_or_differently_keyed_rows_never_read() {
 }
 
 #[test]
+fn a_missing_owner_lock_cannot_hide_a_saved_credential_from_clear() {
+    let f = fixture();
+    let profile = ns("p");
+    f.vault.save(A, &profile, PLUGIN, &api(), VALUE).unwrap();
+    fs::remove_file(f.root.owner_lock(A)).unwrap();
+    assert_eq!(
+        f.vault.read(A, &profile, PLUGIN, &api()),
+        Err(Error::Unreadable)
+    );
+    assert_eq!(
+        f.vault.clear(A, &profile, PLUGIN, "api"),
+        Err(Error::Unreadable)
+    );
+    assert!(!f.root.owner_lock(A).exists());
+    f.vault.reset(A).unwrap();
+    assert_eq!(
+        f.vault.read(A, &profile, PLUGIN, &api()),
+        Err(Error::Missing)
+    );
+}
+
+#[test]
 fn missing_or_refused_keys_never_create_or_reset() {
     let f = fixture();
     f.vault.save(A, &ns("p"), PLUGIN, &api(), VALUE).unwrap();

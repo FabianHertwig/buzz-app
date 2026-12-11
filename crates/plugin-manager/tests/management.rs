@@ -200,6 +200,27 @@ fn fixture() -> (tempfile::TempDir, Manager, PathBuf) {
 }
 
 #[test]
+fn a_credential_declaration_cannot_make_the_shared_registry_unreadable() {
+    let (_temp, manager, source) = fixture();
+    manager.install(&source).unwrap();
+    let registry = manager.storage_root().join("registry.json");
+    let before = fs::read(&registry).unwrap();
+    fs::write(
+        source.join("manifest.json"),
+        r#"{"id":"example.page","name":"Example","apiVersion":1,
+        "host":{"networkOrigins":["https://api.example.com"],"secrets":[{"id":"api-key",
+        "label":"Example key","origins":["https://api.example.com"],
+        "header":"authorization","scheme":"Bearer"}]}}"#,
+    )
+    .unwrap();
+    sign(&source);
+    assert!(install_error(&manager, &source).contains("credential"));
+    assert!(manager.reload("example.page").is_err());
+    assert_eq!(fs::read(&registry).unwrap(), before);
+    manager.change("enable", "example.page").unwrap();
+}
+
+#[test]
 fn a_semicolon_path_parameter_declaration_is_refused_at_install_and_the_catalog_stays_readable() {
     let (temp, manager, source) = fixture();
     manager.install(&source).unwrap();

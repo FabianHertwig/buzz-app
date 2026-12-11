@@ -29,6 +29,8 @@ const PLATFORM: &str = "windows";
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct Cleanup {
     policy: u32,
+    /// The native completion count when this launch committed the intent.
+    pub(super) finished_before: u64,
     platform: String,
     /// The human key store the sign-out removes the key from.
     service: String,
@@ -101,6 +103,7 @@ impl Paths {
     fn cleanup(&self) -> Result<Cleanup, &'static str> {
         let cleanup = Cleanup {
             policy: POLICY,
+            finished_before: super::finished(&self.finished).map_err(|_| "sign-out count")?,
             platform: PLATFORM.into(),
             service: self.service.clone(),
             app_data: Native::of(&self.app_data),

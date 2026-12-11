@@ -84,7 +84,6 @@ fn identity(store: &Arc<Memory>) -> Identity {
         state: State::Unread,
         store: Box::new(store.clone()),
         legacy: None,
-        preparing: false,
     }
 }
 fn fixture() -> Key {
@@ -1008,8 +1007,12 @@ async fn the_current_viewer_is_known_without_reading_storage() {
     assert_eq!(reopened.current_viewer().unwrap(), Some(created.clone()));
     // Known while another operation holds the signing state.
     let busy = host.0.lock().unwrap();
+    let (owner, fence) = host.prepare_sign_out().unwrap();
+    assert_eq!(owner.as_deref(), Some(created.as_str()));
     assert_eq!(host.current_viewer().unwrap(), Some(created));
     drop(busy);
+    assert!(host.viewer().await.is_err());
+    drop(fence);
     // A denied or malformed read stays unknown.
     *store.denied.lock().unwrap() = true;
     let denied = IdentityHost::new(identity(&store));
@@ -1041,16 +1044,16 @@ async fn a_sign_out_fence_holds_off_identity_changes_and_never_reopens_a_closed_
     assert!(host.prepare_sign_out().is_err());
     drop(busy);
     // Fenced, no identity can appear under the owner the sign-out records.
-    let fence = host.prepare_sign_out().unwrap();
-    assert_eq!(*fence.owner(), None);
+    let (owner, fence) = host.prepare_sign_out().unwrap();
+    assert_eq!(owner, None);
     assert!(create().await.is_err());
     assert!(store.saved.lock().unwrap().is_none());
     assert!(host.prepare_sign_out().is_err());
     // A withdrawn sign-out lets identity changes run again.
     drop(fence);
     let created = create().await.unwrap();
-    let fence = host.prepare_sign_out().unwrap();
-    assert_eq!(*fence.owner(), Some(created.clone()));
+    let (owner, fence) = host.prepare_sign_out().unwrap();
+    assert_eq!(owner, Some(created.clone()));
     assert!(host
         .try_commit_managed_consent::<()>(&created, || panic!("fenced identity committed"))
         .is_err());

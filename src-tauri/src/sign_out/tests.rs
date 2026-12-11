@@ -1164,11 +1164,7 @@ fn an_uncertain_intent_closes_signing_before_identity_runs_again() {
             .try_commit_managed_consent(&viewer, || Ok(()))
             .is_ok()
     };
-    let owner = || {
-        identity
-            .prepare_sign_out()
-            .map(|fence| (fence.owner().clone(), fence))
-    };
+    let owner = || identity.prepare_sign_out();
     let folder = paths.app_data.parent().unwrap().to_owned();
     // Refused before the rename: nothing was recorded, so identity runs again.
     set(&folder, 0o500);
@@ -2208,17 +2204,23 @@ fn a_sign_out_an_older_build_finished_removes_the_current_key_once() {
         Ok(())
     };
     assert_eq!(
-        reconcile_sign_outs(&instance, remove, unsynced),
+        reconcile_sign_outs(&instance.finished, instance.seen, remove, unsynced),
         Err(FAILED.into())
     );
     assert_eq!(fs::read_to_string(&seen).unwrap(), "3");
     assert_eq!(
-        reconcile_sign_outs(&instance, || panic!("removed"), unsynced),
+        reconcile_sign_outs(
+            &instance.finished,
+            instance.seen,
+            || panic!("removed"),
+            unsynced
+        ),
         Err(FAILED.into())
     );
     let synced = Cell::new(false);
     reconcile_sign_outs(
-        &instance,
+        &instance.finished,
+        instance.seen,
         || panic!("removed"),
         |_| {
             synced.set(true);
@@ -2606,6 +2608,18 @@ fn credentials_that_cant_be_removed_are_left_and_the_sign_out_still_finishes() {
 }
 
 #[test]
+fn a_startup_error_includes_the_cleanup_warning_after_retiring_the_record() {
+    let (_dir, paths, keys) = with_credentials();
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    keys.refuse_delete.store(true, Ordering::SeqCst);
+    // Both the old and current agents folders exist, so migration stops startup.
+    fs::create_dir(paths.app_data.join(migrate_agents::LEGACY)).unwrap();
+    let error = boot(&paths, no_agents, |_| Ok(())).err().unwrap();
+    assert!(intent(&paths).is_none() && keys.has(OWNER_A));
+    assert!(error.contains("agents2") && error.contains(LEFT), "{error}");
+}
+
+#[test]
 fn credentials_in_use_are_never_removed_under_their_lock() {
     let (_dir, paths, keys) = with_credentials();
     let before = vault_files(&paths);
@@ -2797,22 +2811,66 @@ fn a_sign_out_where_this_plugin_home_is_bound_finishes_from_this_launch_before_i
 }
 
 #[test]
-fn a_sign_out_from_another_data_folder_that_cant_finish_still_says_what_may_remain() {
+fn finishing_another_folders_sign_out_preserves_a_later_shared_key() {
+    let (dir, b, keys) = with_keys();
+    let a = elsewhere(dir.path(), &b, &keys);
+    let key = Cell::new(Some("original"));
+    let remove = || {
+        key.set(None);
+        Ok(())
+    };
+    let launch = |paths: &Paths| {
+        let instance = boot(paths, no_agents, |_| remove()).unwrap();
+        forget_signed_out_key(&instance, paths, remove).unwrap();
+        instance
+    };
+    let first = launch(&a);
+    first.begin(PLAIN).unwrap();
+    sign_out_as(&a, PLAIN, Some(OWNER_A));
+    drop(first);
+    let second = launch(&b);
+    assert_eq!(key.get(), None);
+    assert!(intent(&a).is_none() && !a.marker.exists());
+    key.set(Some("replacement"));
+    drop(second);
+    let _returned = launch(&a);
+    assert_eq!(key.get(), Some("replacement"));
+}
+
+#[test]
+fn a_failed_acknowledgment_blocks_sign_in_and_retries_without_repeating_the_wipe() {
+    let (dir, b, keys) = with_keys();
+    let a = elsewhere(dir.path(), &b, &keys);
+    sign_out_as(&a, WIPE, Some(OWNER_A));
+    let staged = a.finished.with_file_name(format!(
+        ".{}.sign-outs-seen.staged",
+        buzz_credential_store::HUMAN_STORE
+    ));
+    fs::create_dir(&staged).unwrap();
+    assert_eq!(boot(&b, no_agents, |_| Ok(())).err(), Some(FAILED.into()));
+    assert!(!a.marker.exists() && intent(&a).is_some());
+    assert_eq!(finished(&a.finished).unwrap(), 1);
+
+    fs::remove_dir(&staged).unwrap();
+    fs::create_dir_all(&a.app_data).unwrap();
+    let archive = a.app_data.join("archive.sqlite3");
+    fs::write(&archive, "new data").unwrap();
+    drop(boot(&b, no_agents, |_| panic!("key already removed")).unwrap());
+    assert!(intent(&a).is_none());
+    assert_eq!(fs::read_to_string(archive).unwrap(), "new data");
+    assert_eq!(finished(&a.finished).unwrap(), 1);
+}
+
+#[test]
+fn a_failed_shared_key_removal_stops_the_other_folder_opening() {
     let (dir, paths, keys) = with_keys();
     let elsewhere = elsewhere(dir.path(), &paths, &keys);
     sign_out_as(&elsewhere, PLAIN, Some(OWNER_A));
-    // Its credentials can't be removed, then neither can its key: this
-    // launch still opens, and says some may remain without claiming it finished.
-    keys.refuse_delete.store(true, Ordering::SeqCst);
-    let instance = boot(&paths, no_agents, |_| Err("denied".into())).unwrap();
-    keys.refuse_delete.store(false, Ordering::SeqCst);
-    assert_eq!(instance.warning(), Some(UNFINISHED));
+    let result = boot(&paths, no_agents, |_| Err("denied".into()));
+    assert!(!keys.has(OWNER_A), "plugin cleanup succeeded");
+    assert_eq!(result.err(), Some(FAILED.into()));
     assert!(intent(&elsewhere).is_some() && elsewhere.marker.exists());
-    assert!(keys.has(OWNER_A));
     assert_eq!(home(&paths).custody().unwrap(), 0);
-    let refused = credentials(&paths).read(OWNER_B, &"c".repeat(64), SAVED_PLUGIN, &saved_slot());
-    assert!(matches!(refused, Err(secret_vault::Error::Foreign)));
-    drop(instance);
     // Still recorded, so the next launch finishes it.
     let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
     assert_eq!(instance.warning(), None);
@@ -2825,11 +2883,13 @@ fn a_running_copy_of_the_recorded_storage_holds_its_replay() {
     let (dir, paths, keys) = with_keys();
     let elsewhere = elsewhere(dir.path(), &paths, &keys);
     sign_out_as(&elsewhere, PLAIN, Some(OWNER_A));
-    // An older Buzz there holds only its own key lock: this launch opens,
-    // leaving that sign-out and its home's credentials for later.
+    // The sign-in is shared. Neither folder may open over the pending removal.
     let running = File::create(&elsewhere.key_lock).unwrap();
     running.lock_shared().unwrap();
-    drop(boot(&paths, no_agents, |_| panic!("the key stays")).unwrap());
+    assert_eq!(
+        boot(&paths, no_agents, |_| panic!("the key stays")).err(),
+        Some(BUSY.into())
+    );
     assert!(intent(&elsewhere).is_some() && keys.has(OWNER_A));
     assert!(elsewhere.marker.exists());
     drop(running);
@@ -2961,10 +3021,35 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
         read_saved(&paths, OWNER_B),
         Err(secret_vault::Error::SigningOut)
     );
-    let _instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
+    let _instance = boot(&paths, no_agents, |_| panic!("the new key stays")).unwrap();
     assert!(intent(&paths).is_none() && !keys.has(OWNER_A) && keys.has(OWNER_B));
-    // The newer launch repeats the local cleanup the older one did.
-    assert_eq!(finished(&paths.finished).unwrap(), 3);
+    assert_eq!(finished(&paths.finished).unwrap(), 2);
+}
+
+#[test]
+fn a_completed_wipe_does_not_erase_new_data_but_an_interrupted_write_still_finishes() {
+    let (_dir, paths) = fixture();
+    let archive = paths.app_data.join("archive.sqlite3");
+    sign_out_as(&paths, WIPE, Some(OWNER_A));
+    finish_pending(&paths, no_agents, |_| Ok(())).unwrap();
+    fs::create_dir_all(&paths.app_data).unwrap();
+    fs::write(&archive, "new data").unwrap();
+    drop(boot(&paths, no_agents, |_| panic!("already removed")).unwrap());
+    assert_eq!(fs::read_to_string(&archive).unwrap(), "new data");
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
+
+    // Same missing marker, but this time the launch stopped between writes.
+    sign_out_as(&paths, WIPE, Some(OWNER_A));
+    fs::remove_file(&paths.marker).unwrap();
+    drop(
+        boot(&paths, no_agents, |_| {
+            assert_eq!(pending(&paths.marker).unwrap(), Some(WIPE));
+            Ok(())
+        })
+        .unwrap(),
+    );
+    assert!(!archive.exists() && !paths.marker.exists() && intent(&paths).is_none());
+    assert_eq!(finished(&paths.finished).unwrap(), 2);
 }
 
 #[test]

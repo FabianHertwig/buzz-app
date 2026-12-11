@@ -1269,7 +1269,12 @@ impl Vault {
             return Err(Error::Invalid("identity"));
         }
         let Some(file) = self.root.lock_file(&self.root.owner_lock(viewer), create)? else {
-            return Ok(None);
+            // Losing the lock must not make Clear report success on a surviving vault.
+            return match fs::symlink_metadata(self.root.owner_file(viewer)) {
+                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(io(error)),
+                Ok(_) => Err(Error::Unreadable),
+            };
         };
         let handle = file.try_clone().map_err(io)?;
         Ok(Some((Lock::take(file, exclusive)?, handle)))

@@ -208,7 +208,7 @@ fn apply_one(
         .iter()
         .find(|c| c.path == path && c.manifest.id == plugin.id)
         .ok_or("The pinned version is not this plugin")?;
-    if let Err(reason) = candidate.manifest.check_buzz_version(manager.buzz_version) {
+    if let Err(reason) = manager.check_install(&candidate.manifest) {
         remember_needs_newer_buzz(manager, &pin(plugin))?;
         return Err(reason);
     }

@@ -78,8 +78,13 @@ publishers. Manage the file with `buzzodz plugin trust`.
 
 ### Saved credentials
 
-A plugin can declare credential slots in `host.secrets`; entering a value isn't
-available yet. Saved values live outside every app data folder, profile and
+A plugin can declare credential slots in `host.secrets` for access review.
+Until Stable can read those declarations in the shared registry, Buzz and
+`buzzodz` refuse to install, update, reload or roll back to a release that
+declares them. The installed version and its credentials stay in place.
+Entering a value isn't available yet.
+
+Saved values live outside every app data folder, profile and
 plugin home, under the OS account's home in
 `.buzz-plugin-vaults/<build>/<home ID>/`, one folder per plugin home. Copies of
 Buzz using the same plugin home share its saved credentials; a copy using
@@ -131,15 +136,15 @@ only checked for shape until a row is decrypted.
 - If the copy whose data folder a plugin home is bound to signs out and
   doesn't finish, any copy using that plugin home finishes the recorded cleanup
   at launch, without taking over the credentials.
-- Each sign-out is also recorded where Buzz builds from before these vaults
-  look, so an older build opened next still finishes it, removing the human key
-  and, for an erase, local data. It can't remove saved credentials, which keep
-  refusing every use until a newer Buzz opens and repeats the sign-out,
-  removing whichever human key is saved by then. For an erase, it also erases
-  local data again, and agent keys if chosen, even data made since the older
-  build finished. If Buzz stops between saving
-  the two records, an older build may not see the sign-out at all. Sign out and
-  erase is unavailable while `.buzz-foundation` is a link.
+- Older builds can finish the native sign-out or erase using the same marker.
+  Saved plugin credentials stay unavailable until a newer Buzz finishes their
+  cleanup. It preserves keys and data created after the native sign-out.
+  If Buzz stops between writing the two records, reopen the newer Buzz to
+  finish signing out. An older build may still miss the marker in that case.
+  Sign out and erase is unavailable while `.buzz-foundation` is a link.
+- If the human key or other required data couldn't be removed, Buzz stops
+  before opening the account, even when it started from another data folder.
+  The next launch retries the unfinished work.
 - If Buzz can't read a pending sign-out, it doesn't start and removes nothing.
   Open the newest Buzz you've used: an older build can't read a newer build's
   record. If it still won't start, the record is damaged or its folders can't

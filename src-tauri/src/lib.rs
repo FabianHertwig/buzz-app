@@ -1101,13 +1101,14 @@ pub fn run() {
         )
         .and_then(|instance| {
             sign_out::forget_signed_out_key(&instance, &paths, identity::remove_current_key)
+                .map_err(|error| sign_out::with_warning(error, instance.warning()))
                 .map(|()| instance)
         })
         .unwrap_or_else(|message| sign_out::exit_with(&message))
     });
     let left = instance.as_ref().and_then(sign_out::Instance::warning);
     let federated_identity = federated_identity::FederatedIdentity::new()
-        .unwrap_or_else(|message| sign_out::exit_with(&message));
+        .unwrap_or_else(|message| sign_out::exit_with(&sign_out::with_warning(message, left)));
     let identity = IdentityHost::default();
     let identifier = context.config().identifier.clone();
     let buzz_version = context.package_info().version.to_string();

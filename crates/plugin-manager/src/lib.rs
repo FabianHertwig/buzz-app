@@ -1423,6 +1423,8 @@ pub struct Manager {
     vault: secret_vault::Result<secret_vault::Root>,
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
+    /// Only isolated tests can opt in until Stable reads `host.secrets` in registry.json.
+    allow_secret_installs: bool,
 }
 /// Exclusive credential management for one action in one profile.
 struct Credentials<'a> {
@@ -1535,7 +1537,24 @@ impl Manager {
             vault,
             home,
             buzz_version: None,
+            allow_secret_installs: false,
         })
+    }
+    /// Check before writing an artifact or purging the installed version's credentials.
+    fn check_install(&self, manifest: &Manifest) -> Result<()> {
+        manifest.check_buzz_version(self.buzz_version)?;
+        if !self.allow_secret_installs
+            && manifest
+                .host
+                .as_ref()
+                .is_some_and(|host| !host.secrets.is_empty())
+        {
+            return Err(
+                "This version of Buzz can't install plugins that request saved credentials yet."
+                    .into(),
+            );
+        }
+        Ok(())
     }
     /// Refuse to install a plugin, or update, reload or roll one back, when its
     /// manifest needs a newer Buzz than `version`. The desktop passes its own version. Without
@@ -2008,7 +2027,7 @@ impl Manager {
         let own = self.own_publisher_unlocked(release.publisher().as_deref());
         self.trust().check(release.publisher().as_deref(), &own)?;
         let manifest = artifact.manifest.clone();
-        manifest.check_buzz_version(self.buzz_version)?;
+        self.check_install(&manifest)?;
         let readme_revision = artifact.readme_revision();
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
@@ -2186,7 +2205,7 @@ impl Manager {
                             p.previous_signature.as_ref(),
                             &own,
                         )?;
-                        a.manifest.check_buzz_version(self.buzz_version)?;
+                        self.check_install(&a.manifest)?;
                         authorized(p.enabled, &a.manifest)?;
                         p.current = previous;
                         p.current_signature = p.previous_signature.take();
@@ -2272,7 +2291,7 @@ impl Manager {
         let own = self.own_publisher_unlocked(release.publisher().as_deref());
         self.trust().check(release.publisher().as_deref(), &own)?;
         let manifest = artifact.manifest.clone();
-        manifest.check_buzz_version(self.buzz_version)?;
+        self.check_install(&manifest)?;
         let readme_revision = artifact.readme_revision();
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
@@ -3930,7 +3949,8 @@ mod tests {
     fn saved_credentials_never_outlive_the_policy_or_plugin_they_were_saved_for() {
         use secret_vault::Error;
         let temp = tempfile::tempdir().unwrap();
-        let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        let mut manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        manager.allow_secret_installs = true;
         let source = temp.path().join("build");
         fs::create_dir(&source).unwrap();
         fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
@@ -4578,9 +4598,11 @@ mod tests {
         use secret_vault::Error;
         let temp = tempfile::tempdir().unwrap();
         let open = |version: &str| {
-            Manager::open(Some(temp.path().into()), "test", false)
+            let mut manager = Manager::open(Some(temp.path().into()), "test", false)
                 .unwrap()
-                .with_buzz_version(version)
+                .with_buzz_version(version);
+            manager.allow_secret_installs = true;
+            manager
         };
         let source = temp.path().join("build");
         fs::create_dir(&source).unwrap();
@@ -4642,6 +4664,13 @@ mod tests {
         let previous = plugin.previous.unwrap();
         // The refused rollback removes no saved credential.
         assert!(read().is_ok());
+        // Even with the right version, a shared registry that cannot accept
+        // credential slots must refuse before purging the current one.
+        let mut restricted = newer.clone();
+        restricted.allow_secret_installs = false;
+        assert!(restricted.change("rollback", "example.page").is_err());
+        assert!(read().is_ok());
+        assert_eq!(plugin_info(&newer).revision, current);
         // The Buzz it needs can still roll back, which purges as usual.
         newer.change("rollback", "example.page").unwrap();
         let plugin = newer
