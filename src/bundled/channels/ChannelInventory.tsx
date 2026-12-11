@@ -138,7 +138,10 @@ import {
   PlusIcon,
   XIcon,
 } from "../../shared/design-system/icons";
-import { usePinnedSidebarChannels } from "../../features/sidebar/sidebar-pins";
+import {
+  usePinnedSidebarChannels,
+  usePinnedSidebarSections,
+} from "../../features/sidebar/sidebar-pins";
 import { ChannelReadMenuItem } from "./ChannelReadMenuItem";
 import { ChannelCopyLinkMenuItem } from "./ChannelCopyLinkMenuItem";
 import {
@@ -1040,6 +1043,14 @@ export function ChannelInventory({
       });
   }, []);
   const pinnedChannels = usePinnedSidebarChannels(scope);
+  const pinnedSections = usePinnedSidebarSections(scope);
+  const sectionStickyPin = (sectionKey: string) =>
+    scope
+      ? {
+          pinned: pinnedSections.isPinned(sectionKey),
+          onToggle: () => pinnedSections.toggle(sectionKey),
+        }
+      : undefined;
   const hiddenDmSet = useMemo(
     () => new Set([...hiddenDms.hiddenIds, ...dmVisibility.hidden]),
     [hiddenDms.hiddenIds, dmVisibility.hidden],
@@ -2956,6 +2967,7 @@ export function ChannelInventory({
                         sectionKey={section.key}
                         title={section.title}
                         hideMoreActions={!orderWritable}
+                        stickyPin={sectionStickyPin(section.key)}
                         open={!sidebar.collapsed.includes(section.key)}
                         onToggle={(open) => sidebar.toggle(section.key, open)}
                       >
@@ -2974,6 +2986,7 @@ export function ChannelInventory({
                         }
                         reorderable={orderWritable}
                         move={sectionMove(section.key)}
+                        stickyPin={sectionStickyPin(section.key)}
                         sectionKey={section.key}
                         title={section.title}
                         icon={section.icon}
@@ -3429,6 +3442,7 @@ export function ChannelInventory({
                     reorderable={reorderable}
                     onRowsCommitted={sidebar.retryReveal}
                     move={reorderable ? sectionMove(sectionKey) : undefined}
+                    stickyPin={sectionStickyPin(sectionKey)}
                   />
                 ),
               };

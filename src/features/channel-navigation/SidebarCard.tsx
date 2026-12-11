@@ -74,6 +74,7 @@ export function SidebarCard({
   groupIndex,
   reorderable,
   move,
+  stickyPin,
   onRowsCommitted,
 }: {
   entry: RegisteredSidebarCard;
@@ -87,6 +88,7 @@ export function SidebarCard({
   groupIndex: number;
   reorderable: boolean;
   move: Move;
+  stickyPin?: { pinned: boolean; onToggle(): void } | undefined;
   onRowsCommitted?: () => void;
 }) {
   // A failed card stops rendering its body; Retry renders it again.
@@ -112,6 +114,7 @@ export function SidebarCard({
     onToggle,
     // Move up and Move down show only on a card that can move.
     move: reorderable ? move : undefined,
+    stickyPin,
     hideMoreActions: !reorderable,
   };
   return (

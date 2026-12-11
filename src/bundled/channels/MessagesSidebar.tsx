@@ -22,6 +22,7 @@ import { SidebarTour } from "./SidebarTour";
 import { SidebarUnread } from "./SidebarUnread";
 import { SidebarSection } from "./SidebarSection";
 import { SidebarCardFrame } from "./SidebarCardFrame";
+import { usePinnedSidebarSections } from "../../features/sidebar/sidebar-pins";
 import { SIDEBAR_PAGES_SECTION } from "../../features/relay/sidebar-preferences";
 import { sidebarSectionTitle } from "./sidebar-sections";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -170,8 +171,13 @@ function ScopedSidebar({
       {props.creationAction}
     </div>
   );
-  const sidebarHeader = (pinnedChannels?: ReactNode) => {
-    const hasPinned = !!(props.pinnedNavigation || pinnedChannels);
+  const pinnedSections = usePinnedSidebarSections(scope);
+  const sidebarHeader = (
+    pinnedChannels?: ReactNode,
+    pinnedSectionContent?: ReactNode,
+  ) => {
+    const hasPinnedItems = !!(props.pinnedNavigation || pinnedChannels);
+    const hasPinned = hasPinnedItems || !!pinnedSectionContent;
     if (!restriction && !hasPinned) return undefined;
     return (
       <>
@@ -187,12 +193,15 @@ function ScopedSidebar({
         )}
         {hasPinned && (
           <div className={styles.pinnedRegion} data-sidebar-pinned="">
-            <SidebarCardFrame sectionKey="pinned" headerless>
-              <div className={styles.pinnedItems}>
-                {props.pinnedNavigation}
-                {pinnedChannels}
-              </div>
-            </SidebarCardFrame>
+            {hasPinnedItems && (
+              <SidebarCardFrame sectionKey="pinned" headerless>
+                <div className={styles.pinnedItems}>
+                  {props.pinnedNavigation}
+                  {pinnedChannels}
+                </div>
+              </SidebarCardFrame>
+            )}
+            {pinnedSectionContent}
           </div>
         )}
       </>
@@ -252,18 +261,32 @@ function ScopedSidebar({
                 settled: sourcesSettled,
                 onReady: slotsCommitted,
                 children: (slots, sources) => {
+                  const visibleTeamSlots = slots.filter(
+                    (slot) =>
+                      (slot.scope === "team" &&
+                        (!restriction ||
+                          slot.source.component ===
+                            teamSidebarSource.component)) ||
+                      slot.source.component === soloSidebarSource.component,
+                  );
+                  const pinnedSectionSlots = pinnedSections.pinned
+                    .map((sectionId) =>
+                      visibleTeamSlots.find((slot) => slot.id === sectionId),
+                    )
+                    .filter((slot): slot is NonNullable<typeof slot> => !!slot);
+                  const pinnedSectionKeys = new Set(
+                    pinnedSectionSlots.map((slot) => slot.key),
+                  );
+                  const pinnedSectionContent =
+                    pinnedSectionSlots.length > 0
+                      ? pinnedSectionSlots.map((slot) => (
+                          <SidebarSectionSlotView key={slot.key} slot={slot} />
+                        ))
+                      : null;
                   const teamContent = (
                     <>
-                      {slots
-                        .filter(
-                          (slot) =>
-                            (slot.scope === "team" &&
-                              (!restriction ||
-                                slot.source.component ===
-                                  teamSidebarSource.component)) ||
-                            slot.source.component ===
-                              soloSidebarSource.component,
-                        )
+                      {visibleTeamSlots
+                        .filter((slot) => !pinnedSectionKeys.has(slot.key))
                         .map((slot) => (
                           <SidebarSectionSlotView key={slot.key} slot={slot} />
                         ))}
@@ -292,7 +315,7 @@ function ScopedSidebar({
                         resizable
                         cards
                         label="Sidebar"
-                        header={sidebarHeader(pinned)}
+                        header={sidebarHeader(pinned, pinnedSectionContent)}
                         footer={footer}
                         {...frame}
                         launchPending={

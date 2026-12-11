@@ -9,6 +9,7 @@ import {
 const PINNED_PAGES_SCOPE = "shell";
 const PINNED_PAGES_KEY = "sidebar:pinned-pages";
 const PINNED_CHANNELS_KEY = "sidebar:pinned-channels";
+const PINNED_SECTIONS_KEY = "sidebar:pinned-sections";
 const EMPTY: readonly string[] = [];
 const noSubscription = () => () => {};
 
@@ -90,6 +91,28 @@ export function togglePinnedSidebarChannel(
   return toggleInList(scope, PINNED_CHANNELS_KEY, channelId);
 }
 
+/** Section keys pinned to the top of the sidebar for one community on this device. */
+export function savedPinnedSidebarSections(
+  scope: string | undefined,
+): readonly string[] {
+  return scope ? readIdList(scope, PINNED_SECTIONS_KEY) : EMPTY;
+}
+
+export function setPinnedSidebarSection(
+  scope: string,
+  sectionKey: string,
+  pinned: boolean,
+): readonly string[] {
+  return toggleInList(scope, PINNED_SECTIONS_KEY, sectionKey, pinned);
+}
+
+export function togglePinnedSidebarSection(
+  scope: string,
+  sectionKey: string,
+): readonly string[] {
+  return toggleInList(scope, PINNED_SECTIONS_KEY, sectionKey);
+}
+
 function useIdList(scope: string | undefined, key: string): readonly string[] {
   const subscribe = useCallback(
     (change: () => void) =>
@@ -150,6 +173,31 @@ export function usePinnedSidebarChannels(
   const set = useCallback(
     (id: string, value: boolean) => {
       if (scope) setPinnedSidebarChannel(scope, id, value);
+    },
+    [scope],
+  );
+  return useMemo(
+    () => ({ pinned, isPinned, toggle, set }),
+    [pinned, isPinned, toggle, set],
+  );
+}
+
+/** Sidebar sections pinned to stay visible above the scrolling sidebar. */
+export function usePinnedSidebarSections(
+  scope: string | undefined,
+): StickyPinControls {
+  const pinned = useIdList(scope, PINNED_SECTIONS_KEY);
+  const pinnedSet = useMemo(() => new Set(pinned), [pinned]);
+  const isPinned = useCallback((id: string) => pinnedSet.has(id), [pinnedSet]);
+  const toggle = useCallback(
+    (id: string) => {
+      if (scope) togglePinnedSidebarSection(scope, id);
+    },
+    [scope],
+  );
+  const set = useCallback(
+    (id: string, value: boolean) => {
+      if (scope) setPinnedSidebarSection(scope, id, value);
     },
     [scope],
   );

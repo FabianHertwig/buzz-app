@@ -162,8 +162,8 @@ if that desktop app is up and running.
   the text.
 - **Left Sidebar**: a stack of cards. The **Plugins** card includes your pinned
   plugin pages. Open **All plugins** to find other pages, pin or unpin a plugin,
-  or reorder your pins. Hover or right-click any page row (such as **Activity**)
-  or choose **Pin to top** in a conversation's **⋯** or right-click menu to keep
+  or reorder your pins. Hover or right-click any page row (such as **Activity**),
+  or choose **Pin to top** in a conversation's or section's **⋯** menu to keep
   it pinned above the scrolling sidebar on this device; choose **Unpin from top**
   to return it. Then come **Solo**,
   **Favorites**, your workspaces (which organize groups of channels/chats/dms),

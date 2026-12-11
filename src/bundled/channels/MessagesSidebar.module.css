@@ -13,24 +13,25 @@
   flex: 1 1 10rem;
   min-width: 0;
 }
-/* Pinned sidebar items sit in a headerless card above the scrolling list. */
+/* Pinned sidebar items and sections sit above the scrolling list. */
 .pinnedRegion {
   display: flex;
   flex-direction: column;
+  gap: var(--sidebar-card-gap, var(--space-1));
   flex-shrink: 1;
   min-block-size: 0;
+  max-block-size: 50dvh;
+  overflow-y: auto;
+  scrollbar-width: none;
   margin-block-end: var(--sidebar-card-gap, var(--space-1));
+}
+.pinnedRegion::-webkit-scrollbar {
+  display: none;
 }
 .pinnedItems {
   display: flex;
   flex-direction: column;
   gap: var(--space-half);
-  max-block-size: 40dvh;
-  overflow-y: auto;
-  scrollbar-width: none;
-}
-.pinnedItems::-webkit-scrollbar {
-  display: none;
 }
 /* The app-wide New menu floats over the sidebar's bottom-left corner;
    SidebarFrame pads the list so its last rows can scroll clear of it. */

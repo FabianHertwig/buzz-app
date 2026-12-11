@@ -5,12 +5,16 @@ import { writeView } from "../../shared/view-state";
 import {
   savedPinnedSidebarChannels,
   savedPinnedSidebarPages,
+  savedPinnedSidebarSections,
   setPinnedSidebarChannel,
   setPinnedSidebarPage,
+  setPinnedSidebarSection,
   togglePinnedSidebarChannel,
   togglePinnedSidebarPage,
+  togglePinnedSidebarSection,
   usePinnedSidebarChannels,
   usePinnedSidebarPages,
+  usePinnedSidebarSections,
 } from "./sidebar-pins";
 
 afterEach(() => {
@@ -47,17 +51,25 @@ describe("sidebar-pins", () => {
     expect(savedPinnedSidebarPages()).toEqual(["buzz.inbox/inbox"]);
   });
 
-  it("scopes pinned channels per community", () => {
+  it("scopes pinned channels and sections per community", () => {
     togglePinnedSidebarChannel("community-a", "chan-1");
     togglePinnedSidebarChannel("community-b", "chan-2");
+    togglePinnedSidebarSection("community-a", "starred");
+    togglePinnedSidebarSection("community-b", "channels");
 
     expect(savedPinnedSidebarChannels("community-a")).toEqual(["chan-1"]);
     expect(savedPinnedSidebarChannels("community-b")).toEqual(["chan-2"]);
     expect(savedPinnedSidebarChannels(undefined)).toEqual([]);
+    expect(savedPinnedSidebarSections("community-a")).toEqual(["starred"]);
+    expect(savedPinnedSidebarSections("community-b")).toEqual(["channels"]);
+    expect(savedPinnedSidebarSections(undefined)).toEqual([]);
 
     setPinnedSidebarChannel("community-a", "chan-1", false);
+    setPinnedSidebarSection("community-a", "starred", false);
     expect(savedPinnedSidebarChannels("community-a")).toEqual([]);
     expect(savedPinnedSidebarChannels("community-b")).toEqual(["chan-2"]);
+    expect(savedPinnedSidebarSections("community-a")).toEqual([]);
+    expect(savedPinnedSidebarSections("community-b")).toEqual(["channels"]);
   });
 
   it("updates React hooks when pins change", () => {
@@ -73,5 +85,10 @@ describe("sidebar-pins", () => {
     act(() => channels.result.current.toggle("chan-42"));
     expect(channels.result.current.pinned).toEqual(["chan-42"]);
     expect(channels.result.current.isPinned("chan-42")).toBe(true);
+
+    const sections = renderHook(() => usePinnedSidebarSections("community-a"));
+    act(() => sections.result.current.toggle("group:work"));
+    expect(sections.result.current.pinned).toEqual(["group:work"]);
+    expect(sections.result.current.isPinned("group:work")).toBe(true);
   });
 });
