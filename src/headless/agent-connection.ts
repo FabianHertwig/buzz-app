@@ -1,5 +1,6 @@
 import { communityDestination } from "../features/communities/destination";
 import { liveReplayLag } from "../features/relay/live";
+import type { RelayData, RelaySnapshot } from "../features/relay/service";
 import type { OutboxStorage, OutgoingEvent } from "../features/relay/outbox";
 import { transportPartition } from "../features/relay/partition";
 import { createRelaySession } from "../features/relay/session";
@@ -64,11 +65,41 @@ export async function connectAgent(
     outboxStorage: memoryOutbox(),
   });
   await created.restore();
+  const viewer = transport.viewer ?? (await signer.getPublicKey());
+  const scope = transportPartition(transport);
+  // The session reconnects its socket by itself, so it stays ready until the
+  // host disconnects it.
+  let snapshot: RelaySnapshot = {
+    status: "ready",
+    generation: 1,
+    origin,
+    viewer,
+    scope,
+    session: created.session,
+  };
+  const changes = new Set<() => void>();
+  const relay: RelayData = {
+    snapshot: () => snapshot,
+    subscribe: (listener) => {
+      changes.add(listener);
+      return () => changes.delete(listener);
+    },
+    retry: () => {},
+    tryAgain: () => {},
+    disconnect: () => {
+      snapshot = { ...snapshot, status: "disconnected" };
+      for (const listener of changes) listener();
+    },
+    clearCache: () => created.clearCache(),
+  };
   return {
     origin,
-    viewer: transport.viewer ?? (await signer.getPublicKey()),
-    scope: transportPartition(transport),
+    scope,
     session: created.session,
-    dispose: () => created.dispose(),
+    relay,
+    dispose: () => {
+      relay.disconnect();
+      created.dispose();
+    },
   };
 }

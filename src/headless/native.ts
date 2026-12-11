@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { BuzzClient } from "../buzz-mcp/client";
 import { nodeClient } from "../buzz-mcp/node";
+import type { AgentReads } from "../features/agents/reads";
 import type {
   AgentIdentity,
   AgentsNative,
@@ -21,7 +22,10 @@ const unavailable = (what: string) => () =>
 export function headlessNative(
   agents: () => readonly HostedAgent[],
   root: string,
-): AgentsNative {
+): AgentsNative & {
+  /** The agent's memory, read and decrypted as the agent itself. */
+  memoryListing(pubkey: string): AgentReads["memoryListing"];
+} {
   const clients = new Map<string, BuzzClient>();
   const client = ({ pubkey }: Membership) => {
     const agent = agents().find((item) => item.pubkey === pubkey);
@@ -41,6 +45,8 @@ export function headlessNative(
   };
   const events = (list: readonly unknown[]) => list as RelayEvent[];
   return {
+    memoryListing: (pubkey) => (_signal, slug, strong) =>
+      client({ pubkey } as Membership).memories(slug, strong),
     list: async () =>
       agents().map(
         (agent): AgentIdentity => ({

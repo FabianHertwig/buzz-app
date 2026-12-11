@@ -35,6 +35,7 @@ export async function run(root: string) {
     subscribe: () => () => {},
     settled: () => true,
   });
+  const native = headlessNative(() => agents, root);
   const service = new AgentsService(
     ctx,
     // No owner session here: each agent connects as itself below.
@@ -43,7 +44,7 @@ export async function run(root: string) {
       subscribe: () => () => {},
       open: () => undefined,
     },
-    headlessNative(() => agents, root),
+    native,
     fileStore(join(root, "state.json")),
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
   );
@@ -55,7 +56,10 @@ export async function run(root: string) {
         : hexToBytes(agent.key);
       const live = await connectAgent(agentSigner(secret, agent.auth), relay);
       console.log(`${agent.name} (${agent.tool}) is connected`);
-      const stop = service.connectAsAgent(agent.pubkey as never, live);
+      const stop = service.connectAgent(
+        { key: agent.pubkey, owner, pubkey: agent.pubkey },
+        { ...live, memoryListing: native.memoryListing(agent.pubkey) },
+      );
       return () => {
         stop();
         live.dispose();
