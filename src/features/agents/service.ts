@@ -6823,13 +6823,18 @@ export class AgentsService extends Service implements Agents {
         selfHosted: true,
         prior: { content: {}, tags: [[...SELF_HOSTED]] },
       });
-      // The agent joins once its first connection proves its owner (addMember).
-      await channels?.ensure(
+      // Its server published its profile, with the owner's auth tag, before
+      // reporting success, so it can be a member now: its config waits for it.
+      const channel = await channels?.ensure(
         "agent-config",
         agentSubject(pubkey),
         `${name} config`,
         signal,
       );
+      if (!channel) continue;
+      const member = await channels?.addMember(channel.id, pubkey, signal);
+      if (member?.status !== "confirmed")
+        throw new Error(member?.error ?? `${name} wasn't added to its config`);
     }
   }
   /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
