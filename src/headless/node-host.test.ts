@@ -15,6 +15,7 @@ import {
   nodeHost,
   serveMcp,
   spawn,
+  startTool,
   toolEnv,
 } from "./node-host";
 
@@ -79,5 +80,76 @@ it("test_each_tool_gets_only_its_own_variables", () => {
     DISABLE_AUTOUPDATER: "1",
   });
   expect(toolEnv("claude", from)).not.toHaveProperty("OPENAI_API_KEY");
+  expect(
+    toolEnv("claude", { AWS_REGION: "us-east-1", CLOUD_ML_REGION: "us" }),
+  ).toMatchObject({ AWS_REGION: "us-east-1", CLOUD_ML_REGION: "us" });
   expect(toolEnv("goose", from)).not.toHaveProperty("BUZZ_AGENT_SECRET");
+});
+
+const node = (script: string) => [process.execPath, "-e", script];
+const LIMITS = { maxLine: 1000, idleMs: 300 };
+const wait = (ms: number) => new Promise((done) => setTimeout(done, ms));
+
+it("test_a_line_over_the_cap_stops_the_tool_even_when_it_ends", async () => {
+  const heard: string[] = [];
+  const tool = await startTool(
+    "cap",
+    node(
+      "process.stdout.write('x'.repeat(5000) + '\\n'); setInterval(() => {}, 1000)",
+    ),
+    process.env,
+    { onStdout: (data) => heard.push(data) },
+    LIMITS,
+  );
+  expect(await tool.exited).toBeNull();
+  expect(heard.join("")).not.toContain("x".repeat(5000));
+});
+
+it("test_a_quiet_open_turn_stops_the_tool_but_an_idle_one_does_not", async () => {
+  const echo = node(
+    "process.stdin.on('data', () => process.stdout.write(JSON.stringify({ type: 'system' }) + '\\n'))",
+  );
+  const idle = await startTool("idle", echo, process.env, {}, LIMITS);
+  await wait(600);
+  expect(
+    await Promise.race([idle.exited, wait(10).then(() => "running")]),
+  ).toBe("running");
+  await idle.kill();
+  const stalled = await startTool("stalled", echo, process.env, {}, LIMITS);
+  await stalled.write(`${JSON.stringify({ type: "user" })}\n`);
+  expect(await stalled.exited).toBeNull();
+});
+
+it("test_kill_stops_the_tools_children_too", async () => {
+  let out = "";
+  const tool = await startTool(
+    "group",
+    ["sh", "-c", "sleep 30 & echo $!; wait"],
+    process.env,
+    { onStdout: (data) => (out += data) },
+    LIMITS,
+  );
+  while (!out.includes("\n")) await wait(10);
+  const child = Number(out.trim());
+  await tool.kill();
+  await wait(50);
+  expect(() => process.kill(child, 0)).toThrow();
+});
+
+it("test_crashes_of_a_working_tool_trip_the_breaker_but_probes_do_not", async () => {
+  const fail = node("process.stdin.once('data', () => process.exit(1))");
+  for (let probe = 0; probe < 6; probe++)
+    await (
+      await startTool("probe", node("process.exit(1)"), process.env, {}, LIMITS)
+    ).exited;
+  for (let crash = 0; crash < 5; crash++) {
+    const tool = await startTool("crashy", fail, process.env, {}, LIMITS);
+    await tool.write("go\n");
+    await tool.exited;
+  }
+  await expect(
+    startTool("crashy", fail, process.env, {}, LIMITS),
+  ).rejects.toThrow("crashed 5 times");
+  const probed = await startTool("probe", fail, process.env, {}, LIMITS);
+  await probed.kill();
 });

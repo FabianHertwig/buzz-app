@@ -53,7 +53,9 @@ const OWN: Readonly<Record<string, RegExp>> = {
   goose:
     /^(GOOSE_\w+|(OPENAI|ANTHROPIC|DATABRICKS|GOOGLE|GEMINI|AZURE_OPENAI|OPENROUTER|OLLAMA|LITELLM|XAI|GROQ|AWS)_\w+)$/,
   codex: /^(CODEX_\w+|OPENAI_\w+)$/,
-  claude: /^(CLAUDE_\w+|ANTHROPIC_\w+)$/,
+  // Bedrock and Vertex sign in with their cloud's variables.
+  claude:
+    /^(CLAUDE_\w+|ANTHROPIC_\w+|AWS_\w+|CLOUD_ML_\w+|GOOGLE_\w+|VERTEX_\w+)$/,
 };
 /** Pinned tools never update themselves here. */
 const PINNED: Readonly<Record<string, Record<string, string>>> = {
@@ -68,7 +70,8 @@ const PINNED: Readonly<Record<string, Record<string, string>>> = {
 const SIGN_IN: Readonly<Record<string, RegExp>> = {
   goose: /^GOOSE_PROVIDER$/,
   codex: /^(OPENAI_API_KEY|CODEX_API_KEY)$/,
-  claude: /^ANTHROPIC_API_KEY$/,
+  claude:
+    /^(ANTHROPIC_API_KEY|CLAUDE_CODE_USE_BEDROCK|CLAUDE_CODE_USE_VERTEX)$/,
 };
 export function toolStatus(
   id: string,
@@ -109,10 +112,10 @@ export function toolEnv(
   return { ...env, ...PINNED[id] };
 }
 const MAX_BODY = 16 * 1024 * 1024;
-/** Unattended safeguards: a runaway output line, a tool that goes quiet
- * after it was sent work, and one that keeps crashing. */
-const MAX_LINE = 10 * 1024 * 1024;
-const TURN_IDLE_MS = 30 * 60_000;
+/** Unattended safeguards: a runaway output line, a turn that goes quiet,
+ * and a tool that keeps crashing. */
+export type Limits = Readonly<{ maxLine: number; idleMs: number }>;
+const LIMITS: Limits = { maxLine: 10 * 1024 * 1024, idleMs: 30 * 60_000 };
 const CRASHES = 5;
 const CRASH_WINDOW_MS = 10 * 60_000;
 const crashes = new Map<string, number[]>();
@@ -127,6 +130,54 @@ function breaker(id: string, now = Date.now()) {
     throw new Error(
       `${id} crashed ${CRASHES} times in ten minutes; waiting before starting it again`,
     );
+}
+
+const message = (line: string): Record<string, unknown> | undefined => {
+  if (!line.startsWith("{")) return undefined;
+  try {
+    return JSON.parse(line) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+};
+
+/** The turns a tool has open, in the three protocols the harnesses speak:
+ * an ACP `session/prompt` until its answer, a Codex `turn/start` until
+ * `turn/completed`, a Claude Code `user` message until its `result`. */
+export class Turns {
+  private readonly prompts = new Set<unknown>();
+  private codex = 0;
+  private claude = 0;
+  get open() {
+    return this.prompts.size + this.codex + this.claude > 0;
+  }
+  sent(line: string) {
+    const sent = message(line);
+    if (sent?.method === "session/prompt" && sent.id !== undefined)
+      this.prompts.add(sent.id);
+    else if (sent?.method === "turn/start") this.codex++;
+    else if (sent?.type === "user") this.claude++;
+  }
+  heard(line: string) {
+    const heard = message(line);
+    if (heard?.method === "turn/completed")
+      this.codex = Math.max(0, this.codex - 1);
+    else if (heard?.type === "result")
+      this.claude = Math.max(0, this.claude - 1);
+    else if (heard && heard.method === undefined) this.prompts.delete(heard.id);
+  }
+}
+
+/** Splits a stream into lines, giving each whole one and the length of the
+ * one still unfinished. */
+function lines(each: (line: string) => void) {
+  let rest = "";
+  return (data: string) => {
+    const parts = (rest + data).split("\n");
+    rest = parts.pop() ?? "";
+    for (const line of parts) each(line);
+    return rest.length;
+  };
 }
 
 const expand = (path: string, cwd?: string): string =>
@@ -146,29 +197,94 @@ function signal(child: ChildProcess, name: NodeJS.Signals) {
   }
 }
 
-function processOf(
-  child: ChildProcess,
+export function spawn(id: string, options: HostProcessOptions = {}) {
+  const program = PROGRAMS[id];
+  if (!program) return Promise.reject(new Error(`No process ${id} here`));
+  const env = toolEnv(id);
+  for (const [name, value] of Object.entries(options.env ?? {}))
+    env[name] = value ?? undefined;
+  // The operator's key is the saved one here, so it is set after `env`.
+  if (options.secrets?.includes("anthropic-api-key"))
+    env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
+  return startTool(id, program, env, options);
+}
+
+/** Starts `program` as tool `id` under the unattended safeguards. */
+export function startTool(
   id: string,
-  idle: () => void,
-): HostProcess {
-  let stopping = false;
-  const exited = new Promise<number | null>((done) => {
-    child.once("exit", (code) => {
-      if (!stopping && code !== 0) crashes.get(id)?.push(Date.now());
-      done(code);
-    });
-    child.once("error", () => done(null));
+  [command = "", ...args]: readonly string[],
+  env: NodeJS.ProcessEnv,
+  options: HostProcessOptions,
+  limits: Limits = LIMITS,
+): Promise<HostProcess> {
+  try {
+    breaker(id);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+  const child = start(command, [...args, ...(options.args ?? [])], {
+    cwd: options.cwd && expand(options.cwd),
+    env,
+    detached: process.platform !== "win32",
+    stdio: ["pipe", "pipe", "pipe"],
   });
-  const write = (data: string) =>
-    new Promise<void>((done, fail) => {
-      idle();
-      child.stdin?.write(data, (error) => (error ? fail(error) : done()));
-    });
+  /** Only a tool given work can crash: a probe such as `auth status` exits
+   * non-zero as its answer. */
+  let worked = false;
+  let stopping = false;
   const stop = (name: NodeJS.Signals) => {
     stopping = true;
     signal(child, name);
   };
-  return {
+  const halt = (why: string) => {
+    process.stderr.write(`${id}: ${why}; stopping it\n`);
+    stop("SIGKILL");
+  };
+  // While a turn is open, the tool must say something every `idleMs`.
+  const turns = new Turns();
+  let quiet: ReturnType<typeof setTimeout> | undefined;
+  const watch = () => {
+    clearTimeout(quiet);
+    if (turns.open)
+      quiet = setTimeout(
+        () => halt("a turn went quiet for too long"),
+        limits.idleMs,
+      );
+  };
+  const sent = lines((line) => turns.sent(line));
+  const heard = lines((line) => {
+    if (line.length > limits.maxLine) halt("an output line passed its limit");
+    turns.heard(line);
+  });
+  const exited = new Promise<number | null>((done) => {
+    child.once("exit", (code) => {
+      clearTimeout(quiet);
+      if (worked && !stopping && code !== 0) crashes.get(id)?.push(Date.now());
+      done(code);
+    });
+    child.once("error", () => done(null));
+  });
+  child.stdout?.setEncoding("utf8").on("data", (data: string) => {
+    if (stopping) return;
+    if (heard(data) > limits.maxLine)
+      return halt("an output line passed its limit");
+    if (stopping) return;
+    watch();
+    options.onStdout?.(data);
+  });
+  child.stderr
+    ?.setEncoding("utf8")
+    .on("data", (data: string) =>
+      options.onStderr ? options.onStderr(data) : process.stderr.write(data),
+    );
+  const write = (data: string) =>
+    new Promise<void>((done, fail) => {
+      worked = true;
+      sent(data);
+      watch();
+      child.stdin?.write(data, (error) => (error ? fail(error) : done()));
+    });
+  return Promise.resolve({
     write,
     end: async (data) => {
       if (data) await write(data);
@@ -181,58 +297,7 @@ function processOf(
       clearTimeout(timer);
     },
     exited,
-  };
-}
-
-export function spawn(id: string, options: HostProcessOptions = {}) {
-  const program = PROGRAMS[id];
-  if (!program) return Promise.reject(new Error(`No process ${id} here`));
-  try {
-    breaker(id);
-  } catch (error) {
-    return Promise.reject(error);
-  }
-  const env = toolEnv(id);
-  for (const [name, value] of Object.entries(options.env ?? {}))
-    env[name] = value ?? undefined;
-  // The operator's key is the saved one here, so it is set after `env`.
-  if (options.secrets?.includes("anthropic-api-key"))
-    env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-  const [command = "", ...args] = program;
-  const child = start(command, [...args, ...(options.args ?? [])], {
-    cwd: options.cwd && expand(options.cwd),
-    env,
-    detached: process.platform !== "win32",
-    stdio: ["pipe", "pipe", "pipe"],
   });
-  // Sent work, a tool must say something within TURN_IDLE_MS.
-  let quiet: ReturnType<typeof setTimeout> | undefined;
-  const halt = (why: string) => {
-    process.stderr.write(`${id}: ${why}; stopping it\n`);
-    signal(child, "SIGKILL");
-  };
-  const idle = () => {
-    clearTimeout(quiet);
-    quiet = setTimeout(
-      () => halt("no output for 30 minutes of a turn"),
-      TURN_IDLE_MS,
-    );
-  };
-  child.once("exit", () => clearTimeout(quiet));
-  let line = 0;
-  child.stdout?.setEncoding("utf8").on("data", (data: string) => {
-    clearTimeout(quiet);
-    const end = data.lastIndexOf("\n");
-    line = end < 0 ? line + data.length : data.length - end - 1;
-    if (line > MAX_LINE) return halt("an output line passed 10 MB");
-    options.onStdout?.(data);
-  });
-  child.stderr
-    ?.setEncoding("utf8")
-    .on("data", (data: string) =>
-      options.onStderr ? options.onStderr(data) : process.stderr.write(data),
-    );
-  return Promise.resolve(processOf(child, id, idle));
 }
 
 /** A Streamable HTTP MCP endpoint answering each POST with one JSON body. */
