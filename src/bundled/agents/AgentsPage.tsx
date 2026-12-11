@@ -60,6 +60,7 @@ import { AgentCard, AgentPortrait, TeamCard } from "./AgentCard";
 import { AgentInventoryDrag, DraggableAgentRow } from "./AgentInventoryDrag";
 import { useAgentOrder } from "./agent-order";
 import { AgentCreateDialog, TypeIcon } from "./AgentCreateDialog";
+import { AddRemoteAgentsDialog } from "./AddRemoteAgentsDialog";
 import { NewAgentTile } from "./NewAgentTile";
 import type { ChannelChoice } from "../../features/agents/attention";
 import {
@@ -171,6 +172,7 @@ const importReminderKey = "agent-community-import:dismissed";
 
 /** The type's one-line summary of an agent; its title when it has none. */
 function summaryOf(agent: Agent, type: RegisteredAgentType | undefined) {
+  if (agent.selfHosted) return "On your server";
   if (agent.place === "elsewhere")
     return type && !type.remote ? "On another device" : "Harness unavailable";
   if (agent.unfinished) return "Setup unfinished";
@@ -245,6 +247,7 @@ export function AgentsPage({
   };
   const [selectedKey, setSelectedKey] = useState<string>();
   const [creating, setCreating] = useState(false);
+  const [addingRemote, setAddingRemote] = useState(false);
   // Which import the dialog shows follows the menu it was opened from.
   const [flow, setFlow] = useState<"import" | "import-team">();
   // A team being edited by its id, or "new" for one being made.
@@ -581,6 +584,12 @@ export function AgentsPage({
         {/* Even when discovery finds nothing, a file can be imported. */}
         <MenuItem onClick={openImport}>
           <DownloadIcon size={16} aria-hidden="true" /> Import an agent
+        </MenuItem>
+        <MenuItem
+          disabled={snapshot.status !== "ready" || !connection.viewer}
+          onClick={() => setAddingRemote(true)}
+        >
+          <PlusIcon size={16} aria-hidden="true" /> Add remote agents
         </MenuItem>
       </MenuPopup>
     </MenuRoot>
@@ -1103,6 +1112,16 @@ export function AgentsPage({
             setLeavingTeam(undefined);
             leavingTeam.then();
           }}
+        />
+      )}
+      {addingRemote && (
+        <AddRemoteAgentsDialog
+          agents={agents}
+          viewer={connection.viewer}
+          community={
+            connection.status === "ready" ? connection.origin : undefined
+          }
+          onClose={() => setAddingRemote(false)}
         />
       )}
       {creating && (
@@ -1764,7 +1783,15 @@ function AgentPeek({
         onClose={onClose}
       />
       {notice}
-      {agent.place === "elsewhere" ? (
+      {agent.selfHosted ? (
+        <>
+          <p className="m-0 text-body-sm text-secondary">
+            It runs on your own server with buzz-agent-host, which holds its
+            key.
+          </p>
+          <AgentDelete agents={agents} agent={agent} onRemoved={onRemoved} />
+        </>
+      ) : agent.place === "elsewhere" ? (
         <p className="m-0 text-body-sm text-secondary">
           {type && !type.remote ? (
             <>

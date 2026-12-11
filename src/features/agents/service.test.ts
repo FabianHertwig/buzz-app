@@ -33010,3 +33010,53 @@ it("moves the progress of every stream of an agent with many watches on a tick w
     vi.useRealTimers();
   }
 });
+
+it("lists a self-hosted agent as running elsewhere, and its Delete takes it out of Buzz", async () => {
+  const { service } = await setup({
+    listed: [
+      record(sibling, {
+        tags: [
+          ["d", sibling],
+          ["runtime", "buzz.goose/goose"],
+          ["remote", "self-hosted"],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() =>
+    expect(service.find(sibling)).toMatchObject({
+      name: "Far",
+      place: "elsewhere",
+      selfHosted: true,
+    }),
+  );
+  await service.remove(sibling);
+  expect(records.removeAgent).toHaveBeenCalledWith(
+    expect.anything(),
+    viewer,
+    sibling,
+    expect.any(AbortSignal),
+    expect.anything(),
+    true,
+  );
+  expect(service.find(sibling)).toBeUndefined();
+});
+
+it("lists agents a server took over pairing with the self-hosted tag", async () => {
+  const { service, session } = await setup();
+  await service.addRemoteAgents([
+    { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
+  ]);
+  expect(records.publish).toHaveBeenCalledWith(
+    session,
+    expect.objectContaining({
+      pubkey: sibling,
+      name: "Scout",
+      runtime: "buzz.goose/goose",
+      prior: expect.objectContaining({
+        tags: expect.arrayContaining([["remote", "self-hosted"]]),
+      }),
+    }),
+    expect.any(AbortSignal),
+  );
+});

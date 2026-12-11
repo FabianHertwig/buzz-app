@@ -83,6 +83,7 @@ function pairing() {
   let status: PairingStatus = { phase: "idle" };
   const native = {
     account: vi.fn(async () => "a".repeat(64)),
+    startAgents: vi.fn(async () => {}),
     start: vi.fn(async () => {
       status = { phase: "qr", svg: "<svg/>", uri: "nostrpair://fixture" };
     }),

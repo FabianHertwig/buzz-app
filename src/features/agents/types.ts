@@ -104,6 +104,7 @@ import type {
 } from "./native";
 import type { MentionRefusal } from "./owner-attestation";
 import type { AgentKey } from "./membership";
+import type { AddedAgent } from "../pairing/client";
 import type { AgentStore } from "./state";
 import type { AgentRecord, SkippedObject, Team } from "./store";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
@@ -137,6 +138,9 @@ export type Agent<Config = unknown> = Readonly<{
   /** A hosted agent its provider made whose setup has not finished; `finish`
    * continues it. */
   unfinished?: true;
+  /** Runs on the owner's own server (`buzz-agent-host`), listed with the
+   * `remote` tag `self-hosted`; its place is `elsewhere`. */
+  selfHosted?: true;
   /** Why its last Delete stopped after it was archived (or its community
    * archives nothing) and its provider couldn't remove it; `removeFromBuzz`
    * then takes it out of Buzz without its provider. */
@@ -2103,6 +2107,9 @@ export type Agents = {
    * community it is in this way, one at a time; one whose community cannot
    * be reached stays, and the rejection names it. */
   remove(agent: AgentKey): Promise<void>;
+  /** Lists agents a server just stored from a remote-agent pairing in the
+   * selected community, each with its config channel. */
+  addRemoteAgents(agents: readonly AddedAgent[]): Promise<void>;
   /** The communities the owner's agent `pubkey` is in on this device, as
    * Delete leaves them: each one's origin, whether it is connected, and
    * whether a Delete or Remove there started and hasn't finished. */

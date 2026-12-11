@@ -200,6 +200,7 @@ import { moveHome, TeamMoves, type SyncState } from "./team-migration";
 import { NoTeamChannel, teamResultOf } from "./team-ops";
 import type { LocalAgentsSnapshot } from "./local";
 import { unshare } from "./agent-share";
+import type { AddedAgent } from "../pairing/client";
 import {
   deleteAgentRecord,
   publishAgentRecord,
@@ -697,7 +698,10 @@ type Listing = Readonly<{
   runtime?: string;
   /** The record as read or written, kept by the next one written. */
   prior?: AgentRecordBody | undefined;
+  selfHosted?: true;
 }>;
+/** The tag that lists an agent as running on its owner's own server. */
+const SELF_HOSTED = ["remote", "self-hosted"] as const;
 const RUNTIME = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 /** The newest record of each agent, read as listings. */
 function listingsOf(events: readonly EventData[], viewer: string) {
@@ -721,12 +725,16 @@ function listingsOf(events: readonly EventData[], viewer: string) {
         : {};
     const name = typeof content.name === "string" ? content.name.trim() : "";
     const picture = recordPicture(content.picture);
+    const selfHosted = event.tags.some(
+      ([tag, value]) => tag === SELF_HOSTED[0] && value === SELF_HOSTED[1],
+    );
     listings.push(
       Object.freeze({
         pubkey,
         name,
         ...(picture ? { picture } : {}),
         ...(RUNTIME.test(runtime) ? { runtime } : {}),
+        ...(selfHosted ? { selfHosted: true as const } : {}),
         prior: { content, tags: event.tags },
       }),
     );
@@ -6783,10 +6791,69 @@ export class AgentsService extends Service implements Agents {
     return done ? undefined : stillArchived(identity.name);
   }
 
+  /** Lists agents a server took over pairing as self-hosted, each with its
+   * config channel. */
+  async addRemoteAgents(added: readonly AddedAgent[]) {
+    const binding = this.selectedBinding();
+    const { signal } = binding.controller;
+    const channels = attentionChannels(binding);
+    for (const { pubkey, name, tool } of added) {
+      await this.writeListing(binding.origin, binding, {
+        pubkey,
+        name,
+        runtime: tool,
+        selfHosted: true,
+        prior: { content: {}, tags: [[...SELF_HOSTED]] },
+      });
+      // The agent joins once its first connection proves its owner (addMember).
+      await channels?.ensure(
+        "agent-config",
+        agentSubject(pubkey),
+        `${name} config`,
+        signal,
+      );
+    }
+  }
+  /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
+   * and leaves its channels, then archives its config channel. Its server
+   * stops it on seeing the archive. */
+  private removeSelfHosted(agent: Agent) {
+    return this.exclusive(agent.pubkey, async () => {
+      const binding = this.selectedBinding();
+      const { signal } = binding.controller;
+      // A pending agent has never published its profile.
+      await removeRelayAgent(
+        binding.session,
+        binding.viewer,
+        agent.pubkey,
+        signal,
+        this.consent(agent, binding),
+        true,
+      );
+      this.unlist(binding.origin, agent.pubkey);
+      this.update();
+      const channels = attentionChannels(binding);
+      try {
+        const config = await channels?.find(
+          "agent-config",
+          agentSubject(agent.pubkey),
+          signal,
+        );
+        if (config && !config.archived)
+          await channels?.archive(config.id, signal);
+      } catch (error) {
+        console.warn(`Agent ${agent.name} config was not archived`, error);
+      }
+    });
+  }
   /** Has a hosted agent's provider remove it, then takes it out of the
    * community as Delete does for one here. Its record goes last, so a failure
    * leaves it listed for Delete to be tried again. */
   private removeHosted(pubkey: string) {
+    const selfHosted = this.state.agents.find(
+      (agent) => agent.pubkey === pubkey && agent.selfHosted,
+    );
+    if (selfHosted) return this.removeSelfHosted(selfHosted);
     if (
       this.state.agents.some(
         (agent) => agent.pubkey === pubkey && agent.place === "elsewhere",
@@ -7566,7 +7633,13 @@ export class AgentsService extends Service implements Agents {
             type: row.runtime,
             owner: binding.viewer,
             relay,
-            place: types.get(row.runtime)?.remote ? "hosted" : "elsewhere",
+            ...(row.selfHosted
+              ? { place: "elsewhere" as const, selfHosted: true as const }
+              : {
+                  place: types.get(row.runtime)?.remote
+                    ? ("hosted" as const)
+                    : ("elsewhere" as const),
+                }),
           }),
         );
     for (const setup of this.unfinished)
@@ -7602,6 +7675,7 @@ export class AgentsService extends Service implements Agents {
       | "relay"
       | "place"
       | "unfinished"
+      | "selfHosted"
       | "protection"
       | "protectionRevision"
     >,

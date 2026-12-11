@@ -490,6 +490,7 @@ function setup(
     ),
     forget: vi.fn(),
     removeFromBuzz: vi.fn(),
+    addRemoteAgents: vi.fn(async () => {}),
     joinable: (): readonly Agent[] => [],
     join: vi.fn(),
     ensure: vi.fn(),

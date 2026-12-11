@@ -14,10 +14,25 @@ export type PairingStatus =
     }
   | { phase: "qr"; svg: string; uri: string }
   | { phase: "code"; code: string }
+  | { phase: "added"; agents: readonly AddedAgent[] }
   | { phase: "error"; message: string };
+/** One agent a server stored from a remote-agent pairing; its key is gone. */
+export type AddedAgent = Readonly<{
+  pubkey: string;
+  name: string;
+  tool: string;
+}>;
+/** One row of a remote-agent batch: a name and a harness type key. */
+export type AgentRow = Readonly<{ name: string; tool: string }>;
 export type PairingNative = {
   account(): Promise<string>;
   start(id: string, viewer: string, community: string): Promise<void>;
+  startAgents(
+    id: string,
+    viewer: string,
+    community: string,
+    agents: readonly AgentRow[],
+  ): Promise<void>;
   status(id: string): Promise<PairingStatus>;
   confirm(id: string): Promise<void>;
   deny(id: string): Promise<void>;
@@ -27,6 +42,8 @@ export const nativePairing: PairingNative = {
   account: () => invoke("pairing_account"),
   start: (id, viewer, community) =>
     invoke("pairing_start", { id, viewer, community }),
+  startAgents: (id, viewer, community, agents) =>
+    invoke("pairing_start_agents", { id, viewer, community, agents }),
   status: (id) => invoke("pairing_status", { id }),
   confirm: (id) => invoke("pairing_confirm", { id }),
   deny: (id) => invoke("pairing_deny", { id }),
@@ -72,7 +89,12 @@ export function createPairingClient(native: PairingNative = nativePairing) {
         listeners.delete(listener);
       };
     },
-    async start(viewer: string, community: string) {
+    /** Pairs the owner's phone, or with `agents`, sends them to a server. */
+    async start(
+      viewer: string,
+      community: string,
+      agents?: readonly AgentRow[],
+    ) {
       const attempt = ++generation;
       update({ phase: "connecting" });
       try {
@@ -81,7 +103,9 @@ export function createPairingClient(native: PairingNative = nativePairing) {
         const id = crypto.randomUUID();
         const session: NonNullable<typeof active> = {
           id,
-          started: native.start(id, viewer, community),
+          started: agents
+            ? native.startAgents(id, viewer, community, agents)
+            : native.start(id, viewer, community),
         };
         active = session;
         await session.started;

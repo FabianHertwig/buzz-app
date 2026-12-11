@@ -8,6 +8,7 @@ function native() {
   return {
     account: vi.fn(async () => "a".repeat(64)),
     start: vi.fn<PairingNative["start"]>(async () => {}),
+    startAgents: vi.fn<PairingNative["startAgents"]>(async () => {}),
     status: vi.fn(
       async (): Promise<PairingStatus> => ({
         phase: "qr",
@@ -194,4 +195,23 @@ it("does not revive a decision while native denial is pending after IPC returns"
   } finally {
     await client.cancel();
   }
+});
+
+it("starts a remote-agent pairing with its rows and ends on the added agents", async () => {
+  const api = native();
+  const agents = [
+    { pubkey: "b".repeat(64), name: "Scout", tool: "buzz.goose/goose" },
+  ];
+  api.status.mockResolvedValue({ phase: "added", agents });
+  const client = createPairingClient(api);
+  const rows = [{ name: "Scout", tool: "buzz.goose/goose" }];
+  await client.start("viewer", "https://relay.test", rows);
+  expect(api.start).not.toHaveBeenCalled();
+  expect(api.startAgents).toHaveBeenCalledWith(
+    expect.any(String),
+    "viewer",
+    "https://relay.test",
+    rows,
+  );
+  expect(client.snapshot()).toEqual({ phase: "added", agents });
 });
