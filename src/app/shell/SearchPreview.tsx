@@ -326,6 +326,7 @@ export function SearchPreview({
               matches={hit || !message ? termMatches(text, terms) : undefined}
               session={session}
               channelId={line.channelId}
+              messageId={line.id}
             />
           </div>
         }

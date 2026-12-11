@@ -330,6 +330,7 @@ export function PreviewText({
   matches,
   session,
   channelId,
+  messageId,
 }: {
   text: string;
   full?: string | undefined;
@@ -338,6 +339,7 @@ export function PreviewText({
   matches?: readonly number[] | undefined;
   session: RelaySession | undefined;
   channelId: string | undefined;
+  messageId?: string | undefined;
 }) {
   const directory = useReferenceDirectory(session);
   const resolveName = useChannelIdentityNames(session, channelId);
@@ -412,7 +414,12 @@ export function PreviewText({
         : undefined;
     if (part.channelMention) {
       const chip = (
-        <ChannelMention key={start} session={session} channelId={channelId} />
+        <ChannelMention
+          key={start}
+          session={session}
+          channelId={channelId}
+          messageId={messageId}
+        />
       );
       return positions?.length ? (
         <mark key={start} className="search-match">

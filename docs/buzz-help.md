@@ -828,8 +828,8 @@ Linux have no permission prompt, and a browser asks only from Settings.
 ### Channel-wide mentions
 
 When someone mentions everyone in a channel, Buzz alerts you under
-**Channel-wide mentions** in notification settings, where you can turn it off
-or pick its sound. Channels you've muted stay quiet. If the same message also
+**Channel-wide mentions** in notification settings, where you can turn it off.
+It has its own sound. Channels you've muted stay quiet. If the same message also
 mentions you by name, you get one alert, as a personal mention.
 
 For now these alerts come only on desktop, for messages that arrive while Buzz
