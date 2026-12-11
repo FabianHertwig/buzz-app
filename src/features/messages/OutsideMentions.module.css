@@ -1,17 +1,4 @@
 /* People the draft names who aren't in the channel (mentions spec §7). */
-.strip {
-  min-inline-size: 0;
-  border: 0;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-1);
-  margin: 0 0 var(--space-2);
-  padding: var(--space-2) var(--space-3);
-  border-radius: var(--radius-card);
-  background: var(--surface-inset);
-  color: var(--text-secondary);
-}
-
 .row {
   display: flex;
   align-items: center;

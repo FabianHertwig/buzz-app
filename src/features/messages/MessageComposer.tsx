@@ -1,3 +1,4 @@
+import { scheduledMentionDraft } from "./scheduled-mention-draft";
 import { UsersIcon } from "../../shared/design-system/icons";
 import {
   ComposerMentionProviders,
@@ -2672,7 +2673,11 @@ function Composer({
         : text.endsWith(`\n\n${links}`)
           ? text.slice(0, -links.length - 2)
           : undefined;
-    const next = mentionDraft(caption ?? text);
+    const next = scheduledMentionDraft(
+      caption ?? text,
+      item.message,
+      channelId,
+    );
     const at = item.sendAt ?? Math.floor(Date.now() / 1000);
     const kept = (name: string, marker?: string) =>
       item.message?.tags.find(

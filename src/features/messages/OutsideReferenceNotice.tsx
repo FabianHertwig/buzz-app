@@ -1,3 +1,4 @@
+import { ContextNoticeShell } from "../../shared/design-system/ui/ContextNotice";
 import { BellSlashIcon } from "../../shared/design-system/icons";
 import styles from "./OutsideMentions.module.css";
 
@@ -19,9 +20,8 @@ export function OutsideReferenceNotice({
   );
   if (!named.length) return null;
   return (
-    <div
+    <ContextNoticeShell
       role="status"
-      className={`${styles.strip} text-body-sm`}
       aria-label={`People outside this ${place}`}
       data-outside-mentions=""
     >
@@ -40,6 +40,6 @@ export function OutsideReferenceNotice({
           </span>
         </div>
       ))}
-    </div>
+    </ContextNoticeShell>
   );
 }

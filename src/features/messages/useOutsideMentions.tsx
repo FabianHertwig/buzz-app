@@ -1,3 +1,4 @@
+import { ContextNoticeShell } from "../../shared/design-system/ui/ContextNotice";
 import {
   useContext,
   useId,
@@ -400,8 +401,8 @@ export function useOutsideMentions({
 
   const place = dm ? "DM" : "channel";
   const strip = outside.length ? (
-    <fieldset
-      className={`${styles.strip} text-body-sm`}
+    <ContextNoticeShell
+      as="fieldset"
       aria-label={dm ? "Agents outside this DM" : "People outside this channel"}
       data-outside-mentions=""
     >
@@ -476,7 +477,7 @@ export function useOutsideMentions({
           </div>
         );
       })}
-    </fieldset>
+    </ContextNoticeShell>
   ) : null;
 
   return {

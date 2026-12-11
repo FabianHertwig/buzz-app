@@ -1,7 +1,25 @@
-import type { ReactNode } from "react";
+import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import styles from "./ContextNotice.module.css";
 
-/** A quiet consequence or context line beside an input. */
+type NoticeShellProps =
+  | ({ as: "fieldset" } & ComponentPropsWithoutRef<"fieldset">)
+  | ({ as?: "div" } & ComponentPropsWithoutRef<"div">);
+
+/** Shared surface for context and permission controls beside an input.
+ * Callers own semantics: a fieldset of controls is not a live region. */
+export function ContextNoticeShell(props: NoticeShellProps) {
+  const className = [styles.shell, "text-body-sm", props.className]
+    .filter(Boolean)
+    .join(" ");
+  if (props.as === "fieldset") {
+    const { as: _as, ...rest } = props;
+    return <fieldset {...rest} className={className} />;
+  }
+  const { as: _as, ...rest } = props;
+  return <div {...rest} className={className} />;
+}
+
+/** A quiet informational consequence line beside an input. */
 export function ContextNotice({
   icon,
   children,
@@ -10,11 +28,13 @@ export function ContextNotice({
   children: ReactNode;
 }) {
   return (
-    <div role="status" className={`${styles.notice} text-body-sm`}>
-      <span className={styles.icon} aria-hidden="true">
-        {icon}
-      </span>
-      <span className={styles.text}>{children}</span>
-    </div>
+    <ContextNoticeShell role="status">
+      <div className={styles.row}>
+        <span className={styles.icon} aria-hidden="true">
+          {icon}
+        </span>
+        <span className={styles.text}>{children}</span>
+      </div>
+    </ContextNoticeShell>
   );
 }

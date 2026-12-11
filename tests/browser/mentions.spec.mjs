@@ -8,7 +8,6 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 
-test.use({ video: "on" });
 let server, directory, fixture;
 // A dev server serves this fixture as about 1,600 modules, and each test
 // started its own. On a busy runner the first navigation took longer than the

@@ -673,7 +673,7 @@ pinned version.
 The host composer offers `@everyone` after a nonempty prefix of `everyone` or
 `all`, only in known streams/forums. It is never the initial highlight and
 Space never accepts it. Explicit keyboard movement, a click, or a focused
-picker row selects a channel-bound semantic chip. Workflows and message edits
+picker row selects a channel-bound semantic chip. Workflows and sent-message edits
 have no such host context. Pasted text has no addressing provenance.
 
 The consequence line counts other people from the current roster and existing
@@ -686,4 +686,7 @@ quotes and sent-to-channel copies do not inherit it.
 
 The chip uses the existing version-1 draft envelope. Older readers keep its
 literal text and drop its unfamiliar addressing semantics; they do not lose the
-text. Outbox and scheduled messages keep the signed event's tags unchanged.
+text. Outbox retries and scheduled time changes keep the signed event's tags
+unchanged. Editing scheduled content restores its channel-wide audience as a
+removable chip; deleting it removes the marker from the replacement. Ordinary
+sent-message edits remain inert.
