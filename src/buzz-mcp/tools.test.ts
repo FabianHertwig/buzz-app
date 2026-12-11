@@ -2763,6 +2763,233 @@ it("replaces memory only at the version it was shown, newer than the entry it re
   );
 });
 
+it("changes part of a memory with edits, and saves nothing over a racing save", async () => {
+  const { client } = fake();
+  let saved = { body: "alpha\nbeta\nbeta\ngamma", createdAt: 50 };
+  // Another session saves between this call's read and its write.
+  let reads = 0;
+  let race = true;
+  client.memories = vi.fn(async () => {
+    if (++reads === 2 && race)
+      saved = { body: "alpha\nbeta\nbeta\ngamma\ndelta", createdAt: 52 };
+    return { entries: [{ slug: "mem/notes", ...saved }], partial: false };
+  });
+  client.remember = vi.fn(async (_slug: string, body: string) => {
+    saved = { body, createdAt: 53 };
+  });
+  const edits = [
+    { old_string: "alpha", new_string: "ALPHA" },
+    { old_string: "beta", new_string: "B", replace_all: true },
+  ];
+  await expect(
+    callTool(client, {}, "mem_set", { slug: "notes", edits }),
+  ).rejects.toThrow(/nothing was saved/);
+  expect(client.remember).not.toHaveBeenCalled();
+  // Called again, the edits apply to the other session's text.
+  race = false;
+  const result = String(
+    await callTool(client, {}, "mem_set", { slug: "notes", edits }),
+  );
+  // The other session's delta survives, and the result names the version.
+  expect(saved.body).toBe("ALPHA\nB\nB\ngamma\ndelta");
+  expect(result).toContain(await memoryVersion(saved.body));
+  expect(result).toContain("ALPHA");
+  expect(client.remember).toHaveBeenCalledOnce();
+  // A save that was written and then overtaken is reported.
+  vi.mocked(client.remember).mockImplementationOnce(async () => {
+    saved = { body: "ALPHA\nB\nB\ngamma\ndelta\nepsilon", createdAt: 54 };
+  });
+  await expect(
+    callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits: [{ old_string: "delta", new_string: "D" }],
+    }),
+  ).rejects.toThrow(/conflict/);
+  expect(client.remember).toHaveBeenCalledTimes(2);
+  vi.mocked(client.remember).mockClear();
+  // An old_string that matches more than once says where, and nothing is saved.
+  const twice = callTool(client, {}, "mem_set", {
+    slug: "notes",
+    edits: [{ old_string: "B", new_string: "b" }],
+  });
+  await expect(twice).rejects.toThrow(/2 times/);
+  await expect(twice).rejects.toThrow(/line 2.*line 3/);
+  // All or nothing: edit 1 matches, edit 2 does not.
+  await expect(
+    callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits: [
+        { old_string: "gamma", new_string: "G" },
+        { old_string: "missing", new_string: "x" },
+      ],
+    }),
+  ).rejects.toThrow(/edit 2/);
+  // Only the saved text matches, never the version line mem_get shows.
+  await expect(
+    callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits: [{ old_string: "version: ", new_string: "" }],
+    }),
+  ).rejects.toThrow(/edit 1/);
+  // An edit that changes nothing is refused.
+  await expect(
+    callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits: [{ old_string: "B", new_string: "B", replace_all: true }],
+    }),
+  ).rejects.toThrow(/same/);
+  // Whole text with edits, even blank, is refused, as is expected.
+  for (const extra of [{ text: "" }, { text: "whole" }, { path: "a.md" }])
+    await expect(
+      callTool(client, {}, "mem_set", { slug: "notes", edits, ...extra }),
+    ).rejects.toThrow(/not both/);
+  await expect(
+    callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits,
+      expected: await memoryVersion(saved.body),
+    }),
+  ).rejects.toThrow(/expected/);
+  // Edits never create an entry.
+  vi.mocked(client.memories).mockResolvedValue({ entries: [], partial: false });
+  await expect(
+    callTool(client, {}, "mem_set", { slug: "none", edits }),
+  ).rejects.toThrow(/No memory mem\/none/);
+  expect(client.remember).not.toHaveBeenCalled();
+  expect(saved.body).toBe("ALPHA\nB\nB\ngamma\ndelta\nepsilon");
+});
+
+it("keeps a change excerpt short however long the replacement is", async () => {
+  const { client } = fake();
+  let body = "start middle end";
+  client.memories = vi.fn(async () => ({
+    entries: [{ slug: "mem/notes", body, createdAt: 50 }],
+    partial: false,
+  }));
+  client.remember = vi.fn(async (_slug: string, next: string) => {
+    body = next;
+  });
+  const long = "x".repeat(20_000);
+  const result = String(
+    await callTool(client, {}, "mem_set", {
+      slug: "notes",
+      edits: [{ old_string: "middle", new_string: long }],
+    }),
+  );
+  expect(body).toBe(`start ${long} end`);
+  expect(result.length).toBeLessThan(400);
+});
+
+it("saves nothing when the canvas changes under a call with edits", async () => {
+  const canvases = [
+    event({ kind: 40100, id: nested, content: "# Plan\n- one" }),
+  ];
+  const { client, published } = fake(canvases, { keep: true });
+  const edits = [{ old_string: "one", new_string: "two" }];
+  const first = String(
+    await callTool(client, { channel: "chan" }, "canvas_set", { edits }),
+  );
+  expect(published.map((p) => p.content)).toEqual(["# Plan\n- two"]);
+  expect(first).toContain("1".padStart(64, "e"));
+  const publish = client.publish;
+  client.publish = vi.fn(async (template) => {
+    if (template.content !== "# Plan\n- three") return publish(template);
+    canvases.push(
+      event({
+        kind: 40100,
+        id: "c".repeat(64),
+        created_at: Math.floor(Date.now() / 1000) + 1,
+        content: "# Plan\n- four",
+      }),
+    );
+    throw new Error("relay rejected: conflict: canvas changed");
+  });
+  await expect(
+    callTool(client, { channel: "chan" }, "canvas_set", {
+      edits: [{ old_string: "two", new_string: "three" }],
+    }),
+  ).rejects.toThrow(/nothing was saved/);
+  expect(published).toHaveLength(1);
+  // Edits never create a canvas.
+  const { client: empty, published: none } = fake([
+    event({ kind: 39000, tags: [["d", "chan"]] }),
+  ]);
+  await expect(
+    callTool(empty, { channel: "chan" }, "canvas_set", { edits }),
+  ).rejects.toThrow(/No canvas/);
+  expect(none).toEqual([]);
+});
+
+it("changes part of a message or note with edits", async () => {
+  const mine = "3".repeat(64);
+  const message = event({ id: mine, pubkey: me, content: "Hi, he said." });
+  const { client, published } = fake(
+    [...community, message, note(me, "plan", 100, [], "Run step one.")],
+    { keep: true },
+  );
+  // The relay serves the latest edit, or the message until there is one.
+  let latest = message;
+  const publish = client.publish;
+  client.publish = vi.fn(async (template: Template) => {
+    const signed = await publish(template);
+    if (template.kind === 40003) latest = signed;
+    return signed;
+  });
+  const effective = vi.fn(async () => latest);
+  client.effectiveEdit = effective;
+  const edited = String(
+    await callTool(client, { channel: "chan" }, "edit", {
+      id: mine,
+      edits: [{ old_string: "he", new_string: "they" }],
+    }),
+  );
+  const noted = String(
+    await callTool(client, {}, "notes_set", {
+      name: "plan",
+      edits: [{ old_string: " one", new_string: " two" }],
+    }),
+  );
+  expect(published.map((p) => [p.content, p.tags[1]])).toEqual([
+    ["Hi, they said.", ["e", mine]],
+    ["Run step two.", ["title", "plan title"]],
+  ]);
+  expect(edited).toContain("1".padStart(64, "e"));
+  expect(noted).toContain("2".padStart(64, "e"));
+  await expect(
+    callTool(client, {}, "notes_set", {
+      name: "other",
+      edits: [{ old_string: "x", new_string: "y" }],
+    }),
+  ).rejects.toThrow(/no note other/);
+  expect(published).toHaveLength(2);
+  // An empty edits list is a skipped field.
+  await callTool(client, { channel: "chan" }, "edit", {
+    id: mine,
+    text: "Hi, they said.",
+    edits: [],
+  });
+  expect(published).toHaveLength(3);
+  // Null is a skipped field; an edit that empties the message is refused.
+  await expect(
+    callTool(client, { channel: "chan" }, "edit", {
+      id: mine,
+      text: null,
+      edits: [{ old_string: "Hi, they said.", new_string: " " }],
+    }),
+  ).rejects.toThrow(/empty/);
+  expect(published).toHaveLength(3);
+  // Another edit that lands meanwhile is reported, not edited over again.
+  const rival = event({ id: "9".repeat(64), kind: 40003, content: "Hi." });
+  effective.mockResolvedValueOnce(latest).mockResolvedValueOnce(rival);
+  await expect(
+    callTool(client, { channel: "chan" }, "edit", {
+      id: mine,
+      edits: [{ old_string: "they", new_string: "we" }],
+    }),
+  ).rejects.toThrow(/conflict.*another edit/);
+  expect(published).toHaveLength(4);
+});
+
 it("deletes memory only at the version it was shown, and never core", async () => {
   const { client } = fake();
   await expect(
