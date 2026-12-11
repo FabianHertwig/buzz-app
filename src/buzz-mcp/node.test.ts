@@ -619,3 +619,23 @@ it("bounds agent artifact saves by content and the advertised frame", async () =
   expect(stored).toHaveLength(2);
   clock.mockRestore();
 });
+
+it("test_git_auth_signs_a_get_for_the_repository_with_the_owner_tag", async () => {
+  const auth = await client().gitAuth?.(owner.pubkey, "hive");
+  expect(auth?.url).toBe(`https://relay.test/git/${owner.pubkey}/hive.git`);
+  const event = JSON.parse(
+    Buffer.from(
+      auth?.header.replace("Authorization: Nostr ", "") ?? "",
+      "base64",
+    ).toString(),
+  );
+  expect(event).toMatchObject({ kind: 27235, pubkey: agent.pubkey });
+  expect(event.tags).toEqual([
+    ["u", auth?.url],
+    ["method", "GET"],
+    ["auth", owner.pubkey, "", "0".repeat(128)],
+  ]);
+  await expect(client().gitAuth?.(owner.pubkey, "../x")).rejects.toThrow(
+    "Invalid repository",
+  );
+});

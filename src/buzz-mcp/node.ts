@@ -659,6 +659,25 @@ export function nodeClient(
         partial: events.length >= MEMORY_LIMIT,
       };
     },
+    /** NIP-98 for Git over HTTP to `owner`'s `repo`, as the desktop's
+     * `app_agent_git_auth` makes it: the community honors it for a minute,
+     * and only the header, never the key, reaches the tool. */
+    async gitAuth(repoOwner, repo) {
+      if (
+        !/^[0-9a-f]{64}$/.test(repoOwner) ||
+        !/^[A-Za-z0-9._-]{1,64}$/.test(repo) ||
+        repo.startsWith(".") ||
+        repo.includes("..")
+      )
+        throw new Error("Invalid repository");
+      const url = `${base}/git/${repoOwner}/${repo}.git`;
+      const event = sign({
+        kind: 27235,
+        content: "",
+        tags: [["u", url], ["method", "GET"], ...(auth ? [auth] : [])],
+      });
+      return { url, header: `Authorization: ${header(event, "base64")}` };
+    },
     async remember(slug, body, after) {
       const key = conversation();
       const d = memoryAddress(key, slug);
