@@ -16,6 +16,7 @@
     "allow-input-mute-device",
     "allow-pairing-account",
     "allow-pairing-start",
+    "allow-pairing-start-agents",
     "allow-pairing-status",
     "allow-pairing-confirm",
     "allow-pairing-deny",
