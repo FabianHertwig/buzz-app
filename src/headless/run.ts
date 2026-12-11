@@ -3,12 +3,16 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { nip19 } from "nostr-tools";
 import { hexToBytes } from "nostr-tools/utils";
+import * as goose from "../bundled/goose";
 import { AgentsService } from "../features/agents/service";
+import { bundledOwner } from "../plugins/provenance";
 import { connectAgent } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
 import { AgentStore } from "./agent-store";
+import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
+import { nodeHost } from "./node-host";
 
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
@@ -35,6 +39,11 @@ export async function run(root: string) {
     subscribe: () => () => {},
     settled: () => true,
   });
+  globalThis.localStorage ??= fileStorage(join(root, "local-storage.json"));
+  ctx.provide("host", nodeHost);
+  // No review worker or settings page here.
+  ctx.provide("agentProtection", { registerModels: () => () => {} });
+  ctx.provide("settingsCards", { has: () => false });
   const native = headlessNative(() => agents, root);
   const service = new AgentsService(
     ctx,
@@ -49,6 +58,9 @@ export async function run(root: string) {
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
   );
   await service.refresh();
+  ctx
+    .extend({ pluginOwner: bundledOwner({ id: "buzz.goose" }) } as never)
+    .plugin({ name: "buzz.goose", inject: goose.inject, apply: goose.apply });
   const stops = await Promise.all(
     agents.map(async (agent) => {
       const secret = agent.key.startsWith("nsec1")

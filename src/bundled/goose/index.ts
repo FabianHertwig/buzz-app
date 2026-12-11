@@ -40,8 +40,9 @@ export const TYPE_ID = "goose";
 export const HARNESS = "goose";
 export const inject = ["agents", "host", "agentProtection", "settingsCards"];
 export const apply: PluginModule["apply"] = (ctx) => {
-  // Only the desktop app can start `goose-acp`; no unusable type elsewhere.
-  if (!isTauri()) return;
+  // Only the desktop app and buzz-agent-host can start goose; no unusable
+  // type elsewhere.
+  if (!isTauri() && !ctx.host.headless) return;
   const { agents, host } = ctx;
   const typeKey = `${ctx.pluginOwner?.id ?? "buzz.goose"}/${TYPE_ID}`;
   // goose is bundled: a candidate needs only its provider and model offered.

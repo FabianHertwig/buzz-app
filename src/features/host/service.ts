@@ -319,6 +319,9 @@ export type HostRepositoryFolder = Readonly<{
   displayPath: string;
 }>;
 export interface Host {
+  /** Set by buzz-agent-host, which runs bundled harnesses without the
+   * desktop app. */
+  readonly headless?: true;
   externalMcpPairing?(
     operation: "get" | "resume" | "revoke",
     request?: McpAuthorization,
