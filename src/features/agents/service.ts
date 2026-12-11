@@ -205,6 +205,7 @@ import {
   deleteAgentRecord,
   publishAgentRecord,
   type AgentRecordBody,
+  leaveAgentChannels,
   removeAgentFromChannels,
   removeRelayAgent,
   archiveAgent,
@@ -6857,7 +6858,9 @@ export class AgentsService extends Service implements Agents {
     const config = this.communityConfigs.get(binding.origin);
     if (!config)
       throw new Error(
-        "This community's agent config isn't ready yet. Try again in a moment.",
+        binding.support === "unsupported"
+          ? "This community's relay can't hold agent config, so it can't add remote agents."
+          : "This community's agent config isn't ready yet. Try again in a moment.",
       );
     for (const { pubkey, name, tool } of added) {
       await this.writeListing(binding.origin, binding, {
@@ -6918,20 +6921,20 @@ export class AgentsService extends Service implements Agents {
           `${agent.name} was removed, but its config wasn't archived: ${message(error).replace(/\.$/, "")}. Try again.`,
         );
       }
-      await deleteAgentRecord(
-        binding.session,
-        binding.viewer,
-        agent.pubkey,
-        signal,
-      );
-      await removeAgentFromChannels(
-        binding.session,
-        agent.pubkey,
-        signal,
-      ).catch((error: unknown) => {
-        signal.throwIfAborted();
-        console.warn("Agent channel removal was not confirmed", error);
-      });
+      try {
+        await deleteAgentRecord(
+          binding.session,
+          binding.viewer,
+          agent.pubkey,
+          signal,
+        );
+      } catch (error) {
+        // Still listed on the relay: it stays here for Remove to finish.
+        this.setRow(origin, agent.pubkey, listing);
+        this.update();
+        throw error;
+      }
+      await leaveAgentChannels(binding.session, agent.pubkey, signal);
       await this.handOnHosted(agent, binding);
     });
   }

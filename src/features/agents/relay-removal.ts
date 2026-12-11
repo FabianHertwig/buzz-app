@@ -82,26 +82,7 @@ export async function removeRelayAgent(
 ): Promise<void> {
   await archiveAgent(session, pubkey, signal, owner, allowMissingProfile);
   await deleteAgentRecord(session, viewer, pubkey, signal);
-  try {
-    await removeAgentFromChannels(session, pubkey, signal);
-  } catch (error) {
-    signal.throwIfAborted();
-    // Best effort: leave no failed channel removals in the outbox to retry.
-    const outbox = session.outbox;
-    await Promise.all(
-      (outbox?.snapshot() ?? [])
-        .filter(
-          ({ event, delivery }) =>
-            delivery !== "sending" &&
-            event.kind === 9001 &&
-            event.tags.some(
-              ([name, value]) => name === "p" && value === pubkey,
-            ),
-        )
-        .map(({ event }) => outbox?.dismiss(event.id)),
-    );
-    console.warn("Agent channel removal was not confirmed", error);
-  }
+  await leaveAgentChannels(session, pubkey, signal);
 }
 
 /** The content and tags of a kind 30177 record as read. */
@@ -402,4 +383,33 @@ export function delivered(
     if (signal.aborted) cancelled();
     else inspect();
   });
+}
+
+/** Takes the agent out of its channels, best effort: a failed removal is
+ * logged and dismissed from the outbox rather than retried. */
+export async function leaveAgentChannels(
+  session: RemovalSession,
+  pubkey: string,
+  signal: AbortSignal,
+): Promise<void> {
+  try {
+    await removeAgentFromChannels(session, pubkey, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    // Best effort: leave no failed channel removals in the outbox to retry.
+    const outbox = session.outbox;
+    await Promise.all(
+      (outbox?.snapshot() ?? [])
+        .filter(
+          ({ event, delivery }) =>
+            delivery !== "sending" &&
+            event.kind === 9001 &&
+            event.tags.some(
+              ([name, value]) => name === "p" && value === pubkey,
+            ),
+        )
+        .map(({ event }) => outbox?.dismiss(event.id)),
+    );
+    console.warn("Agent channel removal was not confirmed", error);
+  }
 }

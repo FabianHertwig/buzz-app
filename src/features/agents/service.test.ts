@@ -257,6 +257,7 @@ vi.mock("./relay-removal", async (actual) => ({
   // The real archive step, over the fake community's archives.
   archiveAgent: (await actual<typeof import("./relay-removal")>()).archiveAgent,
   removeAgentFromChannels: leaveChannels,
+  leaveAgentChannels: leaveChannels,
   publishAgentRecord: records.publish,
   deleteAgentRecord: records.remove,
   removeRelayAgent: records.removeAgent,
@@ -33094,6 +33095,29 @@ it("keeps a self-hosted agent's record when its config isn't archived", async ()
     );
     expect(records.remove).not.toHaveBeenCalled();
     expect(service.find(sibling)?.selfHosted).toBe(true);
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("keeps a self-hosted agent listed when its record isn't deleted", async () => {
+  fakeCoordinator();
+  try {
+    const { service } = await setup({ listed: [selfHostedListing()] });
+    await vi.waitFor(() =>
+      expect(service.find(sibling)?.selfHosted).toBe(true),
+    );
+    records.remove.mockRejectedValueOnce(new Error("offline"));
+    leaveChannels.mockClear();
+    await expect(service.remove(sibling)).rejects.toThrow("offline");
+    expect(service.find(sibling)?.selfHosted).toBe(true);
+    expect(leaveChannels).not.toHaveBeenCalled();
+    await service.remove(sibling);
+    expect(leaveChannels).toHaveBeenCalledWith(
+      expect.anything(),
+      sibling,
+      expect.any(AbortSignal),
+    );
   } finally {
     coordinators.make = undefined;
   }
