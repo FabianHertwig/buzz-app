@@ -61,7 +61,8 @@ test("the Scheduled row reorders and hides like other plugin rows", async ({
   await expect.poll(rowNames).toEqual(others);
   await page.reload();
   await openPage(page, "Messages");
-  await expect(pages.getByRole("button", { name: others[0] })).toBeVisible();
+  const firstRow = new RegExp(`^${RegExp.escape(others[0])}`);
+  await expect(pages.getByRole("button", { name: firstRow })).toBeVisible();
   await expect.poll(rowNames).toEqual(others);
   console.log("ROWS after unpin+reload", (await rowNames()).join(", "));
 
@@ -83,7 +84,9 @@ test.describe("with nothing scheduled", () => {
     await page.goto(app.origin);
     await openPage(page, "Messages");
     const pages = page.getByRole("navigation", { name: "Pages" });
-    await expect(pages.getByRole("button", { name: "Activity" })).toBeVisible();
+    await expect(
+      pages.getByRole("button", { name: /^Activity/ }),
+    ).toBeVisible();
     await expect(pages.getByRole("button", { name: /^Scheduled/ })).toHaveCount(
       0,
     );
