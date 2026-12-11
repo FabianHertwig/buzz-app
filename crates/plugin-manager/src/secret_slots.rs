@@ -237,6 +237,11 @@ mod tests {
         let base = hash(with(json!({
             "origins": ORIGINS, "methods": ["GET", "POST"], "pathPrefixes": ["/a/", "/b/"]
         })));
+        // Saved credentials use this digest across releases.
+        assert_eq!(
+            base,
+            "2128f1e8aa0443ad7983a2cf6c37edbda58daef425e45e71da94a3086872a0e4"
+        );
         for same in [
             json!({"origins": [ORIGINS[1], ORIGINS[0]], "methods": ["POST", "GET"],
                    "pathPrefixes": ["/b/", "/a/"]}),

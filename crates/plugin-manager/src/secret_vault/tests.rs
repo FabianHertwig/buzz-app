@@ -367,7 +367,14 @@ fn a_missing_owner_lock_cannot_hide_a_saved_credential_from_clear() {
         Err(Error::Unreadable)
     );
     assert!(!f.root.owner_lock(A).exists());
+    let temp = f.root.owners().join(format!("{A}.vault.abc123.tmp"));
+    fs::rename(f.root.owner_file(A), &temp).unwrap();
+    assert_eq!(
+        f.vault.clear(A, &profile, PLUGIN, "api"),
+        Err(Error::Unreadable)
+    );
     f.vault.reset(A).unwrap();
+    assert!(!temp.exists());
     assert_eq!(
         f.vault.read(A, &profile, PLUGIN, &api()),
         Err(Error::Missing)
@@ -1186,6 +1193,25 @@ fn management_purges_every_identity_without_reading_keys() {
         .vault
         .read(A, &ns("p"), "example.unrelated", &api())
         .is_ok());
+}
+
+#[test]
+fn native_locations_round_trip_without_unicode_conversion() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(unix)]
+    let name = <std::ffi::OsString as std::os::unix::ffi::OsStringExt>::from_vec(vec![0xff]);
+    #[cfg(windows)]
+    let name = <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&[0xd800]);
+    let path = dir.path().join(&name);
+    let custodian = Custodian::new(&path, SERVICE, Build::Debug).unwrap();
+    let domain = Domain::at(dir.path().to_owned(), Build::Debug);
+    let home = domain.home(&path).unwrap();
+    assert_ne!(home.home(), home_id(&dir.path().join("�")).unwrap());
+    let bytes = serde_json::to_vec(&Binding::new(&home, &custodian)).unwrap();
+    let binding: Binding = serde_json::from_slice(&bytes).unwrap();
+    assert!(binding.valid(&home));
+    assert_eq!(Custodian::recorded(&binding), custodian);
+    assert!(custodian.slot().parent().unwrap().ends_with(&name));
 }
 
 #[test]

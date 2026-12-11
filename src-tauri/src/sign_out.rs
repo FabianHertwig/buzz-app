@@ -8,8 +8,8 @@
 //! a running copy can tell a sign-out finished while it let go of its locks.
 //! The accompanying intent names the storage and plugin home, so a launch
 //! elsewhere can finish it. Only the native marker authorizes deletion. The
-//! finished count distinguishes a marker not yet published from one already
-//! consumed. Plugin cleanup alone is optional and any leftovers are reported.
+//! marker is staged beside the intent and renamed into place. If it is still
+//! staged, a later sign-out's count cannot prove this erase ran.
 use buzzodz_plugins::secret_vault;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
@@ -35,6 +35,8 @@ const PENDING_ELSEWHERE: &str =
 const UNKNOWN_OWNER: &str = "Couldn't confirm who is signed in; nothing was removed. Try again.";
 const INCOMPATIBLE: &str =
     "A different sign-out from another version of Buzz is also pending; nothing was removed.";
+const ERASE_INTERRUPTED: &str = "Another sign-out interrupted your erase. Some data may remain. \
+    Buzz kept newer data safe. Open Buzz again and choose Sign out and erase to finish erasing.";
 const UNCHECKED: &str =
     "Buzz couldn't check whether a sign-out is still pending. Open Buzz again to retry.";
 const UNREADABLE: &str = "Buzz couldn't read a pending sign-out, so it can't start safely. \
@@ -423,12 +425,13 @@ pub(crate) fn boot(
     mut remove_key: impl FnMut(&Paths) -> Result<(), String>,
 ) -> Result<Instance, String> {
     let mut startup = Startup {
+        launch: paths,
         remove_agent_keys: &mut remove_agent_keys,
         remove_key: &mut remove_key,
         warning: None,
     };
     startup
-        .open(paths)
+        .open()
         .map_err(|error| with_warning(error, startup.warning))
 }
 
@@ -440,6 +443,7 @@ pub(crate) fn with_warning(error: String, warning: Option<&str>) -> String {
 }
 
 struct Startup<'a> {
+    launch: &'a Paths,
     remove_agent_keys: &'a mut dyn FnMut(&Path) -> Result<(), String>,
     remove_key: &'a mut dyn FnMut(&Paths) -> Result<(), String>,
     warning: Option<&'static str>,
@@ -447,17 +451,18 @@ struct Startup<'a> {
 
 #[allow(clippy::incompatible_msrv)] // File locking, as in Instance.
 impl Startup<'_> {
-    fn open(&mut self, paths: &Paths) -> Result<Instance, String> {
+    fn open(&mut self) -> Result<Instance, String> {
+        let paths = self.launch;
         let custodian = paths.custodian().map_err(unchecked)?;
         data_folder(paths)?;
         let locks = Locks::open(paths)?;
         // Finish recorded storage before a migration can move or copy it.
-        self.replay(paths, custodian, None)?;
+        self.replay(custodian, None)?;
         if let Ok(home) = &paths.home {
             if let Ok(Some(binding)) = home.binding() {
                 if binding.admits(custodian).is_err() {
                     let slot = secret_vault::Custodian::recorded(&binding);
-                    self.replay(paths, &slot, Some(home.home()))?;
+                    self.replay(&slot, Some(home.home()))?;
                 }
             }
         }
@@ -483,7 +488,7 @@ impl Startup<'_> {
             }
             locks.release(true)?;
             if recorded {
-                self.replay(paths, custodian, None)?;
+                self.replay(custodian, None)?;
             } else if let Some(choices) = marker {
                 self.recover(paths, custodian, choices, None)?;
                 handoff();
@@ -506,17 +511,12 @@ impl Startup<'_> {
 
     /// A different native location may only finish the sign-out naming the
     /// plugin home bound there. It must not open over a failed native step.
-    fn replay(
-        &mut self,
-        paths: &Paths,
-        slot: &secret_vault::Custodian,
-        home: Option<&str>,
-    ) -> Result<(), String> {
+    fn replay(&mut self, slot: &secret_vault::Custodian, home: Option<&str>) -> Result<(), String> {
         while let Some(intent) = pending_intent(slot)? {
             if home.is_some() && intent.home.as_deref() != home {
                 break;
             }
-            let (recorded, before) = recorded_owed(paths, slot, &intent)?;
+            let (recorded, before) = recorded_owed(self.launch, slot, &intent)?;
             self.recover(&recorded, slot, intended(&intent), Some((&intent, before)))?;
             handoff();
         }
@@ -539,16 +539,45 @@ impl Startup<'_> {
         }
         let marker = pending(&paths.marker)?;
         if let Some((intent, before)) = record {
-            let native = match marker {
-                Some(found) if found != choices => return Err(INCOMPATIBLE.into()),
-                Some(found) => Some(found),
-                None => interrupted_marker(paths, choices, before)?,
-            };
-            if native.is_some_and(|marker| marker.wipe) {
-                agents_stopped(&paths.ownership)?;
+            let staged = staged_marker(slot);
+            let prepared = pending(&staged)?;
+            let count = finished(&paths.finished).map_err(failed)?;
+            if count < before || prepared.is_some_and(|found| found != choices) {
+                return Err(UNREADABLE.into());
             }
-            self.complete(paths, slot, intent, native)
+            // Stable can finish a sign-out or start its own while ours is
+            // still staged. Its later marker belongs to the local launch loop,
+            // with its own folders and locks, never this older cleanup.
+            let superseded = count > before || (prepared.is_some() && marker.is_some());
+            if superseded {
+                if marker.is_some() && paths.marker != self.launch.marker {
+                    return Err(PENDING_ELSEWHERE.into());
+                }
+            } else {
+                match marker {
+                    Some(found) if found != choices => return Err(INCOMPATIBLE.into()),
+                    Some(_) => {}
+                    None if prepared.is_some() => {
+                        publish_marker(&staged, &paths.marker).map_err(failed)?;
+                    }
+                    None => return Err(UNREADABLE.into()),
+                }
+                if choices.wipe {
+                    agents_stopped(&paths.ownership)?;
+                }
+            }
+            self.complete(paths, slot, intent, (!superseded).then_some(choices))
                 .map_err(cleanup_failed)?;
+            if superseded && prepared.is_some() {
+                // An older build never saw this request. Retire its credential
+                // work, but never run an old erase over a later sign-in.
+                if let Err(error) = missing(fs::remove_file(&staged)) {
+                    eprintln!("buzz: could not remove inactive sign-out preparation: {error}");
+                }
+                if choices.wipe {
+                    return Err(ERASE_INTERRUPTED.into());
+                }
+            }
         } else if marker == Some(choices) {
             if choices.wipe {
                 agents_stopped(&paths.ownership)?;
@@ -562,24 +591,6 @@ impl Startup<'_> {
             .map_err(cleanup_failed)?;
         }
         locks.release(choices.wipe)
-    }
-}
-
-/// A missing marker alone is ambiguous. Restore it only if the original
-/// intent committed and no native sign-out has finished since.
-fn interrupted_marker(
-    paths: &Paths,
-    choices: Choices,
-    before: u64,
-) -> Result<Option<Choices>, String> {
-    let count = finished(&paths.finished).map_err(failed)?;
-    match count.cmp(&before) {
-        std::cmp::Ordering::Less => Err(UNREADABLE.into()),
-        std::cmp::Ordering::Greater => Ok(None),
-        std::cmp::Ordering::Equal => {
-            publish_marker(&paths.marker, choices).map_err(failed)?;
-            Ok(Some(choices))
-        }
     }
 }
 
@@ -1134,7 +1145,7 @@ fn fenced() -> Failure {
 /// home is bound here then.
 /// Its choices then go in the marker too, so an older Buzz opened next still
 /// does the local cleanup. Two files can't commit together: a failure between
-/// them leaves the intent alone, which only a newer Buzz sees.
+/// them leaves the intent and a prepared marker only a newer Buzz sees.
 async fn prepare<V, S, G>(
     paths: &Paths,
     choices: Choices,
@@ -1222,6 +1233,11 @@ where
         home,
         cleanup,
     );
+    let staged = staged_marker(custodian);
+    stage_marker(&staged, choices).map_err(|error| {
+        eprintln!("buzz: could not prepare sign-out marker: {error}");
+        refuse(NOT_PREPARED)
+    })?;
     // Last before the commit, so a refusal above keeps paired tools, and none
     // outlives the intent, even past a crash.
     revoke().await?;
@@ -1245,7 +1261,7 @@ where
     // Committed: the key is removed at the next launch, so it signs or pairs nothing more.
     close();
     // The intent stays whatever happens here: a launch may already rely on it.
-    if let Err(error) = publish_marker(&paths.marker, choices) {
+    if let Err(error) = publish_marker(&staged, &paths.marker) {
         eprintln!("buzz: could not record sign-out for older builds: {error}");
         return Err(fenced());
     }
@@ -1255,21 +1271,35 @@ where
     })
 }
 
-/// Write `choices` where a Buzz from before saved plugin credentials looks
-/// for a pending sign-out, never replacing a marker: through a private
-/// temporary, synced with its folder, so it is there whole or absent.
-fn publish_marker(marker: &Path, choices: Choices) -> std::io::Result<()> {
+/// Only the committed intent makes a staged marker actionable. An abandoned
+/// preparation is replaced under the key lock on the next attempt.
+fn staged_marker(slot: &secret_vault::Custodian) -> PathBuf {
+    slot.slot().with_extension("prepared")
+}
+
+fn stage_marker(path: &Path, choices: Choices) -> std::io::Result<()> {
     use std::io::Write;
-    let folder = marker.parent().ok_or(ErrorKind::NotFound)?;
+    let folder = path.parent().ok_or(ErrorKind::NotFound)?;
     let mut staged = tempfile::Builder::new()
         .prefix(".sign-out-pending.")
         .tempfile_in(folder)?;
     staged.write_all(&serde_json::to_vec(&choices)?)?;
     staged.as_file().sync_all()?;
-    staged
-        .persist_noclobber(marker)
-        .map_err(|error| error.error)?;
-    sync_folder(folder)
+    // Committing the intent syncs this same directory before publication.
+    staged.persist(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+/// Rename under the exclusive native lock. Stable sees the same marker as
+/// before, and consuming it cannot leave an unpublished request behind.
+fn publish_marker(staged: &Path, marker: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(marker) {
+        Err(error) if error.kind() == ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+        Ok(_) => return Err(ErrorKind::AlreadyExists.into()),
+    }
+    fs::rename(staged, marker)?;
+    sync_folder(marker.parent().ok_or(ErrorKind::NotFound)?)
 }
 
 /// Admit, commit and shut down. A refusal before the marker withdraws; any

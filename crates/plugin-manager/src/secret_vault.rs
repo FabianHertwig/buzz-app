@@ -5,8 +5,8 @@
 //! plugin home's canonical path, so copies of Buzz using one plugin home share
 //! its credentials, and copies using another never see or delete them.
 //!
-//! Nothing here is created until a first attempted save. Startup, status,
-//! reads, Clear, Reset, management and sign-out only look: a home whose
+//! Only a first attempted save creates a vault folder. In an existing vault,
+//! reads and maintenance can create lock files, but never a key. A home whose
 //! folder is entirely absent has nothing saved. A folder that is there but
 //! unsafe, unreadable or partly written is never mistaken for absence.
 //!
@@ -66,6 +66,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -240,7 +241,7 @@ pub fn namespace(home: &Path, profile: &str) -> Result<String> {
     let path = canonical(home)?;
     Ok(hex(&digest(&[
         NAMESPACE,
-        path.as_bytes(),
+        &path_bytes(&path),
         profile.as_bytes(),
     ])))
 }
@@ -248,12 +249,26 @@ pub fn namespace(home: &Path, profile: &str) -> Result<String> {
 /// The plugin home's ID: a hash of its canonical path, naming its folder and
 /// keys.
 pub fn home_id(home: &Path) -> Result<String> {
-    Ok(hex(&digest(&[HOME, canonical(home)?.as_bytes()])))
+    Ok(hex(&digest(&[HOME, &path_bytes(&canonical(home)?)])))
+}
+
+// Persisted identities must distinguish native names even when they aren't Unicode.
+fn path_bytes(path: &OsStr) -> Vec<u8> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_bytes().to_vec()
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        path.encode_wide().flat_map(u16::to_le_bytes).collect()
+    }
 }
 
 /// `path` with every link resolved. A folder not created yet resolves through
 /// its deepest existing one, as it will once created.
-fn canonical(path: &Path) -> Result<String> {
+fn canonical(path: &Path) -> Result<OsString> {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     let canonical = loop {
@@ -267,12 +282,11 @@ fn canonical(path: &Path) -> Result<String> {
             Err(error) => return Err(io(error)),
         }
     };
-    rest.iter()
+    Ok(rest
+        .iter()
         .rev()
         .fold(canonical, |path, name| path.join(name))
-        .into_os_string()
-        .into_string()
-        .map_err(|_| Error::Unavailable)
+        .into_os_string())
 }
 
 /// Where one build keeps every plugin home's saved credentials, under the OS
@@ -526,6 +540,9 @@ impl Root {
         }
         let binding = Binding::new(self, custodian);
         let bytes = serde_json::to_vec(&binding).map_err(|e| Error::Io(e.to_string()))?;
+        if bytes.len() as u64 > MAX_BINDING {
+            return Err(Error::Invalid("binding size"));
+        }
         #[cfg(test)]
         tests::fault(tests::Point::Bind)?;
         if !publish_new(&self.dir, BINDING, ".native-owner.", &bytes)? {
@@ -808,7 +825,7 @@ pub struct Binding {
     build: Build,
     home: String,
     native: String,
-    data: String,
+    data: OsString,
     service: String,
 }
 impl Binding {
@@ -850,10 +867,10 @@ fn valid_service(service: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
-fn native_id(data: &str, service: &str, build: Build) -> String {
+fn native_id(data: &OsStr, service: &str, build: Build) -> String {
     hex(&digest(&[
         NATIVE,
-        data.as_bytes(),
+        &path_bytes(data),
         service.as_bytes(),
         build.name().as_bytes(),
     ]))
@@ -865,7 +882,7 @@ fn native_id(data: &str, service: &str, build: Build) -> String {
 /// the only record that commits a sign-out.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Custodian {
-    data: String,
+    data: OsString,
     service: String,
     build: Build,
     id: String,
@@ -1269,12 +1286,11 @@ impl Vault {
             return Err(Error::Invalid("identity"));
         }
         let Some(file) = self.root.lock_file(&self.root.owner_lock(viewer), create)? else {
-            // Losing the lock must not make Clear report success on a surviving vault.
-            return match fs::symlink_metadata(self.root.owner_file(viewer)) {
-                Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-                Err(error) => Err(io(error)),
-                Ok(_) => Err(Error::Unreadable),
-            };
+            // Without the owner's lock, neither a vault nor a staged write is safe to clear.
+            if self.root.list(Some(viewer))?.contains_key(viewer) {
+                return Err(Error::Unreadable);
+            }
+            return Ok(None);
         };
         let handle = file.try_clone().map_err(io)?;
         Ok(Some((Lock::take(file, exclusive)?, handle)))

@@ -870,6 +870,9 @@ computer running Buzz, then select **Retry upload**.
 - **Sign out of Buzz didn't finish**. Buzz stops before opening the account,
   even if you started it from a different data folder. Close other copies,
   allow access to the OS credential store and open Buzz again to retry.
+- If **another sign-out interrupted your erase**, Buzz left data in place
+  to protect a newer sign-in. Reopen Buzz and choose **Sign out and erase**
+  again if you still want to remove the local data.
 - **Buzz needs a newer version of macOS**: the Mac's web engine is older than
   Safari 17.4. Install every update in Software Update, including Safari on
   macOS 12 or 13, then reopen Buzz.

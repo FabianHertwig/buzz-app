@@ -3027,7 +3027,7 @@ fn an_older_buzz_marker_finishes_as_before_beside_saved_credentials() {
 }
 
 #[test]
-fn a_completed_wipe_does_not_erase_new_data_but_an_interrupted_write_still_finishes() {
+fn a_completed_wipe_preserves_new_data_and_a_later_plain_sign_out() {
     let (_dir, paths) = fixture();
     let archive = paths.app_data.join("archive.sqlite3");
     sign_out_as(&paths, WIPE, Some(OWNER_A));
@@ -3038,18 +3038,73 @@ fn a_completed_wipe_does_not_erase_new_data_but_an_interrupted_write_still_finis
     assert_eq!(fs::read_to_string(&archive).unwrap(), "new data");
     assert_eq!(finished(&paths.finished).unwrap(), 1);
 
-    // Same missing marker, but this time the launch stopped between writes.
+    // Stable can also start a different sign-out before the newer version returns.
     sign_out_as(&paths, WIPE, Some(OWNER_A));
-    fs::remove_file(&paths.marker).unwrap();
-    drop(
-        boot(&paths, no_agents, |_| {
-            assert_eq!(pending(&paths.marker).unwrap(), Some(WIPE));
-            Ok(())
-        })
-        .unwrap(),
+    finish_pending(&paths, no_agents, |_| Ok(())).unwrap();
+    fs::create_dir_all(&paths.app_data).unwrap();
+    fs::write(&archive, "another sign-in").unwrap();
+    mark(&paths, false, false);
+    drop(boot(&paths, no_agents, |_| Ok(())).unwrap());
+    assert_eq!(fs::read_to_string(&archive).unwrap(), "another sign-in");
+    assert!(!paths.marker.exists() && intent(&paths).is_none());
+    assert_eq!(finished(&paths.finished).unwrap(), 3);
+}
+
+#[test]
+fn a_later_erase_uses_its_own_folders_after_a_completed_plain_sign_out() {
+    let (dir, other, keys) = with_keys();
+    let mut paths = elsewhere(dir.path(), &other, &keys);
+    sign_out_as(&paths, PLAIN, Some(OWNER_A));
+    finish_pending(&paths, no_agents, |_| Ok(())).unwrap();
+    // Stable changed cache locations before starting an independent erase.
+    let previous = paths.others[0].join("localstorage");
+    paths.others[0] = dir.path().join("new-cache/app");
+    fs::create_dir_all(&paths.others[0]).unwrap();
+    fs::write(paths.others[0].join("localstorage"), "current").unwrap();
+    mark(&paths, true, false);
+    // A routed launch only knows the first request's folders.
+    assert_eq!(
+        boot(&other, no_agents, |_| panic!("wrong folder")).err(),
+        Some(PENDING_ELSEWHERE.into())
     );
-    assert!(!archive.exists() && !paths.marker.exists() && intent(&paths).is_none());
+    assert!(paths.marker.exists() && intent(&paths).is_some());
+    drop(boot(&paths, no_agents, |_| Ok(())).unwrap());
+    assert!(previous.exists() && !paths.others[0].exists());
+    assert!(!paths.marker.exists() && intent(&paths).is_none());
     assert_eq!(finished(&paths.finished).unwrap(), 2);
+}
+
+#[test]
+fn a_plain_sign_out_cannot_silently_acknowledge_an_unpublished_erase() {
+    let (dir, mut paths) = fixture();
+    // Stop between the two writes by refusing publication of the native marker.
+    let marker = std::mem::replace(&mut paths.marker, dir.path().join("absent/marker"));
+    let failure = run(prepare(
+        &paths,
+        WIPE,
+        nobody,
+        || async { Ok(()) },
+        || {},
+        || async { Ok(()) },
+    ));
+    assert_eq!(failure, Err(fenced()));
+    paths.marker = marker;
+    assert!(intent(&paths).is_some() && !paths.marker.exists());
+    // Stable missed the erase. Its own plain sign-out advances the shared count.
+    mark(&paths, false, false);
+    finish_pending(&paths, no_agents, |_| Ok(())).unwrap();
+    let archive = paths.app_data.join("archive.sqlite3");
+    fs::write(&archive, "replacement").unwrap();
+    let launch = || {
+        boot(&paths, no_agents, |_| {
+            panic!("replacement key must survive")
+        })
+    };
+    assert_eq!(launch().err().as_deref(), Some(ERASE_INTERRUPTED));
+    drop(launch().unwrap());
+    assert_eq!(fs::read_to_string(archive).unwrap(), "replacement");
+    assert!(intent(&paths).is_none());
+    assert_eq!(finished(&paths.finished).unwrap(), 1);
 }
 
 #[test]

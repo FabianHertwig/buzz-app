@@ -79,10 +79,11 @@ publishers. Manage the file with `buzzodz plugin trust`.
 ### Saved credentials
 
 A plugin can declare credential slots in `host.secrets` for access review.
-Until Stable can read those declarations in the shared registry, Buzz and
-`buzzodz` refuse to install, update, reload or roll back to a release that
-declares them. The installed version and its credentials stay in place.
-Entering a value isn't available yet.
+Buzz reads these permissions from the installed package and leaves them out
+of the shared plugin list. Older versions can still manage other plugins,
+but can't run a package that declares slots. After an update, use **Roll
+back** to restore a compatible version if available. Entering a credential
+isn't available yet.
 
 Saved values live outside every app data folder, profile and
 plugin home, under the OS account's home in
@@ -91,11 +92,10 @@ Buzz using the same plugin home share its saved credentials; a copy using
 another plugin home never sees or removes them. Plugin profiles in one home
 keep their values apart but share that home's keys and cleanup.
 
-Nothing is created until a plugin's credential is first saved. Opening Buzz,
-checking status, reading, clearing, resetting, managing plugins and signing out
-only look, so you never pay for a feature you don't use. A folder that's
-entirely missing has nothing saved; one that's there but unsafe, unreadable or
-partly written is never treated as missing.
+Buzz creates the vault folder on the first attempt to save a credential.
+Once the folder exists, reading or managing credentials can create lock
+files. Only saving can create a key. Buzz treats an absent vault folder as
+empty and refuses an unsafe, unreadable or partially written vault.
 
 `.buzz-plugin-vaults` may be a link to a folder of your choice, but the folders
 Buzz makes inside it can't be links. On macOS and Linux, that folder and the
@@ -135,12 +135,15 @@ only checked for shape until a row is decrypted.
   work, and report when they couldn't remove saved values.
 - If the copy whose data folder a plugin home is bound to signs out and
   doesn't finish, any copy using that plugin home finishes the recorded cleanup
-  at launch, without taking over the credentials.
+  at launch, without taking over the credentials. If an older build started
+  a separate sign-out there, open that copy to finish its own request.
 - Older builds can finish the native sign-out or erase using the same marker.
   Saved plugin credentials stay unavailable until a newer Buzz finishes their
   cleanup. It preserves keys and data created after the native sign-out.
   If Buzz stops between writing the two records, reopen the newer Buzz to
   finish signing out. An older build may still miss the marker in that case.
+  If that build signs out separately before the erase reaches it, Buzz
+  warns you to request the erase again so it can protect any newer data.
   Sign out and erase is unavailable while `.buzz-foundation` is a link.
 - If the human key or other required data couldn't be removed, Buzz stops
   before opening the account, even when it started from another data folder.

@@ -200,11 +200,10 @@ fn fixture() -> (tempfile::TempDir, Manager, PathBuf) {
 }
 
 #[test]
-fn a_credential_declaration_cannot_make_the_shared_registry_unreadable() {
-    let (_temp, manager, source) = fixture();
+fn credential_permissions_survive_a_restart_without_changing_the_shared_registry_format() {
+    let (temp, manager, source) = fixture();
     manager.install(&source).unwrap();
     let registry = manager.storage_root().join("registry.json");
-    let before = fs::read(&registry).unwrap();
     fs::write(
         source.join("manifest.json"),
         r#"{"id":"example.page","name":"Example","apiVersion":1,
@@ -214,10 +213,39 @@ fn a_credential_declaration_cannot_make_the_shared_registry_unreadable() {
     )
     .unwrap();
     sign(&source);
-    assert!(install_error(&manager, &source).contains("credential"));
+    manager.install(&source).unwrap();
+    let manager = open(Some(temp.path().into()), "test", false).unwrap();
+    let catalog = manager.catalog().unwrap();
+    let plugin = catalog
+        .plugins
+        .iter()
+        .find(|p| p.manifest.id == "example.page")
+        .unwrap();
+    assert_eq!(
+        plugin.manifest.host.as_ref().unwrap().secrets[0].id,
+        "api-key"
+    );
+    manager.reload("example.page").unwrap();
+    // The registry omits slots. A reload dropping one must still require review.
+    let path = source.join("manifest.json");
+    let mut changed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    changed["host"]["secrets"] = serde_json::json!([]);
+    fs::write(&path, changed.to_string()).unwrap();
+    sign(&source);
     assert!(manager.reload("example.page").is_err());
-    assert_eq!(fs::read(&registry).unwrap(), before);
     manager.change("enable", "example.page").unwrap();
+    assert_eq!(
+        manager
+            .host_grants("example.page", &plugin.revision)
+            .unwrap()
+            .secrets
+            .len(),
+        1
+    );
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(registry).unwrap()).unwrap();
+    let host = &saved["installed"]["example.page"]["manifest"]["host"];
+    assert!(host.get("secrets").is_none());
+    assert_eq!(host["networkOrigins"][0], "https://api.example.com");
 }
 
 #[test]
