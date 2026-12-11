@@ -343,6 +343,8 @@ export const SlidersHorizontalIcon = defineIcon(
 );
 import TablerSquaresFourIcon from "@tabler/icons-react/dist/esm/icons/IconLayoutGrid.mjs";
 export const SquaresFourIcon = defineIcon("tabler", TablerSquaresFourIcon);
+import TablerStackIcon from "@tabler/icons-react/dist/esm/icons/IconStack2.mjs";
+export const StackIcon = defineIcon("tabler", TablerStackIcon);
 import TablerStopIcon from "@tabler/icons-react/dist/esm/icons/IconPlayerStop.mjs";
 export const StopIcon = defineIcon("tabler", TablerStopIcon);
 import TablerOctagonIcon from "@tabler/icons-react/dist/esm/icons/IconOctagon.mjs";

@@ -588,6 +588,13 @@ if that desktop app is up and running.
   gives agents on this device. Open a section to read it. For editable
   sections, use **Save** or **Cancel**. **Options** lets you disable or enable
   a section, or put the default text back in the editor for you to save.
+- **What an agent's next turn carries.** Tag one of your agents in the
+  composer, then open the stack button beside Send. It lists the
+  instructions that turn carries besides your message: the Solo chat's
+  Canvas, the agent's own instructions, its team, plugin instructions and any
+  changed base instructions. Its count shows on the button. Open a row to
+  read it in full, or use **Edit in …** to go where it is set. An agent that
+  runs on another device builds its instructions there, so they aren't listed.
 - **Sessions.** By default an agent starts a fresh conversation for each
   thread. Its settings can make it one per channel or one per community.
 - **Custom ACP agents** run the command you confirmed. A conversation a plugin

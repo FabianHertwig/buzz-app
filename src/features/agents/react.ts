@@ -291,7 +291,17 @@ export type InstructionReader = Readonly<{
   subscribe(listener: () => void): () => void;
   /** A plugin's name, as Settings shows it. */
   pluginName(id: string): string;
+  /** Opens the screen where the owner edits a block's source. */
+  open(jump: InstructionJump): void;
 }>;
+/** A screen that edits an instruction block's source: an agent's settings,
+ * a team (or Teams, for none), a plugin's settings, or Agent setup's base
+ * instructions. */
+export type InstructionJump =
+  | Readonly<{ kind: "agent"; pubkey: string }>
+  | Readonly<{ kind: "team"; id?: string }>
+  | Readonly<{ kind: "plugin"; id: string }>
+  | Readonly<{ kind: "base" }>;
 export const InstructionReaderContext = createContext<
   InstructionReader | undefined
 >(undefined);
@@ -425,5 +435,10 @@ export function useInstructionBlocks(
     bump();
     setAsked((value) => value + 1);
   }, [bump]);
-  return { agents, refresh, pluginName: reader?.pluginName ?? String };
+  return {
+    agents,
+    refresh,
+    pluginName: reader?.pluginName ?? String,
+    open: reader?.open,
+  };
 }

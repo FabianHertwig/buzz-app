@@ -1,6 +1,7 @@
 import { hostComposerProvenance } from "../../src/features/messages/mention-draft";
 import { MessageComposer } from "../../src/features/messages/MessageComposer";
 import "../../src/shared/styles/globals.css";
+import { createAppearance } from "../../src/shared/theme/service";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { AgentSettings } from "../../src/app/AgentSettings";
@@ -35,8 +36,21 @@ import {
 } from "../../src/features/relay/testing";
 import { matchesEvent } from "../../src/features/relay/projection";
 import type { RelayEvent } from "../../src/features/relay/events";
+import {
+  type InstructionJump,
+  type InstructionReader,
+  InstructionReaderContext,
+} from "../../src/features/agents/react";
 
 const showSettings = new URLSearchParams(location.search).has("settings");
+// The composer's instructions control, reading fixed blocks for the first
+// Honey as the viewer's local agent; jumps are recorded, not opened.
+const showInstructions = new URLSearchParams(location.search).has(
+  "instructions",
+);
+const instructionJumps: InstructionJump[] = [];
+// Follows the system light or dark appearance, for the control's screenshots.
+if (showInstructions) createAppearance();
 const viewer = keypair(),
   relay = keypair(),
   first = keypair(),
@@ -562,11 +576,45 @@ Object.assign(window, {
       return owner.session.agentLibrary.refresh();
     },
     list: () => owner.session.channels.list(),
+    instructionJumps,
     otherMessage() {
       incoming([message(viewer, "other", "Unrelated preview", ++time)]);
     },
   },
 });
+const instructionReader: InstructionReader = {
+  sources: (pubkey) =>
+    pubkey === first.pubkey
+      ? {
+          plugins: [
+            {
+              plugin: "example.tasks",
+              text: "Post a short status in the task thread when you finish.",
+            },
+          ],
+          conversation: {
+            plugin: "example.tasks",
+            text: "This thread tracks the example.org launch checklist.",
+          },
+          instructions:
+            "Answer in plain words.\nKeep replies under five lines.",
+          team: "<team>\nExample Tasks: Honey and Juniper review each other's work.\n</team>",
+          teams: [
+            {
+              id: "0b4f7a8e-3c1d-4e2f-9a6b-5d7c8e9f0a1b",
+              name: "Example Tasks",
+            },
+          ],
+          sections: {},
+          facts: { scope: "thread", place: "conversation" },
+          solo: false,
+          elsewhere: false,
+        }
+      : undefined,
+  subscribe: () => () => {},
+  pluginName: (id) => (id === "example.tasks" ? "Juniper Tasks" : id),
+  open: (jump) => void instructionJumps.push(jump),
+};
 function Fixture() {
   useKeyboardFocusVisibility();
   const [thread, setThread] = useState(false);
@@ -582,7 +630,8 @@ function Fixture() {
               minHeight: "100dvh",
               width: "100%",
               display: "grid",
-              placeItems: "center",
+              // The instructions popover rises from a composer at the bottom.
+              placeItems: showInstructions ? "end center" : "center",
               padding: 24,
             }
       }
@@ -634,29 +683,33 @@ function Fixture() {
         </>
       )}
       <div style={{ width: "100%", maxWidth: 720 }}>
-        <MessageComposer
-          evidenceOwner={hostComposerProvenance}
-          extensions={conversation}
-          disabled={disabled}
-          session={namedSession}
-          scope={
-            gifCommunity
-              ? `${gifCommunity}:${viewer.pubkey}`
-              : "mentions-fixture"
-          }
-          channelId="c"
-          channelName="General"
-          {...(focusRequest ? { focusRequest } : {})}
-          {...(invocation
-            ? {
-                threadRootId: invocation.anchorId,
-                sourceRootId: invocation.rootId,
-                replyParentId: replyParent,
-              }
-            : thread
-              ? { threadRootId: "a".repeat(64) }
-              : {})}
-        />
+        <InstructionReaderContext.Provider
+          value={showInstructions ? instructionReader : undefined}
+        >
+          <MessageComposer
+            evidenceOwner={hostComposerProvenance}
+            extensions={conversation}
+            disabled={disabled}
+            session={namedSession}
+            scope={
+              gifCommunity
+                ? `${gifCommunity}:${viewer.pubkey}`
+                : "mentions-fixture"
+            }
+            channelId="c"
+            channelName="General"
+            {...(focusRequest ? { focusRequest } : {})}
+            {...(invocation
+              ? {
+                  threadRootId: invocation.anchorId,
+                  sourceRootId: invocation.rootId,
+                  replyParentId: replyParent,
+                }
+              : thread
+                ? { threadRootId: "a".repeat(64) }
+                : {})}
+          />
+        </InstructionReaderContext.Provider>
       </div>
       {showSettings && <AgentSettings />}
     </main>

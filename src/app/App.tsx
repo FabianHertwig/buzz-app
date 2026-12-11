@@ -7,7 +7,11 @@ import { NewMenu } from "./shell/NewMenu";
 import { PrimarySidebar } from "./shell/PrimarySidebar";
 import { sidebarTarget } from "../features/channel-navigation/routes";
 import { ChannelNavigationProvider } from "../features/channel-navigation/ChannelNavigationState";
-import { AgentsContext } from "../features/agents/react";
+import {
+  AgentsContext,
+  InstructionReaderContext,
+} from "../features/agents/react";
+import { instructionReader } from "./instruction-reader";
 import { ToastProvider } from "../shared/design-system/ui/Toast";
 import { AlertDialog } from "../shared/design-system/ui/AlertDialog";
 import { Button } from "../shared/design-system/ui/Button";
@@ -212,22 +216,25 @@ function selectedSettingsScope(services: AppServices) {
 }
 
 function ConnectedApp({ services }: { services: AppServices }) {
+  const instructions = useMemo(() => instructionReader(services), [services]);
   return (
     <ToastProvider
       portalContainer={document.getElementById("buzz-toast-root") ?? undefined}
     >
       <AgentCompletionNotifications services={services} />
       <AgentsContext.Provider value={services.agents}>
-        <PluginUpdates
-          plugins={services.plugins}
-          relay={services.relay}
-          installRequests={services.pluginInstallRequests}
-          navigation={services.navigation}
-        >
-          <ReportMessageProvider relay={services.relay}>
-            <ConnectedAppContent services={services} />
-          </ReportMessageProvider>
-        </PluginUpdates>
+        <InstructionReaderContext.Provider value={instructions}>
+          <PluginUpdates
+            plugins={services.plugins}
+            relay={services.relay}
+            installRequests={services.pluginInstallRequests}
+            navigation={services.navigation}
+          >
+            <ReportMessageProvider relay={services.relay}>
+              <ConnectedAppContent services={services} />
+            </ReportMessageProvider>
+          </PluginUpdates>
+        </InstructionReaderContext.Provider>
       </AgentsContext.Provider>
     </ToastProvider>
   );

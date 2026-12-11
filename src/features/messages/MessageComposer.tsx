@@ -157,6 +157,7 @@ import {
   type RefObject,
 } from "react";
 import { fullSession, type ComposerSession } from "./composer-session";
+import { ComposerInstructions } from "./ComposerInstructions";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
   draftTokens,
@@ -5801,6 +5802,23 @@ function Composer({
                     onRetryInventory={() => void session.agentChoices.refresh()}
                     startsThread={startsThread}
                     place={sessionPlace}
+                  />
+                )}
+              {active &&
+                !editing.target &&
+                (!submission || ownSoloConversation) &&
+                !!addressedKeys.length && (
+                  <ComposerInstructions
+                    agents={addressedKeys.map((pubkey) => ({
+                      pubkey,
+                      name: addressed.find((item) => item.pubkey === pubkey)
+                        ?.name,
+                    }))}
+                    place={sessionPlace}
+                    session={fullSession(session)}
+                    scope={scope}
+                    channelName={channelName}
+                    disabled={editingDisabled}
                   />
                 )}
               {submission?.sendButton !== false && (

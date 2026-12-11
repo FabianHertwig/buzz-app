@@ -1,0 +1,185 @@
+/* Layout of the instructions popover; shared controls keep their own look. */
+
+.ellipsis {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* With nothing attached, the trigger's icon is quiet. */
+.muted {
+  color: var(--text-subtle);
+}
+
+/* The count sits on the button's top-right corner. */
+.badgeAnchor {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+.badge {
+  position: absolute;
+  inset-block-start: calc(-1 * var(--space-half));
+  inset-inline-end: calc(-1 * var(--space-half));
+  pointer-events: none;
+}
+
+/* Anchored to the whole composer, the popover takes its width on narrow
+   windows, rising from it as a sheet. */
+.popover {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  max-height: inherit;
+}
+.popover > header {
+  padding: var(--space-2) var(--space-2) 0 var(--space-3);
+}
+.switcher {
+  padding: var(--space-2) var(--space-3) 0;
+}
+.body {
+  min-height: 0;
+  padding: var(--space-2);
+  overflow-y: auto;
+}
+.groups {
+  display: grid;
+  gap: var(--space-2);
+}
+.group {
+  display: grid;
+}
+.groupLabel {
+  margin: 0;
+  padding: var(--space-1) var(--space-2);
+}
+.row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  width: 100%;
+  padding: var(--space-1h) var(--space-2);
+  border: 0;
+  border-radius: var(--floating-inner-radius, var(--radius-row));
+  background: transparent;
+  color: var(--text-standard);
+  text-align: start;
+  cursor: pointer;
+}
+.row:hover,
+.row:focus-visible {
+  background: var(--affordance-row-hover);
+}
+.rowIcon {
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius-row);
+  background: var(--affordance-subtle);
+  color: var(--text-standard);
+}
+.rowIcon[data-muted] {
+  background: transparent;
+  color: var(--text-subtle);
+  outline: 1px dashed var(--border-standard);
+  outline-offset: -1px;
+}
+.rowText {
+  display: grid;
+  min-width: 0;
+}
+.rowTitle {
+  display: flex;
+  align-items: baseline;
+  gap: var(--space-1h);
+  min-width: 0;
+  white-space: nowrap;
+}
+.rowTitle > :first-child {
+  flex-shrink: 0;
+}
+.rowTitle > :last-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.chevron {
+  color: var(--text-subtle);
+}
+.emptyRow {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2);
+  min-height: calc(var(--space-8) + var(--space-2));
+}
+.footer {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4) var(--space-3);
+  border-top: 1px solid var(--border-standard);
+}
+.disclosure {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: var(--space-1);
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-subtle);
+  cursor: pointer;
+}
+.disclosure:hover,
+.disclosure:focus-visible {
+  color: var(--text-standard);
+}
+.detail {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-2) var(--space-2);
+}
+.detail > p {
+  margin: 0;
+}
+.preview {
+  max-height: 16rem;
+  overflow-y: auto;
+  padding: var(--space-3);
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-card);
+}
+.blockText {
+  margin: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--text-standard);
+}
+.detailActions {
+  display: flex;
+  gap: var(--space-2);
+}
+.remote {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: var(--space-2);
+  align-items: start;
+  padding: var(--space-2);
+}
+.remote > p {
+  margin: 0;
+}
+.remoteIcon {
+  display: grid;
+  place-items: center;
+  width: var(--space-8);
+  height: var(--space-8);
+  border-radius: var(--radius-row);
+  background: var(--affordance-subtle);
+  color: var(--text-subtle);
+}
