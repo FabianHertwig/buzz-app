@@ -1,4 +1,4 @@
-import { mkdtemp, stat } from "node:fs/promises";
+import { mkdtemp, readFile, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
@@ -51,4 +51,17 @@ it("test_second_lock_fails_until_released", async () => {
   await expect(agents.lock()).rejects.toThrow("Another pair or remove");
   await release();
   await (await agents.lock())();
+});
+
+it("test_retired_agent_is_never_listed_again", async () => {
+  const root = await temp();
+  const agents = new AgentStore(root);
+  const saved = batch("a".repeat(64));
+  await agents.save(saved);
+  const [gone, kept] = saved.agents.map((agent) => agent.pubkey);
+  await agents.retire(gone ?? "");
+  expect((await agents.list()).map((grant) => grant.pubkey)).toEqual([kept]);
+  expect(await readFile(join(root, "agents", gone ?? "", "key"), "utf8")).toBe(
+    "removed",
+  );
 });

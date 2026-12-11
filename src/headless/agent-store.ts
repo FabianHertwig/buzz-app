@@ -13,6 +13,9 @@ import type { PairedAgent, PairedBatch } from "./pairing-payload";
 
 /** One agent's saved grant: who it is and what it runs. Its key sits beside
  * it in `key`, 0600; an agent counts as paired only once its key exists. */
+/** What a removed agent's key file holds instead of its key. */
+const REMOVED = "removed";
+
 export type AgentGrant = Readonly<{
   pubkey: string;
   auth: readonly string[];
@@ -47,7 +50,7 @@ export class AgentStore {
     return () => rm(path, { force: true });
   }
 
-  /** The agents whose key is saved. */
+  /** The agents whose key is saved and that were never removed. */
   async list(): Promise<AgentGrant[]> {
     const names = await readdir(join(this.root, "agents")).catch(() => []);
     const grants: AgentGrant[] = [];
@@ -57,7 +60,8 @@ export class AgentStore {
       const grant = await readFile(join(dir, "grant.json"), "utf8").catch(
         () => undefined,
       );
-      if (key && grant) grants.push(JSON.parse(grant) as AgentGrant);
+      if (key && grant && key.toString() !== REMOVED)
+        grants.push(JSON.parse(grant) as AgentGrant);
     }
     return grants;
   }
@@ -99,6 +103,12 @@ export class AgentStore {
       );
       throw error;
     }
+  }
+
+  /** Replaces the key of an agent its relay archived, so `run` never starts
+   * it again; only `remove` clears it. */
+  async retire(pubkey: string) {
+    await this.place(join(this.root, ".tmp"), pubkey, "key", REMOVED);
   }
 
   /** Deletes an agent's key and grant. */

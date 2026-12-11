@@ -1,4 +1,5 @@
 import { communityDestination } from "../features/communities/destination";
+import type { PresenceActivity } from "../features/presence/activity";
 import { liveReplayLag } from "../features/relay/live";
 import type { RelayData, RelaySnapshot } from "../features/relay/service";
 import type { OutboxStorage, OutgoingEvent } from "../features/relay/outbox";
@@ -17,6 +18,32 @@ function memoryOutbox(): OutboxStorage {
     load: () => rows,
     save: (operations) => {
       rows = operations;
+    },
+  };
+}
+
+/** How long `dispose` leaves the offline presence to reach the relay. */
+const OFFLINE_GRACE_MS = 2000;
+
+/** A running agent's presence: online, renewed each minute by the session,
+ * until `offline`. */
+function alwaysOnline() {
+  let status: "online" | "offline" = "online";
+  const listeners = new Set<() => void>();
+  const activity: PresenceActivity = {
+    status: () => status,
+    visible: () => true,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    dispose: () => {},
+  };
+  return {
+    activity,
+    offline: () => {
+      status = "offline";
+      for (const listener of listeners) listener();
     },
   };
 }
@@ -61,8 +88,10 @@ export async function connectAgent(
     undefined,
     liveReplayLag(info),
   );
+  const presence = alwaysOnline();
   const created = createRelaySession(transport, {
     outboxStorage: memoryOutbox(),
+    presenceActivity: presence.activity,
   });
   await created.restore();
   const viewer = transport.viewer ?? (await signer.getPublicKey());
@@ -97,7 +126,10 @@ export async function connectAgent(
     scope,
     session: created.session,
     relay,
-    dispose: () => {
+    /** Says the agent is offline, then closes its connection. */
+    dispose: async () => {
+      presence.offline();
+      await new Promise((done) => setTimeout(done, OFFLINE_GRACE_MS));
       relay.disconnect();
       created.dispose();
     },

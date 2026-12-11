@@ -14,14 +14,18 @@ import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
 import { nodeHost } from "./node-host";
 
+/** How often each agent checks whether its relay archived it. */
+const ARCHIVE_CHECK_MS = 60_000;
+
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
   const relay = process.env.BUZZ_RELAY_URL;
   if (!relay) throw new Error("Set BUZZ_RELAY_URL to the community's relay");
-  const grants = await new AgentStore(root).list();
+  const store = new AgentStore(root);
+  const grants = await store.list();
   if (!grants.length)
     throw new Error("No agents on this host: run `pair` first");
-  const agents: HostedAgent[] = await Promise.all(
+  let agents: HostedAgent[] = await Promise.all(
     grants.map(async (grant) => ({
       ...grant,
       key: (
@@ -39,6 +43,15 @@ export async function run(root: string) {
     subscribe: () => () => {},
     settled: () => true,
   });
+  // Presence takes a Web Lock per community, which Node may lack; this one
+  // process is the only publisher for each agent.
+  if (!navigator.locks)
+    Object.defineProperty(navigator, "locks", {
+      value: {
+        request: (_name: string, _options: unknown, run: () => unknown) =>
+          run(),
+      },
+    });
   globalThis.localStorage ??= fileStorage(join(root, "local-storage.json"));
   ctx.provide("host", nodeHost);
   // No review worker or settings page here.
@@ -72,15 +85,37 @@ export async function run(root: string) {
         { key: agent.pubkey, owner, pubkey: agent.pubkey },
         { ...live, memoryListing: native.memoryListing(agent.pubkey) },
       );
-      return () => {
+      let stopped = false;
+      const shutdown = async () => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(watch);
         stop();
-        live.dispose();
+        await live.dispose();
       };
+      // NIP-IA archival doesn't refuse the agent's connection on every
+      // relay, so the agent stops itself once its relay archives it.
+      const archives = live.session.archives;
+      const check = async () => {
+        await archives.refresh().catch(() => {});
+        if (stopped || archives.state(agent.pubkey) !== "archived") return;
+        console.log(
+          `${agent.name} was removed from the community; stopping it`,
+        );
+        await store.retire(agent.pubkey);
+        agents = agents.filter((item) => item.pubkey !== agent.pubkey);
+        await shutdown();
+        await service.refresh();
+      };
+      const watch = setInterval(() => void check(), ARCHIVE_CHECK_MS);
+      if (archives.supported) void check();
+      else clearInterval(watch);
+      return shutdown;
     }),
   );
   await new Promise<void>((resolve) => {
     process.once("SIGTERM", resolve);
     process.once("SIGINT", resolve);
   });
-  for (const stop of stops) stop();
+  await Promise.all(stops.map((stop) => stop()));
 }
