@@ -33078,3 +33078,67 @@ it("keeps a self-hosted agent's name with its server", async () => {
     "Its server keeps its name and picture",
   );
 });
+
+it("binds a self-hosted agent from its listing alone, and saves its config", async () => {
+  const attached: string[] = [];
+  const save = vi.fn(async () => ({
+    instructions: { status: "saved", head: { id: "head" } },
+  }));
+  coordinators.make = (community, store) => {
+    const subject: Subject = {
+      owner: viewer,
+      community,
+      subject: sibling,
+      channel: "9b353519-f4fe-4757-aef4-bec6cc0ae54c",
+      type: "buzz.agent.instructions",
+    };
+    return {
+      attach: vi.fn(async (agents: readonly { pubkey: string }[]) => {
+        for (const { pubkey } of agents) {
+          attached.push(pubkey);
+          store.markBound(subject);
+          if (!store.state(subject).head)
+            store.applyRead(subject, store.capture(subject), {
+              kind: "head",
+              event: finalizeEvent(
+                {
+                  kind: 45010,
+                  created_at: 1,
+                  content: JSON.stringify({ version: 1, text: "Synced." }),
+                  tags: [["op", "create"]],
+                },
+                generateSecretKey(),
+              ) as RelayEvent,
+            });
+        }
+      }),
+      binding: (pubkey: string) =>
+        attached.includes(pubkey)
+          ? { instructions: { mode: "synced", subject } }
+          : undefined,
+      remove: vi.fn(async () => {}),
+      exclusive: vi.fn((_: string, work: () => Promise<unknown>) => work()),
+      save,
+      history: () => [],
+      dispose: vi.fn(),
+    };
+  };
+  try {
+    const { service } = await setup({
+      listed: [
+        record(sibling, {
+          tags: [
+            ["d", sibling],
+            ["runtime", "buzz.goose/goose"],
+            ["remote", "self-hosted"],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() => expect(attached).toContain(sibling));
+    await service.save(sibling, { config: { instructions: "Ship small." } });
+    expect(save).toHaveBeenCalled();
+  } finally {
+    coordinators.make = undefined;
+  }
+});
