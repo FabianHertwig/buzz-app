@@ -11,14 +11,12 @@ import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
 import { connectAgent } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
+import { watchArchive } from "./archive-watch";
 import { AgentStore } from "./agent-store";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
 import { nodeFileWrites, nodeHost } from "./node-host";
-
-/** How often each agent checks whether its relay archived it. */
-const ARCHIVE_CHECK_MS = 60_000;
 
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
@@ -91,48 +89,52 @@ export async function run(root: string) {
   await new Promise((done) => setTimeout(done));
   const loaded = service.types().map((type) => type.key);
   console.log(`Harnesses: ${loaded.join(", ") || "none"}`);
-  const stops = await Promise.all(
-    agents.map(async (agent) => {
-      const secret = agent.key.startsWith("nsec1")
-        ? (nip19.decode(agent.key as `nsec1${string}`).data as Uint8Array)
-        : hexToBytes(agent.key);
-      const live = await connectAgent(agentSigner(secret, agent.auth), relay);
-      console.log(`${agent.name} (${agent.tool}) is connected`);
-      const stop = service.connectAgent(
-        { key: agent.pubkey, owner, pubkey: agent.pubkey },
-        { ...live, memoryListing: native.memoryListing(agent.pubkey) },
-      );
-      let stopped = false;
-      const shutdown = async () => {
-        if (stopped) return;
-        stopped = true;
-        clearInterval(watch);
+  const start = async (agent: HostedAgent) => {
+    const secret = agent.key.startsWith("nsec1")
+      ? (nip19.decode(agent.key as `nsec1${string}`).data as Uint8Array)
+      : hexToBytes(agent.key);
+    const live = await connectAgent(agentSigner(secret, agent.auth), relay);
+    console.log(`${agent.name} (${agent.tool}) is connected`);
+    const stop = service.connectAgent(
+      { key: agent.pubkey, owner, pubkey: agent.pubkey },
+      { ...live, memoryListing: native.memoryListing(agent.pubkey) },
+    );
+    let stopped: Promise<void> | undefined;
+    const shutdown = () => {
+      stopped ??= (async () => {
+        stopWatch();
         stop();
         await live.dispose();
-      };
-      // NIP-IA archival doesn't refuse the agent's connection on every
-      // relay, so the agent stops itself once its relay archives it.
-      const archives = live.session.archives;
-      const check = async () => {
-        await archives.refresh().catch(() => {});
-        if (stopped || archives.state(agent.pubkey) !== "archived") return;
-        console.log(
-          `${agent.name} was removed from the community; stopping it`,
-        );
+      })();
+      return stopped;
+    };
+    const stopWatch = watchArchive(
+      live.session.archives,
+      agent.pubkey,
+      async () => {
+        console.log(`${agent.name} was removed from the community; stopping it`);
         await store.retire(agent.pubkey);
         agents = agents.filter((item) => item.pubkey !== agent.pubkey);
         await shutdown();
         await service.refresh();
-      };
-      const watch = setInterval(() => void check(), ARCHIVE_CHECK_MS);
-      if (archives.supported) void check();
-      else clearInterval(watch);
-      return shutdown;
-    }),
-  );
+      },
+    );
+    return shutdown;
+  };
+  // One agent that can't connect doesn't stop the others.
+  const stops: (() => Promise<void>)[] = [];
+  for (const [index, result] of (
+    await Promise.allSettled(agents.map(start))
+  ).entries())
+    if (result.status === "fulfilled") stops.push(result.value);
+    else
+      console.error(
+        `${agents[index]?.name} could not connect: ${String(result.reason)}`,
+      );
   await new Promise<void>((resolve) => {
     process.once("SIGTERM", resolve);
     process.once("SIGINT", resolve);
   });
   await Promise.all(stops.map((stop) => stop()));
+  await ctx.fiber.dispose();
 }

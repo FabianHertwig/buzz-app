@@ -1,4 +1,5 @@
 import { createInterface } from "node:readline/promises";
+import { nip19 } from "nostr-tools";
 import { communityDestination } from "../features/communities/destination";
 import { AgentStore } from "./agent-store";
 import { acceptBatch } from "./profiles";
@@ -13,7 +14,7 @@ const USAGE = `Usage:
   buzz-agent-host pair '<nostrpair://… link from the Buzz app>'
   buzz-agent-host run
   buzz-agent-host status
-  buzz-agent-host remove <agent pubkey>
+  buzz-agent-host remove <agent npub or hex pubkey>
 
 Agents and their keys live in $BUZZ_AGENT_HOST_DATA (default /data).`;
 
@@ -29,6 +30,10 @@ async function pair(link: string | undefined) {
   const store = new AgentStore(root);
   // Before the code, so a busy host fails fast.
   const release = await store.lock();
+  // Ctrl+C at the code prompt still frees the lock.
+  const interrupted = () => void release().finally(() => process.exit(130));
+  process.once("SIGINT", interrupted);
+  process.once("SIGTERM", interrupted);
   try {
     const stored = await pairAsTarget(parsed, {
       async confirm(code) {
@@ -55,23 +60,37 @@ async function pair(link: string | undefined) {
     if (!stored) throw new Error("No agents were added");
     console.log("Agents added. Start them with: buzz-agent-host run");
   } finally {
+    process.off("SIGINT", interrupted);
+    process.off("SIGTERM", interrupted);
     await release();
   }
 }
 
 async function status() {
-  const agents = await new AgentStore(root).list();
+  const agents = await new AgentStore(root).entries();
   if (!agents.length) return console.log("No agents on this host.");
   for (const agent of agents)
-    console.log(`${agent.pubkey}  ${agent.tool}  ${agent.name}`);
+    console.log(
+      `${agent.pubkey}  ${agent.tool}  ${agent.name}${agent.removed ? "  (removed)" : ""}`,
+    );
 }
 
-async function remove(pubkey: string | undefined) {
-  if (!pubkey || !/^[0-9a-f]{64}$/.test(pubkey)) throw new Error(USAGE);
+/** An agent's hex pubkey, from hex or `npub1…`. */
+function pubkeyOf(argument: string | undefined) {
+  if (argument?.startsWith("npub1")) {
+    const decoded = nip19.decode(argument as `npub1${string}`);
+    return decoded.type === "npub" ? decoded.data : undefined;
+  }
+  return argument && /^[0-9a-f]{64}$/.test(argument) ? argument : undefined;
+}
+
+async function remove(argument: string | undefined) {
+  const pubkey = pubkeyOf(argument);
+  if (!pubkey) throw new Error(USAGE);
   const store = new AgentStore(root);
   const release = await store.lock();
   try {
-    if (!(await store.list()).some((agent) => agent.pubkey === pubkey))
+    if (!(await store.entries()).some((agent) => agent.pubkey === pubkey))
       throw new Error("No such agent on this host");
     await store.remove(pubkey);
     console.log("Removed. Restart `run` to stop it if it's running.");

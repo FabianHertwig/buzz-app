@@ -17,6 +17,7 @@ import { bytesToHex, hexToBytes } from "nostr-tools/utils";
 
 const KIND = 24134;
 const SESSION_MS = 120_000;
+const COMPLETE_ACK_MS = 5000;
 const HEX32 = /^[0-9a-f]{64}$/;
 const text = (value: string) => new TextEncoder().encode(value);
 const hkdf32 = (ikm: Uint8Array, salt: Uint8Array, info: string) =>
@@ -81,9 +82,33 @@ export type PairingTarget = Readonly<{
   now?: () => number;
 }>;
 
-/** Runs one pairing as target over the link's first relay. Resolves whether
- * the payload was stored; rejects on abort, denial, mismatch or timeout. */
+/** A pairing relay that never opened, so the next one can be tried. */
+class Unreachable extends Error {}
+
+/** Runs one pairing as target over the link's relays, trying the next only
+ * when one can't be reached. Resolves whether the payload was stored;
+ * rejects on abort, denial, mismatch or timeout. */
 export async function pairAsTarget(
+  link: PairingLink,
+  target: PairingTarget,
+): Promise<boolean> {
+  try {
+    for (const [index, relay] of link.relays.entries()) {
+      try {
+        return await pairOver(relay, link, target);
+      } catch (error) {
+        if (!(error instanceof Unreachable) || index === link.relays.length - 1)
+          throw error;
+      }
+    }
+    throw new Error("The pairing link names no relay");
+  } finally {
+    link.secret.fill(0);
+  }
+}
+
+async function pairOver(
+  relay: string,
   link: PairingLink,
   target: PairingTarget,
 ): Promise<boolean> {
@@ -100,7 +125,6 @@ export async function pairAsTarget(
     sas.input,
     link.secret,
   );
-  const relay = link.relays[0] ?? "";
   const socket = (target.socket ?? ((url) => new WebSocket(url)))(relay);
   const send = (message: object) => {
     const event = finalizeEvent(
@@ -127,6 +151,12 @@ export async function pairAsTarget(
   let received = false;
   let finished = false;
   let offer: string | undefined;
+  let opened = false;
+  /** While the payload is being stored: nothing but its end stops it. */
+  let receiving = false;
+  let closed = false;
+  /** Resolves when the relay answers `complete`. */
+  let acknowledged: ((id: string) => void) | undefined;
 
   return new Promise<boolean>((resolve, reject) => {
     const timer = setTimeout(() => fail("timeout"), SESSION_MS);
@@ -135,6 +165,7 @@ export async function pairAsTarget(
       finished = true;
       clearTimeout(timer);
       own.fill(0);
+      key.fill(0);
       socket.close();
       result();
     };
@@ -146,15 +177,38 @@ export async function pairAsTarget(
       if (!verified || !confirmed || buffered === undefined) return;
       const message = buffered;
       buffered = undefined;
+      // The session timer can't cut a save short and leave keys behind.
+      clearTimeout(timer);
+      receiving = true;
       const stored = await target.receive(message).catch(() => false);
-      send({ type: "complete", success: stored });
+      receiving = false;
+      if (!closed) {
+        const id = send({ type: "complete", success: stored });
+        // Closed only once the relay has taken it, or after a short wait.
+        await new Promise<void>((done) => {
+          const wait = setTimeout(done, COMPLETE_ACK_MS);
+          acknowledged = (ok) => {
+            if (ok !== id) return;
+            clearTimeout(wait);
+            done();
+          };
+        });
+      }
       end(() => resolve(stored));
     };
-    socket.onerror = () =>
-      end(() => reject(new Error(`Couldn't reach the pairing relay ${relay}`)));
-    socket.onclose = () =>
+    socket.onerror = () => {
+      closed = true;
+      if (receiving) return;
+      const message = `Couldn't reach the pairing relay ${relay}`;
+      end(() => reject(opened ? new Error(message) : new Unreachable(message)));
+    };
+    socket.onclose = () => {
+      closed = true;
+      if (receiving) return;
       end(() => reject(new Error("The pairing relay closed the connection")));
+    };
     socket.onopen = () => {
+      opened = true;
       socket.send(
         JSON.stringify(["REQ", "pair", { kinds: [KIND], "#p": [ownPub] }]),
       );
@@ -172,6 +226,7 @@ export async function pairAsTarget(
       let event: Event;
       try {
         const frame = JSON.parse(String(data));
+        if (frame[0] === "OK") acknowledged?.(frame[1]);
         // The app may not be listening yet: offer again until it hears.
         if (frame[0] === "OK" && frame[1] === offer && frame[2] === false)
           return void setTimeout(() => {

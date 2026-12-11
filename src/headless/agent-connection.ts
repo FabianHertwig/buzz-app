@@ -81,13 +81,16 @@ export async function connectAgent(
       ? info.self
       : undefined;
   if (!author) throw new Error("Relay did not advertise its identity");
-  const transport = await connectSignedTransport(
+  const signed = await connectSignedTransport(
     signer,
     origin,
     author,
     undefined,
     liveReplayLag(info),
   );
+  // The relay itself keeps the NIP-IA archive (NIP-11 `self`), which the
+  // host watches for its own agent.
+  const transport = { ...signed, archiveAuthority: author };
   const presence = alwaysOnline();
   const created = createRelaySession(transport, {
     outboxStorage: memoryOutbox(),

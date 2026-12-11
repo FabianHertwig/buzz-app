@@ -11,11 +11,11 @@ import { join } from "node:path";
 import { bytesToHex } from "nostr-tools/utils";
 import type { PairedAgent, PairedBatch } from "./pairing-payload";
 
-/** One agent's saved grant: who it is and what it runs. Its key sits beside
- * it in `key`, 0600; an agent counts as paired only once its key exists. */
 /** What a removed agent's key file holds instead of its key. */
 const REMOVED = "removed";
 
+/** One agent's saved grant: who it is and what it runs. Its key sits beside
+ * it in `key`, 0600; an agent counts as paired only once its key exists. */
 export type AgentGrant = Readonly<{
   pubkey: string;
   auth: readonly string[];
@@ -50,25 +50,37 @@ export class AgentStore {
     return () => rm(path, { force: true });
   }
 
-  /** The agents whose key is saved and that were never removed. */
-  async list(): Promise<AgentGrant[]> {
+  /** Every paired agent, including those removed from the community. */
+  async entries(): Promise<(AgentGrant & { removed: boolean })[]> {
     const names = await readdir(join(this.root, "agents")).catch(() => []);
-    const grants: AgentGrant[] = [];
+    const entries: (AgentGrant & { removed: boolean })[] = [];
     for (const name of names) {
       const dir = this.dir(name);
-      const key = await readFile(join(dir, "key")).catch(() => undefined);
+      const key = await readFile(join(dir, "key"), "utf8").catch(
+        () => undefined,
+      );
       const grant = await readFile(join(dir, "grant.json"), "utf8").catch(
         () => undefined,
       );
-      if (key && grant && key.toString() !== REMOVED)
-        grants.push(JSON.parse(grant) as AgentGrant);
+      if (key && grant)
+        entries.push({
+          ...(JSON.parse(grant) as AgentGrant),
+          removed: key === REMOVED,
+        });
     }
-    return grants;
+    return entries;
   }
 
-  /** The host's owner: the signer of its agents' tags, if it has any. */
+  /** The agents `run` starts: paired and never removed. */
+  async list(): Promise<AgentGrant[]> {
+    return (await this.entries())
+      .filter((entry) => !entry.removed)
+      .map(({ removed: _, ...grant }) => grant);
+  }
+
+  /** The host's owner: the signer of its agents' tags, removed ones too. */
   async owner(): Promise<string | undefined> {
-    return (await this.list())[0]?.auth[1];
+    return (await this.entries())[0]?.auth[1];
   }
 
   /** Saves a checked batch, all or nothing: grants first, then keys, so a
@@ -78,9 +90,11 @@ export class AgentStore {
     const owner = await this.owner();
     if (owner && owner !== batch.owner)
       throw new Error("This host runs another owner's agents");
-    const present = new Set((await this.list()).map((grant) => grant.pubkey));
+    const present = new Set(
+      (await this.entries()).map((grant) => grant.pubkey),
+    );
     if (batch.agents.some((agent) => present.has(agent.pubkey)))
-      throw new Error("An agent in the batch is already on this host");
+      throw new Error("An agent in the batch is already on this host or was removed from it");
     const tmp = join(this.root, ".tmp");
     await mkdir(tmp, { recursive: true });
     try {
@@ -96,11 +110,7 @@ export class AgentStore {
       for (const { pubkey, secret } of batch.agents)
         await this.place(tmp, pubkey, "key", bytesToHex(secret));
     } catch (error) {
-      await Promise.all(
-        batch.agents.map((agent) =>
-          rm(this.dir(agent.pubkey), { recursive: true, force: true }),
-        ),
-      );
+      await Promise.all(batch.agents.map((agent) => this.remove(agent.pubkey)));
       throw error;
     }
   }
@@ -111,12 +121,15 @@ export class AgentStore {
     await this.place(join(this.root, ".tmp"), pubkey, "key", REMOVED);
   }
 
-  /** Deletes an agent's key and grant. */
+  /** Deletes an agent's key, then the rest of it, so no grant outlives a
+   * key it names and no key is left half-deleted. */
   async remove(pubkey: string) {
+    await rm(join(this.dir(pubkey), "key"), { force: true });
     await rm(this.dir(pubkey), { recursive: true, force: true });
   }
 
   private async place(tmp: string, pubkey: string, name: string, text: string) {
+    await mkdir(tmp, { recursive: true });
     const staged = join(tmp, `${pubkey}.${name}`);
     await writeFile(staged, text, { mode: 0o600 });
     await rename(staged, join(this.dir(pubkey), name));
