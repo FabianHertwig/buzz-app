@@ -60,6 +60,7 @@ test("archive confirmation returns focus on cancel and retains the conversation 
   await row.focus();
   await page.keyboard.press("Shift+F10");
   await expect(menu.getByRole("menuitem")).toHaveText([
+    "Pin to top",
     "Move to",
     "Mute",
     "Mark as unread",

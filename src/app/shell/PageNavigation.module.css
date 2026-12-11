@@ -18,6 +18,13 @@
   min-height: 0;
 }
 
+/* Without a hover pointer the button shows only once the row is tapped or focused. */
+@media not ((hover: hover) and (pointer: fine)) {
+  .pageRow:not(:focus-within) [data-page-pin-action] {
+    display: none;
+  }
+}
+
 @media (hover: hover) and (pointer: fine) {
   .pageRow {
     --page-pin-reserve: var(

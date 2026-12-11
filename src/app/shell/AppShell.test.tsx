@@ -557,7 +557,9 @@ it("lists global pages in the Messages sidebar and keeps the conversation mounte
   expect(
     screen.getByRole("complementary", { name: "Sidebar" }),
   ).toContainElement(nav);
-  const rows = within(nav).getAllByRole("button");
+  const rows = within(nav)
+    .getAllByRole("button")
+    .filter((button) => !button.hasAttribute("data-page-pin-action"));
   // Messages is the sidebar itself, so it has no row.
   expect(rows.map((row) => row.textContent)).toEqual(["Reminders", "Bestie"]);
   expect(screen.getByRole("main")).toContainElement(draft);
@@ -809,9 +811,9 @@ it.each(["sidebar", "dock", "topbar", "toolbar"] as const)(
       ).not.toBeInTheDocument();
       const role = "button";
       const broken = within(nav).getByRole(role, { name: "Broken" });
-      const healthy = within(nav).getByRole(role, { name: /Healthy/ });
+      const healthy = within(nav).getByRole(role, { name: /^Healthy/ });
       expect(healthy).toHaveTextContent("3 unread");
-      expect(screen.getAllByRole(role, { name: /Healthy/ })).toHaveLength(1);
+      expect(screen.getAllByRole(role, { name: /^Healthy/ })).toHaveLength(1);
       expect(within(nav).queryByRole(role, { name: "Search only" })).toBeNull();
       const image = broken.querySelector("img");
       expect(image).toHaveAttribute("src", icon);
