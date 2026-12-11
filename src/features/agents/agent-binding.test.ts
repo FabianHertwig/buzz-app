@@ -791,3 +791,61 @@ it("ends an operation on an agent's own connection once its owner can't read the
   });
   await expect(call).rejects.toThrow();
 });
+
+it("keeps a tool operation through a reconnect inside the agent's own session", async () => {
+  const f = await setup({
+    identities: agents.slice(0, 1).map((a) => ({ ...a })),
+  });
+  await vi.waitFor(() => expect(f.service.snapshot().running).toHaveLength(1));
+  const mine = own(bot);
+  f.service.connectAgent({ key: bot, owner: viewer, pubkey: bot }, mine);
+  const handle = f.plugin.agents.handle(bot);
+  if (!handle) throw new Error("Expected running agent");
+  const provider = f.plugin.agents.createToolOperation("proposal");
+  const consumer = f.ctx
+    .extend({ pluginOwner: { id: "consumer", revision: "one" } })
+    .plugin(() => {});
+  await consumer.await();
+  const controller = new AbortController();
+  const client = appClient(handle, {
+    nativeCall: () => {},
+    signal: controller.signal,
+    callSignal: controller.signal,
+    read: vi.fn(),
+    memories: async () => ({ entries: [], partial: false }),
+  });
+  let entered = () => {};
+  const inside = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  let release = () => {};
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  consumer.ctx.agents.addTool({
+    name: "consumer_propose",
+    description: "Propose a question.",
+    inputSchema: { type: "object" },
+    operation: provider.operation,
+    async call(_client, _context, args, proof) {
+      if (!proof) throw new Error("Expected operation proof");
+      const authority = provider.resolve(proof, args);
+      entered();
+      await released;
+      authority.check();
+      return "accepted";
+    },
+  });
+  const call = callSessionTool(
+    client,
+    { channel },
+    "consumer_propose",
+    { question: "Question" },
+    f.service.tools(),
+  );
+  await inside;
+  // As a token redial does: the socket drops and comes back, same session.
+  mine.fake.recover();
+  release();
+  await expect(call).resolves.toBe("accepted");
+});
