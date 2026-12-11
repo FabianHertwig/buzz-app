@@ -28,11 +28,24 @@ const KEY = /^[0-9a-f]{64}$/;
 const CONTROL = /\p{Cc}/u;
 const ENTRY = ["pubkey", "nsec", "auth", "name", "tool"];
 
-/** Checks the whole batch, all or nothing; throws on the first defect. */
-export async function readPairingPayload(text: string): Promise<PairedBatch> {
-  if (new TextEncoder().encode(text).length > MAX_PAYLOAD_BYTES)
+/** Checks the whole batch in a decrypted NIP-AB `payload` message, all or
+ * nothing; throws on the first defect. The size cap covers the whole message,
+ * envelope and escaping included, so its frame fits the pairing relay. */
+export async function readPairingPayload(
+  message: string,
+): Promise<PairedBatch> {
+  if (new TextEncoder().encode(message).length > MAX_PAYLOAD_BYTES)
     throw new Error("The payload is over 8,192 bytes");
-  const body: unknown = JSON.parse(text);
+  const outer: unknown = JSON.parse(message);
+  if (
+    !outer ||
+    typeof outer !== "object" ||
+    !("type" in outer && outer.type === "payload") ||
+    !("payload_type" in outer && outer.payload_type === "custom") ||
+    !("payload" in outer && typeof outer.payload === "string")
+  )
+    throw new Error("Not a custom pairing payload");
+  const body: unknown = JSON.parse(outer.payload);
   if (!exactly(body, ["app", "version", "agents"]))
     throw new Error("The payload has missing or unknown fields");
   if (body.app !== REMOTE_AGENTS_APP)

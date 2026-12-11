@@ -26,8 +26,14 @@ async function entry(name = "Ada", owner = ownerKey) {
     tool: "buzz.goose/goose",
   };
 }
+const wrap = (inner: unknown) =>
+  JSON.stringify({
+    type: "payload",
+    payload_type: "custom",
+    payload: JSON.stringify(inner),
+  });
 const payload = (agents: unknown[], extra = {}) =>
-  JSON.stringify({ app: REMOTE_AGENTS_APP, version: 1, agents, ...extra });
+  wrap({ app: REMOTE_AGENTS_APP, version: 1, agents, ...extra });
 
 describe("readPairingPayload", () => {
   it("test_valid_batch_returns_agents_and_owner", async () => {
@@ -38,12 +44,28 @@ describe("readPairingPayload", () => {
     expect(batch.agents).toHaveLength(10);
   });
 
+  it("test_envelope_over_cap_is_rejected_even_when_inner_fits", async () => {
+    const inner = JSON.stringify({
+      app: REMOTE_AGENTS_APP,
+      pad: '"'.repeat(3000),
+    });
+    expect(new TextEncoder().encode(inner).length).toBeLessThan(8192);
+    await expect(readPairingPayload(wrap(JSON.parse(inner)))).rejects.toThrow(
+      "over 8,192 bytes",
+    );
+  });
+
   it("test_defective_batch_is_rejected_whole", async () => {
     const good = await entry();
     const cases: string[] = [
       payload([good], { extra: 1 }),
       payload([{ ...good, extra: 1 }]),
-      JSON.stringify({ app: REMOTE_AGENTS_APP, version: 2, agents: [good] }),
+      wrap({ app: REMOTE_AGENTS_APP, version: 2, agents: [good] }),
+      JSON.stringify({
+        type: "payload",
+        payload_type: "nostrconnect",
+        payload: "{}",
+      }),
       payload([]),
       payload([good, good]),
       payload([{ ...good, pubkey: (await entry()).pubkey }]),
