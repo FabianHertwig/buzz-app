@@ -827,7 +827,8 @@ Linux have no permission prompt, and a browser asks only from Settings.
 
 ### Channel-wide mentions
 
-Type `@every` or `@all` in a channel message, then choose **@everyone**.
+Type `@every`, `@all`, `@channel` (or `@channels`), or `@here` in a channel
+message, then choose **@everyone**. It stays hidden when you type only `@`.
 Use an arrow key first when choosing with the keyboard. The line above your
 draft shows how many other people are in the channel. In a thread, it reaches
 the whole channel, including people outside the thread. It never includes

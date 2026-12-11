@@ -754,8 +754,18 @@ test.describe("everyone composer", () => {
     await page.evaluate(() => window.mentionFixture.releaseProfiles());
     const input = page.getByRole("textbox", { name: "Message #General" });
     await input.click();
-    await page.keyboard.type("@every");
     const row = page.getByRole("option", { name: /@everyone/ });
+    await input.fill("@");
+    await expect(row).toHaveCount(0);
+    for (const alias of ["all", "channel", "channels", "here"]) {
+      await input.fill(`@${alias}`);
+      await expect(row).toBeVisible();
+      await expect(row).not.toHaveAttribute("aria-selected", "true");
+    }
+    await page.keyboard.press("Space");
+    await expect(input).toHaveJSProperty("value", "@here ");
+    await expect(input.locator(".inline-chip")).toHaveCount(0);
+    await input.fill("@every");
     await expect(row).toBeVisible();
     await expect(row).not.toHaveAttribute("aria-selected", "true");
     await page.screenshot({
@@ -773,6 +783,11 @@ test.describe("everyone composer", () => {
     await page.keyboard.press("ArrowDown");
     await page.keyboard.press("Enter");
     await expect(input).toHaveJSProperty("value", "@everyone ");
+    await page.keyboard.type("Please check the update.");
+    await expect(input).toHaveJSProperty(
+      "value",
+      "@everyone Please check the update.",
+    );
     await expect(
       page.getByRole("status").filter({ hasText: "This alerts" }),
     ).toBeVisible();
@@ -808,7 +823,7 @@ test.describe("everyone composer", () => {
       ["mention-all", "people"],
     ]);
     expect(sent.tags.filter(([name]) => name === "p")).toEqual([]);
-    expect(sent.content).toBe("@everyone");
+    expect(sent.content).toBe("@everyone Please check the update.");
     await input.evaluate((element) => {
       element.focus();
       const clipboardData = new DataTransfer();

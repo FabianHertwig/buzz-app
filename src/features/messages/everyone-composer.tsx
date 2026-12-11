@@ -38,7 +38,10 @@ export function ComposerMentionProviders({
 export const matchesEveryone = (query: string) => {
   const needle = query.trim().toLowerCase();
   return (
-    !!needle && ["everyone", "all"].some((word) => word.startsWith(needle))
+    !!needle &&
+    ["everyone", "all", "channels", "here"].some((word) =>
+      word.startsWith(needle),
+    )
   );
 };
 export function EveryoneAvatar() {
