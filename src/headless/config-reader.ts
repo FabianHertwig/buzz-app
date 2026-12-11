@@ -40,13 +40,22 @@ export function readConfig(input: ConfigReaderInput) {
   const read = session.snapshotRead;
   const relayAuthor = session.relayAuthor;
   let binding: AgentBinding = {};
-  if (!read || !relayAuthor) return { binding: () => binding, stop: () => {} };
+  if (!read || !relayAuthor)
+    return {
+      ready: Promise.resolve(),
+      binding: () => binding,
+      stop: () => {},
+    };
   const abort = new AbortController();
   const { signal } = abort;
   const feed = sessionFeed(session, read, relayAuthor);
   const channels = createConfigChannels(session, owner, feed);
   const sync = createConfigSync(store, feed, owner, community, {
     discovery: () => void discover(),
+    // A team's members changed: find them again now.
+    roster: (channel) => {
+      if (known.some((team) => team.channel === channel)) void discover();
+    },
   });
   let running: Promise<void> | undefined;
   let again = false;
@@ -71,49 +80,73 @@ export function readConfig(input: ConfigReaderInput) {
   };
   const warn = (what: string) => (error: unknown) => {
     if (!signal.aborted) console.warn(`${what} was not read`, error);
+    return null;
   };
-  const bindOwn = () =>
-    channels
+  /** Each side's subject in `channel`. */
+  const sides = (channel: string) =>
+    (
+      [
+        ["settings", "buzz.agent.settings"],
+        ["instructions", "buzz.agent.instructions"],
+      ] as const
+    ).map(([side, type]) => ({
+      side,
+      subject: { owner, community, subject: agent, channel, type },
+    }));
+  const setBinding = (next: AgentBinding) => {
+    if (signal.aborted || JSON.stringify(next) === JSON.stringify(binding))
+      return;
+    binding = next;
+    input.changed();
+  };
+  /** The agent-config channel sync follows, as `community-config.ts`
+   * attaches one: an archived or replaced one is let go, and the bound
+   * channel is saved, so a restart starts from its confirmed copy. */
+  let own: string | undefined;
+  const bindOwn = async () => {
+    const channel = await channels
       .find("agent-config", agentSubject(agent), signal)
-      .then(async (channel) => {
-        const next: AgentBinding =
-          channel && !channel.archived
-            ? Object.fromEntries(
-                (
-                  [
-                    ["settings", "buzz.agent.settings"],
-                    ["instructions", "buzz.agent.instructions"],
-                  ] as const
-                ).map(([side, type]) => [
-                  side,
-                  {
-                    mode: "synced",
-                    subject: {
-                      owner,
-                      community,
-                      subject: agent,
-                      channel: channel.id,
-                      type,
-                    },
-                  },
-                ]),
-              )
-            : {};
-        if (channel && !channel.archived)
-          await sync.bind([
-            { family: "agent-config", subject: agent, channel: channel.id },
-          ]);
-        if (signal.aborted || JSON.stringify(next) === JSON.stringify(binding))
-          return;
-        binding = next;
-        input.changed();
-      })
       .catch(warn("The agent's config channel"));
+    // A failed lookup keeps what is bound; only an answer changes it.
+    if (channel === null || signal.aborted) return;
+    if (own && own !== channel?.id) sync.unbind(own);
+    own = undefined;
+    if (!channel) return setBinding({});
+    if (channel.archived) {
+      for (const { subject } of sides(channel.id)) {
+        store.rebind(subject);
+        store.markBound(subject);
+      }
+      return setBinding({});
+    }
+    await sync.bind([
+      { family: "agent-config", subject: agent, channel: channel.id },
+    ]);
+    if (signal.aborted) return;
+    own = channel.id;
+    for (const { subject } of sides(channel.id)) store.markBound(subject);
+    setBinding(
+      Object.fromEntries(
+        sides(channel.id).map(({ side, subject }) => [
+          side,
+          { mode: "synced", subject },
+        ]),
+      ),
+    );
+  };
+  /** The owner's teams as last found, so an unreadable one keeps its id. */
+  let known: readonly SyncedTeam[] = [];
   const bindTeams = () =>
-    discoverTeams({ channels, sync, read, owner, signal })
+    discoverTeams({ channels, sync, read, owner, signal }, known)
       .then((found) => {
-        if (!signal.aborted)
-          input.teams(found.filter((team) => team.members.includes(agent)));
+        if (signal.aborted) return;
+        const kept = new Set(
+          found.filter((team) => !team.archived).map((team) => team.channel),
+        );
+        for (const team of known)
+          if (!kept.has(team.channel)) sync.unbind(team.channel);
+        known = found;
+        input.teams(found.filter((team) => team.members.includes(agent)));
       })
       .catch(warn("The agent's teams"));
   /** The owner's listing (`kind:30177`, `d` the agent) names the agent; its
@@ -131,7 +164,12 @@ export function readConfig(input: ConfigReaderInput) {
       ],
       { signal },
     );
-    if (listing?.pubkey !== owner || listing.kind !== 30177) return;
+    if (
+      listing?.pubkey !== owner ||
+      listing.kind !== 30177 ||
+      !listing.tags.some(([name, value]) => name === "d" && value === agent)
+    )
+      return;
     const wanted = profileOf(listing.content);
     if (!wanted.name) return;
     const [current] = await read(
@@ -153,8 +191,9 @@ export function readConfig(input: ConfigReaderInput) {
   };
   const stopReconnected = feed.connected(() => void discover());
   const timer = setInterval(() => void discover(), REDISCOVER_MS);
-  void discover().catch(warn("The agent's config"));
   return {
+    /** The first discovery, so an agent starts on its synced config. */
+    ready: discover().catch(warn("The agent's config")),
     binding: () => binding,
     stop() {
       abort.abort();

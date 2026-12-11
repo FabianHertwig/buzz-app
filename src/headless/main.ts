@@ -30,12 +30,7 @@ async function pair(link: string | undefined) {
   const origin = communityDestination(relay).url;
   const store = new AgentStore(root);
   // Before the code, so a busy host fails fast.
-  const release = await store.lock();
-  // Ctrl+C at the code prompt still frees the lock.
-  const interrupted = () => void release().finally(() => process.exit(130));
-  process.once("SIGINT", interrupted);
-  process.once("SIGTERM", interrupted);
-  try {
+  await locked(store, async () => {
     const stored = await pairAsTarget(parsed, {
       async confirm(code) {
         const prompt = createInterface({
@@ -60,6 +55,17 @@ async function pair(link: string | undefined) {
     });
     if (!stored) throw new Error("No agents were added");
     console.log("Agents added. Start them with: buzz-agent-host run");
+  });
+}
+
+/** Runs `work` holding the host lock, which Ctrl+C or SIGTERM frees too. */
+async function locked(store: AgentStore, work: () => Promise<void>) {
+  const release = await store.lock();
+  const interrupted = () => void release().finally(() => process.exit(130));
+  process.once("SIGINT", interrupted);
+  process.once("SIGTERM", interrupted);
+  try {
+    await work();
   } finally {
     process.off("SIGINT", interrupted);
     process.off("SIGTERM", interrupted);
@@ -85,8 +91,12 @@ async function status() {
 /** An agent's hex pubkey, from hex or `npub1…`. */
 function pubkeyOf(argument: string | undefined) {
   if (argument?.startsWith("npub1")) {
-    const decoded = nip19.decode(argument as `npub1${string}`);
-    return decoded.type === "npub" ? decoded.data : undefined;
+    try {
+      const decoded = nip19.decode(argument as `npub1${string}`);
+      return decoded.type === "npub" ? decoded.data : undefined;
+    } catch {
+      return undefined;
+    }
   }
   return argument && /^[0-9a-f]{64}$/.test(argument) ? argument : undefined;
 }
@@ -95,15 +105,12 @@ async function remove(argument: string | undefined) {
   const pubkey = pubkeyOf(argument);
   if (!pubkey) throw new Error(USAGE);
   const store = new AgentStore(root);
-  const release = await store.lock();
-  try {
+  await locked(store, async () => {
     if (!(await store.entries()).some((agent) => agent.pubkey === pubkey))
       throw new Error("No such agent on this host");
     await store.remove(pubkey);
     console.log("Removed. Restart `run` to stop it if it's running.");
-  } finally {
-    await release();
-  }
+  });
 }
 
 async function main([command, argument]: readonly string[]) {

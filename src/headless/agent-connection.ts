@@ -99,7 +99,7 @@ export async function connectAgent(
     presenceActivity: presence.activity,
   });
   await created.restore();
-  const viewer = transport.viewer ?? (await signer.getPublicKey());
+  const viewer = transport.viewer;
   const scope = transportPartition(transport);
   // The session reconnects its socket by itself, so it stays ready until the
   // host disconnects it.

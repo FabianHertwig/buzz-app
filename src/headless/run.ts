@@ -22,6 +22,9 @@ import { type HostedAgent, headlessNative } from "./native";
 import { nodeFileWrites, nodeHost } from "./node-host";
 import { postEvent } from "./profiles";
 
+/** How long an agent waits for its first config discovery before it starts. */
+const FIRST_CONFIG_MS = 30_000;
+
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
   const relay = process.env.BUZZ_RELAY_URL;
@@ -124,6 +127,8 @@ export async function run(root: string) {
     const signer = agentSigner(secret, agent.auth);
     const live = await connectAgent(signer, relay);
     const community = config.home({ pubkey: agent.pubkey, relay });
+    /** Its name as its profile now gives it. */
+    let name = agent.name;
     const reader = readConfig({
       session: live.session,
       agent: agent.pubkey,
@@ -135,16 +140,24 @@ export async function run(root: string) {
         teamsFound(community);
       },
       changed: () => void service.refresh(),
-      publishProfile: (content, after) =>
-        postEvent(signer, live.origin, {
+      publishProfile: async (content, after) => {
+        await postEvent(signer, live.origin, {
           kind: 0,
           content: JSON.stringify(content),
           created_at: Math.max(Math.floor(Date.now() / 1000), after + 1),
           tags: [],
-        }),
+        });
+        name = String(content.name);
+      },
     });
     bindings.set(agent.pubkey, reader.binding);
-    console.log(`${agent.name} (${agent.tool}) is connected`);
+    // Its first mention waits for its synced config, but a relay slow to
+    // answer doesn't keep it offline.
+    await Promise.race([
+      reader.ready,
+      new Promise((done) => setTimeout(done, FIRST_CONFIG_MS)),
+    ]);
+    console.log(`${name} (${agent.tool}) is connected`);
     const stop = service.connectAgent(
       { key: agent.pubkey, owner, pubkey: agent.pubkey },
       { ...live, memoryListing: native.memoryListing(agent.pubkey) },
@@ -164,10 +177,10 @@ export async function run(root: string) {
       live.session.archives,
       agent.pubkey,
       async () => {
-        console.log(
-          `${agent.name} was removed from the community; stopping it`,
-        );
+        console.log(`${name} was removed from the community; stopping it`);
         await store.retire(agent.pubkey);
+        found.delete(agent.pubkey);
+        teamsFound(community);
         agents = agents.filter((item) => item.pubkey !== agent.pubkey);
         await shutdown();
         await service.refresh();

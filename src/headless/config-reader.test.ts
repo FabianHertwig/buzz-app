@@ -13,6 +13,7 @@ function session(
     pubkey: string;
     content: string;
     created_at: number;
+    tags: string[][];
   }[],
 ) {
   return {
@@ -44,12 +45,14 @@ async function mirrored(listingBy: string) {
           picture: "https://x/p.png",
         }),
         created_at: 5,
+        tags: [["d", AGENT]],
       },
       {
         kind: 0,
         pubkey: AGENT,
         content: JSON.stringify({ name: "Old", about: "kept" }),
         created_at: 9,
+        tags: [],
       },
     ]),
     agent: AGENT,
