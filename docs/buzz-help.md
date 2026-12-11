@@ -827,6 +827,13 @@ Linux have no permission prompt, and a browser asks only from Settings.
 
 ### Channel-wide mentions
 
+Type `@every` or `@all` in a channel message, then choose **@everyone**.
+Use an arrow key first when choosing with the keyboard. The line above your
+draft shows how many other people are in the channel. In a thread, it reaches
+the whole channel, including people outside the thread. It never includes
+agents. Pasting or typing the full name without choosing the row stays plain
+text. This choice is not available in DMs, Solo chats, workflows or message edits.
+
 When someone mentions everyone in a channel, Buzz alerts you under
 **Channel-wide mentions** in notification settings, where you can turn it off.
 It has its own sound. Channels you've muted stay quiet. If the same message also

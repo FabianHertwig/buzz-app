@@ -667,3 +667,23 @@ bin/pnpm exec vitest run src/bundled/mentions/mention-ranking.test.ts \
 
 Keep one canonical spec and fixture set. Other clients can link here or vendor a
 pinned version.
+
+### Selecting a people-only channel-wide mention
+
+The host composer offers `@everyone` after a nonempty prefix of `everyone` or
+`all`, only in known streams/forums. It is never the initial highlight and
+Space never accepts it. Explicit keyboard movement, a click, or a focused
+picker row selects a channel-bound semantic chip. Workflows and message edits
+have no such host context. Pasted text has no addressing provenance.
+
+The consequence line counts other people from the current roster and existing
+agent classification; thread drafts explain that the whole channel is reached.
+With no other people the row stays focusable but cannot be selected. Personal
+mentions keep their own `p` tags and 32-recipient budget. The selected chip adds
+one `["mention-all", "people"]` tag, never per-person expansion. Publication
+rechecks the destination type and the chip's original channel. Forwarded bodies,
+quotes and sent-to-channel copies do not inherit it.
+
+The chip uses the existing version-1 draft envelope. Older readers keep its
+literal text and drop its unfamiliar addressing semantics; they do not lose the
+text. Outbox and scheduled messages keep the signed event's tags unchanged.

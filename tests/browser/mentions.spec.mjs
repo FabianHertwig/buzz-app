@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 
+test.use({ video: "on" });
 let server, directory, fixture;
 // A dev server serves this fixture as about 1,600 modules, and each test
 // started its own. On a busy runner the first navigation took longer than the
@@ -743,4 +744,138 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
   } finally {
     await context.close();
   }
+});
+
+test.describe("everyone composer", () => {
+  test("explicitly selects everyone and sends one marker, while paste stays literal", async ({
+    page,
+  }, testInfo) => {
+    const errors = watchPageErrors(page);
+    await page.goto(`${fixture}?stream&test-controls`);
+    await page.evaluate(() => window.mentionFixture.releaseProfiles());
+    const input = page.getByRole("textbox", { name: "Message #General" });
+    await input.click();
+    await page.keyboard.type("@every");
+    const row = page.getByRole("option", { name: /@everyone/ });
+    await expect(row).toBeVisible();
+    await expect(row).not.toHaveAttribute("aria-selected", "true");
+    await page.screenshot({
+      path: testInfo.outputPath("everyone-menu-light.png"),
+    });
+    await page.evaluate(() => document.documentElement.classList.add("dark"));
+    await page.screenshot({
+      path: testInfo.outputPath("everyone-menu-dark.png"),
+    });
+    await page.evaluate(() =>
+      document.documentElement.classList.remove("dark"),
+    );
+    await page.keyboard.press("Enter");
+    await expect(input).toHaveJSProperty("value", "@every");
+    await page.keyboard.press("ArrowDown");
+    await page.keyboard.press("Enter");
+    await expect(input).toHaveJSProperty("value", "@everyone ");
+    await expect(
+      page.getByRole("status").filter({ hasText: "This alerts" }),
+    ).toBeVisible();
+    await page.screenshot({
+      path: testInfo.outputPath("everyone-draft-light.png"),
+    });
+    await page.evaluate(() => document.documentElement.classList.add("dark"));
+    await page.setViewportSize({ width: 420, height: 780 });
+    await page.screenshot({
+      path: testInfo.outputPath("everyone-draft-dark-narrow.png"),
+    });
+    await page.setViewportSize({ width: 1440, height: 950 });
+    await page.evaluate(() =>
+      document.documentElement.classList.remove("dark"),
+    );
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            window.mentionFixture.publications.filter(
+              (event) => event.kind === 9,
+            ).length,
+        ),
+      )
+      .toBe(1);
+    const sent = await page.evaluate(() =>
+      window.mentionFixture.publications.find((event) => event.kind === 9),
+    );
+    expect(sent.tags.filter(([name]) => name === "mention-all")).toEqual([
+      ["mention-all", "people"],
+    ]);
+    expect(sent.tags.filter(([name]) => name === "p")).toEqual([]);
+    expect(sent.content).toBe("@everyone");
+    await input.evaluate((element) => {
+      element.focus();
+      const clipboardData = new DataTransfer();
+      clipboardData.setData("text/plain", "@everyone pasted");
+      element.dispatchEvent(
+        new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData,
+        }),
+      );
+    });
+    await expect(input).toHaveJSProperty("value", "@everyone pasted");
+    await expect(
+      page.getByRole("status").filter({ hasText: "This alerts" }),
+    ).toHaveCount(0);
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () =>
+            window.mentionFixture.publications.filter(
+              (event) => event.kind === 9,
+            ).length,
+        ),
+      )
+      .toBe(2);
+    expect(
+      await page.evaluate(() =>
+        window.mentionFixture.publications
+          .filter((event) => event.kind === 9)
+          .at(-1)
+          .tags.some(([name]) => name === "mention-all"),
+      ),
+    ).toBe(false);
+    await page
+      .getByRole("button", { name: "Toggle thread", exact: true })
+      .click();
+    const replyInput = page.getByRole("textbox", { name: "Reply to thread" });
+    await page
+      .getByRole("button", { name: "Mention a member", exact: true })
+      .click();
+    const search = page
+      .getByRole("dialog", { name: "Mention a member or agent" })
+      .getByRole("searchbox");
+    await search.fill("all");
+    const pickerRow = page.getByRole("button", { name: /@everyone/ });
+    await expect(pickerRow).toBeVisible();
+    await expect(pickerRow).not.toHaveAttribute("aria-selected", "true");
+    await search.press("Enter");
+    await expect(
+      page.getByRole("status").filter({ hasText: "This alerts" }),
+    ).toHaveCount(0);
+    await search.press("ArrowDown");
+    await search.press("Enter");
+    await expect(
+      page
+        .getByRole("status")
+        .filter({ hasText: "including people not in this thread" }),
+    ).toBeVisible();
+    await page
+      .getByRole("button", { name: "Remove @everyone mention", exact: true })
+      .click();
+    await expect(replyInput).not.toContainText("@everyone");
+    expect(errors.unexplained()).toEqual([]);
+  });
 });

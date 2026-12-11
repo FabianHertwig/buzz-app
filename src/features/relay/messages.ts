@@ -86,6 +86,7 @@ export function createMessages(
     channelId: string,
     rootId: string,
   ) => ((agentPubkey: string) => boolean) | undefined,
+  supportsEveryone: (channelId: string) => boolean = () => false,
 ) {
   const writer = (
     kind: number,
@@ -455,7 +456,7 @@ export function createMessages(
           shortcode,
           url,
         ]),
-        ...signedMessageTokenTags(),
+        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
       ],
     };
     // Reserve the outbox's client-id and millisecond tags as well.
@@ -485,7 +486,7 @@ export function createMessages(
         ...pickTags(channelId, mentions, picks),
         ...emojiTags(content),
         ...message.tags,
-        ...signedMessageTokenTags(),
+        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
       ],
     };
   };
@@ -529,7 +530,7 @@ export function createMessages(
         ...(mediaTarget ? [[MEDIA_TARGET_TAG, mediaTarget]] : []),
         ...emojiTags(content),
         ...message.tags,
-        ...signedMessageTokenTags(),
+        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
       ],
     };
   };

@@ -5,13 +5,14 @@ import type { JsonValue } from "../navigation/targets";
  * the plugin contract. Extra JSON fields round-trip without interpretation. */
 export type ComposerToken = Readonly<
   (
+    | { kind: "channel"; id: string; label: "@everyone" }
     | { kind: "folder"; id: string; label: string }
     | { kind: "skill"; id: string; label: string; target: string }
   ) & { readonly [key: string]: JsonValue | undefined }
 >;
 
 /** The chip kinds this build reads; `composerToken` checks each one's shape. */
-const KINDS: readonly string[] = ["folder", "skill"];
+const KINDS: readonly string[] = ["folder", "skill", "channel"];
 
 /** Bounded JSON with the fields every chip has, whatever its kind. */
 function envelope(value: unknown) {
@@ -59,6 +60,7 @@ export function composerToken(value: unknown): ComposerToken | undefined {
     (typeof token.target !== "string" || !/^[0-9a-f]{64}$/.test(token.target))
   )
     return;
+  if (token.kind === "channel" && token.label !== "@everyone") return;
   const freeze = (item: object) => {
     for (const nested of Object.values(item))
       if (nested && typeof nested === "object") freeze(nested);
@@ -72,9 +74,11 @@ export function composerToken(value: unknown): ComposerToken | undefined {
  * itself shows its label. An agent invokes a skill as `$name` and opens a
  * folder by its path. */
 export function composerTokenText(token: ComposerToken) {
+  if (token.kind === "channel") return "@everyone";
   return token.kind === "skill" ? `$${token.label}` : token.id;
 }
 
 export function composerTokenName(token: ComposerToken) {
+  if (token.kind === "channel") return "Everyone in this channel";
   return `${token.kind === "folder" ? "Folder" : "Skill"} ${token.label}`;
 }

@@ -1,3 +1,9 @@
+import { UsersIcon } from "../../shared/design-system/icons";
+import {
+  ComposerMentionProviders,
+  EveryoneConsequence,
+} from "./everyone-composer";
+import { channelMentionSupported } from "../relay/channel-mention";
 import { createPortal } from "react-dom";
 import { ForwardDisclosure } from "./ForwardDisclosure";
 import { pastedForward } from "./forward-clipboard";
@@ -46,10 +52,7 @@ import {
   useToastNotification,
 } from "../../shared/design-system/ui/Toast";
 import { writeClipboardText } from "../../shared/clipboard";
-import {
-  AddressedAgentsContext,
-  SelectedMentionContext,
-} from "./selected-mention-context";
+import { AddressedAgentsContext } from "./selected-mention-context";
 import { DraftMentionRoster } from "./draft-mention-roster";
 import {
   allowsOutsideMentions,
@@ -4827,6 +4830,66 @@ function Composer({
         pickerFocus.current = { ids, owner: document.activeElement };
     },
   });
+  const everyoneChannel = useListedChannel(
+    listed,
+    channelId,
+    (channel) => channel,
+  );
+  const everyoneProfiles = useSyncExternalStore(
+    session.profiles.subscribe,
+    session.profiles.snapshot,
+  );
+  const everyoneAgents = useKnownAgentPubkeys(session, everyoneProfiles);
+  const everyoneCount = useMemo(
+    () =>
+      new Set(
+        everyoneChannel?.members?.filter(
+          (id) =>
+            id !== session.viewer &&
+            !everyoneProfiles.get(id)?.isAgent &&
+            !everyoneAgents.has(id),
+        ),
+      ).size,
+    [
+      everyoneChannel?.members,
+      session.viewer,
+      everyoneProfiles,
+      everyoneAgents,
+    ],
+  );
+  const everyoneDetail = `Alerts ${everyoneCount} ${everyoneCount === 1 ? "person" : "people"} in #${everyoneChannel?.name ?? "channel"}${threadRootId ? ", including people not in this thread" : ""}`;
+  const everyoneToken = {
+    kind: "channel",
+    id: channelId,
+    label: "@everyone",
+  } as const;
+  const hasEveryone = chips.some(
+    ({ token }) => token.kind === "channel" && token.id === channelId,
+  );
+  const everyone =
+    !submission &&
+    !editing.target &&
+    !solo &&
+    channelMentionSupported(channelType)
+      ? {
+          token: everyoneToken,
+          detail: everyoneDetail,
+          disabled: !fullSession(session)
+            ? "Use the main window to alert everyone"
+            : everyoneCount
+              ? undefined
+              : "No one else here to alert",
+          insert: () => {
+            const editor = input.current;
+            if (!editor || !everyoneCount || !fullSession(session))
+              return false;
+            return editor.insertToken(everyoneToken, {
+              start: editor.selectionStart ?? 0,
+              end: editor.selectionEnd ?? 0,
+            });
+          },
+        }
+      : undefined;
   // Each keystroke projects new arrays; equal ones keep mention consumers still.
   const selectedRecipients = useEqualList(
     value.recipients,
@@ -4895,6 +4958,26 @@ function Composer({
             />
           )}
           {tools}
+          {hasEveryone && !editing.target && (
+            <IconButton
+              size="sm"
+              type="button"
+              aria-label="Remove @everyone mention"
+              title="Remove @everyone mention"
+              disabled={editingDisabled}
+              icon={<UsersIcon size={16} />}
+              onClick={() => {
+                const chip = composerChips(
+                  readComposerSnapshot(valueRef.current.document),
+                ).find(({ token }) => token.kind === "channel");
+                if (chip)
+                  input.current?.insertText("", undefined, {
+                    start: chip.start,
+                    end: chip.end,
+                  });
+              }}
+            />
+          )}
           {!routing && !!selectedRecipients.length && (
             <RecipientAvatars
               session={session}
@@ -4936,6 +5019,8 @@ function Composer({
     ),
     [
       routing,
+      hasEveryone,
+      editing.target,
       severalAddressed,
       selectedRecipients,
       session,
@@ -4971,7 +5056,10 @@ function Composer({
       </>
     );
   return (
-    <SelectedMentionContext.Provider value={selectedRecipients}>
+    <ComposerMentionProviders
+      everyone={everyone}
+      recipients={selectedRecipients}
+    >
       {context}
       {active && bringing.dialog}
       {active && oldAgents.dialog}
@@ -5000,6 +5088,9 @@ function Composer({
         )}
       <ComposerDockSlot dockRef={composerView ? dockRef : undefined}>
         {active && !editing.target && !submission ? outside.strip : null}
+        {active && everyone && hasEveryone && (
+          <EveryoneConsequence detail={everyoneDetail} />
+        )}
         {active && outsidePlace !== "channel" ? (
           <OutsideReferenceNotice people={namedOnly} place={outsidePlace} />
         ) : null}
@@ -5913,7 +6004,7 @@ function Composer({
           close={() => setLinkEdit(null)}
         />
       )}
-    </SelectedMentionContext.Provider>
+    </ComposerMentionProviders>
   );
 }
 

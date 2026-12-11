@@ -35,6 +35,7 @@ export function useSearchHighlight({
   isAction,
   initial,
   followFirst = false,
+  skipInitial,
   within,
 }: {
   query: string;
@@ -70,6 +71,8 @@ export function useSearchHighlight({
    * first row, whichever row that is as results arrive, rather than on the
    * row that was first. Enter chooses the row highlighted on screen. */
   followFirst?: boolean;
+  /** Rows that require an explicit move before Enter may choose them. */
+  skipInitial?: ((key: string) => boolean) | undefined;
   /** What the rows search, such as one conversation. Narrowing it keeps the
    * text but not a waiting Enter or a move, which were meant for the rows
    * before. */
@@ -96,7 +99,8 @@ export function useSearchHighlight({
   const valid =
     selection.query === query &&
     (selection.cleared || keys.includes(selection.key));
-  const fallback = highlightEmpty || query.trim() ? (keys[0] ?? "") : "";
+  const first = keys.find((key) => !skipInitial?.(key));
+  const fallback = highlightEmpty || query.trim() ? (first ?? "") : "";
   if (!valid && (selection.query !== query || selection.key !== fallback))
     setSelection({
       query,
@@ -130,8 +134,8 @@ export function useSearchHighlight({
   };
   // biome-ignore lint/correctness/useExhaustiveDependencies: choose calls the latest onChoose.
   useEffect(() => {
-    if (open && awaiting === query && !pending && !holdFirst) choose(keys[0]);
-  }, [open, awaiting, query, keys[0], pending, holdFirst]);
+    if (open && awaiting === query && !pending && !holdFirst) choose(first);
+  }, [open, awaiting, query, first, pending, holdFirst]);
   const rowId = (key: string) => `${id}-${key}`;
   /** Highlights a row for the user, which drops a waiting Enter. */
   const select = (key: string, pointer = false) => {
