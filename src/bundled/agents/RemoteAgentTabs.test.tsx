@@ -114,3 +114,18 @@ it("shows config that arrives while the form is clean", () => {
     (screen.getByLabelText("Instructions") as HTMLTextAreaElement).value,
   ).toBe("old");
 });
+
+it("waits, locked, until its config arrives", () => {
+  const { configBase: _, ...waiting } = agent;
+  render(
+    <RemoteAgentTabs
+      agents={agents([])}
+      agent={waiting as Agent}
+      type={undefined}
+    />,
+  );
+  expect(
+    (screen.getByLabelText("Instructions") as HTMLTextAreaElement).disabled,
+  ).toBe(true);
+  expect(screen.getByText(/Waiting for its config/)).toBeTruthy();
+});

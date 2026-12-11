@@ -67,7 +67,12 @@ const fieldOf = (agent: Agent, name: string) => {
 /** A form over the agent's synced config: while clean it shows the config
  * as it arrives; the first edit pins the heads it was made over, and Save
  * revises those, so a stale edit conflicts instead of overwriting. */
-function useDraft<T>(agents: Pick<Agents, "save">, agent: Agent, synced: T) {
+function useDraft<T>(
+  agents: Pick<Agents, "save">,
+  agent: Agent,
+  side: keyof ConfigBase,
+  synced: T,
+) {
   const [draft, setDraft] = useState<{
     value: T;
     base: ConfigBase | undefined;
@@ -93,12 +98,21 @@ function useDraft<T>(agents: Pick<Agents, "save">, agent: Agent, synced: T) {
     value: draft ? draft.value : synced,
     dirty: !!draft,
     // Nothing to revise until its config has arrived here.
-    locked: !!agent.configProblem,
+    locked: !!agent.configProblem || agent.configBase?.[side] === undefined,
+    waiting: !agent.configProblem && agent.configBase?.[side] === undefined,
     edit,
     save,
     saving,
     error,
   };
+}
+
+function Waiting() {
+  return (
+    <p className="m-0 text-body-sm text-secondary">
+      Waiting for its config to arrive from the relay…
+    </p>
+  );
 }
 
 function Instructions({
@@ -108,7 +122,12 @@ function Instructions({
   agents: Pick<Agents, "save">;
   agent: Agent;
 }) {
-  const form = useDraft(agents, agent, fieldOf(agent, "instructions"));
+  const form = useDraft(
+    agents,
+    agent,
+    "instructions",
+    fieldOf(agent, "instructions"),
+  );
   return (
     <form
       className="flex flex-col gap-3"
@@ -127,6 +146,7 @@ function Instructions({
         disabled={form.locked}
         onChange={(event) => form.edit(event.target.value)}
       />
+      {form.waiting && <Waiting />}
       <SaveRow
         saving={form.saving}
         error={form.error}
@@ -148,6 +168,7 @@ function Settings({
   const form = useDraft(
     agents,
     agent,
+    "settings",
     Object.fromEntries(
       Object.keys(schema).map((name) => [name, fieldOf(agent, name)]),
     ),
@@ -199,6 +220,7 @@ function Settings({
           )}
         </div>
       ))}
+      {form.waiting && <Waiting />}
       <SaveRow
         saving={form.saving}
         error={form.error}

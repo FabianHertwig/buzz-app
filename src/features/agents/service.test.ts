@@ -33011,53 +33011,172 @@ it("moves the progress of every stream of an agent with many watches on a tick w
   }
 });
 
-it("lists a self-hosted agent as running elsewhere, and its Delete takes it out of Buzz", async () => {
-  const { service } = await setup({
-    listed: [
-      record(sibling, {
-        tags: [
-          ["d", sibling],
-          ["runtime", "buzz.goose/goose"],
-          ["remote", "self-hosted"],
-        ],
-      }),
+/** A config coordinator whose attach binds the agents it names unless
+ * `fail` lists them, and whose remove `removing` decides. */
+const fakeCoordinator = (
+  options: { fail?: string[]; removing?: () => Promise<void> } = {},
+) => {
+  const bound = new Set<string>();
+  const remove = vi.fn(options.removing ?? (async () => {}));
+  coordinators.make = () => ({
+    attach: vi.fn(async (agents: readonly { pubkey: string }[]) => {
+      for (const { pubkey } of agents)
+        if (!options.fail?.includes(pubkey)) bound.add(pubkey);
+    }),
+    binding: (pubkey: string) => (bound.has(pubkey) ? {} : undefined),
+    remove,
+    exclusive: vi.fn((_: string, work: () => Promise<unknown>) => work()),
+    save: vi.fn(),
+    history: () => [],
+    dispose: vi.fn(),
+  });
+  return { remove };
+};
+const selfHostedListing = () =>
+  record(sibling, {
+    tags: [
+      ["d", sibling],
+      ["runtime", "buzz.goose/goose"],
+      ["remote", "self-hosted"],
     ],
   });
-  await vi.waitFor(() =>
-    expect(service.find(sibling)).toMatchObject({
-      name: "Far",
-      place: "elsewhere",
-      selfHosted: true,
-    }),
-  );
-  await service.remove(sibling);
-  expect(records.removeAgent).toHaveBeenCalledWith(
-    expect.anything(),
-    viewer,
-    sibling,
-    expect.any(AbortSignal),
-    expect.anything(),
-    true,
-  );
-  expect(service.find(sibling)).toBeUndefined();
+
+it("lists a self-hosted agent as running elsewhere, and its Delete takes it out of Buzz", async () => {
+  const { remove } = fakeCoordinator();
+  try {
+    const { service } = await setup({
+      listed: [
+        record(sibling, {
+          tags: [
+            ["d", sibling],
+            ["runtime", "buzz.goose/goose"],
+            ["remote", "self-hosted"],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(service.find(sibling)).toMatchObject({
+        name: "Far",
+        place: "elsewhere",
+        selfHosted: true,
+      }),
+    );
+    await service.remove(sibling);
+    // Its config is archived before its record goes, so a failure between
+    // them leaves it listed for Remove to run again.
+    expect(remove).toHaveBeenCalledWith(sibling, expect.any(AbortSignal));
+    expect(records.remove).toHaveBeenCalledWith(
+      expect.anything(),
+      viewer,
+      sibling,
+      expect.any(AbortSignal),
+    );
+    expect(remove.mock.invocationCallOrder[0]).toBeLessThan(
+      records.remove.mock.invocationCallOrder.at(-1) ?? 0,
+    );
+    expect(service.find(sibling)).toBeUndefined();
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("keeps a self-hosted agent's record when its config isn't archived", async () => {
+  fakeCoordinator({ removing: () => Promise.reject(new Error("offline")) });
+  try {
+    const { service } = await setup({ listed: [selfHostedListing()] });
+    await vi.waitFor(() =>
+      expect(service.find(sibling)?.selfHosted).toBe(true),
+    );
+    records.remove.mockClear();
+    await expect(service.remove(sibling)).rejects.toThrow(
+      "its config wasn't archived: offline. Try again.",
+    );
+    expect(records.remove).not.toHaveBeenCalled();
+    expect(service.find(sibling)?.selfHosted).toBe(true);
+  } finally {
+    coordinators.make = undefined;
+  }
 });
 
 it("lists agents a server took over pairing with the self-hosted tag", async () => {
-  const { service, session } = await setup();
-  await service.addRemoteAgents([
-    { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
-  ]);
-  expect(records.publish).toHaveBeenCalledWith(
-    session,
-    expect.objectContaining({
-      pubkey: sibling,
-      name: "Scout",
-      runtime: "buzz.goose/goose",
-      prior: expect.objectContaining({
-        tags: expect.arrayContaining([["remote", "self-hosted"]]),
+  fakeCoordinator();
+  try {
+    const { service, session } = await setup();
+    await service.addRemoteAgents([
+      { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
+    ]);
+    expect(records.publish).toHaveBeenCalledWith(
+      session,
+      expect.objectContaining({
+        pubkey: sibling,
+        name: "Scout",
+        runtime: "buzz.goose/goose",
+        prior: expect.objectContaining({
+          tags: expect.arrayContaining([["remote", "self-hosted"]]),
+        }),
       }),
-    }),
-    expect.any(AbortSignal),
+      expect.any(AbortSignal),
+    );
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("fails adding remote agents until each has its config channel", async () => {
+  fakeCoordinator({ fail: [sibling] });
+  try {
+    const { service } = await setup();
+    await expect(
+      service.addRemoteAgents([
+        { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
+      ]),
+    ).rejects.toThrow("Scout couldn't get a config channel.");
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("refuses remote agents and their removal while config isn't up", async () => {
+  coordinators.make = () => new Promise(() => {});
+  try {
+    const { service } = await setup({ listed: [selfHostedListing()] });
+    await vi.waitFor(() =>
+      expect(service.find(sibling)?.selfHosted).toBe(true),
+    );
+    await expect(
+      service.addRemoteAgents([
+        { pubkey: sibling, name: "Scout", tool: "buzz.goose/goose" },
+      ]),
+    ).rejects.toThrow("agent config isn't ready yet");
+    await expect(service.remove(sibling)).rejects.toThrow(
+      "config coordinator isn't up",
+    );
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("refuses a self-hosted config edit before its config arrives", async () => {
+  fakeCoordinator();
+  try {
+    const { service } = await setup({ listed: [selfHostedListing()] });
+    await vi.waitFor(() =>
+      expect(service.find(sibling)?.selfHosted).toBe(true),
+    );
+    await expect(
+      service.save(sibling, { config: { instructions: "Ship small." } }),
+    ).rejects.toThrow("hasn't arrived from the relay yet");
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("refuses an empty name for a self-hosted agent", async () => {
+  const { service } = await setup({ listed: [selfHostedListing()] });
+  await vi.waitFor(() => expect(service.find(sibling)?.selfHosted).toBe(true));
+  await expect(service.save(sibling, { name: "  " })).rejects.toThrow(
+    "Name the agent",
   );
 });
 

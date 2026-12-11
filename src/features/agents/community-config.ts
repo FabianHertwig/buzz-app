@@ -572,7 +572,9 @@ export function agentConfigs(
         list.map((agent) =>
           added.includes(agent)
             ? start(agent.pubkey, group)
-            : gained.includes(agent)
+            : gained.includes(agent) ||
+                // Its last attach failed: try it again.
+                (!bindings.has(agent.pubkey) && !running.has(agent.pubkey))
               ? start(agent.pubkey)
               : running.get(agent.pubkey),
         ),

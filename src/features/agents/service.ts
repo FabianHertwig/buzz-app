@@ -4923,24 +4923,30 @@ export class AgentsService extends Service implements Agents {
     const { agents, running } = this.snapshot();
     return [...agents, ...running].find((item) => item.key === key);
   }
-  private async renameSelfHosted(identity: AgentIdentity, change: AgentChange) {
-    const origin = originOf(identity.relay);
-    const binding = this.bindingOf(identity);
-    const listing = origin && this.rowOf(origin, identity.pubkey);
-    if (!origin || !binding || !listing)
-      throw new Error("Its community isn't connected");
-    const name = change.name?.trim() || listing.name;
-    const picture =
-      change.picture === undefined
-        ? listing.picture
-        : change.picture || undefined;
-    await this.writeListing(origin, binding, {
-      pubkey: identity.pubkey,
-      name,
-      ...(picture ? { picture } : {}),
-      runtime: listing.runtime ?? identity.type,
-      selfHosted: true,
-      prior: listing.prior,
+  private renameSelfHosted(identity: AgentIdentity, change: AgentChange) {
+    return this.exclusive(identity.pubkey, async () => {
+      const origin = originOf(identity.relay);
+      const binding = this.bindingOf(identity);
+      const listing = origin && this.rowOf(origin, identity.pubkey);
+      if (!origin || !binding || !listing)
+        throw new Error("Its community isn't connected");
+      const name =
+        change.name === undefined ? listing.name : change.name.trim();
+      if (!name) throw new Error("Name the agent");
+      const picture =
+        change.picture === undefined
+          ? listing.picture
+          : recordPicture(change.picture ?? undefined);
+      if (change.picture && !picture)
+        throw new Error("An agent's picture is an HTTPS image URL");
+      await this.writeListing(origin, binding, {
+        pubkey: identity.pubkey,
+        name,
+        ...(picture ? { picture } : {}),
+        runtime: listing.runtime ?? identity.type,
+        selfHosted: true,
+        prior: listing.prior,
+      });
     });
   }
   private async saveAs(
@@ -4954,13 +4960,25 @@ export class AgentsService extends Service implements Agents {
       // Its listing is its profile's source: its server mirrors it.
       if (change.name !== undefined || change.picture !== undefined)
         await this.renameSelfHosted(selfHosted, change);
-      if (change.config !== undefined)
+      if (change.config !== undefined) {
+        // Its config lives only on the relay: an edit to a side not yet
+        // synced here has nothing to revise, so it fails rather than drops.
+        const base = this.editorConfig(selfHosted, {})?.base;
+        const schema = this.configAgent(selfHosted, {}).schema;
+        if (
+          base?.instructions === undefined ||
+          (schema && base.settings === undefined)
+        )
+          throw new Error(
+            "Its config hasn't arrived from the relay yet. Try again in a moment.",
+          );
         await this.saveSynced(
           selfHosted,
           change.config as object,
           change.base,
           onRevision,
         );
+      }
       this.update();
       return;
     }
@@ -6836,6 +6854,11 @@ export class AgentsService extends Service implements Agents {
    * channel as soon as the listing names it. */
   async addRemoteAgents(added: readonly AddedAgent[]) {
     const binding = this.selectedBinding();
+    const config = this.communityConfigs.get(binding.origin);
+    if (!config)
+      throw new Error(
+        "This community's agent config isn't ready yet. Try again in a moment.",
+      );
     for (const { pubkey, name, tool } of added) {
       await this.writeListing(binding.origin, binding, {
         pubkey,
@@ -6845,6 +6868,19 @@ export class AgentsService extends Service implements Agents {
         prior: { content: {}, tags: [[...SELF_HOSTED]] },
       });
     }
+    // Its config channel is made and joined before this returns, so a
+    // failure there comes back for Retry.
+    await config.attach(
+      added.flatMap(({ pubkey }) => {
+        const identity = this.selfHostedIdentity(pubkey);
+        return identity ? [this.configAgent(identity, {})] : [];
+      }),
+    );
+    const unbound = added.filter(({ pubkey }) => !config.binding(pubkey));
+    if (unbound.length)
+      throw new Error(
+        `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
+      );
   }
   /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
    * and leaves its channels, then archives its config channel. Its server
@@ -6857,20 +6893,24 @@ export class AgentsService extends Service implements Agents {
       const listing = origin && this.rowOf(origin, agent.pubkey);
       if (!origin || !binding || !listing)
         throw new Error("Its community isn't connected");
+      const config = this.communityConfigs.get(origin);
+      if (!config && binding.support !== "unsupported")
+        throw new Error("Its home's config coordinator isn't up");
       const { signal } = binding.controller;
-      await removeRelayAgent(
+      await archiveAgent(
         binding.session,
-        binding.viewer,
         agent.pubkey,
         signal,
         this.consent(agent, binding),
         true,
       );
-      // Unlisted first, so no attach makes it a member again meanwhile.
+      // Unlisted first, so no attach makes it a member again meanwhile. Its
+      // record stays on the relay until its config is archived, so Remove
+      // can run again after a restart.
       this.unlist(origin, agent.pubkey);
       this.update();
       try {
-        await this.communityConfigs.get(origin)?.remove(agent.pubkey, signal);
+        await config?.remove(agent.pubkey, signal);
       } catch (error) {
         this.setRow(origin, agent.pubkey, listing);
         this.update();
@@ -6878,6 +6918,20 @@ export class AgentsService extends Service implements Agents {
           `${agent.name} was removed, but its config wasn't archived: ${message(error).replace(/\.$/, "")}. Try again.`,
         );
       }
+      await deleteAgentRecord(
+        binding.session,
+        binding.viewer,
+        agent.pubkey,
+        signal,
+      );
+      await removeAgentFromChannels(
+        binding.session,
+        agent.pubkey,
+        signal,
+      ).catch((error: unknown) => {
+        signal.throwIfAborted();
+        console.warn("Agent channel removal was not confirmed", error);
+      });
       await this.handOnHosted(agent, binding);
     });
   }

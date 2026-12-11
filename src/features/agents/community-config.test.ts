@@ -680,6 +680,18 @@ describe("a newly selected channel", () => {
     expect(f.configs.binding(agent.pubkey)?.instructions?.mode).toBe("synced");
   });
 
+  it("attaches again an agent whose last attach failed", async () => {
+    const f = setup();
+    f.ensure.mockRejectedValueOnce(new Error("offline"));
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    await f.configs.attach([agent]);
+    warn.mockRestore();
+    expect(f.configs.binding(agent.pubkey)).toBeUndefined();
+    await f.configs.attach([agent]);
+    expect(f.ensure).toHaveBeenCalledTimes(2);
+    expect(f.configs.binding(agent.pubkey)?.instructions?.mode).toBe("synced");
+  });
+
   it("runs exclusive work between an agent's attaches", async () => {
     const f = setup();
     let found!: (room: typeof f.room) => void;

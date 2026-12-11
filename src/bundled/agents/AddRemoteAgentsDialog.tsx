@@ -75,6 +75,9 @@ export function AddRemoteAgentsDialog({
     names.every(
       (name) => name && new TextEncoder().encode(name).length <= 64,
     ) && new Set(names).size === names.length;
+  // Paired but not yet listed: closing now would strand the agents.
+  const settling =
+    state.phase === "added" && listing !== "done" && listing !== "failed";
   const editing = ["idle", "cancelled", "error", "expired"].includes(
     state.phase,
   );
@@ -105,7 +108,7 @@ export function AddRemoteAgentsDialog({
   return (
     <Dialog
       open={open}
-      onOpenChange={(next) => !next && listing !== "running" && setOpen(false)}
+      onOpenChange={(next) => !next && !settling && setOpen(false)}
       onOpenChangeComplete={(next) => !next && onClose()}
       title="Add remote agents"
       description="Create agents that run on your own server with buzz-agent-host. Their keys go to the server over an encrypted pairing and aren’t kept here."
@@ -120,10 +123,7 @@ export function AddRemoteAgentsDialog({
               Retry
             </Button>
           ) : (
-            <Button
-              disabled={listing === "running"}
-              onClick={() => setOpen(false)}
-            >
+            <Button disabled={settling} onClick={() => setOpen(false)}>
               Done
             </Button>
           )
