@@ -80,6 +80,7 @@ import {
   importedTeamId as syncedTeamId,
 } from "./config-channels";
 import {
+  type SyncedTeam,
   SyncedTeams,
   teamArtifact,
   teamBody,
@@ -8268,6 +8269,23 @@ export class AgentsService extends Service implements Agents {
   }
   /** What the agent starts with: its row, with each synced side's confirmed
    * copy over it. */
+  /** What buzz-agent-host's per-agent config readers fill: the synced
+   * copies, each agent's config home, and the teams they found. */
+  headlessConfig() {
+    return {
+      store: this.configStore,
+      home: (agent: Pick<Agent, "pubkey" | "relay">) => this.configHome(agent),
+      setTeams: (
+        owner: string,
+        community: string,
+        teams: readonly SyncedTeam[],
+      ) => {
+        this.syncedTeams.set(owner, community, teams);
+        this.teamsChanged();
+        this.update();
+      },
+    };
+  }
   /** The community whose config channel holds the agent's config: its home,
    * as every membership's row saved it, since that config applies in each
    * community it is in. Its other communities never discover, create or bind

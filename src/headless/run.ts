@@ -6,17 +6,21 @@ import { hexToBytes } from "nostr-tools/utils";
 import * as claudeCode from "../bundled/claude-code";
 import * as codex from "../bundled/codex";
 import * as goose from "../bundled/goose";
+import type { AgentBinding } from "../features/agents/community-config";
 import { AgentsService } from "../features/agents/service";
+import type { SyncedTeam } from "../features/agents/team-config";
 import { provideBundledFileWrites } from "../features/host/service";
 import { bundledOwner } from "../plugins/provenance";
 import { connectAgent } from "./agent-connection";
 import { agentSigner } from "./agent-signer";
 import { watchArchive } from "./archive-watch";
+import { readConfig } from "./config-reader";
 import { AgentStore } from "./agent-store";
 import { fileStorage } from "./file-storage";
 import { fileStore } from "./file-store";
 import { type HostedAgent, headlessNative } from "./native";
 import { nodeFileWrites, nodeHost } from "./node-host";
+import { postEvent } from "./profiles";
 
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
@@ -65,6 +69,8 @@ export async function run(root: string) {
   });
   ctx.provide("navigation", { open: () => {}, dismiss: () => {} });
   const native = headlessNative(() => agents, root);
+  /** Each agent's config reader binding, by pubkey. */
+  const bindings = new Map<string, () => AgentBinding>();
   const service = new AgentsService(
     ctx,
     // No owner session here: each agent connects as itself below.
@@ -76,7 +82,29 @@ export async function run(root: string) {
     native,
     fileStore(join(root, "state.json")),
     () => Promise.reject(new Error("Agents are paired from the Buzz app")),
+    undefined,
+    undefined,
+    (agent) => bindings.get(agent.pubkey)?.() ?? {},
   );
+  const config = service.headlessConfig();
+  /** The teams each agent found; the owner's teams are all of them. */
+  const found = new Map<string, readonly SyncedTeam[]>();
+  const teamsFound = (community: string) => {
+    const teams = new Map<string, SyncedTeam>();
+    for (const team of [...found.values()].flat()) {
+      const had = teams.get(team.id);
+      teams.set(
+        team.id,
+        had
+          ? {
+              ...team,
+              members: [...new Set([...had.members, ...team.members])],
+            }
+          : team,
+      );
+    }
+    config.setTeams(owner, community, [...teams.values()]);
+  };
   await service.refresh();
   for (const [id, harness] of [
     ["buzz.goose", goose],
@@ -93,7 +121,29 @@ export async function run(root: string) {
     const secret = agent.key.startsWith("nsec1")
       ? (nip19.decode(agent.key as `nsec1${string}`).data as Uint8Array)
       : hexToBytes(agent.key);
-    const live = await connectAgent(agentSigner(secret, agent.auth), relay);
+    const signer = agentSigner(secret, agent.auth);
+    const live = await connectAgent(signer, relay);
+    const community = config.home({ pubkey: agent.pubkey, relay });
+    const reader = readConfig({
+      session: live.session,
+      agent: agent.pubkey,
+      owner,
+      community,
+      store: config.store,
+      teams: (teams) => {
+        found.set(agent.pubkey, teams);
+        teamsFound(community);
+      },
+      changed: () => void service.refresh(),
+      publishProfile: (content, after) =>
+        postEvent(signer, live.origin, {
+          kind: 0,
+          content: JSON.stringify(content),
+          created_at: Math.max(Math.floor(Date.now() / 1000), after + 1),
+          tags: [],
+        }),
+    });
+    bindings.set(agent.pubkey, reader.binding);
     console.log(`${agent.name} (${agent.tool}) is connected`);
     const stop = service.connectAgent(
       { key: agent.pubkey, owner, pubkey: agent.pubkey },
@@ -103,6 +153,8 @@ export async function run(root: string) {
     const shutdown = () => {
       stopped ??= (async () => {
         stopWatch();
+        reader.stop();
+        bindings.delete(agent.pubkey);
         stop();
         await live.dispose();
       })();

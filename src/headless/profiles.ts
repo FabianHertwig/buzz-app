@@ -7,6 +7,28 @@ import type { PairedBatch } from "./pairing-payload";
  * inside the 30 seconds the app waits for `complete`. */
 const PUBLISH_TIMEOUT_MS = 8_000;
 
+/** Signs `event` as the agent and posts it to `origin`; rejects unless the
+ * relay accepts it. */
+export async function postEvent(
+  signer: Signer,
+  origin: string,
+  event: Parameters<Signer["signEvent"]>[0],
+) {
+  const signed = await signer.signEvent(event);
+  const response = await signer.request(
+    `${origin}/events`,
+    JSON.stringify(signed),
+    AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
+  );
+  const reply = (await response.json().catch(() => ({}))) as {
+    accepted?: boolean;
+    message?: string;
+  };
+  if (!response.ok || !reply.accepted)
+    throw new Error(reply.message || `HTTP ${response.status}`);
+  return signed;
+}
+
 /** Stores the batch, then publishes each agent's own `kind:0`, its name with
  * the owner's `auth` tag, to `origin` as the agent, so the app can add it to
  * its config channel once pairing succeeds. A refused or late publish removes
@@ -37,24 +59,8 @@ async function publish(
     signer: Signer;
     profile: { id: string; created_at: number };
   }[] = [];
-  const post = async (
-    signer: Signer,
-    event: Parameters<Signer["signEvent"]>[0],
-  ) => {
-    const signed = await signer.signEvent(event);
-    const response = await signer.request(
-      `${origin}/events`,
-      JSON.stringify(signed),
-      AbortSignal.timeout(PUBLISH_TIMEOUT_MS),
-    );
-    const reply = (await response.json().catch(() => ({}))) as {
-      accepted?: boolean;
-      message?: string;
-    };
-    if (!response.ok || !reply.accepted)
-      throw new Error(reply.message || `HTTP ${response.status}`);
-    return signed;
-  };
+  const post = (signer: Signer, event: Parameters<Signer["signEvent"]>[0]) =>
+    postEvent(signer, origin, event);
   const results = await Promise.allSettled(
     batch.agents.map(async (agent) => {
       const signer = agentSigner(agent.secret, agent.auth, fetcher);
