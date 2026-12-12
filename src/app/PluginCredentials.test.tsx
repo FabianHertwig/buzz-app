@@ -449,7 +449,9 @@ it("keeps one listener when listening is tried again", async () => {
   fireEvent.click(retry);
   fireEvent.click(retry);
   await waitFor(() => expect(native.listeners.size).toBe(1));
+  native.status.mockClear();
   await act(async () => first());
+  expect(native.status).not.toHaveBeenCalled();
   expect(native.listeners.size).toBe(1);
   expect(screen.queryByRole("alert")).toBeNull();
 });

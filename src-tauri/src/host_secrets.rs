@@ -87,6 +87,8 @@ pub(crate) enum Mode {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Context {
     token: String,
+    /// The plugin's id, as its registry entry names it.
+    id: String,
     plugin: String,
     slot: SecretSlot,
     replace: bool,
@@ -220,8 +222,13 @@ impl Signal {
     }
     /// Settles only once custody has faulted.
     async fn faulted(&self) {
-        let never = tokio::time::Instant::now() + Duration::from_secs(60 * 60 * 24 * 365);
-        while self.wait(never, || Ok(false)).await.is_ok() {}
+        loop {
+            let changed = self.changed.notified();
+            if self.faulted.load(Ordering::SeqCst) {
+                return;
+            }
+            changed.await;
+        }
     }
 }
 
@@ -762,6 +769,7 @@ impl HostSecrets {
         self.owns(&session, identity)?;
         Ok(Context {
             token: session.token.clone(),
+            id: session.target.id.clone(),
             plugin: session.target.name.clone(),
             slot: session.target.slot.clone(),
             replace: session.replace,
@@ -1026,10 +1034,8 @@ impl HostSecrets {
             if reset.is_ok() {
                 owner.after_commit();
             }
-            if begun {
-                owner.0.invalidate(Invalidated::Viewer {
-                    viewer: viewer.clone(),
-                });
+            if begun || reset.is_ok() {
+                owner.0.invalidate(Invalidated::Viewer { viewer });
             }
             match (reset, refused) {
                 (Ok(()), _) => Ok(()),

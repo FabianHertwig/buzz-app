@@ -4,6 +4,8 @@ import type { SecretSlot } from "./secrets";
 /** What native tells its own credential form. It never holds a saved value. */
 export type EntryContext = Readonly<{
   token: string;
+  /** The plugin's id; `plugin` is its display name. */
+  id: string;
   plugin: string;
   slot: SecretSlot;
   replace: boolean;

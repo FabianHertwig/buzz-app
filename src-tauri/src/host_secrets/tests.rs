@@ -283,8 +283,12 @@ async fn only_the_current_forms_own_document_can_save_and_only_once() {
     let (session, context) = f.form().await;
     assert!(!context.replace);
     assert_eq!(
-        (context.plugin.as_str(), context.slot.id.as_str()),
-        ("Example keys", "api")
+        (
+            context.id.as_str(),
+            context.plugin.as_str(),
+            context.slot.id.as_str()
+        ),
+        (PLUGIN, "Example keys", "api")
     );
     // Opening the same form again shows it; nothing else may open meanwhile.
     assert!(matches!(f.open().await, Ok(Opened::Existing(label)) if label == session.label()));
@@ -1147,6 +1151,20 @@ async fn clear_and_reset_ask_the_main_view_to_read_again_when_they_really_end() 
         }]
     );
     assert!(!f.has_key());
+    // Even an empty home may still show stale rows in another view.
+    let empty = fixture();
+    let notices = invalidations(&empty);
+    empty
+        .secrets
+        .reset(&empty.identity, &empty.viewer)
+        .await
+        .unwrap();
+    assert_eq!(
+        *notices.lock().unwrap(),
+        vec![Invalidated::Viewer {
+            viewer: empty.viewer.clone()
+        }]
+    );
     // Refused before it starts, nothing changed and nothing is said.
     f.secrets.0.state().unwrap().paused += 1;
     assert_eq!(clear().await, Err(STOPPED.into()));

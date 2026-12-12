@@ -1981,11 +1981,20 @@ it("answers credential status and opens Settings only for the calling plugin's d
   await expect(undeclared.secrets.openSettings("api")).rejects.toThrow(
     "declare",
   );
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockReturnValueOnce(
+    new Promise((resolve) => {
+      finish = resolve;
+    }),
+  );
+  const checking = first.secrets.status("api");
   await first.fiber.dispose();
+  finish("saved");
+  await expect(checking).rejects.toThrow("running");
   await expect(first.secrets.status("api")).rejects.toThrow("running");
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(second.secrets.status("api")).rejects.toThrow("desktop");
-  expect(invoke).toHaveBeenCalledTimes(2);
+  expect(invoke).toHaveBeenCalledTimes(3);
   expect(open).toHaveBeenCalledTimes(3);
 });
 

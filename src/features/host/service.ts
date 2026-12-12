@@ -1147,13 +1147,18 @@ export class HostService extends Service implements Host, HostFileWrites {
   // A getter, not a field: `this.ctx` is then the calling plugin's scope.
   get secrets(): HostSecrets {
     const ctx = this.ctx;
+    const uid = ctx.fiber.uid;
+    const current = () => {
+      if (uid === null || ctx.fiber.uid !== uid)
+        throw new Error("This plugin isn’t running");
+    };
     const declared = (slot: string) => {
       const owner = ctx.pluginOwner;
       if (!owner || !isTauri())
         throw new Error(
           "Saved credentials require an installed desktop plugin",
         );
-      if (ctx.fiber.uid === null) throw new Error("This plugin isn’t running");
+      current();
       if (!owner.secretSlots?.includes(slot))
         throw new Error("This plugin doesn’t declare that credential");
       return owner;
@@ -1161,7 +1166,11 @@ export class HostService extends Service implements Host, HostFileWrites {
     return Object.freeze({
       async status(slot: string) {
         const { id, revision } = declared(slot);
-        return savedCredentials.status({ id, revision, slot }).catch(rethrow);
+        const status = await savedCredentials
+          .status({ id, revision, slot })
+          .catch(rethrow);
+        current();
+        return status;
       },
       async openSettings(slot: string) {
         const { id } = declared(slot);
@@ -1174,6 +1183,7 @@ export class HostService extends Service implements Host, HostFileWrites {
           pluginId: id,
           secretSlot: slot,
         });
+        current();
         if (opened.status === "failed")
           throw new Error("Settings couldn’t be opened");
         if (opened.status !== "opened")

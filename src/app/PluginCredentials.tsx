@@ -118,9 +118,10 @@ export function PluginCredentials({
       if (!viewer) return;
       const declared = slotIds.split("\n");
       const attempt = ++run.listening;
+      const current = () => run.current && run.listening === attempt;
       credentials
         .observeStatus((notice) => {
-          if (notice.viewer !== viewer) return;
+          if (!current() || notice.viewer !== viewer) return;
           if (notice.scope === "viewer") read(run, declared);
           else if (
             notice.id === id &&
@@ -131,17 +132,18 @@ export function PluginCredentials({
         })
         .then(
           (unlisten) => {
-            if (!run.current || run.listening !== attempt) return unlisten();
+            if (!current()) return unlisten();
             run.stop?.();
             run.stop = unlisten;
             setUnobserved(undefined);
           },
           (reason) => {
-            if (run.current && run.listening === attempt)
-              setUnobserved(failure(reason));
+            if (current()) setUnobserved(failure(reason));
           },
         )
-        .finally(() => read(run, declared));
+        .finally(() => {
+          if (current()) read(run, declared);
+        });
     },
     [credentials, id, revision, slotIds, viewer, read],
   );

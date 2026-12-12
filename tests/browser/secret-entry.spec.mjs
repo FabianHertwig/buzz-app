@@ -111,9 +111,18 @@ test.use({ video: "on" });
 
 // Stands in for native: context, then fixed answers to Save and Cancel. With
 // `hold`, a save waits for `window.__release()`.
-function fakeNative(page, { replace = false, refuse, hold, lost } = {}) {
+function fakeNative(
+  page,
+  {
+    replace = false,
+    refuse,
+    origins = ["https://api.example.test"],
+    hold,
+    lost,
+  } = {},
+) {
   return page.addInitScript(
-    ({ replace, refuse, hold, lost }) => {
+    ({ replace, refuse, origins, hold, lost }) => {
       window.__calls = [];
       window.__violations = [];
       document.addEventListener("securitypolicyviolation", (event) =>
@@ -136,12 +145,13 @@ function fakeNative(page, { replace = false, refuse, hold, lost } = {}) {
           if (command === "plugin_host_secret_entry_context")
             return {
               token: "native-token",
+              id: "example.keys",
               plugin: "Example keys",
               replace,
               slot: {
                 id: "api",
                 label: "API key",
-                origins: ["https://api.example.test"],
+                origins,
                 header: "Authorization",
                 scheme: "Bearer",
                 methods: ["GET"],
@@ -157,7 +167,7 @@ function fakeNative(page, { replace = false, refuse, hold, lost } = {}) {
         },
       };
     },
-    { replace, refuse, hold, lost },
+    { replace, refuse, origins, hold, lost },
   );
 }
 async function openForm(page, entry, native) {
@@ -173,35 +183,36 @@ const calls = (page, command) =>
     command,
   );
 
-test("saves a value only through native and shows native's destination", async ({
+test("saves a value only through native and shows native's plugin and destinations", async ({
   page,
   entry,
-}, testInfo) => {
+}) => {
   const VALUE =
     "A credential must be 1–512 visible ASCII characters, with no spaces";
-  await openForm(page, entry, { refuse: [VALUE] });
-  await page.screenshot({
-    path: testInfo.outputPath("form-ready.png"),
-    animations: "disabled",
+  await openForm(page, entry, {
+    refuse: [VALUE],
+    origins: ["https://uploads.example.test", "https://api.example.test"],
   });
+  await expect(page.getByText("example.keys", { exact: true })).toBeVisible();
   await expect(
-    page.getByText("Sent only to https://api.example.test"),
+    page.getByText(
+      "Sent only to https://api.example.test, https://uploads.example.test",
+    ),
   ).toBeVisible();
-  await expect(page.getByText("Paths starting with /v1/")).toBeVisible();
+  await expect(page.getByText("Paths starting with /v1/")).toBeHidden();
   const field = page.getByLabel("API key");
   await expect(field).toBeFocused();
   await expect(field).toHaveAttribute("type", "password");
   await expect(field).toHaveAttribute("autocomplete", "new-password");
+  await page.getByText("Request details").click();
+  await expect(page.getByText("GET · Paths starting with /v1/")).toBeVisible();
+  await expect(page.getByText("authorization: Bearer …")).toBeVisible();
 
   await field.fill("has space");
   await page.keyboard.press("Enter");
   await expect(page.getByRole("alert")).toHaveText(VALUE);
   await expect(field).toHaveValue("");
   await expect(field).toBeFocused();
-  await page.screenshot({
-    path: testInfo.outputPath("form-refused.png"),
-    animations: "disabled",
-  });
 
   await field.fill("sk-test-123");
   await page.getByRole("button", { name: "Save" }).click();
@@ -252,16 +263,12 @@ test("a whole paste goes to native, and the page empties it while native works",
 test("a form that lost its context can still close itself", async ({
   page,
   entry,
-}, testInfo) => {
+}) => {
   await fakeNative(page, { lost: "This form is no longer open" });
   await page.goto(entry.url);
   await expect(page.getByRole("alert")).toHaveText(
     "This form is no longer open",
   );
-  await page.screenshot({
-    path: testInfo.outputPath("form-lost-context.png"),
-    animations: "disabled",
-  });
   await page.getByRole("button", { name: "Close" }).click();
   expect(await calls(page, "plugin_host_secret_cancel")).toEqual([
     { command: "plugin_host_secret_cancel", args: {} },
@@ -289,6 +296,51 @@ test("Cancel and Escape hand the form back to native without a value", async ({
   ]);
   expect(await calls(page, "plugin_host_secret_submit")).toEqual([]);
 });
+
+// Synthetic preview: built components with fake native IPC, at native's size.
+const REFUSAL =
+  "A credential must be 1–512 visible ASCII characters, with no spaces";
+const STRESS = [
+  "https://an-unusually-long-regional-subdomain.api.example-provider.test",
+  "https://uploads.example-provider.test:8443",
+];
+for (const colorScheme of ["light", "dark"])
+  test(`keeps its actions in view in every state (${colorScheme})`, async ({
+    page,
+    entry,
+  }, info) => {
+    await page.setViewportSize({ width: 440, height: 300 });
+    await page.emulateMedia({ colorScheme });
+    const shot = async (name) => {
+      const save = page.getByRole("button", { name: /^(Save|Replace)$/ });
+      await expect(save).toBeInViewport({ ratio: 1 });
+      await expect(page.getByLabel("API key")).toBeInViewport({ ratio: 1 });
+      await expect(page.getByRole("button", { name: "Cancel" })).toBeInViewport(
+        { ratio: 1 },
+      );
+      await page.screenshot({
+        path: info.outputPath(`${name}-${colorScheme}.png`),
+        animations: "disabled",
+      });
+    };
+
+    await openForm(page, entry);
+    await shot("save");
+    await openForm(page, entry, { replace: true });
+    await shot("replace");
+    await openForm(page, entry, { refuse: [REFUSAL] });
+    await page.getByLabel("API key").fill("has space");
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("alert")).toHaveText(REFUSAL);
+    await shot("refusal");
+    await openForm(page, entry, { origins: STRESS, refuse: [REFUSAL] });
+    await expect(page.getByText(STRESS[0], { exact: false })).toBeVisible();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("alert")).toHaveText(REFUSAL);
+    await page.getByRole("alert").scrollIntoViewIfNeeded();
+    await expect(page.getByRole("alert")).toBeInViewport();
+    await shot("stress");
+  });
 
 test("the built form loads its own bundle and can reach nothing else", async ({
   page,
