@@ -33163,7 +33163,12 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
       busiest = Math.max(busiest, fresh.length);
       for (const { pubkey } of fresh)
         if (limited++ < 2)
-          failed.set(pubkey, new ReadError("unavailable", "quota", 429, 5));
+          failed.set(
+            pubkey,
+            limited === 1
+              ? new ReadError("unavailable", "quota", 429, 5)
+              : new Error("rate-limited: retry in 0.005s"),
+          );
         else {
           bound.add(pubkey);
           failed.delete(pubkey);

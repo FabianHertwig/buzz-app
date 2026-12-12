@@ -716,8 +716,12 @@ const rateLimited = (error: unknown) =>
   error instanceof ReadError
     ? error.status === 429
     : /\b429\b|quota_exceeded|rate-limited/.test(message(error));
-const retryAfter = (error: unknown) =>
-  error instanceof ReadError ? error.retryAfterMs : undefined;
+/** The relay's stated wait: a read's Retry-After, or a write's "retry in Ns". */
+const retryAfter = (error: unknown) => {
+  if (error instanceof ReadError) return error.retryAfterMs;
+  const seconds = /retry in (\d+(?:\.\d+)?)\s*s/i.exec(message(error))?.[1];
+  return seconds === undefined ? undefined : Number(seconds) * 1000;
+};
 const pause = (ms: number, signal: AbortSignal) =>
   new Promise<void>((resolve, reject) => {
     signal.throwIfAborted();
