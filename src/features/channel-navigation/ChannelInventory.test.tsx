@@ -6027,7 +6027,12 @@ it("pins a channel to the sticky header above the scrolling list and unpins it b
     "pinned",
   );
 
-  fireEvent.contextMenu(pinnedBeta);
+  const pinnedActionsTrigger = pinnedRegion.querySelector<HTMLButtonElement>(
+    '[data-row-action-section="pinned"][data-row-action-channel="beta"]',
+  );
+  if (!pinnedActionsTrigger)
+    throw new Error("Expected pinned row actions button");
+  await user.click(pinnedActionsTrigger);
   await user.click(
     await screen.findByRole("menuitem", { name: "Unpin from top" }),
   );

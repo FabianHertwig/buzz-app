@@ -3,6 +3,7 @@ import { ActivityNavigationIcon } from "./ActivityNavigation";
 import {
   cloneElement,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ComponentProps,
@@ -43,9 +44,13 @@ import {
 import { EmptyBestieAvatar } from "../../bundled/bestie/EmptyBestieAvatar";
 import styles from "./PageNavigation.module.css";
 
+export type PagePinFocusTarget = "pin" | "row";
+
 export type PageStickyPins = Readonly<{
   isPinned(pageKey: string): boolean;
-  toggle(pageKey: string): void;
+  toggle(pageKey: string, focusTarget?: PagePinFocusTarget): void;
+  pendingFocus?: Readonly<{ key: string; control: PagePinFocusTarget }> | null;
+  onFocusRestored?: (pageKey: string) => void;
 }>;
 
 export function PageNavigation({
@@ -133,13 +138,23 @@ export function PageNavigation({
       item
     );
     if (!stickyPins) return row;
+    const restoreFocus =
+      stickyPins.pendingFocus?.key === page.key
+        ? stickyPins.pendingFocus.control
+        : undefined;
     return (
       <PinnablePageRow
         key={page.key}
         pageKey={page.key}
         label={label}
         pinned={stickyPins.isPinned(page.key)}
-        onToggle={() => stickyPins.toggle(page.key)}
+        restoreFocus={restoreFocus}
+        onFocusRestored={
+          stickyPins.onFocusRestored
+            ? () => stickyPins.onFocusRestored?.(page.key)
+            : undefined
+        }
+        onToggle={(focusTarget) => stickyPins.toggle(page.key, focusTarget)}
       >
         {row}
       </PinnablePageRow>
@@ -151,15 +166,43 @@ function PinnablePageRow({
   pageKey,
   label,
   pinned,
+  restoreFocus,
+  onFocusRestored,
   onToggle,
   children,
 }: {
   pageKey: string;
   label: string;
   pinned: boolean;
-  onToggle: () => void;
+  restoreFocus?: PagePinFocusTarget | undefined;
+  onFocusRestored?: (() => void) | undefined;
+  onToggle: (focusTarget: PagePinFocusTarget) => void;
   children: ReactElement;
 }) {
+  const rowRef = useRef<HTMLDivElement>(null);
+  const pinButtonRef = useRef<HTMLButtonElement>(null);
+  const restored = useRef(false);
+  useLayoutEffect(() => {
+    if (!restoreFocus || restored.current) return;
+    restored.current = true;
+    const focus = () => {
+      const target =
+        restoreFocus === "pin"
+          ? pinButtonRef.current
+          : rowRef.current?.querySelector<HTMLButtonElement>("button");
+      target?.focus({ preventScroll: true });
+    };
+    focus();
+    requestAnimationFrame(() => {
+      if (
+        rowRef.current?.isConnected &&
+        document.activeElement === document.body
+      ) {
+        focus();
+      }
+    });
+    onFocusRestored?.();
+  }, [restoreFocus, onFocusRestored]);
   const pinLabel = pinned ? `Unpin ${label} from top` : `Pin ${label} to top`;
   // The pin button stays mounted and CSS reveals it on hover or keyboard
   // focus, so focusing a row never reshapes the list being tabbed through.
@@ -168,6 +211,7 @@ function PinnablePageRow({
       <ContextMenuTrigger
         render={
           <div
+            ref={rowRef}
             className={styles.pageRow}
             data-page-pin-row={pageKey}
             data-page-pinned={pinned || undefined}
@@ -176,6 +220,7 @@ function PinnablePageRow({
       >
         {children}
         <IconButton
+          ref={pinButtonRef}
           size="compact"
           data-page-pin-action=""
           aria-label={pinLabel}
@@ -190,12 +235,12 @@ function PinnablePageRow({
           }
           onClick={(event) => {
             event.stopPropagation();
-            onToggle();
+            onToggle("pin");
           }}
         />
       </ContextMenuTrigger>
       <MenuPopup aria-label={`Actions for ${label}`}>
-        <MenuItem onClick={onToggle}>
+        <MenuItem onClick={() => onToggle("row")}>
           <MenuIcon>
             {pinned ? <PinOffIcon size={14} /> : <PinIcon size={14} />}
           </MenuIcon>

@@ -1088,9 +1088,12 @@ it("moves pinned sidebar pages into the sticky pinned navigation slot and return
   const pinnedNav = within(stickyHeader).getByRole("navigation", {
     name: "Pinned pages",
   });
-  const pinnedActivity = within(pinnedNav).getByRole("button", {
-    name: "Activity",
-  });
+  expect(
+    within(pinnedNav).getByRole("button", { name: "Activity" }),
+  ).toBeVisible();
+  expect(
+    within(pinnedNav).getByRole("button", { name: "Unpin Activity from top" }),
+  ).toHaveFocus();
   expect(
     within(scrollBody).queryByRole("button", { name: "Activity" }),
   ).toBeNull();
@@ -1098,9 +1101,8 @@ it("moves pinned sidebar pages into the sticky pinned navigation slot and return
     within(scrollBody).getByRole("button", { name: "Reminders" }),
   ).toBeVisible();
 
-  await user.hover(pinnedActivity);
   await user.click(
-    await within(pinnedNav).findByRole("button", {
+    within(pinnedNav).getByRole("button", {
       name: "Unpin Activity from top",
     }),
   );
@@ -1111,4 +1113,7 @@ it("moves pinned sidebar pages into the sticky pinned navigation slot and return
   expect(
     within(scrollBody).getByRole("button", { name: "Activity" }),
   ).toBeVisible();
+  expect(
+    within(scrollBody).getByRole("button", { name: "Pin Activity to top" }),
+  ).toHaveFocus();
 });

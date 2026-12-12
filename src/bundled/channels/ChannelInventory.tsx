@@ -1235,12 +1235,16 @@ export function ChannelInventory({
   const pendingChatClick = useRef<ReturnType<typeof setTimeout> | undefined>(
     undefined,
   );
-  const renamingSection = sections.find(({ rows }) =>
-    rows.some(
-      (channel) =>
-        channel.id === renamingChat && channel.channelType === "solo",
-    ),
-  )?.key;
+  const renamingSection = pinnedChannelRows.some(
+    (channel) => channel.id === renamingChat && channel.channelType === "solo",
+  )
+    ? "pinned"
+    : sections.find(({ rows }) =>
+        rows.some(
+          (channel) =>
+            channel.id === renamingChat && channel.channelType === "solo",
+        ),
+      )?.key;
   if (renamingChat && !renamingSection) setRenamingChat(undefined);
   const renameChat = useCallback((id: string) => {
     setRenamingChat(id);
@@ -1367,6 +1371,10 @@ export function ChannelInventory({
       if (mounted.current) handoff?.openLifecycle(channel, action);
     });
   };
+  const sidebarFrameRoot = useCallback(() => {
+    const list = sidebar.list.current;
+    return list?.closest<HTMLElement>("[data-sidebar-frame]") ?? list;
+  }, [sidebar.list]);
   useLayoutEffect(() => {
     if (!slotsMounted || !lifecycleFocus.current || lifecycleDialog) return;
     const id = lifecycleFocus.current;
@@ -1384,12 +1392,13 @@ export function ChannelInventory({
       trigger.focus({ preventScroll: true });
       return;
     }
-    const rows = activeChannelRows(sidebar.list.current);
+    const frame = sidebarFrameRoot();
+    const rows = activeChannelRows(frame);
     const row =
       rows.find(
         (row) => row.dataset.channelId === id && row.getClientRects().length,
       ) ??
-      cardFocusFallback(sidebar.list.current, channelSectionKey(id)) ??
+      cardFocusFallback(frame, channelSectionKey(id)) ??
       rows.find((row) => row.getClientRects().length);
     (
       row ??
@@ -1397,7 +1406,13 @@ export function ChannelInventory({
         ?.closest("aside")
         ?.querySelector<HTMLButtonElement>("button")
     )?.focus({ preventScroll: true });
-  }, [channelSectionKey, lifecycleDialog, sidebar.list, slotsMounted]);
+  }, [
+    channelSectionKey,
+    lifecycleDialog,
+    sidebar.list,
+    sidebarFrameRoot,
+    slotsMounted,
+  ]);
   const select = useCallback(
     (id: string) => {
       const parts = splitPartition(scope);
@@ -1421,7 +1436,7 @@ export function ChannelInventory({
     ) => {
       if (!viewer || relay.snapshot().session !== queries) return;
       const trigger =
-        activeChannelRows(sidebar.list.current).find(
+        activeChannelRows(sidebarFrameRoot()).find(
           (row) => row.dataset.channelId === channelId,
         ) ?? null;
       const result = navigator.open({
@@ -1461,7 +1476,15 @@ export function ChannelInventory({
         });
       }
     },
-    [viewer, relay, queries, activityThread, sidebar.list, navigator, scope],
+    [
+      viewer,
+      relay,
+      queries,
+      activityThread,
+      sidebarFrameRoot,
+      navigator,
+      scope,
+    ],
   );
   const openActivityThread = useCallback(
     (channelId: string, rootId: string) =>
@@ -1498,7 +1521,7 @@ export function ChannelInventory({
         channelId,
         agent,
         trigger:
-          activeChannelRows(sidebar.list.current).find(
+          activeChannelRows(sidebarFrameRoot()).find(
             (row) => row.dataset.channelId === channelId,
           ) ?? null,
         ...(transcript && { transcript }),
@@ -1519,7 +1542,7 @@ export function ChannelInventory({
             activityAgent.current = undefined;
         });
     },
-    [viewer, relay, queries, activityAgent, sidebar.list, navigator, scope],
+    [viewer, relay, queries, activityAgent, sidebarFrameRoot, navigator, scope],
   );
   const createChannel = async (input: CreateChannelInput) => {
     const id = await queries.channelCreation.create(input);
@@ -2400,9 +2423,8 @@ export function ChannelInventory({
   };
   const rowFocusTarget = useCallback(
     (channelId: string) => {
-      const list = sidebar.list.current;
-      const frame = list?.closest<HTMLElement>("[data-sidebar-frame]");
-      const row = activeChannelRows(frame ?? list).find(
+      const frame = sidebarFrameRoot();
+      const row = activeChannelRows(frame).find(
         (candidate) => candidate.dataset.channelId === channelId,
       );
       if (row) return row;
@@ -2410,11 +2432,11 @@ export function ChannelInventory({
         rowFocusState.current;
       const sectionKey = sectionFor(channelId);
       if (!collapsed.includes(sectionKey)) return;
-      return list?.querySelector<HTMLElement>(
+      return frame?.querySelector<HTMLElement>(
         `[data-sidebar-section="${CSS.escape(sectionKey)}"] :is(details > summary, button[aria-expanded]:not([aria-haspopup]))`,
       );
     },
-    [sidebar.list],
+    [sidebarFrameRoot],
   );
   const rowMenuFinalFocus = useCallback(
     (channelId: string) =>
@@ -2515,7 +2537,7 @@ export function ChannelInventory({
             communityOrigin={splitPartition(queries.scope)?.communityOrigin}
           />,
         ];
-      const placement = sections.find((section) =>
+      const placement = menuSections.find((section) =>
         section.rows.some((row) => row.id === channel.id),
       );
       return rowActions(channel, placement?.key ?? "channels", surface);
@@ -2528,7 +2550,7 @@ export function ChannelInventory({
   useLayoutEffect(() => {
     if (!soloNeighborsRef || composesChats) return;
     const neighbors = (id: string) => {
-      const shown = shownSections.flatMap(({ key, rows }) =>
+      const shown = menuSections.flatMap(({ key, rows }) =>
         sidebar.collapsed.includes(key)
           ? []
           : rows.flatMap((row) =>
@@ -2548,7 +2570,7 @@ export function ChannelInventory({
       if (soloNeighborsRef.current === neighbors)
         soloNeighborsRef.current = undefined;
     };
-  }, [composesChats, shownSections, sidebar.collapsed, soloNeighborsRef]);
+  }, [composesChats, menuSections, sidebar.collapsed, soloNeighborsRef]);
   // The shown rows nearest the confirmed channel and the open one: its own
   // section's, then the nearest expanded sections'. Captured while each is
   // still listed: completion, or removal while it is open, can drop it first.
@@ -2563,10 +2585,10 @@ export function ChannelInventory({
         delete lifecycleNeighbors.current[key];
         return;
       }
-      const at = shownSections.findIndex((section) =>
+      const at = menuSections.findIndex((section) =>
         section.rows.some((row) => row.id === anchor),
       );
-      const placement = shownSections[at];
+      const placement = menuSections[at];
       if (!placement) return;
       const shown = (section: typeof placement) =>
         sidebar.collapsed.includes(section.key)
@@ -2584,8 +2606,8 @@ export function ChannelInventory({
         ids: [
           ...own.slice(index + 1),
           ...own.slice(0, index).reverse(),
-          ...shownSections.slice(at + 1).flatMap(shown),
-          ...shownSections.slice(0, at).flatMap(shown).reverse(),
+          ...menuSections.slice(at + 1).flatMap(shown),
+          ...menuSections.slice(0, at).flatMap(shown).reverse(),
         ],
       };
     };
@@ -2596,7 +2618,7 @@ export function ChannelInventory({
     );
     // Its neighbor takes its place, so the sidebar stays where it is.
     const successor = (id: string) => {
-      const listed = shownSections
+      const listed = menuSections
         .flatMap((section) => section.rows)
         .filter((row) => !pluginHiddenRows.current.has(row.id));
       return (
@@ -2756,6 +2778,42 @@ export function ChannelInventory({
         >
           <ChannelSidebarRows open>
             {pinnedChannelRows.map((channel) => {
+              if (channel.id === renamingChat)
+                return (
+                  <SoloChatName
+                    key={channel.id}
+                    session={queries}
+                    id={channel.id}
+                    title={channel.name}
+                    className={styles.unifiedChatName}
+                    onAbandon={() => {
+                      const ids = pinnedChannelRows.map(({ id }) => id);
+                      const index = ids.indexOf(channel.id);
+                      const neighbors = [
+                        ...ids.slice(index + 1),
+                        ...ids.slice(0, index).reverse(),
+                      ];
+                      const rows = activeChannelRows(sidebarFrameRoot());
+                      const target = neighbors
+                        .map((id) =>
+                          rows.find((row) => row.dataset.channelId === id),
+                        )
+                        .find(Boolean);
+                      (target ?? sidebarFocusFallback())?.focus({
+                        preventScroll: true,
+                      });
+                    }}
+                    close={(focus) => {
+                      renameFocus.current = focus
+                        ? {
+                            id: channel.id,
+                            from: document.activeElement,
+                          }
+                        : undefined;
+                      setRenamingChat(undefined);
+                    }}
+                  />
+                );
               const selected =
                 !preserveSidebar && current?.id === channel.id
                   ? current.id
@@ -3023,7 +3081,7 @@ export function ChannelInventory({
                                   );
                                   if (focus)
                                     requestAnimationFrame(() =>
-                                      sidebar.list.current
+                                      sidebarFrameRoot()
                                         ?.querySelector<HTMLElement>(
                                           `[data-sidebar-section="${CSS.escape(section.key)}"] [data-sidebar-subnav-back], [data-sidebar-section="${CSS.escape(section.key)}"]:not([inert] *) summary`,
                                         )
@@ -3294,9 +3352,8 @@ export function ChannelInventory({
                                         ...ids.slice(index + 1),
                                         ...ids.slice(0, index).reverse(),
                                       ];
-                                      const rows = activeChannelRows(
-                                        sidebar.list.current,
-                                      );
+                                      const frame = sidebarFrameRoot();
+                                      const rows = activeChannelRows(frame);
                                       const target = neighbors
                                         .map((id) =>
                                           rows.find(
@@ -3307,7 +3364,7 @@ export function ChannelInventory({
                                         .find(Boolean);
                                       (
                                         target ??
-                                        sidebar.list.current?.querySelector<HTMLElement>(
+                                        frame?.querySelector<HTMLElement>(
                                           `[data-sidebar-section="${CSS.escape(section.key)}"] summary`,
                                         )
                                       )?.focus({ preventScroll: true });
@@ -3688,7 +3745,7 @@ export function ChannelInventory({
               const channelId = trigger.dataset.rowActionChannel;
               const channel =
                 sectionKey && channelId
-                  ? shownSections
+                  ? menuSections
                       .find((section) => section.key === sectionKey)
                       ?.rows.find((candidate) => candidate.id === channelId)
                   : undefined;
@@ -3749,7 +3806,7 @@ export function ChannelInventory({
             trigger={{
               get current() {
                 return (
-                  activeChannelRows(sidebar.list.current).find(
+                  activeChannelRows(sidebarFrameRoot()).find(
                     (row) => row.dataset.channelId === chatTool.channel.id,
                   ) ?? null
                 );

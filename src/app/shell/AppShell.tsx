@@ -1,6 +1,6 @@
 import { useToastClearance } from "../../shared/design-system/ui/Toast";
 import { ActivityNavigationProvider } from "./ActivityNavigation";
-import { PageNavigation } from "./PageNavigation";
+import { PageNavigation, type PagePinFocusTarget } from "./PageNavigation";
 import { usePinnedSidebarPages } from "../../features/sidebar/sidebar-pins";
 import {
   navigationOwner,
@@ -304,6 +304,28 @@ function AppShellContent({
     setNavigationOpen(false);
   }, [navigationAttempt]);
   const stickyPagePins = usePinnedSidebarPages();
+  const [pendingPagePinFocus, setPendingPagePinFocus] = useState<{
+    key: string;
+    control: PagePinFocusTarget;
+  } | null>(null);
+  const pageStickyPins = useMemo(
+    () => ({
+      isPinned: stickyPagePins.isPinned,
+      toggle: (pageKey: string, focusTarget?: PagePinFocusTarget) => {
+        if (focusTarget) {
+          setPendingPagePinFocus({ key: pageKey, control: focusTarget });
+        }
+        stickyPagePins.toggle(pageKey);
+      },
+      pendingFocus: pendingPagePinFocus,
+      onFocusRestored: (pageKey: string) => {
+        setPendingPagePinFocus((current) =>
+          current?.key === pageKey ? null : current,
+        );
+      },
+    }),
+    [stickyPagePins, pendingPagePinFocus],
+  );
   // Toggling the sidebar changes only this shell's own state. Keep the
   // navigation element stable across those renders so React skips the whole
   // sidebar subtree instead of re-rendering every row on each click.
@@ -333,7 +355,7 @@ function AppShellContent({
             selected={selected}
             onSelect={onSelect}
             previews
-            stickyPins={stickyPagePins}
+            stickyPins={pageStickyPins}
           />
         </nav>
       ) : null;
@@ -346,7 +368,7 @@ function AppShellContent({
                 selected={selected}
                 onSelect={onSelect}
                 previews
-                stickyPins={stickyPagePins}
+                stickyPins={pageStickyPins}
               />
               {allPlugins}
             </nav>
@@ -364,7 +386,8 @@ function AppShellContent({
     creationInNavigation,
     pluginPins,
     allPlugins,
-    stickyPagePins,
+    stickyPagePins.pinned,
+    pageStickyPins,
   ]);
   return (
     <div
