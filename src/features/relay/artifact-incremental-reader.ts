@@ -47,16 +47,20 @@ export type ArtifactIncrementalRequest =
       query: ArtifactIncrementalQuery;
       artifactIds: readonly string[];
     }>;
+/** `collection` names the collection whose sync sends a read, so a refused
+ * read's failure record shows it. */
 export type ArtifactIncrementalReader = {
   delta(
     query: ArtifactIncrementalQuery,
     position: { checkpoint?: string; cursor?: string },
     signal: AbortSignal,
+    collection?: string,
   ): Promise<ArtifactIncrementalPage>;
   current(
     query: ArtifactIncrementalQuery,
     artifactIds: readonly string[],
     signal: AbortSignal,
+    collection?: string,
   ): Promise<ArtifactCurrentPage>;
 };
 type ErrorCode =
@@ -296,16 +300,18 @@ export function createArtifactIncrementalReader(
   request: (
     filter: ArtifactIncrementalRequest,
     signal: AbortSignal,
+    collection?: string,
   ) => Promise<Response>,
 ): ArtifactIncrementalReader {
   const send = async (
     filter: ArtifactIncrementalRequest,
     signal: AbortSignal,
+    collection: string | undefined,
   ) => {
     signal.throwIfAborted();
     let response: Response;
     try {
-      response = await request(filter, signal);
+      response = await request(filter, signal, collection);
     } catch {
       signal.throwIfAborted();
       throw new ArtifactIncrementalError(
@@ -319,7 +325,7 @@ export function createArtifactIncrementalReader(
     return raw;
   };
   return {
-    async delta(query, position, signal) {
+    async delta(query, position, signal, collection) {
       const type = queryType(query);
       if (
         (position.checkpoint !== undefined && position.cursor !== undefined) ||
@@ -337,6 +343,7 @@ export function createArtifactIncrementalReader(
           ...(position.cursor !== undefined ? { cursor: position.cursor } : {}),
         },
         signal,
+        collection,
       );
       if (
         raw.overlapSeconds !== 120 ||
@@ -354,7 +361,7 @@ export function createArtifactIncrementalReader(
         checkpoint: raw.checkpoint as string | null,
       });
     },
-    async current(query, artifactIds, signal) {
+    async current(query, artifactIds, signal, collection) {
       const type = queryType(query);
       if (
         !Array.isArray(artifactIds) ||
@@ -372,6 +379,7 @@ export function createArtifactIncrementalReader(
       const raw = await send(
         { artifact: "incremental", action: "current", query, artifactIds },
         signal,
+        collection,
       );
       const rows = await changes(
         raw.changes,

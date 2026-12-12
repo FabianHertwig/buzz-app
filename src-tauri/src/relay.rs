@@ -1,6 +1,7 @@
 //! Packaged human relay access. Credentials stay with IdentityHost; redirects never carry auth.
 pub(crate) mod agent;
 mod huddle;
+use crate::failure_record;
 use crate::federated_identity::{
     assertion::{Authorization, HEADER, SIGNED_OUT},
     FederatedIdentity,
@@ -709,7 +710,69 @@ pub(crate) fn event_kind(event: &serde_json::Value) -> Result<u16> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Tauri passes each IPC field as an argument.
 pub(crate) async fn relay_http(
+    host: tauri::State<'_, IdentityHost>,
+    fi: tauri::State<'_, FederatedIdentity>,
+    community: String,
+    path: String,
+    method: String,
+    body: Option<String>,
+    id: Option<String>,
+    label: Option<String>,
+) -> Result<RelayResponse> {
+    let kind = if path == "/events" {
+        failure_record::Kind::WindowSend
+    } else {
+        failure_record::Kind::WindowRead
+    };
+    let pending = failure_record::begin(kind);
+    let request = (kind == failure_record::Kind::WindowRead)
+        .then(|| failure_record::request(&path, body.as_deref()));
+    // Kept to name what the relay refused; a filter body is small.
+    let query = (path == "/query").then(|| body.clone()).flatten();
+    let sent = (kind == failure_record::Kind::WindowSend)
+        .then(|| body.as_deref().and_then(failure_record::sent_kind))
+        .flatten();
+    let result = window_request(host, fi, community, path, method, body, id).await;
+    pending.finish(match &result {
+        Ok(response) => failure_record::reply(response.status, &response.body).map(|outcome| {
+            let code = failure_record::code(&response.body);
+            let refused = query
+                .as_deref()
+                .and_then(|body| failure_record::refused_filter(code, body));
+            let now_s = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |since| {
+                    i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
+                });
+            let (collection, checkpoint_age_s) = query.as_deref().map_or((None, None), |body| {
+                failure_record::refused_sync(code, label.as_deref(), body, now_s)
+            });
+            failure_record::Entry {
+                request,
+                code,
+                field: refused.map(|(field, _)| field),
+                filter_kind: refused.and_then(|(_, kind)| kind),
+                event_kind: sent,
+                collection,
+                checkpoint_age_s,
+                reason: failure_record::reset_reason(code, &response.body),
+                token: query
+                    .as_deref()
+                    .and_then(|body| failure_record::refused_token(code, body)),
+                ..failure_record::Entry::new(kind, outcome).status(response.status)
+            }
+        }),
+        Err(error) => Some(failure_record::Entry {
+            request,
+            ..failure_record::Entry::new(kind, failure_record::error(error))
+        }),
+    });
+    result
+}
+
+async fn window_request(
     host: tauri::State<'_, IdentityHost>,
     fi: tauri::State<'_, FederatedIdentity>,
     community: String,
@@ -853,7 +916,10 @@ async fn send(
     let community = url.clone();
     let result = async {
         let assertion = if authenticated {
-            evidence(host, fi, &url).await?
+            let pending = failure_record::begin(failure_record::Kind::Auth);
+            let assertion = evidence(host, fi, &url).await;
+            pending.finish_result(&assertion);
+            assertion?
         } else {
             None
         };

@@ -10,6 +10,11 @@ import { MessageClock } from "./message-order";
 import { migrationSource } from "./migration";
 import { ARTIFACT_REVISION_KIND } from "./artifact-sync-filter";
 import {
+  recordFailure,
+  storageErrorClass,
+  unsentOutcome,
+} from "./failure-record";
+import {
   bytes,
   isCatalogKind,
   MAX_CONTENT_BYTES,
@@ -670,6 +675,11 @@ export function createOutbox(
     },
     (error) => {
       loadedTiming("error");
+      recordFailure({
+        kind: "outbox",
+        outcome: "storage",
+        error: storageErrorClass(error),
+      });
       storageError = `Could not load the outbox: ${String(error)}`;
     },
   );
@@ -683,6 +693,13 @@ export function createOutbox(
       clearTimeout(attempt.timer);
       attempts.delete(id);
       const item = find(id);
+      if (!closed && item)
+        recordFailure({
+          kind: "window-send",
+          outcome: "deadline",
+          active: inflight(),
+          queued: attempts.size,
+        });
       if (!closed && item) {
         if (awaitsReceipt(item.event)) onReceipt(item.event, undefined);
         saveStatus({
@@ -837,6 +854,14 @@ export function createOutbox(
       const latest = find(id);
       // A verified observation ends the attempt even if its HTTP ACK never arrives.
       total(!closed && !latest ? "ok" : "error");
+      const unsent = unsentOutcome(error);
+      if (latest && unsent)
+        recordFailure({
+          kind: "window-send",
+          outcome: unsent,
+          active: inflight(),
+          queued: attempts.size,
+        });
       if (closed) return;
       if (latest && awaitsReceipt(latest.event))
         onReceipt(latest.signed ?? latest.event, undefined);

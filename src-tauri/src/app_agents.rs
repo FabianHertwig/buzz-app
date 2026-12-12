@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use crate::failure_record;
 use crate::federated_identity::{
     agent::{Admission, AgentTokens, Stamp},
     assertion,
@@ -229,12 +230,18 @@ impl AppAgentHost {
         incarnation: Stamp,
         valid_for: Duration,
     ) -> Result<(AppAgent, Arc<Secret>, Admission), String> {
-        let (agent, key) = self.key(self.agent(pubkey, relay).await?).await?;
-        let evidence = self
-            .tokens
-            .authorize_for(&agent, &key, incarnation, valid_for)
-            .await?;
-        Ok((agent, key, evidence))
+        let pending = failure_record::begin(failure_record::Kind::Auth);
+        let signer = async {
+            let (agent, key) = self.key(self.agent(pubkey, relay).await?).await?;
+            let evidence = self
+                .tokens
+                .authorize_for(&agent, &key, incarnation, valid_for)
+                .await?;
+            Ok((agent, key, evidence))
+        }
+        .await;
+        pending.finish_result(&signer);
+        signer
     }
     /// Saves an imported identity with its key, opening the agent's next
     /// incarnation if it was deleted here before. Work that keeps the returned
@@ -1222,7 +1229,7 @@ async fn signed_read(
     url: String,
     bytes: Vec<u8>,
 ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
-    let response = attach(client()?.post(&url), evidence)
+    let request = attach(client()?.post(&url), evidence)
         .timeout(Duration::from_secs(20))
         .header("Content-Type", "application/json")
         .header(
@@ -1230,12 +1237,45 @@ async fn signed_read(
             authorization(agent.http_auth(key, &url, &bytes)?)?,
         )
         .header("x-auth-tag", &agent.auth)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|_| "Agent read failed")?;
+        .body(bytes);
+    let pending = failure_record::begin(failure_record::Kind::AgentRelay);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            pending.finish(Some(transport_failure(&error)));
+            return Err("Agent read failed".into());
+        }
+    };
     let status = response.status();
-    Ok((status, bounded(response, READ_LIMIT).await?))
+    let body = bounded(response, READ_LIMIT).await;
+    pending.finish(match &body {
+        Ok(body) => reply_failure(status, body),
+        Err(_) => Some(failure_record::Entry::new(
+            failure_record::Kind::AgentRelay,
+            failure_record::Outcome::Network,
+        )),
+    });
+    Ok((status, body?))
+}
+
+/// The record of an agent request the network failed.
+fn transport_failure(error: &reqwest::Error) -> failure_record::Entry {
+    failure_record::Entry::new(
+        failure_record::Kind::AgentRelay,
+        if error.is_timeout() {
+            failure_record::Outcome::Timeout
+        } else {
+            failure_record::Outcome::Network
+        },
+    )
+}
+
+/// The record of an agent request the community did not accept, if any.
+fn reply_failure(status: reqwest::StatusCode, body: &[u8]) -> Option<failure_record::Entry> {
+    let status = status.as_u16();
+    failure_record::reply(status, std::str::from_utf8(body).unwrap_or_default()).map(|outcome| {
+        failure_record::Entry::new(failure_record::Kind::AgentRelay, outcome).status(status)
+    })
 }
 
 /// Searches the agent's community for profiles whose `name` or `display_name`
@@ -1638,7 +1678,7 @@ async fn post(
         .ok_or("Invalid agent event")?
         .to_owned();
     let bytes = serde_json::to_vec(&signed).map_err(|_| "Could not encode agent event")?;
-    let response = attach(client()?.post(agent.events_url()), evidence)
+    let request = attach(client()?.post(agent.events_url()), evidence)
         .timeout(Duration::from_secs(20))
         .header("Content-Type", "application/json")
         .header(
@@ -1646,14 +1686,20 @@ async fn post(
             authorization(agent.http_auth(key, &agent.events_url(), &bytes)?)?,
         )
         .header("x-auth-tag", &agent.auth)
-        .body(bytes)
-        .send()
-        .await
-        .map_err(|_| {
-            format!("Agent event {event_id} unconfirmed; it may or may not have been accepted")
-        })?;
+        .body(bytes);
+    let pending = failure_record::begin(failure_record::Kind::AgentRelay);
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            pending.finish(Some(transport_failure(&error)));
+            return Err(format!(
+                "Agent event {event_id} unconfirmed; it may or may not have been accepted"
+            ));
+        }
+    };
     let status = response.status();
     let body = response.bytes().await.unwrap_or_default();
+    pending.finish(reply_failure(status, &body));
     if !status.is_success() {
         return Err(format!(
             "The community refused the agent event: {}",

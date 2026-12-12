@@ -124,6 +124,7 @@
     "allow-media-lift-subject-supported",
     "allow-clipboard-write-text",
     "allow-draft-diagnostics-save",
+    "allow-relay-failures-record",
     "allow-web-inspector",
     "allow-get-build-identity",
     "allow-media-stream-base",

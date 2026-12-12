@@ -1,4 +1,4 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, assert, expect, it, vi } from "vitest";
 import type { Context } from "@deepseek-ai/cordis";
 import type {
   ArtifactStorageService,
@@ -27,7 +27,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.useRealTimers();
 });
-function setup() {
+function setup(reader: object = {}) {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0);
   vi.stubGlobal("navigator", {
@@ -41,7 +41,7 @@ function setup() {
   let online = true;
   let scoped = true;
   const session = {
-    artifactIncremental: {},
+    artifactIncremental: reader,
     live: {
       snapshot: () => ({ status: online ? "connected" : "retrying" }),
       subscribe: (listener: () => void) => {
@@ -126,11 +126,25 @@ function setup() {
   };
 }
 it("coalesces collection repair and retires closed collections", async () => {
-  const h = setup();
+  const reader = { delta: vi.fn(), current: vi.fn() };
+  const h = setup(reader);
   const entry = h.add();
   await vi.advanceTimersByTimeAsync(0);
   expect(navigator.locks.request).toHaveBeenCalledTimes(1);
   expect(reconcileArtifactDelta).toHaveBeenCalledOnce();
+  // Each read names its collection for the failure record.
+  const call = vi.mocked(reconcileArtifactDelta).mock.calls[0];
+  assert.exists(call);
+  const [used, , , signal] = call;
+  const query = {
+    artifact: "current",
+    kinds: [45010],
+    "#type": ["test.task"],
+  } as const;
+  await used.delta(query, {}, signal);
+  await used.current(query, ["a"], signal);
+  expect(reader.delta).toHaveBeenCalledWith(query, {}, signal, "tasks");
+  expect(reader.current).toHaveBeenCalledWith(query, ["a"], signal, "tasks");
   await vi.advanceTimersByTimeAsync(60_000);
   expect(reconcileArtifactDelta).toHaveBeenCalledTimes(2);
   entry.controller.abort();

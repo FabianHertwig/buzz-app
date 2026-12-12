@@ -215,6 +215,7 @@ fn main() {
             "media_lift_subject_supported",
             "clipboard_write_text",
             "draft_diagnostics_save",
+            "relay_failures_record",
             "web_inspector",
             "get_build_identity",
             "media_stream_base",

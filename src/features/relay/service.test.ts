@@ -1,6 +1,7 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { Context } from "@deepseek-ai/cordis";
 import { provideRelay } from "./service";
+import { recordFailure } from "./failure-record";
 import { ReadError } from "./errors";
 import { matchesEvent } from "./projection";
 import { sendWithOwnerMentions } from "./owner-mentions";
@@ -20,6 +21,10 @@ vi.mock("./outbox-storage", async (original) => ({
   browserOutboxStorage: () => ({ load: () => [], save: () => {} }),
 }));
 
+vi.mock("./failure-record", async (original) => ({
+  ...(await original<typeof import("./failure-record")>()),
+  recordFailure: vi.fn(),
+}));
 const roots: Context[] = [];
 function root() {
   const ctx = new Context();
@@ -160,6 +165,30 @@ it("times out a stalled connection and releases timers on app disposal", async (
   expect(vi.getTimerCount()).toBe(2);
   await ctx.fiber.dispose();
   expect(vi.getTimerCount()).toBe(0);
+});
+it("records a timer gap that looks like a wake with its length and visibility", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("document", {
+    visibilityState: "hidden",
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+  });
+  const ctx = root();
+  provideRelay(ctx, () => new Promise(() => {}));
+  vi.mocked(recordFailure).mockClear();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(recordFailure).not.toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "wake" }),
+  );
+  // The clock moves on while no timer runs, as in sleep or a starved page.
+  vi.setSystemTime(Date.now() + 20_000);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(recordFailure).toHaveBeenCalledWith({
+    kind: "wake",
+    outcome: "hidden",
+    ms: 25_000,
+  });
+  vi.unstubAllGlobals();
 });
 it("reconnects a connection the federated session refused once it is signed in", async () => {
   const ctx = root();

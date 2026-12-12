@@ -12,6 +12,7 @@ import {
 import {
   ArtifactIncrementalError,
   ARTIFACT_INCREMENTAL_LIMITS,
+  type ArtifactIncrementalReader,
 } from "./artifact-incremental-reader";
 import { transportPartition } from "./partition";
 import { RECOVERY_DELAYS_MS } from "./recovery";
@@ -162,10 +163,16 @@ export function provideArtifactStoreSync(
       clearTimeout(timer);
       timer = undefined;
       const current = session;
-      const reader = current.artifactIncremental;
-      if (!reader) return;
+      const base = current.artifactIncremental;
+      if (!base) return;
       const entry = [...group.entries][0];
       if (!entry || entry.signal.aborted) return;
+      const name = entry.definition.name;
+      const reader: ArtifactIncrementalReader = {
+        delta: (query, position, signal) =>
+          base.delta(query, position, signal, name),
+        current: (query, ids, signal) => base.current(query, ids, signal, name),
+      };
       batch = new AbortController();
       const signal = AbortSignal.any([
         group.lifetime.signal,

@@ -1811,3 +1811,47 @@ fn on_windows_a_chosen_program_never_runs_from_buzzs_own_folder() {
         "PATH is set more than once"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_full_registry_records_how_many_processes_an_earlier_page_left() {
+    let processes = HostProcesses::default();
+    let mut events = Vec::new();
+    for _ in 0..MAX_PROCESSES {
+        let (channel, receiver) = channel();
+        events.push(receiver);
+        processes
+            .start(
+                0,
+                "a.plugin".into(),
+                "cat",
+                command("cat", &[]),
+                None,
+                channel,
+            )
+            .unwrap();
+    }
+    // The page reloads while every process still holds its output open.
+    processes.registry().page += 1;
+    let (channel, _events) = channel();
+    let refused = processes.start(
+        1,
+        "a.plugin".into(),
+        "cat",
+        command("cat", &[]),
+        None,
+        channel,
+    );
+    assert_eq!(
+        refused.err().as_deref(),
+        Some("Too many processes are running")
+    );
+    let recorded = crate::failure_record::recorded();
+    assert!(recorded.iter().any(|entry| {
+        entry.kind == crate::failure_record::Kind::HostProcess
+            && entry.outcome == crate::failure_record::Outcome::Capacity
+            && entry.active == Some(MAX_PROCESSES as u32)
+            && entry.queued == Some(MAX_PROCESSES as u32)
+    }));
+    processes.shutdown();
+}

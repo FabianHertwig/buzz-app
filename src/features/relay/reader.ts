@@ -7,6 +7,7 @@ import type { ReadFilter, RelayEvent } from "./events";
 import type { ReadTransport } from "./transport";
 import { listByteSize } from "./budget";
 import { ReadError } from "./errors";
+import { failureRequest, recordFailure, unsentOutcome } from "./failure-record";
 import type { AgentLibrary } from "../agents/library";
 import { freezeArray } from "../../shared/freeze-array.ts";
 
@@ -60,6 +61,9 @@ type Job = {
   consumers: Set<Consumer>;
   timer: ReturnType<typeof setTimeout>;
   running: boolean;
+  /** When it was queued and when it was sent, on `performance.now()`. */
+  enqueued: number;
+  started?: number;
   snapshot: boolean;
   library: boolean;
   /** Set for a name-only profile search; `filters` then hold the equivalent
@@ -147,6 +151,24 @@ export function createRelayReader(
   }
   function finish(job: Job, events?: ReadValue, error?: unknown) {
     if (jobs.get(job.key) !== job) return;
+    const unsent = error === undefined ? undefined : unsentOutcome(error);
+    if (unsent) {
+      let active = 0;
+      for (const each of jobs.values()) if (each.running) active++;
+      const now = performance.now();
+      recordFailure({
+        kind: "window-read",
+        outcome: unsent,
+        ...(job.library
+          ? {}
+          : { request: job.profiles ? "search" : failureRequest(job.filters) }),
+        priority: job.priority,
+        waitMs: (job.started ?? now) - job.enqueued,
+        runMs: job.started === undefined ? 0 : now - job.started,
+        active,
+        queued: jobs.size - active,
+      });
+    }
     job.queued(error ? "error" : "ok");
     job.fetched?.(error ? "error" : "ok");
     jobs.delete(job.key);
@@ -171,6 +193,7 @@ export function createRelayReader(
         (!background ? queued[0] : undefined);
       if (!job) return;
       job.running = true;
+      job.started = performance.now();
       job.queued();
       job.fetched = profiling.start("read.fetch", job.id);
       // Catch synchronous adapter failures as well as rejected promises.
@@ -330,10 +353,16 @@ export function createRelayReader(
     if (fresh) key = `${key}:fresh:${++sequence}`;
     let job = jobs.get(key);
     if (!job) {
-      if (jobs.size >= maxPending)
+      if (jobs.size >= maxPending) {
+        recordFailure({
+          kind: "window-read",
+          outcome: "capacity",
+          queued: jobs.size,
+        });
         return Promise.reject(
           new ReadError("unavailable", "Too many pending relay reads"),
         );
+      }
       const id = `read:${++sequence}`;
       job = {
         id,
@@ -344,6 +373,7 @@ export function createRelayReader(
         controller: new AbortController(),
         consumers: new Set(),
         running: false,
+        enqueued: performance.now(),
         snapshot,
         library,
         ...(profiles ? { profiles } : {}),

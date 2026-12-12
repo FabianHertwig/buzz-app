@@ -21,6 +21,7 @@ import { mediaUrl, type ReadTransport } from "./transport";
 import { retryFailedImages } from "../../shared/design-system/useReadyImage";
 import { createOwnerMentionStore } from "./owner-mentions";
 import { refusalOfError, type CommunityRefusal } from "./http-admission";
+import { recordFailure } from "./failure-record";
 /** The snapshot's error for a refusal heard after connecting, for logs and
  * diagnostics; what it offers follows `refusal`, never this text. */
 const REFUSAL_ERRORS: Record<CommunityRefusal, string> = {
@@ -308,6 +309,7 @@ export function provideRelay(
         );
     }
     if (!live()) return;
+    recordFailure({ kind: "connection", outcome: "refused" });
     store.dispose();
     store = createRelaySession(null, { identityNames });
     transientFailure = false;
@@ -621,7 +623,18 @@ export function provideRelay(
     let tick = Date.now();
     const wake = setInterval(() => {
       const now = Date.now();
-      if (now - tick > WAKE_GAP_MS) resume();
+      if (now - tick > WAKE_GAP_MS) {
+        recordFailure({
+          kind: "wake",
+          outcome:
+            typeof document !== "undefined" &&
+            document.visibilityState === "visible"
+              ? "visible"
+              : "hidden",
+          ms: now - tick,
+        });
+        resume();
+      }
       tick = now;
     }, WAKE_TICK_MS);
     if (typeof window !== "undefined") {

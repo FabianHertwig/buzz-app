@@ -52,6 +52,7 @@ import {
   SCHEDULED_SEND_EXTENSION,
   SCHEDULE_MAX_RELEASE_WINDOW_SECS,
 } from "./scheduled-sends-protocol.ts";
+import { type Failure, recordFailure } from "./failure-record.ts";
 
 export const LIVE_CHANNEL_CAPACITY = 1022;
 export const LIVE_BATCH_SIZE = 2048; // Relay limit for explicit channel IDs per REQ.
@@ -163,6 +164,23 @@ export function liveResumeSince(
   lag = LIVE_RESUME_LAG,
 ): number {
   return Math.max(original, cursor.liveUntil - lag);
+}
+const RECONNECT_REASONS: readonly [string, Failure["outcome"]][] = [
+  ["did not answer a wake check", "wake-check"],
+  ["stopped answering", "timeout"],
+  ["backlog exceeded", "backlog"],
+];
+/** A live reconnect as the failure record keeps it: its class, never its text. */
+export function liveReconnectRecord(
+  reason: string,
+  closeCode?: number,
+): Failure {
+  const code =
+    closeCode ?? Number(/^Live connection closed \((\d+)/.exec(reason)?.[1]);
+  if (code) return { kind: "live-reconnect", outcome: "closed", status: code };
+  const outcome =
+    RECONNECT_REASONS.find(([text]) => reason.includes(text))?.[1] ?? "other";
+  return { kind: "live-reconnect", outcome };
 }
 /** Delay before the next connection attempt. A restarting relay (1001/1012),
  * or the drop of an `established` (authenticated) connection, gets full jitter
@@ -1745,6 +1763,7 @@ export function subscribeRelayTraffic(
     ) => {
       if (!valid()) return;
       log.warn(`${peer} ${reason}`);
+      recordFailure(liveReconnectRecord(reason, closeCode));
       clearSocket();
       renewing = false;
       broken = false;
@@ -2249,6 +2268,12 @@ export function subscribeRelayTraffic(
           for (const key of controlSent) controlAdmitted.add(key);
           controlLive = controlSent;
         }
+        recordFailure({
+          kind: "live-replay",
+          outcome: route.count >= LIVE_REPLAY_LIMIT ? "capacity" : "replayed",
+          ms: Date.now() - route.since * 1000,
+          events: route.count,
+        });
         if (route.history) {
           const { page } = route;
           let rest: string[] = [];

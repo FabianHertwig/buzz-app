@@ -80,6 +80,8 @@ pub(crate) enum ProcessEvent {
 struct Entry {
     hooks: Option<ClaudeHooks>,
     plugin: String,
+    /// The page load that started it.
+    page: u64,
     /// Its process group, which is its own pid.
     #[cfg_attr(not(unix), allow(dead_code))]
     group: Option<u32>,
@@ -183,6 +185,21 @@ impl HostProcesses {
             return Err("The page reloaded".into());
         }
         if registry.entries.len() >= MAX_PROCESSES {
+            // An entry lasts until its output closes, so one from an earlier
+            // page can hold its slot after that page is gone.
+            let earlier = registry
+                .entries
+                .values()
+                .filter(|entry| entry.page != page)
+                .count();
+            crate::failure_record::record(crate::failure_record::Entry {
+                active: Some(u32::try_from(registry.entries.len()).unwrap_or(u32::MAX)),
+                queued: Some(u32::try_from(earlier).unwrap_or(u32::MAX)),
+                ..crate::failure_record::Entry::new(
+                    crate::failure_record::Kind::HostProcess,
+                    crate::failure_record::Outcome::Capacity,
+                )
+            });
             return Err("Too many processes are running".into());
         }
         // A job, unlike killing the child, also ends the helpers it starts.
@@ -212,6 +229,7 @@ impl HostProcesses {
             Entry {
                 hooks: hooks.clone(),
                 plugin,
+                page,
                 group: child.id(),
                 stdin: child
                     .stdin

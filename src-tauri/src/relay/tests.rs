@@ -4802,6 +4802,7 @@ mod federated_header {
                 (*method).into(),
                 body.map(str::to_owned),
                 None,
+                None,
             )
             .await
             .unwrap();
@@ -4846,6 +4847,7 @@ mod federated_header {
                 community.origin.to_string(),
                 path.into(),
                 "GET".into(),
+                None,
                 None,
                 None,
             )

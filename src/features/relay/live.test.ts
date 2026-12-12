@@ -14,6 +14,7 @@ import {
   liveChannels,
   LIVE_RESTART_SPREAD_MS,
   liveReconnectDelay,
+  liveReconnectRecord,
   LIVE_RESUME_LAG,
   liveReplayLag,
   liveResumeSince,
@@ -36,6 +37,7 @@ import type { ReadTransport } from "./transport";
 import type { SidebarDecoder } from "./sidebar-preferences";
 import { yieldToHost } from "./yield";
 import { createRelaySession } from "./session";
+import { recordFailure } from "./failure-record";
 import { liveRecoveryStatus } from "./live-recovery";
 import { createPresence } from "../presence/presence";
 import { matchesEvent } from "./projection";
@@ -101,7 +103,14 @@ vi.mock("nostr-tools", async (original) => {
   const actual = await original<typeof import("nostr-tools")>();
   return { ...actual, verifyEvent: vi.fn(actual.verifyEvent) };
 });
-afterEach(() => vi.useRealTimers());
+vi.mock("./failure-record", async (original) => ({
+  ...(await original<typeof import("./failure-record")>()),
+  recordFailure: vi.fn(),
+}));
+afterEach(() => {
+  vi.useRealTimers();
+  vi.mocked(recordFailure).mockClear();
+});
 it("keeps the browser authentication deadline measured from construction", async () => {
   vi.useFakeTimers();
   const h = setup([]);
@@ -1411,6 +1420,57 @@ it("replaces a socket that looks open but does not answer a wake check", async (
     h.owner.dispose();
   }
   expect(vi.getTimerCount()).toBe(0);
+});
+
+it("records each replay's window and events, and a reconnect by its reason", async () => {
+  vi.useFakeTimers();
+  const h = setup(["a"]);
+  try {
+    await h.first.auth();
+    for (const [, id] of h.first.requests())
+      await h.first.receive(["EOSE", id]);
+    const replays = vi
+      .mocked(recordFailure)
+      .mock.calls.flatMap(([failure]) =>
+        failure.kind === "live-replay" ? [failure] : [],
+      );
+    expect(replays.length).toBeGreaterThan(0);
+    for (const replay of replays) {
+      expect(replay).toMatchObject({ outcome: "replayed", events: 0 });
+      expect(replay.ms).toBeGreaterThanOrEqual(0);
+    }
+    h.first.silent = true;
+    await vi.advanceTimersByTimeAsync(20_000);
+    h.owner.check?.();
+    await vi.advanceTimersByTimeAsync(LIVE_CHECK_TIMEOUT_MS);
+    expect(recordFailure).toHaveBeenCalledWith({
+      kind: "live-reconnect",
+      outcome: "wake-check",
+    });
+  } finally {
+    h.owner.dispose();
+  }
+});
+
+it("classes a live reconnect without its text", () => {
+  const record = (reason: string, code?: number) =>
+    liveReconnectRecord(reason, code);
+  expect(record("Live connection did not answer a wake check")).toEqual({
+    kind: "live-reconnect",
+    outcome: "wake-check",
+  });
+  expect(record("Live connection stopped answering").outcome).toBe("timeout");
+  expect(record("Live event verification backlog exceeded").outcome).toBe(
+    "backlog",
+  );
+  expect(record("Live connection closed (1006)", 1006)).toEqual({
+    kind: "live-reconnect",
+    outcome: "closed",
+    status: 1006,
+  });
+  // A policy close reconnects without its code; the reason still carries it.
+  expect(record("Live connection closed (1008: expired)").status).toBe(1008);
+  expect(record("Live connection interrupted").outcome).toBe("other");
 });
 
 it("keeps a socket that answers a wake check, and skips one it just heard", async () => {

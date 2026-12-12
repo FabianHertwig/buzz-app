@@ -1,5 +1,6 @@
 import type { ReadFilter } from "./events.ts";
 import { ReadError } from "./errors.ts";
+import { recordFailure, type FailureOutcome } from "./failure-record.ts";
 
 /** Admission owns starts, not retries or delivery semantics. An admitted write is
  * still sent once; a lost response is never permission to repeat it. */
@@ -261,6 +262,8 @@ export async function readApiFailure(
 
 type Ticket = {
   priority: "foreground" | "background" | "artifact";
+  /** When it was queued, on `performance.now()`. */
+  queued: number;
   signal?: AbortSignal | undefined;
   start(): void;
   reject(error: Error): void;
@@ -286,6 +289,20 @@ export function createApiAdmission() {
   const queue: Ticket[] = [];
   const pauseError = () =>
     new ApiPaused(Math.max(0, pausedUntil - performance.now()));
+  const record = (outcome: FailureOutcome, ticket?: Ticket) =>
+    recordFailure({
+      kind: "window-lane",
+      outcome,
+      ...(ticket
+        ? {
+            priority: ticket.priority,
+            waitMs: performance.now() - ticket.queued,
+          }
+        : {}),
+      active,
+      queued: queue.length + preparing,
+      pausedMs: Math.max(0, pausedUntil - performance.now()),
+    });
   const remove = (ticket: Ticket) => {
     const index = queue.indexOf(ticket);
     if (index >= 0) queue.splice(index, 1);
@@ -340,8 +357,10 @@ export function createApiAdmission() {
       if (
         preparing >= queuedLimit ||
         (artifact && preparingArtifacts >= artifactQueuedLimit)
-      )
+      ) {
+        record("capacity");
         throw new ApiCapacity();
+      }
       preparing++;
       if (artifact) preparingArtifacts++;
       try {
@@ -363,6 +382,7 @@ export function createApiAdmission() {
         pausedUntil,
         performance.now() + Math.min(milliseconds, 86401000),
       );
+      record("paused");
       pump();
     },
     run<T>(
@@ -376,11 +396,14 @@ export function createApiAdmission() {
       if (
         queue.length >= queuedLimit ||
         (artifact && queue.length >= artifactQueuedLimit)
-      )
+      ) {
+        record("capacity");
         return Promise.reject(new ApiCapacity());
+      }
       return new Promise((resolve, reject) => {
         const ticket: Ticket = {
           priority,
+          queued: performance.now(),
           signal,
           start() {
             active++;
@@ -401,6 +424,8 @@ export function createApiAdmission() {
           reject,
           abort() {
             remove(ticket);
+            // It waited for a slot until its caller gave up.
+            record("deadline", ticket);
             reject(
               signal?.reason ?? new DOMException("Cancelled", "AbortError"),
             );

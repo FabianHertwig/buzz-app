@@ -2303,9 +2303,16 @@ it.each([
     { artifact: "current", kinds: [45010], "#type": ["task"] },
     {},
     new AbortController().signal,
+    "task-heads",
   );
   await expect(work).rejects.toBeInstanceOf(ArtifactIncrementalError);
   await expect(work).rejects.toMatchObject({ code });
+  // The host records which collection's sync the relay refused.
+  const labels = vi
+    .mocked(invoke)
+    .mock.calls.filter(([command]) => command === "relay_http")
+    .map(([, args]) => (args as { label?: string }).label);
+  expect(labels).toContain("task-heads");
 });
 
 it.each([

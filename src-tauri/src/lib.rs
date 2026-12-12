@@ -32,6 +32,7 @@ mod decisions;
 mod deep_links;
 mod dock;
 mod draft_diagnostics;
+mod failure_record;
 mod huddle_window;
 use huddle_window::{
     huddle_window_action, huddle_window_open, huddle_window_reset_incoming, huddle_window_update,
@@ -830,6 +831,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         federated_identity::socket::relay_socket_send,
         federated_identity::socket::relay_socket_close,
         draft_diagnostics::draft_diagnostics_save,
+        failure_record::relay_failures_record,
         web_inspector::web_inspector,
         build_identity::get_build_identity,
         relay_sign,
@@ -1162,6 +1164,10 @@ pub fn run() {
             quit_signal::install(app.handle());
             relay::set_user_agent(&app.package_info().version);
             relay::watch_refusals(app.handle().clone());
+            match app.path().app_data_dir() {
+                Ok(directory) => failure_record::start(directory),
+                Err(_) => eprintln!("Relay failure record unavailable"),
+            }
             app.state::<federated_identity::FederatedIdentity>()
                 .watch(app.handle().clone());
             if let Some(window) = app.get_webview_window("main") {
@@ -1369,7 +1375,16 @@ pub fn run() {
     let builder = builder
         .manage(TitleBarFillFrames::default())
         .menu(close_menu::menu)
-        .on_menu_event(close_menu::handle);
+        .on_menu_event(close_menu::handle)
+        // Replaces Tauri's own handler, which only reloads.
+        .on_web_content_process_terminate(|webview| {
+            if webview.label() == "main" {
+                failure_record::page(failure_record::Outcome::Terminated);
+            }
+            if webview.reload().is_err() {
+                eprintln!("Could not reload a webview after its web process ended");
+            }
+        });
     // Register the updater only in configured release builds; omit it locally.
     #[cfg(buzz_updater_enabled)]
     let builder = if tauri::is_dev() {
@@ -1458,6 +1473,7 @@ pub fn run() {
                 eprintln!("OAuth callback cleanup failed: {error}");
             }
             if webview.label() == "main" && matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                failure_record::page(failure_record::Outcome::Started);
                 webview.state::<HostCalls>().page_load();
                 webview.state::<pairing::Pairing>().cancel_all();
                 webview.state::<NsecBackupHost>().document_load();
