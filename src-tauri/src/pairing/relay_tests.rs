@@ -123,3 +123,50 @@ async fn stalled_connection_has_a_retryable_transport_timeout() {
     assert!(result.unwrap_err().contains("connection timed out"));
     server.abort();
 }
+
+#[tokio::test]
+async fn refused_agent_authenticates_as_itself_and_archives_itself() {
+    let (mut client, mut server) = sockets().await;
+    let relay = Url::parse("wss://relay.example").unwrap();
+    let agent = nostr::key::Keys::generate();
+    let auth: Vec<String> = vec!["auth".into(), "a".repeat(64), "".into(), "b".repeat(128)];
+    let archiving = {
+        let (agent, auth, relay) = (agent.clone(), auth.clone(), relay.clone());
+        tokio::spawn(async move { archive_self(&mut client, &relay, &agent, &auth).await })
+    };
+    let first = read_server(&mut server).await;
+    assert_eq!(first[0], "EVENT");
+    let id = first[1]["id"].clone();
+    send_server(
+        &mut server,
+        serde_json::json!(["OK", id, false, "auth-required: sign in"]),
+    )
+    .await;
+    send_server(&mut server, serde_json::json!(["AUTH", "challenge"])).await;
+    let login = read_server(&mut server).await;
+    let login: nostr::event::Event = serde_json::from_value(login[1].clone()).unwrap();
+    login.verify().unwrap();
+    assert_eq!(login.pubkey, agent.public_key());
+    assert!(login.tags.iter().any(|t| t.as_slice() == auth.as_slice()));
+    send_server(
+        &mut server,
+        serde_json::json!(["OK", login.id.to_hex(), true, ""]),
+    )
+    .await;
+    let again = read_server(&mut server).await;
+    let archive: nostr::event::Event = serde_json::from_value(again[1].clone()).unwrap();
+    archive.verify().unwrap();
+    assert_eq!(archive.id.to_hex(), id.as_str().unwrap());
+    assert_eq!(archive.pubkey, agent.public_key());
+    assert_eq!(archive.kind.as_u16(), 9035);
+    let tags: Vec<Vec<String>> = archive.tags.iter().map(|t| t.as_slice().to_vec()).collect();
+    assert_eq!(
+        tags,
+        vec![
+            vec!["-".to_string()],
+            vec!["p".into(), agent.public_key().to_hex()]
+        ]
+    );
+    send_server(&mut server, serde_json::json!(["OK", id, true, ""])).await;
+    archiving.await.unwrap().unwrap();
+}

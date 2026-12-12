@@ -35,7 +35,7 @@ export function AddRemoteAgentsDialog({
   onClose,
   native = nativePairing,
 }: {
-  agents: Pick<Agents, "addRemoteAgents" | "revokeRemoteAgents">;
+  agents: Pick<Agents, "addRemoteAgents">;
   viewer: string | undefined;
   community: string | undefined;
   onClose(): void;
@@ -68,20 +68,6 @@ export function AddRemoteAgentsDialog({
     if (state.phase !== "added" || listed.current === state.agents) return;
     listed.current = state.agents;
     list(state.agents);
-  });
-
-  // A refused batch's keys still carry the owner's grants: archive them, once.
-  const revoked = useRef<readonly string[]>(undefined);
-  useEffect(() => {
-    if (state.phase !== "refused" || revoked.current === state.revoke) return;
-    revoked.current = state.revoke;
-    agents
-      .revokeRemoteAgents(state.revoke)
-      .catch((cause) =>
-        setError(
-          `${state.message} Its agents couldn’t be revoked: ${cause instanceof Error ? cause.message : String(cause)}`,
-        ),
-      );
   });
 
   const names = rows.map((row) => row.name.trim());

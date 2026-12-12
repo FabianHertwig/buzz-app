@@ -6930,17 +6930,6 @@ export class AgentsService extends Service implements Agents {
         `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
       );
   }
-  async revokeRemoteAgents(pubkeys: readonly string[]) {
-    const binding = this.selectedBinding();
-    for (const pubkey of pubkeys)
-      await archiveAgent(
-        binding.session,
-        pubkey,
-        binding.controller.signal,
-        { issue: this.authorize },
-        true,
-      );
-  }
   /** Takes a self-hosted agent out of Buzz: archives it, deletes its record
    * and leaves its channels, then archives its config channel. Its server
    * stops it on seeing the archive. A failure keeps it listed, so Remove can

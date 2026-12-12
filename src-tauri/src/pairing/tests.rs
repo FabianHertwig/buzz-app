@@ -29,6 +29,7 @@ fn entry() -> (Exchange, Keys, buzz_pairing::QrPayload, String) {
         payload: Some(Zeroizing::new("identity-fixture".into())),
         agents: None,
         added: None,
+        keys: Vec::new(),
     };
     let offer = raw(
         &target,
@@ -153,23 +154,25 @@ fn phone_import_failure_never_claims_success() {
     assert!(exchange.receive(&rejected).is_err());
 }
 #[test]
-fn refused_batch_names_its_agents_to_revoke() {
+fn refused_batch_keeps_its_keys_to_archive_itself() {
     let (mut exchange, target, _, _) = entry();
     exchange.confirm().unwrap();
+    let agent = nostr::key::Keys::generate();
     exchange.added = Some(vec![AddedAgent {
-        pubkey: "b".repeat(64),
+        pubkey: agent.public_key().to_hex(),
         name: "Scout".into(),
         tool: "buzz.goose/goose".into(),
     }]);
+    exchange.keys = vec![(agent, vec!["auth".into()])];
     let rejected = message(
         &target,
         &exchange.session,
         PairingMessage::Complete { success: false },
     );
-    let Some(Status::Refused { revoke, .. }) = exchange.receive(&rejected).unwrap().status else {
-        panic!("a refused batch must be revoked")
-    };
-    assert_eq!(revoke, vec!["b".repeat(64)]);
+    let refused = exchange.receive(&rejected).unwrap().status;
+    assert!(matches!(refused, Some(Status::Refused { .. })));
+    // The keys stay for the agents' own archive requests.
+    assert_eq!(exchange.keys.len(), 1);
 }
 #[test]
 fn legacy_phone_still_needs_explicit_desktop_confirmation() {
@@ -180,6 +183,7 @@ fn legacy_phone_still_needs_explicit_desktop_confirmation() {
         payload: Some(Zeroizing::new("fixture".into())),
         agents: None,
         added: None,
+        keys: Vec::new(),
     };
     assert!(matches!(
         exchange.receive(&offer).unwrap().status,
@@ -351,6 +355,7 @@ fn mismatched_legacy_code_sends_user_denied_without_exporting() {
         payload: Some(Zeroizing::new("fixture".into())),
         agents: None,
         added: None,
+        keys: Vec::new(),
     };
     exchange.receive(&offer).unwrap();
     let event = exchange
@@ -635,6 +640,7 @@ async fn delayed_subscription_expires_before_sidecar_connection_cap() {
             payload: Some(Zeroizing::new("fixture".into())),
             agents: None,
             added: None,
+            keys: Vec::new(),
         };
         let (_tx, mut rx) = mpsc::channel(1);
         exchange_until_deadline(
@@ -691,6 +697,7 @@ async fn early_connection_loss_is_error_before_publication_and_uncertain_after()
             payload: Some(Zeroizing::new("fixture".into())),
             agents: None,
             added: None,
+            keys: Vec::new(),
         };
         drop(server);
         let result = exchange_until_deadline(

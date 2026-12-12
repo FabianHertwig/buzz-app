@@ -229,6 +229,96 @@ impl Authentication {
     }
 }
 
+/// Has each agent of a refused batch archive itself on the community relay,
+/// one at a time: NIP-IA's self path, so it works whatever the owner's role
+/// and whether the agent has a profile. Its key never leaves Rust.
+pub(super) async fn archive_agents(
+    origin: &Url,
+    agents: Vec<super::identity::SentAgent>,
+) -> Result<(), String> {
+    let mut relay = origin.clone();
+    relay
+        .set_scheme("wss")
+        .map_err(|_| "Unsupported community address.")?;
+    let mut failed = 0;
+    for (keys, auth) in &agents {
+        let archived = async {
+            let mut socket = connect(&relay, Duration::from_secs(10)).await?;
+            archive_self(&mut socket, &relay, keys, auth).await
+        };
+        if archived.await.is_err() {
+            failed += 1;
+        }
+    }
+    if failed > 0 {
+        return Err(format!(
+            "The server didn’t add the agents, and {failed} of them couldn’t be archived. Check your connection, then ask a relay admin to archive them."
+        ));
+    }
+    Ok(())
+}
+
+/// Authenticates as the agent (NIP-42 with its NIP-OA tag), then sends its
+/// own archive request and waits for the relay to accept it.
+pub(super) async fn archive_self(
+    socket: &mut Socket,
+    relay: &Url,
+    keys: &nostr::key::Keys,
+    auth: &[String],
+) -> Result<(), String> {
+    use nostr::event::{FinalizeEvent, Tag};
+    let archive = super::identity::self_archive(keys)?;
+    let archive_id = archive.id.to_hex();
+    let mut auth_id = None;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        send(socket, &archive).await?;
+        loop {
+            let message = next(socket).await?;
+            match message[0].as_str() {
+                Some("AUTH") if auth_id.is_none() => {
+                    let challenge = message[1].as_str().ok_or("Couldn’t authenticate.")?;
+                    let event = ClientAuthentication::new(
+                        challenge,
+                        RelayUrl::parse(relay.as_str()).map_err(|_| "Unsupported address.")?,
+                    )
+                    .into_event_builder()
+                    .tag(Tag::parse(auth).map_err(|_| "Couldn’t authenticate.")?)
+                    .finalize(keys)
+                    .map_err(|_| "Couldn’t authenticate.")?;
+                    auth_id = Some(event.id.to_hex());
+                    socket
+                        .send(Message::Text(
+                            serde_json::json!(["AUTH", event]).to_string().into(),
+                        ))
+                        .await
+                        .map_err(|_| "Couldn’t authenticate.")?;
+                }
+                Some("OK") if auth_id.as_deref() == message[1].as_str() => {
+                    if message[2].as_bool() != Some(true) {
+                        return Err("The community didn’t accept the agent.".to_string());
+                    }
+                    send(socket, &archive).await?;
+                }
+                Some("OK") if message[1].as_str() == Some(&archive_id) => {
+                    if message[2].as_bool() == Some(true) {
+                        return Ok(());
+                    }
+                    if !message[3]
+                        .as_str()
+                        .unwrap_or("")
+                        .starts_with("auth-required:")
+                    {
+                        return Err("The community didn’t archive the agent.".to_string());
+                    }
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .map_err(|_| "Archiving the agent took too long.".to_string())?
+}
+
 // Subscribe immediately, preserving offers arriving before the readiness marker.
 pub(super) async fn subscribe(
     socket: &mut Socket,

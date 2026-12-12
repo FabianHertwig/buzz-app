@@ -67,6 +67,11 @@ pub(super) const AGENT_TOOLS: [&str; 3] = [
 /// NIP-AB's remote-agent cap on the whole decrypted `payload` message.
 const MAX_AGENT_MESSAGE: usize = 8192;
 
+/// A batch's serialized payload, what the app keeps of each agent, and their keys.
+pub(super) type Prepared = (Zeroizing<String>, Vec<AddedAgent>, Vec<SentAgent>);
+/// A sent agent's key and NIP-OA tag, kept only so a refused batch can archive itself.
+pub(super) type SentAgent = (Keys, Vec<String>);
+
 pub(super) fn check_rows(rows: &[AgentRow]) -> Result<(), String> {
     if rows.is_empty() || rows.len() > 10 {
         return Err("Add between 1 and 10 agents.".into());
@@ -84,12 +89,13 @@ pub(super) fn check_rows(rows: &[AgentRow]) -> Result<(), String> {
 
 /// Creates each agent's key and has the owner's key sign its NIP-OA tag,
 /// then serializes the remote-agent payload. Called only after the owner
-/// confirmed the code; the keys live only in the returned payload.
+/// confirmed the code. The keys come back too, so a refused batch can archive
+/// itself; they never leave Rust.
 pub(super) async fn agents(
     host: &crate::identity::IdentityHost,
     viewer: String,
     rows: Vec<AgentRow>,
-) -> Result<(Zeroizing<String>, Vec<AddedAgent>), String> {
+) -> Result<Prepared, String> {
     check_rows(&rows)?;
     let mut signed = Vec::with_capacity(rows.len());
     for row in rows {
@@ -103,9 +109,7 @@ pub(super) async fn agents(
     agent_payload(signed)
 }
 
-fn agent_payload(
-    signed: Vec<(Keys, Vec<String>, AgentRow)>,
-) -> Result<(Zeroizing<String>, Vec<AddedAgent>), String> {
+fn agent_payload(signed: Vec<(Keys, Vec<String>, AgentRow)>) -> Result<Prepared, String> {
     // Borrowed throughout, so the only copies of each key are the zeroized ones.
     #[derive(serde::Serialize)]
     struct Entry<'a> {
@@ -169,16 +173,29 @@ fn agent_payload(
             "These agents’ names are too long to send together. Shorten them or add fewer.".into(),
         );
     }
-    let added = signed
+    let (keys, added) = signed
         .into_iter()
         .zip(pubkeys)
-        .map(|((_, _, row), pubkey)| AddedAgent {
-            pubkey,
-            name: row.name,
-            tool: row.tool,
+        .map(|((keys, auth, row), pubkey)| {
+            let agent = AddedAgent {
+                pubkey,
+                name: row.name,
+                tool: row.tool,
+            };
+            ((keys, auth), agent)
         })
-        .collect();
-    Ok((inner, added))
+        .unzip();
+    Ok((inner, added, keys))
+}
+
+/// An agent's own NIP-IA archive request (kind:9035), signed with its key:
+/// the relay's self path, which needs neither a profile nor the owner's role.
+pub(super) fn self_archive(keys: &Keys) -> Result<nostr::event::Event, String> {
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    EventBuilder::new(Kind::Custom(9035), "")
+        .tags([Tag::protected(), Tag::public_key(keys.public_key())])
+        .finalize(keys)
+        .map_err(|_| "Couldn’t sign the archive request.".into())
 }
 #[cfg(test)]
 mod tests {
@@ -193,7 +210,7 @@ mod tests {
                 tool: AGENT_TOOLS[i % 3].into(),
             })
             .collect();
-        let (payload, added) = agents(&host, owner.clone(), rows).await.unwrap();
+        let (payload, added, _) = agents(&host, owner.clone(), rows).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&payload).unwrap();
         assert_eq!(parsed["app"], "xyz.block.buzz.remote-agents");
         assert_eq!(parsed["version"], 1);

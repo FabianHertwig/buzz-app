@@ -1,5 +1,5 @@
 mod identity;
-use identity::{AddedAgent, AgentRow};
+use identity::{AddedAgent, AgentRow, SentAgent};
 mod relay;
 
 use buzz_pairing::{AbortReason, PairingSession, PayloadType, SessionState};
@@ -39,11 +39,10 @@ pub enum Status {
     Error {
         message: String,
     },
-    /// The server answered a sent batch with `complete { success: false }`:
-    /// the app revokes these agents' owner grants.
+    /// The server answered a sent batch with `complete { success: false }`;
+    /// its agents have archived themselves on the community.
     Refused {
         message: String,
-        revoke: Vec<String>,
     },
     Cancelled,
 }
@@ -308,7 +307,7 @@ fn start(
             &id,
             Request {
                 viewer,
-                origin,
+                origin: origin.clone(),
                 source,
             },
             rx,
@@ -319,7 +318,14 @@ fn start(
             Ok(Some(agents)) => pairing.update(&id, Status::Added { agents }),
             Ok(None) => pairing.update(&id, Status::Complete),
             Err(Failure::Expired) => pairing.expire(&id),
-            Err(Failure::Refused(status)) => pairing.fail(&id, status, false),
+            Err(Failure::Refused(status, agents)) => {
+                // Not tied to `cancel`: closing the dialog mustn't stop it partway.
+                let status = match relay::archive_agents(&origin, agents).await {
+                    Ok(()) => status,
+                    Err(message) => Status::Error { message },
+                };
+                pairing.fail(&id, status, false);
+            }
             Err(failure) => {
                 let ambiguous = matches!(failure, Failure::Transport(_));
                 let (Failure::Transport(message) | Failure::Rejected(message)) = failure else {
@@ -336,7 +342,8 @@ fn start(
 #[derive(Debug)]
 enum Failure {
     Expired,
-    Refused(Status),
+    /// With the refused batch's agents, which still have to archive themselves.
+    Refused(Status, Vec<SentAgent>),
     Transport(String),
     Rejected(String),
 }
@@ -397,6 +404,7 @@ async fn run(
                 payload,
                 agents,
                 added: None,
+                keys: Vec::new(),
             },
             socket,
             relay_url,
@@ -514,7 +522,7 @@ async fn exchange_loop(
                         Decision::Confirm => {
                             // Agent keys exist only once the owner has confirmed.
                             if let Some(rows) = exchange.agents.take() {
-                                let (payload, added) = match identity::agents(host, viewer.to_owned(), rows).await {
+                                let (payload, added, keys) = match identity::agents(host, viewer.to_owned(), rows).await {
                                     Ok(prepared) => prepared,
                                     Err(message) => {
                                         // Tell the server now, before any key is sent.
@@ -524,6 +532,7 @@ async fn exchange_loop(
                                 };
                                 exchange.payload = Some(payload);
                                 exchange.added = Some(added);
+                                exchange.keys = keys;
                             }
                             exchange.confirm().map_err(Failure::Rejected)?
                         }
@@ -567,7 +576,7 @@ async fn exchange_loop(
                 return Err(Failure::Rejected(message));
             }
             if matches!(status, Status::Refused { .. }) {
-                return Err(Failure::Refused(status));
+                return Err(Failure::Refused(status, std::mem::take(&mut exchange.keys)));
             }
             pairing.update(id, status);
         }
@@ -580,6 +589,8 @@ struct Exchange {
     /// Agents to make once the owner confirms, then the ones sent.
     agents: Option<Vec<AgentRow>>,
     added: Option<Vec<AddedAgent>>,
+    /// The sent agents' keys, kept only to sign their archives if refused.
+    keys: Vec<SentAgent>,
 }
 #[derive(Default)]
 struct Output {
@@ -626,18 +637,18 @@ impl Exchange {
 
         match self.session.handle_complete(event) {
             Ok(()) => {
+                self.keys.clear();
                 return Ok(Output {
                     events: vec![],
                     status: Some(Status::Complete),
-                })
+                });
             }
             Err(_) if self.session.state() == SessionState::Aborted => {
-                if let Some(added) = self.added.take() {
+                if self.added.take().is_some() {
                     return Ok(Output {
                         events: vec![],
                         status: Some(Status::Refused {
                             message: "The server didn’t add the agents, so none were added. Check buzz-agent-host on the server and try again.".into(),
-                            revoke: added.into_iter().map(|agent| agent.pubkey).collect(),
                         }),
                     });
                 }

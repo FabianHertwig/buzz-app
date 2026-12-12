@@ -2110,9 +2110,6 @@ export type Agents = {
   /** Lists agents a server just stored from a remote-agent pairing in the
    * selected community, each with its config channel. */
   addRemoteAgents(agents: readonly AddedAgent[]): Promise<void>;
-  /** Archives agents a server refused to store, so the owner's grants in
-   * their keys no longer count. */
-  revokeRemoteAgents(pubkeys: readonly string[]): Promise<void>;
   /** The communities the owner's agent `pubkey` is in on this device, as
    * Delete leaves them: each one's origin, whether it is connected, and
    * whether a Delete or Remove there started and hasn't finished. */

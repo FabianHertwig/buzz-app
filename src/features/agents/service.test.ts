@@ -33193,18 +33193,6 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
   }
 });
 
-it("revokes a refused batch through the owner's archive", async () => {
-  const { service, archives } = await setup();
-  await service.revokeRemoteAgents([sibling]);
-  expect(archives.request).toHaveBeenCalledWith(
-    "archive",
-    sibling,
-    expect.any(AbortSignal),
-    expect.anything(),
-    undefined,
-  );
-});
-
 it("fails adding remote agents until each has its config channel", async () => {
   fakeCoordinator({ fail: [sibling] });
   try {
