@@ -8,10 +8,11 @@ import productHelp from "../features/agent-harness/sections/product-help.md?raw"
  * without the base prompt gets as the server's instructions. */
 export const BUZZ_HELP_PROMPT = productHelp.trim();
 
-/** The turn instruction for a conversation whose messages stay at the
- * channel's top level; the tools refuse a reply into a thread there. */
+/** The turn instruction for a top-level message in a Solo chat, whose
+ * conversation stays at the channel's top level by default. A message the
+ * human posts in a thread is a thread turn and is answered there. */
 export const TOP_LEVEL_PROMPT =
-  "This is a continuous personal chat in the current channel. Continue this channel's conversation. Post progress, results and failures at the channel top level: use the current channel and omit `reply`; do not start or continue a thread here. Destinations you are explicitly asked to use elsewhere keep their own routing.";
+  'This is a continuous personal chat in the current channel. Continue this channel\'s conversation. Post progress, results and failures at the channel top level: use the current channel and omit `reply`. Start or continue a thread only when the human explicitly asks for one (for example "reply in a thread"); then pass `reply`. Destinations you are explicitly asked to use elsewhere keep their own routing.';
 
 /** The note on a turn given again after closing or reloading the app stopped
  * it partway, or it failed because its harness was signed out. */

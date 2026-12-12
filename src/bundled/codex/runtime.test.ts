@@ -658,7 +658,11 @@ function fixture(
   };
   runtime.sync([{ key: pubkey, pubkey } as Agent]);
   let id = 0;
-  const delivery = (content: string, threadRoot = root): Delivery => {
+  /** `threadRoot` null posts at the channel's top level. */
+  const delivery = (
+    content: string,
+    threadRoot: string | null = root,
+  ): Delivery => {
     const result: Delivery = {
       trigger: {
         type: "mention",
@@ -670,7 +674,7 @@ function fixture(
           created_at: 10,
           tags: [
             ["h", "channel"],
-            ["e", threadRoot, "", "reply"],
+            ...(threadRoot ? [["e", threadRoot, "", "reply"]] : []),
           ],
         } as Extract<Delivery["trigger"], { type: "mention" }>["event"],
       },
@@ -7375,10 +7379,10 @@ const inputText = (wire: Wire | undefined) =>
 const tagsOf = (f: ReturnType<typeof fixture>) =>
   f.publish.mock.calls.map(([event]) => (event as EventData).tags);
 
-it("continues an owner's Solo chat as one channel conversation posted at the top level", async () => {
+it("continues an owner's Solo chat at the top level, and answers a threaded message in its thread", async () => {
   const f = fixture();
   asSoloChat(f);
-  const first = f.delivery("@Codex first", root);
+  const first = f.delivery("@Codex first", null);
   const activity = {
     step: vi.fn(),
     acknowledged: vi.fn(),
@@ -7392,13 +7396,10 @@ it("continues an owner's Solo chat as one channel conversation posted at the top
   );
   expect(inputText(f.starts()[0])).not.toContain("reply_to");
   expect(inputText(f.starts()[0])).toContain("conversation-context");
-  // A message in another thread of the chat steers the same turn and takes
-  // over its activity, as one conversation.
+  // Another top-level message steers the same turn and takes over its
+  // activity, as one conversation.
   const next = { step: vi.fn(), acknowledged: vi.fn(), superseded: vi.fn() };
-  await f.runtime.run({
-    ...f.delivery("@Codex also", "e".repeat(64)),
-    ...next,
-  });
+  await f.runtime.run({ ...f.delivery("@Codex also", null), ...next });
   await vi.waitFor(() =>
     expect(f.sent.filter((w) => w.method === "turn/steer")).toHaveLength(1),
   );
@@ -7407,7 +7408,7 @@ it("continues an owner's Solo chat as one channel conversation posted at the top
   expect(next.acknowledged).toHaveBeenCalledWith({ steering: true });
   await f.tool("send", { audience: "everyone", text: "Progress" });
   if (first.trigger.type !== "mention") throw new Error("Expected mention");
-  // A stale reply into the chat is returned for correction, not posted.
+  // Asked for a thread, it can post in one.
   expect(
     (
       await f.tool("send", {
@@ -7416,35 +7417,31 @@ it("continues an owner's Solo chat as one channel conversation posted at the top
         reply: first.trigger.event.id,
       })
     )?.result,
-  ).toMatchObject({
-    success: false,
-    contentItems: [
-      {
-        text: "This chat stays at the top level: send again without reply.",
-      },
-    ],
-  });
+  ).not.toMatchObject({ success: false });
   await f.complete(0, "FIRST");
   await vi.waitFor(() =>
     expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
   );
-  // A later prompt in a different thread resumes the same Codex thread.
-  await f.runtime.run(f.delivery("@Codex later", "7".repeat(64)));
+  // A message the human posts in a thread is answered in that thread.
+  const thread = "7".repeat(64);
+  await f.runtime.run(f.delivery("@Codex later", thread));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
-  expect(
-    f.sent.find((w) => w.method === "thread/resume")?.params,
-  ).toMatchObject({ threadId: "thread-1" });
+  expect(inputText(f.starts()[1])).not.toContain(
+    JSON.stringify(TOP_LEVEL_PROMPT).slice(1, 40),
+  );
+  expect(inputText(f.starts()[1])).toContain(thread);
   f.exits.resolve(3);
-  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(3));
-  expect(f.publish.mock.calls[2]?.[0]).toMatchObject({
-    content: expect.stringContaining("Codex exited"),
-  });
-  // Progress, final answer and the runtime's own failure notice.
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(4));
   expect(tagsOf(f)).toEqual([
-    [["h", "channel"]],
     [["h", "channel"]],
     [
       ["h", "channel"],
+      ["e", first.trigger.event.id, "", "reply"],
+    ],
+    [["h", "channel"]],
+    [
+      ["h", "channel"],
+      ["e", thread, "", "reply"],
       ["p", owner],
     ],
   ]);
@@ -7559,7 +7556,7 @@ it("finishes a Solo turn under its policy when the chat is converted mid-turn", 
     ...delivery,
     config: { ...(delivery.config as object), scope: "channel" },
   });
-  await f.runtime.run(channelScope(f.delivery("@Codex first")));
+  await f.runtime.run(channelScope(f.delivery("@Codex first", null)));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   expect(
     f.sent.find((wire) => wire.method === "thread/start")?.params,
@@ -11018,7 +11015,7 @@ describe("a thread that keeps the base sections it started with", () => {
           }),
         ),
       );
-      const result = f.delivery("@Codex solo");
+      const result = f.delivery("@Codex solo", null);
       await f.runtime.run({
         ...result,
         agent: {
@@ -11129,7 +11126,7 @@ describe("a conversation given its own folder", () => {
         }),
       ),
     );
-    await f.runtime.run(f.delivery("@Codex solo", root));
+    await f.runtime.run(f.delivery("@Codex solo", null));
     await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
     expect(
       String(
@@ -11164,7 +11161,7 @@ describe("a conversation given its own folder", () => {
       ),
     );
     await f.runtime.run({
-      ...f.delivery("@Codex solo", root),
+      ...f.delivery("@Codex solo", null),
       prepareSession: async () => {
         await assignConversationFolder(
           f.store,
@@ -11280,7 +11277,7 @@ describe("a conversation given its own folder", () => {
   it("starts a Solo chat's one thread in the folder it was given", async () => {
     const f = await withFolder(folders(), "/repos/solo", "channel");
     f.soloChannels.add("channel");
-    await f.runtime.run(f.delivery("hello"));
+    await f.runtime.run(f.delivery("hello", null));
     await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
     expect(
       f.sent.find((wire) => wire.method === "thread/start")?.params,
@@ -11647,7 +11644,7 @@ it("stops a routed community request before Codex starts the turn", async () => 
 it("shares a community session across channels and Solo chats while retaining each reply destination", async () => {
   const f = fixture();
   const community = (text: string, channel = "channel") => {
-    const base = f.delivery(text);
+    const base = f.delivery(text, channel === "channel" ? null : root);
     const delivery: Delivery = {
       ...base,
       config: scoped(base).config,

@@ -881,10 +881,6 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         : undefined) ??
       context.channel;
     if (!channel) throw new Error("channel is required here.");
-    if (reply && context.topLevel && channel === context.channel)
-      throw new Error(
-        "This chat stays at the top level: send again without reply.",
-      );
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
     // The thread a reply joins: its reply link, which names the routed
@@ -901,8 +897,6 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       parent === context.root ? undefined : await tools.event(parent);
     const channel = (target && tag(target, "h")) ?? context.channel;
     if (!channel) throw new Error("No channel for that message.");
-    if (context.topLevel && channel === context.channel)
-      throw new Error("This chat stays at the top level: use send instead.");
     const audienceTags = [...audienceOf(args), ...requestOf(args)];
     // As relay ingest reads it: the last valid marker, in either case.
     const root = target

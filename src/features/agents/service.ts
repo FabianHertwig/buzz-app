@@ -2911,11 +2911,11 @@ export class AgentsService extends Service implements Agents {
                 ...(options.channel === undefined
                   ? {}
                   : { channel: options.channel }),
-                ...(topLevel
-                  ? { topLevel: true }
-                  : options.root === undefined
-                    ? {}
-                    : { root: options.root }),
+                ...(options.root !== undefined
+                  ? { root: options.root }
+                  : topLevel
+                    ? { topLevel: true }
+                    : {}),
               },
               message,
             );

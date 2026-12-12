@@ -303,8 +303,9 @@ export interface BuzzClient {
   bestie?: DefaultAgentControl;
 }
 
-/** Where the agent is working, so tools can default to it. `topLevel` keeps
- * this channel's messages out of threads. With no `root`, or with
+/** Where the agent is working, so tools can default to it. `topLevel`: the
+ * conversation defaults to the channel's top level (a Solo chat's), though a
+ * reply into a thread the agent names still goes there. With no `root`, or with
  * `wholeChannel`, its session is the whole channel, unless the client's
  * `threadsApart` says the channel's threads have sessions of their own. */
 export type Context = Readonly<{

@@ -181,10 +181,23 @@ it("places every turn by one rule, and gives a harness the event in that place",
     channel: "chan",
     root: earlier,
   });
-  // A Solo chat is at the top level whatever else is asked.
-  expect(placeOf(reply, "chan", true)).toEqual({
+  // A Solo chat answers at its top level, and in a thread the human or a
+  // wake is already in; a plugin's placement does not move it.
+  expect(placeOf(mention, "chan", true, { root: earlier })).toEqual({
     channel: "chan",
     topLevel: true,
+  });
+  expect(placeOf(reply, "chan", true)).toEqual({
+    channel: "chan",
+    root: earlier,
+  });
+  expect(placeOf(wake, "chan", true)).toEqual({
+    channel: "chan",
+    topLevel: true,
+  });
+  expect(placeOf({ ...wake, root: earlier }, "chan", true)).toEqual({
+    channel: "chan",
+    root: earlier,
   });
   // Wakes: where they say, or nowhere.
   expect(placeOf(wake, "chan", false)).toBeUndefined();

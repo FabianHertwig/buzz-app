@@ -52,16 +52,24 @@ type Addressed = Extract<Trigger, { type: "mention" }> | ConversationWake;
 
 /** The one rule for where a turn lives. The host applies it once and sends
  * the answer as `Delivery.place`; `turnOf` applies it for a host that sent
- * none. `flat`: the channel's own turns are at its top level (a Solo chat).
- * A mention goes where a plugin placed it, else its thread, or a thread on
- * it; a wake where it says. Undefined: a wake with nowhere to go. */
+ * none. `flat`: the channel's turns default to its top level (a Solo chat):
+ * a top-level message or a wake without a thread is answered there, and a
+ * message or wake in a thread stays in that thread. Elsewhere a mention goes
+ * where a plugin placed it, else its thread, or a thread on it; a wake where
+ * it says. Undefined: a wake with nowhere to go. */
 export function placeOf(
   trigger: Addressed,
   channel: string,
   flat: boolean,
   placement?: MentionPlacement,
 ): TurnPlace | undefined {
-  if (flat) return { channel, topLevel: true };
+  if (flat) {
+    const root =
+      trigger.type === "mention"
+        ? threadReference(trigger.event)?.rootId
+        : trigger.root;
+    return root ? { channel, root } : { channel, topLevel: true };
+  }
   if (trigger.type === "mention") {
     if (placement)
       return "topLevel" in placement
@@ -119,7 +127,7 @@ export function turnOf(
 }
 
 /** Whether a wake has a conversation to go to. One with no thread goes only to
- * a Solo chat or an explicitly channel-addressed subscription. Other plugin
+ * a Solo chat's top level or an explicitly channel-addressed subscription. Other plugin
  * wakes require a thread, so they never answer at the synthetic anchor. */
 export const wakeLands = (wake: ConversationWake, topLevel: boolean) =>
   !!wake.root || topLevel || wake.topLevel === true;

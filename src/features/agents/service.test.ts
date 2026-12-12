@@ -2820,14 +2820,15 @@ describe("a plugin's wake", () => {
           agent: bot,
           channelId: channel,
           threadRootId: root,
-          sourceRootId: channelType ? null : root,
+          // A Solo chat's wake in a thread works in it; a DM's stays flat.
+          sourceRootId: channelType === "dm" ? null : root,
           syntheticMessage: true,
           requestText: "Read the task request",
           state: "working",
           ...(channelType === "solo" ? { soloChat: true } : {}),
         });
         expect(f.activity.reader.work()[0]?.thread).toBe(
-          channelType ? undefined : true,
+          channelType === "dm" ? undefined : true,
         );
         const work = f.activity.reader.work()[0] as LocalWork;
         expect(work.evidence).toMatchObject({
@@ -2876,7 +2877,7 @@ describe("a plugin's wake", () => {
           kind: "conversation",
           scope: { viewer, communityOrigin: "https://buzz.example" },
           channelId: channel,
-          ...(channelType
+          ...(channelType === "dm"
             ? {}
             : { threadRootId: root, messageId: root, messageLink: "thread" }),
         });
@@ -2894,7 +2895,7 @@ describe("a plugin's wake", () => {
             channel,
             bot,
           )?.messageId,
-        ).toBe(channelType ? undefined : root);
+        ).toBe(channelType === "dm" ? undefined : root);
         finish({ ok: false, error: "Provider unavailable" });
         await vi.waitFor(() =>
           expect(f.activity.reader.work()[0]?.state).toBe("error"),
@@ -29587,23 +29588,18 @@ it.each([
           },
         },
       });
-      if (channelType === "solo") {
-        expect(result).toHaveProperty("result.isError", true);
-        expect(JSON.stringify(result)).toContain("top level");
-        expect(native.publish).not.toHaveBeenCalled();
-      } else {
-        expect(result).not.toHaveProperty("result.isError", true);
-        expect(native.publish).toHaveBeenCalledWith(
-          member(bot),
-          expect.objectContaining({
-            kind: 9,
-            tags: expect.arrayContaining([
-              ["h", channel],
-              ["e", root, "", "reply"],
-            ]),
-          }),
-        );
-      }
+      // A Solo chat defaults to its top level but takes an explicit reply.
+      expect(result).not.toHaveProperty("result.isError", true);
+      expect(native.publish).toHaveBeenCalledWith(
+        member(bot),
+        expect.objectContaining({
+          kind: 9,
+          tags: expect.arrayContaining([
+            ["h", channel],
+            ["e", root, "", "reply"],
+          ]),
+        }),
+      );
     } finally {
       await process.close();
     }

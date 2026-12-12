@@ -98,6 +98,7 @@ import { workflowOf } from "../../features/agents/owner-attestation";
 import { offers } from "../../features/agent-harness/acp/options";
 import { unsupportedSynced } from "../../features/agents/agent-config";
 import {
+  placeOf as turnPlace,
   wakeAnchor,
   wakeLands,
 } from "../../features/agent-harness/plugin-wake";
@@ -540,7 +541,10 @@ export class AcpRuntime {
       signal,
       agent.pubkey,
     );
-    const topLevel = solo || wake?.topLevel === true;
+    // The shared rule: a Solo chat's top level by default, and a thread the
+    // message or wake is already in.
+    const at = turnPlace(wake ?? trigger, channel, solo);
+    const topLevel = !!at && "topLevel" in at;
     if (wake && !wakeLands(wake, topLevel)) return ignored?.();
     const place = this.place(agent.key, event, channel, topLevel);
     // A live or opening session keeps the conversation it was opened for,

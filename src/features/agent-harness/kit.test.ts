@@ -161,7 +161,7 @@ describe("harnessKit.conversation", () => {
     expect(whole?.root).toBeUndefined();
   });
 
-  it("keeps a DM one conversation, and a Solo chat one at the top level", async () => {
+  it("keeps a DM one conversation, and a Solo chat at its top level unless the human threads", async () => {
     const event = reply("2", "1", "go");
     const dm = setup({ type: "dm", name: "" });
     expect(
@@ -173,10 +173,16 @@ describe("harnessKit.conversation", () => {
     const solo = setup({ type: "solo" });
     expect(
       await solo.kit.conversation(
-        solo.delivery({ type: "mention", event }),
+        solo.delivery({ type: "mention", event: message("3", "go") }),
         "thread",
       ),
     ).toMatchObject({ key: channel, topLevel: true });
+    expect(
+      await solo.kit.conversation(
+        solo.delivery({ type: "mention", event }),
+        "thread",
+      ),
+    ).toMatchObject({ key: `${channel}/${"1".repeat(64)}`, topLevel: false });
   });
 
   it("refuses a mention from anyone else, and triggers that are not its", async () => {
@@ -719,14 +725,21 @@ describe("harnessKit.reply", () => {
     expect(sections).toHaveBeenLastCalledWith(channel);
   });
 
-  it("posts at a Solo chat's top level", async () => {
+  it("posts at a Solo chat's top level, or in the thread the human wrote in", async () => {
     const { kit, delivery, published } = setup({ type: "solo" });
-    const event = reply("2", "1", "go");
-    const d = delivery({ type: "mention", event });
-    const conversation = await kit.conversation(d, "thread");
-    if (!conversation) throw new Error("not admitted");
-    await kit.reply(d.agent, conversation, "Done");
-    expect(published[0]?.tags).toEqual([["h", channel]]);
+    for (const event of [message("3", "go"), reply("2", "1", "go")]) {
+      const d = delivery({ type: "mention", event });
+      const conversation = await kit.conversation(d, "thread");
+      if (!conversation) throw new Error("not admitted");
+      await kit.reply(d.agent, conversation, "Done");
+    }
+    expect(published.map((event) => event.tags)).toEqual([
+      [["h", channel]],
+      [
+        ["h", channel],
+        ["e", "1".repeat(64), "", "reply"],
+      ],
+    ]);
   });
 });
 
