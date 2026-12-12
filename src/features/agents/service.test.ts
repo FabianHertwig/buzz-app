@@ -33156,23 +33156,28 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
   const bound = new Set<string>();
   const failed = new Map<string, unknown>();
   let busiest = 0;
-  let limited = 0;
+  const attempts = new Map<string, number>();
   coordinators.make = () => ({
     attach: vi.fn(async (agents: readonly { pubkey: string }[]) => {
       const fresh = agents.filter(({ pubkey }) => !bound.has(pubkey));
       busiest = Math.max(busiest, fresh.length);
-      for (const { pubkey } of fresh)
-        if (limited++ < 2)
+      for (const { pubkey } of fresh) {
+        // The first agent stays limited past the attaches its group's listing
+        // writes start, into the batch's own retry.
+        const tries = (attempts.get(pubkey) ?? 0) + 1;
+        attempts.set(pubkey, tries);
+        if (pubkey === pubkeys[0] && tries <= 4)
           failed.set(
             pubkey,
-            limited === 1
+            tries === 1
               ? new ReadError("unavailable", "quota", 429, 5)
-              : new Error("rate-limited: retry in 0.005s"),
+              : new Error("rate-limited: quota exceeded; retry in 1.5s"),
           );
         else {
           bound.add(pubkey);
           failed.delete(pubkey);
         }
+      }
     }),
     binding: (pubkey: string) => (bound.has(pubkey) ? {} : undefined),
     failure: (pubkey: string) => failed.get(pubkey),
@@ -33184,6 +33189,7 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
   });
   try {
     const { service } = await setup();
+    const timer = vi.spyOn(globalThis, "setTimeout");
     await service.addRemoteAgents(
       pubkeys.map((pubkey, at) => ({
         pubkey,
@@ -33192,6 +33198,8 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
       })),
     );
     expect(bound.size).toBe(10);
+    // The write's stated 1.5 s, not the 1 s first backoff.
+    expect(timer).toHaveBeenCalledWith(expect.any(Function), 1500);
     expect(busiest).toBeLessThanOrEqual(3);
   } finally {
     coordinators.make = undefined;
