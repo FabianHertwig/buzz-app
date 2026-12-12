@@ -2885,3 +2885,39 @@ describe("session recovery and the live reconnect wait", () => {
     }
   });
 });
+
+it("tells membership listeners of a grant to a channel visibility still hides", async () => {
+  const h = reconnectHarness();
+  try {
+    await h.list();
+    h.live.state({ status: "connected", routes: [] });
+    await flush();
+    const hinted: string[][] = [];
+    const heard: number[] = [];
+    h.owner.session.subscribeMembership((hints) =>
+      hinted.push(hints.map((hint) => hint.kind.toString())),
+    );
+    h.owner.session.subscribeLive(({ events }) =>
+      heard.push(...events.map((event) => event.kind)),
+    );
+    h.live.receive(
+      [
+        signed(h.relay, {
+          kind: 44100,
+          content: "",
+          created_at: 55,
+          tags: [
+            ["p", h.viewer.pubkey],
+            ["h", "new-team"],
+          ],
+        }),
+      ],
+      { phase: "live" },
+    );
+    await flush();
+    expect(hinted).toEqual([["44100"]]);
+    expect(heard).not.toContain(44100);
+  } finally {
+    h.owner.dispose();
+  }
+});

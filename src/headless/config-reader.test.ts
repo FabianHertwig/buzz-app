@@ -9,6 +9,8 @@ const AGENT = "b".repeat(64);
 const findLabeled = vi.fn(async () => []);
 /** What the session's live listener hears, as the relay would send it. */
 let hear: (events: readonly unknown[]) => void = () => {};
+/** What the session's membership listener hears. */
+let hint: () => void = () => {};
 
 /** A session with no config channels whose reads answer `events`. */
 function session(
@@ -25,6 +27,12 @@ function session(
     snapshotRead: async (filters: readonly { kinds?: number[] }[]) =>
       events.filter((event) => filters[0]?.kinds?.includes(event.kind)),
     channels: { findLabeled },
+    subscribeMembership: (listener: () => void) => {
+      hint = listener;
+      return () => {
+        hint = () => {};
+      };
+    },
     subscribeLive: (
       listener: (batch: { events: readonly unknown[] }) => void,
     ) => {
@@ -140,14 +148,9 @@ it("test_the_agent_joining_a_channel_rediscovers_its_teams", async () => {
   await vi.advanceTimersByTimeAsync(10);
   const before = findLabeled.mock.calls.length;
   expect(before).toBeGreaterThan(0);
-  const added = { kind: 44100, tags: [["p", AGENT]], content: "" };
-  // Not signed by the relay: ignored.
-  hear([{ ...added, pubkey: "d".repeat(64) }]);
-  await vi.advanceTimersByTimeAsync(SETTLE_MS);
-  expect(findLabeled.mock.calls.length).toBe(before);
-  // A burst from the relay: one discovery.
-  hear([{ ...added, pubkey: "c".repeat(64) }]);
-  hear([{ ...added, pubkey: "c".repeat(64) }]);
+  // A burst of the session's membership hints: one discovery.
+  hint();
+  hint();
   await vi.advanceTimersByTimeAsync(SETTLE_MS);
   reader.stop();
   vi.useRealTimers();

@@ -201,22 +201,17 @@ export function readConfig(input: ConfigReaderInput) {
       current?.created_at ?? 0,
     );
   };
-  // Live: the agent added to or removed from a channel, which may be a team
-  // no discovery bound yet, and the owner's listing renaming it.
+  // The agent added to or removed from a channel, which may be a team no
+  // discovery bound yet: a just-granted one is heard only as a hint.
+  const stopMembership = session.subscribeMembership(() => settle());
+  // The owner's listing renaming it.
   const stopLive = session.subscribeLive(({ events }) => {
     if (
       events.some(
         (event) =>
-          ((event.kind === 44100 || event.kind === 44101) &&
-            event.pubkey === relayAuthor &&
-            event.tags.some(
-              ([name, value]) => name === "p" && value === agent,
-            )) ||
-          (event.kind === 30177 &&
-            event.pubkey === owner &&
-            event.tags.some(
-              ([name, value]) => name === "d" && value === agent,
-            )),
+          event.kind === 30177 &&
+          event.pubkey === owner &&
+          event.tags.some(([name, value]) => name === "d" && value === agent),
       )
     )
       settle();
@@ -232,6 +227,7 @@ export function readConfig(input: ConfigReaderInput) {
       clearInterval(timer);
       clearTimeout(settling);
       stopLive();
+      stopMembership();
       stopReconnected();
       sync.dispose();
     },
