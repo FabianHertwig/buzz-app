@@ -1861,58 +1861,65 @@ function AgentPeek({
 
 /** A self-hosted agent's name and avatar, saved to its listing, which its
  * server mirrors into its profile. */
-function SelfHostedIdentity({
+export function SelfHostedIdentity({
   agents,
   agent,
 }: {
   agents: Agents;
   agent: Agent;
 }) {
-  const [name, setName] = useState(agent.name);
+  // Follows its name until edited here.
+  const [draft, setName] = useState<string>();
+  const name = draft ?? agent.name;
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [avatar, setAvatar] = useState(false);
   const avatarButton = useRef<HTMLButtonElement>(null);
   const rename = async () => {
+    if (saving || name.trim() === agent.name) return;
     setSaving(true);
     setError("");
     try {
       await agents.save(agent.key, { name });
+      setName(undefined);
     } catch (reason) {
       setError(message(reason));
     }
     setSaving(false);
   };
   return (
-    <form
-      className="flex flex-col gap-2"
-      onSubmit={(event) => {
-        event.preventDefault();
-        void rename();
-      }}
-    >
-      <div className="flex items-center gap-2">
-        <Input
-          aria-label="Name"
-          value={name}
-          onChange={(event) => setName(event.target.value)}
-        />
-        <Button
-          type="submit"
-          loading={saving}
-          disabled={saving || name.trim() === agent.name}
-        >
-          Rename
-        </Button>
-        <Button ref={avatarButton} onClick={() => setAvatar(true)}>
-          Change avatar
-        </Button>
-      </div>
-      {error && (
-        <p role="alert" className="m-0 text-body-sm text-danger">
-          {error}
-        </p>
-      )}
+    <>
+      <form
+        className="flex flex-col gap-2"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void rename();
+        }}
+      >
+        <div className="flex items-center gap-2">
+          <Input
+            aria-label="Name"
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+          />
+          <Button
+            type="submit"
+            loading={saving}
+            disabled={saving || name.trim() === agent.name}
+          >
+            Rename
+          </Button>
+          <Button ref={avatarButton} onClick={() => setAvatar(true)}>
+            Change avatar
+          </Button>
+        </div>
+        {error && (
+          <p role="alert" className="m-0 text-body-sm text-danger">
+            {error}
+          </p>
+        )}
+      </form>
+      {/* Outside the form: a submit inside its portal would bubble to it. */}
       {avatar && (
         <AgentIdentityDialog
           agent={agent}
@@ -1921,7 +1928,7 @@ function SelfHostedIdentity({
           onClose={() => setAvatar(false)}
         />
       )}
-    </form>
+    </>
   );
 }
 
