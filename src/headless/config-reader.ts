@@ -28,6 +28,8 @@ export type ConfigReaderInput = Readonly<{
   teams(found: readonly SyncedTeam[]): void;
   /** The agent's binding changed. */
   changed(): void;
+  /** The name the owner's listing gives the agent, on each read. */
+  named(name: string): void;
   /** Publishes the agent's `kind:0`, signed with its `auth` tag. */
   publishProfile(
     content: Record<string, unknown>,
@@ -177,6 +179,7 @@ export function readConfig(input: ConfigReaderInput) {
       return;
     const wanted = profileOf(listing.content);
     if (!wanted.name) return;
+    input.named(wanted.name);
     const [current] = await read(
       [{ kinds: [0], authors: [agent], limit: 1, consistency: "strong" }],
       { signal },
@@ -193,8 +196,6 @@ export function readConfig(input: ConfigReaderInput) {
       },
       current?.created_at ?? 0,
     );
-    // The host shows the agent by its new name now.
-    if (!signal.aborted) input.changed();
   };
   // Live: the agent added to or removed from a channel, which may be a team
   // no discovery bound yet, and the owner's listing renaming it.

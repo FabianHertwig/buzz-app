@@ -73,6 +73,7 @@ async function mirrored(listingBy: string) {
     store: new AgentConfigStore(new Map() as never),
     teams: () => {},
     changed: () => {},
+    named: () => {},
     publishProfile,
   });
   await new Promise((done) => setTimeout(done, 20));
@@ -90,7 +91,10 @@ it("test_listing_not_signed_by_the_owner_is_ignored", async () => {
   expect(await mirrored("d".repeat(64))).toEqual([]);
 });
 
-function reading(events: Parameters<typeof session>[0]) {
+function reading(
+  events: Parameters<typeof session>[0],
+  named: (name: string) => void = () => {},
+) {
   const publishProfile = vi.fn(
     async (_content: Record<string, unknown>, _after: number) => undefined,
   );
@@ -102,6 +106,7 @@ function reading(events: Parameters<typeof session>[0]) {
     store: new AgentConfigStore(new Map() as never),
     teams: () => {},
     changed: () => {},
+    named,
     publishProfile,
   });
   return { reader, publishProfile };
@@ -147,4 +152,31 @@ it("test_the_agent_joining_a_channel_rediscovers_its_teams", async () => {
   reader.stop();
   vi.useRealTimers();
   expect(findLabeled.mock.calls.length).toBe(2 * before);
+});
+
+it("test_the_listing_names_the_agent_even_when_its_profile_matches", async () => {
+  const named = vi.fn();
+  const { reader, publishProfile } = reading(
+    [
+      {
+        kind: 30177,
+        pubkey: OWNER,
+        content: JSON.stringify({ name: "Renamed" }),
+        created_at: 5,
+        tags: [["d", AGENT]],
+      },
+      {
+        kind: 0,
+        pubkey: AGENT,
+        content: JSON.stringify({ name: "Renamed" }),
+        created_at: 9,
+        tags: [],
+      },
+    ],
+    named,
+  );
+  await new Promise((done) => setTimeout(done, 20));
+  reader.stop();
+  expect(named).toHaveBeenCalledWith("Renamed");
+  expect(publishProfile).not.toHaveBeenCalled();
 });

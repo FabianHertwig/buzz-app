@@ -147,11 +147,17 @@ export async function run(root: string) {
           created_at: Math.max(Math.floor(Date.now() / 1000), after + 1),
           tags: [],
         });
-        name = String(content.name);
+      },
+      // The listing's name, even when the profile already has it: after a
+      // restart the stored one is the name it was paired with.
+      named: (next) => {
+        if (next === name) return;
+        name = next;
         // What the service lists, as team rosters, follows it too.
         agents = agents.map((item) =>
           item.pubkey === agent.pubkey ? { ...item, name } : item,
         );
+        void service.refresh();
       },
     });
     bindings.set(agent.pubkey, reader.binding);
