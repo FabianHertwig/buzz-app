@@ -1659,7 +1659,14 @@ it("projects durable channel recipients into Mentions without replaying channel 
   });
   expect(h.session.unread.inbox().items).toEqual(
     expect.arrayContaining([
-      expect.objectContaining({ messageId: event.id, mentioned: true }),
+      expect.objectContaining({
+        messageId: event.id,
+        mentioned: true,
+        mention: expect.objectContaining({
+          messageId: event.id,
+          mentioned: true,
+        }),
+      }),
     ]),
   );
   expect(h.session.channels.window("room").rows).toEqual([]);

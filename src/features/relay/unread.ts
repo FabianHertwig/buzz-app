@@ -2093,7 +2093,10 @@ export function createUnread({
               Object.freeze({
                 ...item,
                 mention: project(
-                  entries.filter((entry) => category(entry, dm) === "mention"),
+                  entries.filter((entry) => {
+                    const kind = category(entry, dm, true);
+                    return kind === "mention" || kind === "channel-wide";
+                  }),
                 ),
               }),
             );
