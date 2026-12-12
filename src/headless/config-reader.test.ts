@@ -184,18 +184,29 @@ it("test_the_listing_names_the_agent_even_when_its_profile_matches", async () =>
   expect(publishProfile).not.toHaveBeenCalled();
 });
 
-it("test_a_read_the_session_cancels_is_read_again_soon", async () => {
-  vi.useFakeTimers();
-  const before = findLabeled.mock.calls.length;
+it("test_ready_waits_for_the_pass_after_one_the_session_cancels", async () => {
+  findLabeled.mockClear();
   findLabeled.mockRejectedValueOnce(
     new DOMException("Relay read cancelled", "AbortError"),
   );
-  const { reader } = reading([]);
-  await vi.advanceTimersByTimeAsync(10);
+  const named = vi.fn();
+  const { reader } = reading(
+    [
+      {
+        kind: 30177,
+        pubkey: OWNER,
+        content: JSON.stringify({ name: "Listed" }),
+        created_at: 5,
+        tags: [["d", AGENT]],
+      },
+    ],
+    named,
+  );
   const first = findLabeled.mock.calls.length;
-  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  await reader.ready;
   reader.stop();
-  vi.useRealTimers();
+  // Ready came from a second, uncancelled pass.
   expect(findLabeled.mock.calls.length).toBeGreaterThan(first);
-  expect(first).toBeGreaterThan(before);
+  expect(findLabeled.mock.results.at(-1)?.type).toBe("return");
+  expect(named).toHaveBeenCalledTimes(2);
 });

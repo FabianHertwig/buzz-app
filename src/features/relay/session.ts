@@ -3508,15 +3508,6 @@ export function createRelaySession(
       if (learnedForAgents.has(channelId)) return false;
       return !live || ![...attended].some((ids) => ids.includes(channelId));
     },
-    /** Verified, access-filtered live-phase events of any kind, after reconciliation.
-     * Never finite reads or local intent, except the viewer's own messages in
-     * a Solo chat this device is starting: those arrive here before the relay
-     * has them, and their echo follows (see `hearStarting`). Replay only with
-     * `replay`: the
-     * recent history each subscription sends again before it goes live, as after
-     * a reconnect, marked `replay` on its batch. Includes the viewer's own echoes.
-     * Overlapping routes and replays can deliver one event more than once;
-     * listeners dedupe by id. */
     /** Relay-signed membership notices naming the viewer, heard before
      * visibility filtering: one for a channel just granted reaches no
      * `subscribeLive` listener. Hints, not roster authority. */
@@ -3527,6 +3518,15 @@ export function createRelaySession(
         membershipListeners.delete(listener);
       };
     },
+    /** Verified, access-filtered live-phase events of any kind, after reconciliation.
+     * Never finite reads or local intent, except the viewer's own messages in
+     * a Solo chat this device is starting: those arrive here before the relay
+     * has them, and their echo follows (see `hearStarting`). Replay only with
+     * `replay`: the
+     * recent history each subscription sends again before it goes live, as after
+     * a reconnect, marked `replay` on its batch. Includes the viewer's own echoes.
+     * Overlapping routes and replays can deliver one event more than once;
+     * listeners dedupe by id. */
     subscribeLive(listener: LiveListener, options?: { replay?: boolean }) {
       if (closed) return () => {};
       const listeners = options?.replay ? replayListeners : liveEventListeners;

@@ -17,6 +17,10 @@ import type { RelaySession } from "../features/relay/session";
 export const REDISCOVER_MS = 5 * 60_000;
 /** How long a burst of live changes waits before one discovery. */
 export const SETTLE_MS = 1000;
+/** Passes in a row the session may cancel before discovery waits for the
+ * next reconnect or rediscovery, and the wait between them. */
+const CANCELLED_PASSES = 3;
+const CANCELLED_WAIT_MS = 500;
 
 export type ConfigReaderInput = Readonly<{
   session: RelaySession;
@@ -66,19 +70,30 @@ export function readConfig(input: ConfigReaderInput) {
   };
   let running: Promise<void> | undefined;
   let again = false;
+  /** A read in this pass was cancelled by the session. */
+  let cancelled = false;
   const discover = (): Promise<void> => {
     if (running) {
       again = true;
       return running;
     }
     running = (async () => {
+      let retries = 0;
       do {
         again = false;
+        cancelled = false;
         await Promise.all([
           bindOwn(),
           bindTeams(),
           mirrorProfile().catch(warn("The agent's listing")),
         ]);
+        // The session cancels reads it starts over, as its first discovery
+        // does: read again shortly, a few times.
+        if (!cancelled || signal.aborted) retries = 0;
+        else if (retries++ < CANCELLED_PASSES) {
+          await pause(CANCELLED_WAIT_MS);
+          again = true;
+        } else console.warn("The agent's config reads keep being cancelled");
       } while (again && !signal.aborted);
     })().finally(() => {
       running = undefined;
@@ -87,12 +102,21 @@ export function readConfig(input: ConfigReaderInput) {
   };
   const warn = (what: string) => (error: unknown) => {
     if (signal.aborted) return null;
-    // The session cancels reads it starts over, as its first discovery does:
-    // read again soon rather than at the next rediscovery.
-    if (error instanceof DOMException && error.name === "AbortError") settle();
+    if (error instanceof DOMException && error.name === "AbortError")
+      cancelled = true;
     else console.warn(`${what} was not read`, error);
     return null;
   };
+  const pause = (ms: number) =>
+    new Promise<void>((done) => {
+      const timer = setTimeout(finish, ms);
+      function finish() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", finish);
+        done();
+      }
+      signal.addEventListener("abort", finish, { once: true });
+    });
   /** Each side's subject in `channel`. */
   const sides = (channel: string) =>
     (
@@ -182,7 +206,7 @@ export function readConfig(input: ConfigReaderInput) {
     )
       return;
     const wanted = profileOf(listing.content);
-    if (!wanted.name) return;
+    if (!wanted.name || signal.aborted) return;
     input.named(wanted.name);
     const [current] = await read(
       [{ kinds: [0], authors: [agent], limit: 1, consistency: "strong" }],
