@@ -139,7 +139,19 @@ export async function publishAgentRecord(
     undefined,
     () => !signal.aborted,
   );
-  await delivered(outbox, id, signal, "The agent list was not updated. Retry.");
+  try {
+    await delivered(
+      outbox,
+      id,
+      signal,
+      "The agent list was not updated. Retry.",
+    );
+  } catch (error) {
+    // A refused write is retried as a new one; an unknown one may have landed.
+    const item = outbox.snapshot().find((entry) => entry.event.id === id);
+    if (item?.delivery === "failed") await outbox.dismiss(id);
+    throw error;
+  }
   await outbox.dismiss(id);
   return { content, tags };
 }

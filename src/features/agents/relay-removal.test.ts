@@ -406,6 +406,19 @@ it("publishes the owner's record of an agent with its runtime", async () => {
   expect(instance.session.outbox?.snapshot()).toEqual([]);
 });
 
+it("leaves no refused agent record in the outbox", async () => {
+  const { fixture, instance } = setup();
+  fixture.removal.fail = new PublishRejected("rate-limited: retry in 1s");
+  await expect(
+    publishAgentRecord(
+      instance.session,
+      { pubkey: agent.pubkey, name: "Agent", runtime: "example/echo" },
+      new AbortController().signal,
+    ),
+  ).rejects.toThrow("rate-limited");
+  expect(instance.session.outbox?.snapshot()).toEqual([]);
+});
+
 it("keeps the settings and tags of the record it replaces", async () => {
   const { fixture, instance } = setup();
   const written = await publishAgentRecord(

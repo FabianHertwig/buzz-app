@@ -715,7 +715,9 @@ const REMOTE_RETRIES = 4;
 const rateLimited = (error: unknown) =>
   error instanceof ReadError
     ? error.status === 429
-    : /\b429\b|quota_exceeded|rate-limited/.test(message(error));
+    : /\b429\b|quota_exceeded|rate-limited|relay requests paused/i.test(
+        message(error),
+      );
 /** The relay's stated wait: a read's Retry-After, or a write's "retry in Ns". */
 const retryAfter = (error: unknown) => {
   if (error instanceof ReadError) return error.retryAfterMs;
