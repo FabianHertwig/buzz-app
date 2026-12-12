@@ -56,6 +56,7 @@ fn activity_api_routes_are_bounded_and_signed() {
     let allowed = |method, path: &str| request_url("https://relay.test", path, method).is_ok();
     let cursor = format!("/buzz/v1/me/activity?limit=500&before={}", "A".repeat(512));
     for path in [
+        "/buzz/v1/me/mentions?include_channel_mentions=true&limit=100",
         "/buzz/v1/me/activity?limit=500",
         "/buzz/v1/me/activity?limit=1",
         "/buzz/v1/me/activity?before=MTc5Njc0MS4x-_&limit=20",
@@ -71,6 +72,9 @@ fn activity_api_routes_are_bounded_and_signed() {
     }
     let long_cursor = format!("/buzz/v1/me/activity?before={}", "A".repeat(513));
     for path in [
+        "/buzz/v1/me/mentions?include_channel_mentions=true&unread=true",
+        "/buzz/v1/me/mentions?include_channel_mentions=true&muted=room",
+        "/buzz/v1/me/mentions?limit=100",
         "/buzz/v1/me/activity",
         "/buzz/v1/me/activity?",
         "/buzz/v1/me/activity?limit=0",

@@ -196,6 +196,7 @@ export interface ReadTransport {
   readonly readState?: ReadStateHost;
   /** The relay serves `/buzz/v1` read state (NIP-11 `buzz_v1` version 2). */
   readonly activityApi?: ActivityApiHost;
+  readonly channelMentionEvidence?: boolean;
   /** Purpose-bound NIP-ER codec; never a general NIP-44 or signing primitive. */
   readonly reminders?: ReminderHost;
   /** NIP-SL send-later capability, present only when NIP-11 advertises a
@@ -705,6 +706,7 @@ export async function connectBrokerTransport(
     readState?: boolean;
     readStateCommunity?: string;
     activityApi?: boolean;
+    channelMentionEvidence?: boolean;
     liveLag?: unknown;
     scheduledSends?: unknown;
   };
@@ -1170,6 +1172,7 @@ export async function connectBrokerTransport(
           },
         }
       : {}),
+    channelMentionEvidence: session.channelMentionEvidence === true,
     ...(session.activityApi === true
       ? {
           activityApi: {
@@ -1709,6 +1712,8 @@ export function admittedSignedWorkflowRead(
 /** The broker's single-segment routes for `/buzz/v1`: the list read keeps
  * its query; the write has none. */
 function brokerActivityPath(endpoint: string, path: string) {
+  if (path.startsWith("/me/mentions?"))
+    return `${endpoint}/mention-evidence${path.slice(12)}`;
   if (path === "/me/read-state") return `${endpoint}/read-state-intents`;
   const query = path.startsWith("/me/activity?") ? path.slice(12) : undefined;
   if (query === undefined) throw new Error("Invalid relay read state path");

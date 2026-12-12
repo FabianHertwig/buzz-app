@@ -696,6 +696,7 @@ export function createUnread({
   // Acceptance-time membership evidence exists only for newly delivered live
   // events. It is deliberately not inferred from replay or persisted history.
   let liveChannelMentions = new WeakSet<RelayEvent>();
+  let channelRecipients = new WeakSet<RelayEvent>();
   let indexed = false;
   // Rows folded from the indexed events, so read marks reuse them.
   const foldedRows = new Map<string, readonly ChannelMessage[]>();
@@ -992,6 +993,14 @@ export function createUnread({
     entry.channelWide &&
     channelMentionSupported(channelById(entry.channelId)?.channelType) &&
     !profiles?.snapshot().get(viewer)?.isAgent;
+  const activityChannelWide = (entry: Evidence) =>
+    (channelWide(entry) ||
+      (channelRecipients.has(entry.event) &&
+        channelMention(entry.event) === "people" &&
+        channelMentionSupported(channelById(entry.channelId)?.channelType))) &&
+    !profiles?.snapshot().get(viewer)?.isAgent;
+  const activityChannelAttention = (entry: Evidence) =>
+    activityChannelWide(entry) && !mutedChannels.has(entry.channelId);
   const channelWideAttention = (entry: Evidence) =>
     channelWide(entry) && !mutedChannels.has(entry.channelId);
   /** A reply that lights its thread in channel activity. Also sending a reply
@@ -1033,6 +1042,7 @@ export function createUnread({
     dm: boolean,
     seen = -1,
     threadReadThrough?: number,
+    history = false,
   ) {
     const { event } = entry;
     // Coordination between agents is never unread for people, whatever
@@ -1042,8 +1052,15 @@ export function createUnread({
     // viewer's conversations are not unread.
     if (reads.localUnread(`msg:${event.id}`)) return true;
     return (
-      relevant(entry, dm) &&
-      afterFrontier(entry, state, dm, seen, threadReadThrough)
+      (relevant(entry, dm) || (history && activityChannelWide(entry))) &&
+      afterFrontier(
+        entry,
+        state,
+        dm,
+        seen,
+        threadReadThrough,
+        history && activityChannelWide(entry),
+      )
     );
   }
   /** The read-state half of unread, before conversation relevance. With
@@ -1054,6 +1071,7 @@ export function createUnread({
     dm: boolean,
     seen = -1,
     threadReadThrough?: number,
+    addressed = false,
   ) {
     const { event, channelId } = entry;
     const earlier = entry.rootId === undefined ? undefined : threadReadThrough;
@@ -1068,9 +1086,10 @@ export function createUnread({
     // Channel catch-up writes the channel frontier, so replies and mentions
     // older than its cut are read too. An `activity:` frontier still covers
     // ordinary top-level messages only.
-    const ordinary = timeline(entry, dm)
-      ? state.frontiers[`activity:${channelId}`]
-      : undefined;
+    const ordinary =
+      !addressed && timeline(entry, dm)
+        ? state.frontiers[`activity:${channelId}`]
+        : undefined;
     const thread = rootId
       ? state.frontiers[`thread-activity:${rootId}`]
       : undefined;
@@ -1245,6 +1264,7 @@ export function createUnread({
   function category(
     entry: Evidence,
     dm: boolean,
+    history = false,
   ): MessageAttention["category"] {
     // DM events p-tag the recipient, so a mention check would classify every
     // direct message as a mention. Direct wins inside DM channels. Thread
@@ -1255,8 +1275,12 @@ export function createUnread({
       ? "direct"
       : entry.mentioned
         ? "mention"
-        : channelWide(entry)
-          ? channelWideAttention(entry)
+        : (history ? activityChannelWide(entry) : channelWide(entry))
+          ? (
+              history
+                ? activityChannelAttention(entry)
+                : channelWideAttention(entry)
+            )
             ? "channel-wide"
             : undefined
           : conversation(entry)
@@ -1846,7 +1870,7 @@ export function createUnread({
           want(entry, dm);
           return (
             entry.event.pubkey !== viewer &&
-            (!!category(entry, dm) ||
+            (!!category(entry, dm, true) ||
               (session && !entry.parentId && !entry.quiet))
           );
         });
@@ -1921,7 +1945,7 @@ export function createUnread({
                 ? newest
                 : latest.event;
             const unread = entries.filter((entry) =>
-              isUnread(entry, state, dm),
+              isUnread(entry, state, dm, -1, undefined, true),
             );
             const more = unread.filter((entry) => entry.event.id !== shown.id);
             // Senders with the most unread messages first; ties, the newest.
@@ -2024,13 +2048,16 @@ export function createUnread({
                     }),
                   }
                 : {}),
-              mentioned: entries.some((entry) => entry.mentioned),
+              mentioned: entries.some(
+                (entry) => entry.mentioned || activityChannelAttention(entry),
+              ),
               messages: freezeArray(
-                entries.map(({ event, mentioned }) =>
+                entries.map((entry) =>
                   Object.freeze({
-                    id: event.id,
-                    createdAt: event.created_at,
-                    mentioned,
+                    id: entry.event.id,
+                    createdAt: entry.event.created_at,
+                    mentioned:
+                      entry.mentioned || activityChannelAttention(entry),
                   }),
                 ),
               ),
@@ -2966,6 +2993,7 @@ export function createUnread({
       if (size > EVIDENCE_BYTES) {
         events.clear();
         liveChannelMentions = new WeakSet();
+        channelRecipients = new WeakSet();
         indexed = false;
         forget();
         known.clear();
@@ -4058,6 +4086,31 @@ export function createUnread({
     },
   });
   return {
+    retainChannelRecipients(verified: readonly RelayEvent[]) {
+      const changed = new Set<string>();
+      for (const candidate of verified) {
+        const event = events.get(candidate.id);
+        if (
+          !event ||
+          channelMention(event) !== "people" ||
+          channelRecipients.has(event)
+        )
+          continue;
+        const channel = channelOf(event);
+        if (
+          !channel ||
+          !channelMentionSupported(channelById(channel)?.channelType)
+        )
+          continue;
+        channelRecipients.add(event);
+        changed.add(channel);
+      }
+      if (changed.size) publish(changed);
+    },
+    channelRecipient(id: string) {
+      const event = events.get(id);
+      return !!event && channelRecipients.has(event);
+    },
     setMutedChannels(next: readonly string[]) {
       const changed = new Set(
         [...mutedChannels, ...next].filter(
@@ -4146,6 +4199,7 @@ export function createUnread({
       indexed = false;
       events.clear();
       liveChannelMentions = new WeakSet();
+      channelRecipients = new WeakSet();
       inboxChannels.clear();
       forget();
       known.clear();
@@ -4180,6 +4234,7 @@ export function createUnread({
       activityDirty.clear();
       events.clear();
       liveChannelMentions = new WeakSet();
+      channelRecipients = new WeakSet();
       clearInboxTimer();
       inboxSnapshot = undefined;
       inboxDirty = true;

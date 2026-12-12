@@ -1,3 +1,4 @@
+import { createChannelMentionFeed } from "./channel-mention-feed";
 import type { LocalAgentSource } from "../agents/local-activity";
 // FOUNDATION: One relay session owns reads, local intent, delivery and shared views.
 import { mergeLegacyWorkspaces } from "./workspace-migration";
@@ -1585,7 +1586,31 @@ export function createRelaySession(
     notify,
     follows: threadFollows,
   });
+  const channelMentionFeed =
+    transport?.channelMentionEvidence && transport.activityApi
+      ? createChannelMentionFeed({
+          host: transport.activityApi,
+          viewer: transport.viewer,
+          muted: (id) =>
+            sidebarPreferences.queries.snapshot().data?.muted.includes(id) ??
+            false,
+          read: (ids, signal) =>
+            finiteRead(
+              [{ kinds: [9, 40002], ids, limit: 100 }],
+              { signal },
+              (signal) =>
+                readVerified(
+                  [{ kinds: [9, 40002], ids, limit: 100 }],
+                  { signal },
+                  true,
+                ),
+            ),
+          retain: unread.retainChannelRecipients,
+        })
+      : undefined;
   const inboxFeed = createInboxFeed({
+    channelEvidence: channelMentionFeed,
+    channelRecipient: unread.channelRecipient,
     reactionReader: {
       read: (filters, settings) =>
         finiteRead(filters, settings, (signal) =>
@@ -4835,10 +4860,21 @@ export function createRelaySession(
     },
   });
   listenForControl();
+  let previousMentionMutes: string | undefined;
   const refreshMentionMute = () => {
     const preferences = sidebarPreferences.queries.snapshot();
-    if (!preferences.cached)
-      unread.setMutedChannels(preferences.data?.muted ?? []);
+    if (!preferences.cached) {
+      const muted = preferences.data?.muted ?? [];
+      unread.setMutedChannels(muted);
+      const key = [...muted].sort().join(",");
+      if (
+        channelMentionFeed &&
+        previousMentionMutes !== undefined &&
+        previousMentionMutes !== key
+      )
+        inboxFeed.muteChanged();
+      previousMentionMutes = key;
+    }
   };
   const stopMentionMute =
     sidebarPreferences.queries.subscribe(refreshMentionMute);

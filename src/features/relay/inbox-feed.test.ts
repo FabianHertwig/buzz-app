@@ -26,7 +26,10 @@ function deferred<T>() {
   });
   return { promise, resolve, reject };
 }
-function setup(attributed = false) {
+function setup(
+  attributed = false,
+  evidence?: (path: string) => Promise<Response>,
+) {
   const viewer = keypair(),
     relay = keypair(),
     alice = keypair();
@@ -43,6 +46,9 @@ function setup(attributed = false) {
   });
   const owner = createRelaySession({
     viewer: viewer.pubkey,
+    ...(evidence
+      ? { channelMentionEvidence: true, activityApi: { request: evidence } }
+      : {}),
     relayAuthor: relay.pubkey,
     ...(attributed ? { archiveAuthority: relay.pubkey } : {}),
     query,
@@ -1618,3 +1624,43 @@ it.each(["edit", "delete"] as const)(
     }
   },
 );
+
+it("projects durable channel recipients into Mentions without replaying channel unread", async () => {
+  let event: RelayEvent;
+  const h = setup(false, async () =>
+    Response.json({
+      rows: [
+        {
+          kind: "mention",
+          id: event.id,
+          channel_id: "room",
+          mention_kind: "channel",
+          audience: "people",
+        },
+      ],
+      next: null,
+    }),
+  );
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  h.live.receive([metadata(h.relay, "room", "Room", 11, [["t", "stream"]])]);
+  event = message(h.alice, "room", "everyone history", 20, [
+    ["mention-all", "people"],
+  ]);
+  const work = h.session.inboxFeed.ensure();
+  (await take(h, 9)).resolve([]);
+  const hydration = await take(h, 9);
+  expect(h.session.inboxFeed.snapshot().incomplete).toContain(event.id);
+  hydration.resolve([event]);
+  await work;
+  expect(h.session.inboxFeed.snapshot()).toMatchObject({
+    status: "ready",
+    incomplete: [],
+    moreAvailable: false,
+  });
+  expect(h.session.unread.inbox().items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ messageId: event.id, mentioned: true }),
+    ]),
+  );
+  expect(h.session.channels.window("room").rows).toEqual([]);
+});

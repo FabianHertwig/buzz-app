@@ -135,6 +135,26 @@ fn invite_list(path: &str) -> bool {
 /// (`limit` and `before`, either optional) or a `since` read. The relay owns
 /// the cursor and marker; this bounds their syntax only.
 fn activity_read(path: &str) -> bool {
+    if let Some(query) = path.strip_prefix("/buzz/v1/me/mentions?") {
+        let mut seen = Vec::new();
+        for pair in query.split('&') {
+            let Some((name, value)) = pair.split_once('=') else {
+                return false;
+            };
+            if seen.contains(&name)
+                || !(match name {
+                    "include_channel_mentions" => value == "true",
+                    "limit" | "before" => activity_param(name, value),
+                    _ => false,
+                })
+            {
+                return false;
+            }
+            seen.push(name);
+        }
+        return seen.contains(&"include_channel_mentions");
+    }
+
     let Some(query) = path.strip_prefix("/buzz/v1/me/activity?") else {
         return false;
     };

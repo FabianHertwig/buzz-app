@@ -830,7 +830,7 @@ Linux have no permission prompt, and a browser asks only from Settings.
 Type `@every`, `@all`, `@channel` (or `@channels`), or `@here` in a channel
 message, then choose **@everyone**. It stays hidden when you type only `@`.
 Use an arrow key first when choosing with the keyboard. The line above your
-draft shows how many other people are in the channel. In a thread, it reaches
+draft estimates how many other people are in the channel. In a thread, it reaches
 the whole channel, including people outside the thread. It never includes
 agents. Pasting or typing the full name without choosing the row stays plain
 text. This choice is not available in DMs, Solo chats, workflows or message edits.
@@ -840,8 +840,14 @@ When someone mentions everyone in a channel, Buzz alerts you under
 It has its own sound. Channels you've muted stay quiet. If the same message also
 mentions you by name, you get one alert, as a personal mention.
 
-For now these alerts come only on desktop, for messages that arrive while Buzz
-is open. They never wake agents.
+On a relay that supports Activity delivery, these messages also appear in
+**Activity → Mentions** after a restart. Ones you've read stay read. Muting a
+channel hides its everyone mentions; unmuting brings them back. A message that
+also mentions you personally remains visible. A thread reply opens its thread.
+If there is more history to check, choose **Load more activity**.
+
+For now notifications come only on desktop, for messages that arrive while Buzz
+is open. Fetching older Activity never replays alerts. They never wake agents.
 
 ### Huddle voice isn't working
 

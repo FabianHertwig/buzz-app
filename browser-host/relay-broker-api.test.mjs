@@ -5395,3 +5395,41 @@ test("a read state write the browser drops while queued is never sent", async ()
     await h.close();
   }
 });
+
+test("channel recipient evidence signs an opt-in read without exposing mute or read settings", async () => {
+  const page = { rows: [], next: null };
+  const h = await harness(() => Response.json(page), {
+    activityApi: true,
+    channelMentionEvidence: true,
+  });
+  try {
+    const transport = await connectBrokerTransport(h.base);
+    expect(transport.channelMentionEvidence).toBe(true);
+    const path = "/me/mentions?include_channel_mentions=true&limit=100";
+    const response = await transport.activityApi.request(
+      path,
+      undefined,
+      new AbortController().signal,
+    );
+    expect(await response.json()).toEqual(page);
+    const call = h.calls.at(-1);
+    const url = `${fixtureRelayUrl}/buzz/v1${path}`;
+    expect(call.url).toBe(url);
+    expect(call.auth.tags).toEqual(
+      expect.arrayContaining([
+        ["u", url],
+        ["method", "GET"],
+      ]),
+    );
+    for (const query of [
+      "?include_channel_mentions=true&unread=true",
+      "?include_channel_mentions=true&muted=room",
+      "?limit=100",
+      "?include_channel_mentions=true&include_channel_mentions=true",
+    ]) {
+      expect((await h.get(`mention-evidence${query}`)).status).toBe(400);
+    }
+  } finally {
+    await h.close();
+  }
+});

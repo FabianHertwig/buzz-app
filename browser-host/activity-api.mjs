@@ -102,3 +102,22 @@ export async function readActivityResponse(response) {
     reader.releaseLock();
   }
 }
+
+/** Bounded opt-in evidence request; never sends a mute list or server unread flag. */
+export function mentionEvidencePath(search) {
+  if (!search.startsWith("?")) return;
+  const seen = new Set();
+  for (const pair of search.slice(1).split("&")) {
+    const [name, value, extra] = pair.split("=");
+    if (extra !== undefined || seen.has(name)) return;
+    if (
+      name === "include_channel_mentions"
+        ? value !== "true"
+        : !["limit", "before"].includes(name) || !ACTIVITY_PARAMS[name](value)
+    )
+      return;
+    seen.add(name);
+  }
+  if (!seen.has("include_channel_mentions")) return;
+  return `/buzz/v1/me/mentions${search}`;
+}

@@ -691,3 +691,24 @@ text. Outbox retries and scheduled time changes keep the signed event's tags
 unchanged. Editing scheduled content restores its channel-wide audience as a
 removable chip; deleting it removes the marker from the replacement. Ordinary
 sent-message edits remain inert.
+
+### Durable Activity recipient evidence
+
+On relays advertising `buzz_v1.channel_mentions` version 1, Activity opts into
+`GET /buzz/v1/me/mentions?include_channel_mentions=true`. Rows contain recipient
+evidence (`mention_kind: "channel"`, `audience: "people"`), not server read or
+mute state. Signed personal `p` addressing wins for mixed messages. The client
+verifies the signed message and applies its existing encrypted read receipts and
+sidebar mute preferences; neither private setting is sent with this request.
+
+Channel-wide mentions appear in Activity → Mentions, including after restart.
+Thread replies open their thread. The badge counts unread conversations, including
+these rows, rather than messages. Muting hides channel-only rows; unmuting revisits
+the evidence feed. A bounded read retains its continuation and offers Load more
+activity instead of claiming an exhausted list. History retrieval never replays
+notifications or changes the existing live channel unread policy.
+
+The composer recipient count is an estimate from profiles and known agents. The
+relay snapshots active readable people using registered ownership and bot roles.
+Older clients and relays retain direct-only history; no encrypted saved-data
+format changes. CLI, mobile, search, and phone push do not adopt the new evidence.

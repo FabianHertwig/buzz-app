@@ -1,3 +1,4 @@
+import { channelMentionEvidenceSupported } from "./channel-mention-feed";
 import {
   artifactIncrementalCapability,
   artifactIncrementalFailure,
@@ -164,7 +165,10 @@ export async function nativeRelayRequest(
     AbortSignal.timeout(30_000),
   ]);
   bounded.throwIfAborted();
-  const activityRead = body === undefined && path.startsWith(ACTIVITY_READ);
+  const activityRead =
+    body === undefined &&
+    (path.startsWith(ACTIVITY_READ) ||
+      path.startsWith(`${ACTIVITY_API_BASE}/me/mentions?`));
   const id =
     (body !== undefined && CANCELLABLE_READS.has(path)) || activityRead
       ? crypto.randomUUID()
@@ -603,6 +607,7 @@ export async function connectNativeTransport(
   // Capabilities describe implemented host operations, not everything this key can sign.
   return {
     ...transport,
+    channelMentionEvidence: channelMentionEvidenceSupported(info),
     observeRefusal,
     ...(activityApi
       ? {
