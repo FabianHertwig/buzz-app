@@ -92,8 +92,9 @@ if that desktop app is up and running.
   **Workspaces**:
   - **Channels**: community channels where you exchange messages, with threads via
     **Reply**. Channels have permissions.
-  - **Chats**: discussions with agents. Continuous at the top level, with no
-    threads needed. Chats are channels under the hood and can be shared or later
+  - **Chats**: discussions with agents. Continuous at the top level: agents
+    answer there, and in a thread only when you **Reply** in one or ask for
+    one. Chats are channels under the hood and can be shared or later
     converted to a regular channel.
   - **Direct messages**: one-to-one or group DMs. Also a channel under the hood.
     A DM is named for its people. When agents are in it too, its sidebar row
