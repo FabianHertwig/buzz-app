@@ -135,7 +135,6 @@ export async function run(root: string) {
       owner,
       community,
       store: config.store,
-      followOwn: live.followOwn,
       teams: (teams) => {
         found.set(agent.pubkey, teams);
         teamsFound(community);
