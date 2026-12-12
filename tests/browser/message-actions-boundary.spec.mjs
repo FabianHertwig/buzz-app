@@ -267,6 +267,67 @@ async function wheelDocument(page, deltaY) {
   }
 }
 
+for (const direction of ["ltr", "rtl"]) {
+  test(`${direction} reader consumes horizontal wheels over actions only when it can scroll`, async ({
+    page,
+  }) => {
+    const errors = watchPageErrors(page);
+    await page.goto("/tests/fixtures/message-action-boundary.html");
+    const scroller = page.getByRole("main", { name: "Grouped reader" });
+    const row = page.locator('[data-message-id="example-8"]');
+    const bar = actionsFor(row);
+    await scroller.evaluate((node, direction) => {
+      node.dir = direction;
+      // Keep the message LTR and let a wider group set the reader's range.
+      const [first, second] = node.querySelectorAll("section");
+      first.dir = "ltr";
+      // Hovering the message must not scroll it back into view at either edge.
+      first.style.paddingInline = "80px";
+      second.style.width = "calc(100% + 80px)";
+    }, direction);
+    await place(page, scroller, row, page.getByTestId("group-heading-0"));
+    const step = direction === "rtl" ? -40 : 40;
+    await bar.hover();
+    const zoomPrevented = await bar.evaluate((node, deltaX) => {
+      const zoom = new WheelEvent("wheel", {
+        deltaX,
+        ctrlKey: true,
+        cancelable: true,
+      });
+      node.dispatchEvent(zoom);
+      return zoom.defaultPrevented;
+    }, step);
+    expect(zoomPrevented).toBe(false);
+
+    const scroll = async (deltaX, left, consumed) => {
+      await hoverMessage(row);
+      await bar.hover();
+      await bar.evaluate((node) => {
+        window.actionWheel = null;
+        node.addEventListener(
+          "wheel",
+          (event) => {
+            window.actionWheel = event;
+          },
+          { once: true },
+        );
+      });
+      await page.mouse.wheel(deltaX, 0);
+      await expect
+        .poll(() => page.evaluate(() => window.actionWheel?.defaultPrevented))
+        .toBe(consumed);
+      expect(await scroller.evaluate((node) => node.scrollLeft)).toBe(left);
+    };
+    await scroll(-step, 0, false);
+    await scroll(step, step, true);
+    await scroll(step, 2 * step, true);
+    await scroll(step, 2 * step, false);
+    await scroll(-step, step, true);
+    await scroll(-step, 0, true);
+    expect(errors.unexplained()).toEqual([]);
+  });
+}
+
 test("horizontal clipping wrappers preserve wheel travel over floating actions", async ({
   page,
 }) => {
