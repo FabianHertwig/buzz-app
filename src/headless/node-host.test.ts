@@ -15,6 +15,7 @@ import {
   nodeHost,
   serveMcp,
   spawn,
+  spawnEnv,
   startTool,
   toolEnv,
 } from "./node-host";
@@ -163,4 +164,34 @@ it("test_a_steered_claude_turn_or_a_refused_codex_start_closes", async () => {
   turns.sent('{"id":7,"method":"turn/start"}');
   turns.heard('{"id":7,"error":{"message":"busy"}}');
   expect(turns.open).toBe(false);
+});
+
+it("test_goose_keeps_the_operators_provider_unless_settings_name_one", () => {
+  const from = {
+    GOOSE_PROVIDER: "anthropic",
+    GOOSE_MODEL: "claude",
+    BUZZ_PRIVATE_KEY: "secret",
+  };
+  const unset = {
+    GOOSE_PROVIDER: null,
+    GOOSE_MODEL: null,
+    BUZZ_PRIVATE_KEY: null,
+  };
+  expect(spawnEnv("goose", { env: unset }, from)).toMatchObject({
+    GOOSE_PROVIDER: "anthropic",
+    GOOSE_MODEL: "claude",
+  });
+  expect(
+    spawnEnv("goose", { env: unset }, from).BUZZ_PRIVATE_KEY,
+  ).toBeUndefined();
+  expect(
+    spawnEnv("goose", { env: { GOOSE_PROVIDER: "openai" } }, from),
+  ).toMatchObject({ GOOSE_PROVIDER: "openai" });
+  expect(
+    spawnEnv(
+      "codex",
+      { env: { OPENAI_API_KEY: null } },
+      { OPENAI_API_KEY: "k" },
+    ).OPENAI_API_KEY,
+  ).toBeUndefined();
 });

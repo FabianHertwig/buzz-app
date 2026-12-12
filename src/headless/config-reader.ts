@@ -11,10 +11,21 @@ import {
 } from "../features/agents/config-channels";
 import { createConfigSync } from "../features/agents/config-sync";
 import { discoverTeams, type SyncedTeam } from "../features/agents/team-config";
+import type { OwnFilter, OwnSink } from "../features/relay/live";
 import type { RelaySession } from "../features/relay/session";
 
 /** How often discovery runs again, beside each reconnect. */
 export const REDISCOVER_MS = 5 * 60_000;
+/** How often the owner's listing is read again for a rename. */
+export const LISTING_MS = 30_000;
+/** How long a burst of roster changes waits before one discovery. */
+export const ROSTER_SETTLE_MS = 1000;
+
+/** A live-only REQ on the agent's own socket (`followOwn` in live.ts). */
+export type FollowOwn = (
+  filters: readonly OwnFilter[],
+  sink: OwnSink,
+) => () => void;
 
 export type ConfigReaderInput = Readonly<{
   session: RelaySession;
@@ -26,6 +37,8 @@ export type ConfigReaderInput = Readonly<{
   teams(found: readonly SyncedTeam[]): void;
   /** The agent's binding changed. */
   changed(): void;
+  /** Follows rosters that name the agent, so joining a new team is heard. */
+  followOwn?: FollowOwn;
   /** Publishes the agent's `kind:0`, signed with its `auth` tag. */
   publishProfile(
     content: Record<string, unknown>,
@@ -52,11 +65,14 @@ export function readConfig(input: ConfigReaderInput) {
   const channels = createConfigChannels(session, owner, feed);
   const sync = createConfigSync(store, feed, owner, community, {
     discovery: () => void discover(),
-    // A team's members changed: find them again now.
-    roster: (channel) => {
-      if (known.some((team) => team.channel === channel)) void discover();
-    },
+    // A team's members changed: find them again.
+    roster: () => settle(),
   });
+  let settling: ReturnType<typeof setTimeout> | undefined;
+  const settle = () => {
+    clearTimeout(settling);
+    settling = setTimeout(() => void discover(), ROSTER_SETTLE_MS);
+  };
   let running: Promise<void> | undefined;
   let again = false;
   const discover = (): Promise<void> => {
@@ -189,8 +205,30 @@ export function readConfig(input: ConfigReaderInput) {
       current?.created_at ?? 0,
     );
   };
-  const stopReconnected = feed.connected(() => void discover());
+  // A roster that now names the agent may be a team it just joined, one no
+  // discovery bound yet; leaving a bound team comes through `roster`.
+  let unfollow = () => {};
+  const follow = () => {
+    unfollow();
+    unfollow =
+      input.followOwn?.([{ kinds: [39002], "#p": [agent], limit: 0 }], {
+        event: (event) => {
+          if (event.pubkey === relayAuthor) settle();
+        },
+        eose: () => {},
+        closed: () => {},
+      }) ?? (() => {});
+  };
+  follow();
+  const stopReconnected = feed.connected(() => {
+    follow();
+    void discover();
+  });
   const timer = setInterval(() => void discover(), REDISCOVER_MS);
+  const listing = setInterval(
+    () => void mirrorProfile().catch(warn("The agent's listing")),
+    LISTING_MS,
+  );
   return {
     /** The first discovery, so an agent starts on its synced config. */
     ready: discover().catch(warn("The agent's config")),
@@ -198,6 +236,9 @@ export function readConfig(input: ConfigReaderInput) {
     stop() {
       abort.abort();
       clearInterval(timer);
+      clearInterval(listing);
+      clearTimeout(settling);
+      unfollow();
       stopReconnected();
       sync.dispose();
     },

@@ -47,7 +47,7 @@ const PROGRAMS: Readonly<Record<string, readonly string[]>> = {
 const INSTALLED = "installed";
 /** Variables every tool gets: locale, paths, TLS and proxies. */
 const BASELINE =
-  /^(PATH|HOME|USER|SHELL|TERM|TZ|TMPDIR|LANG|LC_\w+|XDG_\w+|SSL_CERT_(FILE|DIR)|NODE_EXTRA_CA_CERTS|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
+  /^(PATH|HOME|USER|SHELL|TERM|TZ|TMPDIR|LANG|LC_\w+|XDG_\w+|SSL_CERT_(FILE|DIR)|NODE_EXTRA_CA_CERTS|GIT_SSL_CAINFO|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
 /** Each tool's own variables, on top of the baseline. */
 const OWN: Readonly<Record<string, RegExp>> = {
   goose:
@@ -65,14 +65,56 @@ const PINNED: Readonly<Record<string, Record<string, string>>> = {
   },
 };
 
+/** The operator's own choices a manifest's unset (`null`) leaves in place:
+ * the desktop clears goose's provider and model so its settings pick them,
+ * but here they come from the operator unless the settings name one. */
+const OPERATOR: Readonly<Record<string, readonly string[]>> = {
+  goose: ["GOOSE_PROVIDER", "GOOSE_MODEL"],
+};
+
 /** What `status` reports for a tool: whether its program runs, and whether
  * the credentials it signs in with are set. */
-const SIGN_IN: Readonly<Record<string, RegExp>> = {
-  goose: /^GOOSE_PROVIDER$/,
-  codex: /^(OPENAI_API_KEY|CODEX_API_KEY)$/,
-  claude:
-    /^(ANTHROPIC_API_KEY|CLAUDE_CODE_USE_BEDROCK|CLAUDE_CODE_USE_VERTEX)$/,
-};
+function signedIn(id: string, from: NodeJS.ProcessEnv) {
+  const set = (pattern: RegExp) =>
+    Object.keys(from).some((name) => pattern.test(name) && from[name]);
+  switch (id) {
+    case "goose":
+      return (
+        (!!from.GOOSE_PROVIDER && credential(from)) ||
+        existsSync(
+          join(
+            from.GOOSE_CONFIG_DIR ?? join(homedir(), ".config", "goose"),
+            "config.yaml",
+          ),
+        )
+      );
+    case "codex":
+      return (
+        set(/^(OPENAI_API_KEY|CODEX_API_KEY)$/) ||
+        existsSync(
+          join(from.CODEX_HOME ?? join(homedir(), ".codex"), "auth.json"),
+        )
+      );
+    case "claude":
+      return (
+        set(
+          /^(ANTHROPIC_API_KEY|CLAUDE_CODE_USE_BEDROCK|CLAUDE_CODE_USE_VERTEX)$/,
+        ) ||
+        (!!from.ANTHROPIC_AUTH_TOKEN && !!from.ANTHROPIC_BASE_URL)
+      );
+    default:
+      return false;
+  }
+}
+/** A provider credential goose can sign in with: a key, token or host. */
+const credential = (from: NodeJS.ProcessEnv) =>
+  Object.keys(from).some(
+    (name) =>
+      !name.startsWith("GOOSE_") &&
+      OWN.goose?.test(name) &&
+      /_(API_KEY|TOKEN|HOST|ENDPOINT|PROFILE|ACCESS_KEY_ID)$/.test(name) &&
+      from[name],
+  );
 export function toolStatus(
   id: string,
   from: NodeJS.ProcessEnv = process.env,
@@ -80,22 +122,7 @@ export function toolStatus(
   const [command = ""] = PROGRAMS[id] ?? [];
   return new Promise((done) =>
     execFile(command, ["--version"], { env: toolEnv(id, from) }, (error) =>
-      done(
-        error
-          ? "missing"
-          : Object.keys(from).some(
-                (name) => SIGN_IN[id]?.test(name) && from[name],
-              ) ||
-              (id === "codex" &&
-                existsSync(
-                  join(
-                    from.CODEX_HOME ?? join(homedir(), ".codex"),
-                    "auth.json",
-                  ),
-                ))
-            ? "ready"
-            : "signed out",
-      ),
+      done(error ? "missing" : signedIn(id, from) ? "ready" : "signed out"),
     ),
   );
 }
@@ -208,13 +235,23 @@ function signal(child: ChildProcess, name: NodeJS.Signals) {
 export function spawn(id: string, options: HostProcessOptions = {}) {
   const program = PROGRAMS[id];
   if (!program) return Promise.reject(new Error(`No process ${id} here`));
-  const env = toolEnv(id);
+  return startTool(id, program, spawnEnv(id, options), options);
+}
+
+/** A tool's environment with its manifest's variables applied. */
+export function spawnEnv(
+  id: string,
+  options: HostProcessOptions,
+  from: NodeJS.ProcessEnv = process.env,
+) {
+  const env = toolEnv(id, from);
   for (const [name, value] of Object.entries(options.env ?? {}))
-    env[name] = value ?? undefined;
+    if (value !== null || !OPERATOR[id]?.includes(name))
+      env[name] = value ?? undefined;
   // The operator's key is the saved one here, so it is set after `env`.
   if (options.secrets?.includes("anthropic-api-key"))
-    env.ANTHROPIC_API_KEY = process.env.ANTHROPIC_API_KEY;
-  return startTool(id, program, env, options);
+    env.ANTHROPIC_API_KEY = from.ANTHROPIC_API_KEY;
+  return env;
 }
 
 /** Starts `program` as tool `id` under the unattended safeguards. */

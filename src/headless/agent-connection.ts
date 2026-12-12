@@ -1,7 +1,12 @@
 import { relayCapabilities } from "../features/relay/capabilities";
 import { communityDestination } from "../features/communities/destination";
 import type { PresenceActivity } from "../features/presence/activity";
-import { liveReplayLag } from "../features/relay/live";
+import {
+  liveReplayLag,
+  type LiveCallbacks,
+  type LiveSubscription,
+} from "../features/relay/live";
+import type { FollowOwn } from "./config-reader";
 import type { RelayData, RelaySnapshot } from "../features/relay/service";
 import type { OutboxStorage, OutgoingEvent } from "../features/relay/outbox";
 import { transportPartition } from "../features/relay/partition";
@@ -93,8 +98,15 @@ export async function connectAgent(
   );
   // The relay itself keeps the NIP-IA archive (NIP-11 `self`), which the
   // host watches for its own agent.
+  // The session owns the live subscription; the host keeps a handle to it
+  // for its own live-only REQs.
+  let live: LiveSubscription | undefined;
   const transport = {
     ...signed,
+    ...(signed.subscribe && {
+      subscribe: (callbacks: LiveCallbacks) =>
+        (live = signed.subscribe?.(callbacks) as LiveSubscription),
+    }),
     ...relayCapabilities(info),
     archiveAuthority: author,
   };
@@ -136,6 +148,8 @@ export async function connectAgent(
     scope,
     session: created.session,
     relay,
+    followOwn: ((filters, sink) =>
+      live?.followOwn?.(filters, sink) ?? (() => {})) as FollowOwn,
     /** Says the agent is offline, then closes its connection. */
     dispose: async () => {
       presence.offline();
