@@ -99,14 +99,14 @@ pub(crate) async fn relay_socket_connect(
             },
         );
     }
-    let connect = upgrade(
+    let connect = failure_record::noting(upgrade(
         fi.inner(),
         identity.inner(),
         &relay,
         id.clone(),
         stop.clone(),
-    );
-    let result = tokio::select! { _ = stop.cancelled() => Err("Native socket canceled".into()), result = connect => result };
+    ));
+    let (result, noted) = tokio::select! { _ = stop.cancelled() => (Err("Native socket canceled".into()), None), result = connect => result };
     let (mut socket, assertion, unsigned, cancel) = match result {
         Ok(Some(connection)) => connection,
         result => {
@@ -117,7 +117,7 @@ pub(crate) async fn relay_socket_connect(
                 .remove(&id);
             if let Err(error) = &result {
                 if !stop.is_cancelled() {
-                    failure_record::record(connect_failure(error));
+                    failure_record::record(connect_failure(error, noted));
                 }
             }
             return result.map(|_| SocketMode::Public);
@@ -309,14 +309,22 @@ pub(crate) fn relay_socket_close(
     }
 }
 
-/// The record of a native upgrade that failed, by its fixed error.
-fn connect_failure(error: &str) -> failure_record::Entry {
+/// The record of a native upgrade that failed, by its fixed error, or by the
+/// class the upgrade noted when that error is shared.
+fn connect_failure(
+    error: &str,
+    noted: Option<(failure_record::Outcome, Option<u16>)>,
+) -> failure_record::Entry {
     use failure_record::{Entry, Kind, Outcome};
-    match error {
-        "relay-unauthorized" => Entry::new(Kind::Connection, Outcome::Refused).status(401),
-        "relay-forbidden" => Entry::new(Kind::Connection, Outcome::Refused).status(403),
-        "relay-unavailable" => Entry::new(Kind::Connection, Outcome::Http).status(503),
-        error => Entry::new(Kind::Connection, failure_record::error(error)),
+    match (error, noted) {
+        ("relay-unauthorized", _) => Entry::new(Kind::Connection, Outcome::Refused).status(401),
+        ("relay-forbidden", _) => Entry::new(Kind::Connection, Outcome::Refused).status(403),
+        ("relay-unavailable", _) => Entry::new(Kind::Connection, Outcome::Http).status(503),
+        (_, Some((outcome, status))) => Entry {
+            status,
+            ..Entry::new(Kind::Connection, outcome)
+        },
+        (error, None) => Entry::new(Kind::Connection, failure_record::error(error)),
     }
 }
 
@@ -421,11 +429,25 @@ async fn upgrade(
                         "relay-forbidden"
                     }
                     503 => "relay-unavailable",
-                    _ => "Native socket upgrade refused",
+                    status => {
+                        failure_record::note(
+                            if status == 429 {
+                                failure_record::Outcome::RateLimited
+                            } else {
+                                failure_record::Outcome::Http
+                            },
+                            Some(status),
+                        );
+                        "Native socket upgrade refused"
+                    }
                 }
                 .into());
             }
-            Err(_) => return Err("Native socket upgrade refused".into()),
+            Err(_) => {
+                // The connection or its TLS failed before any HTTP answer.
+                failure_record::note(failure_record::Outcome::Network, None);
+                return Err("Native socket upgrade refused".into());
+            }
         },
     };
     if let Some(assertion) = &assertion {
@@ -527,6 +549,34 @@ mod tests {
             heads[0]
         );
         community.assert_carried(&heads[0]);
+    }
+
+    /// A rate-limited upgrade and a failed connection share their message,
+    /// so the record keeps the class each noted.
+    #[tokio::test]
+    async fn a_rate_limited_upgrade_is_told_from_a_failed_connection() {
+        use failure_record::{Kind, Outcome};
+        let community = community(true).await;
+        let _server = community.serve(vec![reply("429 Too Many Requests", "{}")]);
+        let (result, noted) = failure_record::noting(upgrade(
+            &community.fi,
+            &community.host,
+            &relay(&community),
+            uuid::Uuid::new_v4().to_string(),
+            CancellationToken::new(),
+        ))
+        .await;
+        let error = result.err().unwrap();
+        assert_eq!(error, "Native socket upgrade refused");
+        let entry = connect_failure(&error, noted);
+        assert_eq!(
+            (entry.kind, entry.outcome, entry.status),
+            (Kind::Connection, Outcome::RateLimited, Some(429))
+        );
+        let entry = connect_failure(&error, Some((Outcome::Network, None)));
+        assert_eq!((entry.outcome, entry.status), (Outcome::Network, None));
+        let entry = connect_failure("relay-forbidden", None);
+        assert_eq!((entry.outcome, entry.status), (Outcome::Refused, Some(403)));
     }
 
     /// Ordinary discovery leaves the socket public: no native upgrade, so no

@@ -1210,7 +1210,7 @@ async fn read(
     filters: &[Value],
 ) -> Result<Value, String> {
     let bytes = serde_json::to_vec(filters).map_err(|_| "Could not encode agent read")?;
-    let (status, body) = signed_read(agent, key, evidence, agent.query_url(), bytes).await?;
+    let (status, body) = signed_read(agent, key, evidence, agent.query_url(), bytes, false).await?;
     if !status.is_success() {
         return Err(format!(
             "The community refused the agent read: {}",
@@ -1221,13 +1221,15 @@ async fn read(
 }
 
 /// Posts a read body to one of the agent's community endpoints, signed as the
-/// agent, and returns the status and bounded body.
+/// agent, and returns the status and bounded body. `absent_ok`: the endpoint
+/// is optional, and a 404 or 405 says the community lacks it.
 async fn signed_read(
     agent: &AppAgent,
     key: &Secret,
     evidence: Option<&str>,
     url: String,
     bytes: Vec<u8>,
+    absent_ok: bool,
 ) -> Result<(reqwest::StatusCode, Vec<u8>), String> {
     let request = attach(client()?.post(&url), evidence)
         .timeout(Duration::from_secs(20))
@@ -1247,12 +1249,14 @@ async fn signed_read(
         }
     };
     let status = response.status();
-    let body = bounded(response, READ_LIMIT).await;
+    let (body, noted) = failure_record::noting(bounded(response, READ_LIMIT)).await;
     pending.finish(match &body {
+        // The caller then knows the community has no such endpoint.
+        Ok(_) if absent_ok && matches!(status.as_u16(), 404 | 405) => None,
         Ok(body) => reply_failure(status, body),
         Err(_) => Some(failure_record::Entry::new(
             failure_record::Kind::AgentRelay,
-            failure_record::Outcome::Network,
+            noted.map_or(failure_record::Outcome::Network, |(outcome, _)| outcome),
         )),
     });
     Ok((status, body?))
@@ -1262,11 +1266,7 @@ async fn signed_read(
 fn transport_failure(error: &reqwest::Error) -> failure_record::Entry {
     failure_record::Entry::new(
         failure_record::Kind::AgentRelay,
-        if error.is_timeout() {
-            failure_record::Outcome::Timeout
-        } else {
-            failure_record::Outcome::Network
-        },
+        failure_record::transport(error),
     )
 }
 
@@ -1308,8 +1308,15 @@ async fn search_profiles(
 ) -> Result<Option<Value>, String> {
     let bytes = serde_json::to_vec(&serde_json::json!({ "query": query, "limit": limit }))
         .map_err(|_| "Could not encode profile search")?;
-    let (status, body) =
-        signed_read(agent, key, evidence, agent.profile_search_url(), bytes).await?;
+    let (status, body) = signed_read(
+        agent,
+        key,
+        evidence,
+        agent.profile_search_url(),
+        bytes,
+        true,
+    )
+    .await?;
     if matches!(
         status,
         reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::METHOD_NOT_ALLOWED
@@ -1645,7 +1652,10 @@ const READ_LIMIT: usize = 8 * 1024 * 1024;
 
 async fn bounded(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Agent request failed")? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        failure_record::note_transport(&error);
+        "Agent request failed"
+    })? {
         if body.len() + chunk.len() > limit {
             return Err("Agent response is too large".into());
         }
@@ -1698,8 +1708,26 @@ async fn post(
         }
     };
     let status = response.status();
-    let body = response.bytes().await.unwrap_or_default();
-    pending.finish(reply_failure(status, &body));
+    let (body, failure) = match response.bytes().await {
+        Ok(body) => {
+            let failure = reply_failure(status, &body).or_else(|| {
+                status
+                    .is_success()
+                    .then(|| failure_record::receipt(&body, Some(&event_id)))
+                    .flatten()
+                    .map(|outcome| {
+                        failure_record::Entry::new(failure_record::Kind::AgentRelay, outcome)
+                            .status(status.as_u16())
+                    })
+            });
+            (body, failure)
+        }
+        Err(error) => (
+            Default::default(),
+            Some(transport_failure(&error).status(status.as_u16())),
+        ),
+    };
+    pending.finish(failure);
     if !status.is_success() {
         return Err(format!(
             "The community refused the agent event: {}",
@@ -3077,6 +3105,22 @@ mod managed_publish_tests {
                 } else {
                     assert!(result.is_err(), "{outcome} must be unconfirmed/refused");
                     assert!(path.exists(), "{outcome} must retain source");
+                    // A fast refusal in a success reply still leaves its row.
+                    use crate::failure_record::{Kind, Outcome};
+                    let class = match outcome {
+                        "refused" => Some(Outcome::Rejected),
+                        "wrong-id" | "bad-json" => Some(Outcome::Invalid),
+                        _ => None,
+                    };
+                    if let Some(class) = class {
+                        assert!(
+                            crate::failure_record::recorded().iter().any(|entry| {
+                                (entry.kind, entry.outcome, entry.status)
+                                    == (Kind::AgentRelay, class, Some(200))
+                            }),
+                            "{outcome} is recorded"
+                        );
+                    }
                 }
                 drop(lease);
             });

@@ -734,8 +734,26 @@ pub(crate) async fn relay_http(
     let sent = (kind == failure_record::Kind::WindowSend)
         .then(|| body.as_deref().and_then(failure_record::sent_kind))
         .flatten();
-    let result = window_request(host, fi, community, path, method, body, id).await;
+    let sent_id = (kind == failure_record::Kind::WindowSend)
+        .then(|| body.as_deref().and_then(failure_record::sent_id))
+        .flatten();
+    let optional = path.clone();
+    let (result, noted) =
+        failure_record::noting(window_request(host, fi, community, path, method, body, id)).await;
     pending.finish(match &result {
+        Ok(response) if failure_record::expected(&optional, response.status) => None,
+        Ok(response) if (200..300).contains(&response.status) => {
+            if kind == failure_record::Kind::WindowSend {
+                failure_record::receipt(response.body.as_bytes(), sent_id.as_deref()).map(
+                    |outcome| failure_record::Entry {
+                        event_kind: sent,
+                        ..failure_record::Entry::new(kind, outcome).status(response.status)
+                    },
+                )
+            } else {
+                None
+            }
+        }
         Ok(response) => failure_record::reply(response.status, &response.body).map(|outcome| {
             let code = failure_record::code(&response.body);
             let refused = query
@@ -764,10 +782,14 @@ pub(crate) async fn relay_http(
                 ..failure_record::Entry::new(kind, outcome).status(response.status)
             }
         }),
-        Err(error) => Some(failure_record::Entry {
-            request,
-            ..failure_record::Entry::new(kind, failure_record::error(error))
-        }),
+        Err(error) => {
+            let (outcome, status) = noted.unwrap_or((failure_record::error(error), None));
+            Some(failure_record::Entry {
+                request,
+                status,
+                ..failure_record::Entry::new(kind, outcome)
+            })
+        }
     });
     result
 }
@@ -1083,10 +1105,10 @@ async fn send_authorized(
     let mutation = method != "GET" && !matches!(url.path(), "/query" | "/gifs/search");
     // Never replay a write after a transport error: it may already have reached the relay.
     let operation = async {
-        let response = request
-            .send()
-            .await
-            .map_err(|_| "Relay request could not be confirmed")?;
+        let response = request.send().await.map_err(|error| {
+            failure_record::note_transport(&error);
+            "Relay request could not be confirmed"
+        })?;
         if response.status() == 401 {
             if let (Some(fi), Some(assertion)) = (
                 authorization.fi,
@@ -1165,7 +1187,10 @@ async fn read_bounded(
         return Err(oversized.into());
     }
     let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| interrupted)? {
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        failure_record::note_transport(&error);
+        interrupted
+    })? {
         if chunk.len() > limit - bytes.len() {
             return Err(oversized.into());
         }
