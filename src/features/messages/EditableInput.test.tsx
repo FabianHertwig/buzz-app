@@ -8,7 +8,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { createRef, useState } from "react";
+import { createRef, type RefObject, useState } from "react";
 import {
   afterEach,
   beforeEach,
@@ -20,6 +20,7 @@ import {
 } from "vitest";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import { Node as EditorNode } from "prosemirror-model";
+import { EditorView } from "prosemirror-view";
 import { MessageMarkdown } from "./MessageMarkdown";
 import {
   EditableInput,
@@ -5768,5 +5769,80 @@ describe("pasting while this device opts out of conversion", () => {
     paste(h.input, "https://example.com/spec");
     expect(h.input.querySelector("a")).toBeNull();
     expect(h.markdown()).toBe("read https://example.com/spec ");
+  });
+});
+
+describe("editor teardown", () => {
+  /** Records each destroyed view and whether its DOM was still in the page. */
+  function watchDestroy() {
+    const original = EditorView.prototype.destroy;
+    const attached: boolean[] = [];
+    const destroy = vi
+      .spyOn(EditorView.prototype, "destroy")
+      .mockImplementation(function (this: EditorView) {
+        attached.push(this.dom.isConnected);
+        original.call(this);
+      });
+    return { destroy, attached };
+  }
+
+  function Plain({
+    inputRef,
+  }: {
+    inputRef: RefObject<ComposerInputElement | null>;
+  }) {
+    const [draft, setDraft] = useState(mentionDraft(""));
+    return (
+      <EditableInput
+        ref={inputRef}
+        draft={draft}
+        value={draft.text}
+        disabled={false}
+        placeholder="Draft"
+        maxLength={16000}
+        decorationsFor={() => []}
+        onDraftChange={setDraft}
+        onFormatsChange={() => {}}
+      />
+    );
+  }
+
+  it("destroys an unmounted editor once, after the commit removed its DOM", async () => {
+    const ref = createRef<ComposerInputElement>();
+    const view = render(<Plain inputRef={ref} />);
+    const { destroy, attached } = watchDestroy();
+    try {
+      view.unmount();
+      expect(destroy).not.toHaveBeenCalled();
+      await Promise.resolve();
+      expect(attached).toEqual([false]);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      destroy.mockRestore();
+    }
+  });
+
+  it("keeps the view mounted again on the same node in the same commit", async () => {
+    const first = createRef<ComposerInputElement>();
+    const second = createRef<ComposerInputElement>();
+    const view = render(<Plain inputRef={first} />);
+    const node = first.current;
+    const { destroy } = watchDestroy();
+    try {
+      // A new ref runs the editor effect again on the same mount node.
+      view.rerender(<Plain inputRef={second} />);
+      expect(destroy).toHaveBeenCalledTimes(1);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(destroy).toHaveBeenCalledTimes(1);
+      expect(second.current).toBe(node);
+      expect(node).toHaveAttribute("contenteditable", "true");
+      const input = second.current;
+      if (!input) throw new Error("Editor did not mount again");
+      await userEvent.setup().type(input, "still here");
+      expect(input).toHaveTextContent("still here");
+    } finally {
+      destroy.mockRestore();
+    }
   });
 });
