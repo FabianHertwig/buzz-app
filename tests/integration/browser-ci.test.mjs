@@ -61,7 +61,7 @@ test("native protection produces upload evidence and preserves a failed test sta
   const step = parse(workflow).jobs.agent_protection.steps.find(
     (step) =>
       step.name ===
-      "Native approval-state, window-state and Writing Tools tests",
+      "Native approval-state, window-state, Writing Tools and device-bound tests",
   );
   const root = mkdtempSync(join(tmpdir(), "buzz-native-evidence-"));
   try {

@@ -88,6 +88,21 @@ const messages: readonly Contribution<MessageRenderer>[] = [
     matches: (row) => !!row.diff,
     component: DiffMessage,
   },
+  {
+    id: "card",
+    key: "gallery/card",
+    pluginId: "gallery",
+    revision: "1",
+    title: "Framed card",
+    matches: (row) => row.id.startsWith("card-") && row.content.endsWith("?"),
+    ownsSurface: true,
+    component: ({ message }) => (
+      <section className="message-gallery-card" aria-label="Card">
+        <span className="text-label">{message.content}</span>
+        <span className="text-body-sm text-tertiary">Answered</span>
+      </section>
+    ),
+  },
 ];
 const codeBlocks: readonly Contribution<CodeBlockRenderer>[] = [
   {

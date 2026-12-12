@@ -26,6 +26,8 @@ const cases = [
   "thread-scroll-reverse",
   "background-traffic",
   "background-traffic-large-sidebar",
+  "agent-traffic-50",
+  "agent-traffic-300",
   "thread-unread-open-60",
   "thread-unread-open-200",
   "pull-changes-open",
@@ -39,6 +41,7 @@ const groups = [
   "thread",
   "thread-scroll",
   "background-traffic",
+  "agent-traffic",
   "pull-changes",
 ];
 const scenarios = [...groups, ...cases];

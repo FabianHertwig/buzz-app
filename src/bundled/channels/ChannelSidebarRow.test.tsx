@@ -2,6 +2,7 @@
 import "@testing-library/jest-dom/vitest";
 import { afterEach, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   createEvent,
   fireEvent,
@@ -9,7 +10,14 @@ import {
   screen,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
+import {
+  ChannelNavigationProvider,
+  useChannelNavigation,
+  type ChannelRowButton,
+} from "../../features/channel-navigation/ChannelNavigationState";
+import type { ChannelSummary } from "../../features/relay/contracts";
+import type { RelayData } from "../../features/relay/service";
 import {
   SPRING_LOAD_DELAY_MS,
   SPRING_LOAD_GRACE_MS,
@@ -124,6 +132,76 @@ it("draws a tile as its identity alone, named and selectable, with its unread on
   expect(onSelect).toHaveBeenCalledWith("eng");
 });
 
+it("opens the pressed Channels row when it moves away under a still pointer, never twice", async () => {
+  const onSelect = vi.fn();
+  const onSelectDm = vi.fn();
+  render(
+    <>
+      <ChannelSidebarRow
+        channel={{ id: "eng", name: "engineering", channelType: "forum" }}
+        icon={<svg />}
+        onSelect={onSelect}
+        onPrepare={() => {}}
+      />
+      <ChannelSidebarRow
+        channel={{ id: "dm", name: "Alice", channelType: "dm" }}
+        icon={<svg />}
+        onSelect={onSelectDm}
+        onPrepare={() => {}}
+      />
+      <div data-testid="moved-in" />
+    </>,
+  );
+  const row = screen.getByRole("button", { name: "engineering" });
+  const movedIn = screen.getByTestId("moved-in");
+  const pointer = (type: string, target: Element, x = 10, ctrlKey = false) => {
+    const event = new MouseEvent(type, {
+      bubbles: true,
+      button: 0,
+      clientX: x,
+      clientY: 10,
+      ctrlKey,
+    });
+    Object.defineProperty(event, "isPrimary", { value: true });
+    fireEvent(target, event);
+  };
+  const settle = () => act(() => new Promise((done) => setTimeout(done)));
+
+  // Another row slid under the pointer: the release lands outside this row.
+  pointer("pointerdown", row);
+  pointer("pointerup", movedIn);
+  fireEvent.click(document.body);
+  await settle();
+  expect(onSelect).toHaveBeenCalledTimes(1);
+
+  // The browser's own click still selects once.
+  pointer("pointerdown", row);
+  pointer("pointerup", row);
+  fireEvent.click(row);
+  await settle();
+  expect(onSelect).toHaveBeenCalledTimes(2);
+
+  // A pull past the slop is a drag, not a click.
+  pointer("pointerdown", row);
+  pointer("pointermove", document.body, 30);
+  pointer("pointerup", movedIn, 30);
+  await settle();
+  expect(onSelect).toHaveBeenCalledTimes(2);
+
+  // A macOS Control-click opens the row's context menu, whose backdrop takes the release.
+  pointer("pointerdown", row, 10, true);
+  fireEvent.contextMenu(row);
+  pointer("pointerup", movedIn, 10, true);
+  await settle();
+  expect(onSelect).toHaveBeenCalledTimes(2);
+
+  // Other rows keep the browser's outcome.
+  pointer("pointerdown", screen.getByRole("button", { name: "Alice" }));
+  pointer("pointerup", movedIn);
+  await settle();
+  expect(onSelectDm).not.toHaveBeenCalled();
+});
+
 it("opens its conversation when a file drag rests on it, unless already open", () => {
   vi.useFakeTimers();
   try {
@@ -182,4 +260,96 @@ it("opens its conversation when a file drag rests on it, unless already open", (
   } finally {
     vi.useRealTimers();
   }
+});
+
+const channel = { id: "general", name: "general", channelType: "stream" };
+const connection = {
+  session: { sidebarPreferences: { setMute: async () => [] } },
+  status: "ready",
+  scope: "row-test",
+};
+const relay = {
+  snapshot: () => connection,
+  subscribe: () => () => {},
+} as unknown as RelayData;
+function RowButtonHarness({
+  eligible,
+  selected,
+  activate,
+}: {
+  /** A function is read whenever the row reads its buttons. */
+  eligible: boolean | (() => boolean);
+  selected: boolean;
+  activate: (trigger: HTMLElement | null) => void;
+}) {
+  return (
+    <ChannelNavigationProvider relay={relay}>
+      <LendRowButtons
+        channelId="general"
+        buttons={() =>
+          (typeof eligible === "function" ? eligible() : eligible)
+            ? [{ key: "panel", text: "Lead", label: "New Lead", activate }]
+            : []
+        }
+      />
+      <ChannelSidebarRow
+        channel={channel as ChannelSummary}
+        icon={<svg />}
+        selected={selected ? "general" : undefined}
+        onSelect={() => {}}
+        onPrepare={() => {}}
+      />
+    </ChannelNavigationProvider>
+  );
+}
+function LendRowButtons({
+  channelId,
+  buttons,
+}: {
+  channelId: string;
+  buttons: () => readonly ChannelRowButton[];
+}) {
+  const rowButtons = useChannelNavigation()?.rowButtons;
+  useLayoutEffect(
+    () => rowButtons?.publish({ channelId, buttons }),
+    [rowButtons, channelId, buttons],
+  );
+  return null;
+}
+
+it("lends the selected row its eligible channel menu buttons, which open their panel", async () => {
+  const activate = vi.fn();
+  const view = render(
+    <RowButtonHarness eligible selected={false} activate={activate} />,
+  );
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  view.rerender(
+    <RowButtonHarness eligible={false} selected activate={activate} />,
+  );
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  view.rerender(<RowButtonHarness eligible selected activate={activate} />);
+  const button = screen.getByRole("button", { name: "New Lead" });
+  expect(button).toHaveTextContent("Lead");
+  await userEvent.setup().click(button);
+  expect(activate).toHaveBeenCalledWith(button);
+});
+
+it("reads its row buttons' eligibility again when pointed at or focused", () => {
+  let eligible = false;
+  render(
+    <RowButtonHarness eligible={() => eligible} selected activate={() => {}} />,
+  );
+  const select = screen.getByRole("button", { name: "general" });
+  const row = select.closest("[data-channel-sidebar-row]") as HTMLElement;
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  eligible = true;
+  fireEvent.pointerEnter(row);
+  expect(screen.getByRole("button", { name: "New Lead" })).toBeInTheDocument();
+  eligible = false;
+  fireEvent.pointerLeave(row);
+  fireEvent.pointerEnter(row);
+  expect(screen.queryByRole("button", { name: "New Lead" })).toBeNull();
+  eligible = true;
+  act(() => select.focus());
+  expect(screen.getByRole("button", { name: "New Lead" })).toBeInTheDocument();
 });

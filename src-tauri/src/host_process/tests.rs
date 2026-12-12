@@ -681,7 +681,7 @@ fn artifact_program_requires_exact_executable_and_sibling_bytes() {
     std::fs::write(&executable, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(&sibling, "original").unwrap();
-    let hash = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes));
+    let hash = |bytes: &[u8]| hex::encode(Sha256::digest(bytes));
     let process: HostProcess = serde_json::from_value(serde_json::json!({
         "id": "agent", "program": "agent", "artifact": {
             "path": executable.to_str().unwrap(),
@@ -745,7 +745,7 @@ async fn protected_launches_keep_the_startup_agents_root_when_release_storage_ap
     let declaration: HostProcess = serde_json::from_value(serde_json::json!({
         "id": "worker", "program": "worker", "artifact": {
             "path": "/usr/bin/true",
-            "sha256": format!("{:x}", Sha256::digest(std::fs::read("/usr/bin/true").unwrap()))
+            "sha256": hex::encode(Sha256::digest(std::fs::read("/usr/bin/true").unwrap()))
         }
     }))
     .unwrap();
@@ -835,7 +835,7 @@ fn snapshot_mcp_and_containment_keep_the_verified_target_and_argument_order() {
     use sha2::{Digest, Sha256};
     let artifact = buzzodz_plugins::ProcessArtifact {
         path: source.to_str().unwrap().into(),
-        sha256: format!("{:x}", Sha256::digest(&bytes)),
+        sha256: hex::encode(Sha256::digest(&bytes)),
         siblings: vec![],
     };
     let store = root.join("artifacts");

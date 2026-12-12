@@ -271,6 +271,14 @@
 /* The menu reuses Shared’s slot. A working pill stays visible beside it.
    Touch keeps status and the menu in the flow above. */
 @media (hover: hover) and (pointer: fine) {
+  .organizedRow:not(
+      [data-context-menu-present],
+      :has(:focus-visible),
+      :has([aria-expanded="true"][aria-haspopup="menu"])
+    )
+    > [data-solo-row-action] {
+    transition: opacity var(--sidebar-action-hover-timing, 0s);
+  }
   .organizedRow :is([data-solo-row-action], [data-solo-shared]) {
     position: absolute;
     top: 50%;
@@ -278,11 +286,23 @@
     inset-inline-end: var(--session-trailing-end);
     margin: 0;
   }
+  .organizedRow [data-solo-shared] {
+    transition: visibility var(--sidebar-action-hover-duration, 0s) step-end;
+  }
+  .sidebarContents
+    :where(.organizedRow:has(> [data-solo-row-action]))
+    > div
+    > [data-variant="row"] {
+    transition:
+      var(--navigation-item-transition),
+      padding-inline-end var(--sidebar-action-hover-duration, 0s) step-end;
+  }
   /* Separate from the reveal rule below: working changes often, and WebKit
      restyles the whole document for a :has() inside :is(). */
   .organizedRow:has([data-solo-working-indicator]:not(:empty))
   [data-solo-shared] {
     visibility: hidden;
+    transition: none;
   }
   .organizedRow:is(
       :hover,
@@ -292,6 +312,7 @@
     )
     [data-solo-shared] {
     visibility: hidden;
+    transition: none;
   }
   .sidebarContents
     .organizedRow:has([data-solo-shared])
@@ -325,5 +346,6 @@
       var(--session-action-size) +
       var(--working-row-inset, var(--session-trailing-offset))
     );
+    transition: var(--navigation-item-transition);
   }
 }

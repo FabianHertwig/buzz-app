@@ -26,8 +26,9 @@ import { viewerMember } from "../relay/membership";
 import type { RelaySession } from "../relay/session";
 import type {
   SoloChannelGroupProps,
-  SoloRowLead,
+  SoloRowControl,
 } from "./solo-navigation-contract";
+import { placeAfterName } from "./place-after-name";
 import { RegionDestinationContext } from "./SoloDestination";
 import { SoloDisclosure } from "./SoloDisclosure";
 import { SpringLoadedNavigationItem } from "./SpringLoadedNavigationItem";
@@ -61,22 +62,34 @@ export function RegionChannelGroups({
   );
 }
 
-/** A group that asked for a Team row. `activate` opens its Lead, if it has one. */
-type TeamRowOwner = { activate?: (() => void) | undefined };
+/** A group that asked for a Team row. `activate` runs one of its row controls. */
+type TeamRowOwner = { activate?: ((id: string) => void) | undefined };
+/** What the row needs from a control before it mounts: its geometry and menu item. */
+type TeamRowControlShape = Readonly<{
+  id: string;
+  icon: boolean;
+  text?: string | undefined;
+  menuLabel?: string | undefined;
+}>;
 type TeamRowGroup = Readonly<{
   owner: TeamRowOwner | undefined;
   slot: HTMLElement | undefined;
-  /** The owner's Lead chip wording; the row reserves its place after the name. */
-  lead: TeamRowLead | undefined;
-  /** Where the row shows the Lead chip, a sibling of its button. */
-  leadSlot: HTMLElement | undefined;
+  /** The owner's row controls; the row reserves their place after the name. */
+  controls: readonly TeamRowControlShape[] | undefined;
+  /** Where the row shows the controls, a sibling of its button. */
+  controlSlot: HTMLElement | undefined;
+  /** The owner's `tileAttention`, for the channel's tile. */
+  attention: string | undefined;
 }>;
-type TeamRowLead = Readonly<Pick<SoloRowLead, "text" | "menuLabel">>;
 type TeamRowEntry = {
   owners: TeamRowOwner[];
   slots: HTMLElement[];
-  leads: (TeamRowLead & { owner: TeamRowOwner })[];
-  leadSlots: HTMLElement[];
+  controls: {
+    owner: TeamRowOwner;
+    shapes: readonly TeamRowControlShape[];
+  }[];
+  controlSlots: HTMLElement[];
+  attention: { owner: TeamRowOwner; text: string }[];
   snapshot?: TeamRowGroup;
 };
 const teamRowStores = new WeakMap<
@@ -94,30 +107,37 @@ function createTeamRowGroups() {
       entry &&
       entry.owners.length +
         entry.slots.length +
-        entry.leads.length +
-        entry.leadSlots.length
+        entry.controls.length +
+        entry.controlSlots.length +
+        entry.attention.length
     ) {
       // The first group keeps the row; the newest mounted row shows it.
       const owner = entry.owners[0];
       entry.snapshot = {
         owner,
         slot: entry.slots.at(-1),
-        lead: owner && entry.leads.find((lead) => lead.owner === owner),
-        leadSlot: entry.leadSlots.at(-1),
+        controls:
+          owner &&
+          entry.controls.find((controls) => controls.owner === owner)?.shapes,
+        controlSlot: entry.controlSlots.at(-1),
+        attention:
+          owner &&
+          entry.attention.find((attention) => attention.owner === owner)?.text,
       };
     } else entries.delete(id);
     for (const listener of [...(listeners.get(id) ?? [])]) listener();
   };
   const hold = <T,>(
     id: string,
-    key: "owners" | "slots" | "leads" | "leadSlots",
+    key: "owners" | "slots" | "controls" | "controlSlots" | "attention",
     item: T,
   ) => {
     const entry = entries.get(id) ?? {
       owners: [],
       slots: [],
-      leads: [],
-      leadSlots: [],
+      controls: [],
+      controlSlots: [],
+      attention: [],
     };
     entries.set(id, entry);
     (entry[key] as T[]).push(item);
@@ -142,9 +162,15 @@ function createTeamRowGroups() {
     },
     claim: (id: string, owner: TeamRowOwner) => hold(id, "owners", owner),
     show: (id: string, slot: HTMLElement) => hold(id, "slots", slot),
-    lead: (id: string, owner: TeamRowOwner, lead: TeamRowLead) =>
-      hold(id, "leads", { ...lead, owner }),
-    showLead: (id: string, slot: HTMLElement) => hold(id, "leadSlots", slot),
+    controls: (
+      id: string,
+      owner: TeamRowOwner,
+      shapes: readonly TeamRowControlShape[],
+    ) => hold(id, "controls", { owner, shapes }),
+    showControls: (id: string, slot: HTMLElement) =>
+      hold(id, "controlSlots", slot),
+    attention: (id: string, owner: TeamRowOwner, text: string) =>
+      hold(id, "attention", { owner, text }),
   };
 }
 
@@ -168,11 +194,16 @@ function useTeamRowGroup(session: RelaySession | undefined, channelId: string) {
   return [useSyncExternalStore(subscribe, snapshot, snapshot), store] as const;
 }
 
-/** A Team row's Lead chip parts: `space` follows the name inside the row's
- * button, and `slot`, a sibling of that button, shows the chip over it. */
-export const TeamRowLeadContext = createContext<
+/** A Team row's control parts: `space` follows the name inside the row's
+ * button, and `slot`, a sibling of that button, shows the controls over it. */
+export const TeamRowControlsContext = createContext<
   Readonly<{ space: ReactNode; slot: ReactNode }> | undefined
 >(undefined);
+
+/** Why a Team channel's tile needs the viewer, from its group's `tileAttention`. */
+export const TeamRowTileAttentionContext = createContext<string | undefined>(
+  undefined,
+);
 
 /** Returns focus to a channel's Team row, or to a surviving heading when a
  * contribution hid the row. */
@@ -196,48 +227,17 @@ function focusTeamRow(channelId: string, section: string) {
   }
 }
 
-/** Keeps the Lead slot over the space the name reserves for it. */
-function placeLead(slot: HTMLElement) {
-  const row = slot.parentElement;
-  const space = row?.querySelector<HTMLElement>("[data-team-row-lead-space]");
-  const name = space?.parentElement;
-  if (!row || !space || !name) return () => {};
-  const measure = () => {
-    // A hovered chip holds still: revealed row actions would otherwise move it
-    // out from under the pointer. It catches up when the pointer leaves.
-    if (slot.matches(":hover")) return;
-    const box = row.getBoundingClientRect();
-    const rect = space.getBoundingClientRect();
-    // Layout pixels: a transformed sidebar scales both boxes alike.
-    const scale = row.offsetWidth ? box.width / row.offsetWidth : 1;
-    slot.style.left = `${(rect.left - box.left) / scale}px`;
-    slot.style.top = `${(rect.top + rect.height / 2 - box.top) / scale}px`;
-  };
-  measure();
-  slot.addEventListener("pointerleave", measure);
-  if (typeof ResizeObserver === "undefined")
-    return () => slot.removeEventListener("pointerleave", measure);
-  // The space moves only as the label, the name, the row or the chip resizes.
-  // The label matters alone when revealed actions shrink an already truncated
-  // name: the hover reserve is a margin, outside the space's observed box.
-  const observer = new ResizeObserver(measure);
-  const label = name.firstElementChild;
-  for (const target of [row, name, space, ...(label ? [label] : [])])
-    observer.observe(target);
-  return () => {
-    slot.removeEventListener("pointerleave", measure);
-    observer.disconnect();
-  };
-}
-
 /** Frames a Team channel row with the region group that asked for its place. */
 export function TeamRowChannelGroup({
   session,
   channelId,
+  tiled = false,
   children,
 }: {
   session: RelaySession;
   channelId: string;
+  /** The row is a tile in a card shown as icons. */
+  tiled?: boolean;
   children: ReactNode;
 }) {
   const [group, store] = useTeamRowGroup(session, channelId);
@@ -245,10 +245,10 @@ export function TeamRowChannelGroup({
     (node: HTMLDivElement) => store?.show(channelId, node),
     [store, channelId],
   );
-  const leadSlot = useCallback(
+  const controlSlot = useCallback(
     (node: HTMLDivElement) => {
-      const hide = store?.showLead(channelId, node);
-      const unplace = placeLead(node);
+      const hide = store?.showControls(channelId, node);
+      const unplace = placeAfterName(node, "data-team-row-control-space");
       return () => {
         unplace();
         hide?.();
@@ -256,43 +256,64 @@ export function TeamRowChannelGroup({
     },
     [store, channelId],
   );
-  const leadText = group?.lead?.text;
-  const lead = useMemo(
+  const shapes = group?.controls;
+  const controls = useMemo(
     () =>
-      leadText !== undefined
+      shapes?.length
         ? {
             space: (
               <span
-                className={`${styles.leadSpace} text-caption`}
-                data-team-row-lead-space=""
+                className={`${styles.controlSpace} text-caption`}
+                data-team-row-control-space=""
                 aria-hidden="true"
               >
-                <span className={styles.leadIcon} />
-                <span className={styles.leadText}>{leadText}</span>
+                {shapes.map((shape) => (
+                  <span
+                    key={shape.id}
+                    className={styles.control}
+                    data-icon={shape.icon ? "" : undefined}
+                    data-text={shape.text ? "" : undefined}
+                  >
+                    {shape.icon && <span className={styles.controlIcon} />}
+                    {shape.text && (
+                      <span className={styles.controlText}>{shape.text}</span>
+                    )}
+                  </span>
+                ))}
               </span>
             ),
             slot: (
               <div
-                ref={leadSlot}
-                className={styles.leadSlot}
-                data-team-row-lead-slot=""
+                ref={controlSlot}
+                className={styles.controlSlot}
+                data-team-row-control-slot=""
               />
             ),
           }
         : undefined,
-    [leadText, leadSlot],
+    [shapes, controlSlot],
   );
   if (!group?.owner) return children;
+  // A tile has no room for the group: without a slot, it stays unmounted.
+  if (tiled)
+    return (
+      <TeamRowTileAttentionContext value={group.attention}>
+        {children}
+      </TeamRowTileAttentionContext>
+    );
   return (
     <div className={styles.teamRow} data-team-row-channel-group={channelId}>
-      <TeamRowLeadContext value={lead}>{children}</TeamRowLeadContext>
+      <TeamRowControlsContext value={controls}>
+        {children}
+      </TeamRowControlsContext>
       <div ref={slot} className={styles.teamRowSlot} />
     </div>
   );
 }
 
-/** The Lead's item in a Team row's Actions menu while its group shows a Lead chip. */
-export function TeamRowLeadMenuItem({
+/** The Actions menu items of a Team row's controls, in control order, for
+ * the controls that give one, while the row shows them. */
+export function TeamRowControlMenuItems({
   session,
   channelId,
 }: {
@@ -301,30 +322,33 @@ export function TeamRowLeadMenuItem({
 }) {
   const [group] = useTeamRowGroup(session, channelId);
   const owner = group?.owner;
-  if (!group?.lead || !group.leadSlot || !owner?.activate) return null;
-  return (
-    <MenuItem onClick={() => owner.activate?.()}>
-      {group.lead.menuLabel}
-    </MenuItem>
+  if (!group?.controls || !group.controlSlot || !owner?.activate) return null;
+  return group.controls.map(
+    (shape) =>
+      shape.menuLabel !== undefined && (
+        <MenuItem key={shape.id} onClick={() => owner.activate?.(shape.id)}>
+          {shape.menuLabel}
+        </MenuItem>
+      ),
   );
 }
 
-/** The Lead chip; keyboard focus returns to its row, or a surviving heading,
- * if the chip goes away. */
-function TeamRowLeadChip({
+/** One row control; keyboard focus returns to its row, or a surviving
+ * heading, if the control goes away. */
+function TeamRowControl({
   channelId,
-  lead,
+  control,
   onActivate,
 }: {
   channelId: string;
-  lead: SoloRowLead;
+  control: SoloRowControl;
   onActivate(): void;
 }) {
-  const chip = useRef<HTMLButtonElement>(null);
+  const ref = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
-    const node = chip.current;
+    const node = ref.current;
     if (!node) return;
-    // Read while the row is mounted: a hidden row can detach the chip first.
+    // Read while the row is mounted: a hidden row can detach the control first.
     const section =
       node
         .closest("[data-sidebar-section]")
@@ -335,7 +359,7 @@ function TeamRowLeadChip({
     };
     const leave = (event: FocusEvent) => {
       if (event.relatedTarget) held = false;
-      // Focus moved to the page, not out with a removed chip.
+      // Focus moved to the page, not out with a removed control.
       else
         queueMicrotask(() => {
           if (node.isConnected) held = false;
@@ -356,26 +380,44 @@ function TeamRowLeadChip({
   }, [channelId]);
   const button = (
     <Button
-      ref={chip}
+      ref={ref}
       variant="subtle"
       size="xs"
-      data-team-row-lead=""
-      aria-label={lead.label}
-      aria-current={lead.selected ? "page" : undefined}
-      title={lead.wrapControls ? undefined : lead.label}
+      data-team-row-control=""
+      data-icon={hasIcon(control.icon) ? "" : undefined}
+      data-text={control.text ? "" : undefined}
+      aria-label={control.label}
+      aria-current={control.selected ? "page" : undefined}
+      title={control.wrapControls ? undefined : control.label}
       // The row's drag and spring-loading start on pointerdown.
       onPointerDown={(event) => event.stopPropagation()}
       onClick={onActivate}
     >
-      <span className={styles.leadIcon} aria-hidden="true">
-        {lead.icon}
-      </span>
-      <span className={styles.leadText}>{lead.text}</span>
+      {hasIcon(control.icon) && (
+        <span className={styles.controlIcon} aria-hidden="true">
+          {control.icon}
+        </span>
+      )}
+      {control.text && (
+        <span className={styles.controlText}>{control.text}</span>
+      )}
     </Button>
   );
-  // Like SoloHeaderLeading, wrapControls gets a container of the buttons.
-  const controls = <span className={styles.leadControls}>{button}</span>;
-  return lead.wrapControls?.(controls) ?? controls;
+  // Like SoloHeaderLeading, wrapControls gets a container of the button.
+  const wrapped = <span className={styles.controlWrap}>{button}</span>;
+  return control.wrapControls?.(wrapped) ?? wrapped;
+}
+
+/** Whether an icon draws anything: conditional JSX can pass `false` or "". */
+function hasIcon(icon: ReactNode) {
+  return icon != null && typeof icon !== "boolean" && icon !== "";
+}
+
+/** Row controls the host can draw: each needs an icon or text. */
+function drawableControls(controls: SoloChannelGroupProps["rowControls"]) {
+  return (controls ?? []).filter(
+    (control) => hasIcon(control.icon) || !!control.text,
+  );
 }
 
 export function RegionChannelGroup(props: SoloChannelGroupProps) {
@@ -401,28 +443,47 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     () => teamRows?.claim(props.channelId, owner),
     [teamRows, props.channelId, owner],
   );
-  const hasLead = !!props.rowLead;
-  const leadText = props.rowLead?.text;
-  const leadMenuLabel = props.rowLead?.menuLabel;
+  const rowControls = drawableControls(props.rowControls);
+  // The row lays out from the controls' shapes: republish only when they change.
+  const shapesKey = JSON.stringify(
+    rowControls.map(
+      (control): TeamRowControlShape => ({
+        id: control.id,
+        icon: hasIcon(control.icon),
+        text: control.text || undefined,
+        menuLabel: control.menuItem?.label,
+      }),
+    ),
+  );
+  const shapes = useMemo(
+    () => JSON.parse(shapesKey) as readonly TeamRowControlShape[],
+    [shapesKey],
+  );
   useLayoutEffect(
     () =>
-      leadText !== undefined && leadMenuLabel !== undefined
-        ? teamRows?.lead(props.channelId, owner, {
-            text: leadText,
-            menuLabel: leadMenuLabel,
-          })
+      shapes.length
+        ? teamRows?.controls(props.channelId, owner, shapes)
         : undefined,
-    [teamRows, props.channelId, owner, leadText, leadMenuLabel],
+    [teamRows, props.channelId, owner, shapes],
   );
-  const activateLead = () => {
+  const activateControl = (id: string) => {
     const latest = context?.session.channels
       .list()
       .channels.find((item) => item.id === props.channelId);
-    if (eligible(latest)) props.rowLead?.onActivate();
+    if (eligible(latest))
+      rowControls.find((control) => control.id === id)?.onActivate();
   };
-  // The Actions menu opens the Lead through the row's owner.
+  const tileAttention = props.tileAttention || undefined;
+  useLayoutEffect(
+    () =>
+      tileAttention
+        ? teamRows?.attention(props.channelId, owner, tileAttention)
+        : undefined,
+    [teamRows, props.channelId, owner, tileAttention],
+  );
+  // The Actions menu runs a control through the row's owner.
   useLayoutEffect(() => {
-    owner.activate = hasLead ? activateLead : undefined;
+    owner.activate = rowControls.length ? activateControl : undefined;
   });
   const portalSlot =
     teamRows && (!teamRow?.owner || teamRow.owner === owner)
@@ -540,18 +601,23 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
   );
   // A second group asking for the same row renders in place.
   if (inTeamRow) {
-    const leadSlot = props.rowLead && teamRow?.lead && teamRow.leadSlot;
+    const controlSlot =
+      rowControls.length && teamRow?.controls?.length
+        ? teamRow.controlSlot
+        : undefined;
     return (
       <>
-        {leadSlot &&
-          props.rowLead &&
+        {controlSlot &&
           createPortal(
-            <TeamRowLeadChip
-              channelId={props.channelId}
-              lead={props.rowLead}
-              onActivate={activateLead}
-            />,
-            leadSlot,
+            rowControls.map((control) => (
+              <TeamRowControl
+                key={control.id}
+                channelId={props.channelId}
+                control={control}
+                onActivate={() => activateControl(control.id)}
+              />
+            )),
+            controlSlot,
           )}
         {portalSlot &&
           createPortal(
@@ -606,7 +672,6 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
           }}
           actions={
             <>
-              {newTaskButton}
               <ChannelHeaderMenu
                 key={channel.id}
                 channel={channel}
@@ -680,6 +745,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                   })
                 }
               />
+              {newTaskButton}
             </>
           }
         >

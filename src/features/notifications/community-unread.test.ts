@@ -238,6 +238,21 @@ it("counts muted channels as their sidebar rows do, and leaves out channels noti
   expect(state()).toEqual({ unread: true, attention: 0 });
 });
 
+it("asks a gate again on each roster publish, even for an unchanged row", () => {
+  const fake = fakeSession();
+  const blocked = new Set<string>();
+  const state = observe(fake, (id) => !blocked.has(id));
+  fake.join("open");
+  fake.set("open", { observedCount: 1, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+  blocked.add("open");
+  fake.channelType("dm", "dm");
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  blocked.delete("open");
+  fake.channelType("other", "dm");
+  expect(state()).toEqual({ unread: true, attention: 1 });
+});
+
 it("is unknown, never all read, until confirmed mutes are known", () => {
   const fake = fakeSession();
   fake.preferences({ status: "loading" });

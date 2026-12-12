@@ -532,7 +532,6 @@ function IndependentRegionWorkspace(props: SoloWorkspaceProps) {
     props.headerAccessory != null && typeof props.headerAccessory !== "boolean"
       ? props.headerAccessory
       : undefined;
-  const hasInteractiveDecoration = !!leading || accessory != null;
   const orderWritable = preferences.sectionOrderWritable;
   const visibleIds =
     overflowMenuOpen || contextMenuOpen
@@ -830,9 +829,8 @@ function IndependentRegionWorkspace(props: SoloWorkspaceProps) {
                 }}
                 actions={
                   <>
-                    {hasInteractiveDecoration && newTask}
                     {overflow}
-                    {!hasInteractiveDecoration && newTask}
+                    {newTask}
                   </>
                 }
               >

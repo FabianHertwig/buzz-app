@@ -890,13 +890,15 @@ it("shows a region channel group with its Team row", async () => {
             label: "Open Lead",
             onActivate() {},
           }}
-          rowLead={{
-            icon: <span />,
-            text: "Lead",
-            label: "Open Lead: Source",
-            menuLabel: "Open Lead",
-            onActivate() {},
-          }}
+          rowControls={[
+            {
+              id: "status",
+              icon: <span />,
+              text: "Status",
+              label: "Open status: Source",
+              onActivate() {},
+            },
+          ]}
           {...(inline ? { placement: "team-row" as const } : {})}
         >
           <input aria-label="Task draft" />
@@ -997,7 +999,7 @@ it("shows a region channel group with its Team row", async () => {
     const controls = [
       "Toggle Source tasks",
       "New task in Source",
-      "Open Lead: Source",
+      "Open status: Source",
     ];
     for (const name of controls) {
       screen.getByRole("button", { name }).focus();
@@ -1044,7 +1046,7 @@ it("shows a region channel group with its Team row", async () => {
   }
 });
 
-it("shows a channel group's Lead as a chip after its Team row's name", async () => {
+it("shows a channel group's row controls after its Team row's name, in order", async () => {
   const h = createSoloRegionFixture(viewer);
   h.roster(
     [
@@ -1058,22 +1060,38 @@ it("shows a channel group's Lead as a chip after its Team row's name", async () 
     ],
     "ready",
   );
-  const openLead = vi.fn();
-  type LeadState = "none" | "rest" | "open" | "renamed";
-  let setLead: ((lead: LeadState) => void) | undefined;
+  const openStatus = vi.fn();
+  const openNotes = vi.fn();
+  type ControlsState = "none" | "rest" | "open" | "renamed";
+  let setControls: ((state: ControlsState) => void) | undefined;
   let setPlacement: ((inline: boolean) => void) | undefined;
   function Body({ ui }: SoloRegionProps) {
-    const [lead, changeLead] = useState<LeadState>("rest");
+    const [state, changeState] = useState<ControlsState>("rest");
     const [inline, setInline] = useState(true);
-    setLead = changeLead;
+    setControls = changeState;
     setPlacement = setInline;
     const Group = ui.ChannelGroup;
     if (!Group) return null;
+    // The second control gives no menu item and has only text: its icon is
+    // conditional JSX that rendered nothing. A third has nothing to draw.
+    const notes = {
+      id: "notes",
+      icon: false,
+      text: "Notes",
+      label: "Open notes: Source",
+      onActivate: openNotes,
+    };
+    const blank = {
+      id: "blank",
+      icon: false,
+      label: "Open blank: Source",
+      onActivate() {},
+    };
     return (
       <>
-        {lead === "none" && (
-          // A destination that takes focus as the chip goes away.
-          <input aria-label="Lead composer" ref={(node) => node?.focus()} />
+        {state === "none" && (
+          // A destination that takes focus as the controls go away.
+          <input aria-label="Status composer" ref={(node) => node?.focus()} />
         )}
         <Group
           channelId="source"
@@ -1082,25 +1100,34 @@ it("shows a channel group's Lead as a chip after its Team row's name", async () 
           controls="source-tasks"
           disclosureLabel="Toggle Source tasks"
           onToggle={() => {}}
-          rowLead={
-            lead === "none"
+          rowControls={
+            state === "none"
               ? undefined
-              : lead === "renamed"
-                ? {
-                    icon: <span data-testid="lead-avatar" />,
-                    text: "Captain",
-                    label: "Open Captain: Source",
-                    menuLabel: "Ask the Captain",
-                    onActivate: openLead,
-                  }
-                : {
-                    icon: <span data-testid="lead-avatar" />,
-                    text: "Lead",
-                    label: "Open Lead: Source Lead",
-                    menuLabel: "Open Lead",
-                    selected: lead === "open",
-                    onActivate: openLead,
-                  }
+              : state === "renamed"
+                ? [
+                    {
+                      id: "status",
+                      icon: <span data-testid="status-icon" />,
+                      text: "Health",
+                      label: "Open health: Source",
+                      menuItem: { label: "Check health" },
+                      onActivate: openStatus,
+                    },
+                    notes,
+                  ]
+                : [
+                    {
+                      id: "status",
+                      icon: <span data-testid="status-icon" />,
+                      text: "Status",
+                      label: "Open status: Source",
+                      menuItem: { label: "Open status" },
+                      selected: state === "open",
+                      onActivate: openStatus,
+                    },
+                    notes,
+                    blank,
+                  ]
           }
           {...(inline ? { placement: "team-row" as const } : {})}
         >
@@ -1110,7 +1137,7 @@ it("shows a channel group's Lead as a chip after its Team row's name", async () 
     );
   }
   const source = await h.register({ title: "Nexus", component: Body });
-  expect(source.handle.teamRowLeadChips).toBe(true);
+  expect(source.handle.teamRowControls).toBe(true);
   const view = render(
     <ToastProvider>
       <PrimarySidebar
@@ -1123,79 +1150,105 @@ it("shows a channel group's Lead as a chip after its Team row's name", async () 
     </ToastProvider>,
   );
   const user = userEvent.setup();
-  const chip = () =>
-    screen.queryByRole("button", { name: "Open Lead: Source Lead" });
+  const status = () =>
+    screen.queryByRole("button", { name: "Open status: Source" });
+  const notes = () =>
+    screen.queryByRole("button", { name: "Open notes: Source" });
   const row = () =>
     view.container.querySelector<HTMLElement>(
       'button[data-channel-id="source"]',
     );
-  try {
-    await waitFor(() => expect(chip()).toBeInTheDocument(), {
-      timeout: SIDEBAR_REVEAL_BUDGET_MS * 2,
-    });
-    // A collapsed group keeps its chip: a sibling of the row's own button.
-    expect(chip()).toHaveTextContent("Lead");
-    expect(chip()).toContainElement(screen.getByTestId("lead-avatar"));
-    expect(row()?.contains(chip())).toBe(false);
-    expect(row()?.closest("[data-channel-sidebar-row]")).toContainElement(
-      chip(),
-    );
-    expect(chip()).not.toHaveAttribute("aria-current");
-    row()?.focus();
-    await user.tab();
-    expect(chip()).toHaveFocus();
-    await user.click(chip() as HTMLElement);
-    expect(openLead).toHaveBeenCalledOnce();
-    await act(() => setLead?.("open"));
-    expect(chip()).toHaveAttribute("aria-current", "page");
-
-    // The row's Actions menu opens the Lead too.
-    await user.click(
-      screen.getByRole("button", { name: "Actions for Source" }),
-    );
-    await user.click(
-      await screen.findByRole("menuitem", { name: "Open Lead" }),
-    );
-    expect(openLead).toHaveBeenCalledTimes(2);
-
-    // The chip and its menu item use the plugin's wording.
-    await act(() => setLead?.("renamed"));
-    const renamed = screen.getByRole("button", {
-      name: "Open Captain: Source",
-    });
-    expect(renamed).toHaveTextContent("Captain");
-    expect(renamed).not.toHaveTextContent("Lead");
-    await user.click(
-      screen.getByRole("button", { name: "Actions for Source" }),
-    );
-    await user.click(
-      await screen.findByRole("menuitem", { name: "Ask the Captain" }),
-    );
-    expect(openLead).toHaveBeenCalledTimes(3);
-
-    // Without a Lead the row draws neither, and keeps the channel's own name.
-    // Focus that moved on with the chip stays where it went.
-    screen.getByRole("button", { name: "Open Captain: Source" }).focus();
-    await act(() => setLead?.("none"));
-    expect(chip()).toBeNull();
-    expect(
-      screen.getByRole("textbox", { name: "Lead composer" }),
-    ).toHaveFocus();
-    expect(row()).toHaveAccessibleName("Source");
+  const openActions = async () => {
     await user.click(
       screen.getByRole("button", { name: "Actions for Source" }),
     );
     await screen.findByRole("menu");
+  };
+  try {
+    await waitFor(() => expect(status()).toBeInTheDocument(), {
+      timeout: SIDEBAR_REVEAL_BUDGET_MS * 2,
+    });
+    // A collapsed group keeps its controls: siblings of the row's own button.
+    expect(status()).toHaveTextContent("Status");
+    expect(status()).toContainElement(screen.getByTestId("status-icon"));
+    expect(notes()).toHaveTextContent("Notes");
+    expect(notes()).not.toHaveAttribute("data-icon");
     expect(
-      screen.queryByRole("menuitem", { name: "Open Lead" }),
+      screen.queryByRole("button", { name: "Open blank: Source" }),
+    ).toBeNull();
+    expect(row()?.contains(status())).toBe(false);
+    expect(row()?.contains(notes())).toBe(false);
+    const sidebarRow = row()?.closest("[data-channel-sidebar-row]");
+    expect(sidebarRow).toContainElement(status());
+    expect(sidebarRow).toContainElement(notes());
+    expect(status()).not.toHaveAttribute("aria-current");
+
+    // Tab order: row, its controls in order, then Actions and the disclosure.
+    row()?.focus();
+    for (const name of [
+      "Open status: Source",
+      "Open notes: Source",
+      "Actions for Source",
+      "Toggle Source tasks",
+    ]) {
+      await user.tab();
+      expect(screen.getByRole("button", { name })).toHaveFocus();
+    }
+
+    await user.click(status() as HTMLElement);
+    expect(openStatus).toHaveBeenCalledOnce();
+    await user.click(notes() as HTMLElement);
+    expect(openNotes).toHaveBeenCalledOnce();
+    await act(() => setControls?.("open"));
+    expect(status()).toHaveAttribute("aria-current", "page");
+    expect(notes()).not.toHaveAttribute("aria-current");
+
+    // The row's Actions menu leads with the menu items the controls give.
+    await openActions();
+    expect(screen.getAllByRole("menuitem")[0]).toHaveAccessibleName(
+      "Open status",
+    );
+    expect(
+      screen.queryByRole("menuitem", { name: /notes/i }),
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole("menuitem", { name: "Open status" }));
+    expect(openStatus).toHaveBeenCalledTimes(2);
+
+    // The controls and their menu item use the plugin's wording.
+    await act(() => setControls?.("renamed"));
+    const renamed = screen.getByRole("button", {
+      name: "Open health: Source",
+    });
+    expect(renamed).toHaveTextContent("Health");
+    expect(renamed).not.toHaveTextContent("Status");
+    await openActions();
+    await user.click(screen.getByRole("menuitem", { name: "Check health" }));
+    expect(openStatus).toHaveBeenCalledTimes(3);
+
+    // Without controls the row draws none, and keeps the channel's own name.
+    // Focus that moved on with a control stays where it went.
+    renamed.focus();
+    await act(() => setControls?.("none"));
+    expect(
+      screen.queryByRole("button", { name: "Open health: Source" }),
+    ).toBeNull();
+    expect(notes()).toBeNull();
+    expect(
+      screen.getByRole("textbox", { name: "Status composer" }),
+    ).toHaveFocus();
+    expect(row()).toHaveAccessibleName("Source");
+    await openActions();
+    expect(
+      screen.queryByRole("menuitem", { name: "Check health" }),
     ).not.toBeInTheDocument();
     await user.keyboard("{Escape}");
 
-    // Region placement ignores the Lead chip.
-    await act(() => setLead?.("rest"));
-    expect(chip()).toBeInTheDocument();
+    // Region placement ignores row controls.
+    await act(() => setControls?.("rest"));
+    expect(status()).toBeInTheDocument();
     await act(() => setPlacement?.(false));
-    expect(chip()).toBeNull();
+    expect(status()).toBeNull();
+    expect(notes()).toBeNull();
   } finally {
     view.unmount();
     await h.dispose();
@@ -1496,6 +1549,94 @@ it("renders each framed workspace once with creation controls and restores the o
     await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
     await act(() => source.fiber.dispose());
     await checkOrdinary();
+  } finally {
+    view.unmount();
+    preferences.dispose();
+    await h.dispose();
+  }
+});
+
+it("offers a plugin's preferred create action in a workspace header while the plugin runs", async () => {
+  const h = createSoloRegionFixture(viewer);
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    writeStar: async () => [],
+    read: async () => ({
+      sections: [{ id: "work", name: "Work", order: 0 }],
+      assignments: { chat: "work" },
+      starred: [],
+      muted: [],
+    }),
+  });
+  await preferences.queries.ensure();
+  Object.assign(h.session, { sidebarPreferences: preferences.queries });
+  h.roster([
+    {
+      id: "chat",
+      name: "Chat",
+      channelType: "solo",
+      creator: viewer,
+      cached: true,
+    },
+  ]);
+  const run = vi.fn();
+  const view = render(
+    <ToastProvider>
+      <PrimarySidebar
+        relay={h.relay}
+        navigator={h.navigator}
+        target={conversationTarget(h.scope, "chat")}
+      >
+        {null}
+      </PrimarySidebar>
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  try {
+    await screen.findByRole("button", { name: "New chat in Work" });
+    const plugin = h.root
+      .extend({ pluginOwner: { id: "notes", revision: "one" } })
+      .plugin((ctx) => {
+        if (ctx.soloNavigation?.workspaceCreateActions !== true)
+          throw new Error("Missing workspace create actions");
+        ctx.soloNavigation.registerWorkspaceCreateAction?.({
+          id: "new-doc",
+          label: "New doc",
+          icon: <svg data-testid="doc-icon" />,
+          preferred: true,
+          run,
+        });
+      });
+    await act(() => plugin.await());
+    const primary = await screen.findByRole("button", {
+      name: "New doc in Work",
+    });
+    await user.click(primary);
+    expect(run).toHaveBeenCalledWith({
+      binding: expect.objectContaining({ scope: h.scope, viewer }),
+      place: { kind: "workspace", id: "work", name: "Work" },
+      trigger: primary,
+    });
+    await user.click(
+      screen.getByRole("button", { name: "New options in Work" }),
+    );
+    expect(
+      (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
+    ).toEqual(["New doc", "New chat", "New channel", "New DM"]);
+    await user.keyboard("{Escape}");
+    // A cached connection has no Solo binding to run the action with.
+    act(() => h.cache());
+    expect(
+      await screen.findByRole("button", { name: "New chat in Work" }),
+    ).toBeVisible();
+    act(() => h.cache(false));
+    expect(
+      await screen.findByRole("button", { name: "New doc in Work" }),
+    ).toBeVisible();
+    await act(() => plugin.dispose());
+    expect(
+      await screen.findByRole("button", { name: "New chat in Work" }),
+    ).toBeVisible();
   } finally {
     view.unmount();
     preferences.dispose();

@@ -1,4 +1,9 @@
 import { createHuddleVoices } from "../huddle/voice";
+import {
+  createInstallSchedule,
+  INSTALL_SCHEDULE_KEY,
+} from "../updates/schedule";
+import type { Updates } from "../updates/updates";
 import type { McpList } from "./mcp-servers";
 import type { RelayData } from "../relay/service";
 import { AcpProcess } from "../agent-harness/acp/process";
@@ -25,7 +30,8 @@ import { createNativeSession } from "../../bundled/builderlab/session";
 import { offerBuilderlabDecisions } from "../../bundled/builderlab/decisions";
 import { followUpQueue } from "../messages/follow-up-queue";
 import { registerAttention } from "./attention-command";
-import { canMessageAgent, createAgentChoices, deletingAgent } from "./choices";
+import { takeNotesForActualTurn } from "./mention-context";
+import { createAgentChoices, deletingAgent } from "./choices";
 import { createAgentLibrary } from "./library";
 import * as destinations from "../communities/destination";
 import type { AttentionSource } from "./attention-sources";
@@ -48,6 +54,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Context } from "@deepseek-ai/cordis";
+import { memoryVersion } from "../../buzz-mcp/memory-write";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { npubEncode } from "nostr-tools/nip19";
 import { bytesToHex } from "nostr-tools/utils";
@@ -121,6 +128,7 @@ import {
   readInterrupted,
   writeInterrupted,
 } from "./interrupted";
+import { AUTO_RESUME_KEY, AUTO_RESUMED_PREFIX } from "./auto-resume";
 import { saveOwnerSections } from "./prompt-sections";
 import { startingFolder } from "./conversation-folders";
 import { memoryStorage } from "./test-fakes";
@@ -252,7 +260,9 @@ vi.mock("./agent-share", () => ({ unshare: records.unshare }));
 
 const unfinishedDelete = (detail?: string) =>
   `Couldn't finish deleting Echo; it's stopped, but may still appear in some channels.${detail ? ` ${detail}` : ""} Try again.`;
-const UNFINISHED = unfinishedDelete();
+/** An unfinished Delete, with whatever reason its failed step gave. */
+const UNFINISHED =
+  /^Couldn't finish deleting Echo; it's stopped, but may still appear in some channels\. .+ Try again\.$/;
 
 /** Explicit operation gates for runner lifecycle regressions. */
 function runnerGate<T = void>() {
@@ -2246,6 +2256,18 @@ describe("a conversation's sections", () => {
     });
   });
 
+  it("refuses a verified-name authority while its community session is not ready", async () => {
+    const f = await ready();
+    const agent = await handle(f);
+    vi.spyOn(f.relay, "snapshot").mockReturnValue({
+      ...f.relay.snapshot(),
+      status: "connecting",
+    });
+    expect(() => agent.verifiedProfileAuthority?.()).toThrow(
+      "The community session is not ready",
+    );
+  });
+
   it("are set, replaced and cleared by a plugin, and built into the agent's prompt there", async () => {
     const f = await ready();
     const { agents } = f.plugin;
@@ -2820,7 +2842,9 @@ describe("a plugin's wake", () => {
           kind: "conversation",
           scope: { viewer, communityOrigin: "https://buzz.example" },
           channelId: channel,
-          ...(channelType ? {} : { threadRootId: root, messageId: root }),
+          ...(channelType
+            ? {}
+            : { threadRootId: root, messageId: root, messageLink: "thread" }),
         });
         expect(parseOpenTarget(target)).toEqual(target);
         expect(
@@ -7324,7 +7348,9 @@ describe("an agent in several communities", () => {
       const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       departed?.();
       await expect(removing).rejects.toThrow(
-        unfinishedDelete("It is still in relay.example.test."),
+        unfinishedDelete(
+          "It is still in relay.example.test. Its home's config coordinator isn't up.",
+        ),
       );
       warn.mockRestore();
       expect(c.get(home)?.remove).not.toHaveBeenCalled();
@@ -7514,7 +7540,9 @@ describe("an agent in several communities", () => {
     leave("https://other.example.test");
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     await expect(service.remove(bot)).rejects.toThrow(
-      unfinishedDelete("It is still in other.example.test."),
+      unfinishedDelete(
+        "It is still in other.example.test. Its community isn't connected.",
+      ),
     );
     warn.mockRestore();
     // It stays here, stopped, so the owner can give up on the other.
@@ -7838,6 +7866,39 @@ describe("an agent in several communities", () => {
     release();
     await restarting;
     agents.reserveVoice(bot)();
+  });
+
+  it("holds a scheduled install while an agent's voice seat is reserved", async () => {
+    const { ctx, service } = await joined();
+    let clock = new Date(2026, 5, 11, 2, 59).getTime();
+    const ready = { state: "ready", version: "1.2.4", isOlder: false };
+    const installAndRelaunch = vi.fn(async () => {});
+    const values = new Map([[INSTALL_SCHEDULE_KEY, "03:00"]]);
+    const schedule = createInstallSchedule(
+      {
+        snapshot: () => ready,
+        subscribe: () => () => {},
+        installAndRelaunch,
+        checkInBackground: async () => true,
+        replacing: () => false,
+      } as unknown as Updates,
+      {
+        host: {
+          localStorage: { getItem: (key: string) => values.get(key) ?? null },
+        } as unknown as Window,
+        now: () => clock,
+        inCall: service.inVoiceCall,
+      },
+    );
+    // A seat reserved before its bridge opens, as a phone voice call's is.
+    const end = restarter(ctx).reserveVoice(bot);
+    clock = new Date(2026, 5, 11, 3, 1).getTime();
+    schedule.tick();
+    expect(installAndRelaunch).not.toHaveBeenCalled();
+    end();
+    schedule.tick();
+    expect(installAndRelaunch).toHaveBeenCalledOnce();
+    schedule.dispose();
   });
 
   /** The real Huddle owner seating `agent`, whose bridge opens only when
@@ -8489,6 +8550,130 @@ it("keeps core memory an agent writes through its handle, and refreshes it when 
   await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(reads + 1));
   await settle();
   await expect(service.core(bot)).resolves.toBe("after");
+});
+
+/** The Agents service as a bundled plugin, such as the Agents page, sees it. */
+const bundledAgents = (ctx: Context) =>
+  ctx.extend({
+    pluginOwner: bundledOwner(
+      Object.freeze({ id: "buzz.agents", revision: "bundled" }),
+    ),
+  }).agents;
+
+it("lets the owner edit a local agent's memory, as the agent", async () => {
+  const { service, native, memories, ctx } = await setup();
+  const pages = bundledAgents(ctx);
+  await service.create({ type: "example/echo", name: "Echo" });
+  const agent = service.snapshot().agents.find((item) => item.pubkey === bot);
+  if (!agent) throw new Error("No agent");
+  // As the community keeps the agent's write.
+  native.remember.mockImplementation(async (member, slug, body) => {
+    if (slug === "core" && body !== null) memories.set(member.pubkey, body);
+    return event("written", { pubkey: member.pubkey });
+  });
+  memories.set(bot, "before");
+  await expect(service.core(bot)).resolves.toBe("before");
+  const expected = await memoryVersion("before");
+  expect(service.memoryEditable(agent)).toBe(true);
+  await expect(
+    pages.writeMemory(agent, "core", "after", expected),
+  ).resolves.toEqual({ saved: true, version: await memoryVersion("after") });
+  expect(native.remember).toHaveBeenCalledWith(
+    { pubkey: bot, relay: agent.relay },
+    "core",
+    "after",
+    0,
+  );
+  // The next run starts with the owner's text, with no read.
+  await expect(service.core(bot)).resolves.toBe("after");
+  // Nothing the owner never saw is replaced.
+  await expect(
+    pages.writeMemory(agent, "core", "stale", expected),
+  ).resolves.toEqual({ saved: false, problem: "changed" });
+});
+
+it("keeps a hosted agent's memory read-only, as its key isn't on this device", async () => {
+  const { service, plugin, native, ctx } = await setup();
+  const pages = bundledAgents(ctx);
+  plugin.agents.register(cloud().type);
+  const agent = await service.create({ type: "example/cloud", name: "Sky" });
+  expect(agent).toMatchObject({ pubkey: hostedKey, place: "hosted" });
+  expect(service.memoryEditable(agent)).toBe(false);
+  expect(() => pages.writeMemory(agent, "core", "x", undefined)).toThrow(
+    "This agent's memory can't be edited here.",
+  );
+  expect(native.remember).not.toHaveBeenCalled();
+});
+
+it("writes no memory while its community is disconnected", async () => {
+  const { service, native, ctx, fail } = await setup();
+  const pages = bundledAgents(ctx);
+  await service.create({ type: "example/echo", name: "Echo" });
+  const agent = service.snapshot().agents.find((item) => item.pubkey === bot);
+  if (!agent) throw new Error("No agent");
+  fail();
+  await expect(
+    pages.writeMemory(agent, "core", "x", undefined),
+  ).rejects.toThrow("Memory can be edited once Buzz is connected.");
+  expect(native.remember).not.toHaveBeenCalled();
+});
+
+it("edits memory only for an agent this device holds, whatever the caller says", async () => {
+  const { service, native, memories, ctx } = await setup();
+  const pages = bundledAgents(ctx);
+  await service.create({ type: "example/echo", name: "Echo" });
+  const agent = service.snapshot().agents.find((item) => item.pubkey === bot);
+  if (!agent) throw new Error("No agent");
+  // An agent the service doesn't run here, though it claims to be local.
+  const stranger = { ...agent, key: "f".repeat(64), pubkey: "f".repeat(64) };
+  expect(service.memoryEditable(stranger)).toBe(false);
+  expect(() => pages.writeMemory(stranger, "core", "x", undefined)).toThrow(
+    "This agent's memory can't be edited here.",
+  );
+  // Names outside NIP-AE's grammar, and deleting core, are refused before
+  // anything is read or signed.
+  expect(() => pages.writeMemory(agent, "Notes", "x", undefined)).toThrow(
+    "Bad memory name Notes",
+  );
+  await expect(
+    pages.deleteMemory(agent, "core", "0".repeat(16)),
+  ).resolves.toEqual({ deleted: false, problem: "core" });
+  // Only the build's own plugins write: an installed plugin, or code with no
+  // plugin, can't sign memory as the agent.
+  for (const caller of [
+    ctx.extend({
+      pluginOwner: Object.freeze({ id: "org.example", revision: "one" }),
+    }).agents,
+    service,
+  ]) {
+    expect(() => caller.writeMemory(agent, "core", "x", undefined)).toThrow(
+      "writeMemory is available only to bundled plugins",
+    );
+    expect(() =>
+      caller.deleteMemory(agent, "mem/notes", "0".repeat(16)),
+    ).toThrow("deleteMemory is available only to bundled plugins");
+  }
+  expect(native.remember).not.toHaveBeenCalled();
+  // Another agent's pubkey under this agent's key is ignored: the agent
+  // this device holds for the key reads and signs.
+  native.remember.mockImplementation(async (member, slug, body) => {
+    if (slug === "core" && body !== null) memories.set(member.pubkey, body);
+    return event("written", { pubkey: member.pubkey });
+  });
+  await expect(
+    pages.writeMemory(
+      { ...agent, pubkey: "f".repeat(64), relay: "wss://elsewhere.example" },
+      "core",
+      "mine",
+      undefined,
+    ),
+  ).resolves.toMatchObject({ saved: true });
+  expect(native.remember).toHaveBeenCalledWith(
+    { pubkey: bot, relay: agent.relay },
+    "core",
+    "mine",
+    0,
+  );
 });
 
 it("refreshes core memory when a standalone turn ends, without holding the next one on that read", async () => {
@@ -10251,7 +10436,19 @@ it("stops it first, and deletes its key only after it left its channels and was 
     expect.objectContaining({ archives }),
     bot,
     expect.any(AbortSignal),
+    expect.any(Function),
   );
+  // Where its owner can't remove it, it leaves with its own key.
+  const leave = leaveChannels.mock.calls[0]?.[3];
+  await leave?.("channel-id");
+  expect(native.publish).toHaveBeenCalledWith(member(bot), {
+    kind: 9001,
+    content: "",
+    tags: [
+      ["h", "channel-id"],
+      ["p", bot],
+    ],
+  });
   expect(archives.request).toHaveBeenCalledWith(
     "archive",
     bot,
@@ -10279,6 +10476,25 @@ it("joins a Delete already running instead of starting another", async () => {
   expect(native.forget).toHaveBeenCalledOnce();
 });
 
+it("says an agent is being deleted while its Delete runs", async () => {
+  const { service } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  let release: () => void = () => {};
+  leaveChannels.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (release = resolve)),
+  );
+  const removing = service.remove(bot);
+  await vi.waitFor(() => expect(leaveChannels).toHaveBeenCalledOnce());
+  await expect(service.save(bot, { name: "Renamed" })).rejects.toThrow(
+    "Echo is being deleted.",
+  );
+  expect(await service.readModelSettings(bot)).toEqual({
+    unavailable: "Echo is being deleted.",
+  });
+  release();
+  await removing;
+});
+
 it("keeps an unfinished Delete stopped after a relaunch, and finishes it only when Delete runs again", async () => {
   const storage = memoryStorage();
   const first = await setup({ storage });
@@ -10295,6 +10511,11 @@ it("keeps an unfinished Delete stopped after a relaunch, and finishes it only wh
   expect(run).not.toHaveBeenCalled();
   expect(native.remove).not.toHaveBeenCalled();
   expect(records.remove).not.toHaveBeenCalled();
+  // Its edits and reads say the Delete needs finishing, not that its config
+  // is elsewhere or unsynced.
+  const stuck = "Echo's Delete didn't finish. Delete it again to finish.";
+  await expect(service.save(bot, { name: "Renamed" })).rejects.toThrow(stuck);
+  expect(await service.readModelSettings(bot)).toEqual({ unavailable: stuck });
   await service.remove(bot);
   expect(native.forget).toHaveBeenCalledWith(member(bot));
   expect(service.find(bot)).toBeUndefined();
@@ -10617,7 +10838,9 @@ it("force-republishes the agent's own profile, waits for it, then archives, and 
     }
     order.push("published");
   });
-  await expect(service.remove(bot)).rejects.toThrow(UNFINISHED);
+  await expect(service.remove(bot)).rejects.toThrow(
+    unfinishedDelete("The community refused the agent event."),
+  );
   expect(native.publishProfile).toHaveBeenCalledWith(member(bot), true);
   expect(order).toEqual([]);
   expect(native.forget).not.toHaveBeenCalled();
@@ -11957,6 +12180,850 @@ describe("a turn closing or reloading the app stopped", () => {
     expect(third.run).not.toHaveBeenCalled();
   });
 
+  describe("when the owner chose to resume without asking", () => {
+    const auto = (storage: ReturnType<typeof memoryStorage>) => {
+      storage.setItem(AUTO_RESUME_KEY, "on");
+      return storage;
+    };
+
+    it("resumes at start, says so, and asks once a turn it resumed is stopped again", async () => {
+      const asked = mention();
+      const second = await setup({
+        storage: auto(await stopped(asked)),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+        answer: ({ workingUntil }) => workingUntil(working()),
+      });
+      await vi.waitFor(() => expect(second.run).toHaveBeenCalledOnce());
+      expect(resumedOf(second.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(second.service.snapshot().interrupted).toEqual([]);
+      expect(
+        names(second.service.snapshot().resumedAutomatically ?? []),
+      ).toEqual(["Echo"]);
+      second.service.dismissResumedAutomatically();
+      expect(second.service.snapshot().resumedAutomatically).toEqual([]);
+      second.connect(false);
+      // It stopped the app again, as a turn that crashes it would.
+      const third = await setup({
+        storage: reopen(second.storage),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await settle();
+      expect(names(third.service.snapshot().interrupted)).toEqual(["Echo"]);
+      expect(third.run).not.toHaveBeenCalled();
+    });
+
+    it("asks about a mention from someone who can no longer direct the agent", async () => {
+      const asked = eventDto(
+        message(author, channel, "Echo, go on", nowSeconds(), [["p", bot]]),
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+      expect(readInterrupted(app.storage)).toEqual({
+        [bot]: { [asked.id]: channel },
+      });
+    });
+
+    it("asks about a mention older than a day", async () => {
+      const asked = ownerMessage(
+        channel,
+        "Echo, go on",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+      expect(app.service.snapshot().resumedAutomatically ?? []).toEqual([]);
+      // The owner can still resume it.
+      app.service.resumeInterrupted();
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+    });
+
+    it("keeps asking about agents it already asked about when the owner turns it on", async () => {
+      const asked = mention();
+      const app = await setup({
+        storage: await stopped(asked),
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await settle();
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      await app.storage.set(AUTO_RESUME_KEY, "on");
+      // Any later update, such as the community reconnecting.
+      app.connect(false);
+      app.connect(true);
+      await settle();
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("asks only, when an agent resumes one turn and asks about another", async () => {
+      const fresh = mention();
+      const old = ownerMessage(
+        channel,
+        "Echo, and this",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, {
+        [fresh.id]: channel,
+        [old.id]: channel,
+      });
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [fresh, old],
+        answer: ({ workingUntil }) => workingUntil(working()),
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(app.service.snapshot().resumedAutomatically ?? []).toEqual([]);
+    });
+
+    it("asks when another copy finished the turn after this one started", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      // What another program saved since: it resumed the turn and finished.
+      const saved = reopen(local);
+      saved.removeItem(`${INTERRUPTED_PREFIX}${bot}`);
+      const storage: AgentStore = {
+        keys: local.keys,
+        get: local.get,
+        set: local.set,
+        add: local.add,
+        read: saved.read,
+        scan: saved.scan,
+      };
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("keeps a turn whose channel it could not confirm yet, rather than forget it", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          // Not found, as when the session drops a channel it does not know.
+          history: [],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValueOnce(
+              new Error("Relay unavailable"),
+            );
+          },
+        });
+        await vi.waitFor(() =>
+          expect(app.session.channels.resolve).toHaveBeenCalledWith(
+            ["saved"],
+            expect.objectContaining({ viewerLookup: false }),
+          ),
+        );
+        await settle();
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("asks once a few tries could not confirm a turn's channel", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            // As for a channel the owner was removed from.
+            vi.mocked(resolve).mockRejectedValue(new Error("Denied"));
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("asks when the owner turned it off in another copy since this one started", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      const saved = reopen(local);
+      saved.removeItem(AUTO_RESUME_KEY);
+      const storage: AgentStore = {
+        keys: local.keys,
+        get: local.get,
+        set: local.set,
+        add: local.add,
+        read: saved.read,
+        scan: saved.scan,
+      };
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      await settle();
+      expect(app.run).not.toHaveBeenCalled();
+    });
+
+    it("holds no follow-ups for an agent that asks, in a chat nothing resumed in", async () => {
+      const asked = mention();
+      const other = ownerMessage("elsewhere", "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: "elsewhere" });
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let resume!: MockInstance<
+        ReturnType<typeof followUpQueue>["resumeAfter"]
+      >;
+      const app = await setup({
+        storage,
+        identities: [echo, birch],
+        resumes: true,
+        history: [asked, other],
+        answer: ({ workingUntil }) => workingUntil(working()),
+        extend: ({ session }) => {
+          resume = vi.spyOn(followUpQueue(session), "resumeAfter");
+        },
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]),
+      );
+      expect(resume.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+      resume.mockRestore();
+    });
+
+    it("pauses follow-ups for an agent that asks, in a chat another resumes in", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: channel });
+      // Birch's turn was resumed this way before, and the app stopped again.
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let resume!: MockInstance<
+        ReturnType<typeof followUpQueue>["resumeAfter"]
+      >;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const app = await setup({
+        storage,
+        identities: [echo, birch],
+        resumes: true,
+        history: [asked, other],
+        answer: ({ workingUntil }) => workingUntil(working()),
+        extend: ({ session }) => {
+          resume = vi.spyOn(followUpQueue(session), "resumeAfter");
+          pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+        },
+      });
+      await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+      expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+      expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+      // Saved follow-ups there wait for the owner's Send, not for Birch.
+      expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+      expect(resume.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+      resume.mockRestore();
+      pause.mockRestore();
+    });
+
+    it("lets follow-ups wait for the owner's Send when a turn it held asks", async () => {
+      const asked = ownerMessage(
+        channel,
+        "Echo, go on",
+        nowSeconds() - 25 * 60 * 60,
+        [["p", bot]],
+      );
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const app = await setup({
+        storage,
+        identities: [echo],
+        resumes: true,
+        history: [asked],
+        extend: ({ session }) => {
+          pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+        },
+      });
+      await vi.waitFor(() =>
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+      );
+      expect(pause).toHaveBeenCalledWith(bot, { [asked.id]: channel });
+      pause.mockRestore();
+    });
+
+    it("asks when it could not read which turns it resumed this way", async () => {
+      const asked = mention();
+      const local = auto(await stopped(asked));
+      const storage: AgentStore = {
+        ...local,
+        read: async (key) => {
+          if (key.startsWith(AUTO_RESUMED_PREFIX))
+            throw new Error("Unreadable");
+          return local.read(key);
+        },
+      };
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+        });
+        await vi.waitFor(() =>
+          expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]),
+        );
+        await settle();
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("asks when the owner turns it off while it still tries", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValueOnce(
+              new Error("Relay unavailable"),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        // Turned off in another copy before the next try.
+        storage.removeItem(AUTO_RESUME_KEY);
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("keeps held follow-ups while custody is only uncertain", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockRejectedValue(new Error("Unavailable"));
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        // Nothing it held lets go: the turn is still saved for this copy.
+        expect(
+          pause.mock.calls.filter(([, turns]) => Object.keys(turns).length),
+        ).toEqual([]);
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("neither starts nor forgets a turn once another copy holds the agent", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // Another copy holds Echo from the next claim on, mid-read.
+        app.native.claim.mockImplementation(async () => false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+        expect(pause).toHaveBeenCalledWith(bot, { [asked.id]: "saved" });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("asks when another copy held the agent mid-read and handed it back", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // Another copy holds Echo, and may run the turn; then hands it back,
+        // all before the read settles.
+        app.native.claim.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(readInterrupted(app.storage)).toEqual({
+          [bot]: { [asked.id]: "saved" },
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("asks when another copy held the agent, seen in its other community, mid-read", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [
+            echo,
+            {
+              ...echo,
+              relay: "wss://other.example.test",
+              home: echo.relay,
+            },
+          ],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // Only the claim for its other community, the second each tick, sees
+        // another copy hold it.
+        const claims: string[] = [];
+        app.native.claim.mockImplementation(async (pubkey: string) => {
+          claims.push(pubkey);
+          return claims.length !== 2;
+        });
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(claims.length).toBeGreaterThan(1);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("asks when another copy held the agent during its check and handed it back", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const local = auto(memoryStorage());
+      await writeInterrupted(local, bot, { [asked.id]: "saved" });
+      let open!: () => void;
+      const gate = new Promise<void>((done) => {
+        open = done;
+      });
+      const storage: AgentStore = {
+        ...local,
+        read: async (key) => {
+          if (key === `${AUTO_RESUMED_PREFIX}${bot}`) await gate;
+          return local.read(key);
+        },
+      };
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(names(app.service.snapshot().interrupted)).toEqual([]);
+        // Another copy holds Echo while the check reads, then hands it back.
+        app.native.claim.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        open();
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("tries again once custody that was unknown mid-read is held", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        // A claim fails mid-read: no copy is known to hold Echo.
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(app.run).not.toHaveBeenCalled();
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        expect(
+          pause.mock.calls.filter(([, turns]) => Object.keys(turns).length),
+        ).toEqual([]);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("pauses follow-ups for an agent first held later that asks, in a chat resumed earlier", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: channel });
+      await writeInterrupted(storage, sibling, { [other.id]: channel });
+      storage.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo, birch],
+          resumes: true,
+          history: [asked, other],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ native, session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            // Another copy holds Birch at first.
+            native.claim.mockImplementation(
+              async (pubkey: string) => pubkey !== sibling,
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        expect(app.service.snapshot().interrupted).toEqual([]);
+        expect(pause.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+        expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+    it("asks once custody unknown mid-read turns out lost and comes back", async () => {
+      const asked = ownerMessage("saved", "Echo, go on", nowSeconds(), [
+        ["p", bot],
+      ]);
+      const storage = auto(memoryStorage());
+      await writeInterrupted(storage, bot, { [asked.id]: "saved" });
+      let confirm!: () => void;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo],
+          resumes: true,
+          history: [asked],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ session }) => {
+            const resolve = session.channels.resolve;
+            if (!resolve) throw new Error("No channel resolve");
+            vi.mocked(resolve).mockImplementationOnce(
+              () =>
+                new Promise<never>((done) => {
+                  confirm = () => done(undefined as never);
+                }),
+            );
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(confirm).toBeDefined();
+        app.native.claim.mockRejectedValue(new Error("Custody unknown"));
+        await vi.advanceTimersByTimeAsync(60_000);
+        confirm();
+        await vi.advanceTimersByTimeAsync(0);
+        // Another copy holds Echo, and may run the turn; then hands it back.
+        app.native.claim.mockResolvedValue(false);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Echo"]);
+        expect(app.run).not.toHaveBeenCalled();
+      } finally {
+        vi.useRealTimers();
+        warn.mockRestore();
+      }
+    });
+
+    it("pauses follow-ups for an agent another copy took during its check, once held again", async () => {
+      const asked = mention();
+      const other = ownerMessage(channel, "Birch, go on", nowSeconds(), [
+        ["p", sibling],
+      ]);
+      const local = auto(memoryStorage());
+      await writeInterrupted(local, bot, { [asked.id]: channel });
+      await writeInterrupted(local, sibling, { [other.id]: channel });
+      local.setItem(
+        `${AUTO_RESUMED_PREFIX}${sibling}`,
+        JSON.stringify([other.id]),
+      );
+      let open!: () => void;
+      const gate = new Promise<void>((done) => {
+        open = done;
+      });
+      let gated = true;
+      const storage: AgentStore = {
+        ...local,
+        read: async (key) => {
+          if (gated && key === `${AUTO_RESUMED_PREFIX}${sibling}`) await gate;
+          return local.read(key);
+        },
+      };
+      const birch = { ...echo, pubkey: sibling, name: "Birch" };
+      const notBirch = async (pubkey: string) => pubkey !== sibling;
+      let pause!: MockInstance<ReturnType<typeof followUpQueue>["pauseAfter"]>;
+      vi.useFakeTimers();
+      try {
+        const app = await setup({
+          storage,
+          identities: [echo, birch],
+          resumes: true,
+          history: [asked, other],
+          answer: ({ workingUntil }) => workingUntil(working()),
+          extend: ({ native, session }) => {
+            pause = vi.spyOn(followUpQueue(session), "pauseAfter");
+            native.claim.mockImplementation(notBirch);
+          },
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        expect(resumedOf(app.run)).toEqual(["Echo, go on (resumed)"]);
+        // Birch is held, and taken again while the check reads its record.
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        app.native.claim.mockImplementation(notBirch);
+        await vi.advanceTimersByTimeAsync(60_000);
+        gated = false;
+        open();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pause.mock.calls.map(([agent]) => agent)).not.toContain(sibling);
+        app.native.claim.mockResolvedValue(true);
+        await vi.advanceTimersByTimeAsync(60_000);
+        expect(names(app.service.snapshot().interrupted)).toEqual(["Birch"]);
+        expect(pause).toHaveBeenCalledWith(sibling, { [other.id]: channel });
+        pause.mockRestore();
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+  });
+
   it("resumes a placed mention in the place, and with the notes, its first turn was given", async () => {
     const first = await setup({ identities: [echo], resumes: true });
     await first.ctx
@@ -11965,6 +13032,10 @@ describe("a turn closing or reloading the app stopped", () => {
         plugin.agents.registerMentionPlacement?.({
           id: "where",
           place: async () => ({ topLevel: true, note: "Answer up top." }),
+        });
+        plugin.agents.registerMentionContext?.({
+          id: "opening",
+          note: () => "Opening context.",
         });
       })
       .await();
@@ -11994,6 +13065,10 @@ describe("a turn closing or reloading the app stopped", () => {
       resumes: true,
       history: [asked],
     });
+    second.plugin.agents.registerMentionContext?.({
+      id: "opening",
+      note: () => "Opening context.",
+    });
     await settle();
     // Its activity is where it was placed from the start, even while queued.
     const shown: unknown[] = [];
@@ -12011,6 +13086,124 @@ describe("a turn closing or reloading the app stopped", () => {
     expect(resumedOf(second.run)).toEqual(["Echo, go on (resumed)"]);
     expect(delivery?.place).toEqual({ channel, topLevel: true });
     expect(delivery?.agent.notes?.(channel)).toEqual(["Answer up top."]);
+  });
+
+  it("keeps a root mention's startup context out of other requests in the same channel session", async () => {
+    const app = await setup({ identities: [echo], invocationRouting: true });
+    const asOwner = (event: RelayEvent) => {
+      const owned = { ...event, pubkey: viewer };
+      proven.add(owned);
+      return owned;
+    };
+    const first = asOwner(mention());
+    const next = asOwner(
+      event("2".repeat(64), {
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    );
+    const reply = asOwner(
+      event("3".repeat(64), {
+        tags: [
+          ["h", channel],
+          ["p", bot],
+          ["e", first.id, "", "reply"],
+          ["buzz:invocation-intent", "1", bot],
+        ],
+      }),
+    );
+    const routed = {
+      root: first.id,
+      parent: reply.id,
+      turnContext: "Reply context.",
+    };
+    let acceptedRoute: Awaited<
+      ReturnType<NonNullable<Delivery["routeConversation"]>>
+    >;
+    app.run.mockImplementation(async ({ trigger, routeConversation }) => {
+      if (trigger.type === "mention" && trigger.event.id === reply.id) {
+        acceptedRoute = await routeConversation?.({
+          source: { channelId: channel, root: first.id },
+          conversation: { channelId: channel },
+        });
+      }
+    });
+    await app.ctx
+      .extend({ pluginOwner: { id: "examples", revision: "one" } })
+      .plugin((plugin) => {
+        plugin.agents.registerMentionContext?.({
+          id: "source",
+          note: ({ agent, channel: source, event: request }) =>
+            agent === bot && source === channel && request.id === first.id
+              ? "First request context."
+              : request.id === reply.id
+                ? "Root context must not reach this reply."
+                : undefined,
+        });
+        plugin.agents.registerSessionRouter({
+          id: "routing",
+          ready: async () => {},
+          matches: () => true,
+          invocationIntent: () => true,
+          route: async ({ event }) =>
+            event?.id === reply.id ? routed : undefined,
+          prepare: async () => undefined,
+        });
+      })
+      .await();
+
+    app.emit({ events: [first, next, reply], channelId: channel });
+    await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(3));
+    const deliveries = app.run.mock.calls.flatMap(([delivery]) =>
+      delivery.trigger.type === "mention"
+        ? [[delivery.trigger.event.id, delivery] as const]
+        : [],
+    );
+    const turns = new Map(deliveries);
+    // The second root uses the same note address before the first root reads it.
+    expect(turns.get(next.id)?.agent.notes?.(channel)).toEqual([]);
+    expect(turns.get(first.id)?.agent.notes?.(channel)).toEqual([
+      "First request context.",
+    ]);
+    expect(turns.get(reply.id)?.agent.notes?.(channel)).toEqual([]);
+    await vi.waitFor(() => expect(acceptedRoute).toEqual(routed));
+    await settle();
+    expect(app.run).toHaveBeenCalledTimes(3);
+  });
+
+  it("bounds the startup note and still delivers it when another source fails", async () => {
+    const app = await setup({ identities: [echo] });
+    const asked = { ...mention(), pubkey: viewer };
+    proven.add(asked);
+    await app.ctx
+      .extend({ pluginOwner: { id: "examples", revision: "one" } })
+      .plugin((plugin) => {
+        const agents = plugin.agents;
+        agents.registerMentionContext?.({
+          id: "tail",
+          note: () => " ".repeat(2000) + "x".repeat(2000),
+        });
+        agents.registerMentionContext?.({
+          id: "error",
+          note: () => {
+            throw new Error("Example source failed");
+          },
+        });
+        agents.registerMentionContext?.({
+          id: "beginning",
+          note: () => "Opening.",
+        });
+      })
+      .await();
+
+    app.emit({ events: [asked], channelId: channel });
+    await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+    const prefix = "Opening.\n\n";
+    expect(app.run.mock.calls[0]?.[0].agent.notes?.(channel)).toEqual([
+      prefix + "x".repeat(2000 - prefix.length),
+    ]);
   });
 
   it("hands the owner's top-level mention the place and note a plugin chose, and never asks about a thread reply or someone else's mention", async () => {
@@ -12082,11 +13275,17 @@ describe("a turn closing or reloading the app stopped", () => {
     // thread's root, once the agent reads it in this channel.
     let answer: { root: string } = { root: "f".repeat(64) };
     const place = vi.fn(async () => answer);
+    let startupRoot: string | undefined;
     let deliver!: NonNullable<Agents["deliverMention"]>;
     await app.ctx
       .extend({ pluginOwner: { id: "router", revision: "one" } })
       .plugin((plugin) => {
         plugin.agents.registerMentionPlacement?.({ id: "where", place });
+        plugin.agents.registerMentionContext?.({
+          id: "opening",
+          note: ({ event }) =>
+            event.id === startupRoot ? "Context for a new root." : undefined,
+        });
         const bound = plugin.agents.deliverMention;
         if (!bound) throw new Error("Expected deliverMention");
         deliver = bound.bind(plugin.agents);
@@ -12153,6 +13352,7 @@ describe("a turn closing or reloading the app stopped", () => {
       workingUntil(new Promise<void>((resolve) => (done = resolve))),
     );
     const asked = owned("Is the build green?");
+    startupRoot = asked.id;
     await expect(
       deliver(bot, asked, { note: "Smart routing picked you." }),
     ).resolves.toEqual({ status: "delivered" });
@@ -12169,9 +13369,8 @@ describe("a turn closing or reloading the app stopped", () => {
     expect(
       app.activity.reader.work().find((row) => row.messageId === asked.id),
     ).toMatchObject({ thread: true, threadRootId: earlier.id });
-    // The note is the turn's own, whatever conversation its harness keys,
-    // and never another request's.
-    expect(delivery.agent.notes?.(channel, asked.id)).toEqual([
+    // The placement note reaches the existing thread. Startup context is for new roots.
+    expect(delivery.agent.notes?.(channel, earlier.id)).toEqual([
       "Smart routing picked you.",
     ]);
     expect(delivery.agent.notes?.(channel, earlier.id)).toEqual([]);
@@ -12183,6 +13382,29 @@ describe("a turn closing or reloading the app stopped", () => {
       ]),
     );
     done();
+    // A harness that does not use host placement can open the original root
+    // while keeping its regular notes in the shared channel session.
+    const newRoot = owned("Summarize the latest result.");
+    startupRoot = newRoot.id;
+    let startupNotes: readonly string[] | undefined;
+    app.run.mockImplementationOnce(({ agent }) => {
+      startupNotes = takeNotesForActualTurn(
+        agent,
+        channel,
+        undefined,
+        newRoot.id,
+      );
+    });
+    await expect(deliver(bot, newRoot)).resolves.toEqual({
+      status: "delivered",
+    });
+    await vi.waitFor(() =>
+      expect(startupNotes).toEqual(["Context for a new root."]),
+    );
+    expect(app.run.mock.calls[1]?.[0].place).toEqual({
+      channel,
+      root: earlier.id,
+    });
     // Once only, never for an agent the message tags, and only the owner's
     // verified messages.
     await expect(deliver(bot, asked)).resolves.toEqual({
@@ -12205,7 +13427,7 @@ describe("a turn closing or reloading the app stopped", () => {
       reason: "unavailable",
     });
     await new Promise((resolve) => setTimeout(resolve, 20));
-    expect(app.run).toHaveBeenCalledOnce();
+    expect(app.run).toHaveBeenCalledTimes(2);
     // Only a plugin delivers one.
     await expect(
       app.ctx.agents.deliverMention?.(bot, owned("No plugin")),
@@ -13768,16 +14990,32 @@ it.each([false, true])(
   },
 );
 
-it.each([
+describe.each([
   { label: "every message matches", rate: 5, matching: 5, only: false },
   { label: "one in ten matches", rate: 10, matching: 1, only: true },
-])(
-  "does not give a busy watch's messages again after a restart: $label",
-  async ({ rate, matching, only }) => {
-    vi.useFakeTimers({ now: 1_000_000_000 });
+])("a busy watch where $label", ({ rate, matching, only }) => {
+  const start = 1_000_000_000;
+  const stranger = keypair();
+  let sent: RelayEvent[];
+  beforeAll(() => {
+    // Signed relay fixtures are setup, not part of the test's time budget:
+    // signing and checking these took nearly all of it. Each carries the
+    // second the test's clock reads when it is sent.
+    sent = Array.from({ length: 60 * rate }, (_, index) =>
+      eventDto(
+        message(
+          index % rate < matching ? author : stranger,
+          channel,
+          `message ${index}`,
+          start / 1000 + Math.floor(index / rate),
+        ),
+      ),
+    );
+  });
+  it("does not give its messages again after a restart", async () => {
+    vi.useFakeTimers({ now: start });
     try {
       const storage = memoryStorage();
-      const stranger = keypair();
       const first = await setup({ storage, identities: [echo] });
       await first.service.save(bot, {
         attentionEnabled: true,
@@ -13791,18 +15029,9 @@ it.each([
       });
       await vi.advanceTimersByTimeAsync(0);
       // A minute of traffic: more than the last read's lag holds at once.
-      const sent: ReturnType<typeof posted>[] = [];
-      for (let index = 0; index < 60 * rate; index++) {
-        const busy = eventDto(
-          message(
-            index % rate < matching ? author : stranger,
-            channel,
-            `message ${index}`,
-            nowSeconds(),
-          ),
-        );
+      for (const busy of sent) {
+        expect(busy.created_at).toBe(nowSeconds());
         first.history.push(busy);
-        sent.push(busy);
         first.emit({ events: [busy] });
         await vi.advanceTimersByTimeAsync(1_000 / rate);
       }
@@ -13819,8 +15048,8 @@ it.each([
     } finally {
       vi.useRealTimers();
     }
-  },
-);
+  });
+});
 
 it("does not wake a watch widened since for a message it heard before a restart", async () => {
   vi.useFakeTimers({ now: 1_000_000_000 });
@@ -14211,70 +15440,100 @@ it("finds an event stored late below where an interrupted read went on, and give
   }
 });
 
-it("gives no live message again after a restart when a polled watch hears more than it keeps", async () => {
-  vi.useFakeTimers({ now: 1_000_000_000 });
-  try {
-    const storage = memoryStorage();
-    const first = await setup({ storage, identities: [echo] });
-    await first.service.save(bot, {
-      attentionEnabled: true,
-      attention: {
-        "watch/chat": { ...chat["watch/chat"], channels: "all" },
-        "watch/channel": null,
-      },
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    // More than a stream keeps as heard, inside one overlap, while polls run.
-    const sent: ReturnType<typeof posted>[] = [];
-    for (let index = 0; index < 300; index++) {
-      const live = posted(`live ${index}`, nowSeconds());
-      first.history.push(live);
-      sent.push(live);
-      first.emit({ events: [live], channelId: channel });
+describe("a polled watch hearing a message every two seconds", () => {
+  const start = 1_000_000_000;
+  let sent: RelayEvent[];
+  beforeAll(() => {
+    // Signed relay fixtures are setup, not part of the test's time budget:
+    // signing these took most of it. Each carries the second the test's
+    // clock reads when it is sent.
+    sent = Array.from({ length: 300 }, (_, index) =>
+      posted(`live ${index}`, start / 1000 + 2 + 2 * index),
+    );
+  });
+  it("gives no live message again after a restart when a polled watch hears more than it keeps", async () => {
+    vi.useFakeTimers({ now: start });
+    try {
+      const storage = memoryStorage();
+      const first = await setup({ storage, identities: [echo] });
+      await first.service.save(bot, {
+        attentionEnabled: true,
+        attention: {
+          "watch/chat": { ...chat["watch/chat"], channels: "all" },
+          "watch/channel": null,
+        },
+      });
       await vi.advanceTimersByTimeAsync(2_000);
+      // More than a stream keeps as heard, inside one overlap, while polls run.
+      for (const live of sent) {
+        expect(live.created_at).toBe(nowSeconds());
+        first.history.push(live);
+        first.emit({ events: [live], channelId: channel });
+        await vi.advanceTimersByTimeAsync(2_000);
+      }
+      expect(heard(first.run).length).toBeGreaterThan(0);
+      first.connect(false);
+      const second = await setup({
+        storage,
+        identities: [echo],
+        history: sent,
+      });
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(heard(second.run)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(heard(first.run).length).toBeGreaterThan(0);
-    first.connect(false);
-    const second = await setup({ storage, identities: [echo], history: sent });
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(heard(second.run)).toEqual([]);
-  } finally {
-    vi.useRealTimers();
-  }
+  });
 });
 
-it("gives no live message again after a restart when a polled watch hears more between reads than it keeps", async () => {
-  vi.useFakeTimers({ now: 1_000_000_000 });
-  try {
-    const storage = memoryStorage();
-    const first = await setup({ storage, identities: [echo] });
-    await first.service.save(bot, {
-      attentionEnabled: true,
-      attention: {
-        "watch/chat": { ...chat["watch/chat"], channels: "all" },
-        "watch/channel": null,
-      },
-    });
-    await vi.advanceTimersByTimeAsync(2_000);
-    // Ten a second: more than it keeps as heard between two reads.
-    const sent: ReturnType<typeof posted>[] = [];
-    for (let second = 0; second < 60; second++) {
-      const batch = Array.from({ length: 10 }, (_, index) =>
-        posted(`live ${second}.${index}`, nowSeconds()),
-      );
-      first.history.push(...batch);
-      sent.push(...batch);
-      first.emit({ events: batch, channelId: channel });
-      await vi.advanceTimersByTimeAsync(1_000);
+describe("a polled watch hearing ten messages a second", () => {
+  const start = 1_000_000_000;
+  let batches: RelayEvent[][];
+  beforeAll(() => {
+    // Signed relay fixtures are setup, not part of the test's time budget:
+    // signing these 600 took most of it. Each second's ten carry the second
+    // the test's clock reads when they are sent.
+    batches = Array.from({ length: 60 }, (_, second) =>
+      Array.from({ length: 10 }, (_, index) =>
+        posted(`live ${second}.${index}`, start / 1000 + 2 + second),
+      ),
+    );
+  });
+  it("gives no live message again after a restart when a polled watch hears more between reads than it keeps", async () => {
+    vi.useFakeTimers({ now: start });
+    try {
+      const storage = memoryStorage();
+      const first = await setup({ storage, identities: [echo] });
+      await first.service.save(bot, {
+        attentionEnabled: true,
+        attention: {
+          "watch/chat": { ...chat["watch/chat"], channels: "all" },
+          "watch/channel": null,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(2_000);
+      // Ten a second: more than it keeps as heard between two reads.
+      const sent: RelayEvent[] = [];
+      for (const batch of batches) {
+        expect(batch[0]?.created_at).toBe(nowSeconds());
+        first.history.push(...batch);
+        sent.push(...batch);
+        first.emit({ events: batch, channelId: channel });
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      expect(heard(first.run).length).toBeGreaterThan(0);
+      first.connect(false);
+      const second = await setup({
+        storage,
+        identities: [echo],
+        history: sent,
+      });
+      await vi.advanceTimersByTimeAsync(2 * 60_000);
+      expect(heard(second.run)).toEqual([]);
+    } finally {
+      vi.useRealTimers();
     }
-    expect(heard(first.run).length).toBeGreaterThan(0);
-    first.connect(false);
-    const second = await setup({ storage, identities: [echo], history: sent });
-    await vi.advanceTimersByTimeAsync(2 * 60_000);
-    expect(heard(second.run)).toEqual([]);
-  } finally {
-    vi.useRealTimers();
-  }
+  });
 });
 
 it("reads what a route missed while it was down, though it comes back between reads", async () => {
@@ -16380,7 +17639,6 @@ it("creates a hosted agent through its provider, attesting the key it returns", 
       runtime: "example/cloud",
     },
   ]);
-  expect(choices.snapshot().identities.filter(canMessageAgent)).toHaveLength(1);
   expect(storage.get("buzz.agents.unfinished.v1")).toContain('"agents":[]');
 });
 
@@ -18055,7 +19313,12 @@ it("attributes accepted work to the exact invocation across sibling tasks, follo
   }
 });
 
-it("retries a failed request as the same mention, which stays seen and is saved as working only while it runs", async () => {
+it.each([
+  "before reading startup context",
+  "after reading startup context",
+  "after returning unsent startup context",
+  "after retaking returned startup context",
+] as const)("retries the same mention after a failure %s", async (failure) => {
   const f = await setup({ resumes: true });
   await f.service.create({ type: "example/echo", name: "Echo" });
   const asked = event("1", {
@@ -18065,17 +19328,40 @@ it("retries a failed request as the same mention, which stays seen and is saved 
       ["p", bot],
     ],
   });
-  let finish!: () => void;
-  f.run.mockRejectedValueOnce(new Error("Provider unavailable"));
-  f.run.mockImplementationOnce(async ({ routeConversation, workingUntil }) => {
-    const source = { channelId: channel, root: asked.id };
-    await routeConversation?.({ source, conversation: source });
-    workingUntil(
-      new Promise<void>((resolve) => {
-        finish = resolve;
-      }),
-    );
+  proven.add(asked);
+  f.plugin.agents.registerMentionContext?.({
+    id: "opening",
+    note: () => "Context for the first attempt.",
   });
+  let finish!: () => void;
+  let firstNotes: readonly string[] | undefined;
+  let retakenNotes: readonly string[] | undefined;
+  let retryNotes: readonly string[] | undefined;
+  f.run.mockImplementationOnce(async ({ agent }) => {
+    if (failure !== "before reading startup context")
+      firstNotes = agent.notes?.(channel);
+    if (
+      firstNotes &&
+      (failure === "after returning unsent startup context" ||
+        failure === "after retaking returned startup context")
+    )
+      agent.restoreNotes?.(channel, firstNotes);
+    if (failure === "after retaking returned startup context")
+      retakenNotes = agent.notes?.(channel);
+    throw new Error("Provider unavailable");
+  });
+  f.run.mockImplementationOnce(
+    async ({ agent, routeConversation, workingUntil }) => {
+      const source = { channelId: channel, root: asked.id };
+      await routeConversation?.({ source, conversation: source });
+      workingUntil(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      retryNotes = agent.notes?.(channel);
+    },
+  );
   f.emit({ events: [asked], channelId: channel });
   try {
     await vi.waitFor(() =>
@@ -18095,6 +19381,21 @@ it("retries a failed request as the same mention, which stays seen and is saved 
       channelId: channel,
     });
     expect(f.run.mock.calls[1]?.[0].trigger).not.toHaveProperty("resumed");
+    await vi.waitFor(() =>
+      expect(retryNotes).toEqual(
+        failure === "before reading startup context" ||
+          failure === "after returning unsent startup context"
+          ? ["Context for the first attempt."]
+          : [],
+      ),
+    );
+    expect(firstNotes).toEqual(
+      failure === "before reading startup context"
+        ? undefined
+        : ["Context for the first attempt."],
+    );
+    if (failure === "after retaking returned startup context")
+      expect(retakenNotes).toEqual(["Context for the first attempt."]);
     expect(f.activity.reader.work()[0]?.state).toBe("working");
     expect(readInterrupted(f.storage)).toEqual({
       [bot]: { [asked.id]: channel },
@@ -22877,6 +24178,34 @@ it("reads execution placement from saved state before projecting native defaults
   } finally {
     cached.mockRestore();
     await storage.set(key, null);
+    await f.ctx.fiber.dispose();
+  }
+});
+
+it("reads an agent a Delete left half done as needing that Delete, not as on another device", async () => {
+  const f = await setup({
+    listed: [record(sibling)],
+    identities: [{ ...here(sibling), name: "Stuck", deleting: true }],
+  });
+  await f.service.create({ type: "example/echo", name: "Reader" });
+  await vi.waitFor(() => expect(f.plugin.agents.handle(bot)).toBeDefined());
+  const handle = f.plugin.agents.handle(bot);
+  if (!handle?.readAgents) throw new Error("Missing read handle");
+  const unavailable =
+    "Stuck's Delete didn't finish. Delete it again to finish.";
+  const stuck = {
+    pubkey: sibling,
+    unavailable,
+    modelSettings: { unavailable },
+  };
+  try {
+    expect(await handle.readAgents(sibling)).toMatchObject(stuck);
+    const all = await handle.readAgents();
+    expect(all).toContainEqual(expect.objectContaining(stuck));
+    expect(
+      [all].flat().filter(({ pubkey }) => pubkey === sibling),
+    ).toHaveLength(1);
+  } finally {
     await f.ctx.fiber.dispose();
   }
 });
@@ -29885,4 +31214,77 @@ it("gives channel templates saved teams on a host without native agents", async 
   });
   await service.removeTeam("crew");
   expect(service.local()).toMatchObject({ status: "unavailable", teams: [] });
+});
+
+it("moves the progress of every stream of an agent with many watches on a tick without delay", async () => {
+  // The clock that times the tick stays real.
+  vi.useFakeTimers({
+    now: 1_700_000_000_000,
+    toFake: [
+      "Date",
+      "setTimeout",
+      "clearTimeout",
+      "setInterval",
+      "clearInterval",
+    ],
+  });
+  try {
+    // A watch names at most a hundred channels: twenty watches, 2000 streams.
+    const channels = Array.from(
+      { length: 2000 },
+      (_, index) =>
+        `0b8e2a3c-1d4f-4a5b-8c6d-${index.toString(16).padStart(12, "0")}`,
+    );
+    const watches = Object.fromEntries(
+      Array.from({ length: 20 }, (_, index) => [
+        `watch/chat${index}`,
+        {
+          ...chat["watch/chat"],
+          channels: channels.slice(index * 100, (index + 1) * 100),
+        },
+      ]),
+    );
+    const storage = memoryStorage();
+    const { service } = await setup({
+      storage,
+      identities: [echo],
+      extend: ({ session }) => {
+        // Every channel of the watch is live, so a tick moves its progress.
+        vi.spyOn(session.live, "snapshot").mockReturnValue({
+          status: "connected",
+          routes: channels.map((id) => ({
+            id: `channel:${id}`,
+            channelId: id,
+            status: "live",
+            replay: "unknown",
+          })),
+        } as unknown as ReturnType<typeof session.live.snapshot>);
+      },
+    });
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        ...watches,
+        "watch/channel": null,
+      },
+    });
+    const through = () =>
+      Object.values(watchCheckpoints(storage)).map(({ through }) => through);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const first = through();
+    expect(first).toHaveLength(channels.length);
+    await vi.advanceTimersByTimeAsync(5_000);
+    const started = performance.now();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const elapsed = performance.now() - started;
+    // Each stream moved on, and the tick took a small part of a second: it
+    // took about a second when each stream copied every other's progress.
+    expect(through().every((value, index) => value > (first[index] ?? 0))).toBe(
+      true,
+    );
+    expect(elapsed).toBeLessThan(500);
+  } finally {
+    vi.useRealTimers();
+  }
 });

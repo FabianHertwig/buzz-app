@@ -24,6 +24,8 @@ export class ApiCapacity extends ApiNotSent {
 export type ApiFailure = Readonly<{
   error: string;
   code?: string;
+  /** The relay's id for this failure (`/buzz/v1` errors), for support. */
+  requestId?: string;
   quota?: "api";
   paused?: true;
   retryAfterMs?: number;
@@ -197,14 +199,25 @@ export function apiFailure(status: number, value: unknown): ApiFailure {
     ...((status === 401 || status === 403) && reason ? { denied: true } : {}),
   };
 }
+/** A route's own reading of a JSON error body it knows: an exact refusal to
+ * keep, and for an API whose errors are structured, whether the relay denied
+ * the request or rate-limited the lane. Undefined leaves the generic reading. */
+export type FailureReason = (
+  body: unknown,
+  status: number,
+  headers: Headers,
+) =>
+  | string
+  | Pick<
+      ApiFailure,
+      "error" | "code" | "requestId" | "denied" | "quota" | "retryAfterMs"
+    >
+  | undefined;
 /** Consumes one bounded error body; success payloads remain their owner's concern.
  * `reason` may keep an exact, caller-allowed upstream refusal from that body. */
 export async function readApiFailure(
   response: Response,
-  reason?: (
-    body: unknown,
-    status: number,
-  ) => string | Pick<ApiFailure, "error" | "code"> | undefined,
+  reason?: FailureReason,
 ): Promise<ApiFailure> {
   if (!response.body) return apiFailure(response.status, undefined);
   const reader = response.body.getReader();
@@ -231,7 +244,9 @@ export async function readApiFailure(
       );
     }
     const failure = apiFailure(response.status, body);
-    const allowed = failure.quota ? undefined : reason?.(body, response.status);
+    const allowed = failure.quota
+      ? undefined
+      : reason?.(body, response.status, response.headers);
     return allowed
       ? {
           ...failure,
@@ -407,10 +422,7 @@ export async function admittedApiRequest(
   request: () => Promise<Response>,
   signal?: AbortSignal,
   priority: Ticket["priority"] = "foreground",
-  reason?: (
-    body: unknown,
-    status: number,
-  ) => string | Pick<ApiFailure, "error" | "code"> | undefined,
+  reason?: FailureReason,
   migrationWrite = false,
 ): Promise<Response> {
   return lane.run(

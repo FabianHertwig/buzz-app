@@ -763,6 +763,9 @@ const ENDING_REASONS: Record<SignInEnding["reason"], string> = {
   // its time is when Buzz logged it.
   "already-ended": "Sign-in ended",
   "not-confirmed": "Sign-in check couldn’t finish",
+  // A saved sign-in this device can't use stays saved until a new sign-in
+  // replaces it; native doesn't list it again while its entry is kept.
+  unusable: "Saved sign-in couldn’t be used",
 };
 
 /** What held up a check that left a sign-in unconfirmed (`unconfirmed()` in
@@ -774,6 +777,24 @@ const UNCONFIRMED_DETAILS: Readonly<Record<string, string>> = {
   "clock-unavailable": "Buzz couldn’t read this device’s clock.",
   "storage-unavailable": "Buzz couldn’t access secure storage.",
   "storage-busy": "Secure storage was busy.",
+};
+
+/** Why a saved sign-in couldn't be used here (`unusable_saved_record` in
+ * mod.rs). */
+const UNUSABLE_DETAILS: Readonly<Record<string, string>> = {
+  "device-key-unavailable":
+    "This computer’s secure key for it was missing or couldn’t be used.",
+  "credential-mode-changed":
+    "It was saved for another way of signing in than the server uses now.",
+  "dpop-refused": "The server didn’t accept this computer’s secure key.",
+};
+
+/** The detail lines for each reason whose failure code Settings words. */
+const ENDING_DETAILS: Partial<
+  Record<SignInEnding["reason"], Readonly<Record<string, string>>>
+> = {
+  "not-confirmed": UNCONFIRMED_DETAILS,
+  unusable: UNUSABLE_DETAILS,
 };
 
 /** What lets the next check pass, for each `UNCONFIRMED_DETAILS` code. */
@@ -805,11 +826,10 @@ function uncheckedSignIn(failure: string) {
   return detail && `${saved} ${detail} ${UNCONFIRMED_ADVICE[failure]}`;
 }
 
-/** What held up a check that couldn't finish, when Buzz knows. */
+/** What held up a check that couldn't finish, or why a saved sign-in
+ * couldn't be used, when Buzz knows. */
 function endingDetail({ reason, failure }: SignInEnding) {
-  return reason === "not-confirmed" && failure
-    ? UNCONFIRMED_DETAILS[failure]
-    : undefined;
+  return failure ? ENDING_DETAILS[reason]?.[failure] : undefined;
 }
 
 /** A sign-out native couldn't finish, with Try again. Its server's card

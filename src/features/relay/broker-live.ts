@@ -26,6 +26,8 @@ import {
   type LiveSnapshot,
   type LiveRoute,
   type LiveSubscription,
+  type OwnFilter,
+  type OwnSink,
 } from "./live";
 import { yieldToHost } from "./yield";
 import { freezeArray } from "../../shared/freeze-array.ts";
@@ -82,11 +84,13 @@ export function subscribeBrokerTraffic(
   };
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
   let heartbeat: ReturnType<typeof setTimeout> | undefined;
-  // NIP-AR syncs ride the stream: one host REQ each, ended when the stream ends.
-  type BrokerSync = {
+  // NIP-AR and live-only own-record syncs ride the stream: one host REQ each,
+  // ended when the stream ends.
+  type BrokerSync = (
+    | { kind: "artifact"; filter: ArtifactSyncFilter; sink: ArtifactSyncSink }
+    | { kind: "own"; filters: readonly OwnFilter[]; sink: OwnSink }
+  ) & {
     id: string;
-    filter: ArtifactSyncFilter;
-    sink: ArtifactSyncSink;
     sent?: number;
   };
   const syncs = new Map<string, BrokerSync>();
@@ -100,14 +104,16 @@ export function subscribeBrokerTraffic(
   };
   // A refusal the host sends before it allocates anything.
   class SyncRefused extends Error {}
+  const syncRoute = (kind: BrokerSync["kind"]) =>
+    kind === "own" ? "stream-own-sync" : "stream-artifact-sync";
   /** End `id` on the host. The host remembers a close that arrives before
    * its open, so the order of the two POSTs does not matter. If the close
    * itself has no known outcome, the stream is reset: the host ends every
    * sync with its stream, so no host sync can outlive this one. */
-  function retireSync(id: string) {
+  function retireSync(kind: BrokerSync["kind"], id: string) {
     if (closed || !streamId) return;
     const current = generation;
-    void fetch(`${endpoint}/stream-artifact-sync-close`, {
+    void fetch(`${endpoint}/${syncRoute(kind)}-close`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
@@ -120,22 +126,26 @@ export function subscribeBrokerTraffic(
       .then((response) => {
         // 404: the stream, and so every sync on it, is already gone.
         if (!response.ok && response.status !== 404)
-          throw new Error("Artifact sync close failed");
+          throw new Error("Sync close failed");
       })
       .catch(() => {
         if (!closed && current === generation)
-          controller?.abort(new Error("Artifact sync close interrupted"));
+          controller?.abort(new Error("Sync close interrupted"));
       });
   }
   function openSync(sync: BrokerSync) {
     if (closed || !streamId) return;
     const current = generation;
     sync.sent = current;
-    void fetch(`${endpoint}/stream-artifact-sync`, {
+    const payload =
+      sync.kind === "own"
+        ? { streamId, id: sync.id, filters: sync.filters }
+        : { streamId, id: sync.id, filter: sync.filter };
+    void fetch(`${endpoint}/${syncRoute(sync.kind)}`, {
       method: "POST",
       credentials: "same-origin",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ streamId, id: sync.id, filter: sync.filter }),
+      body: JSON.stringify(payload),
       signal: AbortSignal.any([
         controller?.signal ?? new AbortController().signal,
         AbortSignal.timeout(5000),
@@ -154,7 +164,7 @@ export function subscribeBrokerTraffic(
         syncs.delete(sync.id);
         // A timeout, network error or 5xx does not say whether the host
         // opened the sync: end it there too, so it cannot hold a slot.
-        if (!(error instanceof SyncRefused)) retireSync(sync.id);
+        if (!(error instanceof SyncRefused)) retireSync(sync.kind, sync.id);
         sync.sink.closed(
           `error: ${error instanceof Error ? error.message : "broker sync failed"}`,
         );
@@ -309,7 +319,7 @@ export function subscribeBrokerTraffic(
               presenceAuthors.includes(verified.pubkey)
             )
               callbacks.presence?.(verified);
-          } else if (kind === "artifact-sync") {
+          } else if (kind === "artifact-sync" || kind === "own-sync") {
             const frame = data as {
               id?: unknown;
               type?: unknown;
@@ -318,7 +328,11 @@ export function subscribeBrokerTraffic(
             };
             const sync =
               typeof frame.id === "string" ? syncs.get(frame.id) : undefined;
-            if (sync && sync.sent === current) {
+            if (
+              sync &&
+              sync.kind === (kind === "own-sync" ? "own" : "artifact") &&
+              sync.sent === current
+            ) {
               if (frame.type === "event") {
                 if (wasPrepared) {
                   if (!verified)
@@ -491,7 +505,10 @@ export function subscribeBrokerTraffic(
                       prepared.set(frame, verify.prepare(event));
                   } else if (frame.kind === "presence") {
                     prepared.set(frame, verify.prepare(frame.data));
-                  } else if (frame.kind === "artifact-sync") {
+                  } else if (
+                    frame.kind === "artifact-sync" ||
+                    frame.kind === "own-sync"
+                  ) {
                     const syncFrame = frame.data as {
                       id?: unknown;
                       type?: unknown;
@@ -503,6 +520,8 @@ export function subscribeBrokerTraffic(
                         : undefined;
                     if (
                       sync &&
+                      sync.kind ===
+                        (frame.kind === "own-sync" ? "own" : "artifact") &&
                       sync.sent === current &&
                       syncFrame.type === "event"
                     )
@@ -789,7 +808,12 @@ export function subscribeBrokerTraffic(
         );
         return () => {};
       }
-      const sync: BrokerSync = { id: `s${++syncSerial}`, filter, sink };
+      const sync: BrokerSync = {
+        kind: "artifact",
+        id: `s${++syncSerial}`,
+        filter,
+        sink,
+      };
       syncs.set(sync.id, sync);
       queueMicrotask(() => {
         if (syncs.get(sync.id) === sync && sync.sent === undefined)
@@ -799,7 +823,31 @@ export function subscribeBrokerTraffic(
         if (syncs.get(sync.id) !== sync) return;
         syncs.delete(sync.id);
         // A sync opened on an earlier stream ended with that stream.
-        if (sync.sent === generation) retireSync(sync.id);
+        if (sync.sent === generation) retireSync(sync.kind, sync.id);
+      };
+    },
+    followOwn(filters, sink) {
+      if (closed) {
+        queueMicrotask(() =>
+          sink.closed("unsupported: relay session disposed"),
+        );
+        return () => {};
+      }
+      const sync: BrokerSync = {
+        kind: "own",
+        id: `o${++syncSerial}`,
+        filters: filters.map((filter) => ({ ...filter })),
+        sink,
+      };
+      syncs.set(sync.id, sync);
+      queueMicrotask(() => {
+        if (syncs.get(sync.id) === sync && sync.sent === undefined)
+          openSync(sync);
+      });
+      return () => {
+        if (syncs.get(sync.id) !== sync) return;
+        syncs.delete(sync.id);
+        if (sync.sent === generation) retireSync(sync.kind, sync.id);
       };
     },
     watchPresence(authors) {

@@ -18,13 +18,14 @@ import {
   MEDIA_TARGET_TAG,
   type ChannelMessage,
 } from "./contracts";
-import { messageAuthor } from "./fold";
+import { messageAuthor, threadTitleDecision } from "./fold";
 import { isThreadContent, threadReference } from "./thread-reference";
 import { reactionTarget as reactionTargetId } from "./reaction-target";
 import { safeMessageUrl } from "./message-content";
 import type { EventData } from "./events";
-import type { Outbox, OutboxRecovery } from "./outbox";
+import type { Outbox, OutboxRecovery, OutgoingEvent } from "./outbox";
 import { signedMessageTokenTags } from "../messages/message-tokens";
+import { canClaimThreadTitle } from "../messages/thread-title-line";
 import type { AgentInvocationIntent } from "../agents/session-admission";
 import { PIN_KIND, UNPIN_KIND } from "./pins";
 import type { RelaySession } from "./session";
@@ -60,6 +61,8 @@ export type RunPick = Readonly<{ model?: string; effort?: string }>;
 /** The model and effort picked for each addressed agent, by pubkey. */
 export type MentionPicks = Readonly<Record<string, RunPick>>;
 
+const NO_OPERATIONS: readonly OutgoingEvent[] = Object.freeze([]);
+
 /** Domain convenience only. Delivery and read reconciliation remain session-owned. */
 export function createMessages(
   outbox: Outbox | undefined,
@@ -86,6 +89,18 @@ export function createMessages(
     channelId: string,
     rootId: string,
   ) => ((agentPubkey: string) => boolean) | undefined,
+  /** Changes whenever `find` may answer differently. Without it, nothing
+   * resolved from `find` is reused between calls. */
+  evidenceRevision?: () => string,
+  /** A message as the relay holds it now, with this device's unsent edits of
+   * it: its row and the edits and deletions read, folding in edits by
+   * `owner`, its author's verified agent owner. Undefined once deleted. */
+  currentMessage?: (
+    message: EventData,
+    owner: string | undefined,
+  ) => Promise<
+    { row: ChannelMessage; events: readonly EventData[] } | undefined
+  >,
 ) {
   const writer = (
     kind: number,
@@ -97,6 +112,22 @@ export function createMessages(
     if (!outbox?.supports(kind))
       throw new Error("This connection cannot publish that operation");
     return outbox;
+  };
+  /** `author`'s agent owner, from its NIP-OA attestation in a profile read
+   * for this call, or undefined when it has none or it can't be verified. */
+  const verifiedOwner = async (author: string) => {
+    if (!profiles) return undefined;
+    await profiles.ensure([author]);
+    const profile = profiles.event?.(author);
+    if (
+      !profile ||
+      profile.pubkey !== author ||
+      profile.kind !== 0 ||
+      !hasEventProof(profile)
+    )
+      return undefined;
+    const owner = await attestedOwner(profile);
+    return profiles.event?.(author)?.id === profile.id ? owner : undefined;
   };
   const ownedMessage = (event: EventData) =>
     !!viewer && messageAuthor(event, signingAuthority) === viewer;
@@ -465,6 +496,118 @@ export function createMessages(
       );
     return event;
   };
+  const messageTemplate = (
+    channelId: string,
+    content: string,
+    mentions: readonly string[],
+    attachments: readonly UploadedAttachment[],
+    references: readonly string[],
+    picks: MentionPicks,
+  ) => {
+    if (!channelId) throw new Error("A channel is required");
+    const message = attachmentMessage(content, attachments, relayOrigin);
+    return {
+      kind: 9,
+      content: text(message.content),
+      tags: [
+        ["h", channelId],
+        ...mentionTags(channelId, withDmAgents(channelId, mentions)),
+        ...referenceTags(references),
+        ...pickTags(channelId, mentions, picks),
+        ...emojiTags(content),
+        ...message.tags,
+        ...signedMessageTokenTags(),
+      ],
+    };
+  };
+  const replyTemplate = (
+    channelId: string,
+    rootId: string,
+    content: string,
+    mentions: readonly string[],
+    attachments: readonly UploadedAttachment[],
+    parentId: string,
+    references: readonly string[],
+    picks: MentionPicks,
+    mediaTargetUrl?: string,
+  ) => {
+    if (!channelId) throw new Error("A channel is required");
+    if (!/^[0-9a-f]{64}$/.test(rootId))
+      throw new Error("A valid thread root is required");
+    if (!/^[0-9a-f]{64}$/.test(parentId))
+      throw new Error("A valid reply parent is required");
+    const mediaTarget = mediaTargetUrl
+      ? safeMessageUrl(mediaTargetUrl)
+      : undefined;
+    if (mediaTargetUrl && !mediaTarget)
+      throw new Error("A valid media target is required");
+    const message = attachmentMessage(content, attachments, relayOrigin);
+    const recipients = mentionTags(
+      channelId,
+      withDmAgents(channelId, mentions),
+    );
+    return {
+      kind: 9,
+      content: text(message.content),
+      tags: [
+        ["h", channelId],
+        ...(parentId === rootId ? [] : [["e", rootId, "", "root"]]),
+        ["e", parentId, "", "reply"],
+        ...recipients,
+        ...invocationTags(channelId, rootId, parentId, recipients),
+        ...referenceTags(references),
+        ...pickTags(channelId, mentions, picks),
+        ...(mediaTarget ? [[MEDIA_TARGET_TAG, mediaTarget]] : []),
+        ...emojiTags(content),
+        ...message.tags,
+        ...signedMessageTokenTags(),
+      ],
+    };
+  };
+  // Every message row asks which unconfirmed reaction operations name it.
+  // Resolving a deletion's target scans loaded events, so answer all rows from
+  // one pass over the outbox, reused while the outbox snapshot and the
+  // evidence `find` reads stay the same.
+  let operationsByTarget:
+    | {
+        raw: readonly OutgoingEvent[];
+        evidence: string;
+        byTarget: ReadonlyMap<string, readonly OutgoingEvent[]>;
+      }
+    | undefined;
+  const reactionTargetOf = (event: Pick<EventData, "kind" | "tags">) => {
+    if (event.kind === 7) return reactionTargetId(event);
+    const target = event.tags.find(([name]) => name === "e")?.[1];
+    if (event.kind !== 5 || !target) return undefined;
+    const original = find(target);
+    return original?.kind === 7 ? reactionTargetId(original) : undefined;
+  };
+  const unconfirmedReactions = (raw: readonly OutgoingEvent[]) => {
+    const evidence = evidenceRevision?.();
+    if (
+      evidence !== undefined &&
+      operationsByTarget?.raw === raw &&
+      operationsByTarget.evidence === evidence
+    )
+      return operationsByTarget.byTarget;
+    const byTarget = new Map<string, OutgoingEvent[]>();
+    for (const item of raw) {
+      if (
+        item.delivery !== "sending" &&
+        item.delivery !== "failed" &&
+        item.delivery !== "unknown"
+      )
+        continue;
+      const target = reactionTargetOf(item.event);
+      if (target === undefined) continue;
+      const items = byTarget.get(target);
+      if (items) items.push(item);
+      else byTarget.set(target, [item]);
+    }
+    operationsByTarget =
+      evidence === undefined ? undefined : { raw, evidence, byTarget };
+    return byTarget;
+  };
   return Object.freeze({
     forwardProblem(
       channelId: string,
@@ -490,23 +633,37 @@ export function createMessages(
       references: readonly string[] = [],
       picks: MentionPicks = {},
     ) {
-      if (!channelId) throw new Error("A channel is required");
-      const message = attachmentMessage(content, attachments, relayOrigin);
-      return writer(9, channelId).send(
-        {
-          kind: 9,
-          content: text(message.content),
-          tags: [
-            ["h", channelId],
-            ...mentionTags(channelId, withDmAgents(channelId, mentions)),
-            ...referenceTags(references),
-            ...pickTags(channelId, mentions, picks),
-            ...emojiTags(content),
-            ...message.tags,
-            ...signedMessageTokenTags(),
-          ],
-        },
+      const out = writer(9, channelId);
+      return out.send(
+        messageTemplate(
+          channelId,
+          content,
+          mentions,
+          attachments,
+          references,
+          picks,
+        ),
         ...(recovery ? [recovery] : []),
+      );
+    },
+    /** The unsigned message `send` would publish, for a scheduled send. */
+    sendTemplate(
+      channelId: string,
+      content: string,
+      mentions: readonly string[] = [],
+      attachments: readonly UploadedAttachment[] = [],
+      references: readonly string[] = [],
+      picks: MentionPicks = {},
+    ) {
+      if (!canWrite(channelId))
+        throw new Error("You don’t have write access to this conversation.");
+      return messageTemplate(
+        channelId,
+        content,
+        mentions,
+        attachments,
+        references,
+        picks,
       );
     },
     /** Forward only the reconciled row supplied by an authorized source reader. */
@@ -674,43 +831,115 @@ export function createMessages(
       picks: MentionPicks = {},
       mediaTargetUrl?: string,
     ) {
-      if (!channelId) throw new Error("A channel is required");
-      if (!/^[0-9a-f]{64}$/.test(rootId))
-        throw new Error("A valid thread root is required");
-      if (!/^[0-9a-f]{64}$/.test(parentId))
-        throw new Error("A valid reply parent is required");
-      const mediaTarget = mediaTargetUrl
-        ? safeMessageUrl(mediaTargetUrl)
-        : undefined;
-      if (mediaTargetUrl && !mediaTarget)
-        throw new Error("A valid media target is required");
-      const message = attachmentMessage(content, attachments, relayOrigin);
       const out = writer(9, channelId);
-      const recipients = mentionTags(
-        channelId,
-        withDmAgents(channelId, mentions),
+      return out.send(
+        replyTemplate(
+          channelId,
+          rootId,
+          content,
+          mentions,
+          attachments,
+          parentId,
+          references,
+          picks,
+          mediaTargetUrl,
+        ),
       );
-      return out.send({
-        kind: 9,
-        content: text(message.content),
-        tags: [
-          ["h", channelId],
-          ...(parentId === rootId ? [] : [["e", rootId, "", "root"]]),
-          ["e", parentId, "", "reply"],
-          ...recipients,
-          ...invocationTags(channelId, rootId, parentId, recipients),
-          ...referenceTags(references),
-          ...pickTags(channelId, mentions, picks),
-          ...(mediaTarget ? [[MEDIA_TARGET_TAG, mediaTarget]] : []),
-          ...emojiTags(content),
-          ...message.tags,
-          ...signedMessageTokenTags(),
-        ],
-      });
+    },
+    /** The unsigned reply `reply` would publish, for a scheduled send. */
+    replyTemplate(
+      channelId: string,
+      rootId: string,
+      content: string,
+      mentions: readonly string[] = [],
+      attachments: readonly UploadedAttachment[] = [],
+      parentId: string = rootId,
+      references: readonly string[] = [],
+      picks: MentionPicks = {},
+      mediaTargetUrl?: string,
+    ) {
+      if (!canWrite(channelId))
+        throw new Error("You don’t have write access to this conversation.");
+      return replyTemplate(
+        channelId,
+        rootId,
+        content,
+        mentions,
+        attachments,
+        parentId,
+        references,
+        picks,
+        mediaTargetUrl,
+      );
     },
     /** Supply the current folded attachmentSourceId, or the row ID for original media. */
     edit: (messageId: string, content: string, attachmentSourceId: string) =>
       edit(messageId, content, attachmentSourceId),
+    /** Makes (`true`) or withdraws (`false`) the NIP-TT thread-title claim
+     * on the viewer's own top-level message, in an edit that keeps the
+     * content, attachments and custom emoji the message shows. It reads the
+     * message's edits from the relay first, so an edit made on another device
+     * is never rolled back. Rejects for a reply, another person's message, a
+     * claim on a message the title line can't show, and a withdrawal that
+     * would drop structured `message-data`, and a message whose shown edit
+     * isn't its signer's. Resolves to the edit's event ID;
+     * delivery follows the outbox like any edit. Hosts without this method do
+     * not read claims in edits. */
+    async setThreadTitle(
+      message: Pick<ChannelMessage, "id">,
+      claimed: boolean,
+    ): Promise<string> {
+      const original = find(message.id);
+      if (original?.kind !== 9 || threadReference(original))
+        throw new Error(
+          "Only a loaded top-level message can be a thread title",
+        );
+      // A claim counts only from the key that signed the message.
+      if (!viewer || original.pubkey !== viewer)
+        throw new Error("Only your own messages can be thread titles");
+      const channelId = original.tags.find((tag) => tag[0] === "h")?.[1];
+      if (!channelId) throw new Error("Message has no channel");
+      if (!currentMessage)
+        throw new Error("This connection can’t read the message’s edits");
+      const outbox = writer(40003, channelId);
+      // An agent's owner can edit its messages. The owner is verified here,
+      // not peeked from a cache that may not have it yet.
+      const owner = await verifiedOwner(
+        messageAuthor(original, signingAuthority),
+      );
+      // The body comes from the relay, never the caller or a window that may
+      // have missed an edit: a stale body would roll that edit back.
+      const current = await currentMessage(original, owner);
+      if (!current) throw new Error("This message was deleted");
+      const { row, events } = current;
+      // An agent owner's edit shows, but a decision copies only the signer's
+      // edits: republishing those would roll the owner's edit back.
+      if (
+        row.editId &&
+        events.find((event) => event.id === row.editId)?.pubkey !==
+          original.pubkey
+      )
+        throw new Error("This message shows an edit by someone else");
+      if (claimed && !canClaimThreadTitle(row))
+        throw new Error("This message can’t be shown as a thread title");
+      if (!claimed && row.messageData)
+        throw new Error(
+          "This message’s structured data can’t be kept in an edit",
+        );
+      const decision = threadTitleDecision(
+        original,
+        events,
+        claimed,
+        row.attachmentSourceId,
+      );
+      if (!decision.content.trim()) throw new Error("Message is empty");
+      return outbox.send({
+        kind: 40003,
+        content: decision.content,
+        tags: [["h", channelId], ["e", original.id], ...decision.tags],
+        ...(decision.after !== undefined ? { supersedes: decision.after } : {}),
+      });
+    },
     /** Verified owner edit. Empty text removes the message, as in the composer.
      * As a guest it signs only once `profiles.owner` names the viewer; an
      * earlier call fails delivery as read-only, and `retry(id)` resends it.
@@ -725,16 +954,7 @@ export function createMessages(
       if (!original || !viewer || !profiles)
         throw new Error("Load the owned agent's message before editing it");
       const author = messageAuthor(original, signingAuthority);
-      await profiles.ensure([author]);
-      const profile = profiles.event?.(author);
-      if (
-        !profile ||
-        profile.pubkey !== author ||
-        profile.kind !== 0 ||
-        !hasEventProof(profile) ||
-        (await attestedOwner(profile)) !== viewer ||
-        profiles.event?.(author)?.id !== profile.id
-      )
+      if ((await verifiedOwner(author)) !== viewer)
         throw new Error("Only an agent's verified owner can edit its messages");
       const authorization = { agentId: author, ownerId: viewer };
       const { content, attachmentSourceId: source } =
@@ -803,12 +1023,15 @@ export function createMessages(
           });
         }
       : undefined,
-    reactionTarget(event: Pick<EventData, "kind" | "tags">) {
-      if (event.kind === 7) return reactionTargetId(event);
-      const target = event.tags.find(([name]) => name === "e")?.[1];
-      if (event.kind !== 5 || !target) return undefined;
-      const original = find(target);
-      return original?.kind === 7 ? reactionTargetId(original) : undefined;
+    reactionTarget: reactionTargetOf,
+    /** The sending, failed or unknown reaction operations in `snapshot` that
+     * name `messageId`, in snapshot order. Costs one pass per snapshot, however
+     * many messages ask. */
+    unconfirmedReactions(
+      snapshot: readonly OutgoingEvent[],
+      messageId: string,
+    ): readonly OutgoingEvent[] {
+      return unconfirmedReactions(snapshot).get(messageId) ?? NO_OPERATIONS;
     },
     retry(id: string) {
       outbox?.retry(id);

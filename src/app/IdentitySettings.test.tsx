@@ -392,7 +392,11 @@ const tenEvents: SignInEnding[] = [
     reason: "not-confirmed",
     failure: "storage-busy",
   },
-  { at: "2026-01-06T12:00:00Z", reason: "signed-out", failure: null },
+  {
+    at: "2026-01-06T12:00:00Z",
+    reason: "unusable",
+    failure: "dpop-refused",
+  },
   { at: "2026-01-07T13:00:00Z", reason: "expired", failure: null },
 ];
 
@@ -427,7 +431,9 @@ it("lists recent sign-in events closed, after the account's actions, newest firs
   const rows = within(events).getAllByRole("listitem");
   expect(rows.map((row) => row.textContent)).toEqual([
     expect.stringMatching(/^Sign-in expiredRecorded .+$/),
-    expect.stringMatching(/^Signed out on this deviceRecorded .+$/),
+    expect.stringMatching(
+      /^Saved sign-in couldn’t be usedRecorded .+The server didn’t accept this computer’s secure key\.$/,
+    ),
     expect.stringMatching(
       /^Sign-in check couldn’t finishRecorded .+Secure storage was busy\.$/,
     ),

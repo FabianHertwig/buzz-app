@@ -80,6 +80,8 @@ import {
 } from "../../shared/design-system/ui/NavigationItem";
 import type { Navigation } from "../../features/navigation/controller";
 import { SoloChatMenuItems } from "./SoloChatMenu";
+import { MarkAllReadItem } from "../../features/communities/CommunityPickerItem";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import styles from "./SoloWorkspaces.module.css";
 import channelStyles from "./Channels.module.css";
@@ -326,6 +328,7 @@ export function SoloWorkspaces({
     void preferences.reorderSections(`group:${id}`, reordered).catch(() => {});
   };
   const showsUnreadsFirst = useSidebarUnreadsFirst(scope);
+  const notify = useToastNotification();
   const waiting = useWaitingChannels(
     session.unread,
     snapshot.data?.muted,
@@ -653,6 +656,11 @@ export function SoloWorkspaces({
               </MenuIcon>
               Move down
             </MenuItem>
+            <MarkAllReadItem
+              unread={session.unread}
+              channelIds={new Set(project.rows.map(({ id }) => id))}
+              notify={notify}
+            />
             <MenuItem onClick={() => setSettingsFor(project)}>
               Workspace settings
             </MenuItem>
@@ -705,7 +713,6 @@ export function SoloWorkspaces({
             }
             actions={
               <>
-                {trailing?.hasInteractiveDecoration && newTask}
                 {overflow}
                 {newTask == null &&
                   (trailing?.metadata == null ||
@@ -729,7 +736,7 @@ export function SoloWorkspaces({
                         )}
                     </>
                   )}
-                {!trailing?.hasInteractiveDecoration && newTask}
+                {newTask}
               </>
             }
           >

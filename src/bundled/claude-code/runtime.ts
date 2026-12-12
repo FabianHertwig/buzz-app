@@ -2396,6 +2396,7 @@ export class ClaudeRuntime {
       contextRoot,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(section ? { project: section } : {}),
       ...(scope === "community" && project

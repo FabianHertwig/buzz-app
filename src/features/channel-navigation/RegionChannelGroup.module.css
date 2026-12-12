@@ -66,6 +66,10 @@
     grid-template-columns: minmax(0, 1fr);
   }
 
+  .teamRow:not(:has(> [data-action-menu-open], :focus-visible)) {
+    --team-row-accessory-hold: var(--sidebar-action-hover-duration, 0s);
+  }
+
   .teamRowSlot > [data-solo-channel-new-task] {
     position: absolute;
     z-index: 2;
@@ -73,19 +77,34 @@
     inset-inline-end: var(--space-2);
     color: var(--text-subtle);
     opacity: 0;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        background-color var(--duration-state) var(--easing-state),
+        color var(--duration-state) var(--easing-state),
+        opacity
+        var(--team-row-task-fade-duration, var(--team-row-accessory-hold, 0s))
+        var(--easing-state);
+    }
   }
 
-  /* Keep the native Actions button at the edge when the task action is present.
-     The task action sits right beside it: Actions is the row's compact action
-     size, inset by the row fill's end. */
-  .teamRow:has(> :first-child > [data-channel-row-action])
-    > .teamRowSlot
-    > [data-solo-channel-new-task] {
-    inset-inline-end: calc(
-      var(--channel-row-fill-end, 0%) +
-      var(--space-6) +
-      var(--space-1)
-    );
+  /* New task follows Actions, as in group headings, so it keeps the edge and
+     Actions moves in beside it. Narrow rows hide New task: Actions stays put. */
+  @container solo-channel-group (width > 9rem) {
+    :where(.teamRow:has(> :first-child > [data-channel-row-action]))
+      > .teamRowSlot
+      > [data-solo-channel-new-task] {
+      inset-inline-end: var(--channel-row-fill-end, 0%);
+    }
+
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-new-task])
+      > :first-child
+      > [data-channel-row-action] {
+      inset-inline-end: calc(
+        var(--channel-row-fill-end, 0%) +
+        var(--size-control-sm)
+      );
+    }
   }
 
   /* On the row's pill the action darkens instead of gaining its own fill. */
@@ -130,36 +149,64 @@
     opacity: 0;
   }
 
+  /* An open Actions menu holds this state after the pointer moves into it,
+     so the badges stay hidden instead of returning under the moved button. */
   .teamRow:has(
     > :first-child:hover,
+    > [data-action-menu-open],
     > .teamRowSlot > :not(.teamRowBody):hover,
     :focus-visible
   ) {
-    & [data-solo-channel-new-task],
-    & > .teamRowSlot > [data-solo-disclosure] {
+    & > .teamRowSlot > [data-solo-channel-new-task] {
+      --team-row-task-fade-duration: 0s;
       opacity: 1;
     }
 
-    /* The task action takes the place of the row's badges, where it shows. */
-    @container solo-channel-group (width > 9rem) {
-      &:has(> .teamRowSlot > [data-solo-channel-new-task]) > :first-child {
+    & > .teamRowSlot > [data-solo-disclosure] {
+      opacity: 1;
+    }
+  }
+
+  @container solo-channel-group (width > 9rem) {
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-new-task]) {
+      /* Let the plus and ellipsis fade before restoring the title and badges. */
+      & > :first-child [data-channel-id] {
+        transition:
+          var(--navigation-item-transition),
+          padding-inline-end var(--team-row-accessory-hold, 0s) step-end;
+
+        /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+        & :global(.navigation-item-trailing) {
+          transition:
+            visibility 0s var(--team-row-accessory-hold, 0s),
+            position 0s var(--team-row-accessory-hold, 0s) allow-discrete;
+        }
+      }
+
+      &:has(
+          > :first-child:hover,
+          > [data-action-menu-open],
+          > .teamRowSlot > :not(.teamRowBody):hover,
+          :focus-visible
+        )
+        > :first-child {
         & [data-channel-id] {
           padding-inline-end: calc(var(--size-control-sm) + var(--space-1));
+          transition: var(--navigation-item-transition);
 
-          /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; a class selector, not [class~=], because Chromium treats [class~=] as a class-attribute feature and this :has() rule would restyle every classed element in the sidebar on unread changes. */
+          /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid an attribute selector in this :has() rule. */
           & :global(.navigation-item-trailing) {
-            display: none;
+            position: absolute;
+            visibility: hidden;
+            transition: none;
           }
         }
 
-        /* Fade before the portaled plus even while it holds the pointer. */
+        /* Clip immediately, even when only the portaled control is hovered. */
         /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
         &:has(> [data-channel-row-action]) :global(.navigation-item-label) {
-          mask-image: linear-gradient(
-            to left,
-            transparent calc(var(--size-control-sm) + var(--space-1)),
-            black calc(var(--size-control-sm) + var(--space-3))
-          );
+          clip-path: inset(0 calc(var(--size-control-sm) + var(--space-1)) 0 0);
+          transition: none;
         }
       }
     }
@@ -167,6 +214,7 @@
 
   .teamRow:has(
       > :first-child:hover,
+      > [data-action-menu-open],
       > .teamRowSlot > :not(.teamRowBody):hover,
       > :first-child :focus-visible,
       > .teamRowSlot > :not(.teamRowBody):focus-visible
@@ -177,22 +225,39 @@
   }
 }
 
-/* The Lead chip follows the channel name. The name's space and the chip share
-   this geometry, so the name truncates before the chip. */
-.leadSpace,
-.leadSlot [data-team-row-lead] {
-  padding-inline: var(--space-1) var(--space-2);
+/* Row controls follow the channel name. The name's space and the controls
+   share this geometry, so the name truncates before them. */
+.controlSpace,
+[data-channel-sidebar-row] > .controlSlot {
+  gap: var(--space-1);
 }
 
-.leadSpace {
+.controlSpace > .control,
+.controlSlot [data-team-row-control] {
+  padding-inline: var(--space-2);
+
+  &[data-icon] {
+    padding-inline-start: var(--space-1);
+  }
+
+  &[data-icon]:not([data-text]) {
+    padding-inline-end: var(--space-1);
+  }
+}
+
+.controlSpace {
   display: inline-flex;
   flex: none;
-  align-items: center;
-  gap: var(--space-row-gap);
   visibility: hidden;
 }
 
-.leadIcon {
+.controlSpace > .control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-row-gap);
+}
+
+.controlIcon {
   display: inline-flex;
   flex: none;
   align-items: center;
@@ -201,32 +266,38 @@
   block-size: var(--space-4);
 }
 
-.leadIcon > * {
+.controlIcon > * {
   max-inline-size: 100%;
   max-block-size: 100%;
 }
 
-/* The chip sits over its space, beside the row's button, not inside it. It
-   stacks above the resting, invisible New task, which shares its place. */
-[data-channel-sidebar-row] > .leadSlot {
+/* The controls sit over their space, beside the row's button, not inside it.
+   They stack above the resting, invisible New task, which shares their place. */
+
+[data-channel-sidebar-row] > .controlSlot {
   position: absolute;
   z-index: 3;
   display: flex;
   translate: 0 -50%;
 }
-.leadControls {
+
+.controlWrap {
   display: flex;
 }
 
 /* A translucent pill in the row's ink reads on its rest, hover and selected
    fills alike. */
-.leadSlot [data-team-row-lead] {
-  --lead-ink: var(--text-standard);
-  --interaction-fill: color-mix(in srgb, var(--lead-ink) 8%, transparent);
-  --interaction-hover: color-mix(in srgb, var(--lead-ink) 14%, transparent);
-  --interaction-pressed: color-mix(in srgb, var(--lead-ink) 20%, transparent);
+.controlSlot [data-team-row-control] {
+  --control-ink: var(--text-standard);
+  --interaction-fill: color-mix(in srgb, var(--control-ink) 8%, transparent);
+  --interaction-hover: color-mix(in srgb, var(--control-ink) 14%, transparent);
+  --interaction-pressed: color-mix(
+    in srgb,
+    var(--control-ink) 20%,
+    transparent
+  );
 
-  /* The Lead task is open: the chip takes the selected fill. */
+  /* The control's destination is open: it takes the selected fill. */
   &[aria-current] {
     --text-standard: var(--text-sidebar-selected);
     --interaction-fill: var(--surface-sidebar-selected);
@@ -235,35 +306,87 @@
   }
 }
 
-/* On the selected row's fill the chip stays a pill in the fill's ink. */
-[data-channel-sidebar-row][data-selected] > .leadSlot [data-team-row-lead] {
-  --lead-ink: var(--text-sidebar-selected);
+/* On the selected row's fill the controls stay pills in the fill's ink. */
+
+[data-channel-sidebar-row][data-selected]
+  > .controlSlot
+  [data-team-row-control] {
+  --control-ink: var(--text-sidebar-selected);
   --text-standard: var(--text-sidebar-selected);
-  --interaction-fill: color-mix(in srgb, var(--lead-ink) 16%, transparent);
-  --interaction-hover: color-mix(in srgb, var(--lead-ink) 24%, transparent);
-  --interaction-pressed: color-mix(in srgb, var(--lead-ink) 32%, transparent);
+  --interaction-fill: color-mix(in srgb, var(--control-ink) 16%, transparent);
+  --interaction-hover: color-mix(in srgb, var(--control-ink) 24%, transparent);
+  --interaction-pressed: color-mix(
+    in srgb,
+    var(--control-ink) 32%,
+    transparent
+  );
 }
 
-/* A narrow row keeps the avatar; the name still names the Lead. */
+/* A narrow row keeps a control's icon and drops its text; the label still
+   names it. A control without an icon keeps its text. */
 @container solo-channel-group (max-width: 12rem) {
-  .leadText {
-    display: none;
-  }
+  .controlSpace > .control[data-icon],
+  .controlSlot [data-team-row-control][data-icon] {
+    padding-inline-end: var(--space-1);
 
-  .leadSpace,
-  .leadSlot [data-team-row-lead] {
-    padding-inline: var(--space-1);
+    & .controlText {
+      display: none;
+    }
   }
 }
 
 @media (hover: hover) and (pointer: fine) {
-  /* The row's revealed actions cover its trailing edge: keep the chip clear. */
+  /* The row's revealed actions cover its trailing edge: keep the controls clear. */
   .teamRow:has(
     > :first-child:hover,
     > :first-child[data-action-menu-open],
     > .teamRowSlot > :not(.teamRowBody):hover,
     :focus-visible
-  ) .leadSpace {
+  ) .controlSpace {
     margin-inline-end: calc(var(--sidebar-row-action-size) + var(--space-1));
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* A selected Team row's revealed actions cover its trailing edge: keep its
+     panel buttons clear, as its controls are. */
+  .teamRow:has(
+    > :first-child:hover,
+    > :first-child[data-action-menu-open],
+    > .teamRowSlot > :not(.teamRowBody):hover,
+    :focus-visible
+  ) [data-row-button-space] {
+    margin-inline-end: calc(var(--sidebar-row-action-size) + var(--space-1));
+  }
+
+  /* Shown panel buttons follow the controls, and take over keeping clear. */
+  :where(html[data-keyboard-navigation])
+    .teamRow:has(> :first-child :focus-visible)
+    .controlSpace:has(+ [data-row-button-space]) {
+    margin-inline-end: 0;
+  }
+
+  .teamRow:has(
+      > :first-child:hover,
+      > :first-child[data-action-menu-open],
+      > .teamRowSlot > :not(.teamRowBody):hover
+    )
+    .controlSpace:has(+ [data-row-button-space]) {
+    margin-inline-end: 0;
+  }
+
+  /* They stay while its portaled controls hold the pointer, as the row's
+     other actions do. */
+  .teamRow:has(> .teamRowSlot > :not(.teamRowBody):hover)
+    > :first-child
+    [data-row-button-space] {
+    display: inline-flex;
+  }
+
+  .teamRow:has(> .teamRowSlot > :not(.teamRowBody):hover)
+    > :first-child
+    > [data-row-button-slot] {
+    opacity: 1;
+    pointer-events: auto;
   }
 }

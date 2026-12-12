@@ -12934,11 +12934,25 @@ it("ignores retained conversation folders for remote community admission", async
   }
 });
 
-it("starts a preparing community turn on a new app-server when Huddle speech will not stop", async () => {
+it("retakes a preparing turn's returned notes on a new app-server and leaves none for Retry", async () => {
   vi.stubGlobal("RTCPeerConnection", class {});
   const f = fixture();
   const d = f.delivery("typed in another conversation");
   const { config } = scoped(d);
+  const startupNote = "Context for this request only.";
+  const pending = [startupNote];
+  const delivery = {
+    ...d,
+    channelId: "other",
+    config,
+    agent: {
+      ...d.agent,
+      notes: () => pending.splice(0),
+      restoreNotes: (_channel: string, notes: readonly string[]) => {
+        pending.unshift(...notes);
+      },
+    },
+  };
   f.huddleChannels.add("room");
   const spawn = f.spawn.getMockImplementation();
   if (!spawn) throw new Error("Missing spawn fixture");
@@ -12953,12 +12967,22 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
   const preparing = deferred<void>();
   const core = deferred<string | null | undefined>();
   f.failing.add("turn/interrupt");
-  f.core.mockImplementationOnce(() => {
-    preparing.resolve();
-    return core.promise;
-  });
   try {
-    await f.runtime.run({ ...d, channelId: "other", config });
+    await f.runtime.run({ ...f.delivery("first typed request"), config });
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    f.core.mockImplementationOnce(() => {
+      preparing.resolve();
+      return core.promise;
+    });
+    // A steer can take the notes before Codex queues the same request as a turn.
+    f.failures.set("turn/steer", "no active turn to steer");
+    await f.runtime.run(delivery);
+    await vi.waitFor(() =>
+      expect(
+        inputText(f.sent.find((wire) => wire.method === "turn/steer")),
+      ).toContain(startupNote),
+    );
+    await f.complete(0, "");
     await preparing.promise;
     f.emit({
       method: "turn/started",
@@ -12966,10 +12990,34 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
     });
     core.resolve(undefined);
     await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
-    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-    expect(inputText(f.starts()[0])).toContain("typed in another conversation");
-    await f.complete(0, "");
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+    const restarted = f.starts()[1];
+    if (!restarted) throw new Error("Expected restarted turn");
+    expect(inputText(restarted)).toContain("typed in another conversation");
+    expect(inputText(restarted)).toContain(startupNote);
+
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: (restarted.params as { threadId: string }).threadId,
+        turn: {
+          id: "turn-2",
+          status: "failed",
+          error: { message: "Provider unavailable" },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(f.publish.mock.calls.at(-1)?.[0]).toMatchObject({
+        content: expect.stringContaining("Provider unavailable"),
+      }),
+    );
+    await f.runtime.run(delivery);
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+    expect(inputText(f.starts()[2])).not.toContain(startupNote);
+    await f.complete(2, "");
   } finally {
+    core.resolve(undefined);
     f.runtime.dispose();
     await connection.close();
   }

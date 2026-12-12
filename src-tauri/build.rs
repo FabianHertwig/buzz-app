@@ -427,7 +427,7 @@ fn configure_federated_identity() {
     println!("cargo:rerun-if-env-changed=BUZZ_DEV_VIEWER");
     let local = std::path::PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap())
         .join("../.env.local");
-    println!("cargo:rerun-if-changed={}", local.display());
+    build_env::watch_local_env(&local);
     let servers = federated_identity_servers(&local, |key| std::env::var(key).ok());
     if !servers.is_empty() {
         println!(
@@ -492,5 +492,24 @@ mod tests {
             let ids: Vec<_> = servers.iter().map(|config| config.id.as_str()).collect();
             assert_eq!(ids, fi, "{mode}");
         }
+    }
+
+    #[test]
+    fn federated_identity_servers_cover_added_and_opt_out_configs() {
+        let directory = tempfile::tempdir().unwrap();
+        let local = directory.path().join(".env.local");
+        let fixture = r#"{"version":1,"id":"ci-fi","identityOrigin":"https://identity.example.test","communityHosts":["relay.example.test"],"adapterBase":"https://identity.example.test/api/goose/nip-fa","apiBasePath":"/api/goose/"}"#;
+        let added = super::federated_identity_servers(&local, |key| match key {
+            super::FEDERATED_IDENTITY => Some(fixture.to_string()),
+            "BUZZ_BUILDERLAB_URL" => Some(String::new()),
+            _ => None,
+        });
+        let added_ids: Vec<_> = added.iter().map(|config| config.id.as_str()).collect();
+        assert_eq!(added_ids, ["ci-fi", "bb-public"]);
+
+        let opt_out = super::federated_identity_servers(&local, |key| {
+            (key == super::FEDERATED_IDENTITY).then(String::new)
+        });
+        assert!(opt_out.is_empty());
     }
 }

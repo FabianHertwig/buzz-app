@@ -1,4 +1,5 @@
 import { scanMarkdown } from "../relay/message-content";
+import { labeledAddress } from "./link-forms";
 import { preparedMarkdown, recentResults } from "./markdown-preparation";
 import { messageLinkParts } from "./message-link-parts";
 
@@ -34,13 +35,15 @@ export const httpsUrl = (value: string) => {
 export type PreviewLink = Readonly<{
   url: string;
   /** Where in `content` the link that earned the card begins, when it is
-   * written so that rewriting it to `<url>` keeps all the author wrote. */
+   * written so that putting its address in `<…>` keeps all the author wrote:
+   * `<url>`, or `[label](<url>)` for a link with a label of its own. */
   at?: number | undefined;
 }>;
 
 /** The HTTPS links a message's prose names, in order, once each: bare,
- * labeled and reference links, but not `<url>`, which asks for no preview,
- * nor links in code or spoilers, nor ones naming one of `exclude`. */
+ * labeled and reference links, but not `<url>` or `[label](<url>)`, which ask
+ * for no preview, nor links in code or spoilers, nor ones naming one of
+ * `exclude`. */
 export function previewLinks(
   content: string,
   exclude: readonly string[] = [],
@@ -109,15 +112,22 @@ function findPreviewLinks(
       hidden.some(([from, to]) => at >= from && at < to);
     if (node.type === "link" || node.type === "linkReference") {
       if (start === undefined || source[start] === "<" || inside(start)) return;
+      if (node.type === "linkReference") {
+        add(scan.definitions.get(node.identifier?.toLowerCase() ?? ""));
+        return;
+      }
       const [label] = node.children ?? [];
+      const address =
+        source[start] === "[" && end !== undefined
+          ? labeledAddress(node, source, start, end)
+          : undefined;
+      if (address?.angle) return;
       add(
-        node.type === "link"
-          ? node.url
-          : scan.definitions.get(node.identifier?.toLowerCase() ?? ""),
-        node.type === "link" &&
-          node.children?.length === 1 &&
-          label?.type === "text" &&
-          label.value === node.url
+        node.url,
+        address ||
+          (node.children?.length === 1 &&
+            label?.type === "text" &&
+            label.value === node.url)
           ? start
           : undefined,
       );

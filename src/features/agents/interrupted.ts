@@ -77,13 +77,29 @@ export function interruptedChannels(turns: InterruptedTurns = {}) {
 }
 
 export function readInterrupted(storage: AgentStore): Interrupted {
+  return interruptedOf(
+    storage.keys().map((key) => [key, storage.get(key)] as const),
+  );
+}
+
+/** What is saved now, also by another program sharing agent storage, which
+ * this program's copy shows only after a restart. */
+export async function readSavedInterrupted(
+  storage: AgentStore,
+): Promise<Interrupted> {
+  return interruptedOf(Object.entries(await storage.scan(INTERRUPTED_PREFIX)));
+}
+
+function interruptedOf(
+  entries: readonly (readonly [string, string | null])[],
+): Interrupted {
   const turns: Record<string, InterruptedTurns> = {};
-  for (const key of storage.keys()) {
+  for (const [key, value] of entries) {
     if (!key.startsWith(INTERRUPTED_PREFIX)) continue;
     const agent = key.slice(INTERRUPTED_PREFIX.length);
     let stored: unknown;
     try {
-      stored = JSON.parse(storage.get(key) ?? "null");
+      stored = JSON.parse(value ?? "null");
     } catch {
       continue;
     }

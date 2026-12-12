@@ -463,3 +463,20 @@ it("gives large reads their own deadline; a joining read keeps it", async () => 
   await failures;
   expect(wire.signal?.aborted).toBe(true);
 });
+
+it("refuses filters past the 64 KiB request budget in UTF-8 bytes", async () => {
+  const { read, next } = setup();
+  const filters = (search: string) => [{ kinds: [9], search, limit: 10 }];
+  const overhead = JSON.stringify(filters("")).length;
+  // Three bytes per character: the most that fit, then one more.
+  const fits = Math.floor((64 * 1024 - overhead) / 3);
+  const accepted = read(filters("€".repeat(fits)));
+  next().respond([]);
+  expect(await accepted).toEqual([]);
+  await expect(read(filters("€".repeat(fits + 1)))).rejects.toThrow(
+    "request budget",
+  );
+  await expect(
+    read(filters("a".repeat(64 * 1024 - overhead + 1))),
+  ).rejects.toThrow("request budget");
+});

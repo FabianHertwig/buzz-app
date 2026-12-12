@@ -598,6 +598,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         description:
           "Review repository activity and share detailed project updates with your community and collaborators.",
         apiVersion: 1,
+        updates: { defaultEnabled: true },
         host: {
           commands: [{ id: "check", program: "example-cli", args: ["status"] }],
         },
@@ -1219,7 +1220,12 @@ test("Retry recovers installed activation without installing or enabling again",
     {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.retry", name: "Retry example", apiVersion: 1 },
+      manifest: {
+        id: "example.retry",
+        name: "Retry example",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+      },
       code: "export function apply() { globalThis.retryAttempts = (globalThis.retryAttempts ?? 0) + 1; if (globalThis.retryAttempts === 1) throw new Error('Temporary startup failure'); }",
     },
   ]);
@@ -1558,7 +1564,12 @@ for (const source of ["folder", "git"]) {
     const sample = {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.recovery", name: "Recovery", apiVersion: 1 },
+      manifest: {
+        id: "example.recovery",
+        name: "Recovery",
+        apiVersion: 1,
+        ...(source === "folder" && { updates: { defaultEnabled: true } }),
+      },
     };
     await nativeImports(page, [sample]);
     await openPlugins(page, app.origin);

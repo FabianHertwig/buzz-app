@@ -190,15 +190,36 @@ it("a send held back before the relay saw it fails without being refused", async
   expect(h.outbox.snapshot()[0]).toMatchObject({ delivery: "failed" });
   expect(h.outbox.snapshot()[0]?.refused).toBeUndefined();
 });
-it("failed sends remain retryable, and retry republishes exactly the same signed event", async () => {
+it("publishes an artifact deletion with only the supplied envelope tags", async () => {
   const h = setup();
-  await h.open();
-  const id = h.send();
-  const event = await h.signNext();
-  const rejectedPublication = h.publications.shift();
+  await h.outbox.ready();
+  const tags = [
+    ["ar", "1"],
+    ["d", "2776d1c2-1a5a-4b88-b656-5dc6c86b66b8"],
+    ["h", "732c5a1a-8545-42e9-b5b2-c6405ee7f198"],
+    ["type", "test.subscription"],
+    ["op", "delete"],
+    ["prev", "a".repeat(64)],
+  ];
+  const id = h.outbox.send({ kind: 45010, content: "", tags });
+  await h.signNext();
+  expect(h.publications[0]?.event).toMatchObject({ id, content: "", tags });
+});
+it("failed sends remain retryable, and retry republishes exactly the same signed event", async () => {
+  const storage = memoryStorage();
+  const before = setup(storage);
+  await before.open();
+  const id = before.send();
+  const event = await before.signNext();
+  const rejectedPublication = before.publications.shift();
   assert.exists(rejectedPublication);
   rejectedPublication.reject(new PublishRejected("Not allowed"));
   await flush();
+  expect(before.outbox.snapshot()[0]?.refused).toBe(true);
+  // The refusal survives a restart.
+  before.dispose();
+  const h = setup(storage);
+  await h.open();
   expect(h.session.channels.window("c").rows[0]).toMatchObject({
     delivery: "failed",
     deliveryError: "Not allowed",
@@ -208,7 +229,8 @@ it("failed sends remain retryable, and retry republishes exactly the same signed
   h.outbox.retry(id);
   expect(h.outbox.snapshot()[0]?.refused).toBeUndefined();
   await flush();
-  expect(h.sign).toHaveBeenCalledTimes(1);
+  expect(before.sign).toHaveBeenCalledTimes(1);
+  expect(h.sign).not.toHaveBeenCalled();
   expect(h.publications).toHaveLength(1);
   expect(h.publications[0]?.event).toEqual(event);
   const publication = h.publications.shift();

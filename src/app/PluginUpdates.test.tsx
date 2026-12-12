@@ -200,7 +200,7 @@ function managedFixture() {
   const imports = {
     ...f.imports,
     checkFolder: vi.fn(async () => ({ revision: "new" })),
-    previewFolder: vi.fn(async () => null),
+    previewFolder: vi.fn(async (): Promise<ImportPreview | null> => null),
     folder: vi.fn(async () => null),
     checkPath: vi.fn(async () => null),
     files: vi.fn(async () => null),
@@ -285,6 +285,111 @@ it("leaves an update queued during an unrelated manager edit, then opens a usabl
   } finally {
     finish?.(f.state().configuration as StorageResult);
     await mutation;
+    view.unmount();
+    await f.dispose();
+  }
+});
+
+it("reviews and installs a queued folder update from its saved folder", async () => {
+  const f = managedFixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  f.imports.checkFolder.mockImplementation(async () => f.candidate);
+  f.imports.previewFolder.mockImplementation(async () => ({
+    token: "folder-preview",
+    source: "/plugins/notes",
+    commit: null,
+    candidates: [f.candidate],
+    warnings: [],
+  }));
+  const view = f.mount();
+  try {
+    await screen.findByRole("button", {
+      name: "Update Notes. You confirm before it installs.",
+    });
+    const capability = f.installRequests.updates;
+    const token = capability?.getSnapshot().candidates[0]?.token;
+    if (!capability || !token) throw new Error("Expected a folder candidate");
+    act(() => {
+      capability.queueUpdates([token]);
+    });
+    const review = await screen.findByRole("dialog", { name: "Update Notes" });
+    const update = await within(review).findByRole("button", {
+      name: "Update",
+    });
+    expect(f.imports.previewFolder).toHaveBeenCalledExactlyOnceWith(
+      f.plugin.manifest.id,
+    );
+    expect(f.imports.install).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(update);
+    });
+    expect(f.imports.install).toHaveBeenCalledWith("folder-preview", ".");
+    expect(f.imports.checkGit).not.toHaveBeenCalled();
+    expect(f.imports.git).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    await f.dispose();
+  }
+});
+
+it("closes a queued folder review while its folder is still loading", async () => {
+  const f = managedFixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  f.imports.checkFolder.mockImplementation(async () => f.candidate);
+  f.imports.previewFolder.mockImplementation(() => new Promise(() => {}));
+  const view = f.mount();
+  try {
+    await screen.findByRole("button", {
+      name: "Update Notes. You confirm before it installs.",
+    });
+    const capability = f.installRequests.updates;
+    const token = capability?.getSnapshot().candidates[0]?.token;
+    if (!capability || !token) throw new Error("Expected a folder candidate");
+    let queue: ReturnType<typeof capability.queueUpdates>;
+    act(() => {
+      queue = capability.queueUpdates([token]);
+    });
+    const accepted = queue;
+    if (!accepted) throw new Error("Expected an admitted queue");
+    await waitFor(() => expect(f.imports.previewFolder).toHaveBeenCalled());
+    const review = await screen.findByRole("dialog");
+    fireEvent.click(within(review).getByRole("button", { name: "Close" }));
+    await waitFor(() =>
+      expect(capability.getQueue(accepted.id)?.status).toBe("cancelled"),
+    );
+    expect(f.imports.install).not.toHaveBeenCalled();
+  } finally {
+    view.unmount();
+    await f.dispose();
+  }
+});
+
+it("keeps a folder row clear until Check again's folder read finishes", async () => {
+  const f = managedFixture();
+  f.plugin.updateSource = { root: "/plugins/notes", path: "." };
+  f.candidate.revision = f.plugin.revision;
+  let finish!: () => void;
+  f.imports.checkFolder
+    .mockRejectedValueOnce(new Error("Folder unavailable"))
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve(f.candidate);
+        }),
+    );
+  const view = f.mount();
+  try {
+    fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
+    await waitFor(() => expect(f.imports.checkFolder).toHaveBeenCalledTimes(2));
+    await act(async () => {});
+    expect(screen.queryByText("Couldn’t check for updates.")).toBeNull();
+    expect(document.querySelector('[aria-busy="true"]')).not.toBeNull();
+    await act(async () => finish());
+    await waitFor(() =>
+      expect(document.querySelector('[aria-busy="true"]')).toBeNull(),
+    );
+    expect(screen.queryByText("Couldn’t check for updates.")).toBeNull();
+  } finally {
     view.unmount();
     await f.dispose();
   }
@@ -416,6 +521,30 @@ async function after(ms: number) {
   await act(() => vi.advanceTimersByTimeAsync(ms));
   await act(() => vi.advanceTimersByTimeAsync(1_000));
 }
+
+it("keeps a shown update in the top bar through configuration recovery", async () => {
+  vi.useFakeTimers();
+  const visibility = vi
+    .spyOn(document, "visibilityState", "get")
+    .mockReturnValue("visible");
+  const f = fixture();
+  const ready = f.state().configuration;
+  const notices = () =>
+    screen.queryAllByRole("button", { name: /^Update Notes\./ });
+  const view = f.mount();
+  try {
+    await after(0);
+    expect(notices()).toHaveLength(1);
+    await act(async () => f.emit({ configuration: { status: "loading" } }));
+    expect(notices()).toHaveLength(0);
+    await act(async () => f.emit({ configuration: ready }));
+    await after(0);
+    expect(notices()).toHaveLength(1);
+  } finally {
+    view.unmount();
+    visibility.mockRestore();
+  }
+});
 
 it("shows a new update in the top bar at most every 2 hours by default, then offers only the latest release", async () => {
   vi.useFakeTimers();
@@ -710,6 +839,50 @@ it.each(["checks disabled", "signature repaired"] as const)(
     expect(f.installImport).not.toHaveBeenCalled();
   },
 );
+
+it("offers folder updates found by one check together when they arrive apart", async () => {
+  const f = fixture();
+  const configuration = f.state().configuration;
+  if (configuration.status !== "ready") throw new Error("Expected catalog");
+  const notes: PluginInfo = {
+    ...f.plugin,
+    updateSource: { root: "/plugins/notes", path: "." },
+  };
+  const other: PluginInfo = {
+    ...f.plugin,
+    manifest: { ...f.plugin.manifest, id: "example.other", name: "Other" },
+    updateSource: { root: "/plugins/other", path: "." },
+  };
+  const reads = new Map<string, () => void>();
+  const checkFolder = vi.fn(
+    (id: string) =>
+      new Promise<typeof f.candidate>((resolve) => {
+        const plugin = id === other.manifest.id ? other : notes;
+        reads.set(id, () =>
+          resolve({ ...f.candidate, manifest: plugin.manifest }),
+        );
+      }),
+  );
+  Object.assign(f.imports, { checkFolder });
+  f.emit({
+    configuration: {
+      ...configuration,
+      catalog: { ...configuration.catalog, plugins: [notes, other] },
+    },
+  });
+  f.mount();
+  await waitFor(() => expect(reads.size).toBe(2));
+  await act(async () => {
+    reads.get(notes.manifest.id)?.();
+  });
+  expect(screen.queryByRole("button", { name: /^Update Notes\b/ })).toBeNull();
+  await act(async () => {
+    reads.get(other.manifest.id)?.();
+  });
+  expect(
+    await screen.findByRole("button", { name: "Update 2 plugins" }),
+  ).toBeInTheDocument();
+});
 
 it("offers several plugin updates from one top-bar menu", async () => {
   const user = userEvent.setup();

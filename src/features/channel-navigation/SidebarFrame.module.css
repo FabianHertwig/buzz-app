@@ -224,12 +224,12 @@
   color: var(--text-row-selected);
 }
 
-/* A selected destination carries its fill's ink. A current Lead chip marks
+/* A selected destination carries its fill's ink. A current row control marks
    only itself, so its row keeps its own ink. */
 .sidebar [data-selected],
 .sidebar
   :is([data-channel-sidebar-row], [data-solo-menu-id]):has(
-    [aria-current="page"]:not([data-team-row-lead])
+    [aria-current="page"]:not([data-team-row-control])
   ) {
   --text-standard: var(--text-row-selected);
 }

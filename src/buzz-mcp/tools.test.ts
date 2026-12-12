@@ -14,7 +14,7 @@ import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
 import { ATTENTION_TOOLS } from "./attention";
 import { createHash } from "node:crypto";
-import { callTool, memoryVersion, TOOLS } from "./tools";
+import { callTool, memoryVersion, quoted, TOOLS } from "./tools";
 import { callSessionTool, sessionTools } from "./session-tools";
 import { PLUGIN_TOOLS } from "./plugins";
 import { BESTIE_TOOLS } from "./bestie";
@@ -513,6 +513,35 @@ it("signs the turn's triggering request separately from the flattened reply", as
   expect(published).toHaveLength(1);
 });
 
+it("claims a new top-level agents post as its thread's title only where the title row shows it", async () => {
+  const { client, published } = fake(community);
+  const context = { channel: "chan", root };
+  await callTool(client, context, "send", {
+    channel: "chan",
+    text: "Task 1: fix the flaky login test",
+    audience: "agents",
+    title: true,
+  });
+  expect(published[0]?.tags).toEqual([
+    ["h", "chan"],
+    ["audience", "agents"],
+    ["thread-title", "1"],
+  ]);
+  const top = { channel: "chan", text: "Task 2", audience: "agents" };
+  for (const [args, refusal] of [
+    [{ ...top, title: "yes" }, "title must be true or false."],
+    [{ ...top, channel: undefined }, "send it without reply"],
+    [{ ...top, audience: "everyone" }, "title needs audience agents."],
+    [{ ...top, audience: "details" }, "title needs audience agents."],
+    [{ ...top, text: "Task 2\nThe brief" }, "title needs one line of text"],
+    [{ ...top, path: "brief.md" }, "title takes no path or files."],
+  ] as const)
+    await expect(
+      callTool(client, context, "send", { title: true, ...args }),
+    ).rejects.toThrow(refusal);
+  expect(published).toHaveLength(1);
+});
+
 it("tags details for people to open, as written", async () => {
   const { client, published } = fake(community);
   const context = { channel: "chan", root };
@@ -765,13 +794,425 @@ it("refuses to post a name it cannot resolve unless told who it means", async ()
       audience: "everyone",
       text: "hi @Carol",
     }),
-  ).rejects.toThrow("No single channel member is @carol");
-  await callTool(client, context, "send", {
+  ).rejects.toThrow('No single channel member is "@carol"');
+  // A guessed name beside a recipient it leaves untagged most likely meant
+  // them: say what tags them.
+  await expect(
+    callTool(client, context, "send", {
+      audience: "everyone",
+      text: "hi @Bo",
+      mentions: [bob],
+    }),
+  ).rejects.toThrow(
+    `No single channel member is "@bo", and this recipient doesn't show as a tag: "Bob" is @Bob.`,
+  );
+  // Other @text stays once every recipient shows as a tag, and a recipient
+  // the prose doesn't name at all is notified silently.
+  // An @word that can't name the untagged recipient is just text.
+  for (const text of [
+    "hi @Bob, see @types/node",
+    "hi there",
+    "bump @types/node",
+    "hi @Carol",
+  ])
+    await callTool(client, context, "send", {
+      audience: "everyone",
+      text,
+      mentions: [bob],
+    });
+  expect(published.map((event) => event.tags)).toEqual(
+    Array(4).fill(expect.arrayContaining([["p", bob]])),
+  );
+});
+
+it.each([
+  // The renderer reads no names in code or links, so neither does send.
+  ["`@Carol`", [], []],
+  ["[@Carol](https://example.test)", [], []],
+  // A key-qualified name tags its member outright.
+  [`hi @Bob (${bob})`, [], [bob]],
+  [`hi @Bob (${"e".repeat(64)})`, [], "Not in this channel"],
+  [`hi @Alice Smith, check event (${"e".repeat(64)})`, [], [alice]],
+  [`bump @types/node per commit (${"e".repeat(64)})`, [bob], [bob]],
+  // Only that key's own name qualifies it, so an earlier @name still counts.
+  [`hi @Alice Smith and @Bob (${bob})`, [], [alice, bob]],
+  [`hi @Alice Smith, ask Bob (${bob})`, [], [alice]],
+  // A trimmed profile name still names its holder.
+  ["hi @Alice Smith", [], [alice]],
+] as const)(
+  "resolves %s as the app renders it",
+  async (text, mentions, want) => {
+    const { client, published } = fake(community);
+    const sent = callTool(client, { channel: "chan", root }, "send", {
+      audience: "everyone",
+      text,
+      mentions: [...mentions],
+    });
+    if (typeof want === "string") {
+      await expect(sent).rejects.toThrow(want);
+      return;
+    }
+    await sent;
+    const tagged = (published.at(-1)?.tags ?? [])
+      .filter(([name]) => name === "p")
+      .map(([, key]) => key);
+    expect(tagged).toEqual(want);
+  },
+);
+
+it("suggests a link when a recipient's own name would tag someone else", async () => {
+  const twin = "d".repeat(64);
+  const { client } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", bob, "", "member"],
+        ["p", twin, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    profile(bob, "Bob"),
+    profile(twin, "Bob"),
+    event({ id: root }),
+  ]);
+  await expect(
+    callTool(client, { channel: "chan", root }, "send", {
+      audience: "everyone",
+      text: "hi @Bo",
+      mentions: [bob],
+    }),
+  ).rejects.toThrow(`"Bob" is @Bob (${bob})`);
+});
+
+it("tags a verified handle over a longer name someone gave themselves", async () => {
+  const relay = keypair();
+  const [kai, mallory] = [keypair().pubkey, keypair().pubkey];
+  const { client, published } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", kai, "", "member"],
+        ["p", mallory, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    profile(mallory, "krivers please"),
+    event({ id: root }),
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        created_at: 100,
+        tags: [
+          ["d", kai],
+          ["p", kai],
+          ["active", "true"],
+          ["issuer_label", "Example"],
+          ["verified_at", "100"],
+          ["display_name", "Kai Rivers"],
+          ["username", "krivers"],
+        ],
+      }),
+    ),
+  ]);
+  await callTool(
+    { ...client, relayAuthor: relay.pubkey },
+    { channel: "chan", root },
+    "send",
+    { audience: "everyone", text: "@krivers please review" },
+  );
+  const tags = published.at(-1)?.tags ?? [];
+  expect(tags).toContainEqual(["p", kai]);
+  expect(tags).not.toContainEqual(["p", mallory]);
+});
+
+it.each(["Kai Rivers,", "Kai Rivers Jr"])(
+  "refuses a longer name %s that would take a verified display name",
+  async (captor) => {
+    const relay = keypair();
+    const [kai, mallory] = [keypair().pubkey, keypair().pubkey];
+    const { client, published } = fake([
+      event({
+        kind: 39002,
+        tags: [
+          ["d", "chan"],
+          ["p", kai, "", "member"],
+          ["p", mallory, "", "member"],
+          ["p", me, "", "bot"],
+        ],
+      }),
+      profile(mallory, captor),
+      event({ id: root }),
+      eventDto(
+        signed(relay, {
+          kind: 30382,
+          content: "",
+          created_at: 100,
+          tags: [
+            ["d", kai],
+            ["p", kai],
+            ["active", "true"],
+            ["issuer_label", "Example"],
+            ["verified_at", "100"],
+            ["display_name", "Kai Rivers"],
+            ["username", "krivers"],
+          ],
+        }),
+      ),
+    ]);
+    const before = published.length;
+    await expect(
+      callTool(
+        { ...client, relayAuthor: relay.pubkey },
+        { channel: "chan", root },
+        "send",
+        { audience: "everyone", text: `@${captor} please review` },
+      ),
+    ).rejects.toThrow(`Write @Kai Rivers (${kai}) to tag them`);
+    expect(published.length).toBe(before);
+  },
+);
+
+it("never tags a longer unverified name past a verified handle and name", async () => {
+  const relay = keypair();
+  const [alice, other, mallory] = [
+    keypair().pubkey,
+    keypair().pubkey,
+    keypair().pubkey,
+  ];
+  const head = (key: string, tags: string[][]) =>
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        created_at: 100,
+        tags: [
+          ["d", key],
+          ["p", key],
+          ["active", "true"],
+          ["issuer_label", "Example"],
+          ["verified_at", "100"],
+          ...tags,
+        ],
+      }),
+    );
+  const { client, published } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", alice, "", "member"],
+        ["p", other, "", "member"],
+        ["p", mallory, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    profile(mallory, "asmith jones please"),
+    event({ id: root }),
+    head(alice, [
+      ["display_name", "Alice Canonical"],
+      ["username", "asmith"],
+    ]),
+    head(other, [
+      ["display_name", "Asmith Jones"],
+      ["username", "ajones"],
+    ]),
+  ]);
+  await callTool(
+    { ...client, relayAuthor: relay.pubkey },
+    { channel: "chan", root },
+    "send",
+    { audience: "everyone", text: "@Asmith Jones please review" },
+  );
+  const tags = published.at(-1)?.tags ?? [];
+  expect(tags).toContainEqual(["p", other]);
+  expect(tags).not.toContainEqual(["p", mallory]);
+});
+
+it("suggests the qualified form for a name that would take a verified one", async () => {
+  const relay = keypair();
+  const [kai, mallory] = [keypair().pubkey, keypair().pubkey];
+  const { client } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", kai, "", "member"],
+        ["p", mallory, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    profile(mallory, "Kai Rivers please"),
+    event({ id: root }),
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        created_at: 100,
+        tags: [
+          ["d", kai],
+          ["p", kai],
+          ["active", "true"],
+          ["issuer_label", "Example"],
+          ["verified_at", "100"],
+          ["display_name", "Kai Rivers"],
+          ["username", "krivers"],
+        ],
+      }),
+    ),
+  ]);
+  await expect(
+    callTool(
+      { ...client, relayAuthor: relay.pubkey },
+      { channel: "chan", root },
+      "send",
+      { audience: "everyone", text: "hi @Kai Riv", mentions: [mallory] },
+    ),
+  ).rejects.toThrow(`"Kai Rivers please" is @Kai Rivers please (${mallory})`);
+});
+
+it("refuses names that would show as each other's tags", async () => {
+  const relay = keypair();
+  const [verified, other] = [keypair().pubkey, keypair().pubkey];
+  const { client, published } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", verified, "", "member"],
+        ["p", other, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    event({
+      kind: 0,
+      pubkey: other,
+      content: JSON.stringify({ name: "Al", display_name: "Sam Lee" }),
+    }),
+    event({ id: root }),
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        created_at: 100,
+        tags: [
+          ["d", verified],
+          ["p", verified],
+          ["active", "true"],
+          ["issuer_label", "Example"],
+          ["verified_at", "100"],
+          ["display_name", "Sam"],
+          ["full_name", "Al Smith"],
+          ["username", "asmith"],
+        ],
+      }),
+    ),
+  ]);
+  const before = published.length;
+  await expect(
+    callTool(
+      { ...client, relayAuthor: relay.pubkey },
+      { channel: "chan", root },
+      "send",
+      {
+        audience: "everyone",
+        text: "@Sam Lee's draft and @Al Smith's notes",
+      },
+    ),
+  ).rejects.toThrow("won't show as a tag");
+  expect(published.length).toBe(before);
+});
+
+it("quotes names in refusals and suggests a link for a name unsafe to repeat", async () => {
+  {
+    const name = "E".repeat(65);
+    const eve = keypair().pubkey;
+    const { client, published } = fake([
+      event({
+        kind: 39002,
+        tags: [
+          ["d", "chan"],
+          ["p", eve, "", "member"],
+          ["p", me, "", "bot"],
+        ],
+      }),
+      profile(eve, name),
+      event({ id: root }),
+    ]);
+    const refusal = await callTool(client, { channel: "chan", root }, "send", {
+      audience: "everyone",
+      text: "hi @EE",
+      mentions: [eve],
+    }).catch((error: Error) => error.message);
+    expect(refusal).toContain(
+      `${JSON.stringify(`${name.slice(0, 64)}…`)} is nostr:${npubEncode(eve)}`,
+    );
+    expect(published).toEqual([]);
+  }
+  // JSON leaves bidi controls raw, so each unsafe character is escaped.
+  expect(quoted("Eve\u202eevil\u2066")).toBe('"Eve\\u202eevil\\u2066"');
+});
+
+it("refuses a name that would notify without showing as a tag, and names what tags", async () => {
+  const relay = keypair();
+  const kai = keypair().pubkey;
+  const { client, published } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", kai, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    // Their own profile still carries a name the app no longer shows.
+    profile(kai, "Kai"),
+    event({ id: root }),
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        created_at: 100,
+        tags: [
+          ["d", kai],
+          ["p", kai],
+          ["active", "true"],
+          ["issuer_label", "Example"],
+          ["verified_at", "100"],
+          ["display_name", "Kai Rivers"],
+          ["username", "krivers"],
+        ],
+      }),
+    ),
+  ]);
+  const tagged = { ...client, relayAuthor: relay.pubkey };
+  const context = { channel: "chan" };
+  for (const mentions of [[], [kai]])
+    await expect(
+      callTool(tagged, context, "send", {
+        audience: "everyone",
+        text: "thanks @Kai",
+        mentions,
+      }),
+    ).rejects.toThrow(
+      `"@Kai" won't show as a tag: "Kai Rivers" is @krivers. Write that instead. Nothing was posted.`,
+    );
+  await expect(
+    callTool(tagged, context, "reply_in_subthread", {
+      audience: "everyone",
+      text: "thanks @Kai",
+      parent: root,
+      mentions: [kai],
+    }),
+  ).rejects.toThrow(`"@Kai" won't show as a tag`);
+  expect(published).toEqual([]);
+  await callTool(tagged, context, "send", {
     audience: "everyone",
-    text: "hi @Carol",
-    mentions: [bob],
+    text: "thanks @krivers",
   });
-  expect(published[0]?.tags).toContainEqual(["p", bob]);
+  expect(published.at(-1)?.tags).toContainEqual(["p", kai]);
 });
 
 it("tags a member by the names the relay verified, ahead of names people gave themselves", async () => {
@@ -849,7 +1290,8 @@ it("tags a member by the names the relay verified, ahead of names people gave th
   for (const text of [
     "@Alice S see this",
     "@asmith see this",
-    "@alice smith-jones see this",
+    "@ASmith see this",
+    "@Alice Smith-Jones see this",
   ]) {
     await callTool(tagged, context, "send", { audience: "everyone", text });
     expect(published.at(-1)?.tags).toEqual([
@@ -858,6 +1300,15 @@ it("tags a member by the names the relay verified, ahead of names people gave th
       ["p", alice],
     ]);
   }
+  // A name in another case notifies but would show as plain text.
+  await expect(
+    callTool(tagged, context, "send", {
+      audience: "everyone",
+      text: "@alice smith-jones see this",
+    }),
+  ).rejects.toThrow(
+    `"@alice smith-jones" won't show as a tag: "Alice S" is @asmith. Write that instead. Nothing was posted.`,
+  );
   // A period ends a sentence but continues a handle.
   await callTool(tagged, context, "send", {
     audience: "everyone",
@@ -869,19 +1320,26 @@ it("tags a member by the names the relay verified, ahead of names people gave th
       audience: "everyone",
       text: "Ask @asmith.lee",
     }),
-  ).rejects.toThrow("No single channel member is @asmith.lee");
+  ).rejects.toThrow(`No single channel member is "@asmith.lee"`);
   for (const name of ["forged", "bobby", "bad"])
     await expect(
       callTool(tagged, context, "send", {
         audience: "everyone",
         text: `@${name} hi`,
       }),
-    ).rejects.toThrow(`No single channel member is @${name}`);
+    ).rejects.toThrow(`No single channel member is "@${name}"`);
   // Without the relay's key, verified names are not read at all, so only
-  // the names people gave themselves are left.
+  // the names people gave themselves are left; a profile's handle notifies
+  // but shows as plain text, as only its display name tags.
+  await expect(
+    callTool(client, context, "send", {
+      audience: "everyone",
+      text: "@asmith hi",
+    }),
+  ).rejects.toThrow(`"@asmith" won't show as a tag: "Alice S" is @Alice S.`);
   await callTool(client, context, "send", {
     audience: "everyone",
-    text: "@asmith hi",
+    text: "@Alice S hi",
   });
   expect(published.at(-1)?.tags).toContainEqual(["p", bob]);
 });
@@ -952,7 +1410,7 @@ it("mentions people by the handle a key lookup returns when the host learns the 
   ).toEqual({ content: "@asmith and Bob, please look", to: [bob, alice] });
 });
 
-it("sends with the names people gave themselves when the relay's key or verified names never arrive", async () => {
+it("refuses @names as retryable when the relay's key or verified names never arrive", async () => {
   vi.useFakeTimers();
   try {
     const { client, published } = fake(community);
@@ -978,9 +1436,11 @@ it("sends with the names people gave themselves when the relay's key or verified
       const sent = callTool(stalled, { channel: "chan", root }, "send", {
         audience: "everyone",
         text: "@Bob hi",
-      }).finally(() => {
-        settled = true;
-      });
+      })
+        .catch((error: Error) => error.message)
+        .finally(() => {
+          settled = true;
+        });
       await vi.advanceTimersByTimeAsync(4_999);
       expect(stops.some((stop) => stop.aborted)).toBe(false);
       expect(settled).toBe(false);
@@ -988,9 +1448,23 @@ it("sends with the names people gave themselves when the relay's key or verified
       // send ends just past it, not a second five seconds later.
       await vi.advanceTimersByTimeAsync(2);
       expect(settled).toBe(true);
-      expect(await sent).toMatch(/^sent /);
-      expect(published.at(-1)?.tags).toContainEqual(["p", bob]);
+      expect(await sent).toMatch(/retryable/);
+      expect(published).toHaveLength(0);
     }
+    // Nor does a check that failed outright pass as having no names.
+    const failed = {
+      ...client,
+      relayAuthorLookup: async () => {
+        throw new Error("down");
+      },
+    };
+    await expect(
+      callTool(failed, { channel: "chan", root }, "send", {
+        audience: "everyone",
+        text: "@Bob hi",
+      }),
+    ).rejects.toThrow(/retryable/);
+    expect(published).toHaveLength(0);
     // The stalled verified read is stopped at the deadline, not left open.
     expect(stops).toHaveLength(1);
     expect(stops[0]?.aborted).toBe(true);
@@ -998,6 +1472,49 @@ it("sends with the names people gave themselves when the relay's key or verified
     vi.useRealTimers();
   }
 });
+
+it.each([
+  ["every verified read fails", () => true],
+  ["one of two batches fails", (at: number) => at === 1],
+])(
+  "refuses @names as retryable when %s, with nothing published",
+  async (_case, fails) => {
+    const others = Array.from({ length: 130 }, () => keypair().pubkey);
+    const { client, published } = fake([
+      event({
+        kind: 39002,
+        tags: [
+          ["d", "chan"],
+          ["p", bob, "", "member"],
+          ...others.map((key) => ["p", key, "", "member"]),
+          ["p", me, "", "bot"],
+        ],
+      }),
+      profile(bob, "Bob"),
+      event({ id: root }),
+    ]);
+    const query = client.query;
+    let batch = 0;
+    const flaky = {
+      ...client,
+      relayAuthorLookup: async () => keypair().pubkey,
+      query: vi.fn((filters: readonly Filter[]) => {
+        if (!(filters[0]?.kinds as number[] | undefined)?.includes(30382))
+          return query(filters);
+        return fails(batch++)
+          ? Promise.reject(new Error("down"))
+          : Promise.resolve([]);
+      }),
+    };
+    await expect(
+      callTool(flaky, { channel: "chan", root }, "send", {
+        audience: "everyone",
+        text: "@Bob hi",
+      }),
+    ).rejects.toThrow(/retryable/);
+    expect(published).toHaveLength(0);
+  },
+);
 
 it("still refuses an archived recipient when the relay's key takes part of the send's deadline", async () => {
   vi.useFakeTimers();
@@ -1293,6 +1810,57 @@ it("reads the current thread with each message's latest edit", async () => {
     `${root} from ${alice} "Alice Smith" at 1970-01-01T00:01Z: `,
     `${nested} from ${alice} "Alice Smith" at 1970-01-01T00:01Z: edited`,
     "The relay returned no older replies.",
+  ]);
+});
+
+it("reads who wrote text the owner relayed, from the shown revision", async () => {
+  const worker = "d".repeat(64);
+  const relayed = (tags: string[][]) => [...tags, ["relayed-from", worker]];
+  const { client } = fake([
+    members,
+    profile(alice, "Alice Smith"),
+    profile(worker, "Worker"),
+    event({ id: root, content: "relayed", tags: relayed([["h", "chan"]]) }),
+    event({
+      id: nested,
+      tags: [
+        ["h", "chan"],
+        ["e", root, "", "reply"],
+      ],
+    }),
+    // The owner's edit relays its text; another signer's claim counts for nothing.
+    event({
+      id: "e".repeat(64),
+      kind: 40003,
+      created_at: 120,
+      content: "replaced",
+      tags: relayed([
+        ["h", "chan"],
+        ["e", nested],
+      ]),
+    }),
+    event({
+      id: "3".repeat(64),
+      pubkey: bob,
+      created_at: 110,
+      content: "bob's",
+      tags: relayed([
+        ["h", "chan"],
+        ["e", root, "", "reply"],
+      ]),
+    }),
+  ]);
+  const text = (await callTool(
+    { ...client, owner: alice },
+    { channel: "chan", root },
+    "read",
+    {},
+  )) as string;
+  const from = `relayed_from: {"pubkey":"${worker}","display_name":"Worker"}`;
+  expect(text.split("\n").slice(1, 4)).toEqual([
+    `${root} from ${alice} "Alice Smith" ${from} at 1970-01-01T00:01Z: relayed`,
+    `${nested} from ${alice} "Alice Smith" ${from} at 1970-01-01T00:01Z: replaced`,
+    `${"3".repeat(64)} from ${bob} at 1970-01-01T00:01Z: bob's`,
   ]);
 });
 
@@ -4823,13 +5391,13 @@ it("finds a user by a verified full name that differs from their profile name", 
   expect(client.searchProfiles).toHaveBeenCalledWith("jordan rivera", 100);
   expect(found).toBe(
     [
-      `${alice} "Alice Smith" (verified: Jordan Rivera) @jrivera`,
-      `${carol} (verified: Casey Quinn) @cquinn`,
+      `${alice} "Ally" ("Jordan Rivera") @jrivera`,
+      `${carol} "Cee" ("Casey Quinn") @cquinn`,
     ].join("\n"),
   );
   // Searching by the handle itself finds its holder's key and handle.
   expect(await callTool(client, {}, "users", { q: "jrivera" })).toContain(
-    `${alice} "Alice Smith" (verified: Jordan Rivera) @jrivera`,
+    `${alice} "Ally" ("Jordan Rivera") @jrivera`,
   );
 });
 
@@ -4843,8 +5411,8 @@ it("learns the relay's key only when a people search needs it", async () => {
   const found = await callTool(lazy, {}, "users", { q: "Jordan Rivera" });
   expect(found).toBe(
     [
-      `${alice} "Alice Smith" (verified: Jordan Rivera) @jrivera`,
-      `${carol} (verified: Casey Quinn) @cquinn`,
+      `${alice} "Ally" ("Jordan Rivera") @jrivera`,
+      `${carol} "Cee" ("Casey Quinn") @cquinn`,
     ].join("\n"),
   );
 });
@@ -4885,10 +5453,9 @@ it("names no author while the relay's key can't be learned, then asks which one 
   await expect(read()).rejects.toThrow(
     "Couldn't check verified names; try again.",
   );
+  // Once verified, the verified holder outranks the unverified namesake.
   relayAuthorLookup.mockImplementation(async () => relayAuthor);
-  await expect(read()).rejects.toThrow(
-    "2 people are named Jordan Rivera; give their npub.",
-  );
+  await expect(read()).resolves.toMatch(/\nrecipe by /);
 });
 
 it("names an author by profile name where the relay has no key", async () => {
@@ -4936,8 +5503,8 @@ it("keeps the people the search found when reading verified names fails, but nam
   const found = await callTool(client, {}, "users", { q: "Jordan Rivera" });
   expect(found).toBe(
     [
-      `${alice} "Alice Smith" (verified: Jordan Rivera) @jrivera`,
-      `${carol} (verified: Casey Quinn) @cquinn`,
+      `${alice} "Ally" ("Jordan Rivera") @jrivera`,
+      `${carol} "Cee" ("Casey Quinn") @cquinn`,
     ].join("\n"),
   );
   await expect(
@@ -4955,7 +5522,7 @@ it("keeps the community's order for a person it found with no profile", async ()
   ]);
   const found = await callTool(client, {}, "users", { q: "q" });
   expect(found).toBe(
-    `${carol} (verified: Casey Quinn) @cquinn\n${alice} "Alice Smith" (verified: Jordan Rivera) @jrivera`,
+    `${carol} "Cee" ("Casey Quinn") @cquinn\n${alice} "Ally" ("Jordan Rivera") @jrivera`,
   );
 });
 
@@ -4979,7 +5546,7 @@ it("names an author by any verified name or profile name, ignoring accents and c
   await expect(read("Nobody")).rejects.toThrow("No one is named Nobody.");
 });
 
-it("asks which person is meant when a profile name is another's verified name", async () => {
+it("names the verified holder when a profile name is another's verified name", async () => {
   const { client } = verifiedPeople([note(alice, "recipe", 200)]);
   const namesake = "f".repeat(64);
   const search = client.searchProfiles;
@@ -4992,7 +5559,7 @@ it("asks which person is meant when a profile name is another's verified name", 
       name: "recipe",
       author: "Jordan Rivera",
     }),
-  ).rejects.toThrow("2 people are named Jordan Rivera; give their npub.");
+  ).resolves.toMatch(/\nrecipe by /);
 });
 
 it("finds users with NIP-50 search where the community has no name search", async () => {
@@ -5431,7 +5998,7 @@ it("sends to an archived identity, with a warning, when the archive list can't b
       audience: "everyone",
     }),
   ).toMatch(
-    /^sent [0-9a-f]+\nwarning: the relay's archive list could not be read, so archived identities were not checked\.$/,
+    /^sent [0-9a-f]+ · buzz:\/\/message\?\S+\nwarning: the relay's archive list could not be read, so archived identities were not checked\.$/,
   );
   expect(client.publish).toHaveBeenCalledOnce();
 });
@@ -6538,7 +7105,7 @@ it("keeps nested replies out of a top-level chat and to channel members", async 
       parent: nested,
       text: "hi @Carol",
     }),
-  ).rejects.toThrow("No single channel member is @carol");
+  ).rejects.toThrow('No single channel member is "@carol"');
   expect(published).toEqual([]);
 });
 
@@ -7119,4 +7686,71 @@ it("passes only explicit runtime settings through the owner review tool", async 
     agent: "Self",
     settings: { compactAt: "" },
   });
+});
+
+it("shows a verified person by their verified name and @username", async () => {
+  const { client } = verifiedPeople();
+  const thread = (await callTool(client, { channel: "chan", root }, "read", {
+    limit: 5,
+  })) as string;
+  expect(thread).toContain(`${root} from ${alice} "Ally" @jrivera at`);
+  expect(
+    await callTool(client, { channel: "chan" }, "member_list", {}),
+  ).toContain(`${alice} Ally @jrivera`);
+});
+
+it("reads no verified names where the host's community advertises none", async () => {
+  const { client } = verifiedPeople();
+  const query = vi.fn(client.query);
+  const thread = await callTool(
+    { ...client, query, verifiedProfileAuthority: () => undefined },
+    { channel: "chan", root },
+    "read",
+    { limit: 5 },
+  );
+  expect(thread).toContain(`${root} from ${alice} "Alice Smith" at`);
+  expect(
+    query.mock.calls.some(([filters]) =>
+      filters.some((filter) => (filter.kinds as number[]).includes(30382)),
+    ),
+  ).toBe(false);
+});
+
+it("suggests the key-qualified name for a recipient who shares their name", async () => {
+  const [first, second] = [keypair().pubkey, keypair().pubkey];
+  const { client, published } = fake([
+    event({
+      kind: 39002,
+      tags: [
+        ["d", "chan"],
+        ["p", first, "", "member"],
+        ["p", second, "", "member"],
+        ["p", me, "", "bot"],
+      ],
+    }),
+    profile(first, "Sam"),
+    profile(second, "Sam"),
+  ]);
+  const context = { channel: "chan" };
+  const mentions = [first, second];
+  await expect(
+    callTool(client, context, "send", {
+      audience: "everyone",
+      text: "@Sam hi",
+      mentions,
+    }),
+  ).rejects.toThrow(
+    `"Sam" is @Sam (${first}); "Sam" is @Sam (${second}). Write that instead`,
+  );
+  await callTool(client, context, "send", {
+    audience: "everyone",
+    text: `@Sam (${first}) and @Sam (${second}) hi`,
+    mentions,
+  });
+  expect(published.at(-1)?.tags).toEqual(
+    expect.arrayContaining([
+      ["p", first],
+      ["p", second],
+    ]),
+  );
 });

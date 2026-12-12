@@ -16,6 +16,7 @@ import {
   memo,
   type ReactNode,
   useCallback,
+  useContext,
   useEffect,
   useRef,
   useState,
@@ -23,7 +24,10 @@ import {
 import { SoloRegions } from "../../bundled/channels/SoloRegions";
 import { SidebarSectionsService } from "./sidebar-sections-service";
 import { PrimarySidebar } from "../../app/shell/sidebar-section-testing";
-import { TeamRowChannelGroup } from "./RegionChannelGroup";
+import {
+  TeamRowChannelGroup,
+  TeamRowTileAttentionContext,
+} from "./RegionChannelGroup";
 import { SoloInventory } from "../../bundled/channels/SoloInventory";
 import {
   ChannelNavigationProvider,
@@ -2910,7 +2914,7 @@ it("shows channel actions with artwork and help below details for the row that s
   await waitFor(() =>
     expect(keyboardMenu.contains(document.activeElement)).toBe(true),
   );
-  await user.keyboard("{End}");
+  await user.keyboard("i");
   expect(keyboardAction).toHaveFocus();
   expect(await screen.findByRole("tooltip")).toHaveTextContent(
     "Inspect the catalog for this channel",
@@ -2925,7 +2929,7 @@ it("shows channel actions with artwork and help below details for the row that s
   await waitFor(() =>
     expect(reopenedMenu.contains(document.activeElement)).toBe(true),
   );
-  await user.keyboard("{End}");
+  await user.keyboard("i");
   await user.keyboard("{Enter}");
   expect(inspect).toHaveBeenCalledTimes(2);
   expect(inspect).toHaveBeenLastCalledWith(channel.id);
@@ -3233,6 +3237,72 @@ it("gives a Team row to the first channel group that asks and the next one when 
   expect(row.container.querySelector("[data-solo-channel-group]")).toBeNull();
   row.unmount();
   expect(screen.queryByText("Second tasks")).not.toBeInTheDocument();
+});
+
+it("keeps a Team-row group out of its channel's tile, which shows the group's attention", async () => {
+  const h = fixture();
+  const viewer = h.session.viewer;
+  assert(viewer);
+  h.roster([
+    { id: "source", name: "Source", channelType: "stream", members: [viewer] },
+  ]);
+  let setAttention: (attention: string | undefined) => void = () => {};
+  function Body({ ui }: SoloRegionProps) {
+    const [attention, set] = useState<string | undefined>("2 tasks need you");
+    setAttention = set;
+    const Group = ui.ChannelGroup;
+    assert(Group);
+    return (
+      <Group
+        channelId="source"
+        placement="team-row"
+        onSelect={() => {}}
+        expanded
+        controls="source-tasks"
+        disclosureLabel="Hide Source tasks"
+        onToggle={() => {}}
+        onNewTask={() => {}}
+        tileAttention={attention}
+      >
+        Source tasks
+      </Group>
+    );
+  }
+  await h.register({ component: Body });
+  mount(h);
+  function Tile() {
+    return (
+      <output>
+        {useContext(TeamRowTileAttentionContext) ?? "No attention"}
+      </output>
+    );
+  }
+  const row = (tiled: boolean) => (
+    <TeamRowChannelGroup session={h.session} channelId="source" tiled={tiled}>
+      <Tile />
+    </TeamRowChannelGroup>
+  );
+  const view = render(row(true));
+  // The tile has no room for the group: none of it mounts.
+  expect(screen.queryByText("Source tasks")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Hide Source tasks" }),
+  ).not.toBeInTheDocument();
+  const tile = screen.getByRole("status");
+  expect(tile).toHaveTextContent("2 tasks need you");
+  act(() => setAttention(undefined));
+  expect(tile).toHaveTextContent("No attention");
+  act(() => setAttention("1 task needs you"));
+  expect(tile).toHaveTextContent("1 task needs you");
+  // Back in a list, the row shows the group again and no tile attention.
+  view.rerender(row(false));
+  expect(view.container.contains(screen.getByText("Source tasks"))).toBe(true);
+  expect(
+    screen.getByRole("button", { name: "Hide Source tasks" }),
+  ).toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("No attention");
+  view.unmount();
+  expect(screen.queryByText("Source tasks")).not.toBeInTheDocument();
 });
 
 it("channel groups share a 3,000-record roster and retain the complete native menu", async () => {

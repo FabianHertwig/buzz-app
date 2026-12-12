@@ -17,6 +17,7 @@ pub(crate) fn is_legacy_cli_arg(arg: &OsStr) -> bool {
             | "auth"
             | "messages"
             | "channels"
+            | "groups"
             | "canvas"
             | "sidebar"
             | "reactions"
@@ -25,14 +26,13 @@ pub(crate) fn is_legacy_cli_arg(arg: &OsStr) -> bool {
             | "huddles"
             | "dms"
             | "users"
-            | "groups"
-            | "gov"
             | "workflows"
             | "feed"
             | "social"
             | "notes"
             | "repos"
             | "git"
+            | "gov"
             | "projects"
             | "raw"
             | "patches"
@@ -65,6 +65,7 @@ mod tests {
             "auth",
             "messages",
             "channels",
+            "groups",
             "canvas",
             "sidebar",
             "reactions",
@@ -73,14 +74,13 @@ mod tests {
             "huddles",
             "dms",
             "users",
-            "groups",
-            "gov",
             "workflows",
             "feed",
             "social",
             "notes",
             "repos",
             "git",
+            "gov",
             "projects",
             "raw",
             "patches",

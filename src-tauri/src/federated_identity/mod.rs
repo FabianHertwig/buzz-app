@@ -261,6 +261,17 @@ impl SessionAuthorization {
 fn refuses_bound_session(failure: &Failure) -> bool {
     failure.code == "invalid-dpop-proof" || failure.invalid_request
 }
+/// Whether a restore that failed with `code` read a saved sign-in that
+/// can't be used here: its device key is missing or refused, or it was
+/// saved for another way of signing in than the configured one. It stays
+/// saved until a new sign-in replaces it, and never falls back to a bearer
+/// token.
+fn unusable_saved_record(code: &str) -> bool {
+    matches!(
+        code,
+        "device-key-unavailable" | "credential-mode-changed" | "dpop-refused"
+    )
+}
 fn sensitive_header(value: &str) -> Result<reqwest::header::HeaderValue, &'static str> {
     let mut value =
         reqwest::header::HeaderValue::from_str(value).map_err(|_| "invalid-credential")?;
@@ -321,6 +332,8 @@ fn is_bound_record(raw: &[u8]) -> bool {
 /// Deletes the device key a stored session record names, for a wipe that
 /// removes the record without restoring it: nothing else names the key then.
 /// A record that does not parse, or names no key, has none to delete.
+/// Only macOS stores device keys.
+#[cfg(target_os = "macos")]
 fn retire_stored_key(raw: &[u8]) -> Result<(), &'static str> {
     #[derive(Deserialize)]
     struct Stored {
@@ -606,14 +619,11 @@ impl FederatedIdentity {
         peers: Vec<FederatedIdentity>,
         customers: bool,
     ) -> Result<Self, String> {
-        let fingerprint = format!(
-            "{:x}",
-            Sha256::digest(
-                serde_json::to_vec(&config.as_ref().map(Config::identity))
-                    .map_err(|_| "Invalid federated identity configuration")?
-            )
-        );
-        let account = format!("{:x}", Sha256::digest(format!("{profile}\0{fingerprint}")));
+        let fingerprint = hex::encode(Sha256::digest(
+            serde_json::to_vec(&config.as_ref().map(Config::identity))
+                .map_err(|_| "Invalid federated identity configuration")?,
+        ));
+        let account = hex::encode(Sha256::digest(format!("{profile}\0{fingerprint}")));
         let root = store::root()?;
         let customers = customers.then(|| Customers {
             profile: profile.into(),
@@ -897,6 +907,20 @@ impl FederatedIdentity {
             reason,
             failure,
         );
+    }
+    /// Records, once, that the saved sign-in whose record has revision
+    /// `record` can't be used (`endings::add`).
+    fn note_unusable(&self, state: &mut State, failure: &'static str, record: &str) {
+        let ending = now()
+            .ok()
+            .and_then(|at| endings::Ending::unusable(at, failure, record));
+        if let Some(ending) = ending {
+            endings::add(
+                &mut state.snapshot.endings,
+                self.0.endings.as_deref(),
+                ending,
+            );
+        }
     }
     /// Records the clock offset the latest refusal's response suggested, or
     /// clears it after an answer that suggested none.
@@ -1477,6 +1501,8 @@ impl FederatedIdentity {
         // The ending of a stored session found ended, whose removal this
         // restore won (`gone`) or tried and failed (`cleanup`).
         let mut ending = None;
+        // The revision of the record read, once it reads as one.
+        let mut stored = None;
         let result = async {
             let (raw, refusal) = match self.storage(|store| store.load()).await {
                 Ok(loaded) => loaded,
@@ -1508,6 +1534,14 @@ impl FederatedIdentity {
             {
                 return Err("storage-corrupt".into());
             }
+            let refused = refusal.as_deref() == Some(&record.revision);
+            // A record kept with its refusal mark has already ended, so it
+            // isn't listed as unusable. A launch that can use it lists it as
+            // already ended when it removes it; one that can't leaves it to
+            // a sign-out or a new sign-in, which don't list it as ended.
+            if !refused {
+                stored = Some(record.revision.clone());
+            }
             if record.dpop_mode != self.config().and_then(|config| config.dpop) {
                 return Err("credential-mode-changed".into());
             }
@@ -1523,7 +1557,6 @@ impl FederatedIdentity {
                 (None, None) => None,
                 _ => return Err("device-key-unavailable".into()),
             };
-            let refused = refusal.as_deref() == Some(&record.revision);
             let session = Arc::new(Session {
                 key,
                 record,
@@ -1631,11 +1664,8 @@ impl FederatedIdentity {
                 if failure.session_denied {
                     self.signal(SessionChange::Expired);
                 }
-                state.snapshot.status = if failure.session_denied
-                    || matches!(
-                        failure.code,
-                        "device-key-unavailable" | "credential-mode-changed" | "dpop-refused"
-                    ) {
+                let unusable = unusable_saved_record(failure.code);
+                state.snapshot.status = if failure.session_denied || unusable {
                     Status::ReauthenticationRequired
                 } else {
                     Status::Unavailable
@@ -1648,12 +1678,11 @@ impl FederatedIdentity {
                         Some(failure.code),
                     );
                 }
+                if let Some(record) = stored.as_deref().filter(|_| unusable) {
+                    self.note_unusable(&mut state, failure.code, record);
+                }
                 // A failed read or check is not permission to overwrite unknown state.
-                state.restored = failure.session_denied
-                    || matches!(
-                        failure.code,
-                        "device-key-unavailable" | "credential-mode-changed" | "dpop-refused"
-                    );
+                state.restored = failure.session_denied || unusable;
             }
         }
         // This restore cleared the snapshot's flag when it began. Still set,

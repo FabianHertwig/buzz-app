@@ -55,6 +55,9 @@ export type Page = Readonly<{
       link: AdmittedMessageLink,
       signal: AbortSignal,
     ): JsonValue | undefined | Promise<JsonValue | undefined>;
+    /** Also offer `resolveMessageLink` the threads the viewer opens in Buzz,
+     * not only the links they activate. Requires `resolveMessageLink`. */
+    offerThreadOpens?: boolean;
   }>;
   /** This page acknowledges its own domain reveal rather than just successful mounting. */
   handlesNavigation?: boolean;
@@ -156,7 +159,8 @@ export type SearchSupplement = Readonly<{
 }>;
 export type RegisteredSearchSupplement = Contribution<SearchSupplement>;
 export type Pages = PagesReader & {
-  register(page: Page): void;
+  /** Returns a function that removes the page again. */
+  register(page: Page): () => void;
   /** Newer hosts. Check it exists before calling. */
   registerSearchSupplement?(supplement: SearchSupplement): void;
   readonly searchSupplements?: Readonly<{
@@ -335,10 +339,13 @@ export class PagesService extends Service implements Pages {
         page.route.version < 1 ||
         typeof page.route.validate !== "function" ||
         (page.route.resolveMessageLink !== undefined &&
-          typeof page.route.resolveMessageLink !== "function"))
+          typeof page.route.resolveMessageLink !== "function") ||
+        (page.route.offerThreadOpens !== undefined &&
+          (typeof page.route.offerThreadOpens !== "boolean" ||
+            page.route.resolveMessageLink === undefined)))
     )
       throw new Error("Invalid page route contract");
-    this.contributions.register(
+    return this.contributions.register(
       this.ctx,
       this.withAcceptedPlacement(this.withAcceptedIcon(page)),
     );

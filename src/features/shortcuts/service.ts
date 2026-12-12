@@ -32,6 +32,8 @@ export type Shortcuts = {
   register(shortcut: Shortcut): void;
   snapshot(): readonly RegisteredShortcut[];
   subscribe(listener: () => void): () => void;
+  /** Observes ordinary Reload Buzz without consuming it; absent on older hosts. */
+  onReload?(listener: () => void | Promise<void>): () => void;
 };
 /** Device-local user rebinds, keyed by host id or namespaced contribution key. */
 export type BindingOverrides = {
@@ -78,6 +80,8 @@ function runShortcut(shortcut: Shortcut) {
 }
 export class ShortcutsService extends Service implements Shortcuts {
   private readonly contributions;
+  private readonly reloadObservers;
+  private nextReloadObserver = 0;
   private readonly hostBindings = new Map<string, HostShortcut>();
   private readonly hostListeners = new Set<() => void>();
   private hostReady: readonly HostShortcut[] = Object.freeze([]);
@@ -90,6 +94,10 @@ export class ShortcutsService extends Service implements Shortcuts {
   ) {
     super(ctx, "shortcuts");
     this.contributions = createContributions<NormalizedShortcut>(ctx);
+    this.reloadObservers = createContributions<{
+      id: string;
+      listener: () => void | Promise<void>;
+    }>(ctx);
     const apple = /Mac|iPhone|iPad/.test(host?.navigator.platform ?? "");
     // The effective chord is resolved at match time, so a rebind never requires
     // re-registration and survives plugin disable/enable. Anything that is not
@@ -201,6 +209,29 @@ export class ShortcutsService extends Service implements Shortcuts {
   subscribe = (listener: () => void) => this.contributions.subscribe(listener);
   register(shortcut: Shortcut) {
     this.contributions.register(this.ctx, normalizeShortcut(shortcut));
+  }
+  onReload(listener: () => void | Promise<void>): () => void {
+    if (typeof listener !== "function")
+      throw new TypeError("Reload observer must be a function");
+    return this.reloadObservers.register(this.ctx, {
+      id: String(this.nextReloadObserver++),
+      listener,
+    });
+  }
+  /** Host composition only: queue observers without delaying ordinary dispatch. */
+  notifyReload() {
+    for (const entry of this.reloadObservers.snapshot()) {
+      void Promise.resolve()
+        .then(() => {
+          // A plugin can disable, reload or unregister before this microtask runs.
+          if (!this.reloadObservers.snapshot().includes(entry)) return;
+          const listener = entry.listener;
+          return listener();
+        })
+        .catch((error) =>
+          console.error(`Reload observer failed: ${entry.pluginId}`, error),
+        );
+    }
   }
   /** Host composition only; not part of the injected plugin contract. */
   registerHost(shortcut: HostShortcutDefinition, { local = false } = {}) {

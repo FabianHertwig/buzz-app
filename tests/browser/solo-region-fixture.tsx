@@ -99,12 +99,27 @@ export const soloRegionFixture: BundledPlugin = {
       const teamRowChannelGroup = new URL(location.href).searchParams.has(
         "team-row-channel-group",
       );
-      const teamRowLead = new URL(location.href).searchParams.has(
-        "team-row-lead",
+      const teamRowControls = new URL(location.href).searchParams.has(
+        "team-row-controls",
+      );
+      const teamRowSecondControl = new URL(location.href).searchParams.has(
+        "team-row-second-control",
       );
       const teamRowReadOnly = new URL(location.href).searchParams.has(
         "team-row-read-only",
       );
+      const teamRowTiles = new URL(location.href).searchParams.has(
+        "team-row-tiles",
+      );
+      // A plugin that hides a row, as one does for channels it shows itself.
+      const hiddenRow =
+        new URL(location.href).searchParams.get("team-row-hide") ?? "beta";
+      if (teamRowTiles)
+        ctx.reflect.get("sidebarRows")?.register({
+          version: 1,
+          id: "hide-row",
+          render: (row, Default) => (row.id === hiddenRow ? null : Default),
+        });
       const channelMenuAction = new URL(location.href).searchParams.has(
         "channel-menu-action",
       );
@@ -201,7 +216,7 @@ export const soloRegionFixture: BundledPlugin = {
       }: Pick<SoloRegionProps, "ui"> & { id: string }) {
         const [expanded, setExpanded] = useState(false);
         const [selected, select] = useState(false);
-        const [leadOpen, openLead] = useState(false);
+        const [openControl, setOpenControl] = useState<string>();
         const [creatingTask, setCreatingTask] = useState(false);
         const summary = useHeaderSummary("Alpha");
         if (!ui.ChannelGroup) return null;
@@ -209,31 +224,51 @@ export const soloRegionFixture: BundledPlugin = {
           <ui.ChannelGroup
             channelId={id}
             {...(teamRowChannelGroup ? { placement: "team-row" as const } : {})}
+            {...(teamRowTiles && id === "alpha"
+              ? { tileAttention: "2 tasks need you" }
+              : {})}
             selected={selected}
             onSelect={() => {
               select(true);
-              openLead(false);
+              setOpenControl(undefined);
             }}
-            rowLead={
-              teamRowLead && id === "alpha"
-                ? {
-                    icon: (
-                      <Avatar
-                        alt=""
-                        fallback="Lead agent"
-                        size="fill"
-                        shape="squircle"
-                      />
-                    ),
-                    text: "Lead",
-                    label: `Open Lead: ${id} Lead`,
-                    menuLabel: "Open Lead",
-                    selected: leadOpen,
-                    onActivate: () => {
-                      select(false);
-                      openLead(true);
+            rowControls={
+              teamRowControls && id === "alpha"
+                ? [
+                    {
+                      id: "agent",
+                      icon: (
+                        <Avatar
+                          alt=""
+                          fallback="Lead agent"
+                          size="fill"
+                          shape="squircle"
+                        />
+                      ),
+                      text: "Lead",
+                      label: `Open Lead: ${id} Lead`,
+                      menuItem: { label: "Open Lead" },
+                      selected: openControl === "agent",
+                      onActivate: () => {
+                        select(false);
+                        setOpenControl("agent");
+                      },
                     },
-                  }
+                    ...(teamRowSecondControl
+                      ? [
+                          {
+                            id: "notes",
+                            text: "Notes",
+                            label: `Open notes: ${id}`,
+                            selected: openControl === "notes",
+                            onActivate: () => {
+                              select(false);
+                              setOpenControl("notes");
+                            },
+                          },
+                        ]
+                      : []),
+                  ]
                 : undefined
             }
             expanded={expanded}

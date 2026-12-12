@@ -16,7 +16,7 @@ bin/pnpm perf --scenario channel-open --repeat 5 --cpu 4 --out results.json
 
 - `--scenario`: a case name, or a group that runs every case starting with it
   (`channel-open`, `scroll-paging`, `thread`, `thread-scroll`,
-  `background-traffic`, `pull-changes`). Default `all`.
+  `background-traffic`, `agent-traffic`, `pull-changes`). Default `all`.
 - `--repeat`: samples per case, default 5. Each sample starts from fresh
   storage and server state.
 - `--cpu`: Chromium's CPU slowdown factor (1 is unthrottled). It doesn't
@@ -24,6 +24,9 @@ bin/pnpm perf --scenario channel-open --repeat 5 --cpu 4 --out results.json
   speed, so compare worker timing at `--cpu 1`.
 - `--browser webkit`: only for the `thread-scroll` cases. Everything else is
   Chromium only.
+
+With `PERF_PROFILE=1`, `agent-traffic` also records a CPU profile, and the
+run keeps an unminified bundle with source maps beside it.
 
 Each run writes to a fresh `test-results/perf/run-*` directory, or to `--out`.
 The JSON has every sample and each metric's median, min and max. Only wholly
@@ -48,6 +51,7 @@ errors before trusting a number.
 | `thread-scroll-open`, `-fling`, `-reverse` | The [long-thread workload](#thread-scrolling) |
 | `background-traffic` | Reading one channel while 30 others get a message every 200ms for 30 seconds |
 | `background-traffic-large-sidebar` | The same, with 128 DMs and 1,001 participants |
+| `agent-traffic-50`, `-300` | Reading one quiet channel while 50 or 300 agents work in 60 others: typing every 3s, observer telemetry every 2s and a message every 30s each, for 20 seconds. Reports main-thread time and React commits per second |
 | `pull-changes-open` | A pull request panel's Changes tab, opened the first time: a 24-file, 1,424-line diff that `gh` answers after 500ms |
 | `pull-changes-reopen` | Closing that panel and opening it again, back on Changes |
 

@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -57,6 +57,12 @@ export function apply(ctx: Context) {
   const settings: DeviceSettings | undefined = ctx.reflect.get("deviceSettings");
   const mode: SettingState | undefined = settings?.get("appearance.mode");
   void mode?.schema.type;
+  const stopReload: (() => void) | undefined = ctx.shortcuts.onReload?.(async () => {});
+  stopReload?.();
+  // @ts-expect-error Reload observers receive no context or event payload.
+  ctx.shortcuts.onReload?.((event: KeyboardEvent) => {});
+  // @ts-expect-error Old hosts omit the observer API; feature-detect it.
+  ctx.shortcuts.onReload(() => {});
   const seen: Seen | undefined = ctx.reflect.get("seen");
   const key = "example.plugin/welcome";
   if (seen?.has(key) === false) seen.mark(key);
@@ -86,10 +92,21 @@ export function apply(ctx: Context) {
     memberActions: { canAdd: true, pending: false, async change(change: MemberChange, signal: AbortSignal) { void [change.expectedRole, signal.aborted]; } },
     accessSettings: createElement(ctx.conversation.ui.GeneralAccess, general), shareLink: "buzz://plugin?id=example.plugin" };
   createElement(ctx.conversation.ui.MembersDialog, picker);
+  // @ts-expect-error Older hosts lack this icon; callers must check it first.
+  createElement(ctx.conversation.ui.SubtaskIcon, { size: 13 });
+  const SubtaskIcon = ctx.conversation.ui.SubtaskIcon;
+  if (SubtaskIcon) {
+    createElement(SubtaskIcon, { size: 13, "aria-hidden": true });
+    // @ts-expect-error Older hosts may not support gutter contributions.
+    ctx.conversation.registerGutterMark({ id: "task", title: "Task", matches: () => true, badge: SubtaskIcon });
+    ctx.conversation.registerGutterMark?.({ id: "task", title: "Task", matches: () => true, badge: SubtaskIcon });
+  }
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
   const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
   ctx.conversation.registerDetailsPolicy(detailsPolicy);
+  const composerDefault: ComposerDefault = { id: "lead", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
+  ctx.conversation.registerComposerDefault(composerDefault);
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;
@@ -117,7 +134,7 @@ export function apply(ctx: Context) {
     // @ts-expect-error Menu is missing on hosts from before it was added and must be checked.
     void createElement(ui.Menu, { "aria-label": "More", items: [] });
     if (ui.Menu)
-      void createElement(ui.Menu, { "aria-label": "More", align: "end",
+      void createElement(ui.Menu, { "aria-label": "More", align: "end", tooltip: "More actions",
         items: [{ label: "Dismiss", tone: "destructive", onSelect: () => {} }] });
     if (ui.Menu && ui.menuItemKinds === true)
       void createElement(ui.Menu, { "aria-label": "View", items: [
@@ -354,16 +371,21 @@ export function apply(ctx: Context) {
   const badCount: SidebarSectionContribution = { ...section, rows: { snapshot: () => [{ id: "bad", label: "Bad", count: "two" }], subscribe: () => () => {} } };
   void badCount;
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
+  const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
+  void supportsSortModifiers;
   const decoration: SidebarRowContribution = {
     version: 1, id: "details",
     render: (row, Default) => row.kind === "dm" ? createElement("div", { title: row.label }, Default) : Default,
     sortModes: [{ id: "reverse", label: "Reverse", compare: (a, b) => b.label.localeCompare(a.label) }],
+    sortModifiers: [{ id: "active", label: "Active first", defaultEnabled: false, compare: (a, b) => Number(b.selected) - Number(a.selected) }],
   };
   hostRows?.register(decoration);
   // @ts-expect-error Host row contribution versions are explicit.
   hostRows?.register({ ...decoration, version: 2 });
   // @ts-expect-error Render results must be elements or an intentional null.
   hostRows?.register({ version: 1, id: "invalid", render: () => "text" });
+  // @ts-expect-error Sort modifier defaults are booleans.
+  hostRows?.register({ version: 1, id: "bad-mod", sortModifiers: [{ id: "x", label: "X", defaultEnabled: "yes", compare: () => 0 }] });
   ctx.pages.register({
     id: "other",
     title: "Other",
@@ -550,6 +572,8 @@ import type {
   Context,
   PluginInstallationArtifactHash,
   PluginInstaller,
+  PluginUpdateBatchOutcome,
+  UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
   PluginInstaller,
@@ -558,6 +582,16 @@ type OptionalArtifactHash = {} extends Pick<
   ? true
   : false;
 const artifactHashRemainsOptional: OptionalArtifactHash = true;
+type OptionalUpdateBatch = {} extends Pick<PluginInstaller, "requestUpdateBatch">
+  ? true
+  : false;
+const updateBatchRemainsOptional: OptionalUpdateBatch = true;
+const updateOffer: UrlPluginUpdateOffer = {
+  id: "example.plugin",
+  url: "https://example.test/next.json",
+  sha256: "b".repeat(64),
+  installedSha256: "a".repeat(64),
+};
 const availableHash: PluginInstallationArtifactHash = {
   status: "available",
   sha256: "a".repeat(64),
@@ -565,8 +599,15 @@ const availableHash: PluginInstallationArtifactHash = {
 const absentHash: PluginInstallationArtifactHash = { status: "absent" };
 const unavailableHash: PluginInstallationArtifactHash = { status: "unavailable" };
 export function observePlugin(ctx: Context) {
-  const installer = ctx.reflect.get("pluginInstaller");
+  const installer: Context["pluginInstaller"] = ctx.reflect.get("pluginInstaller");
   const hash = installer?.getInstallationArtifactHash?.("example.plugin");
+  const review: Promise<PluginUpdateBatchOutcome> | undefined =
+    installer?.requestUpdateBatch?.([updateOffer]);
+  installer?.requestUpdateBatch?.([
+    // @ts-expect-error The current installation's digest is required too.
+    { id: updateOffer.id, url: updateOffer.url, sha256: updateOffer.sha256 },
+  ]);
+  void [review, updateBatchRemainsOptional];
   if (hash?.status === "available") {
     const sha256: string = hash.sha256;
     void sha256;

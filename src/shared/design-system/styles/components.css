@@ -1,6 +1,12 @@
 @import "./composer.css" layer(components);
 @import "./tab-drag.css";
 
+@property --navigation-heading-actions-width {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
 @layer components {
   /* DropLine: one landing line for every list, card and tab drag. */
   .buzz-drop-line {
@@ -2158,6 +2164,14 @@
     outline-offset: -2px;
   }
 
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    .buzz-sidebar-navigation {
+      --sidebar-action-hover-duration: var(--duration-fast);
+      --sidebar-action-hover-timing: var(--sidebar-action-hover-duration)
+        var(--easing-state);
+    }
+  }
+
   @media (hover: hover) {
     .navigation-section-heading {
       position: relative;
@@ -2167,13 +2181,37 @@
       opacity: 0;
     }
 
-    .navigation-section-heading-buttons[data-navigation-reveal] {
+    .navigation-section-heading:where(
+        :not(
+          :focus-within,
+          :has([aria-expanded="true"][aria-haspopup]),
+          [data-context-menu-present] > *
+        )
+      ) {
+      --navigation-heading-exit-hold: var(--sidebar-action-hover-duration, 0s);
+
+      & [data-navigation-reveal] {
+        --navigation-heading-hover-transition: opacity
+          var(--sidebar-action-hover-timing, 0s);
+        transition: var(--navigation-heading-hover-transition);
+      }
+    }
+
+    .navigation-section-heading-buttons[data-navigation-reveal],
+    .navigation-section-heading-actions[data-navigation-reveal] {
+      /* Clip the hidden strip's hit area without removing its keyboard targets. */
+      --navigation-heading-layout-hold: var(--navigation-heading-exit-hold, 0s);
+      --navigation-heading-clip-transition: clip-path 0s
+        var(--navigation-heading-layout-hold) allow-discrete;
+      clip-path: inset(50%);
       pointer-events: none;
+      transition:
+        var(--navigation-heading-hover-transition, opacity 0s),
+        var(--navigation-heading-clip-transition);
     }
 
     .navigation-section-heading-actions[data-navigation-reveal] {
       z-index: 1;
-      pointer-events: none;
     }
 
     /* Hidden actions stay on one start-aligned line, so they take no height
@@ -2181,8 +2219,15 @@
     .navigation-section-heading-actions[data-navigation-reveal="true"] {
       flex-wrap: nowrap;
       justify-content: flex-start;
-      max-width: 0;
+      max-width: var(--navigation-heading-actions-width, 0%);
       overflow: hidden;
+      /* Hold the action slot during fade-out. Measuring it changes max-width
+         directly, so those temporary measurements never start a transition. */
+      transition:
+        var(--navigation-heading-hover-transition, opacity 0s),
+        var(--navigation-heading-clip-transition),
+        --navigation-heading-actions-width var(--navigation-heading-layout-hold)
+        step-end;
     }
 
     /* Actions that can't fit beside the label keep their wrapped row while
@@ -2230,9 +2275,25 @@
       }
     }
 
-    /* In-flow actions can replace metadata from anywhere on the heading. */
+    .navigation-section-heading-metadata[data-navigation-reveal-rest] {
+      transition: visibility var(--navigation-heading-exit-hold, 0s) step-end;
+    }
+
+    /* In-flow actions replace metadata when their heading or card is hovered. */
     :is(
-        .navigation-section-heading:hover
+        :is(
+            .navigation-section-heading:hover,
+            :where(
+                [data-sidebar-card]:hover,
+                .buzz-sidebar-navigation
+                  .navigation-card:hover
+                  > .navigation-card-row
+              )
+              > :is(
+                .navigation-section-heading,
+                [data-solo-menu-id] > .navigation-section-heading
+              )
+          )
           > .navigation-section-heading-trailing
           > .navigation-section-heading-actions[data-has-metadata]:has(
             > [data-navigation-reveal="in-flow"]
@@ -2251,11 +2312,14 @@
           > [data-has-metadata]
       ) {
       > [data-navigation-reveal] {
+        --navigation-heading-layout-hold: 0s;
+        clip-path: none;
         opacity: 1;
         pointer-events: auto;
       }
       > [data-navigation-reveal-rest] {
         visibility: hidden;
+        transition: none;
       }
     }
 
@@ -2263,6 +2327,16 @@
        the sidebar. Within the sidebar, the hovered row owns its actions. */
     :is(
         .navigation-section-heading:hover,
+        :where(
+            [data-sidebar-card]:hover,
+            .buzz-sidebar-navigation
+              .navigation-card:hover
+              > .navigation-card-row
+          )
+          > :is(
+            .navigation-section-heading,
+            [data-solo-menu-id] > .navigation-section-heading
+          ),
         html[data-keyboard-navigation] .navigation-section-heading:focus-within,
         .navigation-section-heading:has(
           > .navigation-section-heading-actions[data-navigation-reveal="true"]:focus-within
@@ -2279,10 +2353,16 @@
         ) {
         opacity: 1;
 
+        &:is(
+            .navigation-section-heading-actions,
+            .navigation-section-heading-buttons
+          ) {
+          --navigation-heading-layout-hold: 0s;
+          clip-path: none;
+        }
+
         &.navigation-section-heading-actions[data-navigation-reveal="true"] {
-          flex-wrap: wrap;
-          justify-content: flex-end;
-          max-width: 100%;
+          --navigation-heading-actions-width: 100%;
           overflow: visible;
         }
 
@@ -2620,9 +2700,14 @@
     /* Navigation labels are controls, not selectable document text. */
     -webkit-user-select: none;
     user-select: none;
-    transition:
+    --navigation-item-transition:
       color var(--duration-state) var(--easing-state),
       background-color var(--duration-state) var(--easing-state);
+    transition: var(--navigation-item-transition);
+  }
+
+  .navigation-item[data-spring-loaded] {
+    --navigation-item-transition: color 0s, background-color 0s;
   }
 
   /* Hover is the lightest acknowledgement; selection is a persistent, one-step
@@ -3071,6 +3156,10 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .navigation-item {
+      --navigation-item-transition: color 0s, background-color 0s;
+    }
+
     .buzz-button,
     .navigation-item,
     .buzz-tabs-indicator {
