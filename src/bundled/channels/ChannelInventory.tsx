@@ -41,7 +41,11 @@ import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { lifecycleNoun } from "./ChannelLifecycleDialog";
 import type { ChannelLifecycleAction } from "../../features/relay/channel-lifecycle-protocol";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
-import { prepareSoloMove } from "../../features/channel-navigation/solo-navigation";
+import {
+  prepareSoloMove,
+  type RegisteredCreateAction,
+  soloNavigationFor,
+} from "../../features/channel-navigation/solo-navigation";
 import { eligibleSolo } from "../../features/solo/labels";
 import { WorkspaceSettings } from "../../features/solo/WorkspaceSettings";
 import {
@@ -73,9 +77,11 @@ import {
   type SidebarSections,
 } from "../../features/channel-navigation/sidebar-sections-service";
 import {
+  applySidebarRowSortModifiers,
   pluginRowSectionKey,
   sidebarRow,
   sidebarRowMenuItems,
+  sidebarRowSortModifiers,
   sidebarRowSortModes,
   sortSidebarRows,
   type SidebarRows,
@@ -109,8 +115,13 @@ import {
 } from "../../shared/design-system/ui/Menu";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import { useChannelRowMenu } from "./useChannelRowMenu";
-import { ToastNotice } from "../../shared/design-system/ui/Toast";
+import {
+  ToastNotice,
+  useToastNotification,
+} from "../../shared/design-system/ui/Toast";
+import { MarkAllReadItem } from "../../features/communities/CommunityPickerItem";
 import { useRecoveryOwns } from "../../features/relay/RecoveryNotice";
+import { ComposerRecoveryNotice } from "../../features/messages/ComposerRecoveryNotice";
 import { rosterRecovering } from "../../features/relay/live-recovery";
 import { clientMetrics } from "../../features/developer/client-metrics";
 import {
@@ -125,7 +136,7 @@ import {
 import { ChannelReadMenuItem } from "./ChannelReadMenuItem";
 import { ChannelCopyLinkMenuItem } from "./ChannelCopyLinkMenuItem";
 import { ChannelSidebarItem } from "./ChannelSidebarItem";
-import { TeamRowLeadMenuItem } from "../../features/channel-navigation/RegionChannelGroup";
+import { TeamRowControlMenuItems } from "../../features/channel-navigation/RegionChannelGroup";
 import { ChannelSidebarRows } from "../../features/channel-navigation/ChannelSidebarRows";
 import { activeChannelRows } from "../../features/channel-navigation/active-channel-rows";
 import { type UnreadDmPreview, unreadPreviews } from "./SidebarUnread";
@@ -174,6 +185,10 @@ import { splitPartition } from "../../features/relay/partition";
 import styles from "./Channels.module.css";
 import { dmIdentity } from "../../features/identity-names/participant-order";
 import {
+  setSidebarSortModifier,
+  useSidebarSortModifiers,
+} from "./SidebarSortModifiers";
+import {
   unreadsFirst,
   useSidebarUnreadsFirst,
   useWaitingChannels,
@@ -215,6 +230,8 @@ type Inventory = {
 };
 
 const noSubscription = () => () => {};
+const emptyCreateActions: readonly RegisteredCreateAction[] = [];
+const noCreateActions = () => emptyCreateActions;
 const sameOrder = (a: readonly string[], b: readonly string[]) =>
   a.length === b.length && a.every((key, index) => key === b[index]);
 const emptyContributions: readonly RegisteredSidebarCard[] = [];
@@ -365,6 +382,18 @@ export function ChannelInventory({
     () => sidebarRowSortModes(rowContributions),
     [rowContributions],
   );
+  const rowSortModifiers = useMemo(
+    () => sidebarRowSortModifiers(rowContributions),
+    [rowContributions],
+  );
+  const savedSortModifiers = useSidebarSortModifiers(scope);
+  const sectionSortModifiers = useCallback(
+    (key: string) =>
+      rowSortModifiers.filter((modifier) =>
+        savedSortModifiers.isEnabled(key, modifier.id, modifier.defaultEnabled),
+      ),
+    [rowSortModifiers, savedSortModifiers],
+  );
   const pluginsSettled = useSyncExternalStore(
     contributedRows?.subscribe ?? noSubscription,
     contributedRows?.settled ?? noPendingPlugins,
@@ -389,9 +418,14 @@ export function ChannelInventory({
   const appliedSorts = Object.keys(preferences.data?.sort ?? {}).map((key) =>
     sectionSort(key.startsWith("section:") ? `group:${key.slice(8)}` : key),
   );
-  const pluginSorted = appliedSorts.some(
-    (mode) => mode !== "alpha" && mode !== "recent",
-  );
+  const anySortModifierActive =
+    rowSortModifiers.some((modifier) => modifier.defaultEnabled) ||
+    savedSortModifiers
+      .savedEnabledIds()
+      .some((id) => rowSortModifiers.some((available) => available.id === id));
+  const pluginSorted =
+    appliedSorts.some((mode) => mode !== "alpha" && mode !== "recent") ||
+    anySortModifierActive;
   // An Active filter reads each row's own activity time, so a message that
   // leaves the order unchanged can still bring an expired row back.
   const activeFiltered = Object.values(
@@ -434,11 +468,16 @@ export function ChannelInventory({
   );
   const sortModesReady =
     pluginsSettled ||
-    Object.values(preferences.data?.sort ?? {}).every(
+    (Object.values(preferences.data?.sort ?? {}).every(
       (mode) =>
         !mode.startsWith("plugin:") ||
         rowSortModes.some((available) => available.id === mode),
-    );
+    ) &&
+      savedSortModifiers
+        .savedEnabledIds()
+        .every((id) =>
+          rowSortModifiers.some((available) => available.id === id),
+        ));
   const [activityErrorDismissed, setActivityErrorDismissed] = useState(false);
   useEffect(() => {
     if (list.activityStatus !== "error") setActivityErrorDismissed(false);
@@ -539,6 +578,11 @@ export function ChannelInventory({
     newMessage(target.route?.params) !== undefined;
   const preparingDm = composingMessage ? handoff?.preparingDm : undefined;
   const regions = useSoloNavigation(queries);
+  const soloNavigation = soloNavigationFor(queries);
+  const createActions = useSyncExternalStore(
+    soloNavigation?.subscribeCreateActions ?? noSubscription,
+    soloNavigation?.createActions ?? noCreateActions,
+  );
   const contributions = useMemo(
     () =>
       regionContributions.filter((entry) => {
@@ -726,6 +770,7 @@ export function ChannelInventory({
     cards.some(
       ({ key }) =>
         sidebarSortNeedsActivity(sectionSort(key)) ||
+        sectionSortModifiers(key).length > 0 ||
         preferences.data?.filters?.[preferenceGroup(key)] === "active",
     );
   useEffect(() => {
@@ -961,6 +1006,7 @@ export function ChannelInventory({
       void queries.unread.ensure();
     }
   }, [queries, list.status]);
+  const notify = useToastNotification();
   const mounted = useRef(false);
   useEffect(() => {
     mounted.current = true;
@@ -1039,7 +1085,10 @@ export function ChannelInventory({
         kind: "conversation",
         channelId,
         ...(messageId ? { messageId } : {}),
-        ...(threadRootId ? { threadRootId } : {}),
+        // A page may claim the thread, as it may a link to it.
+        ...(messageId && threadRootId
+          ? { threadRootId, messageLink: "thread" as const }
+          : {}),
         scope: {
           viewer,
           communityOrigin: scope.slice(0, -(viewer.length + 1)),
@@ -1139,7 +1188,8 @@ export function ChannelInventory({
     queries.unread,
     JSON.stringify(
       sections.flatMap((section) =>
-        rowSortModes.some((mode) => mode.id === sectionSort(section.key))
+        rowSortModes.some((mode) => mode.id === sectionSort(section.key)) ||
+        sectionSortModifiers(section.key).length > 0
           ? section.rows.map((channel) => channel.id)
           : [],
       ),
@@ -1147,17 +1197,18 @@ export function ChannelInventory({
   );
   const sortedSections = useMemo(
     () =>
-      rowSortModes.length
+      rowSortModes.length || rowSortModifiers.length
         ? sections.map((section) => {
             const mode = rowSortModes.find(
-              (mode) => mode.id === sectionSort(section.key),
+              (candidate) => candidate.id === sectionSort(section.key),
             );
-            if (!mode) return section;
+            const activeModifiers = sectionSortModifiers(section.key);
+            if (!mode && !activeModifiers.length) return section;
             const candidates = section.rows.map((channel) => ({
               channel,
               data: sidebarRow(
                 channel,
-                section.key,
+                pluginRowSectionKey(channel, section.key),
                 rowUnread.get(channel.id) ??
                   queries.unread.snapshot({
                     kind: "channel",
@@ -1166,9 +1217,12 @@ export function ChannelInventory({
                 channel.id === shownSelected,
               ),
             }));
-            const sorted = sortSidebarRows(
-              candidates,
-              mode,
+            const primary = mode
+              ? sortSidebarRows(candidates, mode, ({ data }) => data)
+              : candidates;
+            const sorted = applySidebarRowSortModifiers(
+              primary,
+              activeModifiers,
               ({ data }) => data,
             );
             return sorted === candidates
@@ -1179,7 +1233,9 @@ export function ChannelInventory({
     [
       sections,
       rowSortModes,
+      rowSortModifiers.length,
       sectionSort,
+      sectionSortModifiers,
       rowUnread,
       queries.unread,
       shownSelected,
@@ -1529,8 +1585,8 @@ export function ChannelInventory({
       (channel.channelType === "stream" || channel.channelType === "forum")
     )
       actions.push(
-        <TeamRowLeadMenuItem
-          key="team-row-lead"
+        <TeamRowControlMenuItems
+          key="team-row-controls"
           session={queries}
           channelId={channel.id}
         />,
@@ -2273,10 +2329,33 @@ export function ChannelInventory({
       name={name}
       channelAvailable={queries.channelCreation.available}
       dmAvailable={queries.directMessages.available}
+      // Contributed items need a Solo binding, which a cached or offline
+      // connection lacks; the host's own items stay.
+      createItems={
+        placement.project && regions.binding ? createActions : undefined
+      }
       menuAnchor={menuAnchor}
       choose={(action, trigger) => {
         if (relay.snapshot().session !== queries) return;
-        if (action === "chat") newChat(placement);
+        const contributed = createActions.find((item) => item.key === action);
+        if (contributed) {
+          const binding = regions.binding;
+          if (!binding || !placement.project) return;
+          const place = {
+            kind: "workspace",
+            id: placement.project,
+            name,
+          } as const;
+          const report = (error: unknown) =>
+            console.error(`Create action ${contributed.key} failed`, error);
+          try {
+            void Promise.resolve(
+              contributed.run({ binding, place, trigger }),
+            ).catch(report);
+          } catch (error) {
+            report(error);
+          }
+        } else if (action === "chat") newChat(placement);
         else if (action === "channel") {
           createChannelTrigger.current = trigger;
           setInitialStarred(!!placement.starred);
@@ -2555,22 +2634,33 @@ export function ChannelInventory({
                         menuActions={
                           section.key.startsWith("group:")
                             ? (dismiss, trigger) => (
-                                <MenuItem
-                                  onClick={() => {
-                                    dismiss();
-                                    requestAnimationFrame(() => {
-                                      if (mounted.current)
-                                        setWorkspaceSettings({
-                                          id: section.key.slice(6),
-                                          name: section.title,
-                                          icon: section.icon,
-                                          trigger,
-                                        });
-                                    });
-                                  }}
-                                >
-                                  Workspace settings
-                                </MenuItem>
+                                <>
+                                  <MarkAllReadItem
+                                    unread={queries.unread}
+                                    channelIds={
+                                      new Set(
+                                        section.allRows.map(({ id }) => id),
+                                      )
+                                    }
+                                    notify={notify}
+                                  />
+                                  <MenuItem
+                                    onClick={() => {
+                                      dismiss();
+                                      requestAnimationFrame(() => {
+                                        if (mounted.current)
+                                          setWorkspaceSettings({
+                                            id: section.key.slice(6),
+                                            name: section.title,
+                                            icon: section.icon,
+                                            trigger,
+                                          });
+                                      });
+                                    }}
+                                  >
+                                    Workspace settings
+                                  </MenuItem>
+                                </>
                               )
                             : undefined
                         }
@@ -2697,6 +2787,26 @@ export function ChannelInventory({
                                 change: (mode) =>
                                   setSectionSort(section.key, mode),
                               }
+                            : undefined
+                        }
+                        sortModifiers={
+                          rowSortModifiers.length
+                            ? rowSortModifiers.map((modifier) => ({
+                                id: modifier.id,
+                                label: modifier.label,
+                                on: savedSortModifiers.isEnabled(
+                                  section.key,
+                                  modifier.id,
+                                  modifier.defaultEnabled,
+                                ),
+                                set: (on) =>
+                                  setSidebarSortModifier(
+                                    scope,
+                                    section.key,
+                                    modifier.id,
+                                    on,
+                                  ),
+                              }))
                             : undefined
                         }
                       >
@@ -2915,6 +3025,9 @@ export function ChannelInventory({
           <p role="alert" className={styles.empty}>
             {list.error}
           </p>
+        )}
+        {rosterRecovers && (
+          <ComposerRecoveryNotice recovery={queries.recovery} />
         )}
         {startup.ready && list.status === "ready" && !channels.length && (
           <p className={styles.empty}>No channels yet.</p>

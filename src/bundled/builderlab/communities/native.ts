@@ -10,7 +10,15 @@ import {
   type BuilderlabSession,
   type Credential,
 } from "../session";
-import { boundKey, type Account, type Backend } from "./api";
+import type { LinkOutcomes } from "../link-outcomes";
+import {
+  ApiFailure,
+  IDENTITY_ALREADY_BOUND,
+  PUBKEY_ALREADY_BOUND,
+  boundKey,
+  type Account,
+  type Backend,
+} from "./api";
 
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
@@ -52,6 +60,8 @@ export function createNativeBackend(
   /** Settles once sign-in's automatic identity link has finished. */
   linked: () => Promise<void>,
   bridge: Native = native,
+  /** Told how each Connect ended, as the agent client's link attempts are. */
+  outcomes?: Pick<LinkOutcomes, "settled">,
 ): Backend {
   // Follows the session's server, which can change with the selected community.
   const origin = () => new URL(sessionTarget(session)).origin;
@@ -142,12 +152,34 @@ export function createNativeBackend(
     const credential = session.credential();
     // The site this attempt links; a challenge for another is never signed.
     const expected = origin();
+    const settle = (result: { status: number; value: object }) => {
+      const error = (result.value as { error?: { code?: unknown } }).error;
+      // As in the agent client: an identity conflict is an answer, which
+      // sets or clears the standing refusal; any other failure says nothing.
+      if (
+        error?.code === "pubkey_already_bound" ||
+        error?.code === "identity_already_bound"
+      )
+        outcomes?.settled(
+          credential,
+          new ApiFailure(
+            error.code,
+            error.code === "pubkey_already_bound"
+              ? PUBKEY_ALREADY_BOUND
+              : IDENTITY_ALREADY_BOUND,
+          ),
+        );
+      else if (!error && result.status >= 200 && result.status < 300)
+        outcomes?.settled(credential);
+      return result;
+    };
     const challenge = await request(
       "/v1/buzz/nostr-identities/challenge",
       { origin: expected },
       credential,
     );
-    if ((challenge.value as { error?: unknown }).error) return challenge;
+    if ((challenge.value as { error?: unknown }).error)
+      return settle(challenge);
     const {
       challenge_id,
       nonce,
@@ -182,7 +214,7 @@ export function createNativeBackend(
       !(verified.value as { error?: unknown }).error
     )
       void bridge.invoke("nsec_backup_retry").catch(() => {});
-    return verified;
+    return settle(verified);
   };
   const call = (action: string, input?: Record<string, unknown>) => {
     const route = Object.hasOwn(ROUTES, action) ? ROUTES[action] : undefined;

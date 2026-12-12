@@ -183,6 +183,30 @@ it("falls back to ordinary content for mismatched, unsupported or malformed meta
     expect(readForward(changed)).toBeUndefined();
 });
 
+it("drops verification a forwarded copy claims for its labels", () => {
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 100,
+    content: "@Kai Rivers",
+    mentionLabels: [{ id: "c".repeat(64), names: ["Kai Rivers"] }],
+    emoji: [],
+  };
+  const claimed = {
+    ...snapshot,
+    mentionLabels: [{ ...snapshot.mentionLabels[0], verified: ["kai"] }],
+  };
+  expect(
+    readForward({
+      ...eventDto(message(author, "copy", "", 100)),
+      tags: [["buzz:forward", "1", JSON.stringify(claimed)]],
+      content: forwardBody(snapshot, ""),
+    })?.snapshot.mentionLabels,
+  ).toEqual(snapshot.mentionLabels);
+});
+
 it("preserves extensionless Markdown-only media as destination attachment references", async () => {
   const file = "image?id=123";
   const source = eventDto(

@@ -840,6 +840,7 @@ test("View-only Solo conversion preserves access and restores focus after its ch
   page,
   app,
 }, testInfo) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   app.setChannelMetadata(id, [
     ["name", "Alpha"],
     ["t", "stream"],

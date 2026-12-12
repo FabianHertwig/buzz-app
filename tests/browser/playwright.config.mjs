@@ -64,6 +64,9 @@ export default defineConfig({
     locale: "en-US",
     timezoneId: "UTC",
     serviceWorkers: "block",
+    // Animations make a measurement depend on when it is taken. A spec that
+    // tests an animation opts back in with reducedMotion: "no-preference".
+    reducedMotion: "reduce",
     trace: "retain-on-failure",
     screenshot: "only-on-failure",
   },

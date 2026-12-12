@@ -1,3 +1,4 @@
+import { publishStable } from "../../shared/freeze-array.ts";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
@@ -179,7 +180,7 @@ export type ReferenceChannel = Pick<
   ChannelSummary,
   "id" | "name" | "channelType" | "private" | "archived"
 >;
-const emptyChannels: readonly ReferenceChannel[] = [];
+const emptyChannels: readonly ReferenceChannel[] = Object.freeze([]);
 const emptyAgents: AgentLibrary["identities"] = [];
 export const emptyReferenceDirectory = {
   profiles: emptyProfiles,
@@ -241,7 +242,7 @@ function referenceChannels(queries: ChannelLists) {
       .filter((channel) => !channel.archived)
       .map((channel) => channel.name),
   );
-  const named = open.length
+  const combined = open.length
     ? retained(
         [
           ...channels,
@@ -252,6 +253,10 @@ function referenceChannels(queries: ChannelLists) {
         prior?.named,
       )
     : channels;
+  const named =
+    combined === prior?.named || combined === channels
+      ? combined
+      : publishStable(combined);
   const entry = { list, open, channels, named };
   referenced.set(queries, entry);
   return entry;

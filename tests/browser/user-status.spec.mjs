@@ -7,6 +7,7 @@ import { watchPageErrors } from "./page-errors.mjs";
 test("statuses edit, synchronize, clear, reject stale traffic and retain failed drafts", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const server = await createServer({
     root: fileURLToPath(new URL("../../", import.meta.url)),
     configFile: false,

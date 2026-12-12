@@ -46,6 +46,7 @@ import type { MentionRecipient } from "../../features/messages/mention-draft";
 import { SelectedMentionContext } from "../../features/messages/selected-mention-context";
 import type { RelaySession } from "../../features/relay/session";
 import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 import * as personMatch from "../../features/search/person-match";
 import { MENTION_END_KEYS } from "../../features/messages/mention-draft";
 
@@ -264,11 +265,14 @@ it("late teams preserve the highlighted recipient and all 50 installed people", 
     key: "buzz.mentions/typeahead",
     pluginId: "buzz.mentions",
     endKeys: MENTION_END_KEYS,
+    style: "mention",
     revision: "1",
     title: "Mention",
     match: ({ text, start }) => mentionQuery(text, start),
     component: MentionCompletion,
   };
+  // The real bundled provider, so the agent mark still draws.
+  bundledContribution(provider);
   const providers = [provider];
   const input = document.createElement(
     "div",

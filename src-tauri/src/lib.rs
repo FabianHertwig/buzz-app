@@ -89,6 +89,8 @@ mod mouse_nav;
 mod reshow;
 #[cfg(any(target_os = "macos", test))]
 mod webkit_reaper;
+#[cfg(target_os = "macos")]
+mod writing_tools_affordance;
 
 mod notifications;
 mod os_idle;
@@ -138,8 +140,8 @@ mod terminal;
 mod test_executable;
 use buzzodz_plugins::{
     imports::{
-        check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, FolderUpload,
-        PreparedImport, Preview, UpdateCheck,
+        check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, Candidate,
+        FolderUpload, PreparedImport, Preview, ReviewedUrlUpdate,
     },
     Catalog, InstallationResult, Manager,
 };
@@ -423,7 +425,7 @@ async fn plugin_import_folder<R: tauri::Runtime>(
 async fn plugin_update_check(
     manager: tauri::State<'_, PluginManager>,
     id: String,
-) -> Result<UpdateCheck, String> {
+) -> Result<Candidate, String> {
     with_manager(manager, move |manager| check_saved_folder(&manager, &id)).await
 }
 #[tauri::command]
@@ -548,11 +550,16 @@ async fn plugin_import_git(
 #[tauri::command]
 async fn plugin_import_url(
     imports: tauri::State<'_, Imports>,
+    manager: tauri::State<'_, PluginManager>,
     url: String,
     sha256: String,
+    reviewed_update: Option<ReviewedUrlUpdate>,
 ) -> Result<Option<Preview>, String> {
+    let review = reviewed_update
+        .map(|review| manager.0.clone().map(|m| (m, review)))
+        .transpose()?;
     let download = plugin_url::download(url.clone());
-    import_url(imports.inner().clone(), url, sha256, download).await
+    import_url(imports.inner().clone(), url, sha256, review, download).await
 }
 
 // Downloads while holding the import slot, as a Git clone does, so a review the
@@ -561,11 +568,16 @@ async fn import_url(
     imports: Imports,
     url: String,
     sha256: String,
+    review: Option<(Manager, ReviewedUrlUpdate)>,
     download: impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 ) -> Result<Option<Preview>, String> {
     prepare_import(imports, move || {
         let bytes = tauri::async_runtime::block_on(download)?;
-        buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes).map(Some)
+        let prepared = buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes)?;
+        match review {
+            Some((manager, review)) => prepared.review_url_update(&manager, review).map(Some),
+            None => Ok(Some(prepared)),
+        }
     })
     .await
 }
@@ -1117,7 +1129,10 @@ pub fn run() {
         .plugin(tauri_plugin_deep_link::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
-        .plugin(app_navigation::init())
+        .plugin(app_navigation::init());
+    #[cfg(target_os = "macos")]
+    let builder = builder.plugin(writing_tools_affordance::init());
+    let builder = builder
         .manage(federated_identity.clone())
         .manage(federated_identity::access::Registrations::default())
         .manage(federated_identity::socket::Sockets::default())
@@ -1570,6 +1585,7 @@ mod tests {
             imports.clone(),
             "https://plugins.example.org/a.json".into(),
             "ab".repeat(32),
+            None,
             // The download runs inside the slot, so its start shows the slot
             // is held. Polling the slot instead could take it at the moment the
             // download tried to, and the download would then fail as busy.

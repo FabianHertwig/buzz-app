@@ -1,0 +1,16 @@
+.body {
+  width: 100%;
+  min-width: 0;
+  /* About six lines, so a long message stays small until opened. */
+  max-height: 9em;
+  overflow: hidden;
+}
+.body[data-compact] {
+  max-height: 4.5em;
+}
+.body[data-expanded] {
+  max-height: none;
+}
+.body[data-overflows]:not([data-expanded]) {
+  mask-image: linear-gradient(to bottom, black calc(100% - 1.5em), transparent);
+}

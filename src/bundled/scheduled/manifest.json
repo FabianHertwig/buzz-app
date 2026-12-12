@@ -1,0 +1,10 @@
+{
+  "id": "buzz.scheduled",
+  "name": "Scheduled",
+  "apiVersion": 1,
+  "description": "See every message you scheduled, across all your conversations.",
+  "discovery": {
+    "category": "communication",
+    "tags": ["Essentials"]
+  }
+}

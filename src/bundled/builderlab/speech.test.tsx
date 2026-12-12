@@ -72,7 +72,7 @@ it("needs a sign-in, then sends the offer with it", async () => {
   expect(native).toHaveBeenCalledWith(request, session.credential());
 });
 
-it("sends a requested call length and returns the cap Builderlab granted", async () => {
+it("sends a requested call length and delay and returns the cap Builderlab granted", async () => {
   const session = createTestSession(async () => credential("first"));
   const native = vi.fn<BuilderlabSpeechConnect>(async () => ({
     outcome: "answered",
@@ -81,7 +81,7 @@ it("sends a requested call length and returns the cap Builderlab granted", async
   }));
   const provider = builderlabSpeechProvider(session, true, native);
   await session.signIn();
-  const long = { ...request, maxSeconds: 3_600 };
+  const long = { ...request, maxSeconds: 3_600, delay: "high" as const };
   await expect(provider.connect(long, { signal })).resolves.toEqual({
     outcome: "answered",
     sdp: "v=0 answer",

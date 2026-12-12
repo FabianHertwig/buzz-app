@@ -1,5 +1,5 @@
 import { test, expect } from "./fixture.mjs";
-import { frames, open, settle, wheel } from "./timeline.mjs";
+import { frames, open, settle, threadReads, wheel } from "./timeline.mjs";
 import { generateSecretKey, getPublicKey, finalizeEvent } from "nostr-tools";
 import { animationsSettled } from "./animations.mjs";
 import { markAllRead } from "./reading.mjs";
@@ -309,7 +309,9 @@ test("thread preserves bottom and reading position through activity and composer
   const root = app.histories
     .get("primary/alpha")
     .find((row) => row.content.startsWith("Thread root"));
-  for (let i = 0; i < 30; i++) app.reply(root.id, false, false);
+  const replies = Array.from({ length: 30 }, () =>
+    app.reply(root.id, false, false),
+  );
   await open(page, app);
   await markAllRead(page);
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
@@ -317,6 +319,7 @@ test("thread preserves bottom and reading position through activity and composer
   const rootRow = page.locator(
     `[data-channel-timeline] [data-message-id="${root.id}"]`,
   );
+  const reads = threadReads(page, root.id);
   await rootRow.hover();
   await rootRow.getByRole("button", { name: /^View thread:/ }).click();
   const thread = page.getByRole("complementary", {
@@ -344,7 +347,20 @@ test("thread preserves bottom and reading position through activity and composer
     animationsSettled(row.locator("[data-message-activity]"));
   const left = (row) =>
     expect(row.locator("[data-message-activity]")).toHaveCount(0);
-  await expect(history.locator("[data-message-id]")).toHaveCount(33);
+  // The first window leaves less than a screen above the reader, so the rest
+  // is read behind them. Start once the app has the older page that holds
+  // the oldest added reply and the reader is at rest on the latest.
+  await expect
+    .poll(() =>
+      reads.some(
+        ({ filter, ids }) =>
+          filter.until !== undefined && ids?.includes(replies[0].id),
+      ),
+    )
+    .toBe(true);
+  await expect(
+    history.locator(`[data-message-id="${replies.at(-1).id}"]`),
+  ).toBeInViewport();
   await expect.poll(gap).toBeLessThan(4);
   await settled();
 
@@ -565,7 +581,9 @@ test.describe("exact history resize ownership", () => {
       `[data-message-id="${app.exact.target.id}"]`,
     );
     let n = 0;
-    const reply = () => {
+    const base = Math.floor(Date.now() / 1000);
+    // `beside` sorts the reply next to that earlier one, not after them all.
+    const reply = (beside = n) => {
       const event = finalizeEvent(
         {
           kind: 9,
@@ -574,7 +592,7 @@ test.describe("exact history resize ownership", () => {
             ["e", app.exact.root.id, "", "reply"],
           ],
           content: `Review live reply ${n++}`,
-          created_at: Math.floor(Date.now() / 1000) + n,
+          created_at: base + beside + 1,
         },
         key,
       );
@@ -631,11 +649,13 @@ test.describe("exact history resize ownership", () => {
       await seen;
       await expect(target).toBeFocused();
       // Enough replies to fill the history well past its viewport, so the
-      // target at its top is not also at the latest reply.
-      for (let i = 0; i < 30; i++) reply();
+      // target at its top is not also at the latest reply. The last one lands
+      // on screen, where the reader sees that the stream has delivered them all.
+      for (let i = 0; i < 29; i++) reply();
+      reply(6);
       await expect(
         history.getByText("Review live reply 29", { exact: true }),
-      ).toHaveCount(1);
+      ).toBeInViewport();
       await page.evaluate(() => window.releaseExactReveal());
       await settle(page, history);
       let anchor = target;
@@ -654,12 +674,16 @@ test.describe("exact history resize ownership", () => {
         anchor = history.locator(`[data-message-id="${id}"]`);
       }
       if (shift === "contraction after reading") {
-        await anchor.evaluate((el) => {
-          const spacer = document.createElement("div");
-          spacer.dataset.contraction = "";
-          spacer.style.height = "700px";
-          el.before(spacer);
-        });
+        // Above the original message and every reply, where it is part of
+        // the scroll range at once.
+        await history
+          .locator(`[data-message-id="${app.exact.root.id}"]`)
+          .evaluate((el) => {
+            const spacer = document.createElement("div");
+            spacer.dataset.contraction = "";
+            spacer.style.height = "700px";
+            el.before(spacer);
+          });
         await settle(page, history);
       }
       const y = () =>
@@ -704,21 +728,28 @@ test.describe("exact history resize ownership", () => {
                   spacer.style.height = "37px";
                   el.before(spacer);
                   el.getBoundingClientRect();
+                  window.shiftCommitted = true;
                 }
               }
               return result;
             };
         }, shift === "contraction after reading");
       }
-      reply();
+      // This reply lands on screen too, beside the same earlier one.
+      reply(6);
       await expect(
         history.getByText("Review live reply 30", { exact: true }),
-      ).toHaveCount(1);
+      ).toBeInViewport();
       await settle(page, history);
       if (shift === "contraction after reading")
         expect(
           await page.evaluate(() => window.contractionClamped),
           "the contraction must clamp scrollTop",
+        ).toBe(true);
+      else if (shift !== "before reply")
+        expect(
+          await page.evaluate(() => window.shiftCommitted),
+          "the shift must land in the reply's commit",
         ).toBe(true);
       const later = await y();
       expect(

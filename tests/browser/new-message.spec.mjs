@@ -351,6 +351,7 @@ test("empty compose, keyboard selection, pagination, removal effects, retry, the
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   app.holdPeople();
   app.holdBackground();
   await open(page, app);

@@ -332,6 +332,7 @@ for (const theme of ["dark"]) {
     page,
     app,
   }) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await page.addInitScript(
       (theme) => localStorage.setItem("buzz-appearance.v1", theme),
       theme,

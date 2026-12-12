@@ -14,7 +14,6 @@ test("recent sign-in events open and close from the keyboard, in place, keeping 
   await server.listen();
   const origin = `http://127.0.0.1:${server.httpServer.address().port}`;
   try {
-    await page.emulateMedia({ reducedMotion: "reduce" });
     await page.goto(
       `${origin}/tests/fixtures/identity-badge.html?accounts&events`,
     );

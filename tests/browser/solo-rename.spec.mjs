@@ -566,6 +566,10 @@ test("collapsing a workspace waits for its rename save before hiding the editor"
   const work = sidebar(page).locator('summary[aria-label="Work"]');
   const workspace = work.locator("..");
   await expect(workspace).toHaveAttribute("open");
+  // Leaving the empty new chat removes its row above Alpha. Select Alpha first
+  // so the double-click lands on a row that has stopped moving.
+  await row(page, alpha).click();
+  await expect(row(page, alpha)).toHaveAttribute("aria-current", "page");
   let release;
   let started;
   const gate = new Promise((resolve) => {

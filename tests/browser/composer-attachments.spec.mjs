@@ -632,6 +632,7 @@ test("photos over the relay's 25 megapixel limit are scaled down to fit", async 
 test("local previews stay interactive during eager upload and removal collapses the composer", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   let release;
   let requests = 0;
   let releaseRetry;

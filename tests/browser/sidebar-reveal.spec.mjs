@@ -376,6 +376,7 @@ test("a refresh anchors to a surviving Team row while removed rows fade", async 
 test("a wheel scroll during a row slide stays put through the next reorder", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await open(page);
   await update(page, { mounted: true, anchored: true, animated: true });
   const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });

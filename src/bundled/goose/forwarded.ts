@@ -1,12 +1,15 @@
 // One goose turn through the agent gateway: a generation of its own, opened at
 // the route the turn was dispatched with, given to a dedicated `goose-acp`
 // started on the generation's URL, never the shared one, and one session in
-// it. Nothing is retried: a turn that can't open, start or load fails. Every
-// exit retires it in order (seal, interrupt, close, stop), and the generation
+// it. Nothing is retried once a generation opens (`GatewayForwarding.open`
+// may reopen at a route that moved on before that): a turn that can't open,
+// start or load fails. Every exit retires it in order (seal, interrupt,
+// close, stop), and the generation
 // is closed only once its process has exited, so nothing of the turn runs on
 // after it, and no other turn's runs on its generation.
 import {
   type Generation,
+  refusedBy,
   UNREACHED,
 } from "../../features/agents/gateway/forwarding";
 import { STOP_TIMEOUT_MS } from "../../features/agent-harness/acp/process";
@@ -84,8 +87,9 @@ export type ForwardedTurn = Readonly<{
 }>;
 
 /** Runs `turn`, and settles once it has retired, or as far as it could:
- * a route change wins (`changed`), then a cancel, then the turn's own
- * error, then a retirement that could not be confirmed. */
+ * a route change wins (`changed`, or the gateway refusal that caused it),
+ * then a cancel, then the turn's own error, then a retirement that could
+ * not be confirmed. */
 export async function forwardedTurn(
   turn: ForwardedTurn,
   changed: string,
@@ -225,7 +229,10 @@ export async function forwardedTurn(
       console.warn("The agent gateway did not close a generation", error);
       retirement = NOT_CLOSED;
     });
-  if (generation.isRevoked()) return { ok: false, error: changed };
+  if (generation.isRevoked()) {
+    const status = generation.refused();
+    return { ok: false, error: status ? refusedBy(status) : changed };
+  }
   if (signal.aborted)
     return sent ? { ok: true, stopped: true } : { ok: true, undelivered: true };
   // Sent, yet no model request reached the gateway: said before goose's own

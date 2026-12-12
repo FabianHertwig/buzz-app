@@ -3,6 +3,7 @@ import { createServer } from "./vite-server.mjs";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
+import { scrollDownTo, settle, walkRows } from "./timeline.mjs";
 
 // Opens the fixture's thread again at the height that leaves its newest
 // replies overflowing their reader by `overflow` px, in a window that holds it.
@@ -30,6 +31,17 @@ const settled = (page) =>
         requestAnimationFrame(() => requestAnimationFrame(resolve)),
       ),
   );
+const reply = (history, n) =>
+  history.getByText(`First root reply ${n}`, { exact: true });
+// The thread window pages the fixture relay was asked for.
+const asked = (page) =>
+  page.evaluate(() => window.messagesFixture.report.filters.length);
+// The thread has opened on its first window: the latest reply shows, and
+// that one page is all it read.
+async function opened(page, history) {
+  await expect(reply(history, 302)).toBeInViewport();
+  await expect.poll(() => asked(page)).toBe(1);
+}
 
 test("reconnect repair failure keeps retry reachable at the newest replies", async ({
   page,
@@ -48,8 +60,7 @@ test("reconnect repair failure keeps retry reachable at the newest replies", asy
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
-    const replies = history.locator("ol [data-message-id]");
-    await expect(replies).toHaveCount(10);
+    await opened(page, history);
     await expect
       .poll(() =>
         history.evaluate(
@@ -57,10 +68,27 @@ test("reconnect repair failure keeps retry reachable at the newest replies", asy
         ),
       )
       .toBeLessThan(2);
-    const beforeRepair = await history.evaluate((el) => ({
-      height: el.scrollHeight,
-      top: el.querySelector("ol [data-message-id]").getBoundingClientRect().top,
-    }));
+    // The scroll range, and where the first reply in view sits.
+    const layout = (id) =>
+      history.evaluate((el, id) => {
+        const port = el.getBoundingClientRect();
+        const row = [...el.querySelectorAll("ol [data-message-id]")].find(
+          (row) => {
+            const bounds = row.getBoundingClientRect();
+            return id
+              ? row.dataset.messageId === id
+              : bounds.height > 0 &&
+                  bounds.bottom > port.top &&
+                  bounds.top < port.bottom;
+          },
+        );
+        return {
+          height: el.scrollHeight,
+          id: row.dataset.messageId,
+          top: row.getBoundingClientRect().top,
+        };
+      }, id);
+    const beforeRepair = await layout();
     await page.evaluate(() => window.messagesFixture.holdReconnectRepair());
     // Observe the real pending read, not text that the product deliberately omits.
     await expect
@@ -69,20 +97,26 @@ test("reconnect repair failure keeps retry reachable at the newest replies", asy
       )
       .toBe(true);
     await expect(history.getByText("Loading thread…")).toHaveCount(0);
-    expect(
-      await history.evaluate((el) => ({
-        height: el.scrollHeight,
-        top: el.querySelector("ol [data-message-id]").getBoundingClientRect()
-          .top,
-      })),
-    ).toEqual(beforeRepair);
+    expect(await layout(beforeRepair.id)).toEqual(beforeRepair);
     await expect(history.getByText("Loading older replies…")).toHaveCount(0);
     await page.evaluate(() => window.messagesFixture.releaseReconnectRepair());
     const error = history.getByRole("alert");
     const retry = history.getByRole("button", { name: "Retry thread" });
     await expect(error).toContainText("Retained range repair failed");
     await expect(retry).toBeInViewport();
-    await expect(replies).toHaveCount(10);
+    // The failed repair took nothing away and read no page: the ten replies
+    // are still there to read, down to the notice.
+    await walkRows(
+      history,
+      await page.evaluate(() =>
+        window.messagesFixture
+          .replyIds(window.messagesFixture.report.rootId)
+          .slice(-10),
+      ),
+      "ol [data-message-id]",
+    );
+    expect(await asked(page)).toBe(1);
+    await expect(retry).toBeInViewport();
     await retry.click();
     await expect(error).toHaveCount(0);
     // The click can scroll to the button and legitimately demand an older page;
@@ -168,11 +202,16 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
-    const replies = history.locator("ol [data-message-id]");
-    await expect(replies).toHaveCount(10);
+    await opened(page, history);
     await history.hover();
+    await page.evaluate(() => document.fonts.ready);
+    await settled(page);
     await page.mouse.wheel(0, -4000);
-    await expect(replies).toHaveCount(60);
+    // The relay answers the older page, and the thread comes to rest with it.
+    await expect
+      .poll(() => page.evaluate(() => window.messagesFixture.report.answered))
+      .toBe(2);
+    await settle(page, history);
     await page.evaluate(() => {
       window.messagesFixture.failOlderPages(2);
       window.messagesFixture.holdOlderPage();
@@ -192,8 +231,7 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
       .toBe(3);
     // The full-image root can fill the viewport. Read the reply cue before
     // releasing the request so recovery is measured from that position.
-    await replies.first().scrollIntoViewIfNeeded();
-    await expect(replies.first()).toBeInViewport();
+    await scrollDownTo(history, reply(history, 243));
     await page.evaluate(() => window.messagesFixture.releaseOlderPage());
     const error = history.getByRole("alert");
     const retry = history.getByRole("button", { name: "Retry older replies" });
@@ -213,7 +251,7 @@ test("older-page retry repeats the failed continuation at the scrollback cue", a
         page.evaluate(() => window.messagesFixture.report.filters.length),
       )
       .toBe(5);
-    await expect(replies).toHaveCount(110);
+    await expect(reply(history, 242)).toBeInViewport();
     await expect(retry).toHaveCount(0);
     const filters = await page.evaluate(
       () => window.messagesFixture.report.filters,
@@ -251,12 +289,11 @@ test("older-page loading adds no row or layout shift while the request is held, 
     const viewport = page.viewportSize();
     await page.goto(url);
     const history = page.getByRole("region", { name: "Thread messages" });
-    const replies = history.locator("ol [data-message-id]");
-    await expect(replies).toHaveCount(10);
+    await opened(page, history);
     // The newest replies fit their reader, so the opening reads the next page
     // without a gesture and still shows the latest reply.
     await reopen(page, 0);
-    await expect(replies).toHaveCount(60);
+    await expect(reply(history, 292)).toBeInViewport();
     await expect
       .poll(() =>
         history.evaluate(
@@ -277,10 +314,13 @@ test("older-page loading adds no row or layout shift while the request is held, 
     });
     await expect.poll(() => history.evaluate((el) => el.scrollTop)).toBe(0);
     await page.evaluate(() => document.fonts.ready);
-    const before = await history.evaluate((el) => ({
-      height: el.scrollHeight,
-      top: el.querySelector("ol [data-message-id]").getBoundingClientRect().top,
-    }));
+    const oldest = reply(history, 243);
+    await expect(oldest).toBeInViewport();
+    const layout = async () => ({
+      height: await history.evaluate((el) => el.scrollHeight),
+      top: await oldest.evaluate((el) => el.getBoundingClientRect().top),
+    });
+    const before = await layout();
     await page.evaluate(() => window.messagesFixture.holdOlderPage());
     await history.hover();
     await page.mouse.wheel(0, -300);
@@ -292,16 +332,9 @@ test("older-page loading adds no row or layout shift while the request is held, 
     const cue = history.getByText("Loading older replies…", { exact: true });
     await expect(cue).toHaveCount(0);
     await expect(history.getByText("Loading thread…")).toHaveCount(0);
-    expect(
-      await history.evaluate((el) => ({
-        height: el.scrollHeight,
-        top: el.querySelector("ol [data-message-id]").getBoundingClientRect()
-          .top,
-      })),
-    ).toEqual(before);
-    expect(await replies.count()).toBe(60);
+    expect(await layout()).toEqual(before);
     await page.evaluate(() => window.messagesFixture.releaseOlderPage());
-    await expect(replies).toHaveCount(110);
+    await expect(reply(history, 242)).toBeInViewport();
     await expect(cue).toHaveCount(0);
     // A reader who asked for a page and scrolls back to the latest reply
     // before it lands follows a live reply, and still follows after it lands.
@@ -309,9 +342,9 @@ test("older-page loading adds no row or layout shift while the request is held, 
     // them alone.
     await page.setViewportSize(viewport);
     await page.goto(url);
-    await expect(replies).toHaveCount(10);
+    await opened(page, history);
     await reopen(page, 40);
-    await expect(replies).toHaveCount(60);
+    await expect(reply(history, 292)).toBeInViewport();
     const gap = () =>
       history.evaluate(
         (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
@@ -337,12 +370,32 @@ test("older-page loading adds no row or layout shift while the request is held, 
     await expect.poll(gap).toBeLessThan(1);
     await settled(page);
     await page.evaluate(() => window.messagesFixture.live());
-    await expect(replies).toHaveCount(61);
+    await expect(
+      history.getByText("Live reply", { exact: true }),
+    ).toBeInViewport();
     await expect.poll(gap).toBeLessThan(2);
+    // The page lands above a reader at the end, who sees only their scroll
+    // range grow. Measure it from a thread at rest with the live reply.
+    await settle(page, history);
+    const range = await history.evaluate((el) => el.scrollHeight);
     await page.evaluate(() => window.messagesFixture.releaseOlderPage());
-    await expect(replies).toHaveCount(111);
-    await settled(page);
-    await expect.poll(gap).toBeLessThan(2);
+    await expect
+      .poll(() => history.evaluate((el) => el.scrollHeight))
+      .toBeGreaterThan(range);
+    await settle(page, history);
+    expect(await gap()).toBeLessThan(2);
+    await expect(
+      history.getByText("Live reply", { exact: true }),
+    ).toBeInViewport();
+    // The page is there to read: scrolling down from the top passes the 110
+    // replies of the three pages and the live one, and asks for no fourth.
+    const loaded = await page.evaluate(() =>
+      window.messagesFixture
+        .replyIds(window.messagesFixture.report.rootId)
+        .slice(-111),
+    );
+    await walkRows(history, loaded, "ol [data-message-id]");
+    expect(await asked(page)).toBe(3);
   } finally {
     await page
       .evaluate(() => window.messagesFixture.releaseOlderPage())
@@ -373,12 +426,11 @@ test("newest window positions immediately; scrollback holds the visible reply in
       exact: true,
     });
     const history = panel.getByRole("region", { name: "Thread messages" });
-    const replies = history.locator("ol [data-message-id]");
-    await expect(replies).toHaveCount(10);
+    await opened(page, history);
     // The newest replies overflow their reader by less than a screen, so the
     // opening reads the next page too, still at the latest reply.
     await reopen(page, 40);
-    await expect(replies).toHaveCount(60);
+    await expect(reply(history, 292)).toBeInViewport();
     // Loading belongs to history; the composer retains its live region idle.
     await expect(history.getByRole("status")).toHaveCount(0);
     await expect(
@@ -432,7 +484,11 @@ test("newest window positions immediately; scrollback holds the visible reply in
       const visible = [...el.querySelectorAll("ol [data-message-id]")].filter(
         (row) => {
           const bounds = row.getBoundingClientRect();
-          return bounds.top >= viewport.top && bounds.bottom <= viewport.bottom;
+          return (
+            bounds.height > 0 &&
+            bounds.top >= viewport.top &&
+            bounds.bottom <= viewport.bottom
+          );
         },
       );
       const reading = visible[Math.floor(visible.length / 2)];
@@ -444,38 +500,44 @@ test("newest window positions immediately; scrollback holds the visible reply in
       readingReply.evaluate((row) => row.getBoundingClientRect().top);
     const top = await readingTop();
     await page.evaluate(() => window.messagesFixture.releaseOlderPage());
-    await expect(replies).toHaveCount(110);
+    const landed = reply(history, 242);
+    await expect(landed).toBeInViewport();
     await expect(history.getByText("Loading older replies…")).toHaveCount(0);
     await settled(page);
     expect(Math.abs((await readingTop()) - top)).toBeLessThan(1);
     // The page was prepended, not substituted for the reply being read.
-    expect(
-      await replies.evaluateAll(
-        (rows, id) => rows.findIndex((row) => row.dataset.messageId === id),
-        readingId,
-      ),
-    ).toBeGreaterThanOrEqual(50);
+    expect((await landed.boundingBox()).y).toBeLessThan(await readingTop());
     await page.evaluate(() => window.messagesFixture.live());
-    await expect(replies).toHaveCount(111);
+    const latest = history.getByRole("button", { name: "1 new message" });
+    await expect(latest).toBeInViewport();
     await expect(readingReply).toBeInViewport();
-    await expect(
-      history.getByText("Live reply", { exact: true }),
-    ).toBeVisible();
     // Demand each remaining older page. No automatic full-history waterfall.
-    for (const count of [161, 211, 261, 305]) {
+    // Each page's newest reply lands just above the reply the reader was on.
+    for (const [pages, newest] of [
+      [4, 192],
+      [5, 142],
+      [6, 92],
+      [7, 43],
+    ]) {
       await history.evaluate((el) => {
         el.scrollTop = 0;
         el.dispatchEvent(new Event("scroll"));
       });
       await history.hover();
       await page.mouse.wheel(0, -300);
-      await expect(replies).toHaveCount(count);
+      await expect(reply(history, newest)).toBeInViewport();
+      await expect(reply(history, newest + 1)).toBeInViewport();
+      expect(
+        await page.evaluate(() => window.messagesFixture.report.filters.length),
+      ).toBe(pages);
     }
-    expect(await history.locator("ol [data-message-id]").count()).toBe(305);
-    const ids = await history
-      .locator("ol [data-message-id]")
-      .evaluateAll((rows) => rows.map((r) => r.dataset.messageId));
-    expect(new Set(ids).size).toBe(305);
+    // Every page is loaded. Scrolling down from the top passes all 305
+    // replies, once each and in order, and ends on the live one.
+    const all = await page.evaluate(() =>
+      window.messagesFixture.replyIds(window.messagesFixture.report.rootId),
+    );
+    expect(all).toHaveLength(305);
+    await walkRows(history, all, "ol [data-message-id]");
     expect(errors.unexplained()).toEqual([]);
   } finally {
     await page
@@ -502,12 +564,11 @@ test("older-page retry reparents a visible reply under its late parent", async (
       `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/messages.html?threadWindow=1&nestedWindow=1&failOlderPages=2`,
     );
     const history = page.getByRole("region", { name: "Thread messages" });
-    const replies = history.locator("ol [data-message-id]");
     const child = history.getByText("Nested window child", { exact: true });
     const note = history.getByText(
       "Earlier reply unavailable in loaded history.",
     );
-    await expect(replies).toHaveCount(10);
+    await expect(reply(history, 302)).toBeInViewport();
     // No gesture: the thread reads the page that holds the child's parent.
     // Nobody asked for that read, so its failure shows only on the reply.
     await expect(note).toBeVisible();
@@ -521,8 +582,7 @@ test("older-page retry reparents a visible reply under its late parent", async (
     await page.mouse.wheel(0, -300);
     const retry = history.getByRole("button", { name: "Retry older replies" });
     await expect(history.getByRole("alert")).toContainText("Older page failed");
-    await child.scrollIntoViewIfNeeded();
-    await expect(child).toBeInViewport();
+    await scrollDownTo(history, child);
     await page.evaluate(() => window.messagesFixture.holdOlderPage());
     await retry.click();
     await expect
@@ -530,13 +590,11 @@ test("older-page retry reparents a visible reply under its late parent", async (
         page.evaluate(() => window.messagesFixture.report.filters.length),
       )
       .toBe(4);
-    await child.scrollIntoViewIfNeeded();
     await expect(child).toBeInViewport();
     await page.evaluate(() => window.messagesFixture.releaseOlderPage());
     const parent = history.getByText("First root reply 292", { exact: true });
     await expect(parent).toBeVisible();
     await expect(child).toBeInViewport();
-    await expect(replies).toHaveCount(60);
     await expect(note).toHaveCount(0);
     // The missing parent must reparent this child without losing it from the
     // reader's viewport; the exact Y coordinate is not the user contract.
@@ -583,7 +641,6 @@ for (const reading of [false, true, "exact"])
       // With no gesture the thread reads the page that holds the child's parent
       // behind its first window. That read is held: the first page is positioned
       // and readable, and nothing calls the parent unavailable.
-      await expect(history.locator("ol [data-message-id]")).toHaveCount(10);
       await expect
         .poll(() =>
           page.evaluate(() => window.messagesFixture.report.filters.length),
@@ -611,7 +668,6 @@ for (const reading of [false, true, "exact"])
       // The page lands with no gesture. The child moves into its parent's
       // branch and stays shown, and the reader stays where they were.
       await expect(parent).toBeVisible();
-      await expect(history.locator("ol [data-message-id]")).toHaveCount(60);
       await expect
         .poll(async () => Math.abs((await top()) - before))
         .toBeLessThan(2);

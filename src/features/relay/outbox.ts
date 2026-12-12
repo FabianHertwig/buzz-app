@@ -8,6 +8,7 @@ import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import { channelRowKind } from "./membership";
 import { MessageClock } from "./message-order";
 import { migrationSource } from "./migration";
+import { ARTIFACT_REVISION_KIND } from "./artifact-sync-filter";
 import {
   bytes,
   isCatalogKind,
@@ -54,7 +55,8 @@ export type OutgoingEvent = Readonly<{
   refused?: true | undefined;
 }>;
 type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
-  /** NIP-AP: created_at of the newest observed head this event replaces. */
+  /** NIP-AP: created_at of the newest observed head this event replaces. On
+   * an edit (40003): the newest observed edit of its target it must follow. */
   supersedes?: number;
 };
 type Replacement = {
@@ -601,6 +603,10 @@ export function createOutbox(
             ? "failed"
             : "unknown",
       ...(item.error ? { error: clip(item.error) } : {}),
+      // A refusal survives a restart: a retry is what clears it.
+      ...(item.delivery === "failed" && item.refused === true
+        ? { refused: true as const }
+        : {}),
     });
   }
   function retireFulfilled(id: string) {
@@ -1004,8 +1010,11 @@ export function createOutbox(
         throw new Error("Message history is still loading. Try again.");
       const target = input.tags.find(([name]) => name === "e")?.[1];
       const channel = input.tags.find(([name]) => name === "h")?.[1];
-      // Edits use second precision on every client. Preserve retained local
-      // submission order without changing the protocol's event-ID tie-break.
+      // Edits use second precision on every client. Follow the newest edit
+      // the caller observed, then preserve retained local submission order
+      // without changing the protocol's event-ID tie-break.
+      if (supersedes !== undefined)
+        createdAt = Math.max(createdAt, supersedes + 1);
       for (const { event } of visible) {
         if (
           target &&
@@ -1041,22 +1050,29 @@ export function createOutbox(
           "Sharing is changing too quickly or your clock changed. Wait a moment and try again.",
         );
     }
+    // NIP-AR allows only envelope and verified auth tags on a delete.
+    const artifactDelete =
+      input.kind === ARTIFACT_REVISION_KIND &&
+      input.tags.some(([name, value]) => name === "op" && value === "delete");
     const template = {
       ...input,
       pubkey: viewer,
       created_at: createdAt,
       tags: [
         ...input.tags.map((tag) => [...tag]),
-        ["client-id", crypto.randomUUID()],
+        ...(artifactDelete ? [] : [["client-id", crypto.randomUUID()]]),
         ...(channelId ? [["ms", String(ms % 1000)]] : []),
       ],
     };
+    const id = getEventHash(template);
+    if (artifactDelete && kept.some((item) => item.event.id === id))
+      throw new Error("This artifact deletion is already in the outbox");
     const event = Object.freeze({
       ...template,
       tags: freezeArray(
         template.tags.map((tag) => freezeArray(tag)),
       ) as unknown as string[][],
-      id: getEventHash(template),
+      id,
     });
     const operation = Object.freeze({
       event,

@@ -307,7 +307,12 @@ export function createRelayReader(
           );
         }),
       );
-      if (new TextEncoder().encode(key).byteLength > 64 * 1024)
+      // A UTF-16 code unit is at most 3 UTF-8 bytes, so a short key fits
+      // without encoding it.
+      if (
+        key.length * 3 > 64 * 1024 &&
+        new TextEncoder().encode(key).byteLength > 64 * 1024
+      )
         throw new Error("Relay filters exceed the request budget");
     } catch (error) {
       return Promise.reject(error);

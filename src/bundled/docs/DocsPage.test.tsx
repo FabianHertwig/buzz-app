@@ -17,12 +17,18 @@ import { WorkingDocsCommunity } from "./WorkingDocsPage";
 it("shows direct shares before newer community shares in Shared", async () => {
   const f = await workspaceFixture();
   f.seed("My doc", "Mine");
+  const ownCommunity = f.seed("My community doc", "Mine and public");
   const direct = f.seed("Direct doc", "Body");
   const community = f.seed("Community doc", "Body");
   const directChannel = f.channels.get(direct.channel);
   const communityChannel = f.channels.get(community.channel);
-  if (!directChannel || !communityChannel)
+  const ownCommunityChannel = f.channels.get(ownCommunity.channel);
+  if (!directChannel || !communityChannel || !ownCommunityChannel)
     throw new Error("Missing fixture channels");
+  Object.assign(ownCommunityChannel, {
+    visibility: "public",
+    joinRole: "guest",
+  });
   Object.assign(directChannel, {
     creator: f.sam.pubkey,
     roles: { [f.sam.pubkey]: "owner", [f.viewer.pubkey]: "guest" },
@@ -38,6 +44,7 @@ it("shows direct shares before newer community shares in Shared", async () => {
   render(<WorkingDocsCommunity workspace={f.workspace} />);
 
   expect(await screen.findByRole("link", { name: "My doc" })).toBeVisible();
+  expect(screen.getByRole("link", { name: ownCommunity.title })).toBeVisible();
   expect(
     screen.queryByRole("link", { name: "Direct doc" }),
   ).not.toBeInTheDocument();
@@ -61,6 +68,9 @@ it("shows direct shares before newer community shares in Shared", async () => {
   expect(within(first).getByRole("link", { name: "Direct doc" })).toBeVisible();
   expect(
     within(second).getByRole("link", { name: "Community doc" }),
+  ).toBeVisible();
+  expect(
+    within(second).getByRole("link", { name: ownCommunity.title }),
   ).toBeVisible();
   expect(screen.getAllByRole("link", { name: "Direct doc" })).toHaveLength(1);
 
@@ -383,7 +393,13 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
   const storage = f.channels.get(selected.channel);
   if (!storage) throw new Error("Missing fixture storage");
   storage.roles = { [f.sam.pubkey]: "owner", [f.viewer.pubkey]: "guest" };
-  const titleMatch = f.seed("Midnight agenda", "Some notes.");
+  const titleMatch = f.seed("Midnight agenda", "Notes from the meeting.");
+  const ownCommunityChannel = f.channels.get(titleMatch.channel);
+  if (!ownCommunityChannel) throw new Error("Missing fixture storage");
+  Object.assign(ownCommunityChannel, {
+    visibility: "public",
+    joinRole: "guest",
+  });
   docs.push(
     selected,
     titleMatch,
@@ -410,7 +426,13 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
   const match = await screen.findByRole("link", { name: selected.title });
   expect(screen.queryByText("Searching docs…")).toBeNull();
   expect(screen.queryByRole("link", { name: "Project outline" })).toBeNull();
-  expect(screen.getByRole("link", { name: titleMatch.title })).toBeVisible();
+  const ownResults = screen.getByRole("list", { name: "Your docs" });
+  expect(
+    within(ownResults).getByRole("link", { name: titleMatch.title }),
+  ).toBeVisible();
+  expect(screen.getAllByRole("link", { name: titleMatch.title })).toHaveLength(
+    1,
+  );
   expect(fullReads).toEqual([]);
 
   fireEvent.click(match);
@@ -428,8 +450,18 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
       target: { value: "meeting" },
     },
   );
-  await waitFor(() => expect(sharedSearchReads).toEqual([selected.id]));
+  await waitFor(() =>
+    expect([...sharedSearchReads].sort()).toEqual(
+      [selected.id, titleMatch.id].sort(),
+    ),
+  );
   expect(
     await screen.findByRole("link", { name: selected.title }),
+  ).toBeVisible();
+  const communityResults = screen.getByRole("list", {
+    name: "Shared with the community",
+  });
+  expect(
+    within(communityResults).getByRole("link", { name: titleMatch.title }),
   ).toBeVisible();
 });

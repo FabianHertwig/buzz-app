@@ -97,6 +97,7 @@ test.describe("owner", () => {
     page,
     app,
   }, info) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await openChat(page, app, own);
     const row = page.locator(`[data-solo-destination-id="${own}"]`);
     const { dialog, audience, openAccess, confirm } = accessControls(page);

@@ -1276,8 +1276,6 @@ test("opening a profile over a narrow conversation keeps the board in place", as
 test("profile preview names its status emoji above the card and stays open over the hint", async ({
   page,
 }) => {
-  // Hold the status ticker still under the pointer.
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/profiles.html?long-status");
   const avatar = page.getByRole("button", {
     name: "View Viewer profile",

@@ -41,6 +41,7 @@ test.beforeEach(async ({ page }) => {
 const systemCount = (page) =>
   page.evaluate(() => window.notificationEvents.length);
 async function settings(page) {
+  await page.waitForFunction(() => !!window.fixtureNavigation);
   expect(
     await page.evaluate(() =>
       window.fixtureNavigation.open({

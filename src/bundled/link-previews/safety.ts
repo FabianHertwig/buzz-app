@@ -60,13 +60,33 @@ export const domainOf = (url: string) => {
   }
 };
 
+/** Extensions of files that have no page to read. A card for one could only
+ * repeat its link, and would hold that place for good. */
+const FILE_EXTENSIONS = new Set(
+  (
+    "jpg jpeg png gif webp avif heic svg bmp ico tif tiff " +
+    "mp4 mov webm m4v avi mkv mp3 m4a wav ogg flac aac " +
+    "pdf doc docx xls xlsx ppt pptx csv txt rtf key numbers pages " +
+    "zip gz tgz bz2 xz 7z rar tar dmg pkg exe msi apk ipa deb rpm iso " +
+    "json xml yaml yml wasm bin"
+  ).split(" "),
+);
+
+/** Whether a link names a file rather than a page, judged by its path. */
+export function isFileLink(url: URL) {
+  const name = url.pathname.split("/").pop() ?? "";
+  const dot = name.lastIndexOf(".");
+  return dot > 0 && FILE_EXTENSIONS.has(name.slice(dot + 1).toLowerCase());
+}
+
 /** Links that get a page card. Recognised services, Buzz links and agent
  * share links already show a labelled inline link or card, so a page card
- * would repeat them. */
-export const wantsCard = (href: string) =>
-  linkKind(href) === "web" &&
-  agentCardLinkId(href) === null &&
-  !!previewable(href);
+ * would repeat them, and a file has no page to show. */
+export function wantsCard(href: string) {
+  if (linkKind(href) !== "web" || agentCardLinkId(href) !== null) return false;
+  const url = previewable(href);
+  return url !== null && !isFileLink(url);
+}
 
 /** A hostname as its subdomains, the label most likely to name its owner, and
  * a suffix that is always shown, so a card short of room drops subdomains

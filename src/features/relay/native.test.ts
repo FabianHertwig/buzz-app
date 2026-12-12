@@ -21,7 +21,7 @@ import {
   nativeWriteKinds,
   verifyNativeStored,
 } from "./native";
-import { API_ACTIVE_LIMIT } from "./http-admission";
+import { API_ACTIVE_LIMIT, ApiPaused } from "./http-admission";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
@@ -2366,4 +2366,131 @@ it("a refused unsigned GET reports no community refusal", async () => {
   expect(response.status).toBe(401);
   expect(refusals).toEqual([]);
   stop?.();
+});
+
+it("routes 4-tag kind 9000 admin additions through member-administration instead of relay_sign", async () => {
+  const transport = await connectNativeTransport(community);
+  const writer = transport.writer;
+  assert.exists(writer);
+  const signal = new AbortController().signal;
+  const now = Math.floor(Date.now() / 1000);
+  const target = "e".repeat(64);
+  const adminAddition = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "admin"],
+      ["client-id", "22222222-2222-4222-8222-222222222222"],
+    ],
+  };
+  const signedAddition = signed(viewer, adminAddition);
+  vi.mocked(invoke).mockResolvedValueOnce(signedAddition);
+  expect(await writer.sign(adminAddition, signal)).toEqual(signedAddition);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_sign",
+    { community, route: "member-administration", event: adminAddition },
+  ]);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      accepted: true,
+      event_id: signedAddition.id,
+      message: "confirmed",
+    }),
+  });
+  await writer.publish(signedAddition, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_publish",
+    { community, route: "member-administration", event: signedAddition },
+  ]);
+
+  // Ordinary member invitations remain on the general relay_sign path.
+  const memberInvite = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "member"],
+      ["client-id", "33333333-3333-4333-8333-333333333333"],
+    ],
+  };
+  await writer.sign(memberInvite, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign",
+    { community, event: memberInvite },
+  ]);
+});
+
+it("signs only checked read state intents, rebuilt without extra fields", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const intent = { type: "carry_unread", target: { channel_id: "c" } };
+  const signal = new AbortController().signal;
+  respond = () => ({ body: { outcomes: ["applied"] } });
+  const request = transport.activityApi?.request;
+  await request?.(
+    "/me/read-state",
+    { intents: [{ ...intent, pad: 1 }] },
+    signal,
+  );
+  expect(requests.at(-1)).toMatchObject({
+    path: "/buzz/v1/me/read-state",
+    method: "POST",
+    body: JSON.stringify({ intents: [intent] }),
+  });
+  const sent = requests.length;
+  for (const body of [
+    { intents: [] },
+    { intents: [{ ...intent, state: "muted" }] },
+    { intents: Array(101).fill(intent) },
+  ])
+    await expect(request?.("/me/read-state", body, signal)).rejects.toThrow(
+      "malformed",
+    );
+  expect(requests).toHaveLength(sent);
+});
+
+// Last in the file: its rate limit pauses this community's shared lane.
+it("a relay /buzz/v1 refusal keeps its status and code natively; a rate limit pauses the lane", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const request_id = "6f1c2c3e-5b0a-4a8e-9d7e-2f1b0c9a8d7e";
+  const api = transport.activityApi;
+  if (!api) throw new Error("Missing relay read state capability");
+  const read = () =>
+    api.request(
+      "/me/activity?limit=500",
+      undefined,
+      new AbortController().signal,
+    );
+  respond = () => ({
+    status: 403,
+    body: { error: { code: "forbidden", request_id } },
+  });
+  const denied = await read();
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    code: "forbidden",
+    requestId: request_id,
+    denied: true,
+  });
+  respond = () => ({
+    status: 429,
+    body: { error: { code: "rate_limited", request_id } },
+  });
+  const limited = await read();
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toMatchObject({
+    code: "rate_limited",
+    quota: "api",
+  });
+  const sent = requests.length;
+  await expect(read()).rejects.toBeInstanceOf(ApiPaused);
+  expect(requests).toHaveLength(sent);
 });

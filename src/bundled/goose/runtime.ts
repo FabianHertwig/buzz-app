@@ -1686,7 +1686,14 @@ export class GooseRuntime {
           forwarding.open(
             agent,
             route,
-            { binding, context: gateway.turn },
+            {
+              binding,
+              context: gateway.turn,
+              ...(entry.handle?.settle && {
+                settle: (signal: AbortSignal) =>
+                  entry.handle?.settle?.(signal, true) ?? Promise.resolve(),
+              }),
+            },
             turn.signal && held
               ? AbortSignal.any([signal, turn.signal])
               : signal,
@@ -2013,6 +2020,7 @@ export class GooseRuntime {
               ...unseen.map((item) => item.created_at),
             ),
       total: earlier.length + 1,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       names,
       ...(projectContext ? { project: projectContext } : {}),

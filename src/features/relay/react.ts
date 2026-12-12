@@ -199,8 +199,13 @@ function sameRosterEntry(
   ignored: ReadonlySet<string>,
 ) {
   if (!b) return false;
-  const keys = new Set([...Object.keys(a), ...Object.keys(b)]);
-  for (const key of keys)
+  for (const key in a)
+    if (
+      !ignored.has(key) &&
+      a[key as keyof ChannelSummary] !== b[key as keyof ChannelSummary]
+    )
+      return false;
+  for (const key in b)
     if (
       !ignored.has(key) &&
       a[key as keyof ChannelSummary] !== b[key as keyof ChannelSummary]
@@ -237,7 +242,10 @@ export function useRowProfiles(
   // identity then, so memoized rows do not all re-render for each page.
   const last = useRef<ReadonlyMap<string, Profile>>(undefined);
   const selection = useMemo(
-    () => selectProfiles(queries, ids ? ids.split(":") : [], last.current),
+    () =>
+      selectProfiles(queries, ids ? ids.split(":") : [], {
+        previous: last.current,
+      }),
     [queries, ids],
   );
   const profiles = useSyncExternalStore(

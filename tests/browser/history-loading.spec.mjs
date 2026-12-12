@@ -30,10 +30,12 @@ tall(
   async ({ page, app }) => {
     await open(page, app, { cold: true });
     await expect(
-      page.getByRole("dialog", {
-        name: "Buzz is having trouble connecting",
-        exact: true,
-      }),
+      page.getByText(
+        "Buzz is having trouble connecting. Retrying automatically.",
+        {
+          exact: true,
+        },
+      ),
     ).toHaveCount(0);
     await history(page).hover();
     // Distance from the bottom: rows above that measure taller raise
@@ -73,10 +75,12 @@ test("landed pages keep reading ahead of a reader who stops at the top", async (
   // Hold the opening's read: the top is then a short scroll away.
   await open(page, app, { cold: true, hold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await toOlder(page, app);
   // No more input: each landed page asks for the next while the reader is
@@ -183,10 +187,12 @@ test("returning to a read in flight continues history loading on wheel without a
 }) => {
   await open(page, app, { cold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   // Take the reader's read where it starts: the top can be a long scroll away.
   await toOlder(page, app, { top: false });
@@ -234,10 +240,12 @@ test("saved top resumes automatic history on an upward gesture after remount", a
   // The saved top stays in the head the reload reads.
   await open(page, app, { cold: true, hold: true });
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await history(page).hover();
   // Establish the saved top with real input; remeasurement can consume part
@@ -263,10 +271,12 @@ test("saved top resumes automatic history on an upward gesture after remount", a
   await openPage(page, "Messages");
   await expect(history(page)).toBeVisible();
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await settle(page);
   await expect.poll(() => history(page).evaluate((e) => e.scrollTop)).toBe(0);
@@ -285,10 +295,12 @@ test.describe("quota retry without threshold-driven continuation", () => {
   }) => {
     await open(page, app, { cold: true });
     await expect(
-      page.getByRole("dialog", {
-        name: "Buzz is having trouble connecting",
-        exact: true,
-      }),
+      page.getByText(
+        "Buzz is having trouble connecting. Retrying automatically.",
+        {
+          exact: true,
+        },
+      ),
     ).toHaveCount(0);
     // An older page's aux closure, read apart from its rows, is not a page.
     const olderAlpha = (filter) =>

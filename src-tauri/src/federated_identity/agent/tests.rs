@@ -227,7 +227,7 @@ async fn enrollment_exchanges_the_owner_session_with_only_the_agent_proof() {
     use sha2::{Digest, Sha256};
     assert_eq!(
         proof["tags"][2][1],
-        format!("{:x}", Sha256::digest(&wire.body)).as_str()
+        hex::encode(Sha256::digest(&wire.body)).as_str()
     );
 }
 

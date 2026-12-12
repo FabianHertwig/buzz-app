@@ -1,5 +1,6 @@
 import type { Context } from "@deepseek-ai/cordis";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -103,7 +104,11 @@ export function ConversationHost({
           ? document.activeElement
           : null;
   };
-  const canOpen = (target: string) => !!host.panels.resolve(target);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: host.panels.resolve reads the availability `panels` subscribes to.
+  const canOpen = useCallback(
+    (target: string) => !!host.panels.resolve(target),
+    [host.panels, panels],
+  );
   /** Replacements stay in the opening message's thread, like Channels. */
   const open = (url: string, rootId?: string) => {
     if (!active()) return false;
@@ -169,6 +174,7 @@ export function ConversationHost({
         >
           <PanelView
             panel={overlay.panel}
+            opening={overlay}
             target={overlay.target}
             close={() => {
               if (shown.current === overlay) setOverlay(undefined);

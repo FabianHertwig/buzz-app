@@ -32,7 +32,9 @@ const discoveryIdentity = (source: PluginInfo["updateSource"], pinned = true) =>
           source.path,
           pinned ? source.commit?.toLowerCase() : undefined,
         ]
-      : source,
+      : source && "root" in source
+        ? ["folder", source.root, source.path]
+        : source,
   );
 const installation = (plugin: PluginInfo) =>
   JSON.stringify([
@@ -80,7 +82,12 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
       sequence: number;
       installations: Record<string, string>;
       consumers: Set<() => boolean>;
-      promise: Promise<PluginRelease | ImportPreview | null>;
+      promise: Promise<
+        | PluginRelease
+        | ImportPreview["candidates"][number]
+        | ImportPreview
+        | null
+      >;
     }
   >();
   const publish = (id: string, result: UpdateCheck) => {
@@ -172,8 +179,11 @@ export function createPluginUpdateChecks(imports: PluginImports | undefined) {
     let error: string | null = null;
     try {
       const result = await request.promise;
-      if (result && "revision" in result) release = result;
-      else {
+      if (result && "revision" in result) {
+        release = result;
+        // A saved-folder check reads the plugin itself, so it can be reviewed.
+        if ("manifest" in result) candidate = result;
+      } else {
         candidate = (
           result && "candidates" in result ? result.candidates : []
         ).find((item) => item.manifest.id === id && item.path === source.path);

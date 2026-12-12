@@ -66,6 +66,10 @@ dataset and the older read path. The fixture uses an in-memory relay.
   `source-fixture.mjs` instead. For a server with its own middleware, use
   `vite-server.mjs`.
 - Unexpected network requests, console errors and page errors fail the test.
+- Browser tests run with reduced motion. To test an animation, opt in with
+  `test.use({ reducedMotion: "no-preference" })`. For one test in a file
+  that otherwise doesn't need motion, call
+  `page.emulateMedia({ reducedMotion: "no-preference" })` before it navigates.
 - Fixture builds enable Channel Settings → Diagnostics by default. Set
   `diagnostics: false` to exercise release behavior. Except with `developmentReact`,
   builds check that Diagnostics-only text is present when enabled and absent

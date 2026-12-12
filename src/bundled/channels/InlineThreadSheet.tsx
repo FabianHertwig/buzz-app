@@ -7,7 +7,10 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { ConfirmedChannel } from "../../features/conversation/ConfirmedChannel";
+import {
+  ConfirmedChannel,
+  confirmedChannel,
+} from "../../features/conversation/ConfirmedChannel";
 import {
   ConversationChannel,
   ConversationThread,
@@ -28,6 +31,8 @@ import {
   introducesInlineThreads,
 } from "../../features/messages/InlineThreadIntro";
 import { LayerReader } from "../../features/messages/LayerReader";
+import { ThreadLinkOffer } from "../../features/messages/thread-link-offer";
+import { holdsMessageLinkOffer } from "../../features/messages/use-message-link-offer";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { MessageLinkOrigin } from "../../features/messages/MessageRow";
 import type { ThreadPanelProps } from "../../features/messages/ThreadPanel";
@@ -119,6 +124,7 @@ export function InlineThreadSheet({
   tall,
   seen,
   close,
+  leavesFocus,
   moveToTab,
   onResolvedRoot,
 }: {
@@ -143,6 +149,8 @@ export function InlineThreadSheet({
   seen?: Seen | undefined;
   /** Explicit close: ✕, Escape or the scrim. */
   close(): void;
+  /** True when the sheet's owner closes it and moves focus itself. */
+  leavesFocus?: (() => boolean) | undefined;
   /** Moves the thread to a side-pane tab. */
   moveToTab(): void;
   /** The thread's verified root, which a link to one of its replies names
@@ -159,9 +167,18 @@ export function InlineThreadSheet({
   const [placeholder] = useState(() => guessPlaceholder(rootId));
   // The reply box takes focus once the thread is drawn, not while hidden.
   const [focusRequest, setFocusRequest] = useState(0);
+  // A visit a page may claim is offered before the sheet draws: the view
+  // beneath stays as it is until no page takes it, so a claimed thread opens
+  // straight to its page.
+  const [heldFor, setHeldFor] = useState(() =>
+    holdsMessageLinkOffer(linkNavigation) ? linkNavigation : undefined,
+  );
+  const held = !!linkNavigation && heldFor === linkNavigation;
+  const release = useCallback(() => setHeldFor(undefined), []);
   // Let the sheet paint before the thread mounts and positions its rows.
   const [threadMounted, setThreadMounted] = useState(false);
   useEffect(() => {
+    if (held) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const frame = requestAnimationFrame(() => {
       timer = setTimeout(() => startTransition(() => setThreadMounted(true)));
@@ -170,7 +187,20 @@ export function InlineThreadSheet({
       cancelAnimationFrame(frame);
       if (timer) clearTimeout(timer);
     };
-  }, []);
+  }, [held]);
+  if (held)
+    return (
+      <ThreadLinkOffer
+        key={linkNavigation.openingId}
+        session={session}
+        confirmed={!!confirmedChannel("thread", channel, session.viewer)}
+        channelId={channelId}
+        messageId={messageId ?? rootId}
+        threadRootId={rootId}
+        navigation={linkNavigation}
+        onSettled={release}
+      />
+    );
   const host = dock ? composerHost(view?.handle) : null;
   if (!host) return null;
   return (
@@ -181,6 +211,7 @@ export function InlineThreadSheet({
           if (!next) close();
         }}
         host={host}
+        leavesFocus={leavesFocus}
         title="Thread"
         // The reader runs beneath the header, so the header names where the
         // thread lives, as a thread tab does above its history.

@@ -1,0 +1,28 @@
+.page {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Drafts & sent's list geometry: full width, rows own their inset. */
+.list {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-2);
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding: var(--space-3) var(--space-row-gap) var(--space-panel-inset);
+}
+
+.notice {
+  margin: 0;
+  padding-inline: var(--space-control-inset);
+}
+
+.badge {
+  display: inline-grid;
+}

@@ -177,9 +177,8 @@ export function startDeviceIndex(relay: RelayData, cap = DEVICE_MESSAGES_CAP) {
     // can be shown or opened.
     const evict = () => {
       if (session.channels.list().status !== "ready") return;
-      const channels = new Set(
-        [...indexed.values()].map(({ channelId }) => channelId),
-      );
+      const channels = new Set<string>();
+      for (const { channelId } of indexed.values()) channels.add(channelId);
       const gone = new Set(
         [...channels].filter(
           (id) => !deviceSearchable(session, id) && lost(session, id),

@@ -1351,3 +1351,29 @@ it("jitters each catalog retry within the upper half of its capped delay", async
     vi.useRealTimers();
   }
 });
+
+it("refuses custom emoji edits with a clock-skew error before signing when the viewer's set is >300s in the future", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const futureOwnSet = set(viewer, now + 400);
+  const sign = vi.fn(async (template) => signed(viewer, template));
+  const publish = vi.fn(async () => undefined);
+  const directory = createEmojiDirectory(
+    {
+      read: async () => [futureOwnSet],
+    },
+    undefined,
+    viewer.pubkey,
+    { writer: { sign, publish } },
+  );
+  try {
+    const remove = directory.queries.remove;
+    if (!remove) throw new Error("Expected remove capability");
+    await expect(remove("party")).rejects.toThrow(
+      "Your custom emoji list is dated too far in the future. Check your devices’ clocks and try again later.",
+    );
+    expect(sign).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  } finally {
+    directory.dispose();
+  }
+});

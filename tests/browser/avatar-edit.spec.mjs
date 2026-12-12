@@ -83,6 +83,7 @@ test("human avatar upload and scoped save", async ({ page }) => {
 test("avatar custom spectrum supports dragging, keyboard hue and return focus", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })
@@ -344,6 +345,7 @@ test("a wrapped avatar footer at enlarged text still clears focused controls", a
 test("avatar picker previews pointer selections and respects reduced motion", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto("/tests/fixtures/profile-settings.html");
   await page
     .getByRole("button", { name: "Edit human profile", exact: true })

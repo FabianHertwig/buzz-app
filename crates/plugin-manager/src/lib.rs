@@ -657,6 +657,33 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "list-oauth-extensions",
     "delete-oauth-extension",
 ];
+/// The routes the bundled Webhooks plugin forwards with the native session.
+const WEBHOOKS_FI_ROUTES: &[&str] = &["v3/beekeeper/register-agent", "v3/beekeeper/attest-agent"];
+/// A grant for `routes` on this build's sign-in server: `None` in a build
+/// that has none.
+fn federated_identity_grant(routes: &[&str]) -> Option<FederatedIdentityGrant> {
+    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
+    if descriptor.is_empty() {
+        return None;
+    }
+    let config: serde_json::Value =
+        serde_json::from_str(descriptor).expect("validated FI descriptor");
+    let base = config["apiBasePath"].as_str().expect("API base");
+    Some(FederatedIdentityGrant {
+        authority: config["id"].as_str().expect("authority").into(),
+        operations: routes
+            .iter()
+            .map(|route| {
+                // Routes are POST unless they name another method.
+                let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
+                AuthenticatedOperation {
+                    method: method.into(),
+                    path: format!("{base}{route}"),
+                }
+            })
+            .collect(),
+    })
+}
 /// The matching Builderlab API base path, or empty when unconfigured.
 pub const BUILDERLAB_API_BASE_PATH: &str = env!("BUZZ_BUILDERLAB_API_BASE_PATH");
 /// This build's agent gateway, from its `BUZZ_AGENT_GATEWAY` descriptor:
@@ -747,29 +774,21 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
     // Builderlab is reached only through the native FI session forwarder: no
     // renderer network or file access. A development broker build reaches it
     // through the broker, and a build with neither has no Builderlab.
-    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
-    builderlab.host = (!descriptor.is_empty()).then(|| {
-        let config: serde_json::Value =
-            serde_json::from_str(descriptor).expect("validated FI descriptor");
-        let base = config["apiBasePath"].as_str().expect("API base");
-        HostGrants {
-            federated_identity: Some(FederatedIdentityGrant {
-                authority: config["id"].as_str().expect("authority").into(),
-                operations: BUILDERLAB_FI_ROUTES
-                    .iter()
-                    .map(|route| {
-                        // Routes are POST unless they name another method.
-                        let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
-                        AuthenticatedOperation {
-                            method: method.into(),
-                            path: format!("{base}{route}"),
-                        }
-                    })
-                    .collect(),
-            }),
-            ..HostGrants::default()
-        }
+    builderlab.host = federated_identity_grant(BUILDERLAB_FI_ROUTES).map(|grant| HostGrants {
+        federated_identity: Some(grant),
+        ..HostGrants::default()
     });
+    let mut webhooks: Manifest =
+        serde_json::from_str(include_str!("../../../src/bundled/webhooks/manifest.json"))
+            .expect("webhooks manifest");
+    // Creating an integration registers its source agent with the sign-in
+    // server, so Webhooks is granted those two routes and nothing else there.
+    if let Some(grant) = federated_identity_grant(WEBHOOKS_FI_ROUTES) {
+        webhooks
+            .host
+            .get_or_insert_with(Default::default)
+            .federated_identity = Some(grant);
+    }
     let mut manifests = vec![
         serde_json::from_str(include_str!(
             "../../../src/bundled/mesh-compute/manifest.json"
@@ -782,6 +801,7 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
             .expect("valid pairing manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/diffs/manifest.json"))
             .expect("bundled diffs manifest"),
+        webhooks,
         serde_json::from_str(include_str!("../../../src/bundled/mermaid/manifest.json"))
             .expect("bundled mermaid manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/charts/manifest.json"))
@@ -820,6 +840,8 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
         .expect("drafts-sent manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/reminders/manifest.json"))
             .expect("reminders manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/scheduled/manifest.json"))
+            .expect("scheduled manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/bestie/manifest.json"))
             .expect("bestie manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/usage/manifest.json"))
@@ -900,6 +922,7 @@ fn enabled_by_default(id: &str) -> bool {
         "buzz.channels"
             | "buzz.feedback"
             | "buzz.diffs"
+            | "buzz.webhooks"
             | "buzz.mermaid"
             | "buzz.identity-naming"
             | "buzz.agent-activity"
@@ -913,6 +936,7 @@ fn enabled_by_default(id: &str) -> bool {
             | "buzz.watching"
             | "buzz.pairing"
             | "buzz.inbox"
+            | "buzz.scheduled"
             | "buzz.repos"
             | "buzz.agents"
             | "buzz.claude-code"
@@ -1891,9 +1915,12 @@ impl Manager {
                     "disable" => p.enabled = false,
                     "enable-update-checks" | "disable-update-checks" => {
                         if p.manifest.updates.is_none()
-                            || !matches!(p.current_source, Some(InstallSource::Git(_)))
+                            || !matches!(
+                                p.current_source,
+                                Some(InstallSource::Git(_) | InstallSource::Folder(_))
+                            )
                         {
-                            return Err("This plugin does not support Git update checks".into());
+                            return Err("This plugin does not support update checks".into());
                         }
                         p.update_checks = Some(action == "enable-update-checks");
                     }
@@ -2330,7 +2357,7 @@ fn valid_hash(s: &str) -> Result<()> {
     }
 }
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn read_limited(path: &Path) -> Result<String> {
     if !fs::symlink_metadata(path)
@@ -2960,15 +2987,27 @@ mod tests {
 
     #[test]
     fn update_check_choices_survive_reinstall_update_rollback_and_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        // Folder installs follow the same update-check choice as Git installs.
+        for source in [
+            super::InstallSource::Git(super::GitSource {
+                repository: "https://example.com/plugins.git".into(),
+                reference: "main".into(),
+                path: ".".into(),
+                commit: None,
+            }),
+            super::InstallSource::Folder(
+                super::ReloadSource::folder(folder.path().into(), ".".into()).unwrap(),
+            ),
+        ] {
+            update_check_choices_persist(Some(source));
+        }
+    }
+
+    fn update_check_choices_persist(source: Option<super::InstallSource>) {
         let temp = tempfile::tempdir().unwrap();
         let open = || Manager::open(Some(temp.path().into()), "test", false).unwrap();
         let manager = open();
-        let source = Some(super::InstallSource::Git(super::GitSource {
-            repository: "https://example.com/plugins.git".into(),
-            reference: "main".into(),
-            path: ".".into(),
-            commit: None,
-        }));
         let directory = tempfile::tempdir().unwrap();
         let release = |policy: Option<bool>| {
             let mut manifest = serde_json::json!({
@@ -3775,6 +3814,28 @@ mod tests {
             // Plugins act with the native session, so community deletion stays on the web.
             assert!(!operations.contains(&format!("POST {base}v1/buzz/communities/delete")));
             assert_eq!(operations.len(), super::BUILDERLAB_FI_ROUTES.len());
+        }
+        let webhooks = manager.host_grants("buzz.webhooks", "bundled").unwrap();
+        assert!(webhooks.webhook_gateway);
+        assert!(!webhooks.files && webhooks.network_origins.is_empty());
+        if env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG").is_empty() {
+            assert!(webhooks.federated_identity.is_none());
+        } else {
+            let base = super::BUILDERLAB_API_BASE_PATH;
+            let operations: Vec<_> = webhooks
+                .federated_identity
+                .unwrap()
+                .operations
+                .iter()
+                .map(|op| format!("{} {}", op.method, op.path))
+                .collect();
+            assert_eq!(
+                operations,
+                [
+                    format!("POST {base}v3/beekeeper/register-agent"),
+                    format!("POST {base}v3/beekeeper/attest-agent"),
+                ]
+            );
         }
         assert!(grants.commands.is_empty());
         assert!(manager

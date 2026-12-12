@@ -228,11 +228,16 @@ export function WorkingDocsCommunity({
     (doc: DocCard) => {
       void discoveryRevision;
       const channel = channels.get?.(doc.channel);
-      if (!channel || channel.viewerRole === "owner") return;
+      if (!channel) return;
+      if (channel.viewerRole === "owner") {
+        if (collectionScope === "shared" && channel.visibility === "public")
+          return "community";
+        return;
+      }
       if (channel.viewerMembership?.joined) return "direct";
       if (channel.visibility === "public") return "community";
     },
-    [channels, discoveryRevision],
+    [channels, collectionScope, discoveryRevision],
   );
   const searchableDocs = useMemo(
     () =>

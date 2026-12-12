@@ -10,9 +10,9 @@ Create live Markdown documents with people and agents.
 ### Editing and sharing
 
 The main collection shows your own docs. Open **Shared** for direct and
-community shares. Search from the index to find your Docs, shared Docs, and
-folder names. Open **Trash** to search retained titles. Search inside either
-folder to see only its Docs.
+community shares, including your own Docs shared with the community. Search
+from the index to find your Docs, shared Docs, and folder names. Open **Trash**
+to search retained titles. Search inside either folder to see only its Docs.
 Loaded collections follow revisions and access changes.
 Revoked docs are removed. Docs in Trash stay out of ordinary agent lists and
 remain available through explicit reads, retained history and the **Trash**

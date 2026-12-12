@@ -200,7 +200,22 @@ export function readForward(
       createdAt: value.createdAt,
       content: value.content,
       ...(value.attachmentUrls ? { attachmentUrls: value.attachmentUrls } : {}),
-      mentionLabels: value.mentionLabels,
+      // A copy's names are the ones that bound; it can't claim verification.
+      mentionLabels: value.mentionLabels?.map(
+        ({
+          id,
+          names,
+          handle,
+        }: {
+          id: string;
+          names: string[];
+          handle?: string;
+        }) => ({
+          id,
+          names,
+          ...(handle ? { handle } : {}),
+        }),
+      ),
       emoji: value.emoji,
       ...(value.workflow ? { workflow: true } : {}),
     };

@@ -476,6 +476,82 @@ it("merges incoming traffic, stale reads, own echoes, and edit rollback through 
   expect(h.stop).toHaveBeenCalledTimes(1);
 });
 
+it("makes a thread title from the body the relay holds, never an edit the relay refused", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const root = message(viewer, "c", "Find the flaky test\n\nLogs", now - 100);
+  const history = [root];
+  const h = fixture(history);
+  await h.open();
+  const refuse = async () => {
+    await h.sign();
+    const publication = h.publications.shift();
+    assert.exists(publication);
+    publication.result.reject(new PublishRejected("blocked"));
+    await flush();
+  };
+  // The relay refused an edit made here; no other client shows it, and the
+  // refusal survives a restart.
+  h.session.messages.edit(root.id, "Refused before", root.id);
+  await refuse();
+  h.dispose();
+  // Device storage loads asynchronously, as the hosts' does.
+  const restored = createRelaySession(h.transport, {
+    outboxStorage: { ...h.storage, load: async () => h.storage.load() },
+  });
+  owners.push(restored);
+  restored.session.channels.ensureList();
+  await flush();
+  restored.session.channels.ensure("c");
+  await flush();
+  await flush();
+  // Another device corrected it while this window's stream was down.
+  const corrected = signed(viewer, {
+    kind: 40003,
+    content: "Find the flaky login test\n\nLogs",
+    created_at: now - 50,
+    tags: [
+      ["h", "c"],
+      ["e", root.id],
+    ],
+  });
+  history.push(corrected);
+  expect(
+    restored.session.channels.window("c").rows.find((row) => row.id === root.id)
+      ?.content,
+  ).not.toBe(corrected.content);
+  // Another edit is still sending when the toggle reads the relay; the relay
+  // refuses it during the first read, and it is discarded before the second.
+  const during = restored.session.messages.edit(
+    root.id,
+    "Refused during",
+    root.id,
+  );
+  await h.sign();
+  const overlays = h.staleRead();
+  const claiming = restored.session.messages.setThreadTitle(root, true);
+  await flush();
+  const publication = h.publications.shift();
+  assert.exists(publication);
+  publication.result.reject(new PublishRejected("blocked"));
+  await flush();
+  // The user discards the refused edit before the second read finishes.
+  const removals = h.staleRead();
+  overlays.resolve([root, corrected]);
+  await flush();
+  assert.exists(restored.session.outbox);
+  await restored.session.outbox.dismiss(during);
+  await flush();
+  removals.resolve([]);
+  const claim = await h.sign();
+  await expect(claiming).resolves.toBe(claim.id);
+  expect(claim).toMatchObject({
+    kind: 40003,
+    content: corrected.content,
+    tags: expect.arrayContaining([["thread-title", "1"]]),
+  });
+  expect(claim.created_at).toBeGreaterThan(corrected.created_at);
+});
+
 it("removes a visible h-less reaction when its owner deletion arrives from live traffic", async () => {
   const root = message(other, "c", "reacted", 1);
   const reactor = keypair();

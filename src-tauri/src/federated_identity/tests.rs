@@ -2181,8 +2181,83 @@ fn shown_reasons(copy: &FederatedIdentity) -> Vec<endings::Reason> {
         .map(|ending| ending.reason)
         .collect()
 }
+/// A restore found the saved sign-in unusable for `failure`: it asks for a
+/// new sign-in, and lists why as the one recent sign-in event.
+#[track_caller]
+fn assert_unusable(snapshot: &Snapshot, failure: &'static str) {
+    assert!(matches!(snapshot.status, Status::ReauthenticationRequired));
+    assert_eq!(snapshot.failure, Some(failure));
+    let listed: Vec<_> = snapshot
+        .endings
+        .iter()
+        .map(|ending| (ending.reason, ending.failure.as_deref()))
+        .collect();
+    assert_eq!(listed, [(endings::Reason::Unusable, Some(failure))]);
+}
 fn denied() -> (u16, serde_json::Value) {
     (401, serde_json::json!({"error": "session_expired"}))
+}
+
+/// A saved sign-in that can't be used here stays saved for the next sign-in
+/// to replace, so every copy and every launch finds it
+/// again. It is listed once.
+#[tokio::test]
+async fn a_saved_sign_in_that_cannot_be_used_is_listed_once() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("account.signed-out");
+    let store = Arc::new(Memory::default());
+    // Saved bound to a device key; this build signs in without one.
+    let mut bound: Record = serde_json::from_slice(&record().raw).unwrap();
+    bound.version = 2;
+    bound.dpop_mode = Some(config::DpopMode::Software);
+    bound.device_key = Some(format!("xyz.buzz.native-dpop.{}", uuid::Uuid::new_v4()));
+    *store.raw.lock().unwrap() = Some(Zeroizing::new(serde_json::to_vec(&bound).unwrap()));
+    let open = || marked(store.clone(), UNREACHABLE.into(), &marker);
+    let lists_it_once = |copy: FederatedIdentity| async move {
+        assert_unusable(&copy.restore().await, "credential-mode-changed");
+    };
+    // Two running copies, then a restart.
+    let [first, second] = [(); 2].map(|()| open());
+    lists_it_once(first).await;
+    lists_it_once(second).await;
+    lists_it_once(open()).await;
+    assert_eq!(saved_reasons(&marker), [endings::Reason::Unusable]);
+}
+
+/// A saved sign-in whose sign-out couldn't remove it (it keeps its
+/// refusal mark) has already ended: a launch that can't use it (another
+/// sign-in mode, or its key missing) doesn't list it as unusable, and the
+/// launch that removes it lists it once, as already ended.
+#[tokio::test]
+async fn an_ended_sign_in_that_cannot_be_used_is_not_listed_as_unusable() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("account.signed-out");
+    let store = Arc::new(Memory::default());
+    let ended = record();
+    let mut bound: Record = serde_json::from_slice(&ended.raw).unwrap();
+    bound.version = 2;
+    bound.dpop_mode = Some(config::DpopMode::Software);
+    bound.device_key = Some(format!("xyz.buzz.native-dpop.{}", uuid::Uuid::new_v4()));
+    *store.raw.lock().unwrap() = Some(Zeroizing::new(serde_json::to_vec(&bound).unwrap()));
+    *store.refusal.lock().unwrap() = Some(ended.record.revision.clone());
+    let open = || marked(store.clone(), UNREACHABLE.into(), &marker);
+    let snapshot = open().restore().await;
+    assert!(matches!(snapshot.status, Status::ReauthenticationRequired));
+    assert_eq!(snapshot.failure, Some("credential-mode-changed"));
+    assert!(snapshot.endings.is_empty());
+    // Saved for this sign-in mode, but its device key is missing.
+    #[cfg(target_os = "macos")]
+    {
+        let snapshot = bound_host(store.clone(), "https://identity.example".into())
+            .restore()
+            .await;
+        assert_eq!(snapshot.failure, Some("device-key-unavailable"));
+        assert!(snapshot.endings.is_empty());
+    }
+    // The same sign-in, read by a build it was saved for.
+    *store.raw.lock().unwrap() = Some(ended.raw.clone());
+    assert!(open().restore().await.status == Status::SignedOut);
+    assert_eq!(saved_reasons(&marker), [endings::Reason::AlreadyEnded]);
 }
 
 /// Each copy holding a session sees its lifetime end, from its own
@@ -2294,6 +2369,7 @@ async fn settings_shows_the_ending_a_copy_saves_after_the_other_read_the_list() 
         at: "2099-01-01T00:00:00Z".into(),
         reason: endings::Reason::Expired,
         failure: None,
+        record: None,
     };
     loser.state().snapshot.endings.push(unsaved);
     loser.for_settings().await;
@@ -2665,9 +2741,7 @@ async fn credential_mode_change_and_missing_device_key_require_fresh_login_witho
                 .unwrap()
                 .dpop = Some(config::DpopMode::Software);
         }
-        let result = owner.restore().await;
-        assert!(matches!(result.status, Status::ReauthenticationRequired));
-        assert_eq!(result.failure, Some("credential-mode-changed"));
+        assert_unusable(&owner.restore().await, "credential-mode-changed");
         assert!(owner.state().restored);
         assert!(owner.authorization().is_none());
         assert!(memory.raw.lock().unwrap().is_some());
@@ -2679,9 +2753,7 @@ async fn credential_mode_change_and_missing_device_key_require_fresh_login_witho
     record.device_key = Some(format!("xyz.buzz.native-dpop.{}", uuid::Uuid::new_v4()));
     *memory.raw.lock().unwrap() = Some(Zeroizing::new(serde_json::to_vec(&record).unwrap()));
     let owner = bound_host(memory, "https://identity.example".into());
-    let result = owner.restore().await;
-    assert_eq!(result.failure, Some("device-key-unavailable"));
-    assert!(matches!(result.status, Status::ReauthenticationRequired));
+    assert_unusable(&owner.restore().await, "device-key-unavailable");
     assert!(owner.state().restored);
 }
 
@@ -2974,9 +3046,9 @@ async fn restore_asks_for_sign_in_when_the_issuer_keeps_refusing_the_bound_proof
         assert_eq!(seen.await.unwrap().len(), 2);
         if signed_in {
             assert!(matches!(snapshot.status, Status::SignedIn));
+            assert!(snapshot.endings.is_empty());
         } else {
-            assert!(matches!(snapshot.status, Status::ReauthenticationRequired));
-            assert_eq!(snapshot.failure, Some("dpop-refused"));
+            assert_unusable(&snapshot, "dpop-refused");
             assert!(owner.state().restored);
             assert!(owner.authorization().is_none());
             // As for a missing key, the new sign-in replaces and retires the record.

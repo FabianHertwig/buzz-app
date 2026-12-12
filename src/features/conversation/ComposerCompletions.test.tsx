@@ -35,6 +35,7 @@ const providers: Contribution<ComposerCompletion>[] = [
     id: "channel-typeahead",
     key: "buzz.channels/channel-typeahead",
     pluginId: "buzz.channels",
+    style: "channel",
     revision: "1",
     title: "Channel",
     match: ({ text, start }) => channelQuery(text, start),
@@ -128,9 +129,12 @@ function mountPeople(
     replace = () => true,
     tokens,
     identityMarks = [],
+    style = "mention",
   }: {
     items?: readonly object[];
     bundled?: boolean;
+    /** null: no declared style. */
+    style?: ComposerCompletion["style"] | null;
     replace?: () => boolean | "typed";
     tokens?: readonly { start: number; end: number }[];
     identityMarks?: Contribution<IdentityMark>[];
@@ -155,6 +159,7 @@ function mountPeople(
     pluginId,
     revision: "1",
     title: "People",
+    ...(style ? { style } : {}),
     match: ({ text, start }) =>
       text.startsWith("@") ? { start: 0, end: start, query: "h" } : null,
     component: function People({ publish }) {
@@ -214,7 +219,7 @@ const peopleItems = [
   },
 ];
 it("marks and announces agents and shows their manager in mention completion", async () => {
-  mountPeople("buzz.mentions");
+  mountPeople("buzz.mentions", { bundled: true });
   expect(
     await screen.findByRole("option", {
       name: /^Honey\s*Agent\s*Managed by Wes$/,
@@ -234,6 +239,7 @@ it("draws identity marks after a mentioned person's name, containing a broken on
   const seen: unknown[] = [];
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
   mountPeople("buzz.mentions", {
+    bundled: true,
     items: [
       ...peopleItems,
       {
@@ -286,7 +292,26 @@ it("ignores the agent flag from providers outside the bundled people providers",
   expect(
     await screen.findByRole("option", { name: /^Honey\s*Managed by Wes$/ }),
   ).not.toBeNull();
+  expect(screen.queryByText("Agent")).toBeNull();
 });
+it.each([
+  ["emoji", false],
+  ["mention", false],
+  ["channel", true],
+  ["bogus", false],
+  [null, false],
+] as const)(
+  "draws a plugin provider's popup in its declared style (%s)",
+  async (style, hint) => {
+    // An unknown value behaves like no style at all.
+    mountPeople("acme.people", {
+      style: style as ComposerCompletion["style"] | null,
+    });
+    await screen.findByRole("option", { name: /Hannah/ });
+    // Only the channel style shows the key that picks the highlighted row.
+    expect(!!screen.queryByText("Enter")).toBe(hint);
+  },
+);
 
 const folder = { kind: "folder", id: "/notes", label: "@notes" };
 it.each([

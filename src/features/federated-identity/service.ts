@@ -56,7 +56,8 @@ export type SignInEnding = Readonly<{
     | "ended-by-server"
     | "signed-out"
     | "already-ended"
-    | "not-confirmed";
+    | "not-confirmed"
+    | "unusable";
   /** The failure code that came with it, such as `network-timeout`. */
   failure: string | null;
 }>;
@@ -87,7 +88,7 @@ export type AuthenticatedRequest = Readonly<{
   }>;
   /** With the session of this community's sign-in server (`forCommunity`)
    * instead of the build's Builderlab; native allows only the bundled
-   * Builderlab plugin, and never with `apps`. */
+   * Builderlab and Webhooks plugins, and never with `apps`. */
   relay?: string;
 }>;
 export interface FederatedIdentity {

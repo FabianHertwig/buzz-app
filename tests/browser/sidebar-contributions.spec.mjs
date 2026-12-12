@@ -2,13 +2,17 @@ import { test as appTest } from "./fixture.mjs";
 import { test, expect } from "./playwright-test.mjs";
 import {
   clickSidebarHeadingAction,
+  closeMenus,
   closeSettings,
+  moreActionsButton,
+  openMenu,
   openPage,
   openSettings,
   selectSettingsSection,
   settleShellToggle,
 } from "./navigation.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
+import { holdReadingFocus, readJournal } from "./reading.mjs";
 
 appTest.use({ pluginFixtures: true });
 
@@ -462,6 +466,36 @@ appTest.describe("workspace composition", () => {
       ).toHaveCount(0);
     },
   );
+
+  appTest.describe(() => {
+    appTest.use({ readState: true });
+
+    appTest(
+      "a workspace of only Solo chats marks them from its menu",
+      async ({ page, app }) => {
+        await holdReadingFocus(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets`,
+        );
+        await openPage(page, "Messages");
+        const work = page.locator('[data-solo-workspace="work"]');
+        await expect(work).toContainText("Beta");
+        await work.getByRole("button", { name: "Work", exact: true }).focus();
+        await page.keyboard.press("Shift+F10");
+        await page
+          .getByRole("menuitem", { name: "Mark all as read", exact: true })
+          .click();
+        await expect(page.getByText("Marked all as read.")).toBeVisible();
+        // Alpha isn't in the workspace and stays unread.
+        await expect
+          .poll(async () => {
+            const frontiers = (await readJournal(page))?.state.frontiers ?? {};
+            return [!!frontiers.beta, !!frontiers.alpha];
+          })
+          .toEqual([true, false]);
+      },
+    );
+  });
 });
 
 appTest.describe("independent workspace controls", () => {
@@ -966,6 +1000,170 @@ appTest.describe("Solo header accessories", () => {
     });
   };
 
+  appTest.describe("Selected row buttons", () => {
+    appTest.use({
+      channelNames: {
+        alpha: "design-review",
+        beta: "Beta",
+        gamma: "general",
+      },
+    });
+
+    appTest(
+      "show a channel menu panel's button on the selected row, after its controls",
+      async ({ page, app }) => {
+        await admitNewTask(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&channel-row-button`,
+        );
+        await openPage(page, "Messages");
+        const general = page.getByRole("button", {
+          name: "general",
+          exact: true,
+        });
+        const row = general.locator(
+          "xpath=ancestor::*[@data-channel-sidebar-row][1]",
+        );
+        const rowButton = row.getByRole("button", { name: "New sketch" });
+        // The row's buttons fade together in their slot.
+        const shown = row.locator("[data-row-button-slot]");
+        // An unselected row has none.
+        await general.hover();
+        await expect(rowButton).toHaveCount(0);
+        await general.click();
+        await page.mouse.move(0, 0);
+        await expect(shown).toHaveCSS("opacity", "0");
+        // Point at the name: the button holds its place beside it.
+        await general.hover({ position: { x: 20, y: 8 } });
+        await expect(shown).toHaveCSS("opacity", "1");
+        await expect(rowButton).toHaveText("Sketch");
+        // It follows the name, inside the row.
+        const name = await general.evaluate((button) => {
+          const range = document.createRange();
+          range.selectNodeContents(
+            button.querySelector("[data-row-button-space]").parentElement
+              .firstElementChild,
+          );
+          return range.getBoundingClientRect().right;
+        });
+        const box = await rowButton.boundingBox();
+        const rowBox = await row.boundingBox();
+        expect(box.x).toBeGreaterThanOrEqual(name);
+        expect(box.x + box.width).toBeLessThanOrEqual(rowBox.x + rowBox.width);
+        // Tab reaches it from the row, and keyboard focus shows it.
+        await page.mouse.move(0, 0);
+        await general.focus();
+        await page.keyboard.press("Tab");
+        await expect(rowButton).toBeFocused();
+        await expect(shown).toHaveCSS("opacity", "1");
+        await page.keyboard.press("Enter");
+        await expect(page.getByText("New sketch for gamma")).toBeVisible();
+
+        // A Team row with controls shows the button right after them, clear
+        // of the revealed actions.
+        const team = page.locator('[data-team-row-channel-group="alpha"]');
+        const review = team.getByRole("button", {
+          name: "design-review",
+          exact: true,
+        });
+        await review.click({ position: { x: 40, y: 8 } });
+        await review.hover({ position: { x: 40, y: 8 } });
+        const control = team.getByRole("button", {
+          name: "Open contact: alpha",
+        });
+        const teamButton = team.getByRole("button", { name: "New sketch" });
+        await expect(control).toBeVisible();
+        await expect(teamButton).toBeVisible();
+        const controlBox = await control.boundingBox();
+        const teamButtonBox = await teamButton.boundingBox();
+        const controlEnd = controlBox.x + controlBox.width;
+        expect(teamButtonBox.x).toBeGreaterThanOrEqual(controlEnd);
+        expect(teamButtonBox.x).toBeLessThan(controlEnd + 12);
+        const actions = team.getByRole("button", {
+          name: "Actions for design-review",
+        });
+        expect(teamButtonBox.x + teamButtonBox.width).toBeLessThanOrEqual(
+          (await actions.boundingBox()).x,
+        );
+        await teamButton.click();
+        await expect(page.getByText("New sketch for alpha")).toBeVisible();
+      },
+    );
+
+    appTest(
+      "leave the button off a row its plugin rules out, keeping the menu item",
+      async ({ page, app }) => {
+        await admitNewTask(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&channel-row-button&row-button-off=gamma`,
+        );
+        await openPage(page, "Messages");
+        const general = page.getByRole("button", {
+          name: "general",
+          exact: true,
+        });
+        await general.click();
+        await general.hover();
+        const row = general.locator(
+          "xpath=ancestor::*[@data-channel-sidebar-row][1]",
+        );
+        await expect(
+          row.getByRole("button", { name: "New sketch" }),
+        ).toHaveCount(0);
+        await page
+          .getByRole("button", { name: "Channel actions", exact: true })
+          .click();
+        await page
+          .getByRole("menu", { name: "Channel actions", exact: true })
+          .getByRole("menuitem", { name: "New sketch", exact: true })
+          .click();
+        await expect(page.getByText("New sketch for gamma")).toBeVisible();
+      },
+    );
+
+    appTest(
+      "keep a selected Team row's button while its own actions hold the pointer",
+      async ({ page, app }) => {
+        await admitNewTask(page);
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&team-row-channel-group&channel-row-button`,
+        );
+        await openPage(page, "Messages");
+        const team = page.locator('[data-team-row-channel-group="alpha"]');
+        const review = team.getByRole("button", {
+          name: "design-review",
+          exact: true,
+        });
+        const rowButton = team.getByRole("button", { name: "New sketch" });
+        const newTask = team.getByRole("button", {
+          name: "New task in design-review",
+        });
+        await review.click({ position: { x: 40, y: 8 } });
+        await newTask.hover();
+        await expect(team.locator("[data-row-button-slot]")).toHaveCSS(
+          "opacity",
+          "1",
+        );
+        expect(
+          (await rowButton.boundingBox()).x +
+            (await rowButton.boundingBox()).width,
+        ).toBeLessThanOrEqual((await newTask.boundingBox()).x);
+        await rowButton.click();
+        await expect(page.getByText("New sketch for alpha")).toBeVisible();
+
+        // An ineligible channel has no button.
+        await page.goto(
+          `${app.origin}/?solo-region-fixture&team-row-channel-group&channel-row-button&row-button-ineligible`,
+        );
+        await openPage(page, "Messages");
+        await review.click({ position: { x: 40, y: 8 } });
+        await review.hover({ position: { x: 40, y: 8 } });
+        await expect(newTask).toHaveCSS("opacity", "1");
+        await expect(rowButton).toHaveCount(0);
+      },
+    );
+  });
+
   appTest.describe("Team channel actions", () => {
     const title = "alpha-channel-planning-and-weekly-status-updates";
     appTest.use({
@@ -989,16 +1187,15 @@ appTest.describe("Solo header accessories", () => {
         });
         const draft = group.getByRole("textbox", { name: "New task title" });
         const channel = group.getByRole("button", { name: title, exact: true });
-        const label = channel.locator(".navigation-item-label");
         await channel.hover();
         await expect(actions).toHaveCSS("opacity", "1");
         await expect(newTask).toHaveCSS("opacity", "1");
-        const mask = await label.evaluate(
-          (element) => getComputedStyle(element).maskImage,
+        const actionsBox = await actions.boundingBox();
+        const newTaskBox = await newTask.boundingBox();
+        expect(actionsBox.x + actionsBox.width).toBeLessThanOrEqual(
+          newTaskBox.x,
         );
-        expect(mask).not.toBe("none");
         await newTask.hover();
-        await expect(label).toHaveCSS("mask-image", mask);
         await actions.click();
         const menu = page.getByRole("menu", { name: `Actions for ${title}` });
         await expect(menu).toBeVisible();
@@ -1013,18 +1210,64 @@ appTest.describe("Solo header accessories", () => {
       },
     );
 
+    appTest.describe("with an unread indicator", () => {
+      appTest.use({ readState: true });
+
+      appTest(
+        "keeps the indicator hidden while the Actions menu holds the pointer",
+        async ({ page, app }) => {
+          await admitNewTask(page);
+          await page.goto(
+            `${app.origin}/?solo-region-fixture&team-row-channel-group`,
+          );
+          await openPage(page, "Messages");
+          const group = page.locator('[data-team-row-channel-group="alpha"]');
+          const channel = group.locator('button[data-channel-id="alpha"]');
+          const actions = group.getByRole("button", {
+            name: `Actions for ${title}`,
+          });
+          const indicator = channel.getByRole("img", {
+            name: /observed unread messages/,
+          });
+          // The selected row stays quiet: move off it, then let a peer post.
+          await page.locator('button[data-channel-id="beta"]').click();
+          await expect
+            .poll(() => app.relay.hasRoute("primary", "alpha"))
+            .toBe(true);
+          app.append("primary", "alpha", "A new message", true, false);
+          await page.mouse.move(0, 0);
+          await expect(indicator).toBeVisible();
+          await channel.hover();
+          await expect(indicator).toBeHidden();
+          await actions.click();
+          const menu = page.getByRole("menu", {
+            name: `Actions for ${title}`,
+          });
+          await expect(menu).toBeVisible();
+          // Rest in the menu's padding, off the row and off every item.
+          const menuBox = await menu.boundingBox();
+          await page.mouse.move(menuBox.x + 2, menuBox.y + 2);
+          await expect(actions).toHaveCSS("opacity", "1");
+          await expect(indicator).toBeHidden();
+          await menu.getByRole("menuitem").first().focus();
+          await page.keyboard.press("Escape");
+          await expect(menu).toBeHidden();
+        },
+      );
+    });
+
     appTest(
-      "shows the Lead chip after the title, clear of the row's actions",
+      "shows row controls after the title, in order and clear of the row's actions",
       async ({ page, app }, testInfo) => {
         await admitNewTask(page);
-        await page.goto(
-          `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-lead`,
-        );
+        const fixture = `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&team-row-second-control`;
+        await page.goto(fixture);
         await openPage(page, "Messages");
         const group = page.locator('[data-team-row-channel-group="alpha"]');
-        const chip = group.getByRole("button", {
-          name: "Open Lead: alpha Lead",
+        const first = group.getByRole("button", {
+          name: "Open contact: alpha",
         });
+        const last = group.getByRole("button", { name: "Open notes: alpha" });
         const channel = group.getByRole("button", { name: title, exact: true });
         const newTask = group.getByRole("button", {
           name: `New task in ${title}`,
@@ -1032,40 +1275,58 @@ appTest.describe("Solo header accessories", () => {
         const actions = group.getByRole("button", {
           name: `Actions for ${title}`,
         });
-        // A pointer that lands straight on the resting chip's trailing part,
-        // where the hidden New task and revealed actions sit, opens the Lead.
-        const pressRestingChip = async () => {
+        // A pointer that lands straight on the last resting control's trailing
+        // part, where the hidden New task and revealed actions sit, opens it.
+        const pressRestingControl = async () => {
           await page.mouse.move(0, 0);
           await expect(actions).toHaveCSS("opacity", "0");
-          const resting = await chip.boundingBox();
+          const resting = await last.boundingBox();
           await page.mouse.move(
-            resting.x + resting.width - 24,
+            resting.x + resting.width - 12,
             resting.y + resting.height / 2,
           );
           await expect(actions).toHaveCSS("opacity", "1");
           await page.mouse.down();
           await page.mouse.up();
-          await expect(chip).toHaveAttribute("aria-current", "page");
+          await expect(last).toHaveAttribute("aria-current", "page");
         };
-        // The name truncates before the chip, and the chip stays on its line.
+        // The name truncates before the controls, which stay on its line.
         const layout = () =>
           group.evaluate((element) => {
-            const space = element.querySelector("[data-team-row-lead-space]");
+            const space = element.querySelector(
+              "[data-team-row-control-space]",
+            );
             const name = space?.parentElement?.firstElementChild;
-            const chip = element.querySelector("[data-team-row-lead]");
+            const controls = [
+              ...element.querySelectorAll("[data-team-row-control]"),
+            ];
             const row = element.querySelector("[data-channel-id]");
             const box = (node) => node?.getBoundingClientRect().toJSON();
             return {
               name: box(name),
-              chip: box(chip),
+              controls: controls.map(box),
               row: box(row),
               truncated: name ? name.scrollWidth > name.clientWidth : false,
             };
           });
+        const expectInOrder = ({ name, controls, row }) => {
+          expect(controls).toHaveLength(2);
+          let edge = name.right;
+          for (const control of controls) {
+            expect(control.left).toBeGreaterThanOrEqual(edge);
+            expect(
+              Math.abs(
+                control.top + control.height / 2 - (row.top + row.height / 2),
+              ),
+            ).toBeLessThan(2);
+            edge = control.right;
+          }
+          expect(edge).toBeLessThanOrEqual(row.right);
+        };
         const shot = (name) =>
           group.screenshot({
             path: testInfo.outputPath(
-              `team-row-lead-${name}-${testInfo.project.name}.png`,
+              `team-row-controls-${name}-${testInfo.project.name}.png`,
             ),
           });
         // Another channel is open: the row rests unselected.
@@ -1077,31 +1338,27 @@ appTest.describe("Solo header accessories", () => {
             mode,
           );
           await page.mouse.move(0, 0);
-          await expect(chip.getByText("Lead", { exact: true })).toBeVisible();
+          await expect(
+            first.getByText("Contact", { exact: true }),
+          ).toBeVisible();
           const rest = await layout();
           expect(rest.truncated).toBe(true);
-          expect(rest.chip.left).toBeGreaterThanOrEqual(rest.name.right);
-          expect(rest.chip.right).toBeLessThanOrEqual(rest.row.right);
-          expect(
-            Math.abs(
-              rest.chip.top +
-                rest.chip.height / 2 -
-                (rest.row.top + rest.row.height / 2),
-            ),
-          ).toBeLessThan(2);
+          expectInOrder(rest);
           await shot(`rest-${mode}`);
-          // The revealed row actions keep their own place beside the chip.
+          // The revealed row actions keep their own place beside the controls.
           await channel.hover({ position: { x: 60, y: 8 } });
           await expect(newTask).toHaveCSS("opacity", "1");
           const hovered = await layout();
-          expect(hovered.chip.left).toBeGreaterThanOrEqual(hovered.name.right);
-          expect(hovered.chip.right).toBeLessThanOrEqual(
-            (await newTask.boundingBox()).x,
+          expectInOrder(hovered);
+          // Actions leads the revealed pair, so the last control ends before it.
+          expect(hovered.controls[1].right).toBeLessThanOrEqual(
+            (await actions.boundingBox()).x,
           );
           await shot(`row-hover-${mode}`);
         }
-        await pressRestingChip();
-        // An open Lead marks only its chip: the unselected row, and so its
+        await pressRestingControl();
+        await expect(first).not.toHaveAttribute("aria-current");
+        // An open control marks only itself: the unselected row, and so its
         // Actions button, keeps the sidebar's ink.
         const ink = await actions.evaluate((element) => {
           const row = element.closest("[data-channel-sidebar-row]");
@@ -1111,35 +1368,38 @@ appTest.describe("Solo header accessories", () => {
         });
         expect(ink.row).toBe(ink.around);
         await page.mouse.move(0, 0);
-        await shot("lead-open-dark");
+        await shot("open-dark");
 
-        // A narrow row keeps the avatar and drops the chip's text.
+        // A narrow row keeps an icon and drops its text; a control without an
+        // icon keeps its text.
         await page.evaluate(() => {
           document.documentElement.style.fontSize = "20px";
         });
-        await expect(chip.getByText("Lead", { exact: true })).toBeHidden();
+        await expect(first.getByText("Contact", { exact: true })).toBeHidden();
+        await expect(last.getByText("Notes", { exact: true })).toBeVisible();
         const narrow = await layout();
-        expect(narrow.chip.left).toBeGreaterThanOrEqual(narrow.name.right);
-        expect(narrow.chip.width).toBeLessThan(narrow.chip.height * 1.5);
-
-        // Without New task, a truncated name still moves the chip clear of
-        // the revealed Actions button.
-        await page.goto(
-          `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-lead&team-row-read-only`,
+        expectInOrder(narrow);
+        expect(narrow.controls[0].width).toBeLessThan(
+          narrow.controls[0].height * 1.5,
         );
+        await shot("narrow-dark");
+
+        // Without New task, a truncated name still moves the controls clear
+        // of the revealed Actions button.
+        await page.goto(`${fixture}&team-row-read-only`);
         await openPage(page, "Messages");
         await page.getByRole("button", { name: "Gamma", exact: true }).click();
         await page.mouse.move(0, 0);
         await expect(newTask).toHaveCount(0);
         expect((await layout()).truncated).toBe(true);
-        await pressRestingChip();
+        await pressRestingControl();
         await channel.hover({ position: { x: 60, y: 8 } });
         await expect(actions).toHaveCSS("opacity", "1");
         await expect
-          .poll(
-            async () =>
-              (await chip.boundingBox()).x + (await chip.boundingBox()).width,
-          )
+          .poll(async () => {
+            const box = await last.boundingBox();
+            return box.x + box.width;
+          })
           .toBeLessThanOrEqual((await actions.boundingBox()).x);
       },
     );
@@ -1273,9 +1533,12 @@ appTest.describe("Solo header accessories", () => {
           await expect(nativeMenu.locator("..")).toHaveCSS("opacity", "0");
           const activityBox = await metadata.boundingBox();
           const menuBox = await nativeMenu.boundingBox();
+          const pencilBox = await pencil.boundingBox();
           expect(activityBox).not.toBeNull();
           expect(menuBox).not.toBeNull();
-          expect(menuBox.x + menuBox.width).toBeGreaterThanOrEqual(
+          expect(pencilBox).not.toBeNull();
+          expect(menuBox.x).toBeLessThan(pencilBox.x);
+          expect(pencilBox.x + pencilBox.width).toBeGreaterThanOrEqual(
             activityBox.x + activityBox.width,
           );
           const restingPositions = await actionPositions();
@@ -1341,10 +1604,10 @@ appTest.describe("Solo header accessories", () => {
           await expect(disclosure).toHaveAttribute("aria-expanded", "false");
           await action.focus();
           await page.keyboard.press("Tab");
-          await expect(pencil).toBeFocused();
+          await expect(nativeMenu).toBeFocused();
           await expect(metadata).toBeHidden();
           await page.keyboard.press("Tab");
-          await expect(nativeMenu).toBeFocused();
+          await expect(pencil).toBeFocused();
         }
       }
       await expect(sidebar.getByRole("button", { name: /^Mark / })).toHaveCount(
@@ -1930,4 +2193,208 @@ appTest.describe("Focus", () => {
       ).toBeVisible();
     },
   );
+});
+
+// Tiles wrap in a real grid: an empty wrapper takes a cell only in layout.
+appTest.describe("Team-row tiles", () => {
+  appTest.use({
+    channelIds: ["alpha", "beta", "gamma", "delta"],
+    channelNames: {
+      alpha: "Alpha",
+      beta: "Beta",
+      gamma: "Gamma",
+      delta: "Delta",
+    },
+  });
+
+  appTest(
+    "draw a Team-row channel as a plain tile with its group's dot in icons",
+    async ({ page, app }) => {
+      await page.goto(
+        `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-tiles`,
+      );
+      await openPage(page, "Messages");
+      const team = page.locator('[data-sidebar-section="channels"]');
+      const alpha = team.locator('button[data-channel-id="alpha"]');
+      // The list keeps the group on the row.
+      await expect(
+        page.locator('[data-team-row-channel-group="alpha"]'),
+      ).toBeVisible();
+      await clickSidebarHeadingAction(moreActionsButton(page, "Team"));
+      await expect(openMenu(page, "More actions for Team")).toBeVisible();
+      await page.getByRole("menuitemradio", { name: "Icons" }).click();
+      await closeMenus(page);
+      await expect(team.locator('[data-card-display="icons"]')).toBeAttached();
+
+      // The tile has no room for the group: none of it mounts.
+      await expect(page.locator("[data-team-row-channel-group]")).toHaveCount(
+        0,
+      );
+      await expect(page.locator("[data-solo-channel-group]")).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Toggle alpha tasks" }),
+      ).toHaveCount(0);
+      await expect(
+        page.getByRole("button", { name: "Channel task" }),
+      ).toHaveCount(0);
+      // Its dot sits on the tile's lower half and says why.
+      await expect(alpha).toHaveAccessibleDescription("2 tasks need you");
+      const dot = team.locator("[data-tile-attention]");
+      await expect(dot).toHaveCount(1);
+      const tile = await alpha.boundingBox();
+      const mark = await dot.boundingBox();
+      expect(mark.x + mark.width / 2).toBeGreaterThan(tile.x + tile.width / 2);
+      expect(mark.y + mark.height / 2).toBeGreaterThan(
+        tile.y + tile.height / 2,
+      );
+      expect(mark.x + mark.width).toBeLessThanOrEqual(tile.x + tile.width + 1);
+      await alpha.hover();
+      await expect(page.getByRole("tooltip")).toHaveText(
+        "Alpha · 2 tasks need you",
+      );
+
+      // A hidden row leaves no cell: every grid cell holds a tile.
+      await expect(team.locator('button[data-channel-id="beta"]')).toHaveCount(
+        0,
+      );
+      const cells = team.locator("[data-card-row]");
+      for (const cell of await cells.all())
+        if (await cell.isVisible())
+          await expect(cell.locator("button[data-channel-id]")).toHaveCount(1);
+      // Tab leaves the tile for the next one, not a hidden group control.
+      await alpha.focus();
+      await page.keyboard.press("Tab");
+      await expect(
+        team.locator('button[data-channel-id="delta"]'),
+      ).toBeFocused();
+    },
+  );
+});
+
+appTest.describe("Team-row tiles in a clipped card", () => {
+  const ids = Array.from(
+    { length: 12 },
+    (_, index) => `c${String(index + 1).padStart(2, "0")}`,
+  );
+  appTest.use({
+    channelIds: ids,
+    channelNames: Object.fromEntries(ids.map((id) => [id, `Room ${id}`])),
+  });
+
+  const team = (page) => page.locator('[data-sidebar-section="channels"]');
+  const grip = (page) => page.getByRole("separator", { name: "Resize Team" });
+  const showAs = async (page, layout) => {
+    await clickSidebarHeadingAction(moreActionsButton(page, "Team"));
+    await expect(openMenu(page, "More actions for Team")).toBeVisible();
+    await page.getByRole("menuitemradio", { name: layout }).click();
+    await closeMenus(page);
+  };
+  // Load the Team card with one row hidden by a contribution, in icons.
+  const hiding = async (page, app, index) => {
+    await page.goto(`${app.origin}/?solo-region-fixture&team-row-tiles`);
+    await openPage(page, "Messages");
+    const order = await team(page)
+      .locator("[data-card-row] button[data-channel-id]")
+      .evaluateAll((buttons) =>
+        buttons.map((button) => button.dataset.channelId),
+      );
+    expect(order).toHaveLength(ids.length);
+    const hidden = order[index];
+    await page.goto(
+      `${app.origin}/?solo-region-fixture&team-row-tiles&team-row-hide=${hidden}`,
+    );
+    await openPage(page, "Messages");
+    await expect(
+      team(page).locator(`button[data-channel-id="${hidden}"]`),
+    ).toHaveCount(0);
+    if (!(await team(page).locator('[data-card-display="icons"]').count()))
+      await showAs(page, "Icons");
+    await expect(
+      team(page).locator('[data-card-display="icons"]'),
+    ).toBeAttached();
+    return hidden;
+  };
+  // Every tile the card shows lies inside its edge and takes focus; every
+  // tile past it is inert. Returns how many show.
+  const shownTiles = (page) =>
+    team(page)
+      .locator("[data-card-rows]")
+      .evaluate((list) => {
+        const edge = list.getBoundingClientRect();
+        const problems = [];
+        let shown = 0;
+        for (const row of list.querySelectorAll("[data-card-row]")) {
+          const button = row.querySelector("button[data-channel-id]");
+          if (!button) continue;
+          const id = button.dataset.channelId;
+          const box = row.getBoundingClientRect();
+          if (row.hasAttribute("data-card-clipped")) {
+            if (!row.inert)
+              problems.push(`${id} is past the edge but focusable`);
+            continue;
+          }
+          shown += 1;
+          if (row.inert) problems.push(`${id} shows but is inert`);
+          if (box.bottom > edge.bottom + 1 || box.top < edge.top - 1)
+            problems.push(`${id} shows but is cut by the edge`);
+        }
+        return { shown, problems };
+      });
+
+  appTest(
+    "a hidden seventh tile leaves the default edge on a whole line",
+    async ({ page, app }) => {
+      await hiding(page, app, 6);
+      await expect
+        .poll(async () => (await shownTiles(page)).problems)
+        .toEqual([]);
+      await expect(grip(page)).toHaveAttribute(
+        "aria-valuemax",
+        String(ids.length - 1),
+      );
+      const { shown } = await shownTiles(page);
+      // The default shows at least seven, rounded up to fill their line.
+      expect(shown).toBeGreaterThanOrEqual(7);
+      expect(shown).toBeLessThan(ids.length - 1);
+      await expect(grip(page)).toHaveAttribute("aria-valuenow", String(shown));
+    },
+  );
+
+  appTest(
+    "a hidden first tile keeps the grip's minimum on the first line",
+    async ({ page, app }) => {
+      await hiding(page, app, 0);
+      const handle = grip(page);
+      await handle.focus();
+      // Step up until the card stops shrinking.
+      let previous = "";
+      for (let step = 0; step < ids.length; step++) {
+        const now = await handle.getAttribute("aria-valuenow");
+        if (now === previous) break;
+        previous = now ?? "";
+        await handle.press("ArrowUp");
+        await expect(handle).not.toHaveAttribute("data-resizing");
+      }
+      await expect
+        .poll(async () => (await shownTiles(page)).problems)
+        .toEqual([]);
+      const { shown } = await shownTiles(page);
+      expect(shown).toBeGreaterThan(0);
+      await expect(handle).toHaveAttribute("aria-valuenow", String(shown));
+    },
+  );
+
+  appTest("a list still counts every row", async ({ page, app }) => {
+    await page.goto(
+      `${app.origin}/?solo-region-fixture&team-row-tiles&team-row-hide=c01`,
+    );
+    await openPage(page, "Messages");
+    await expect(team(page).locator('[data-card-display="icons"]')).toHaveCount(
+      0,
+    );
+    await expect(grip(page)).toHaveAttribute(
+      "aria-valuemax",
+      String(ids.length),
+    );
+  });
 });

@@ -5,7 +5,7 @@ import { validatedBlurhash } from "./blurhash";
 import { threadReference } from "./thread-reference";
 import { messageAudience } from "./audience";
 import { relayedFromClaim, relayNotice } from "./relayed-from";
-import { threadTitleClaim } from "./thread-title";
+import { threadTitleSource } from "./thread-title";
 import { pluginRequestId } from "./plugin-request";
 import { emojiTags } from "./emoji";
 import { objectBody } from "./body";
@@ -34,17 +34,8 @@ import {
 import { reactionTarget } from "./reaction-target";
 import { compareIds, compareMessages, eventMs } from "./message-order";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import { isConvertedAudio } from "./video-preparation";
 const HEX64 = /^[0-9a-f]{64}$/;
-
-function isLegacyVoiceNote(mime: string | undefined, name: string | undefined) {
-  // Old Buzz uploads voice notes as video/mp4: a 16x16 H.264 black track plus AAC
-  // because the relay video validator requires a video track; classify by filename convention.
-  return (
-    (mime === "video/mp4" || mime?.startsWith("video/mp4;") === true) &&
-    name?.startsWith("voice-note-") === true &&
-    name.endsWith(".mp4")
-  );
-}
 
 function attachmentKind(
   fields: Record<string, string>,
@@ -52,9 +43,10 @@ function attachmentKind(
   detectionName: string | undefined,
 ): Attachment["kind"] {
   const mime = fields.m?.toLowerCase();
-  const voiceNoteName = detectionName?.toLowerCase();
   if (mime?.startsWith("image/")) return "image";
-  if (mime?.startsWith("audio/") || isLegacyVoiceNote(mime, voiceNoteName))
+  // The relay stores converted audio as video/mp4 with a blank 16x16 track,
+  // since its validator requires one; the filename marks it as audio.
+  if (mime?.startsWith("audio/") || isConvertedAudio(mime, detectionName))
     return "audio";
   if (mime?.startsWith("video/")) return "video";
   if (fields.m) return "file";
@@ -254,7 +246,7 @@ export function deletionApplies(
   event: EventData,
   signingAuthority: string | undefined,
 ) {
-  const messageKind = [9, 40002].includes(event.kind);
+  const messageKind = event.kind === 9 || event.kind === 40002;
   const nip09 = deletion.kind === 5 || deletion.kind === 9005;
   return (
     (nip09 && deletion.pubkey === event.pubkey) ||
@@ -275,6 +267,98 @@ export function deletionApplies(
  * of a root layer on top of its summary: they add to `replyCount` and their authors lead
  * `participants`, so an own reply counts and shows before the relay's summary round trip.
  * Output is ascending by time; ties break on id so windows merge deterministically. */
+/** Whether `edits[index]` only decides the message's thread-title claim: a
+ * well-formed decision by the original's signer on a kind 9, keeping the
+ * attachments, custom emoji and `message-data` the message showed before it.
+ * The caller compares the content. `edits` are newest first. */
+function titleDecisionOnly(
+  event: EventData,
+  edits: readonly EventData[],
+  index: number,
+) {
+  const edit = edits[index];
+  if (!edit || event.kind !== 9 || edit.pubkey !== event.pubkey) return false;
+  const decisions = edit.tags.filter(([name]) => name === "thread-title");
+  if (
+    decisions.length !== 1 ||
+    decisions[0]?.length !== 2 ||
+    (decisions[0][1] !== "1" && decisions[0][1] !== "0")
+  )
+    return false;
+  const older = edits.slice(index + 1);
+  const previous = older[0] ?? event;
+  const tags = (item: EventData, name: string) =>
+    JSON.stringify(item.tags.filter((tag) => tag[0] === name));
+  const has = (item: EventData, name: string) =>
+    item.tags.some((tag) => tag[0] === name);
+  // Attachments come from the newest event with imeta; custom emoji from the
+  // newest event if it has any, else the original; message-data from the
+  // newest event when the original's key signed it.
+  const media = older.find((item) => has(item, "imeta")) ?? event;
+  const emoji = (item: EventData) =>
+    tags(has(item, "emoji") ? item : event, "emoji");
+  const data = (item: EventData) =>
+    item.pubkey === event.pubkey ? tags(item, "message-data") : "[]";
+  return (
+    (!has(edit, "imeta") || tags(edit, "imeta") === tags(media, "imeta")) &&
+    emoji(edit) === emoji(previous) &&
+    data(edit) === data(previous)
+  );
+}
+
+/** The NIP-TT decision edit of `event` that changes nothing else the fold
+ * shows: the newest edit's content, trimmed as every edit must be, the
+ * attachments of `attachmentSourceId` (the event the fold took them from,
+ * else `event`), the custom emoji the fold takes, and the newest observed
+ * edit's created_at, which the edit must follow. `events` holds the edits and
+ * deletions read for `event`; content comes only from its signer's edits, so
+ * the caller refuses a message whose shown edit is an agent owner's. */
+export function threadTitleDecision(
+  event: EventData,
+  events: readonly EventData[],
+  claimed: boolean,
+  attachmentSourceId?: string,
+): { content: string; tags: string[][]; after: number | undefined } {
+  const about = (item: EventData, id: string) =>
+    item.tags.some(([name, value]) => name === "e" && value === id);
+  const has = (item: EventData, name: string) =>
+    item.tags.some((tag) => tag[0] === name);
+  const observed = events.filter(
+    (item) =>
+      item.kind === 40003 &&
+      item.pubkey === event.pubkey &&
+      about(item, event.id),
+  );
+  const edits = observed
+    .filter(
+      (edit) =>
+        !events.some(
+          (item) =>
+            (item.kind === 5 || item.kind === 9005) &&
+            about(item, edit.id) &&
+            deletionApplies(item, edit, undefined),
+        ),
+    )
+    .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id));
+  const newest = edits[0];
+  const media =
+    (attachmentSourceId !== undefined &&
+      events.find((item) => item.id === attachmentSourceId)) ||
+    event;
+  const emoji = newest && has(newest, "emoji") ? newest : event;
+  return {
+    content: (newest?.content ?? event.content).trim(),
+    tags: [
+      ...media.tags.filter((tag) => tag[0] === "imeta").map((tag) => [...tag]),
+      ...emoji.tags.filter((tag) => tag[0] === "emoji").map((tag) => [...tag]),
+      ["thread-title", claimed ? "1" : "0"],
+    ],
+    after: observed.length
+      ? Math.max(...observed.map((edit) => edit.created_at))
+      : undefined,
+  };
+}
+
 export function foldMessages(
   channelId: string,
   relayAuthor: string,
@@ -332,7 +416,7 @@ export function foldMessages(
   const byAuthor = (item: EventData, event: EventData) =>
     item.pubkey === event.pubkey ||
     item.pubkey === messageAuthor(event, signingAuthority) ||
-    ([9, 40002].includes(event.kind) &&
+    ((event.kind === 9 || event.kind === 40002) &&
       item.tags.some((entry) => entry[0] === "h" && entry[1] === channelId) &&
       item.pubkey === agentOwner?.(messageAuthor(event, signingAuthority)));
   const deleted = (event: EventData) =>
@@ -498,7 +582,14 @@ export function foldMessages(
               }),
             }
           : {}),
-        ...(threadTitleClaim(event) ? { threadTitle: true as const } : {}),
+        ...(() => {
+          const source = threadTitleSource(event, edits);
+          return source === "edit"
+            ? { threadTitle: true as const, threadTitleFromEdit: true as const }
+            : source
+              ? { threadTitle: true as const }
+              : {};
+        })(),
         ...(() => {
           // One exact id, or none: conflicting claims bind no request.
           const ids = new Set(
@@ -554,6 +645,11 @@ export function foldMessages(
           };
           const before = shown(edits[index + 1] ?? event);
           const after = shown(edit);
+          // The author making or withdrawing a thread-title claim, with what
+          // the message shows unchanged, changes how it is laid out, not what
+          // it says.
+          if (after === before && titleDecisionOnly(event, edits, index))
+            return false;
           return after === before || !onlyPreviewsRemoved(before, after);
         })
           ? { edited: true as const }

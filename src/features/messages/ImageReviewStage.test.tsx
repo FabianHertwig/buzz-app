@@ -270,8 +270,11 @@ it("does not re-render the viewer for unchanged resize measurements", () => {
   expect(onRender).toHaveBeenCalledTimes(commits);
 });
 
-function gallery() {
-  const photos = ["one", "two", "three"].map((name) => ({
+function gallery(
+  media: (url: string) => string = (url) => url,
+  names = ["one", "two", "three"],
+) {
+  const photos = names.map((name) => ({
     url: `https://fixture.test/${name}.png`,
     kind: "image" as const,
   }));
@@ -284,7 +287,7 @@ function gallery() {
           attachments={photos}
           selectedUrl={selectedUrl}
           select={select}
-          media={(url) => url}
+          media={media}
           onOpenLink={() => false}
         />
         <input aria-label="Comment" />
@@ -355,6 +358,97 @@ it.each(["{Enter}", " "])(
     expect(stage).toHaveFocus();
   },
 );
+
+it("reads only proxy next and previous originals with no-referrer after load, skipping third-party, native, and Save-Data", () => {
+  // Detached images are reads ahead of display; the stage's own image is not.
+  const reads: Array<{ src: string; referrerPolicy: string }> = [];
+  const src = Object.getOwnPropertyDescriptor(
+    HTMLImageElement.prototype,
+    "src",
+  );
+  vi.spyOn(HTMLImageElement.prototype, "src", "set").mockImplementation(
+    function (this: HTMLImageElement, value: string) {
+      if (!this.isConnected)
+        reads.push({ src: value, referrerPolicy: this.referrerPolicy });
+      src?.set?.call(this, value);
+    },
+  );
+  const nativeUrl = `https://relay.test/media/${"a".repeat(64)}.png`;
+  const media = (url: string) => {
+    if (url.endsWith("external.png")) return url;
+    if (url.endsWith("protocol-relative.png"))
+      return `//other.example/api/relay/x/media?url=${encodeURIComponent(url)}`;
+    if (url.endsWith("native.png"))
+      return `buzz-media://localhost/${encodeURIComponent(nativeUrl)}`;
+    return `/api/relay/media?url=${encodeURIComponent(url)}`;
+  };
+  gallery(media, ["one", "two", "external", "protocol-relative", "native"]);
+  expect(reads).toEqual([]);
+  fireEvent.load(screen.getByRole("img"));
+  expect(reads).toEqual([
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+  ]);
+  // Stepping to two has a third-party next neighbor (skipped) and a proxy previous neighbor.
+  fireEvent.click(screen.getByRole("button", { name: "Next image" }));
+  fireEvent.load(screen.getByRole("img"));
+  expect(reads).toEqual([
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+    {
+      src: media("https://fixture.test/one.png"),
+      referrerPolicy: "no-referrer",
+    },
+  ]);
+  // Stepping to external has a protocol-relative //other.example next neighbor (skipped) and a proxy previous neighbor.
+  fireEvent.click(screen.getByRole("button", { name: "Next image" }));
+  fireEvent.load(screen.getByRole("img"));
+  expect(reads).toEqual([
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+    {
+      src: media("https://fixture.test/one.png"),
+      referrerPolicy: "no-referrer",
+    },
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+  ]);
+  // Stepping to protocol-relative has a native buzz-media:// next neighbor (skipped) and external previous (skipped).
+  fireEvent.click(screen.getByRole("button", { name: "Next image" }));
+  fireEvent.load(screen.getByRole("img"));
+  expect(reads).toEqual([
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+    {
+      src: media("https://fixture.test/one.png"),
+      referrerPolicy: "no-referrer",
+    },
+    {
+      src: media("https://fixture.test/two.png"),
+      referrerPolicy: "no-referrer",
+    },
+  ]);
+  cleanup();
+  reads.length = 0;
+  vi.stubGlobal("navigator", { ...navigator, connection: { saveData: true } });
+  try {
+    gallery(media, ["one", "two", "three"]);
+    fireEvent.load(screen.getByRole("img"));
+    expect(reads).toEqual([]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it("leaves arrow keys to the comment editor, modifiers, and other overlays", () => {
   gallery();
