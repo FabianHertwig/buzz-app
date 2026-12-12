@@ -18,13 +18,11 @@ runs:
       shell: bash
       run: |
         set -euo pipefail
-        manifest=$(< src-tauri/Cargo.toml)
-        if [[ "$manifest" =~ buzz-audio-client[[:space:]]*=[[:space:]]*\{[^}]*git[[:space:]]*=[[:space:]]*\"https://github\.com/block/buzz\.git\"[^}]*rev[[:space:]]*=[[:space:]]*\"([0-9a-f]{40})\" ]]; then
-          rev="${BASH_REMATCH[1]}"
-        else
-          echo "::error::Could not resolve pinned buzz-audio-client revision from src-tauri/Cargo.toml"
-          exit 1
-        fi
+        rev=$(node --input-type=module -e '
+          import { readFileSync } from "node:fs";
+          import { buzzPin } from "./scripts/build-buzz-cli.mjs";
+          console.log(buzzPin(readFileSync("src-tauri/Cargo.toml", "utf8")).rev);
+        ')
         toolchain=$(< rust-toolchain.toml)
         if [[ "$toolchain" =~ channel[[:space:]]*=[[:space:]]*\"([^\"[:space:]]+)\" ]]; then
           rust="${BASH_REMATCH[1]}"
