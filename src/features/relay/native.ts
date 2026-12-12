@@ -12,10 +12,8 @@ import {
   artifactFrameLimit,
   signArtifactWithinFrame,
 } from "./artifact-event-limits";
-import {
-  verifiedProfileAuthority,
-  verifiedProfileDiscovery,
-} from "./verified-profile";
+import { verifiedProfileDiscovery } from "./verified-profile";
+import { relayCapabilities } from "./capabilities";
 import { nativeSocket } from "./native-socket";
 import { nativeIdentityEnabled } from "../identity/service";
 import { Channel, convertFileSrc, invoke } from "@tauri-apps/api/core";
@@ -525,29 +523,12 @@ export async function connectNativeTransport(
   if (!author) throw new Error("Relay did not advertise its identity");
   const creation =
     Array.isArray(info.supported_nips) && info.supported_nips.includes(29);
-  // NIP-CL: the relay keeps channel labels and answers label lookups.
-  const channelIdentity =
-    Array.isArray(info.supported_extensions) &&
-    info.supported_extensions.includes("nip-cl");
   const soloMemberRoleUpdates =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-solo-member-role");
   const artifactSupport =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-ar");
-  const searchSort =
-    Array.isArray(info.supported_extensions) &&
-    info.supported_extensions.includes("buzz-search-sort");
-  const directMessageAgents =
-    Array.isArray(info.supported_extensions) &&
-    info.supported_extensions.includes("buzz-dm-agents");
-  const searchFrom =
-    Array.isArray(info.supported_extensions) &&
-    info.supported_extensions.includes("buzz-search-from");
-  const artifacts = info.artifacts as
-    | { sync?: { version?: unknown } }
-    | undefined;
-  const artifactSync = artifacts?.sync?.version === 1;
   const artifactFrameBytes = artifactFrameLimit(info);
   const scheduledSendLimits = readScheduledSendLimits(info);
   const transport = await connectSignedTransport(
@@ -1203,12 +1184,7 @@ export async function connectNativeTransport(
     },
     uploadAttachment: (file, signal, progress, usage) =>
       nativeAttachmentUpload(origin, file, signal, progress, usage),
-    ...(channelIdentity ? { channelIdentity: true as const } : {}),
-    ...(searchSort ? { searchSort: true as const } : {}),
-    ...(directMessageAgents ? { directMessageAgents: true as const } : {}),
-    ...(searchFrom ? { searchFrom: true as const } : {}),
-    ...(artifactSync ? { artifactSync: true as const } : {}),
-    verifiedProfiles: verifiedProfileAuthority(info),
+    ...relayCapabilities(info),
     async readVerifiedProfileAuthority(signal) {
       return verifiedProfileDiscovery(await nativeRelayInfo(origin, signal));
     },

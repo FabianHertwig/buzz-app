@@ -1,3 +1,4 @@
+import { relayCapabilities } from "../features/relay/capabilities";
 import { communityDestination } from "../features/communities/destination";
 import type { PresenceActivity } from "../features/presence/activity";
 import { liveReplayLag } from "../features/relay/live";
@@ -92,7 +93,11 @@ export async function connectAgent(
   );
   // The relay itself keeps the NIP-IA archive (NIP-11 `self`), which the
   // host watches for its own agent.
-  const transport = { ...signed, archiveAuthority: author };
+  const transport = {
+    ...signed,
+    ...relayCapabilities(info),
+    archiveAuthority: author,
+  };
   const presence = alwaysOnline();
   const created = createRelaySession(transport, {
     outboxStorage: memoryOutbox(),
