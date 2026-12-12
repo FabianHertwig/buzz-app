@@ -973,6 +973,7 @@ it("retries the card's connection, activity and read-state failures", async () =
 
 function fixture(
   options: {
+    mentionEvidence?: (path: string) => Promise<Response>;
     failRoster?: boolean;
     archivedChannel?: boolean;
     withDm?: boolean;
@@ -1165,6 +1166,12 @@ function fixture(
   const owner = createRelaySession(
     {
       viewer: viewer.pubkey,
+      ...(options.mentionEvidence
+        ? {
+            channelMentionEvidence: true,
+            activityApi: { request: options.mentionEvidence },
+          }
+        : {}),
       relayAuthor: relayKey.pubkey,
       scope: "https://relay.test",
       ...(options.withMutes
@@ -5731,4 +5738,31 @@ it("offers Forward message in Activity message menus and opens the dialog in pla
     ).not.toBeInTheDocument(),
   );
   expect(h.open).not.toHaveBeenCalled();
+});
+
+it("offers continuation when recipient evidence pages are sparse", async () => {
+  const paths: string[] = [];
+  const h = fixture({
+    mentionEvidence: async (path) => {
+      paths.push(path);
+      return Response.json({
+        rows: [],
+        next: paths.length < 5 ? `page${paths.length}` : null,
+      });
+    },
+  });
+  render(h.view);
+  const more = await screen.findByRole("button", {
+    name: "Load more activity",
+  });
+  expect(
+    screen.queryByText("No recent activity in this view"),
+  ).not.toBeInTheDocument();
+  fireEvent.click(more);
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("button", { name: "Load more activity" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(paths.at(-1)).toContain("before=page4");
 });
