@@ -635,8 +635,12 @@ export function EditableInput({
     return () => document.removeEventListener("selectionchange", track);
   }, []);
 
+  // The editor's destroy, while it waits for the commit that removed its DOM.
+  const pendingDestroy = useRef<(() => void) | undefined>(undefined);
   useLayoutEffect(() => {
     if (!mount.current) return;
+    // A view mounted again on the same node destroys the earlier view first.
+    pendingDestroy.current?.();
     const initial = readComposerDocument(
       current.current.draft,
       current.current.decorationsFor(current.current.draft),
@@ -3692,7 +3696,16 @@ export function EditableInput({
       api.current = null;
       openAnnotation.current = undefined;
       for (const held of heldSettles.current.splice(0)) held.resolve(false);
-      editor.destroy();
+      // Destroying the view strips its editing attributes from the node. On an
+      // attached, focused editor that forces a style update of the whole page,
+      // so the view waits until the commit that unmounts it removes its DOM.
+      const destroy = () => {
+        if (pendingDestroy.current !== destroy) return;
+        pendingDestroy.current = undefined;
+        editor.destroy();
+      };
+      pendingDestroy.current = destroy;
+      queueMicrotask(destroy);
     };
   }, [ref]);
 
