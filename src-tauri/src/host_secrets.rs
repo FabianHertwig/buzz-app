@@ -8,11 +8,9 @@
 //! write, so anything that retires the form first wins, and once the write
 //! has happened nothing pretends to undo it.
 //!
-//! A plugin's credential request keeps its own place, one of a few, until it
-//! has really ended; it takes a worker's place only while it runs blocking
-//! work. It is handed to the network and answered
-//! only while nothing has retired it. Retirement after the handoff stops
-//! waiting for the response and drops it; it can't recall the request.
+//! A credential request occupies a request slot until it ends and a worker
+//! only while reading the credential. Retirement before dispatch stops the
+//! send. Retirement afterward discards the response.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

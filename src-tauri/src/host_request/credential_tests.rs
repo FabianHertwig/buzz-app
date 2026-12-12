@@ -1,7 +1,7 @@
 //! Credential requests through the production path: real manager, vault on
 //! fake keys, native admission and the protected client, into a loopback
 //! HTTPS server that trusts nothing but its test root.
-use super::credential::{self, Consume};
+use super::credential::{self, Authorize};
 use super::*;
 use crate::host_secrets::tests::{fixture_for, Fixture, PLUGIN};
 use crate::host_secrets::{HostSecrets, Mode};
@@ -158,7 +158,7 @@ fn start(
     f: &Fixture,
     label: &str,
     request: HostRequest,
-    once: Option<Consume>,
+    once: Option<Authorize>,
 ) -> tokio::task::JoinHandle<Result<HostResponse, String>> {
     let (secrets, manager, identity, revision, label): (HostSecrets, _, _, _, String) = (
         f.secrets.clone(),
@@ -184,10 +184,10 @@ fn start(
 async fn send(f: &Fixture, request: HostRequest) -> Result<HostResponse, String> {
     start(f, "main", request, None).await.unwrap()
 }
-fn once(calls: &Arc<HostCalls>, f: &Fixture, envelope: &Once) -> Consume {
+fn once(calls: &Arc<HostCalls>, f: &Fixture, envelope: &Once) -> Authorize {
     let (calls, revision) = (calls.clone(), f.revision.clone());
     let envelope: Once = serde_json::from_value(serde_json::to_value(envelope).unwrap()).unwrap();
-    Box::new(move |payload| calls.consume("main", "post", PLUGIN, &revision, &envelope, payload))
+    Arc::new(move |claim| calls.authorize("main", "post", PLUGIN, &revision, &envelope, claim))
 }
 fn envelope(calls: &HostCalls) -> Once {
     let context = calls.context("main").unwrap();
@@ -217,7 +217,6 @@ fn field<'a>(head: &'a str, name: &str) -> Vec<&'a str> {
 async fn sends_the_credential_natively_and_returns_its_echoes_replaced() {
     let mut server = server().await;
     let f = plugin(&server.origin);
-    save_raw(&f);
     let mut get = input(format!("{}/v1/items?page=2", server.origin), "GET", "api");
     get.headers.insert("Accept-Encoding".into(), "gzip".into());
     let running = start(&f, "main", get, None);
@@ -256,12 +255,23 @@ async fn sends_the_credential_natively_and_returns_its_echoes_replaced() {
     // doesn't depend on it. The raw slot sends its value bare.
     let calls = Arc::new(HostCalls::default());
     let first = envelope(&calls);
-    let running = start(
-        &f,
-        "main",
-        input(format!("{}/submit", server.origin), "POST", "raw"),
-        Some(once(&calls, &f, &first)),
-    );
+    let url = format!("{}/submit", server.origin);
+    let submit = || {
+        start(
+            &f,
+            "main",
+            input(url.clone(), "POST", "raw"),
+            Some(once(&calls, &f, &first)),
+        )
+    };
+    // A refusal before the first handoff leaves the call ID usable.
+    assert!(submit()
+        .await
+        .unwrap()
+        .unwrap_err()
+        .ends_with("nothing was sent"));
+    save_raw(&f);
+    let running = submit();
     let request = server.next().await;
     assert!(request.head.starts_with("POST /submit HTTP/1.1\r\n"));
     assert_eq!(field(&request.head, "x-api-key"), [RAW]);
@@ -270,14 +280,8 @@ async fn sends_the_credential_natively_and_returns_its_echoes_replaced() {
     request.reply.send(reply("201 Created", &[], "")).unwrap();
     assert_eq!(running.await.unwrap().unwrap().status, 201);
     // Its envelope is spent, and naming another slot doesn't make it new.
-    let again = start(
-        &f,
-        "main",
-        input(format!("{}/submit", server.origin), "POST", "raw"),
-        Some(once(&calls, &f, &first)),
-    );
     assert_eq!(
-        again.await.unwrap().unwrap_err(),
+        submit().await.unwrap().unwrap_err(),
         "Host call already consumed; outcome unknown"
     );
     let other = start(
@@ -289,6 +293,12 @@ async fn sends_the_credential_natively_and_returns_its_echoes_replaced() {
     assert_eq!(
         other.await.unwrap().unwrap_err(),
         "Host call payload conflict; outcome unknown"
+    );
+    // Losing the credential can't turn an issued POST into a safe retry.
+    f.vault.clear(&f.viewer, &f.profile, PLUGIN, "raw").unwrap();
+    assert_eq!(
+        submit().await.unwrap().unwrap_err(),
+        "Host call already consumed; outcome unknown"
     );
     assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
     f.idle().await;
@@ -306,7 +316,7 @@ async fn refuses_before_anything_is_sent() {
         request
     };
     let calls = Arc::new(HostCalls::default());
-    let cases: Vec<(&str, HostRequest, Option<Consume>)> = vec![
+    let cases: Vec<(&str, HostRequest, Option<Authorize>)> = vec![
         (
             "undeclared slot",
             input(at("/v1/items"), "GET", "other"),
@@ -651,9 +661,11 @@ async fn a_timeout_during_the_handoff_reports_an_unknown_outcome() {
     // The once envelope is spent inside the handoff gate; hold it there.
     let (reached, at_gate) = std::sync::mpsc::channel();
     let (release, released) = std::sync::mpsc::channel::<()>();
-    let gated: Consume = Box::new(move |_| {
+    let released = Mutex::new(released);
+    let gated: Authorize = Arc::new(move |claim| {
+        assert!(matches!(claim, Claim::Consume(_)));
         reached.send(()).unwrap();
-        released.recv().unwrap();
+        released.lock().unwrap().recv().unwrap();
         Ok(())
     });
     let mut request = input(url, "POST", "api");

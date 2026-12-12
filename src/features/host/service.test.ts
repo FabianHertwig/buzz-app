@@ -824,7 +824,7 @@ it("passes recorded POST identity unchanged, shares context only within its call
           once: { activation: string; callId: string };
         },
     );
-    expect(payloads[0]?.request).toBe(onceInput);
+    expect(payloads[0]?.request).toEqual(onceInput);
     expect(payloads[0]?.once).toEqual({
       ...onceContext,
       activation: expect.any(String),
@@ -1330,7 +1330,11 @@ it("final eligibility checks once after deferred context before one exact POST",
   const isEligible = vi.fn(() => true);
   try {
     const options = { callId, isEligible };
-    const request = host.requestOnce?.(onceInput, options);
+    const input = { ...onceInput, headers: { Accept: "application/json" } };
+    const request = host.requestOnce?.(input, options);
+    // While context is pending a caller can reuse its plain POST object.
+    Object.assign(input, { secretSlot: "api", body: "changed" });
+    input.headers.Accept = "text/plain";
     expect(isEligible).not.toHaveBeenCalled();
     expect(protectedInvokes()).toHaveLength(0);
     held.resolve(onceContext);
@@ -1342,7 +1346,7 @@ it("final eligibility checks once after deferred context before one exact POST",
         {
           id: "example.plugin",
           revision: "abc",
-          request: onceInput,
+          request: { ...onceInput, headers: { Accept: "application/json" } },
           once: { ...onceContext, activation: expect.any(String), callId },
         },
       ],
@@ -1948,7 +1952,12 @@ it("sends credential requests only for the calling plugin's declared slot, pinne
     secretSlot: "api",
   };
   vi.mocked(invoke).mockResolvedValueOnce(response);
-  const pending = first.host.request(input);
+  // A non-enumerable slot must survive the snapshot sent to native.
+  const pending = first.host.request(
+    Object.defineProperty({ url: input.url, headers }, "secretSlot", {
+      value: input.secretSlot,
+    }),
+  );
   headers.Accept = "text/plain";
   await expect(pending).resolves.toEqual(response);
   expect(invoke).toHaveBeenCalledExactlyOnceWith("plugin_host_request", {

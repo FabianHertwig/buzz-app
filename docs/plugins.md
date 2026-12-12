@@ -131,6 +131,7 @@ roaming with a domain account, and holds at most 2,560 bytes, so a save that
 would exceed it is refused until you clear another credential.
 
 - Changing a slot's request policy, disabling, uninstalling or recovering a
+- Changing a slot's request policy, disabling, uninstalling or recovering a
   plugin forgets its saved values before the change applies, by changing
   `credential-incarnations.json` beside the profile's registry. Changing only
   a label keeps them. Returning to an earlier policy never brings a value
@@ -140,14 +141,17 @@ would exceed it is refused until you clear another credential.
 - A malformed item is unreadable, never treated as absent. Only an explicit
   reset clears it. Reading never creates an item.
 - A request checks the plugin's release before and after reading its
-  credential. At most four requests run at once.
-- A plugin change, page reload, sign-out, Clear or Reset before a request is
-  handed to the network stops it, and nothing is sent. After that, Buzz stops
-  waiting for the response and discards it; the outcome is unknown and nothing
-  is undone. A request already sent runs on its own copy of the value, so none
-  of them waits for it. A value saved meanwhile doesn't change a request
-  already sent: echoes of the value it was sent with are still replaced. A
-  plugin change found before its answer is chosen discards that answer too.
+  credential. Each copy of Buzz runs at most four credential requests at
+  once.
+- In the same copy of Buzz, Clear stops that plugin's pending requests, and
+  a plugin change, Reset, page reload or sign-out stops all of its pending
+  credential requests. A request stopped before Buzz sends it sends nothing.
+  For a request already sent, Buzz discards the response and reports an
+  unknown outcome; nothing is undone. A request already sent runs on its own
+  copy of the value, so nothing waits for it. A change to the saved value,
+  here or from another copy, can't recall a sent request, and Buzz still
+  removes echoes of the original value. Replacing the plugin registry in any
+  copy discards the response.
 - Sign out is recorded beside the app's data, shared by every copy using that
   data folder, and the next launch there finishes it: it deletes the departing
   identity's item for the plugin home, and Sign out and erase deletes every

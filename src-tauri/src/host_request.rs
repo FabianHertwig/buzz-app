@@ -26,6 +26,10 @@ pub(crate) struct Once {
     activation: String,
     call_id: String,
 }
+enum Claim {
+    Check,
+    Consume([u8; 32]),
+}
 struct Claims {
     page: Option<u64>,
     consumed: std::collections::HashMap<[u8; 32], [u8; 32]>,
@@ -88,6 +92,17 @@ impl HostCalls {
         once: &Once,
         payload: [u8; 32],
     ) -> Result<(), String> {
+        self.authorize(label, kind, id, revision, once, Claim::Consume(payload))
+    }
+    fn authorize(
+        &self,
+        label: &str,
+        kind: &str,
+        id: &str,
+        revision: &str,
+        once: &Once,
+        claim: Claim,
+    ) -> Result<(), String> {
         if label != "main"
             || [&once.boot, &once.activation, &once.call_id]
                 .iter()
@@ -114,13 +129,17 @@ impl HostCalls {
             once.call_id.as_bytes(),
         ]);
         if let Some(previous) = state.consumed.get(&key) {
-            return Err(if previous == &payload {
-                "Host call already consumed; outcome unknown"
-            } else {
-                "Host call payload conflict; outcome unknown"
+            return Err(match claim {
+                Claim::Consume(payload) if previous != &payload => {
+                    "Host call payload conflict; outcome unknown"
+                }
+                _ => "Host call already consumed; outcome unknown",
             }
             .into());
         }
+        let Claim::Consume(payload) = claim else {
+            return Ok(());
+        };
         if state.consumed.len() >= 1024 {
             return Err("Host call capacity exhausted".into());
         }
@@ -305,20 +324,20 @@ async fn credential_request<R: tauri::Runtime>(
         .ok_or_else(unavailable)?;
     let manager = manager.0.clone().map_err(|_| unavailable())?;
     let label = webview.label().to_owned();
-    let consume = once.map(|once| {
+    let authorize = once.map(|once| {
         let (app, label, id, revision) = (
             webview.app_handle().clone(),
             label.clone(),
             id.clone(),
             revision.clone(),
         );
-        Box::new(move |payload| {
+        std::sync::Arc::new(move |claim| {
             app.state::<HostCalls>()
-                .consume(&label, "post", &id, &revision, &once, payload)
-        }) as credential::Consume
+                .authorize(&label, "post", &id, &revision, &once, claim)
+        }) as credential::Authorize
     });
     credential::send(
-        &secrets, manager, &identity, &label, id, revision, request, consume,
+        &secrets, manager, &identity, &label, id, revision, request, authorize,
     )
     .await
 }

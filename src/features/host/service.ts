@@ -1237,23 +1237,18 @@ export class HostService extends Service implements Host, HostFileWrites {
   }
 
   async request(input: HostRequest): Promise<HostResponse> {
-    const owner = this.ctx.pluginOwner;
+    const ctx = this.ctx;
+    const owner = ctx.pluginOwner;
     if (!owner || !isTauri())
       throw new Error("Host requests require an installed desktop plugin");
-    if (input.secretSlot === undefined)
-      return invoke<HostResponse>("plugin_host_request", {
-        id: owner.id,
-        revision: owner.revision,
-        request: input,
-      }).catch(rethrow);
-    const ctx = this.ctx;
-    const request = credentialRequest(ctx, input);
+    const uid = ctx.fiber.uid;
+    const request = snapshotRequest(ctx, input);
     const response = await invoke<HostResponse>("plugin_host_request", {
       id: owner.id,
       revision: owner.revision,
       request,
     }).catch(rethrow);
-    if (ctx.fiber.uid === null)
+    if (request.secretSlot !== undefined && ctx.fiber.uid !== uid)
       throw new Error("This plugin isn’t running; outcome unknown");
     return response;
   }
@@ -1265,14 +1260,11 @@ export class HostService extends Service implements Host, HostFileWrites {
     const owner = this.ctx.pluginOwner;
     if (!owner || !isTauri())
       throw new Error("Protected requests require an installed desktop plugin");
-    if (input.method !== "POST" || !UUID.test(callId))
+    const request = snapshotRequest(this.ctx, input);
+    if (request.method !== "POST" || !UUID.test(callId))
       throw new Error(
         "Protected requests require POST and a canonical UUID callId",
       );
-    const request =
-      input.secretSlot === undefined
-        ? input
-        : credentialRequest(this.ctx, input);
     return protectedCall(this.ctx, callId, isEligible, (once) =>
       invoke<HostResponse>("plugin_host_request", {
         id: owner.id,
@@ -1661,13 +1653,16 @@ function decodeByteFrame(frame: unknown, maxBytes: number): HostByteResponse {
   };
 }
 
-/** A copy of a credential request, pinned before anything is awaited. The
- * native host checks it again; it is never retried without its credential. */
-function credentialRequest(ctx: Context, input: HostRequest): HostRequest {
-  declaredCredential(ctx, input.secretSlot ?? "");
-  return input.headers
-    ? { ...input, headers: { ...input.headers } }
-    : { ...input };
+/** Pin the slot, including its absence, before waiting for POST authority.
+ * Capture it explicitly so a getter can't disappear during serialization. */
+function snapshotRequest(ctx: Context, input: HostRequest): HostRequest {
+  const { secretSlot, headers, ...request } = input;
+  if (secretSlot !== undefined) declaredCredential(ctx, secretSlot);
+  return {
+    ...request,
+    ...(headers && { headers: { ...headers } }),
+    ...(secretSlot !== undefined && { secretSlot }),
+  };
 }
 
 /** A native command's failure, which arrives as its message, as an Error. */
