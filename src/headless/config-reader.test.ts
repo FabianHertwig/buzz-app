@@ -180,3 +180,19 @@ it("test_the_listing_names_the_agent_even_when_its_profile_matches", async () =>
   expect(named).toHaveBeenCalledWith("Renamed");
   expect(publishProfile).not.toHaveBeenCalled();
 });
+
+it("test_a_read_the_session_cancels_is_read_again_soon", async () => {
+  vi.useFakeTimers();
+  const before = findLabeled.mock.calls.length;
+  findLabeled.mockRejectedValueOnce(
+    new DOMException("Relay read cancelled", "AbortError"),
+  );
+  const { reader } = reading([]);
+  await vi.advanceTimersByTimeAsync(10);
+  const first = findLabeled.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(SETTLE_MS);
+  reader.stop();
+  vi.useRealTimers();
+  expect(findLabeled.mock.calls.length).toBeGreaterThan(first);
+  expect(first).toBeGreaterThan(before);
+});

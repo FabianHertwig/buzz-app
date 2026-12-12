@@ -86,7 +86,11 @@ export function readConfig(input: ConfigReaderInput) {
     return running;
   };
   const warn = (what: string) => (error: unknown) => {
-    if (!signal.aborted) console.warn(`${what} was not read`, error);
+    if (signal.aborted) return null;
+    // The session cancels reads it starts over, as its first discovery does:
+    // read again soon rather than at the next rediscovery.
+    if (error instanceof DOMException && error.name === "AbortError") settle();
+    else console.warn(`${what} was not read`, error);
     return null;
   };
   /** Each side's subject in `channel`. */
