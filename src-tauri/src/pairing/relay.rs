@@ -241,10 +241,11 @@ pub(super) async fn archive_agents(
         .set_scheme("wss")
         .map_err(|_| "Unsupported community address.")?;
     let mut failed = 0;
-    for (keys, auth) in &agents {
+    // By value, so each key is dropped as soon as its archive is done.
+    for (keys, auth) in agents {
         let archived = async {
             let mut socket = connect(&relay, Duration::from_secs(10)).await?;
-            archive_self(&mut socket, &relay, keys, auth).await
+            archive_self(&mut socket, &relay, &keys, &auth).await
         };
         if archived.await.is_err() {
             failed += 1;

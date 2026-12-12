@@ -74,7 +74,11 @@ fn stop(active: &mut Option<Active>) -> Option<(CancellationToken, Status)> {
     }
     if !matches!(
         old.status,
-        Status::Complete | Status::Added { .. } | Status::Uncertain | Status::Error { .. }
+        Status::Complete
+            | Status::Added { .. }
+            | Status::Uncertain
+            | Status::Error { .. }
+            | Status::Refused { .. }
     ) {
         old.status = Status::Uncertain;
     }
@@ -319,7 +323,9 @@ fn start(
             Ok(None) => pairing.update(&id, Status::Complete),
             Err(Failure::Expired) => pairing.expire(&id),
             Err(Failure::Refused(status, agents)) => {
-                // Not tied to `cancel`: closing the dialog mustn't stop it partway.
+                // Not tied to `cancel`: closing the dialog mustn't stop it partway,
+                // and a cancel waiting on `finished` needn't wait for it either.
+                finished.cancel();
                 let status = match relay::archive_agents(&origin, agents).await {
                     Ok(()) => status,
                     Err(message) => Status::Error { message },
