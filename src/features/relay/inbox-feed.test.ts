@@ -9,6 +9,17 @@ import type { RelayEvent, ReadFilter } from "./events";
 import type { LiveCallbacks } from "./live";
 import { byteSize } from "./budget";
 import { createInboxFeed } from "./inbox-feed";
+import {
+  newReadJournal,
+  readJournal,
+  type ReadJournal,
+} from "./read-state-storage";
+import { matchesEvent } from "./projection";
+// @ts-expect-error Production Node codec with disposable test identities.
+import {
+  decodeReadState,
+  signReadState,
+} from "../../../browser-host/read-state.mjs";
 
 // General #e reads return an empty terminal page. The ordinary #p response is
 // still explicitly gated by each test; no incidental timer orders admission.
@@ -1625,49 +1636,147 @@ it.each(["edit", "delete"] as const)(
   },
 );
 
-it("projects durable channel recipients into Mentions without replaying channel unread", async () => {
-  let event: RelayEvent;
-  const h = setup(false, async () =>
-    Response.json({
-      rows: [
-        {
-          kind: "mention",
-          id: event.id,
-          channel_id: "room",
-          mention_kind: "channel",
-          audience: "people",
-        },
-      ],
-      next: null,
-    }),
-  );
-  h.admit([h.viewer.pubkey, h.alice.pubkey]);
-  h.live.receive([metadata(h.relay, "room", "Room", 11, [["t", "stream"]])]);
-  event = message(h.alice, "room", "everyone history", 20, [
-    ["mention-all", "people"],
-  ]);
-  const work = h.session.inboxFeed.ensure();
-  (await take(h, 9)).resolve([]);
-  const hydration = await take(h, 9);
-  expect(h.session.inboxFeed.snapshot().incomplete).toContain(event.id);
-  hydration.resolve([event]);
-  await work;
-  expect(h.session.inboxFeed.snapshot()).toMatchObject({
-    status: "ready",
-    incomplete: [],
-    moreAvailable: false,
-  });
-  expect(h.session.unread.inbox().items).toEqual(
-    expect.arrayContaining([
-      expect.objectContaining({
-        messageId: event.id,
-        mentioned: true,
-        mention: expect.objectContaining({
+it.each(["top-level", "thread", "mixed"])(
+  "projects durable %s channel recipients into Mentions without replaying channel unread",
+  async (kind) => {
+    let event: RelayEvent;
+    const h = setup(false, async () =>
+      Response.json({
+        rows: [
+          {
+            kind: "mention",
+            id: event.id,
+            channel_id: "room",
+            mention_kind: "channel",
+            audience: "people",
+          },
+        ],
+        next: null,
+      }),
+    );
+    h.admit([h.viewer.pubkey, h.alice.pubkey]);
+    h.live.receive([metadata(h.relay, "room", "Room", 11, [["t", "stream"]])]);
+    const root = message(h.alice, "room", "thread root", 19);
+    if (kind === "thread") h.live.receive([root]);
+    event = message(h.alice, "room", "everyone history", 20, [
+      ["mention-all", "people"],
+      ...(kind === "mixed" ? [["p", h.viewer.pubkey]] : []),
+      ...(kind === "thread"
+        ? [
+            ["e", root.id, "", "root"],
+            ["e", root.id, "", "reply"],
+          ]
+        : []),
+    ]);
+    const work = h.session.inboxFeed.ensure();
+    (await take(h, 9)).resolve([]);
+    const hydration = await take(h, 9);
+    expect(h.session.inboxFeed.snapshot().incomplete).toContain(event.id);
+    hydration.resolve([event]);
+    await work;
+    expect(h.session.inboxFeed.snapshot()).toMatchObject({
+      status: "ready",
+      incomplete: [],
+      moreAvailable: false,
+    });
+    expect(h.session.unread.inbox().items).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
           messageId: event.id,
           mentioned: true,
+          mention: expect.objectContaining({
+            messageId: event.id,
+            mentioned: true,
+          }),
         }),
-      }),
-    ]),
+      ]),
+    );
+    expect(h.session.channels.window("room").rows).toEqual([]);
+  },
+);
+
+it("observes historical recipients beyond an ordinary activity frontier and retains receipts after restart", async () => {
+  const viewer = keypair(),
+    alice = keypair(),
+    relay = keypair();
+  const event = message(alice, "room", "historical everyone", 20, [
+    ["mention-all", "people"],
+  ]);
+  let journal: ReadJournal = {
+    ...newReadJournal(),
+    state: { frontiers: { "activity:room": 30 }, overrides: {} },
+  };
+  const storage = {
+    capture: async () => readJournal(journal, viewer.pubkey),
+    update: async (change: (previous: ReadJournal) => ReadJournal) => {
+      journal = readJournal(change(journal), viewer.pubkey);
+      return journal;
+    },
+    close() {},
+  };
+  async function start() {
+    let receive!: (events: readonly RelayEvent[]) => void;
+    const owner = createRelaySession(
+      {
+        viewer: viewer.pubkey,
+        relayAuthor: relay.pubkey,
+        channelMentionEvidence: true,
+        activityApi: {
+          request: async () =>
+            Response.json({
+              rows: [
+                {
+                  kind: "mention",
+                  id: event.id,
+                  channel_id: "room",
+                  mention_kind: "channel",
+                  audience: "people",
+                },
+              ],
+              next: null,
+            }),
+        },
+        query: async (filters) =>
+          [event].filter((event) =>
+            filters.some((filter) => matchesEvent(event, filter)),
+          ),
+        media: () => undefined,
+        readState: {
+          decode: (events) => decodeReadState(events, viewer.secret),
+          sign: (intent) => signReadState(intent, viewer.secret),
+          publish: async () => {},
+        },
+        subscribe(callbacks) {
+          receive = callbacks.receive;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      {
+        readStateStorage: storage,
+        readStateFloor: () => 0,
+        readPublisherLock: async (_signal, work) => work(),
+      },
+    );
+    owners.push(owner);
+    receive([
+      roster(relay, "room", [viewer.pubkey, alice.pubkey], 10),
+      metadata(relay, "room", "Room", 10, [["t", "stream"]]),
+    ]);
+    await owner.session.unread.ensure();
+    await owner.session.inboxFeed.ensure();
+    return owner;
+  }
+  const first = await start();
+  expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(1);
+  const reading = first.session.unread.reading("room");
+  await reading.observe([event.id]);
+  reading.dispose();
+  expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
+  expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(0);
+  first.dispose();
+  const restarted = await start();
+  expect(restarted.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(
+    0,
   );
-  expect(h.session.channels.window("room").rows).toEqual([]);
+  expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
 });

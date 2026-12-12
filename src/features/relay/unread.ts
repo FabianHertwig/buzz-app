@@ -1194,6 +1194,7 @@ export function createUnread({
       .channels.find((channel) => channel.id === entry.channelId)?.channelType;
     return (
       type !== undefined &&
+      !activityChannelWide(entry) &&
       timeline(entry, type === "dm") &&
       (frontier(`activity:${entry.channelId}`) ?? -1) >= entry.event.created_at
     );
