@@ -648,6 +648,9 @@ export function AgentsPage({
       <NewAgentTile
         label="Add remote agents"
         secondary
+        // Spans the row when it would be left alone on one, beside no
+        // "Import from a file".
+        fullWidth={!firstAgent || canImport}
         disabled={!canAddRemote}
         onClick={() => setAddingRemote(true)}
       />

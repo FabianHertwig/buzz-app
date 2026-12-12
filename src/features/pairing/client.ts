@@ -15,7 +15,9 @@ export type PairingStatus =
   | { phase: "qr"; svg: string; uri: string }
   | { phase: "code"; code: string }
   | { phase: "added"; agents: readonly AddedAgent[] }
-  | { phase: "error"; message: string };
+  | { phase: "error"; message: string }
+  /** The server refused a sent batch; `revoke` names its agents. */
+  | { phase: "refused"; message: string; revoke: readonly string[] };
 /** One agent a server stored from a remote-agent pairing; its key is gone. */
 export type AddedAgent = Readonly<{
   pubkey: string;

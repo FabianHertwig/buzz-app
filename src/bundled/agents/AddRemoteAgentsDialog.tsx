@@ -35,7 +35,7 @@ export function AddRemoteAgentsDialog({
   onClose,
   native = nativePairing,
 }: {
-  agents: Pick<Agents, "addRemoteAgents">;
+  agents: Pick<Agents, "addRemoteAgents" | "revokeRemoteAgents">;
   viewer: string | undefined;
   community: string | undefined;
   onClose(): void;
@@ -70,6 +70,20 @@ export function AddRemoteAgentsDialog({
     list(state.agents);
   });
 
+  // A refused batch's keys still carry the owner's grants: archive them, once.
+  const revoked = useRef<readonly string[]>(undefined);
+  useEffect(() => {
+    if (state.phase !== "refused" || revoked.current === state.revoke) return;
+    revoked.current = state.revoke;
+    agents
+      .revokeRemoteAgents(state.revoke)
+      .catch((cause) =>
+        setError(
+          `${state.message} Its agents couldn’t be revoked: ${cause instanceof Error ? cause.message : String(cause)}`,
+        ),
+      );
+  });
+
   const names = rows.map((row) => row.name.trim());
   const ready =
     names.every(
@@ -78,7 +92,7 @@ export function AddRemoteAgentsDialog({
   // Paired but not yet listed: closing now would strand the agents.
   const settling =
     state.phase === "added" && listing !== "done" && listing !== "failed";
-  const editing = ["idle", "cancelled", "error", "expired"].includes(
+  const editing = ["idle", "cancelled", "error", "refused", "expired"].includes(
     state.phase,
   );
   const update = (index: number, row: Partial<AgentRow>) =>
@@ -149,20 +163,24 @@ export function AddRemoteAgentsDialog({
           {rows.map((row, index) => (
             // biome-ignore lint/suspicious/noArrayIndexKey: rows have no identity until sent.
             <div key={index} className="flex items-center gap-2">
-              <Input
-                aria-label={`Agent ${index + 1} name`}
-                value={row.name}
-                placeholder="Name"
-                maxLength={64}
-                onChange={(e) => update(index, { name: e.target.value })}
-              />
-              <Select
-                label={`Agent ${index + 1} harness`}
-                variant="compact"
-                value={row.tool}
-                groups={[{ label: "Harness", options: [...TOOLS] }]}
-                onValueChange={(tool: string) => update(index, { tool })}
-              />
+              <div className="min-w-0 flex-1">
+                <Input
+                  aria-label={`Agent ${index + 1} name`}
+                  value={row.name}
+                  placeholder="Name"
+                  maxLength={64}
+                  onChange={(e) => update(index, { name: e.target.value })}
+                />
+              </div>
+              <div className="w-36 shrink-0">
+                <Select
+                  label={`Agent ${index + 1} harness`}
+                  variant="compact"
+                  value={row.tool}
+                  groups={[{ label: "Harness", options: [...TOOLS] }]}
+                  onValueChange={(tool: string) => update(index, { tool })}
+                />
+              </div>
               {rows.length > 1 && (
                 <Button
                   aria-label={`Remove agent ${index + 1}`}
@@ -246,9 +264,12 @@ export function AddRemoteAgentsDialog({
               : "Adding your agents…"}
         </p>
       )}
-      {(error || state.phase === "error") && (
+      {(error || state.phase === "error" || state.phase === "refused") && (
         <p role="alert" className="text-body-sm text-danger">
-          {error ?? (state.phase === "error" ? state.message : "")}
+          {error ??
+            (state.phase === "error" || state.phase === "refused"
+              ? state.message
+              : "")}
         </p>
       )}
     </Dialog>

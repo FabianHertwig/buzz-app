@@ -13,6 +13,7 @@ import { fakeSpawn } from "../../bundled/goose/goose-testing";
 import { bundledOwner } from "../../plugins/provenance";
 import type { ModelRouteRequest } from "./model-routes";
 import { UnattestedProfile } from "../relay/identity-archives";
+import { ReadError } from "../relay/errors";
 import { createSidebarPreferencesStore } from "../relay/sidebar-preferences-store";
 import type {
   SidebarAssignmentIntent,
@@ -33025,6 +33026,7 @@ const fakeCoordinator = (
         if (!options.fail?.includes(pubkey)) bound.add(pubkey);
     }),
     binding: (pubkey: string) => (bound.has(pubkey) ? {} : undefined),
+    failure: () => undefined,
     remove,
     exclusive: vi.fn((_: string, work: () => Promise<unknown>) => work()),
     save: vi.fn(),
@@ -33145,6 +33147,62 @@ it("lists agents a server took over pairing with the self-hosted tag", async () 
   } finally {
     coordinators.make = undefined;
   }
+});
+
+it("adds a batch a few at a time, waiting out the relay's rate limit", async () => {
+  const pubkeys = Array.from({ length: 10 }, (_, at) =>
+    (at + 1).toString(16).padStart(64, "0"),
+  );
+  const bound = new Set<string>();
+  const failed = new Map<string, unknown>();
+  let busiest = 0;
+  let limited = 0;
+  coordinators.make = () => ({
+    attach: vi.fn(async (agents: readonly { pubkey: string }[]) => {
+      const fresh = agents.filter(({ pubkey }) => !bound.has(pubkey));
+      busiest = Math.max(busiest, fresh.length);
+      for (const { pubkey } of fresh)
+        if (limited++ < 2)
+          failed.set(pubkey, new ReadError("unavailable", "quota", 429, 5));
+        else {
+          bound.add(pubkey);
+          failed.delete(pubkey);
+        }
+    }),
+    binding: (pubkey: string) => (bound.has(pubkey) ? {} : undefined),
+    failure: (pubkey: string) => failed.get(pubkey),
+    remove: vi.fn(),
+    exclusive: vi.fn((_: string, work: () => Promise<unknown>) => work()),
+    save: vi.fn(),
+    history: () => [],
+    dispose: vi.fn(),
+  });
+  try {
+    const { service } = await setup();
+    await service.addRemoteAgents(
+      pubkeys.map((pubkey, at) => ({
+        pubkey,
+        name: `Agent ${at}`,
+        tool: "buzz.goose/goose",
+      })),
+    );
+    expect(bound.size).toBe(10);
+    expect(busiest).toBeLessThanOrEqual(3);
+  } finally {
+    coordinators.make = undefined;
+  }
+});
+
+it("revokes a refused batch through the owner's archive", async () => {
+  const { service, archives } = await setup();
+  await service.revokeRemoteAgents([sibling]);
+  expect(archives.request).toHaveBeenCalledWith(
+    "archive",
+    sibling,
+    expect.any(AbortSignal),
+    expect.anything(),
+    undefined,
+  );
 });
 
 it("fails adding remote agents until each has its config channel", async () => {

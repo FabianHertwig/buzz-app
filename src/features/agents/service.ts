@@ -1,3 +1,4 @@
+import { ReadError } from "../relay/errors";
 import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
@@ -706,6 +707,30 @@ type Listing = Readonly<{
 }>;
 /** The tag that lists an agent as running on its owner's own server. */
 const SELF_HOSTED = ["remote", "self-hosted"] as const;
+/** Remote agents whose config channels start at once, and how many times a
+ * rate-limited start is tried again. */
+const REMOTE_BATCH = 3;
+const REMOTE_RETRIES = 4;
+/** A relay refusal that a later try can pass: its rate limit or quota. */
+const rateLimited = (error: unknown) =>
+  error instanceof ReadError
+    ? error.status === 429
+    : /\b429\b|quota_exceeded|rate-limited/.test(message(error));
+const retryAfter = (error: unknown) =>
+  error instanceof ReadError ? error.retryAfterMs : undefined;
+const pause = (ms: number, signal: AbortSignal) =>
+  new Promise<void>((resolve, reject) => {
+    signal.throwIfAborted();
+    const timer = setTimeout(resolve, ms);
+    signal.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        reject(signal.reason);
+      },
+      { once: true },
+    );
+  });
 const RUNTIME = /^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/;
 /** The newest record of each agent, read as listings. */
 function listingsOf(events: readonly EventData[], viewer: string) {
@@ -6862,27 +6887,58 @@ export class AgentsService extends Service implements Agents {
           ? "This community's relay can't hold agent config, so it can't add remote agents."
           : "This community's agent config isn't ready yet. Try again in a moment.",
       );
-    for (const { pubkey, name, tool } of added) {
-      await this.writeListing(binding.origin, binding, {
-        pubkey,
-        name,
-        runtime: tool,
-        selfHosted: true,
-        prior: { content: {}, tags: [[...SELF_HOSTED]] },
-      });
+    const { signal } = binding.controller;
+    const unbound: AddedAgent[] = [];
+    // A few at a time: each listing starts its agent's config channel, and a
+    // whole batch at once trips the relay's rate limit.
+    for (let at = 0; at < added.length; at += REMOTE_BATCH) {
+      let left = added.slice(at, at + REMOTE_BATCH);
+      for (const { pubkey, name, tool } of left)
+        await this.writeListing(binding.origin, binding, {
+          pubkey,
+          name,
+          runtime: tool,
+          selfHosted: true,
+          prior: { content: {}, tags: [[...SELF_HOSTED]] },
+        });
+      // Its config channel is made and joined before this returns, so a
+      // failure there comes back for Retry.
+      for (let attempt = 0; ; attempt++) {
+        await config.attach(
+          left.flatMap(({ pubkey }) => {
+            const identity = this.selfHostedIdentity(pubkey);
+            return identity ? [this.configAgent(identity, {})] : [];
+          }),
+        );
+        left = left.filter(({ pubkey }) => !config.binding(pubkey));
+        const limited = left
+          .map(({ pubkey }) => config.failure(pubkey))
+          .filter(rateLimited);
+        if (!limited.length || attempt >= REMOTE_RETRIES) break;
+        await pause(
+          Math.max(
+            1000 * 2 ** attempt,
+            ...limited.map((error) => retryAfter(error) ?? 0),
+          ),
+          signal,
+        );
+      }
+      unbound.push(...left);
     }
-    // Its config channel is made and joined before this returns, so a
-    // failure there comes back for Retry.
-    await config.attach(
-      added.flatMap(({ pubkey }) => {
-        const identity = this.selfHostedIdentity(pubkey);
-        return identity ? [this.configAgent(identity, {})] : [];
-      }),
-    );
-    const unbound = added.filter(({ pubkey }) => !config.binding(pubkey));
     if (unbound.length)
       throw new Error(
         `${unbound.map(({ name }) => name).join(", ")} couldn't get a config channel.`,
+      );
+  }
+  async revokeRemoteAgents(pubkeys: readonly string[]) {
+    const binding = this.selectedBinding();
+    for (const pubkey of pubkeys)
+      await archiveAgent(
+        binding.session,
+        pubkey,
+        binding.controller.signal,
+        { issue: this.authorize },
+        true,
       );
   }
   /** Takes a self-hosted agent out of Buzz: archives it, deletes its record

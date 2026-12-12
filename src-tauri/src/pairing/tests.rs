@@ -153,6 +153,25 @@ fn phone_import_failure_never_claims_success() {
     assert!(exchange.receive(&rejected).is_err());
 }
 #[test]
+fn refused_batch_names_its_agents_to_revoke() {
+    let (mut exchange, target, _, _) = entry();
+    exchange.confirm().unwrap();
+    exchange.added = Some(vec![AddedAgent {
+        pubkey: "b".repeat(64),
+        name: "Scout".into(),
+        tool: "buzz.goose/goose".into(),
+    }]);
+    let rejected = message(
+        &target,
+        &exchange.session,
+        PairingMessage::Complete { success: false },
+    );
+    let Some(Status::Refused { revoke, .. }) = exchange.receive(&rejected).unwrap().status else {
+        panic!("a refused batch must be revoked")
+    };
+    assert_eq!(revoke, vec!["b".repeat(64)]);
+}
+#[test]
 fn legacy_phone_still_needs_explicit_desktop_confirmation() {
     let (session, qr) = PairingSession::new_source("wss://relay.test".into());
     let (mut phone, offer) = PairingSession::new_target(&qr).unwrap();

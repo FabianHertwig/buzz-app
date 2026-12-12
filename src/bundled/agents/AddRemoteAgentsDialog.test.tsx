@@ -32,10 +32,14 @@ function native(status: PairingStatus): PairingNative {
   };
 }
 
-function open(api: PairingNative, addRemoteAgents = vi.fn(async () => {})) {
+function open(
+  api: PairingNative,
+  addRemoteAgents = vi.fn(async () => {}),
+  revokeRemoteAgents = vi.fn(async () => {}),
+) {
   render(
     <AddRemoteAgentsDialog
-      agents={{ addRemoteAgents }}
+      agents={{ addRemoteAgents, revokeRemoteAgents }}
       viewer={viewer}
       community="https://relay.test"
       onClose={() => {}}
@@ -129,4 +133,26 @@ it("offers one Cancel while codes are compared, and it denies them", async () =>
   expect(cancel).toHaveLength(1);
   fireEvent.click(cancel[0] as HTMLElement);
   await waitFor(() => expect(api.deny).toHaveBeenCalled());
+});
+
+it("revokes a batch the server refused", async () => {
+  const revoke = vi.fn(async () => {});
+  open(
+    native({
+      phase: "refused",
+      message: "The server didn’t add the agents.",
+      revoke: [added[0]?.pubkey ?? ""],
+    }),
+    undefined,
+    revoke,
+  );
+  fireEvent.change(screen.getByLabelText("Agent 1 name"), {
+    target: { value: "Scout" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair server" }));
+  await waitFor(() => expect(revoke).toHaveBeenCalledWith([added[0]?.pubkey]));
+  expect(revoke).toHaveBeenCalledOnce();
+  expect(screen.getByRole("alert").textContent).toContain(
+    "didn’t add the agents",
+  );
 });

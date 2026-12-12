@@ -39,6 +39,12 @@ pub enum Status {
     Error {
         message: String,
     },
+    /// The server answered a sent batch with `complete { success: false }`:
+    /// the app revokes these agents' owner grants.
+    Refused {
+        message: String,
+        revoke: Vec<String>,
+    },
     Cancelled,
 }
 #[derive(Clone, Copy)]
@@ -313,6 +319,7 @@ fn start(
             Ok(Some(agents)) => pairing.update(&id, Status::Added { agents }),
             Ok(None) => pairing.update(&id, Status::Complete),
             Err(Failure::Expired) => pairing.expire(&id),
+            Err(Failure::Refused(status)) => pairing.fail(&id, status, false),
             Err(failure) => {
                 let ambiguous = matches!(failure, Failure::Transport(_));
                 let (Failure::Transport(message) | Failure::Rejected(message)) = failure else {
@@ -329,6 +336,7 @@ fn start(
 #[derive(Debug)]
 enum Failure {
     Expired,
+    Refused(Status),
     Transport(String),
     Rejected(String),
 }
@@ -558,6 +566,9 @@ async fn exchange_loop(
             if let Status::Error { message } = status {
                 return Err(Failure::Rejected(message));
             }
+            if matches!(status, Status::Refused { .. }) {
+                return Err(Failure::Refused(status));
+            }
             pairing.update(id, status);
         }
     }
@@ -621,12 +632,16 @@ impl Exchange {
                 })
             }
             Err(_) if self.session.state() == SessionState::Aborted => {
-                return Err(if self.added.is_some() {
-                    "The server didn’t add the agents, so none were added. Check `buzz-agent-host` on the server and try again."
-                } else {
-                    "Your phone couldn’t save the account. Try pairing again."
+                if let Some(added) = self.added.take() {
+                    return Ok(Output {
+                        events: vec![],
+                        status: Some(Status::Refused {
+                            message: "The server didn’t add the agents, so none were added. Check buzz-agent-host on the server and try again.".into(),
+                            revoke: added.into_iter().map(|agent| agent.pubkey).collect(),
+                        }),
+                    });
                 }
-                .into())
+                return Err("Your phone couldn’t save the account. Try pairing again.".into());
             }
             Err(_) => {}
         }
