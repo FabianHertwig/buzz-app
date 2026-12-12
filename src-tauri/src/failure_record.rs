@@ -4,13 +4,17 @@
 //! short error code, durations and queue counts: never content, URLs, keys,
 //! tokens or error text.
 //!
-//! Recording is an in-memory push. One thread writes the whole ring to
-//! `relay-failures.jsonl` in the bundle's data directory every few seconds
-//! when it changed, and also notes work in flight for too long, so a request
-//! that never returns is recorded too.
+//! Recording is an in-memory push. One thread writes this process's entries
+//! to `relay-failures.jsonl` in the bundle's data directory every few seconds
+//! when they changed, and also notes work in flight for too long, so a request
+//! that never returns is recorded too. Every running copy that shares the
+//! data directory (parallel development launches do) merges its own entries
+//! into the file under a lock, keeping the others' entries.
 
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::{BTreeMap, VecDeque};
+use std::future::Future;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -29,6 +33,8 @@ const STALL_EVERY: Duration = Duration::from_secs(60);
 const MERGE_WINDOW_MS: u64 = 10 * 60 * 1000;
 const MERGE_DEPTH: usize = 16;
 pub(crate) const FILE_NAME: &str = "relay-failures.jsonl";
+/// Taken alone around each read, merge and replace of the record.
+const LOCK_NAME: &str = "relay-failures.jsonl.lock";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -95,6 +101,8 @@ pub(crate) enum Outcome {
     Auth,
     /// The relay refused this account's sign-in or access.
     Refused,
+    /// The relay answered a publish with a receipt that did not accept it.
+    Rejected,
     /// The window's request lane is paused after a quota reply.
     Paused,
     /// The window's request lane is full.
@@ -442,10 +450,11 @@ fn unix_ms() -> u64 {
 }
 
 /// The outcome class of a relay reply; `None` for success and for a read the
-/// window cancelled.
+/// window cancelled. The relay clients never follow a redirect, so a 3xx is
+/// where the request ended: a failure.
 pub(crate) fn reply(status: u16, body: &str) -> Option<Outcome> {
     match status {
-        100..=399 | 499 => None,
+        100..=299 | 499 => None,
         429 => Some(Outcome::RateLimited),
         503 if body == "authorization unavailable\n" => Some(Outcome::AuthorizationUnavailable),
         401 if body == "authentication required\n" => Some(Outcome::Refused),
@@ -453,6 +462,84 @@ pub(crate) fn reply(status: u16, body: &str) -> Option<Outcome> {
             Some(Outcome::Refused)
         }
         _ => Some(Outcome::Http),
+    }
+}
+
+/// The outcome class of a publish receipt the relay answered with a success
+/// status: `None` when it accepted the event `id`.
+pub(crate) fn receipt(body: &[u8], id: Option<&str>) -> Option<Outcome> {
+    #[derive(Deserialize)]
+    struct Receipt {
+        accepted: bool,
+        event_id: Option<String>,
+        message: Option<String>,
+    }
+    let Ok(receipt) = serde_json::from_slice::<Receipt>(body) else {
+        return Some(Outcome::Invalid);
+    };
+    if id.is_none() || receipt.event_id.as_deref() != id {
+        Some(Outcome::Invalid)
+    } else if receipt.accepted {
+        None
+    } else if receipt
+        .message
+        .is_some_and(|message| message.starts_with("rate-limited:"))
+    {
+        Some(Outcome::RateLimited)
+    } else {
+        Some(Outcome::Rejected)
+    }
+}
+
+/// The `id` of an event sent as a publish body.
+pub(crate) fn sent_id(body: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Sent {
+        id: String,
+    }
+    serde_json::from_str::<Sent>(body).ok().map(|sent| sent.id)
+}
+
+/// Whether `status` is an answer a caller expects from an optional endpoint
+/// at `path`: a relay without profile search or a join policy says so.
+pub(crate) fn expected(path: &str, status: u16) -> bool {
+    matches!(
+        (path, status),
+        ("/profiles/search", 404 | 405) | ("/api/join-policy", 404)
+    )
+}
+
+tokio::task_local! {
+    static NOTED: Cell<Option<(Outcome, Option<u16>)>>;
+}
+
+/// Runs `work`, returning with its output the class a step inside it noted
+/// for a failure whose returned message no longer tells it.
+pub(crate) async fn noting<F: Future>(work: F) -> (F::Output, Option<(Outcome, Option<u16>)>) {
+    NOTED
+        .scope(Cell::new(None), async {
+            let output = work.await;
+            (output, NOTED.with(Cell::get))
+        })
+        .await
+}
+
+/// Notes the class of a failure for the enclosing [`noting`], if any.
+pub(crate) fn note(outcome: Outcome, status: Option<u16>) {
+    let _ = NOTED.try_with(|noted| noted.set(Some((outcome, status))));
+}
+
+/// Notes a transport error as a timeout or a network failure.
+pub(crate) fn note_transport(error: &reqwest::Error) {
+    note(transport(error), None);
+}
+
+/// A transport error as a timeout or a network failure.
+pub(crate) fn transport(error: &reqwest::Error) -> Outcome {
+    if error.is_timeout() {
+        Outcome::Timeout
+    } else {
+        Outcome::Network
     }
 }
 
@@ -729,16 +816,44 @@ struct State {
     last_stall: Option<Instant>,
 }
 
-#[derive(Default)]
-pub(crate) struct Log(Mutex<State>);
+pub(crate) struct Log {
+    state: Mutex<State>,
+    /// This process: the entries it recorded carry its pid and start no
+    /// earlier than `since`, so a former process with the same pid is not it.
+    pid: u32,
+    since: u64,
+}
+
+impl Default for Log {
+    fn default() -> Self {
+        Self {
+            state: Mutex::default(),
+            pid: std::process::id(),
+            since: unix_ms(),
+        }
+    }
+}
 
 impl Log {
+    /// A log for another process `pid`, as a second copy of Buzz has.
+    #[cfg(test)]
+    fn of(pid: u32) -> Self {
+        Self {
+            pid,
+            ..Self::default()
+        }
+    }
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
     pub(crate) fn record(&self, mut entry: Entry) {
+        if entry.pid == self.pid {
+            // A window's clock, or a clock step, can date an entry before this
+            // process started; the merge would then take it for a former one's.
+            entry.at = entry.at.max(self.since);
+        }
         let mut state = self.state();
         state.dirty = true;
         // Sums are the host's own: they start at the entry's durations.
@@ -817,66 +932,89 @@ impl Log {
             ..Entry::new(kind, Outcome::Stalled).ms(age)
         });
     }
-    /// The ring as JSON lines when it changed since the last call.
-    fn changes(&self) -> Option<String> {
-        let entries: Vec<Entry> = {
-            let mut state = self.state();
-            if !std::mem::take(&mut state.dirty) {
-                return None;
-            }
-            state.ring.iter().copied().collect()
-        };
-        let mut lines = String::with_capacity(entries.len() * 128);
-        for entry in entries {
-            if let Ok(line) = serde_json::to_string(&entry) {
-                lines.push_str(&line);
-                lines.push('\n');
-            }
-        }
-        Some(lines)
-    }
-    /// Keeps the newest saved entries ahead of anything recorded since start.
-    fn load(&self, file: &FilePath) {
-        let Ok(text) = std::fs::read_to_string(file) else {
-            return;
-        };
-        let saved: Vec<Entry> = text
-            .lines()
-            .filter_map(|line| serde_json::from_str(line).ok())
-            .collect();
+    /// This process's entries when they changed since the last call.
+    fn own(&self) -> Option<Vec<Entry>> {
         let mut state = self.state();
-        let recent = std::mem::take(&mut state.ring);
-        let room = CAPACITY.saturating_sub(recent.len());
-        state.ring = saved
-            .into_iter()
-            .rev()
-            .take(room)
-            .rev()
-            .chain(recent)
-            .collect();
+        if !std::mem::take(&mut state.dirty) {
+            return None;
+        }
+        Some(state.ring.iter().copied().collect())
+    }
+    /// This process's entries as JSON lines when they changed.
+    #[cfg(test)]
+    fn changes(&self) -> Option<String> {
+        self.own().map(|entries| lines(&entries))
+    }
+    fn owns(&self, entry: &Entry) -> bool {
+        entry.pid == self.pid && entry.at >= self.since
     }
     fn flush(&self, file: &FilePath) {
-        let Some(lines) = self.changes() else { return };
-        if write(file, &lines).is_err() {
+        let Some(own) = self.own() else { return };
+        if self.merge(file, &own).is_err() {
             self.state().dirty = true;
         }
     }
+    /// Replaces this process's entries in `file` with `own`, keeping every
+    /// other process's, newest `CAPACITY` in time order.
+    #[allow(clippy::incompatible_msrv)] // `File` locking; see `sign_out::Instance`.
+    fn merge(&self, file: &FilePath, own: &[Entry]) -> std::io::Result<()> {
+        if let Some(parent) = file.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Closing the file lets go of the lock, however the merge ends.
+        let lock = private(std::fs::OpenOptions::new().write(true).create(true))
+            .open(file.with_file_name(LOCK_NAME))?;
+        lock.lock()?;
+        let saved = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(error) => return Err(error),
+        };
+        let mut entries: Vec<Entry> = saved
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+            .filter(|entry| !self.owns(entry))
+            .chain(own.iter().copied())
+            .collect();
+        entries.sort_by_key(|entry| entry.at);
+        let newest = entries.len().saturating_sub(CAPACITY);
+        write(file, &lines(&entries[newest..]))
+    }
 }
 
-fn write(file: &FilePath, lines: &str) -> std::io::Result<()> {
-    use std::io::Write as _;
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)?;
+fn lines(entries: &[Entry]) -> String {
+    let mut lines = String::with_capacity(entries.len() * 128);
+    for entry in entries {
+        if let Ok(line) = serde_json::to_string(entry) {
+            lines.push_str(&line);
+            lines.push('\n');
+        }
     }
-    let temporary = file.with_extension("jsonl.tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
+    lines
+}
+
+/// `options` creating a file only this account can read.
+fn private(options: &mut std::fs::OpenOptions) -> &mut std::fs::OpenOptions {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&temporary)?.write_all(lines.as_bytes())?;
+    options
+}
+
+fn write(file: &FilePath, lines: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // A name of its own, so a copy writing without the lock never shares it.
+    let temporary = file.with_extension(format!("jsonl.{}.tmp", std::process::id()));
+    private(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true),
+    )
+    .open(&temporary)?
+    .write_all(lines.as_bytes())?;
     std::fs::rename(temporary, file)
 }
 
@@ -938,8 +1076,8 @@ pub(crate) fn page(outcome: Outcome) {
     log().page(outcome);
 }
 
-/// Loads the saved record from `directory` and starts the writer. Before this
-/// runs, entries are kept in memory only.
+/// Starts the writer, which merges this process's entries into the record in
+/// `directory`. Before this runs, entries are kept in memory only.
 pub(crate) fn start(directory: PathBuf) {
     static STARTED: OnceLock<()> = OnceLock::new();
     if STARTED.set(()).is_err() {
@@ -947,7 +1085,6 @@ pub(crate) fn start(directory: PathBuf) {
     }
     let file = directory.join(FILE_NAME);
     let log = log();
-    log.load(&file);
     log.record(Entry::new(Kind::App, Outcome::Started));
     let spawned = std::thread::Builder::new()
         .name("relay-failures".into())
@@ -1007,13 +1144,28 @@ mod tests {
         Box::leak(Box::default())
     }
 
+    fn saved(file: &FilePath) -> Vec<Entry> {
+        std::fs::read_to_string(file)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    fn from(pid: u32, entry: Entry) -> Entry {
+        Entry { pid, ..entry }
+    }
+
     #[test]
     fn keeps_the_newest_entries_across_a_restart() {
         let directory = tempfile::tempdir().unwrap();
         let file = directory.path().join(FILE_NAME);
-        let first = Log::default();
+        let first = Log::of(1);
         for status in 0..(CAPACITY as u16 + 50) {
-            first.record(Entry::new(Kind::WindowSend, Outcome::Http).status(status));
+            first.record(from(
+                1,
+                Entry::new(Kind::WindowSend, Outcome::Http).status(status),
+            ));
         }
         first.flush(&file);
         assert!(
@@ -1021,14 +1173,10 @@ mod tests {
             "an unchanged ring is not rewritten"
         );
 
-        let second = Log::default();
-        second.record(Entry::new(Kind::AgentRelay, Outcome::Network));
-        second.load(&file);
-        let lines = second.changes().unwrap();
-        let entries: Vec<Entry> = lines
-            .lines()
-            .map(|line| serde_json::from_str(line).unwrap())
-            .collect();
+        let second = Log::of(2);
+        second.record(from(2, Entry::new(Kind::AgentRelay, Outcome::Network)));
+        second.flush(&file);
+        let entries = saved(&file);
         assert_eq!(entries.len(), CAPACITY);
         assert_eq!(entries[0].status, Some(51));
         assert_eq!(entries[CAPACITY - 2].status, Some(CAPACITY as u16 + 49));
@@ -1039,6 +1187,67 @@ mod tests {
             let mode = std::fs::metadata(&file).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn two_copies_writing_at_once_keep_each_others_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(FILE_NAME);
+        let writers: Vec<_> = [1, 2]
+            .map(|pid| {
+                let file = file.clone();
+                std::thread::spawn(move || {
+                    // Each takes the lock through a file of its own, as two
+                    // processes do.
+                    let log = Log::of(pid);
+                    for status in 0..100 {
+                        log.record(from(
+                            pid,
+                            Entry::new(Kind::WindowRead, Outcome::Http).status(status),
+                        ));
+                        log.flush(&file);
+                    }
+                })
+            })
+            .into();
+        for writer in writers {
+            writer.join().unwrap();
+        }
+        let entries = saved(&file);
+        for pid in [1, 2] {
+            let mut statuses: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.pid == pid)
+                .filter_map(|entry| entry.status)
+                .collect();
+            statuses.sort_unstable();
+            assert_eq!(statuses, (0..100).collect::<Vec<u16>>(), "pid {pid}");
+        }
+        let left: Vec<_> = std::fs::read_dir(directory.path())
+            .unwrap()
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+    }
+
+    #[test]
+    fn a_former_process_with_the_same_pid_keeps_its_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join(FILE_NAME);
+        let earlier = Entry {
+            at: unix_ms() - 60_000,
+            ..from(7, Entry::new(Kind::App, Outcome::Started))
+        };
+        write(&file, &lines(&[earlier])).unwrap();
+        let log = Log::of(7);
+        log.record(from(7, Entry::new(Kind::App, Outcome::Started)));
+        log.flush(&file);
+        log.record(from(7, Entry::new(Kind::WindowSend, Outcome::Network)));
+        log.flush(&file);
+        let entries = saved(&file);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0], earlier);
     }
 
     #[test]
@@ -1179,6 +1388,61 @@ mod tests {
         assert_eq!(reply(429, "{}"), Some(Outcome::RateLimited));
         assert_eq!(reply(200, ""), None);
         assert_eq!(reply(499, ""), None);
+        // A redirect is never followed, so the request ended there.
+        for status in [301, 302, 307, 308] {
+            assert_eq!(reply(status, ""), Some(Outcome::Http), "{status}");
+        }
+    }
+
+    #[test]
+    fn a_publish_receipt_is_a_failure_unless_it_accepts_the_event() {
+        let id = Some("aa");
+        let receipt = |body: &str| receipt(body.as_bytes(), id);
+        assert_eq!(receipt(r#"{"accepted":true,"event_id":"aa"}"#), None);
+        assert_eq!(
+            receipt(r#"{"accepted":false,"event_id":"aa","message":"blocked: no"}"#),
+            Some(Outcome::Rejected)
+        );
+        assert_eq!(
+            receipt(r#"{"accepted":false,"event_id":"aa","message":"rate-limited: slow"}"#),
+            Some(Outcome::RateLimited)
+        );
+        for invalid in [
+            r#"{"accepted":true,"event_id":"bb"}"#,
+            r#"{"event_id":"aa"}"#,
+            "OK",
+            "",
+        ] {
+            assert_eq!(receipt(invalid), Some(Outcome::Invalid), "{invalid}");
+        }
+        assert_eq!(
+            super::receipt(br#"{"accepted":true,"event_id":"aa"}"#, None),
+            Some(Outcome::Invalid)
+        );
+        assert_eq!(sent_id(r#"{"id":"aa","kind":1}"#).as_deref(), Some("aa"));
+    }
+
+    #[test]
+    fn an_optional_endpoint_may_answer_that_it_is_absent() {
+        assert!(expected("/profiles/search", 404));
+        assert!(expected("/profiles/search", 405));
+        assert!(expected("/api/join-policy", 404));
+        assert!(!expected("/api/join-policy", 405));
+        assert!(!expected("/query", 404));
+        assert!(!expected("/profiles/search", 500));
+    }
+
+    #[tokio::test]
+    async fn noting_returns_the_class_a_step_noted() {
+        let (output, noted) = noting(async {
+            note(Outcome::Timeout, None);
+            1
+        })
+        .await;
+        assert_eq!((output, noted), (1, Some((Outcome::Timeout, None))));
+        assert_eq!(noting(async {}).await.1, None);
+        // Outside `noting`, a note is dropped.
+        note(Outcome::Network, None);
     }
 
     #[test]
