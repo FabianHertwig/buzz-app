@@ -8,6 +8,7 @@ import {
 import {
   COMMUNITY_SESSION,
   abortable,
+  conversationScope,
   rememberCommunitySource,
   sessionSource,
 } from "../../features/agent-harness/session-scope";
@@ -2849,8 +2850,9 @@ export class CodexRuntime {
     // A stop during the reads deleted this agent's entry; recreating it would
     // reopen the agent.
     delivery.signal.throwIfAborted();
+    // A Solo chat is one conversation: no plugin moves its threads apart.
     const route =
-      !channel?.dm && !topLevel
+      !channel?.dm && !topLevel && !solo
         ? await delivery.routeConversation?.(
             {
               source: {
@@ -2876,7 +2878,10 @@ export class CodexRuntime {
     const settings =
       route && configuredSettings.scope !== "thread"
         ? { ...configuredSettings, scope: "thread" as const }
-        : configuredSettings;
+        : {
+            ...configuredSettings,
+            scope: conversationScope(configuredSettings.scope, solo),
+          };
     const toolRoot =
       channel?.dm || topLevel ? undefined : (route?.parent ?? rootOf(event));
     const root =

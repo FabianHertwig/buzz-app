@@ -68,6 +68,7 @@ import {
   startingFolder,
 } from "../../features/agents/conversation-folders";
 import { soloChat } from "../../features/agents/solo-chat";
+import { conversationScope } from "../../features/agent-harness/session-scope";
 import { sessionPrompts } from "../../features/agents/session-prompts";
 import { localStore, type AgentStore } from "../../features/agents/store";
 import type { Host } from "../../features/host/service";
@@ -550,8 +551,9 @@ export class AcpRuntime {
     // A live or opening session keeps the conversation it was opened for,
     // under its own pinned scope; only otherwise does today's scope decide.
     const key =
-      entry.sessions.route((pinned) => keyOf(pinned.config.scope, place))
-        ?.key ?? keyOf(entry.config.scope, place).key;
+      entry.sessions.route((pinned) =>
+        keyOf(conversationScope(pinned.config.scope, solo), place),
+      )?.key ?? keyOf(conversationScope(entry.config.scope, solo), place).key;
     // Only a Solo chat has no threads; a channel-level wake may reply in one.
     const context: Context = topLevel
       ? { channel, ...(solo ? { topLevel } : {}) }

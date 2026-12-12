@@ -10,6 +10,7 @@ import {
   standaloneTurn,
   sessionScope,
   communityTurn,
+  conversationScope,
   scopedSessionKey,
   scopeOfSession,
   rememberCommunitySource,
@@ -1058,7 +1059,7 @@ export class GooseRuntime {
       const wakePrompt = wake ? ((await wakeText?.()) ?? wake.text) : undefined;
       const turn = await this.turn(
         entry,
-        this.settings(raw).scope,
+        conversationScope(this.settings(raw).scope, solo),
         agent,
         event,
         channel,

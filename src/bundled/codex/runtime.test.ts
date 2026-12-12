@@ -7422,10 +7422,14 @@ it("continues an owner's Solo chat at the top level, and answers a threaded mess
   await vi.waitFor(() =>
     expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Idle"),
   );
-  // A message the human posts in a thread is answered in that thread.
+  // A message the human posts in a thread is answered in that thread, in
+  // the chat's one Codex thread.
   const thread = "7".repeat(64);
   await f.runtime.run(f.delivery("@Codex later", thread));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+  expect(
+    f.sent.find((w) => w.method === "thread/resume")?.params,
+  ).toMatchObject({ threadId: "thread-1" });
   expect(inputText(f.starts()[1])).not.toContain(
     JSON.stringify(TOP_LEVEL_PROMPT).slice(1, 40),
   );

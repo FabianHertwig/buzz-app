@@ -4,6 +4,7 @@ import { localStore } from "../agents/store";
 import {
   COMMUNITY_SESSION,
   communityTurn,
+  conversationScope,
   standaloneTurn,
   scopedSessionKey,
   sessionScope,
@@ -21,6 +22,19 @@ it("keeps old thread and channel keys and selects one community key across every
     );
   expect(sessionScope("community")).toBe("community");
   expect(sessionScope("unknown")).toBe("thread");
+});
+
+it("keeps a Solo chat's threads in the chat's session, whatever the agent's scope", () => {
+  const key = (scope: "thread" | "channel" | "community", solo: boolean) =>
+    scopedSessionKey(conversationScope(scope, solo), "a", "root");
+  // In a Solo chat a thread-scoped agent uses the chat's session.
+  expect(key("thread", true)).toBe("a");
+  expect(key("channel", true)).toBe("a");
+  expect(key("community", true)).toBe(COMMUNITY_SESSION);
+  // Elsewhere each scope keeps its own key.
+  expect(key("thread", false)).toBe("a/root");
+  expect(key("channel", false)).toBe("a");
+  expect(key("community", false)).toBe(COMMUNITY_SESSION);
 });
 
 it("persists the navigation source separately for each community membership", async () => {

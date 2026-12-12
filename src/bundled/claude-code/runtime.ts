@@ -16,6 +16,7 @@ import {
   standaloneTurn,
   sessionScope,
   communityTurn,
+  conversationScope,
   scopedSessionKey,
   scopeOfSession,
   rememberCommunitySource,
@@ -1523,14 +1524,15 @@ export class ClaudeRuntime {
     // Frozen with the policy: a scope change while this waits must not move
     // its prompt to another conversation than the one it is delivered to.
     const native = await this.key(
-      settings.scope,
+      conversationScope(settings.scope, solo),
       agent,
       event,
       channel,
       topLevel,
     );
+    // A Solo chat is one conversation: no plugin moves its threads apart.
     const route =
-      !topLevel && native.source.root
+      !topLevel && !solo && native.source.root
         ? await delivery.routeConversation?.(
             {
               source: native.source,

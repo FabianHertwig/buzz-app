@@ -3598,13 +3598,16 @@ it("continues an owner's Solo chat at the top level, and answers a threaded mess
   ).not.toHaveProperty("isError", true);
   await deliver({ type: "mention", event: later });
   await flush(10);
-  const threaded = claudes()
-    .flatMap((process) => process.prompts)
-    .find((text) => text.includes("@Claude more"));
+  // A thread-scoped agent keeps the chat's one session for it.
+  expect(claude?.prompts).toHaveLength(2);
+  const threaded = claude?.prompts[1] ?? "";
+  expect(threaded).toContain("@Claude more");
+  expect(threaded).toContain("Session scope: channel");
+  expect(threaded).toContain(`pass \`reply: "${earlier.id}"\``);
   expect(threaded).not.toContain(TOP_LEVEL_PROMPT);
-  expect(threaded).toContain(`Thread root: ${earlier.id}`);
   claude?.exit(1, "Error: Invalid API key\n");
   await flush(10);
+  // Each request hears of the failure where it was asked.
   expect(published.map((event) => event.tags)).toEqual([
     [["h", channel]],
     [
@@ -3613,6 +3616,11 @@ it("continues an owner's Solo chat at the top level, and answers a threaded mess
     ],
     [
       ["h", channel],
+      ["p", alice],
+    ],
+    [
+      ["h", channel],
+      ["e", earlier.id, "", "reply"],
       ["p", alice],
     ],
   ]);

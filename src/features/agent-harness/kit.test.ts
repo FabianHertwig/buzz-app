@@ -161,7 +161,7 @@ describe("harnessKit.conversation", () => {
     expect(whole?.root).toBeUndefined();
   });
 
-  it("keeps a DM one conversation, and a Solo chat at its top level unless the human threads", async () => {
+  it("keeps a DM one conversation, and a Solo chat one, at its top level unless the human threads", async () => {
     const event = reply("2", "1", "go");
     const dm = setup({ type: "dm", name: "" });
     expect(
@@ -182,7 +182,7 @@ describe("harnessKit.conversation", () => {
         solo.delivery({ type: "mention", event }),
         "thread",
       ),
-    ).toMatchObject({ key: `${channel}/${"1".repeat(64)}`, topLevel: false });
+    ).toMatchObject({ key: channel, topLevel: false });
   });
 
   it("refuses a mention from anyone else, and triggers that are not its", async () => {

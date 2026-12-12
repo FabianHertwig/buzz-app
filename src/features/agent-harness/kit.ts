@@ -39,6 +39,7 @@ import { turnChannel, turnOf } from "./plugin-wake";
 import { readAuthorNames } from "./author-names";
 import { readProject, worksElsewhere } from "./project";
 import { placeOf } from "./sections/compose";
+import { conversationScope } from "./session-scope";
 
 /** Whether each thread is its own conversation, or the whole channel is one. */
 export type HarnessScope = "thread" | "channel";
@@ -258,8 +259,11 @@ export function harnessKit(sources: Sources): HarnessKit {
       const found = await reader(agent.key)?.channel(channel);
       const dm = found?.dm === true;
       const nativeRoot = threadReference(event)?.rootId ?? event.id;
+      // A Solo chat is one conversation: its threads share the chat's
+      // session, and no plugin moves them apart.
+      const scoped = conversationScope(scope, solo);
       const route =
-        !topLevel && !dm
+        !topLevel && !dm && !solo
           ? await routeConversation?.({
               source: {
                 channelId: channel,
@@ -271,12 +275,12 @@ export function harnessKit(sources: Sources): HarnessKit {
               },
               conversation: {
                 channelId: channel,
-                ...(scope === "thread" ? { root: nativeRoot } : {}),
+                ...(scoped === "thread" ? { root: nativeRoot } : {}),
               },
             })
           : undefined;
       const root = route?.parent ?? nativeRoot;
-      const whole = topLevel || dm || (!route && scope === "channel");
+      const whole = topLevel || dm || (!route && scoped === "channel");
       const conversation: HarnessConversation = Object.freeze({
         key: whole ? channel : `${channel}/${root}`,
         channel,

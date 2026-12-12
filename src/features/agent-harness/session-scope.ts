@@ -11,6 +11,15 @@ export const COMMUNITY_SESSION = "@community";
 export const sessionScope = (value: unknown): SessionScope =>
   value === "community" || value === "channel" ? value : "thread";
 
+/** The scope a turn's session has where it is. A Solo chat is one
+ * conversation, so a thread-scoped agent's threads there share the chat's
+ * session; its replies still go to the thread. Channel and community scopes
+ * are unchanged. */
+export const conversationScope = <S extends SessionScope>(
+  scope: S,
+  solo: boolean,
+): S | "channel" => (solo && scope === "thread" ? "channel" : scope);
+
 /** Selects harness identity without changing the request's reply destination. */
 export function scopedSessionKey(
   scope: SessionScope,

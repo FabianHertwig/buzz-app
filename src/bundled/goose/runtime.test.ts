@@ -1218,26 +1218,24 @@ describe("GooseRuntime", () => {
     expect(reply?.result).not.toHaveProperty("isError", true);
     await deliver(later);
     await flush(100);
-    const threaded = [
-      ...(process?.turns ?? []).map((item) => item.text),
-      ...(turn?.steered ?? []),
-    ]
-      .map(String)
-      .find((text) => text.includes("@Gander more"));
+    // A thread-scoped agent keeps the chat's one session: the threaded
+    // message steers the running turn, told to answer in its thread.
+    expect(process?.turns).toHaveLength(1);
+    expect(turn?.steered).toHaveLength(1);
+    const threaded = String(turn?.steered[0]);
+    expect(threaded).toContain("@Gander more");
+    expect(threaded).toContain("Session scope: channel");
+    expect(threaded).toContain(`reply: "${earlier.id}"`);
     expect(threaded).not.toContain(TOP_LEVEL_PROMPT);
-    expect(threaded).toContain(`Thread root: ${earlier.id}`);
     process?.exit(1, "Error: Invalid API key\n");
     await flush(100);
+    // The turn both mentions joined reports its failure once, where the
+    // latest was asked.
     expect(published.map((event) => event.tags)).toEqual([
       [
         ["h", channel],
         ["e", first.id, "", "reply"],
       ],
-      [
-        ["h", channel],
-        ["p", alice],
-      ],
-      // The threaded turn reports its own failure in its thread.
       [
         ["h", channel],
         ["e", earlier.id, "", "reply"],

@@ -8,6 +8,7 @@ import {
   standaloneTurn,
   sessionScope,
   communityTurn,
+  conversationScope,
   scopedSessionKey,
   scopeOfSession,
   rememberCommunitySource,
@@ -870,7 +871,7 @@ export class PiRuntime {
     // Frozen with the policy: a scope change while this waits must not move
     // its prompt to another conversation than the one it is delivered to.
     const { key, dm } = await this.key(
-      config(raw).scope,
+      conversationScope(config(raw).scope, solo),
       agent.key,
       event,
       channel,
