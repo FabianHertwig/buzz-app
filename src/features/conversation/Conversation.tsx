@@ -350,16 +350,14 @@ export function ConversationTimeline(
 ) {
   const {
     session,
-    soloConversation,
+    soloConversation: _solo,
     ownSoloConversation: _,
     ...shared
   } = useConversation();
-  // Solo agents answer at top level: show existing threads, start none.
   return (
     <ChannelTimeline
       queries={session}
       viewer={session.viewer}
-      startsThreads={!soloConversation}
       {...shared}
       {...props}
     />

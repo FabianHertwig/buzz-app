@@ -287,10 +287,10 @@ it("a panel opened from media review replaces the viewer, and media review repla
   expect(screen.queryByText("Linked content")).not.toBeInTheDocument();
 });
 
-it("a Solo thread opens without a reply composer", () => {
+it("a Solo thread opens with a reply composer", () => {
   render(<EmbeddedThread {...fixture("solo").props} />);
   expect(screen.getByRole("article")).toBeVisible();
-  expect(screen.queryByLabelText("Composer")).not.toBeInTheDocument();
+  expect(screen.getByLabelText("Composer")).toBeVisible();
 });
 
 it("selecting a channel supplies its readers without remounting the page below", () => {

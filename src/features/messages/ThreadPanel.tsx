@@ -117,7 +117,7 @@ export type ThreadPanelProps = {
   scope: string;
   channelName: string;
   channelId: string;
-  /** Solo agents answer at top level, so a Solo thread is read-only. */
+  /** The thread is in a Solo chat, for its connection and join wording. */
   soloConversation?: boolean | undefined;
   /** For details policies; see MessageRow. */
   conversationKind?: ConversationKind | undefined;
@@ -784,7 +784,7 @@ function ThreadMessages({
   routePending?: boolean | undefined;
   /** A same-thread link that couldn't open; the current thread stays usable. */
   selectionFailure?: SelectionFailure | undefined;
-  /** Solo agents answer at top level, so a Solo thread is read-only. */
+  /** The thread is in a Solo chat, for its connection and join wording. */
   soloConversation?: boolean | undefined;
   conversationKind?: ConversationKind | undefined;
   disabled?: boolean | undefined;
@@ -1585,7 +1585,6 @@ function ThreadMessages({
   // The reply composer, and the activity lane its TypingIndicator needs.
   const composerRoot =
     !preview &&
-    !soloConversation &&
     (!requireReadyRoot ||
       (snapshot.root?.id === messageId && snapshot.targetStatus === "ready"))
       ? snapshot.root
@@ -1597,7 +1596,7 @@ function ThreadMessages({
     soloConversation,
   );
   // A composer-focused opening focuses the reply box; a thread without one
-  // (preview access, Solo, an unavailable root, reading only) keeps the
+  // (preview access, an unavailable root, reading only) keeps the
   // reveal's focus. When the reply box takes focus, the message is read out
   // instead, unless the person already moved focus. An inline thread presents
   // the opening without routing it, so its own reveal is the opening's.
@@ -2556,9 +2555,7 @@ function ThreadMessages({
             extensions={extensions}
             session={session}
             scope={scope}
-            onReply={
-              snapshot.root && !soloConversation ? targetReply : undefined
-            }
+            onReply={snapshot.root ? targetReply : undefined}
             row={row}
             getThreadRoot={getThreadRoot}
             stackPrevious={inside || continuation}
@@ -2836,14 +2833,13 @@ function ThreadMessages({
       history.focus({ preventScroll: true });
   }, [session.channels, channelId]);
   // Layers over this thread wait for its reply box only while one is coming:
-  // it shows, or may once the thread's read settles. A preview, a Solo
-  // thread, a settled read without a root, or a connection that can only
-  // read (whose composer is a footer without a box) has none.
+  // it shows, or may once the thread's read settles. A preview, a settled
+  // read without a root, or a connection that can only read (whose composer
+  // is a footer without a box) has none.
   const composerExpected =
     !readingOnly &&
     (!!composerRoot ||
       (!preview &&
-        !soloConversation &&
         !snapshot.recovering &&
         (snapshot.status === "idle" ||
           snapshot.status === "loading" ||
@@ -3107,7 +3103,7 @@ function ThreadMessages({
                     extensions={extensions}
                     session={session}
                     scope={scope}
-                    onReply={soloConversation ? undefined : focusReply}
+                    onReply={focusReply}
                     stackNext={
                       joinsLive && snapshot.root.id === lastMessage?.id
                     }

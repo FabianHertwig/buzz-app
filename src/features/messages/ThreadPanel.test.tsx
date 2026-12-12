@@ -2456,19 +2456,19 @@ it("names the conversation a thread lives in as a link, only when its host can o
   expect(within(thread).queryByText("#Alpha")).toBeNull();
 });
 
-it("passes readiness through to thread composition, and gives a Solo thread none", () => {
+it("passes readiness through to thread composition, in a Solo thread too", () => {
   const h = messagesHarness();
   const view = render(<ThreadPanel {...h.props} disabled />);
   const composer = screen.getByRole("region", { name: "Composer" });
   expect(composer).toHaveAttribute("data-disabled", "true");
   view.rerender(<ThreadPanel {...h.props} disabled={false} />);
   expect(composer).toHaveAttribute("data-disabled", "false");
-  view.rerender(<ThreadPanel {...h.props} />);
-  // Solo agents answer at top level: its threads are read-only.
+  // A Solo thread takes replies as a channel thread does.
   view.rerender(<ThreadPanel {...h.props} soloConversation />);
-  expect(
-    screen.queryByRole("region", { name: "Composer" }),
-  ).not.toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Composer" })).toHaveAttribute(
+    "data-disabled",
+    "false",
+  );
   expect(
     screen.getByRole("region", { name: "Thread messages" }),
   ).toBeInTheDocument();
