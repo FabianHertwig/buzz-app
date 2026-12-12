@@ -141,12 +141,12 @@
   ],
   "buzz.charts": [
     {
-      "file": "buzz.charts.webp",
-      "caption": "Reveal the exact values behind a chart."
-    },
-    {
       "file": "buzz.charts--02.webp",
       "caption": "Open a chart in a larger view."
+    },
+    {
+      "file": "buzz.charts.webp",
+      "caption": "Reveal the exact values behind a chart."
     },
     {
       "file": "buzz.charts--03.webp",
