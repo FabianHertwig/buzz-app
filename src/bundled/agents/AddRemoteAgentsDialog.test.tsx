@@ -116,3 +116,17 @@ it("retries a failed listing over the agents the server holds", async () => {
   expect(addRemoteAgents).toHaveBeenCalledTimes(2);
   expect(addRemoteAgents).toHaveBeenLastCalledWith(added);
 });
+
+it("offers one Cancel while codes are compared, and it denies them", async () => {
+  const api = native({ phase: "code", code: "123456" } as PairingStatus);
+  open(api);
+  fireEvent.change(screen.getByLabelText("Agent 1 name"), {
+    target: { value: "Scout" },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Pair server" }));
+  await screen.findByText("123 456");
+  const cancel = screen.getAllByRole("button", { name: "Cancel" });
+  expect(cancel).toHaveLength(1);
+  fireEvent.click(cancel[0] as HTMLElement);
+  await waitFor(() => expect(api.deny).toHaveBeenCalled());
+});

@@ -128,7 +128,13 @@ export function AddRemoteAgentsDialog({
             </Button>
           )
         ) : (
-          <Button onClick={() => setOpen(false)}>Cancel</Button>
+          <Button
+            onClick={() =>
+              state.phase === "code" ? void pairing.deny() : setOpen(false)
+            }
+          >
+            Cancel
+          </Button>
         )
       }
     >
@@ -212,7 +218,6 @@ export function AddRemoteAgentsDialog({
           <Button variant="prominent" onClick={() => void pairing.confirm()}>
             Codes match
           </Button>
-          <Button onClick={() => void pairing.deny()}>Cancel</Button>
         </div>
       )}
       {state.phase === "transferring" && (
