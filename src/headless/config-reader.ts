@@ -193,6 +193,8 @@ export function readConfig(input: ConfigReaderInput) {
       },
       current?.created_at ?? 0,
     );
+    // The host shows the agent by its new name now.
+    if (!signal.aborted) input.changed();
   };
   // Live: the agent added to or removed from a channel, which may be a team
   // no discovery bound yet, and the owner's listing renaming it.
