@@ -6898,14 +6898,26 @@ export class AgentsService extends Service implements Agents {
     // whole batch at once trips the relay's rate limit.
     for (let at = 0; at < added.length; at += REMOTE_BATCH) {
       let left = added.slice(at, at + REMOTE_BATCH);
+      // A start's rate limit pauses the relay lane, so a write may wait too.
       for (const { pubkey, name, tool } of left)
-        await this.writeListing(binding.origin, binding, {
-          pubkey,
-          name,
-          runtime: tool,
-          selfHosted: true,
-          prior: { content: {}, tags: [[...SELF_HOSTED]] },
-        });
+        for (let attempt = 0; ; attempt++) {
+          try {
+            await this.writeListing(binding.origin, binding, {
+              pubkey,
+              name,
+              runtime: tool,
+              selfHosted: true,
+              prior: { content: {}, tags: [[...SELF_HOSTED]] },
+            });
+            break;
+          } catch (error) {
+            if (!rateLimited(error) || attempt >= REMOTE_RETRIES) throw error;
+            await pause(
+              Math.max(1000 * 2 ** attempt, retryAfter(error) ?? 0),
+              signal,
+            );
+          }
+        }
       // Its config channel is made and joined before this returns, so a
       // failure there comes back for Retry.
       for (let attempt = 0; ; attempt++) {

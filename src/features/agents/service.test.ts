@@ -14,6 +14,7 @@ import { bundledOwner } from "../../plugins/provenance";
 import type { ModelRouteRequest } from "./model-routes";
 import { UnattestedProfile } from "../relay/identity-archives";
 import { ReadError } from "../relay/errors";
+import { ApiPaused } from "../relay/http-admission";
 import { createSidebarPreferencesStore } from "../relay/sidebar-preferences-store";
 import type {
   SidebarAssignmentIntent,
@@ -33201,6 +33202,43 @@ it("adds a batch a few at a time, waiting out the relay's rate limit", async () 
     // The write's stated 1.5 s, not the 1 s first backoff.
     expect(timer).toHaveBeenCalledWith(expect.any(Function), 1500);
     expect(busiest).toBeLessThanOrEqual(3);
+  } finally {
+    coordinators.make = undefined;
+    timer.mockRestore();
+  }
+});
+
+it("waits out a relay pause between two listing writes in a group", async () => {
+  const pubkeys = [sibling, bot];
+  const bound = new Set<string>();
+  coordinators.make = () => ({
+    attach: vi.fn(async (agents: readonly { pubkey: string }[]) => {
+      for (const { pubkey } of agents) bound.add(pubkey);
+    }),
+    binding: (pubkey: string) => (bound.has(pubkey) ? {} : undefined),
+    failure: () => undefined,
+    remove: vi.fn(),
+    exclusive: vi.fn((_: string, work: () => Promise<unknown>) => work()),
+    save: vi.fn(),
+    history: () => [],
+    dispose: vi.fn(),
+  });
+  const timer = vi.spyOn(globalThis, "setTimeout");
+  try {
+    const { service } = await setup();
+    records.publish
+      .mockImplementationOnce(async () => {})
+      .mockRejectedValueOnce(new ApiPaused(1200));
+    await service.addRemoteAgents(
+      pubkeys.map((pubkey, at) => ({
+        pubkey,
+        name: `Agent ${at}`,
+        tool: "buzz.goose/goose",
+      })),
+    );
+    expect(bound).toEqual(new Set(pubkeys));
+    expect(records.publish).toHaveBeenCalledTimes(3);
+    expect(timer).toHaveBeenCalledWith(expect.any(Function), 1200);
   } finally {
     coordinators.make = undefined;
     timer.mockRestore();
