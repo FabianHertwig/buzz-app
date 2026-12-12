@@ -74,18 +74,22 @@ const OPERATOR: Readonly<Record<string, readonly string[]>> = {
 
 /** What `status` reports for a tool: whether its program runs, and whether
  * the credentials it signs in with are set. */
-function signedIn(id: string, from: NodeJS.ProcessEnv) {
+export function signedIn(id: string, from: NodeJS.ProcessEnv) {
   const set = (pattern: RegExp) =>
     Object.keys(from).some((name) => pattern.test(name) && from[name]);
   switch (id) {
     case "goose":
       return (
         (!!from.GOOSE_PROVIDER && credential(from)) ||
+        // goose's own config path (`config/paths.rs`).
         existsSync(
-          join(
-            from.GOOSE_CONFIG_DIR ?? join(homedir(), ".config", "goose"),
-            "config.yaml",
-          ),
+          from.GOOSE_PATH_ROOT
+            ? join(from.GOOSE_PATH_ROOT, "config", "config.yaml")
+            : join(
+                from.XDG_CONFIG_HOME ?? join(homedir(), ".config"),
+                "goose",
+                "config.yaml",
+              ),
         )
       );
     case "codex":

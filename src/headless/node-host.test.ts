@@ -15,6 +15,7 @@ import {
   nodeHost,
   serveMcp,
   spawn,
+  signedIn,
   spawnEnv,
   startTool,
   toolEnv,
@@ -194,4 +195,28 @@ it("test_goose_keeps_the_operators_provider_unless_settings_name_one", () => {
       { OPENAI_API_KEY: "k" },
     ).OPENAI_API_KEY,
   ).toBeUndefined();
+});
+
+it("test_goose_signs_in_with_its_config_or_a_provider_and_credential", async () => {
+  const root = await mkdtemp(join(tmpdir(), "goose-"));
+  const empty = { HOME: root, XDG_CONFIG_HOME: join(root, "xdg") };
+  expect(signedIn("goose", { ...empty, GOOSE_PATH_ROOT: root })).toBe(false);
+  await mkdir(join(root, "config"));
+  await writeFile(
+    join(root, "config", "config.yaml"),
+    "GOOSE_PROVIDER: openai\n",
+  );
+  expect(signedIn("goose", { ...empty, GOOSE_PATH_ROOT: root })).toBe(true);
+  await mkdir(join(root, "xdg", "goose"), { recursive: true });
+  await writeFile(join(root, "xdg", "goose", "config.yaml"), "");
+  expect(signedIn("goose", empty)).toBe(true);
+  const none = { HOME: root, XDG_CONFIG_HOME: join(root, "none") };
+  expect(signedIn("goose", { ...none, GOOSE_PROVIDER: "openai" })).toBe(false);
+  expect(
+    signedIn("goose", {
+      ...none,
+      GOOSE_PROVIDER: "openai",
+      OPENAI_API_KEY: "k",
+    }),
+  ).toBe(true);
 });

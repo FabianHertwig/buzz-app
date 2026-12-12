@@ -148,6 +148,10 @@ export async function run(root: string) {
           tags: [],
         });
         name = String(content.name);
+        // What the service lists, as team rosters, follows it too.
+        agents = agents.map((item) =>
+          item.pubkey === agent.pubkey ? { ...item, name } : item,
+        );
       },
     });
     bindings.set(agent.pubkey, reader.binding);
