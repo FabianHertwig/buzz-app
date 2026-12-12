@@ -203,6 +203,42 @@ export function formatItemTimestamp(
   return withTime ? `${dayLabel} at ${time}` : dayLabel;
 }
 
+/**
+ * When something still to come happens, as it reads after a word such as
+ * "until": a pause's end, a deadline.
+ *
+ * ```
+ * Today     → "3:00 PM"
+ * Tomorrow  → "tomorrow at 9:00 AM"
+ * 2–6 days  → "Friday at 9:00 AM"
+ * this year → "Sat, Jun 20 at 9:00 AM"
+ * later     → "Jun 20, 2027 at 9:00 AM"
+ * ```
+ *
+ * The mirror of `formatItemTimestamp` with its time, so both print a clock
+ * the same way.
+ */
+export function formatUpcomingTimestamp(
+  unixSeconds: number,
+  nowSeconds = Date.now() / 1_000,
+): string {
+  const date = new Date(unixSeconds * 1_000);
+  const now = new Date(nowSeconds * 1_000);
+  const daysAhead = calendarDaysBetween(date, now);
+  const f = dateFormats();
+  const time = f.time.format(date);
+  if (daysAhead === 0) return time;
+  const dayLabel =
+    daysAhead === 1
+      ? "tomorrow"
+      : daysAhead > 1 && daysAhead < WEEKDAY_BAND_DAYS
+        ? f.weekday.format(date)
+        : date.getFullYear() === now.getFullYear()
+          ? f.shortWeekdayMonthDay.format(date)
+          : f.shortMonthDayYear.format(date);
+  return `${dayLabel} at ${time}`;
+}
+
 /** The complete date and time, such as a timestamp's hover text:
  * "Friday, October 2, 2026 at 3:05:09 PM EDT". */
 export function formatFullTimestamp(unixSeconds: number): string {

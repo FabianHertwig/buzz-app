@@ -635,3 +635,47 @@ it("restores a saved sound name this build lacks with alerts on and the default 
     screen.getByRole("switch", { name: "Messages from your agents" }),
   ).toBeChecked();
 });
+
+it("shows a running pause with when it ends, and Resume ends it", async () => {
+  const user = userEvent.setup();
+  const ctx = new Context();
+  contexts.push(ctx);
+  const runtime = new PluginRuntime(ctx, async () => ({ apply() {} }));
+  ctx.effect(() => () => runtime.dispose());
+  const service = new NotificationsService(
+    ctx,
+    provideNavigation(ctx).navigation,
+    {
+      label: "Browser",
+      permission: async () => "granted",
+      requestPermission: async () => "granted",
+      show: async () => {},
+      dispose() {},
+    },
+  );
+  service.selectViewer("a".repeat(64));
+  service.updatePreferences({ enabled: true });
+  render(<NotificationSettings notifications={service} />, {
+    wrapper: ToastProvider,
+  });
+  // Nothing about pausing until one is running.
+  expect(screen.queryByText(/^Paused until /)).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Resume notifications" }),
+  ).not.toBeInTheDocument();
+  // As an agent's setting change does.
+  act(() => {
+    service.pause(Math.floor(Date.now() / 1000) + 3600);
+  });
+  expect(screen.getByText(/^Paused until /)).toBeVisible();
+  // Every other choice stays as it was, and stays editable.
+  expect(screen.getByRole("switch", { name: "Desktop alerts" })).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Sound" })).toBeEnabled();
+  await user.click(
+    screen.getByRole("button", { name: "Resume notifications" }),
+  );
+  expect(service.snapshot().paused).toBe(false);
+  expect(service.snapshot().preferences.pausedUntil).toBeUndefined();
+  expect(screen.queryByText(/^Paused until /)).not.toBeInTheDocument();
+  expect(screen.getByRole("switch", { name: "Desktop alerts" })).toHaveFocus();
+});

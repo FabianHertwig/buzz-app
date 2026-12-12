@@ -4000,6 +4000,9 @@
     justify-content: center;
     width: var(--space-5);
     height: var(--space-5);
+    /* The icon belongs to its title, so it sits closer to it than the row's
+     * gap, which separates the title from the control. */
+    margin-inline-end: calc(var(--space-2) - var(--space-4));
     color: var(--text-subtle);
   }
   .buzz-preference-row-icon > svg {

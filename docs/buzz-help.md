@@ -865,6 +865,13 @@ hides the number while Buzz is offline. When Activity has none, other unread mes
 plugin can replace the badge with its own number, and its description explains
 what the number counts. Buzz still owns badge permission.
 
+Your agent can pause your notifications on this computer until a time you
+give it, such as the end of a meeting, and they come back on their own. Your
+phone and other computers keep alerting. While a pause is running,
+**Settings → Notifications** shows when it ends; choose **Resume** to end it
+early. Your other notification choices stay as they are. If alerts stop
+arriving, check there for a pause first.
+
 Buzz shows the system permission prompt the first time you are in the app with
 a community and the Buzz window is in front. It asks this way only once on a
 Mac. Alerts that arrive while the prompt is up appear if you allow within a

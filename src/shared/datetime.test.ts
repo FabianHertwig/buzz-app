@@ -4,9 +4,11 @@ import {
   calendarDay,
   formatDayGroupLabel,
   formatItemTimestamp,
+  formatUpcomingTimestamp,
   formatFullTimestamp,
   formatCompactTime,
 } from "./datetime";
+import { setClockPreference } from "./clock-preference";
 
 const assert = {
   equal: (actual: unknown, expected: unknown, message?: string) =>
@@ -249,5 +251,40 @@ test("drops memoized calendar days when the time zone changes", async () => {
   } finally {
     if (zone === undefined) delete process.env.TZ;
     else process.env.TZ = zone;
+  }
+});
+
+// ── formatUpcomingTimestamp ─────────────────────────────────────────────────
+
+test("an upcoming time names its day only when it isn't today", () => {
+  assert.equal(formatUpcomingTimestamp(at(2026, 6, 30, 15, 0), NOW), "3:00 PM");
+  assert.equal(
+    formatUpcomingTimestamp(at(2026, 6, 31, 9, 0), NOW),
+    "tomorrow at 9:00 AM",
+  );
+  assert.equal(
+    formatUpcomingTimestamp(at(2026, 7, 3, 9, 0), NOW),
+    "Monday at 9:00 AM",
+  );
+  assert.equal(
+    formatUpcomingTimestamp(at(2026, 8, 20, 9, 0), NOW),
+    "Sun, Sep 20 at 9:00 AM",
+  );
+  assert.equal(
+    formatUpcomingTimestamp(at(2027, 5, 20, 9, 0), NOW),
+    "Jun 20, 2027 at 9:00 AM",
+  );
+});
+
+test("an upcoming time follows the 24-hour clock choice", () => {
+  setClockPreference({ hourCycle: "h23" });
+  try {
+    assert.equal(formatUpcomingTimestamp(at(2026, 6, 30, 15, 0), NOW), "15:00");
+    assert.equal(
+      formatUpcomingTimestamp(at(2026, 6, 31, 9, 5), NOW),
+      "tomorrow at 09:05",
+    );
+  } finally {
+    setClockPreference({ hourCycle: "system" });
   }
 });

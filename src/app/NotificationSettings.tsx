@@ -15,7 +15,10 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { NotificationsService } from "../features/notifications/service";
-import type { NotificationCategory } from "../features/notifications/preferences";
+import {
+  pauseState,
+  type NotificationCategory,
+} from "../features/notifications/preferences";
 import {
   CATEGORY_SOUND_LABELS,
   RECOMMENDED_SOUND_BY_CATEGORY,
@@ -24,6 +27,9 @@ import {
   type NotificationSoundPlayback,
   createNotificationSoundPlayback,
 } from "../features/notifications/sound";
+import { HourglassEmptyIcon } from "../shared/design-system/icons";
+import { useClockFormat } from "../shared/clock-preference";
+import { formatUpcomingTimestamp } from "../shared/datetime";
 import styles from "./NotificationSettings.module.css";
 
 // Reference row order: direct messages, mentions, thread replies.
@@ -164,6 +170,24 @@ export function NotificationSettings({
     )
       desktopAlertsSwitch.current?.focus();
   }, [showPermission]);
+  // The end time follows the clock chosen in Appearance.
+  useClockFormat();
+  // Only while a pause runs; agents and plugins start one, a person ends it.
+  const pause = pauseState(preferences);
+  const pausedUntil =
+    state.paused && pause.kind === "until" ? pause.until : undefined;
+  // Resuming, or the pause ending, removes the row and the button that had
+  // focus with it.
+  const wasPaused = useRef(pausedUntil !== undefined);
+  useLayoutEffect(() => {
+    const ended = wasPaused.current && pausedUntil === undefined;
+    wasPaused.current = pausedUntil !== undefined;
+    if (
+      ended &&
+      (!document.activeElement || document.activeElement === document.body)
+    )
+      desktopAlertsSwitch.current?.focus();
+  }, [pausedUntil]);
   return (
     <section
       className={styles.root}
@@ -171,6 +195,26 @@ export function NotificationSettings({
     >
       <Header id="notification-settings-title" title="Notifications" />
       <div className="grid grid-cols-1 gap-section-gap">
+        {pausedUntil !== undefined && (
+          <section id="setting-pause" aria-label="Paused notifications">
+            <SettingsGroup>
+              <PreferenceRow
+                icon={<HourglassEmptyIcon />}
+                title={`Paused until ${formatUpcomingTimestamp(pausedUntil)}`}
+                trailing={
+                  <Button
+                    type="button"
+                    size="sm"
+                    aria-label="Resume notifications"
+                    onClick={() => notifications.resume()}
+                  >
+                    Resume
+                  </Button>
+                }
+              />
+            </SettingsGroup>
+          </section>
+        )}
         <section aria-labelledby="notification-categories-title">
           <InlineHeader
             id="notification-categories-title"

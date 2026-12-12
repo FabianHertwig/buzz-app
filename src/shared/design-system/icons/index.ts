@@ -623,3 +623,9 @@ export const CircleDottedIcon = defineIcon("tabler", TablerCircleDottedIcon);
 
 import TablerSubtaskIcon from "@tabler/icons-react/dist/esm/icons/IconSubtask.mjs";
 export const SubtaskIcon = defineIcon("tabler", TablerSubtaskIcon);
+
+import TablerHourglassEmptyIcon from "@tabler/icons-react/dist/esm/icons/IconHourglassEmpty.mjs";
+export const HourglassEmptyIcon = defineIcon(
+  "tabler",
+  TablerHourglassEmptyIcon,
+);
