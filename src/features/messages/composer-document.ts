@@ -210,6 +210,7 @@ export const composerSchema = new Schema<
         name: {},
         explicit: { default: null },
         agent: { default: null },
+        automatic: { default: null },
       },
       inclusive: false,
       toDOM: () => ["span", { spellcheck: "false" }, 0],
@@ -586,7 +587,8 @@ function project(doc: EditorNode) {
         previous?.end === start &&
         previous.pubkey === identity.attrs.pubkey &&
         !!previous.explicit === (identity.attrs.explicit === true) &&
-        !!previous.agent === (identity.attrs.agent === true)
+        !!previous.agent === (identity.attrs.agent === true) &&
+        !!previous.automatic === (identity.attrs.automatic === true)
       )
         recipients[recipients.length - 1] = { ...previous, end: text.length };
       else
@@ -595,6 +597,7 @@ function project(doc: EditorNode) {
           name: identity.attrs.name,
           ...(identity.attrs.explicit === true ? { explicit: true } : {}),
           ...(identity.attrs.agent === true ? { agent: true } : {}),
+          ...(identity.attrs.automatic === true ? { automatic: true } : {}),
           start,
           end: text.length,
         });

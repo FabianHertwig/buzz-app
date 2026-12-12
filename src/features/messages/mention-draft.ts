@@ -16,6 +16,8 @@ export type MentionRecipient = Readonly<{
    * reference. A quiet span is kept in the draft's `quiet`, never in its
    * `recipients`. */
   quiet?: true;
+  /** Suggested while a workspace is still confirming its target. */
+  automatic?: true;
 }>;
 export type DraftRecipient = MentionRecipient &
   Readonly<{ start: number; end: number }>;
@@ -76,6 +78,11 @@ export type MentionDraft = {
   pending?: readonly PendingMention[];
   document?: ComposerSnapshot;
 };
+/** Persisted after send acceptance, unlike a deliberately saved empty draft.
+ * `mentionDraft()` drops the marker, so subsequent editor writes own the draft. */
+export function emptySentDraft(): MentionDraft & { afterSend: true } {
+  return { text: "", recipients: [], afterSend: true };
+}
 // A name ends at the next character that is not a letter, mark, digit or
 // underscore. The timeline also ends a signed name at punctuation, quotes and
 // the inline Markdown delimiters *, ~ and `, so typing `’s` or a closing
@@ -175,13 +182,14 @@ export function mentionDraft(value: unknown): MentionDraft {
     ...(doc ? { document: document as ComposerSnapshot } : {}),
     recipients: safe
       .slice(0, 32)
-      .map(({ pubkey, name, start, end, explicit, agent }) => ({
+      .map(({ pubkey, name, start, end, explicit, agent, automatic }) => ({
         pubkey,
         name,
         start,
         end,
         ...(explicit === true ? { explicit } : {}),
         ...(agent === true ? { agent } : {}),
+        ...(automatic === true ? { automatic } : {}),
       })),
     ...(named.length
       ? {
@@ -222,6 +230,7 @@ export function addressingOnly(value: MentionDraft): boolean {
   if (
     value.forward ||
     !value.recipients.length ||
+    value.quiet?.length ||
     value.chatCards?.length ||
     value.gifs?.length
   )

@@ -98,7 +98,7 @@ function leadingAgents(doc: EditorNode, agent: KeepsAgent) {
     const child = block.node.child(index);
     const recipient = agentAt(child, agent);
     if (recipient) {
-      const { pubkey, name, explicit, agent: isAgent } = recipient;
+      const { pubkey, name, explicit, agent: isAgent, automatic } = recipient;
       const token = composerSchema.nodes.token.create({
         source: `@${name}`,
         recipient: {
@@ -106,6 +106,7 @@ function leadingAgents(doc: EditorNode, agent: KeepsAgent) {
           name,
           ...(explicit === true ? { explicit } : {}),
           ...(isAgent === true ? { agent: isAgent } : {}),
+          ...(automatic === true ? { automatic } : {}),
         },
         editAsText: false,
       });

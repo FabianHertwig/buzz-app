@@ -68,6 +68,45 @@ describe("composer document boundary", () => {
     expect(draft.quiet).toEqual([{ ...bea, start: 4, end: 8 }]);
     expect(readComposerDocument(draft, []).eq(quiet)).toBe(true);
     expect(composerMarkdown(draft)).toBe("ask @Bea");
+    // Automatic recipients (both tokens and edited recipient marks), explicit
+    // recipients and quiet references all survive persisted round-trips apart.
+    const ada = {
+      pubkey: "a".repeat(64),
+      name: "Ada",
+      automatic: true as const,
+    };
+    const cam = {
+      pubkey: "c".repeat(64),
+      name: "Cam",
+      explicit: true as const,
+    };
+    const dan = {
+      pubkey: "d".repeat(64),
+      name: "Dan",
+      automatic: true as const,
+    };
+    const mixed = doc(
+      paragraph(
+        schema.nodes.token.create({ source: "@Ada", recipient: ada }),
+        schema.text(" "),
+        schema.nodes.token.create({ source: "@Cam", recipient: cam }),
+        schema.text(" "),
+        schema.text("@Dan", [schema.marks.recipient.create(dan)]),
+        schema.text(" ask "),
+        schema.nodes.token.create({ source: "@Bea", reference: bea }),
+      ),
+    );
+    const mixedDraft = mentionDraft(
+      JSON.parse(JSON.stringify(projectComposerDocument(mixed).draft)),
+    );
+    expect(mixedDraft.recipients).toEqual([
+      { ...ada, start: 0, end: 4 },
+      { ...cam, start: 5, end: 9 },
+      { ...dan, start: 10, end: 14 },
+    ]);
+    expect(mixedDraft.quiet).toEqual([{ ...bea, start: 19, end: 23 }]);
+    expect(readComposerDocument(mixedDraft, []).eq(mixed)).toBe(true);
+    expect(composerMarkdown(mixedDraft)).toBe("@Ada @Cam @Dan ask @Bea");
   });
   it("uses document text as authoritative and rejects malformed snapshots", () => {
     const original = doc(paragraph(bold("saved")));

@@ -5,6 +5,7 @@ import {
   legacyFollowupDraft,
   mentionDraft,
   followupDraft,
+  emptySentDraft,
 } from "./mention-draft";
 import { typedDraft } from "./composer-testing";
 import { composerMarkdown } from "./composer-markdown";
@@ -53,6 +54,7 @@ it("punctuation, quotes and inline Markdown delimiters end a mention as the time
 
 it("legacy prose and malformed persisted metadata never infer recipients", () => {
   expect(mentionDraft("@Honey").recipients).toEqual([]);
+  expect(mentionDraft(emptySentDraft())).toEqual({ text: "", recipients: [] });
   for (const recipient of [
     { ...first, start: -1 },
     { ...first, pubkey: "invalid" },
@@ -176,6 +178,34 @@ it("addressingOnly holds for selected tags with no prose or chat card", () => {
     ),
   ).toBe(false);
   expect(addressingOnly({ ...tags, chatCards: ["card"] })).toBe(false);
+  const quiet = mentionDraft({
+    text: "@Honey ",
+    recipients: [],
+    quiet: [{ ...first, quiet: true }],
+  });
+  expect(addressingOnly(quiet)).toBe(false);
+  expect(legacyFollowupDraft(quiet)).toBe(false);
+  expect(hasDraftContent(quiet)).toBe(true);
+});
+
+it("keeps quiet references separate from automatic and explicit recipients on restore", () => {
+  const third = { pubkey: "c".repeat(64), name: "Cam", start: 14, end: 18 };
+  const restored = mentionDraft({
+    text: "@Honey @Honey @Cam note",
+    recipients: [
+      { ...first, automatic: true },
+      { ...second, explicit: true },
+      { ...third, quiet: true },
+    ],
+    quiet: [{ ...third, quiet: true, automatic: true }],
+  });
+  expect(restored.recipients).toEqual([
+    { ...first, automatic: true },
+    { ...second, explicit: true },
+  ]);
+  expect(restored.quiet).toEqual([{ ...third, quiet: true }]);
+  expect(addressingOnly(restored)).toBe(false);
+  expect(legacyFollowupDraft(restored)).toBe(false);
 });
 it("sends chips of different keys sharing a name as `@Name (<hex>)`, others bare", () => {
   const other = { pubkey: "C".repeat(64), name: "Other", start: 14, end: 20 };
