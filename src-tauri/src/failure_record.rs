@@ -7,7 +7,7 @@
 //! Recording is an in-memory push. One thread writes the whole ring to
 //! `relay-failures.jsonl` in the bundle's data directory every few seconds
 //! when it changed, and also notes work in flight for too long, so a request
-//! that never returns is recorded too.
+//! that never returns is recorded too. A page end and an exit write at once.
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
@@ -730,11 +730,17 @@ struct State {
 }
 
 #[derive(Default)]
-pub(crate) struct Log(Mutex<State>);
+pub(crate) struct Log {
+    state: Mutex<State>,
+    /// Set when the writer starts.
+    file: OnceLock<PathBuf>,
+    /// The writer thread and a write on exit share one temporary file.
+    writing: Mutex<()>,
+}
 
 impl Log {
     fn state(&self) -> MutexGuard<'_, State> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -794,6 +800,11 @@ impl Log {
             active: Some(active),
             ..Entry::new(Kind::Page, outcome)
         });
+        // Buzz can quit or be stopped soon after a page end, before the
+        // writer's next pass.
+        if outcome == Outcome::Terminated {
+            self.save();
+        }
     }
     /// Records the oldest work in flight once it is stalled.
     fn check(&self, now: Instant) {
@@ -855,7 +866,17 @@ impl Log {
             .chain(recent)
             .collect();
     }
+    /// Writes the changes to the started writer's file, if it started.
+    fn save(&self) {
+        if let Some(file) = self.file.get() {
+            self.flush(file);
+        }
+    }
     fn flush(&self, file: &FilePath) {
+        let _writing = self
+            .writing
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(lines) = self.changes() else { return };
         if write(file, &lines).is_err() {
             self.state().dirty = true;
@@ -938,6 +959,11 @@ pub(crate) fn page(outcome: Outcome) {
     log().page(outcome);
 }
 
+/// Writes what the writer has not written yet, so an exit keeps it.
+pub(crate) fn save() {
+    log().save();
+}
+
 /// Loads the saved record from `directory` and starts the writer. Before this
 /// runs, entries are kept in memory only.
 pub(crate) fn start(directory: PathBuf) {
@@ -945,9 +971,9 @@ pub(crate) fn start(directory: PathBuf) {
     if STARTED.set(()).is_err() {
         return;
     }
-    let file = directory.join(FILE_NAME);
     let log = log();
-    log.load(&file);
+    let file = log.file.get_or_init(|| directory.join(FILE_NAME));
+    log.load(file);
     log.record(Entry::new(Kind::App, Outcome::Started));
     let spawned = std::thread::Builder::new()
         .name("relay-failures".into())
@@ -955,7 +981,7 @@ pub(crate) fn start(directory: PathBuf) {
             // A thread of its own keeps writing while the async runtime is stuck.
             std::thread::sleep(FLUSH_EVERY);
             log.check(Instant::now());
-            log.flush(&file);
+            log.save();
         });
     if spawned.is_err() {
         eprintln!("Relay failure record unavailable");
@@ -1115,6 +1141,21 @@ mod tests {
                 (Kind::Page, Outcome::Started, Some(1), None),
             ]
         );
+    }
+
+    #[test]
+    fn a_page_end_is_on_disk_before_the_writer_runs() {
+        // The only test of the app-wide writer, which runs until the tests
+        // end, so its directory is kept.
+        let directory = tempfile::tempdir().unwrap().keep();
+        start(directory.clone());
+        page(Outcome::Terminated);
+        let text = std::fs::read_to_string(directory.join(FILE_NAME))
+            .expect("a page end is written before the writer runs");
+        assert!(text
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Entry>(line).ok())
+            .any(|entry| entry.kind == Kind::Page && entry.outcome == Outcome::Terminated));
     }
 
     #[test]

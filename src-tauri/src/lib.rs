@@ -1527,6 +1527,7 @@ pub fn run() {
                 // The window-state plugin has just saved; record the scale it measured at.
                 window_state::save_scale(app);
                 shut_down(app);
+                failure_record::save();
                 #[cfg(target_os = "macos")]
                 relaunch::on_exit(app);
                 // AppKit exits through libc exit(), whose C++ static destructors can
