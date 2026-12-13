@@ -599,8 +599,39 @@ async fn clear_and_reset_discard_requests_sent_while_draining() {
         let _ = sent.reply.send(json("{}"));
         // Sent after Clear or Reset began, answered after it finished.
         let error = second.await.unwrap().unwrap_err();
-        assert!(error.ends_with("outcome unknown"), "{slot:?}: {error}");
+        assert!(
+            error.contains("discarded") && error.ends_with("outcome unknown"),
+            "{slot:?}: {error}"
+        );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_clear_from_a_reloaded_page_leaves_the_new_pages_requests_alone() {
+    let mut server = server().await;
+    let f = plugin(&server.origin);
+    let (first, _waiter) = f.secrets.admit_request(&f.identity, PLUGIN).unwrap();
+    // The empty `raw` slot: this Clear has nothing to remove.
+    let clear = f.secrets.clear(
+        f.manager.clone(),
+        &f.identity,
+        PLUGIN.into(),
+        f.revision.clone(),
+        "raw".into(),
+    );
+    tokio::pin!(clear);
+    tokio::select! {
+        () = first.retired() => {}
+        result = &mut clear => panic!("didn't wait for the first request: {result:?}"),
+    }
+    f.secrets.page_load();
+    let url = format!("{}/v1/items", server.origin);
+    let newer = start(&f, "main", input(url, "GET", "api"), None);
+    let sent = server.next().await;
+    drop(first);
+    assert_eq!(clear.await.unwrap_err(), "Buzz reloaded; try again");
+    sent.reply.send(json("{}")).unwrap();
+    assert_eq!(newer.await.unwrap().unwrap().status, 200);
 }
 
 #[tokio::test(flavor = "multi_thread")]

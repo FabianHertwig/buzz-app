@@ -1039,6 +1039,12 @@ impl HostSecrets {
         let (owner, identity) = (self.clone(), identity.clone());
         self.run(move || {
             let target = manager.credential_target(&id, &revision, &slot, &viewer)?;
+            // The state lock orders this against a new main document and a
+            // request admitted while this Clear waited.
+            let ending = || {
+                manager.credential_current(&target, &viewer)?;
+                owner.ending(page, &viewer, &identity, &Retire::Plugin(&id))
+            };
             let mut changed = None;
             let mut begun = false;
             let cleared = vault
@@ -1048,31 +1054,17 @@ impl HostSecrets {
                     &target.id,
                     &target.slot.id,
                     &mut |publish| {
-                        if let Err(error) = manager.credential_current(&target, &viewer) {
-                            changed = Some(error.into());
-                            return Err(secret_vault::Error::Closed);
-                        }
-                        // The state lock orders this against a new main document
-                        // and a request admitted while this Clear waited.
-                        let state = match owner.current_locked(page, &viewer, &identity) {
-                            Ok(state) => state,
-                            Err(error) => {
-                                changed = Some(error);
-                                return Err(secret_vault::Error::Closed);
-                            }
-                        };
-                        state.end_requests(&Retire::Plugin(&id));
+                        let _state = ending().map_err(|error| {
+                            changed = Some(error);
+                            secret_vault::Error::Closed
+                        })?;
                         begun = true;
                         publish()
                     },
                 )
                 .map_err(|error| changed.unwrap_or_else(|| error.to_string()));
             // A slot with nothing to remove never reaches the gate.
-            if cleared.is_ok() && !begun {
-                if let Ok(state) = owner.0.state() {
-                    state.end_requests(&Retire::Plugin(&id));
-                }
-            }
+            let cleared = cleared.and_then(|()| if begun { Ok(()) } else { ending().map(drop) });
             #[cfg(test)]
             if cleared.is_ok() {
                 owner.after_commit();
@@ -1110,13 +1102,13 @@ impl HostSecrets {
             // Checked right before the item is deleted; nothing is held
             // across the deletion itself.
             let reset = vault.reset_checked(&viewer, &mut || {
-                match owner.current_locked(page, &viewer, &identity) {
-                    Ok(state) => state.end_requests(&Retire::All),
-                    Err(error) => {
+                owner
+                    .ending(page, &viewer, &identity, &Retire::All)
+                    .map(drop)
+                    .map_err(|error| {
                         refused = Some(error);
-                        return Err(secret_vault::Error::Closed);
-                    }
-                }
+                        secret_vault::Error::Closed
+                    })?;
                 begun = true;
                 Ok(())
             });
@@ -1210,6 +1202,19 @@ impl HostSecrets {
             return Err(RELOADED.into());
         }
         self.owns_viewer(viewer, identity)?;
+        Ok(state)
+    }
+    /// [`Self::current_locked`], retiring `what`'s requests under the lock,
+    /// including any admitted since an earlier retirement.
+    fn ending(
+        &self,
+        page: u64,
+        viewer: &str,
+        identity: &IdentityHost,
+        what: &Retire<'_>,
+    ) -> Result<MutexGuard<'_, State>, String> {
+        let state = self.current_locked(page, viewer, identity)?;
+        state.end_requests(what);
         Ok(state)
     }
     fn current_for(&self, page: u64, viewer: &str, identity: &IdentityHost) -> Result<(), String> {

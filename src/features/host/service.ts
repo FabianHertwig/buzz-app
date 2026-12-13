@@ -1653,12 +1653,24 @@ function decodeByteFrame(frame: unknown, maxBytes: number): HostByteResponse {
   };
 }
 
-/** Copy the request's fields as plain data, the slot's absence included,
+/** Copy the request's fields as primitives, the slot's absence included,
  * before waiting for POST authority, so no getter or `toJSON` can change
  * what is sent after it was checked. */
 function snapshotRequest(ctx: Context, input: HostRequest): HostRequest {
   const { url, method, headers, body, timeoutMs, secretSlot } = input;
   if (secretSlot !== undefined) declaredCredential(ctx, secretSlot);
+  const optional = (value: unknown, type: string) =>
+    value === undefined || typeof value === type;
+  if (
+    typeof url !== "string" ||
+    !optional(method, "string") ||
+    !optional(body, "string") ||
+    !optional(timeoutMs, "number") ||
+    !optional(headers, "object") ||
+    headers === null ||
+    Array.isArray(headers)
+  )
+    throw new Error("Invalid host request");
   const fields = headers && Object.entries(headers);
   if (fields?.some(([, value]) => typeof value !== "string"))
     throw new Error("Request header values must be strings");

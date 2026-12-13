@@ -241,6 +241,10 @@ it("routes HTTPS requests with plugin identity and rejects browser requests", as
       }) as never,
     }),
   ).rejects.toThrow(/header/i);
+  // A mutable URL would serialize only at dispatch.
+  await expect(
+    plugin.host.request({ ...request, url: new URL(request.url) as never }),
+  ).rejects.toThrow("Invalid host request");
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.request(request)).rejects.toThrow(/desktop plugin/);
 });
