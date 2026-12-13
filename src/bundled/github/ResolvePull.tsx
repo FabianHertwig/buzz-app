@@ -142,7 +142,7 @@ function SessionResolve({
       if (heldNow.current)
         throw new Error("Send after the page confirms where replies go.");
       const content = `[Resolve ${action}](${url})`;
-      if (rootId && fresh.channelType !== "solo")
+      if (rootId)
         session.messages.reply(channelId, rootId, content, [recipient]);
       else session.messages.send(channelId, content, [recipient]);
       setSent(true);
