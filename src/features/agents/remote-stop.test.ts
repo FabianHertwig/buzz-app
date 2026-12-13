@@ -129,6 +129,25 @@ it("stops a Solo chat's turn for a thread stop in it", async () => {
   );
 });
 
+it("stops a Solo chat's top-level and threaded turns together, never ambiguously", async () => {
+  for (const request of [channel, thread(root)]) {
+    const { activity, begin } = turns();
+    const top = begin("1".repeat(64), "1".repeat(64), {
+      topLevel: true,
+      sourceRootId: null,
+      soloChat: true,
+    });
+    const threaded = begin("2".repeat(64), other, { soloChat: true });
+    const native = host(activity, request);
+    await remoteStop(frame, scope, native);
+    expect(top).toHaveBeenCalledTimes(1);
+    expect(threaded).toHaveBeenCalledTimes(1);
+    expect(native.answer).toHaveBeenCalledWith(
+      expect.objectContaining({ type: request.type, status: "sent" }),
+    );
+  }
+});
+
 it("leaves a rootless wake in a channel running when a thread there is stopped", async () => {
   const { activity, begin } = turns();
   const wake = begin("1".repeat(64), "1".repeat(64), {

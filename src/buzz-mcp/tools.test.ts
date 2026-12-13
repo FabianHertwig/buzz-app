@@ -7083,6 +7083,15 @@ it("hands off to the agent in another of its conversations it can see", async ()
     ).rejects.toThrow(
       context.channel === "solo" ? "That is this conversation." : "is not in",
     );
+  // A Solo chat's thread turn is in the chat's one conversation too: its top
+  // level and its other threads are this conversation.
+  for (const args of [{}, { thread: inSolo.id }])
+    await expect(
+      wake(
+        { channel: "solo", root: "6".repeat(64) },
+        { channel: "solo", ...args },
+      ),
+    ).rejects.toThrow("That is this conversation.");
   await expect(
     wake({ channel: "chan" }, { channel: "chan", thread: nested }),
   ).rejects.toThrow("That is this conversation.");

@@ -14,6 +14,7 @@ import type { Memories } from "../../buzz-mcp/client";
 import { watchPrompt } from "../../features/agent-harness/attention-prompt";
 import { coreMemorySection } from "../../features/agent-harness/core-memory";
 import { relayedSource } from "../../features/agent-harness/turn-records";
+import { placeOf } from "../../features/agent-harness/plugin-wake";
 import { MESH_AGENT_PRESETS } from "./meshAgentPresets";
 
 export type MeshMode = "chat" | "agent";
@@ -263,16 +264,22 @@ export class MeshAgentRuntime {
     if (event.pubkey === agent.pubkey || event.pubkey !== agent.owner)
       return Promise.resolve();
     const dm = this.deps.dm?.(agent.key, channelId) ?? false;
-    // A Me chat routes like a DM: one channel conversation, top-level posts.
-    // Frozen at admission so key, history, tool context and posts agree.
+    // A DM is one conversation at its top level. A Solo chat is one
+    // conversation too, but answers where the host places the turn: its top
+    // level, or the thread the message is in. Frozen at admission so key,
+    // history, tool context and posts agree.
     const key = `${agent.key}\n${channelId}`;
     const flat = (this.admissions.get(key) ?? Promise.resolve())
       .catch(() => {})
-      .then(
-        async () =>
-          dm ||
-          ((await this.deps.meChat?.(agent, channelId, delivery.signal)) ??
-            false),
+      .then(async () =>
+        dm
+          ? ({ dm: true, solo: false } as const)
+          : {
+              dm: false,
+              solo:
+                (await this.deps.meChat?.(agent, channelId, delivery.signal)) ??
+                false,
+            },
       );
     this.admissions.set(key, flat);
     void flat
@@ -284,7 +291,7 @@ export class MeshAgentRuntime {
       const conversation = conversationKey(
         channelId,
         event,
-        flat,
+        flat.dm || flat.solo,
         config.scope,
       );
       return this.enqueue(
@@ -305,14 +312,14 @@ export class MeshAgentRuntime {
     event: EventData,
     channelId: string,
     config: MeshAgentConfig,
-    dm: boolean,
+    flat: Readonly<{ dm: boolean; solo: boolean }>,
     conversation: string,
   ) {
     const previous = this.lanes.get(lane) ?? Promise.resolve();
     const next = previous
       .catch(() => {})
       .then(() =>
-        this.turn(delivery, event, channelId, config, dm, conversation),
+        this.turn(delivery, event, channelId, config, flat, conversation),
       );
     this.lanes.set(lane, next);
     void next.then(
@@ -337,19 +344,37 @@ export class MeshAgentRuntime {
     event: EventData,
     channelId: string,
     config: MeshAgentConfig,
-    dm: boolean,
+    { dm, solo }: Readonly<{ dm: boolean; solo: boolean }>,
     conversation: string,
   ) {
     const { agent, signal } = delivery;
     const root = threadReference(event)?.rootId ?? event.id;
+    // A Solo chat's turn lives where the shared placement rule puts it; a
+    // watched message, which that rule doesn't place, by the same rule.
+    const { trigger } = delivery;
+    const place = !solo
+      ? undefined
+      : (delivery.place ??
+        (trigger.type === "mention"
+          ? placeOf(trigger, channelId, true)
+          : undefined));
+    const soloRoot = !solo
+      ? undefined
+      : place
+        ? "root" in place
+          ? place.root
+          : undefined
+        : threadReference(event)?.rootId;
     const tags = [
       ["h", channelId],
-      ...(dm
+      ...(dm || (solo && !soloRoot)
         ? []
-        : [
-            ...(root === event.id ? [] : [["e", root, "", "root"]]),
-            ["e", event.id, "", "reply"],
-          ]),
+        : soloRoot
+          ? [["e", soloRoot, "", "reply"]]
+          : [
+              ...(root === event.id ? [] : [["e", root, "", "root"]]),
+              ["e", event.id, "", "reply"],
+            ]),
       ["p", event.pubkey],
     ];
     let content: string;
@@ -368,7 +393,7 @@ export class MeshAgentRuntime {
       if (!origin) throw new Error("No community is connected");
       const inference = await untilAborted(this.deps.prepare(origin), signal);
       lease = inference.lease;
-      const wholeChannel = dm || config.scope === "channel";
+      const wholeChannel = dm || solo || config.scope === "channel";
       const read = () =>
         conversationMessages(delivery, event, channelId, wholeChannel).catch(
           () => [] as EventData[],
@@ -407,7 +432,11 @@ export class MeshAgentRuntime {
           delivery,
           inference,
           cwd,
-          context: { channel: channelId, ...(dm ? {} : { root }) },
+          context: solo
+            ? soloRoot
+              ? { channel: channelId, root: soloRoot }
+              : { channel: channelId, topLevel: true }
+            : { channel: channelId, ...(dm ? {} : { root }) },
           sessionKey: `${agent.key}\n${config.mode}\n${conversation}`,
           system: instructions(config, memory),
           prompt: agentPrompt(event, earlier, delivery.trigger, agent.owner),

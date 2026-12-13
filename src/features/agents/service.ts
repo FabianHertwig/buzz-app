@@ -293,7 +293,8 @@ import {
   type Unfinished,
 } from "./store";
 import { isHuddleRoom } from "../huddle/lifecycle";
-import { flatChannel, soloChat } from "./solo-chat";
+import { flatChannel, knownSoloChat, soloChat } from "./solo-chat";
+import { conversationScope } from "../agent-harness/session-scope";
 import {
   addWritten,
   agentSender,
@@ -5718,7 +5719,13 @@ export class AgentsService extends Service implements Agents {
       throw new Error(
         "A community session uses the agent workspace, not a conversation folder",
       );
-    const channel = session === "channel";
+    // As the harness keys it: a Solo chat's threads share its session.
+    const channel =
+      !!session &&
+      conversationScope(
+        session,
+        knownSoloChat(() => this.relay(key), agent.owner, place.channelId),
+      ) === "channel";
     return {
       scope,
       agent,

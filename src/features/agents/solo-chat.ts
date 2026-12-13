@@ -1,5 +1,24 @@
 import type { RelayData } from "../relay/service";
 
+/** Whether `channelId` is a Solo chat as far as the owner's community is
+ * loaded now: false while it isn't. For lookups that must agree with a
+ * turn's frozen answer once the channel is known, never to route a turn. */
+export function knownSoloChat(
+  relay: () => RelayData | undefined,
+  owner: string,
+  channelId: string,
+) {
+  const snapshot = relay()?.snapshot();
+  if (snapshot?.status !== "ready" || snapshot.viewer !== owner) return false;
+  const { channels } = snapshot.session;
+  return (
+    (
+      channels.get?.(channelId) ??
+      channels.list().channels.find(({ id }) => id === channelId)
+    )?.channelType === "solo"
+  );
+}
+
 /** Whether a native agent's mention continues a Solo chat: one
  * channel-scoped conversation that posts at channel top level. The channel's
  * Solo label decides, as it does for every member and remote agent. A channel

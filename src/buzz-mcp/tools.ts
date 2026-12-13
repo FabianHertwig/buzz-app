@@ -302,7 +302,7 @@ export const TOOLS: readonly Tool[] = [
   ),
   tool(
     "self_handoff",
-    "Queue work for yourself in another conversation. Use this instead of sending yourself a mention. The receipt confirms queue admission, not execution or completion. thread: any of its messages, outside a Solo chat.",
+    "Queue work for yourself in another conversation. Use this instead of sending yourself a mention. The receipt confirms queue admission, not execution or completion. thread: any of its messages; required outside a Solo chat. A Solo chat is one conversation, its threads included: without thread the work goes to its top level, with one to that thread.",
     { channel: str, thread: str, text: str },
     ["channel", "text"],
   ),
@@ -756,8 +756,12 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     // says this channel's threads have sessions of their own.
     const rootless = same && !context.root && !context.wholeChannel;
     const apart = rootless ? client.threadsApart?.(channel) : undefined;
+    // A Solo chat is one conversation, its threads included.
     const whole =
-      !routed && (context.wholeChannel || (!context.root && apart !== true));
+      !routed &&
+      (context.wholeChannel ||
+        (same && soloChannelMetadata(metadata as RelayEvent)) ||
+        (!context.root && apart !== true));
     if (same && (whole || root === context.root))
       throw new Error(
         rootless && client.threadsApart && apart === undefined

@@ -624,11 +624,11 @@ describe("Mesh agent runtime", () => {
     },
   );
 
-  it("routes an owner's Me chat like a DM, deciding once per delivery", async () => {
+  it("answers a Solo chat's top-level message at its top level, deciding once per delivery", async () => {
     const meChat = vi.fn(async () => true);
     const { runtime, delivery, inline, publish } = setup({ meChat });
     inline.run.mockImplementation(async ({ context }) => {
-      expect(context).toEqual({ channel: "chan" });
+      expect(context).toEqual({ channel: "chan", topLevel: true });
       return { text: "done" };
     });
     await runtime.run(delivery());
@@ -665,13 +665,54 @@ describe("Mesh agent runtime", () => {
     release();
     await first;
     expect(meChat).toHaveBeenCalledTimes(1);
-    expect(inline.run.mock.calls[0]?.[0].context).toEqual({ channel: "chan" });
+    expect(inline.run.mock.calls[0]?.[0].context).toEqual({
+      channel: "chan",
+      topLevel: true,
+    });
     expect(publish).toHaveBeenLastCalledWith(
       {
         kind: 9,
         content: "done",
         tags: [
           ["h", "chan"],
+          ["p", OWNER],
+        ],
+      },
+      expect.any(Function),
+    );
+  });
+
+  it("answers a Solo chat's thread in that thread, in the chat's one session", async () => {
+    const root = "9".repeat(64);
+    const { runtime, delivery, inline, publish, query } = setup(
+      { meChat: async () => true },
+      OWNER,
+      { prompt: "", mode: "agent", scope: "thread", workspace: "/work" },
+    );
+    await runtime.run(
+      delivery({
+        tags: [
+          ["h", "chan"],
+          ["e", root, "", "root"],
+          ["e", "8".repeat(64), "", "reply"],
+        ],
+      }),
+    );
+    const turn = inline.run.mock.calls[0]?.[0];
+    expect(turn?.context).toEqual({ channel: "chan", root });
+    // A thread-scoped agent keeps the chat's session in a Solo chat.
+    expect(turn?.sessionKey).toBe(`${AGENT}\nagent\nchan`);
+    // History is the whole chat, not just the thread.
+    expect(query.mock.calls[0]?.[0]).toEqual([
+      expect.not.objectContaining({ "#e": expect.anything() }),
+    ]);
+    expect(publish).toHaveBeenLastCalledWith(
+      {
+        kind: 9,
+        content: "hi from mesh",
+        tags: [
+          ["h", "chan"],
+          ["e", root, "", "reply"],
           ["p", OWNER],
         ],
       },

@@ -1802,6 +1802,38 @@ describe("a conversation folder", () => {
     );
   });
 
+  it("is found for a Solo chat's thread under the chat's own folder for a thread-scoped agent", async () => {
+    const f = await ready({
+      conversationFolders: true,
+      sessionControls: {
+        state: () => "idle",
+        run: async () => {},
+        scope: () => "thread",
+      } as never,
+    });
+    const { agents } = f.plugin;
+    await expect(
+      agents.assignConversationFolder(
+        f.agent.key,
+        { channelId: channel },
+        "~/work",
+      ),
+    ).resolves.toBe("/home/me/work");
+    // Outside a Solo chat a thread is its own conversation.
+    expect(agents.conversationFolder(f.agent.key, thread)).toBeUndefined();
+    const list = f.session.channels.list();
+    vi.spyOn(f.session.channels, "list").mockReturnValue({
+      ...list,
+      channels: list.channels.map((row) =>
+        row.id === channel ? { ...row, channelType: "solo" } : row,
+      ),
+    });
+    // In one, its threads share the chat's session, and so its folder.
+    expect(agents.conversationFolder(f.agent.key, thread)).toBe(
+      "/home/me/work",
+    );
+  });
+
   it("allows a conversation folder when only a community session exists", async () => {
     const list = vi.fn((): readonly AgentSession[] => [
       { channelId: channel, community: true } as AgentSession,
