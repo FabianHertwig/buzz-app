@@ -38,7 +38,6 @@ import { createMemoryHistory } from "../navigation/history";
 import type { ThreadSnapshot, ThreadView } from "../relay/threads";
 import type {
   ChannelList,
-  Profile,
   ChannelMessage,
   ChannelSummary,
 } from "../relay/contracts";
@@ -90,7 +89,7 @@ vi.mock("./MessageComposer", () => ({
     scope,
     onSend,
     ownSoloConversation,
-    requireMention,
+    soloThread,
     disabled,
     placeholder,
     focusRequest,
@@ -105,7 +104,7 @@ vi.mock("./MessageComposer", () => ({
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
-      data-require-mention={requireMention}
+      data-solo-thread={!!soloThread}
       data-disabled={disabled}
       data-placeholder={placeholder}
       data-focus-request={focusRequest}
@@ -2466,50 +2465,16 @@ it("passes readiness through to thread composition, in a Solo thread too", () =>
   expect(composer).toHaveAttribute("data-disabled", "true");
   view.rerender(<ThreadPanel {...h.props} disabled={false} />);
   expect(composer).toHaveAttribute("data-disabled", "false");
-  expect(composer).toHaveAttribute("data-require-mention", "false");
-  // A Solo thread takes replies as a channel thread does. Alone with agents
-  // a reply must address one, as the chat's own composer requires.
-  const person = "d".repeat(64);
-  const profiles = new Map<string, Profile>();
-  const chat = {
-    id: "channel",
-    name: "Chat",
-    channelType: "solo" as const,
-    members: [viewer],
-  };
-  let list: ChannelList = { status: "ready", channels: [chat] };
-  const listeners = new Set<() => void>();
-  Object.assign(h.session, {
-    channels: {
-      list: () => list,
-      subscribeList: (listener: () => void) => {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-    },
-    profiles: {
-      ensure: h.ensure,
-      snapshot: () => profiles,
-      subscribe: () => () => {},
-    },
-  });
+  expect(composer).toHaveAttribute("data-solo-thread", "false");
+  // A Solo thread takes replies as a channel thread does, and its composer
+  // keeps the chat's recipient rule.
   view.rerender(<ThreadPanel {...h.props} soloConversation />);
   const solo = screen.getByRole("region", { name: "Composer" });
   expect(solo).toHaveAttribute("data-disabled", "false");
-  expect(solo).toHaveAttribute("data-require-mention", "true");
+  expect(solo).toHaveAttribute("data-solo-thread", "true");
   expect(
     screen.getByRole("region", { name: "Thread messages" }),
   ).toBeInTheDocument();
-  // Once a person shares the chat, they can talk untagged.
-  profiles.set(person, { name: "Casey" });
-  act(() => {
-    list = {
-      status: "ready",
-      channels: [{ ...chat, members: [viewer, person] }],
-    };
-    for (const listener of listeners) listener();
-  });
-  expect(solo).toHaveAttribute("data-require-mention", "false");
 });
 
 it.each([
