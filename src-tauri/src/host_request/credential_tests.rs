@@ -292,7 +292,7 @@ async fn sends_the_credential_natively_and_returns_its_echoes_replaced() {
     );
     assert_eq!(
         other.await.unwrap().unwrap_err(),
-        "Host call payload conflict; outcome unknown"
+        "Host call already consumed; outcome unknown"
     );
     // Losing the credential can't turn an issued POST into a safe retry.
     f.vault.clear(&f.viewer, &f.profile, PLUGIN, "raw").unwrap();
@@ -558,6 +558,52 @@ async fn retirement_after_the_handoff_stops_receiving() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn clear_and_reset_discard_requests_sent_while_draining() {
+    let mut server = server().await;
+    // Clear of the saved slot, Clear of the empty `raw` slot, then Reset.
+    for slot in [Some("api"), Some("raw"), None] {
+        let f = plugin(&server.origin);
+        // Hold the first request until the second has reached the server.
+        let (first, _waiter) = f.secrets.admit_request(&f.identity, PLUGIN).unwrap();
+        let revoke = async {
+            match slot {
+                Some(slot) => {
+                    f.secrets
+                        .clear(
+                            f.manager.clone(),
+                            &f.identity,
+                            PLUGIN.into(),
+                            f.revision.clone(),
+                            slot.into(),
+                        )
+                        .await
+                }
+                None => f.secrets.reset(&f.identity, &f.viewer).await,
+            }
+        };
+        tokio::pin!(revoke);
+        tokio::select! {
+            () = first.retired() => {}
+            result = &mut revoke => panic!("didn't wait for the first request: {result:?}"),
+        }
+        let calls = Arc::new(HostCalls::default());
+        let second = start(
+            &f,
+            "main",
+            input(format!("{}/v1/items", server.origin), "POST", "api"),
+            Some(once(&calls, &f, &envelope(&calls))),
+        );
+        let sent = server.next().await;
+        drop(first);
+        revoke.await.unwrap();
+        let _ = sent.reply.send(json("{}"));
+        // Sent after Clear or Reset began, answered after it finished.
+        let error = second.await.unwrap().unwrap_err();
+        assert!(error.ends_with("outcome unknown"), "{slot:?}: {error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_request_handed_off_lets_its_credential_change_and_answers_with_what_it_sent() {
     let mut server = server().await;
     let f = plugin(&server.origin);
@@ -630,7 +676,7 @@ async fn a_caller_that_stops_waiting_leaves_the_work_owned_until_it_ends() {
     quick.timeout_ms = Some(50);
     assert_eq!(
         send(&f, quick).await.unwrap_err(),
-        crate::host_secrets::LATE_REQUEST
+        "Host request timed out; nothing was sent"
     );
     assert_eq!((f.running(), f.requests()), (1, 1));
     // A caller dropped during the key read.

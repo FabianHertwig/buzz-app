@@ -233,6 +233,14 @@ it("routes HTTPS requests with plugin identity and rejects browser requests", as
     revision: "abc",
     request,
   });
+  await expect(
+    plugin.host.request({
+      ...request,
+      headers: Object.assign({}, request.headers, {
+        toJSON: () => ({ Accept: "text/plain" }),
+      }) as never,
+    }),
+  ).rejects.toThrow(/header/i);
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.request(request)).rejects.toThrow(/desktop plugin/);
 });
@@ -1330,7 +1338,11 @@ it("final eligibility checks once after deferred context before one exact POST",
   const isEligible = vi.fn(() => true);
   try {
     const options = { callId, isEligible };
-    const input = { ...onceInput, headers: { Accept: "application/json" } };
+    const input = {
+      ...onceInput,
+      headers: { Accept: "application/json" },
+      toJSON: () => ({ ...onceInput, secretSlot: "api" }),
+    };
     const request = host.requestOnce?.(input, options);
     // While context is pending a caller can reuse its plain POST object.
     Object.assign(input, { secretSlot: "api", body: "changed" });
@@ -1340,7 +1352,8 @@ it("final eligibility checks once after deferred context before one exact POST",
     held.resolve(onceContext);
     await expect(request).resolves.toEqual(onceReply);
     expect(isEligible).toHaveBeenCalledExactlyOnceWith();
-    expect(protectedInvokes()).toEqual([
+    // Tauri serializes the request only at dispatch.
+    expect(JSON.parse(JSON.stringify(protectedInvokes()))).toEqual([
       [
         "plugin_host_request",
         {

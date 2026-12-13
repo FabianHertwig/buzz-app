@@ -71,13 +71,12 @@ const UNREADABLE: &str = "The saved credential can't be read; reset saved plugin
 const RESET_UNFINISHED: &str =
     "Reset may not have finished; check the status of saved plugin credentials";
 const VALUE: &str = "A credential must be 1–512 visible ASCII characters, with no spaces";
-const UNUSABLE: &str = "This plugin can't use that credential now; nothing was sent";
-const MISSING: &str = "No credential is saved for this request; nothing was sent";
-const UNREADABLE_REQUEST: &str =
-    "The saved credential can't be read; check its status in Settings. Nothing was sent";
+const UNUSABLE: &str = "This plugin can't use that credential now";
+const MISSING: &str = "No credential is saved for this request";
+const UNREADABLE_REQUEST: &str = "The saved credential can't be read; check its status in Settings";
 pub(crate) const RETIRED: &str = "Plugins or Buzz changed while the request ran";
 /// Timed out before it was handed to the network.
-pub(crate) const LATE_REQUEST: &str = "Host request timed out; nothing was sent";
+pub(crate) const LATE_REQUEST: &str = "Host request timed out";
 const RAW: &str = "Credential entry sends its value as raw bytes";
 /// Custody's own state broke. Nothing more runs in this process, and work
 /// already running may have finished.
@@ -322,6 +321,18 @@ struct State {
     requests: Vec<Arc<Ticket>>,
 }
 
+impl State {
+    /// Retire `what`'s requests, including any admitted since an earlier
+    /// retirement.
+    fn end_requests(&self, what: &Retire<'_>) {
+        for ticket in &self.requests {
+            if !matches!(what, Retire::Plugin(id) if ticket.plugin != *id) {
+                ticket.retire();
+            }
+        }
+    }
+}
+
 /// One credential request, from admission until its work really returns.
 /// Its flags change only under the state lock.
 struct Ticket {
@@ -459,11 +470,7 @@ impl HostSecrets {
             let Ok(mut state) = self.0.state() else {
                 return;
             };
-            for ticket in &state.requests {
-                if !matches!(what, Retire::Plugin(id) if ticket.plugin != id) {
-                    ticket.retire();
-                }
-            }
+            state.end_requests(&what);
             if state
                 .opening
                 .as_ref()
@@ -1045,19 +1052,27 @@ impl HostSecrets {
                             changed = Some(error.into());
                             return Err(secret_vault::Error::Closed);
                         }
-                        // The state lock orders this against a new main document.
-                        let _state = match owner.current_locked(page, &viewer, &identity) {
+                        // The state lock orders this against a new main document
+                        // and a request admitted while this Clear waited.
+                        let state = match owner.current_locked(page, &viewer, &identity) {
                             Ok(state) => state,
                             Err(error) => {
                                 changed = Some(error);
                                 return Err(secret_vault::Error::Closed);
                             }
                         };
+                        state.end_requests(&Retire::Plugin(&id));
                         begun = true;
                         publish()
                     },
                 )
                 .map_err(|error| changed.unwrap_or_else(|| error.to_string()));
+            // A slot with nothing to remove never reaches the gate.
+            if cleared.is_ok() && !begun {
+                if let Ok(state) = owner.0.state() {
+                    state.end_requests(&Retire::Plugin(&id));
+                }
+            }
             #[cfg(test)]
             if cleared.is_ok() {
                 owner.after_commit();
@@ -1095,9 +1110,12 @@ impl HostSecrets {
             // Checked right before the item is deleted; nothing is held
             // across the deletion itself.
             let reset = vault.reset_checked(&viewer, &mut || {
-                if let Err(error) = owner.current_locked(page, &viewer, &identity) {
-                    refused = Some(error);
-                    return Err(secret_vault::Error::Closed);
+                match owner.current_locked(page, &viewer, &identity) {
+                    Ok(state) => state.end_requests(&Retire::All),
+                    Err(error) => {
+                        refused = Some(error);
+                        return Err(secret_vault::Error::Closed);
+                    }
                 }
                 begun = true;
                 Ok(())
@@ -1429,10 +1447,6 @@ impl Drop for Live {
 /// The caller's hold on a request: stopping waiting retires it.
 pub(crate) struct Waiter(HostSecrets, Arc<Ticket>);
 impl Waiter {
-    /// Whether the request was handed to the network.
-    pub(crate) fn issued(&self) -> bool {
-        self.1.issued.load(Ordering::SeqCst)
-    }
     /// Stops waiting: retires the request and says whether it was already
     /// handed to the network. Taken under the issuance gate, so a handoff
     /// either happened before this or never will. A faulted gate can't say

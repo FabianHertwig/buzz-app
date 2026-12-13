@@ -28,8 +28,7 @@ const MAIN_ONLY: &str = "Credential requests require the main view";
 const SPELLING: &str =
     "A credential request's URL needs one plain HTTPS spelling, with no fragment, \
      dot segments, repeated slashes or escaped path separators";
-const UNDECLARED: &str =
-    "Host request doesn't match its credential's declaration; nothing was sent";
+const UNDECLARED: &str = "Host request doesn't match its credential's declaration";
 const FAILED: &str = "Host request failed; outcome unknown";
 const TIMED_OUT: &str = "Host request timed out; outcome unknown";
 const UNSUPPORTED: &str =
@@ -49,6 +48,28 @@ const PRIVATE: &[&str] = &[
     "proxy-authorization",
     "x-api-key",
 ];
+
+/// How a credential request failed, decided where it failed.
+enum Failure {
+    /// Before the handoff; the reason, which doesn't yet say nothing was sent.
+    Unsent(String),
+    /// After the handoff, so the server may have acted on it.
+    Unknown(String),
+}
+impl Failure {
+    /// The plugin's answer. A refusal before the handoff says nothing was
+    /// sent, unless its call ID was already spent: then the earlier call's
+    /// outcome stays unknown.
+    fn text(self, once: Option<&Authorize>) -> String {
+        match self {
+            Self::Unknown(error) => error,
+            Self::Unsent(error) => match once.map(|check| check(Claim::Check)) {
+                Some(Err(spent)) => spent,
+                _ => format!("{error}; nothing was sent"),
+            },
+        }
+    }
+}
 
 /// A validated request, before its credential is added.
 struct Prepared {
@@ -186,10 +207,9 @@ pub(super) async fn send(
         let (live, waiter) = secrets.admit_request(identity, &id)?;
         Ok((deadline, slot, prepared, live, waiter))
     })();
-    // A retry can fail before it reaches issue (for example, after Clear).
-    // Only promise no delivery if this call ID is still unspent.
-    let refused = |error| unsent(error, once.as_ref());
-    let (deadline, slot, prepared, live, waiter) = admitted.map_err(refused)?;
+    let answer = |failure: Failure| failure.text(once.as_ref());
+    let (deadline, slot, prepared, live, waiter) =
+        admitted.map_err(|error| answer(Failure::Unsent(error)))?;
     let consume = once.clone().map(|authorize| {
         let fingerprint = request.fingerprint();
         move || authorize(Claim::Consume(fingerprint))
@@ -207,12 +227,13 @@ pub(super) async fn send(
     // Past the deadline the caller is answered; the request's own task keeps
     // what it holds until it ends, and can no longer be sent or delivered.
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(Err(error))) if !waiter.issued() => Err(refused(error)),
-        Ok(Ok(result)) => result,
+        Ok(Ok(result)) => result.map_err(answer),
         Ok(Err(_)) if waiter.settle() => Err(WORKER.into()),
-        Ok(Err(_)) => Err(refused("Credential work stopped unexpectedly".into())),
+        Ok(Err(_)) => Err(answer(Failure::Unsent(
+            "Credential work stopped unexpectedly".into(),
+        ))),
         Err(_) if waiter.settle() => Err(TIMED_OUT.into()),
-        Err(_) => Err(refused(LATE_REQUEST.into())),
+        Err(_) => Err(answer(Failure::Unsent(LATE_REQUEST.into()))),
     }
 }
 
@@ -224,7 +245,7 @@ async fn run(
     prepared: Prepared,
     deadline: tokio::time::Instant,
     consume: Option<impl FnOnce() -> Result<(), String>>,
-) -> Result<HostResponse, String> {
+) -> Result<HostResponse, Failure> {
     let issued = async {
         let prepared = Arc::new(prepared);
         let check = prepared.clone();
@@ -261,63 +282,46 @@ async fn run(
         // The header and the scrubber carry their own copies of the value.
         Ok::<_, String>((live, pending, target, scrubber))
     };
-    let (live, pending, target, scrubber) = issued.await?;
+    let (live, pending, target, scrubber) = issued.await.map_err(Failure::Unsent)?;
     // Issued: from here on, a failure can't say what the server did.
-    let raw = tokio::select! {
-        received = tokio::time::timeout_at(deadline, receive(pending)) => {
-            received.map_err(|_| TIMED_OUT.to_owned())??
-        }
-        // Stops receiving; whatever arrived is dropped with the connection.
-        () = live.retired() => return Err(STALE.into()),
+    let answered = async {
+        let raw = tokio::select! {
+            received = tokio::time::timeout_at(deadline, receive(pending)) => {
+                received.map_err(|_| TIMED_OUT.to_owned())??
+            }
+            // Stops receiving; whatever arrived is dropped with the connection.
+            () = live.retired() => return Err(STALE.into()),
+        };
+        let viewer = live.viewer().to_owned();
+        let (live, (checked, current)) = live
+            .complete(move |live| {
+                let checked = present(raw, &scrubber);
+                drop(scrubber);
+                let current = live
+                    .check()
+                    .map_err(|_| UNADMITTED.to_owned())
+                    .and_then(|()| {
+                        manager
+                            .credential_current(&target, &viewer)
+                            .map_err(|_| STALE.to_owned())
+                    });
+                (checked, current)
+            })
+            .await
+            .map_err(|_| WORKER.to_owned())?;
+        current?;
+        live.deliver(&identity, deadline).map_err(|error| {
+            if error == LATE_REQUEST {
+                TIMED_OUT
+            } else {
+                STALE
+            }
+            .to_owned()
+        })?;
+        drop(live);
+        checked
     };
-    let viewer = live.viewer().to_owned();
-    let (live, (checked, current)) = live
-        .complete(move |live| {
-            let checked = present(raw, &scrubber);
-            drop(scrubber);
-            let current = live
-                .check()
-                .map_err(|_| UNADMITTED.to_owned())
-                .and_then(|()| {
-                    manager
-                        .credential_current(&target, &viewer)
-                        .map_err(|_| STALE.to_owned())
-                });
-            (checked, current)
-        })
-        .await
-        .map_err(|_| WORKER.to_owned())?;
-    current?;
-    live.deliver(&identity, deadline).map_err(|error| {
-        if error == LATE_REQUEST {
-            TIMED_OUT
-        } else {
-            STALE
-        }
-        .to_owned()
-    })?;
-    drop(live);
-    checked
-}
-
-/// A refusal before the handoff, which says so. One that already can't say
-/// what happened, like a once envelope spent by an earlier delivery, keeps
-/// saying that.
-fn unsent(error: String, once: Option<&Authorize>) -> String {
-    let lower = error.to_ascii_lowercase();
-    if lower.ends_with("outcome unknown") {
-        return error;
-    }
-    if let Some(check) = once {
-        if let Err(previous) = check(Claim::Check) {
-            return previous;
-        }
-    }
-    if lower.ends_with("nothing was sent") {
-        error
-    } else {
-        format!("{error}; nothing was sent")
-    }
+    answered.await.map_err(Failure::Unknown)
 }
 
 /// A response as received: every field, and the whole body.
