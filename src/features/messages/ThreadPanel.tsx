@@ -83,6 +83,7 @@ import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { ChannelJoinNotice } from "./ChannelJoinNotice";
 import { useListedChannel } from "../relay/listed-channel";
 import { useComposerWrites } from "./composer-writes";
+import { useSoloHasPeople } from "../solo/people";
 import type { CSSProperties } from "react";
 import styles from "./Messages.module.css";
 import { Reading, readingPositioned } from "./use-reading";
@@ -1594,6 +1595,13 @@ function ThreadMessages({
     session,
     channelId,
     soloConversation,
+  );
+  // Alone with agents in a Solo chat, a reply addresses one, as the chat's
+  // own composer requires; once people share it, they can talk untagged.
+  const soloWithPeople = useSoloHasPeople(
+    session,
+    channelId,
+    !!soloConversation,
   );
   // A composer-focused opening focuses the reply box; a thread without one
   // (preview access, an unavailable root, reading only) keeps the
@@ -3329,6 +3337,7 @@ function ThreadMessages({
             channelName={channelName}
             placeholder={replyPlaceholder(composerRoot)}
             threadRootId={composerRoot.id}
+            requireMention={!!soloConversation && !soloWithPeople}
             sourceRootId={sourceRootId}
             shown={composerShown}
             threadSeed={threadSeed}

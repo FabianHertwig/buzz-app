@@ -145,22 +145,25 @@ it.each(["failures", "conflicts"] as const)(
     expect(screen.getByRole("button", { name: "Requested" })).toBeDisabled();
   },
 );
-it("preserves a Team thread destination", async () => {
-  const rootId = "b".repeat(64);
-  const h = harness({ rootId, type: "stream" });
-  await userEvent.click(
-    screen.getByRole("button", { name: "Resolve failures" }),
-  );
-  await waitFor(() =>
-    expect(h.reply).toHaveBeenCalledWith(
-      "chat",
-      rootId,
-      `[Resolve failures](${url})`,
-      [agent],
-    ),
-  );
-  expect(h.send).not.toHaveBeenCalled();
-});
+it.each(["stream", "solo"] as const)(
+  "preserves a thread destination in a %s channel",
+  async (type) => {
+    const rootId = "b".repeat(64);
+    const h = harness({ rootId, type });
+    await userEvent.click(
+      screen.getByRole("button", { name: "Resolve failures" }),
+    );
+    await waitFor(() =>
+      expect(h.reply).toHaveBeenCalledWith(
+        "chat",
+        rootId,
+        `[Resolve failures](${url})`,
+        [agent],
+      ),
+    );
+    expect(h.send).not.toHaveBeenCalled();
+  },
+);
 it("requires a choice when several chat agents are available", async () => {
   const h = harness({ members: [agent, "b".repeat(64)] });
   expect(
