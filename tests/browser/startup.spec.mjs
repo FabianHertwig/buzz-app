@@ -391,7 +391,12 @@ test("launch waits for the initial sidebar and message history before revealing 
   page,
   app,
 }) => {
-  await page.clock.install();
+  // Paused from the start: launch releases a settling hold after a budget of
+  // page time, so time that passes in real time while the page boots must not
+  // count. Only `runFor` moves it until the history is released.
+  const start = Date.now();
+  await page.clock.install({ time: start });
+  await page.clock.pauseAt(start + 1);
   app.relay.holdUnread();
   const head = held();
   let requested = false;
@@ -438,6 +443,7 @@ test("launch waits for the initial sidebar and message history before revealing 
     await page.clock.runFor(1900);
     await expect(launch).toBeVisible();
 
+    await page.clock.resume();
     head.release();
     await expect(
       page.getByRole("region", { name: "Channel message history" }),
