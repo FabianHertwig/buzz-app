@@ -227,14 +227,14 @@ test("content-opened tabs restore drafts without offering blank-tab creation", a
       ),
     )
     .toBe(true);
-  // Solo agents answer at top level, so a Solo row starts no thread.
+  // A Solo row starts a thread as a channel row does.
   const sent = beta
     .locator("[data-message-id]")
     .filter({ has: page.getByText("Beta draft", { exact: true }) });
   await hoverMessage(sent);
   await expect(
     sent.getByRole("button", { name: "Reply", exact: true }),
-  ).toHaveCount(0);
+  ).toBeVisible();
   const row = main.locator(`[data-message-id="${link.id}"]`);
   await hoverMessage(row);
   await row.getByRole("button", { name: "Reply", exact: true }).click();
