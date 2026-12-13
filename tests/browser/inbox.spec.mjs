@@ -542,14 +542,14 @@ test.describe("signed newest-first Inbox windows", () => {
   });
 });
 
-// Solo agents answer at top level: Inbox still opens a Solo thread, read-only.
+// A Solo thread takes replies as a channel thread does, opened from Inbox too.
 test.describe("Inbox Solo chat thread", () => {
   test.use({
     soloChannels: ["alpha"],
     agentPeers: true,
     inboxSoloAgent: true,
   });
-  test("a Solo chat thread reply opens its thread without a reply composer", async ({
+  test("a Solo chat thread reply opens its thread with a reply composer", async ({
     page,
     app,
   }) => {
@@ -570,7 +570,7 @@ test.describe("Inbox Solo chat thread", () => {
     await expect(detail.getByText("Unread reply 1")).toBeVisible();
     await expect(
       detail.getByRole("textbox", { name: "Reply to thread" }),
-    ).toHaveCount(0);
+    ).toBeVisible();
   });
 });
 
