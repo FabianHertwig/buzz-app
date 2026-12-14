@@ -226,6 +226,17 @@ passing `tileAttention`, short text such as "3 items to review". While it is
 set, the tile shows a dot and gives that text in its hint and accessible
 description. Older hosts omit the marker and ignore `tileAttention`.
 
+Check `ui.channelGroupExpandable === true` before passing `expandable: false`
+to `ui.ChannelGroup` (default `true`). Use it when a group has nothing to
+reveal, such as a channel with no open cases or linked docs yet, while keeping
+its heading or Team-row controls (`headerCreateAction`, `rowControls`,
+`tileAttention`, `headerLeading`). When `expandable` is `false`, the host omits
+the disclosure control, leaves the group's body unmounted even if `expanded` is
+`true`, and does not call `onToggle`; in Team-row placement the row keeps its
+channel icon visible on hover and focus. Older hosts omit the marker and ignore
+`expandable`, so they still show a disclosure button; plugins targeting older
+hosts should keep `expanded` `false` and ignore `onToggle` when not expandable.
+
 Check `ctx.conversation.workspaceSlots?.headerActions === true` when you
 render, before passing `headerActions` to `ui.Workspace`. The Channels
 workspace renders those controls in the main tab's toolbar, before the
@@ -505,14 +516,14 @@ ctx.conversation.registerGutterMark?.({
 Among active matching contributions, the lowest contribution key
 (`pluginId/id`) wins, regardless of activation order. The viewer must choose
 **Gutter marks** in the channel menu; contributions do not make other messages eligible.
-Single marks and each hover row show the kind badge. `open` runs when the
-viewer clicks a single mark, clicks a hover row, or clicks a title line in the
-expanded tray. Return `true` after opening the destination. Other results, or
-a thrown error, fall back to the host: a single mark expands (a
-Command/Control-click opens its thread), and rows open their thread. Marks
-for several threads always expand. Reply and the reply count always open the
-host thread. Without a matching
-contribution, the host uses its thread badge and thread destination.
+Single marks, each hover row and the message's thread-title line (in the
+expanded tray and in the Rows presentation) show the kind badge. A plain click or Enter
+on any mark, single or not, expands it. `open` runs when the viewer clicks a
+hover row, clicks a title line in the expanded tray, or Command/Control-clicks
+a single mark. Return `true` after opening the destination. Other results, or
+a thrown error, open the host thread. Reply and the reply count always open
+the host thread. Without a matching contribution, the host uses its thread
+badge and thread destination.
 
 Ship your own artwork for `badge`, such as an inline `svg` drawn in
 `currentColor` at `1em`, as you do for other icons. The host doesn't supply
@@ -937,6 +948,16 @@ Older hosts lack the flag and take only `onNewTask()`, which they show as
 "New task". Pass `onNewTask` there if you need the action on those hosts. It
 is deprecated: newer hosts still accept it, but ignore it when
 `headerCreateAction` is set.
+
+## Solo workspace content labels
+
+Check `ui.workspaceContentLabel === true` before passing `contentLabel` to
+`ui.Workspace`. It is a short plural noun in lower case for what your content
+holds, such as "docs". The host names the workspace's disclosure "Show docs in
+<name>" or "Hide docs in <name>", and "Show docs and chats in <name>" when it
+composes the workspace with its chats. Older hosts lack the flag and call the
+content "tasks", and so does this host when `contentLabel` is missing; that
+fallback is deprecated.
 
 ## Solo drafts
 

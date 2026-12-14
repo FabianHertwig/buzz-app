@@ -489,13 +489,14 @@ export type GutterMark = Readonly<{
   id: string;
   title: string;
   matches(message: ChannelMessage): boolean;
-  /** The host draws the kind badge on single marks and in hover rows. */
+  /** The host draws the kind badge on single marks, in hover rows and on the
+   * message's thread-title line. */
   badge: ComponentType<{ className?: string }>;
-  /** Opens a matching thread from a click on a single mark, a hover-card row,
-   * or a title line in the expanded tray. Return true after opening the
-   * destination. Other results expand a single mark (Command/Control-click
-   * opens the host thread) and open the host thread elsewhere. Reply and the
-   * reply count still open the host thread. */
+  /** Opens a matching thread from a hover-card row, a title line in the
+   * expanded tray, or a Command/Control-click on a single mark. A plain click
+   * or Enter on any mark expands it. Return true after opening the
+   * destination; other results open the host thread. Reply and the reply
+   * count still open the host thread. */
   open?(message: ChannelMessage): boolean;
 }>;
 

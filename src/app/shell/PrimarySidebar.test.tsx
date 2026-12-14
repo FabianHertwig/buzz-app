@@ -1255,6 +1255,147 @@ it("shows a channel group's row controls after its Team row's name, in order", a
   }
 });
 
+it("omits disclosure and body on a non-expandable Team-row channel group while keeping row controls and focus safety", async () => {
+  const h = createSoloRegionFixture(viewer);
+  h.session.channelWrites = { ...h.session.channelWrites, available: true };
+  h.roster(
+    [
+      ...h.session.channels.list().channels,
+      {
+        id: "source",
+        name: "Source",
+        channelType: "stream",
+        members: [viewer],
+      },
+    ],
+    "ready",
+  );
+  const create = vi.fn();
+  const toggle = vi.fn();
+  const openContact = vi.fn();
+  let setExpandable: ((value: boolean) => void) | undefined;
+  let seenMarker: boolean | undefined;
+  function Body({ ui }: SoloRegionProps) {
+    const [expandable, changeExpandable] = useState(false);
+    setExpandable = changeExpandable;
+    seenMarker = ui.channelGroupExpandable;
+    const Group = ui.ChannelGroup;
+    if (!Group) return null;
+    return (
+      <Group
+        channelId="source"
+        placement="team-row"
+        expandable={expandable}
+        expanded
+        onSelect={() => {}}
+        controls="source-cases"
+        disclosureLabel="Toggle Source cases"
+        onToggle={toggle}
+        headerCreateAction={{ label: "Log call", onActivate: create }}
+        rowControls={[
+          {
+            id: "contact",
+            icon: <span />,
+            text: "Contact",
+            label: "Open contact: Source",
+            onActivate: openContact,
+          },
+        ]}
+      >
+        <input aria-label="Case note" />
+      </Group>
+    );
+  }
+  await h.register({ title: "CRM region", component: Body });
+  const view = render(
+    <ToastProvider>
+      <PrimarySidebar
+        relay={h.relay}
+        navigator={h.navigator}
+        target={conversationTarget(h.scope, "chat")}
+      >
+        {null}
+      </PrimarySidebar>
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  const row = () =>
+    view.container.querySelector<HTMLElement>(
+      'button[data-channel-id="source"]',
+    );
+  try {
+    await waitFor(
+      () =>
+        expect(
+          screen.getByRole("button", { name: "Log call in Source" }),
+        ).toBeInTheDocument(),
+      { timeout: SIDEBAR_REVEAL_BUDGET_MS * 2 },
+    );
+    expect(seenMarker).toBe(true);
+    // Even with expanded={true}, expandable={false} omits disclosure and body.
+    expect(
+      screen.queryByRole("button", { name: "Toggle Source cases" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("textbox", { name: "Case note" }),
+    ).not.toBeInTheDocument();
+    expect(toggle).not.toHaveBeenCalled();
+
+    // Row click, create action, and row controls still work.
+    await user.click(
+      screen.getByRole("button", { name: "Log call in Source" }),
+    );
+    expect(create).toHaveBeenCalledOnce();
+    await user.click(
+      screen.getByRole("button", { name: "Open contact: Source" }),
+    );
+    expect(openContact).toHaveBeenCalledOnce();
+    await user.click(row() as HTMLElement);
+    await waitFor(() =>
+      expect(h.navigator.snapshot().entry.target).toEqual(
+        conversationTarget(h.scope, "source"),
+      ),
+    );
+
+    // Becoming expandable mounts disclosure and body; flipping back while
+    // focus is on the disclosure or in the body returns focus to the Team row.
+    await act(() => setExpandable?.(true));
+    const disclosure = screen.getByRole("button", {
+      name: "Toggle Source cases",
+    });
+    expect(screen.getByRole("textbox", { name: "Case note" })).toBeVisible();
+    disclosure.focus();
+    expect(disclosure).toHaveFocus();
+    await act(() => setExpandable?.(false));
+    expect(
+      screen.queryByRole("button", { name: "Toggle Source cases" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("textbox", { name: "Case note" }),
+    ).not.toBeInTheDocument();
+    await waitFor(() => expect(row()).toHaveFocus());
+
+    await act(() => setExpandable?.(true));
+    const note = screen.getByRole("textbox", { name: "Case note" });
+    note.focus();
+    expect(note).toHaveFocus();
+    await act(() => setExpandable?.(false));
+    await waitFor(() => expect(row()).toHaveFocus());
+
+    // Focus on a surviving control (the create action) stays where it is.
+    await act(() => setExpandable?.(true));
+    const createButton = screen.getByRole("button", {
+      name: "Log call in Source",
+    });
+    createButton.focus();
+    await act(() => setExpandable?.(false));
+    expect(createButton).toHaveFocus();
+  } finally {
+    view.unmount();
+    await h.dispose();
+  }
+});
+
 it("collapses contributed Solo rows while leaving the single ordinary chat in Solo", async () => {
   const h = createSoloRegionFixture(viewer);
   h.roster(
@@ -2046,6 +2187,7 @@ it("gives an independent source native workspace controls while preserving Solo,
               label: "New doc",
               onActivate: () => newWorkspaceTask("work"),
             }}
+            contentLabel="docs"
           >
             <button type="button">Work item</button>
           </Workspace>
@@ -2055,6 +2197,7 @@ it("gives an independent source native workspace controls while preserving Solo,
               label: "New doc",
               onActivate: () => newWorkspaceTask("mixed"),
             }}
+            contentLabel="docs"
           >
             <button type="button">Mixed item</button>
           </Workspace>
@@ -2140,7 +2283,7 @@ it("gives an independent source native workspace controls while preserving Solo,
 
     // Workspace disclosure inside Items stays independent of the unified Work section.
     await user.click(
-      within(items).getByRole("button", { name: "Hide tasks in Work" }),
+      within(items).getByRole("button", { name: "Hide docs in Work" }),
     );
     expect(
       within(items).queryByRole("button", { name: "Work item" }),

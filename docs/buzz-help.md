@@ -460,6 +460,10 @@ if that desktop app is up and running.
 - **Claude Code** runs from Buzz's own copy, which Buzz downloads, checks and
   updates on macOS, Windows and Linux. Windows needs nothing installed beyond
   Buzz: no Git for Windows or bash.
+  If a turn says Claude's sign-in expired, follow the error's **Settings**
+  link on the computer that runs the agent: choose **Sign in again** there if
+  it's offered, otherwise restore the connection with the Claude CLI. Then
+  try again.
 - **A refused Builderlab identity link** means this device’s identity is linked
   to another Builderlab account or was previously unlinked. Creating an agent
   or finishing its setup then offers **Open Builderlab settings**, which keeps
@@ -782,7 +786,10 @@ Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 Hover a message and choose the bookmark, or right-click it and choose
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
 it arrives, and **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
-by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. While a
+by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. In a
+private chat with just you and one of your agents running in this app, you can
+also ask the agent to save a note, or a message you can both read, with an
+optional due time and label. While a
 decisions provider can answer (Builderlab with decisions, the default when
 signed in, or one set up under **Settings → Buzz → Decisions API**), saving a
 message with the bookmark, **Save and mark unread** or **Remind me**, or saving
