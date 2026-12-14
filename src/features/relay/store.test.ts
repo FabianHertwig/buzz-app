@@ -1992,6 +1992,54 @@ it.each([
     }
   },
 );
+it("previews a public channel after an exact read denies cached membership", async () => {
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const channel = metadata(relay, "alpha", "Alpha", 20, [["public"]]);
+  const owner = createRelaySession(wire.transport, {
+    prepared: true,
+    persistence: {
+      read: async () => [],
+      roster: cachedRoster(relay.pubkey, [
+        roster(relay, "alpha", [viewer.pubkey], 19),
+        channel,
+      ]),
+      write: async () => {},
+      remove: async () => {},
+      retain: async () => {},
+      clear: async () => {},
+      close: () => {},
+    },
+  });
+  const queries = owner.session.channels;
+  try {
+    await owner.restore();
+    expect(queries.list().channels[0]?.cached).toBe(true);
+    const resolveOnce = async () => {
+      const resolving = queries.resolve?.(["alpha"], { viewerLookup: true });
+      const exact = await wire.sent();
+      expect(exact.filters[1]).toMatchObject({
+        kinds: [39002],
+        "#d": ["alpha"],
+        "#p": [viewer.pubkey],
+      });
+      exact.respond([channel]);
+      await resolving;
+    };
+    // The first exact read settles the denial; the next one finds the preview.
+    await resolveOnce();
+    await resolveOnce();
+    expect(queries.get?.("alpha")).toMatchObject({
+      id: "alpha",
+      readOnly: true,
+      viewerMembership: { joined: false },
+    });
+    expect(queries.get?.("alpha")?.cached).toBeUndefined();
+    expect(queries.list().channels).toEqual([]);
+    expect(wire.pending).toHaveLength(0);
+  } finally {
+    owner.dispose();
+  }
+});
 it("keeps a cached denial and never reads for a channel it does not authorize", async () => {
   const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
   const agent = keypair().pubkey;
