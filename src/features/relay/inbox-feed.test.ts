@@ -1695,88 +1695,107 @@ it.each(["top-level", "thread", "mixed"])(
   },
 );
 
-it("observes historical recipients beyond an ordinary activity frontier and retains receipts after restart", async () => {
-  const viewer = keypair(),
-    alice = keypair(),
-    relay = keypair();
-  const event = message(alice, "room", "historical everyone", 20, [
-    ["mention-all", "people"],
-  ]);
-  let journal: ReadJournal = {
-    ...newReadJournal(),
-    state: { frontiers: { "activity:room": 30 }, overrides: {} },
-  };
-  const storage = {
-    capture: async () => readJournal(journal, viewer.pubkey),
-    update: async (change: (previous: ReadJournal) => ReadJournal) => {
-      journal = readJournal(change(journal), viewer.pubkey);
-      return journal;
-    },
-    close() {},
-  };
-  async function start() {
-    let receive!: (events: readonly RelayEvent[]) => void;
-    const owner = createRelaySession(
-      {
-        viewer: viewer.pubkey,
-        relayAuthor: relay.pubkey,
-        channelMentionEvidence: true,
-        activityApi: {
-          request: async () =>
-            Response.json({
-              rows: [
-                {
-                  kind: "mention",
-                  id: event.id,
-                  channel_id: "room",
-                  mention_kind: "channel",
-                  audience: "people",
-                },
-              ],
-              next: null,
-            }),
-        },
-        query: async (filters) =>
-          [event].filter((event) =>
-            filters.some((filter) => matchesEvent(event, filter)),
-          ),
-        media: () => undefined,
-        readState: {
-          decode: (events) => decodeReadState(events, viewer.secret),
-          sign: (intent) => signReadState(intent, viewer.secret),
-          publish: async () => {},
-        },
-        subscribe(callbacks) {
-          receive = callbacks.receive;
-          return { update() {}, retry() {}, dispose() {} };
-        },
-      },
-      {
-        readStateStorage: storage,
-        readStateFloor: () => 0,
-        readPublisherLock: async (_signal, work) => work(),
-      },
-    );
-    owners.push(owner);
-    receive([
-      roster(relay, "room", [viewer.pubkey, alice.pubkey], 10),
-      metadata(relay, "room", "Room", 10, [["t", "stream"]]),
+it.each(["observe", "mark-all-top-level", "mark-all-thread"] as const)(
+  "reads historical recipients beyond an ordinary activity frontier and retains receipts after restart: %s",
+  async (action) => {
+    const viewer = keypair(),
+      alice = keypair(),
+      relay = keypair();
+    const root = message(alice, "room", "unfollowed root", 19);
+    const event = message(alice, "room", "historical everyone", 20, [
+      ["mention-all", "people"],
+      ...(action === "mark-all-thread"
+        ? [
+            ["e", root.id, "", "root"],
+            ["e", root.id, "", "reply"],
+          ]
+        : []),
     ]);
-    await owner.session.unread.ensure();
-    await owner.session.inboxFeed.ensure();
-    return owner;
-  }
-  const first = await start();
-  expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(1);
-  const reading = first.session.unread.reading("room");
-  await reading.observe([event.id]);
-  reading.dispose();
-  expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
-  expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(0);
-  first.dispose();
-  const restarted = await start();
-  expect(restarted.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(
-    0,
-  );
-  expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
-});
+    let journal: ReadJournal = {
+      ...newReadJournal(),
+      state: { frontiers: { "activity:room": 30 }, overrides: {} },
+    };
+    const storage = {
+      capture: async () => readJournal(journal, viewer.pubkey),
+      update: async (change: (previous: ReadJournal) => ReadJournal) => {
+        journal = readJournal(change(journal), viewer.pubkey);
+        return journal;
+      },
+      close() {},
+    };
+    async function start() {
+      let receive!: (events: readonly RelayEvent[]) => void;
+      const owner = createRelaySession(
+        {
+          viewer: viewer.pubkey,
+          relayAuthor: relay.pubkey,
+          channelMentionEvidence: true,
+          activityApi: {
+            request: async () =>
+              Response.json({
+                rows: [
+                  {
+                    kind: "mention",
+                    id: event.id,
+                    channel_id: "room",
+                    mention_kind: "channel",
+                    audience: "people",
+                  },
+                ],
+                next: null,
+              }),
+          },
+          query: async (filters) =>
+            [root, event].filter((event) =>
+              filters.some((filter) => matchesEvent(event, filter)),
+            ),
+          media: () => undefined,
+          readState: {
+            decode: (events) => decodeReadState(events, viewer.secret),
+            sign: (intent) => signReadState(intent, viewer.secret),
+            publish: async () => {},
+          },
+          subscribe(callbacks) {
+            receive = callbacks.receive;
+            return { update() {}, retry() {}, dispose() {} };
+          },
+        },
+        {
+          readStateStorage: storage,
+          readStateFloor: () => 0,
+          readPublisherLock: async (_signal, work) => work(),
+        },
+      );
+      owners.push(owner);
+      receive([
+        roster(relay, "room", [viewer.pubkey, alice.pubkey], 10),
+        metadata(relay, "room", "Room", 10, [["t", "stream"]]),
+      ]);
+      await owner.session.unread.ensure();
+      await owner.session.inboxFeed.ensure();
+      return owner;
+    }
+    const first = await start();
+    expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(1);
+    expect(first.session.unread.attention("room", event.id).category).not.toBe(
+      "channel-wide",
+    );
+    if (action === "observe") {
+      const reading = first.session.unread.reading("room");
+      await reading.observe([event.id]);
+      reading.dispose();
+      expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
+    } else {
+      await first.session.unread.markAllChannelsRead();
+      expect(journal.state.frontiers.room).toBeGreaterThanOrEqual(20);
+    }
+    expect(first.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(0);
+    first.dispose();
+    const restarted = await start();
+    expect(
+      restarted.session.unread.inbox().items[0]?.mention?.unreadCount,
+    ).toBe(0);
+    if (action === "observe")
+      expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
+  },
+);

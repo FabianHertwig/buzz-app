@@ -4085,12 +4085,20 @@ export function createUnread({
         .filter((channel) => {
           const current = compute({ kind: "channel", channelId: channel.id });
           // The sidebar can be quiet while unopened replies still have receipts.
-          // Explicit Mark all must consume retained unread intent, not styling.
+          // Explicit Mark all includes durable Activity recipients as well as
+          // retained unread intent, even when live channel counts are quiet.
           return (
             current.manual !== "none" ||
             (byChannel.get(channel.id) ?? []).some(
               (entry) =>
-                isUnread(entry, reads.state(), channel.channelType === "dm") ||
+                isUnread(
+                  entry,
+                  reads.state(),
+                  channel.channelType === "dm",
+                  -1,
+                  undefined,
+                  true,
+                ) ||
                 !!(
                   entry.rootId && reads.localUnread(`thread:${entry.rootId}`)
                 ) ||
