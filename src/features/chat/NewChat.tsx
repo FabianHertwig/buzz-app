@@ -8,9 +8,6 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
-import { withLeadingMentions } from "./carry-draft";
-import { NameChatDialog } from "./NameChatDialog";
-import { SOLO_NAMED_LABEL } from "../solo/labels";
 import {
   REPLIES_HERE_LABEL,
   REPLIES_THREAD_LABEL,
@@ -18,12 +15,8 @@ import {
 } from "./replies";
 import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
-import { readView, writeView } from "../../shared/view-state";
-import type { ChannelSummary } from "../relay/contracts";
+import { writeView } from "../../shared/view-state";
 import { knownAgentPubkeys } from "../agents/known";
-import { existingDirectMessage } from "../direct-messages/existing-dm";
-import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
-import { Button } from "../../shared/design-system/ui/Button";
 import { MessageComposer } from "../messages/MessageComposer";
 import { NoRecipientNotice } from "../messages/NoRecipientNotice";
 import { reserveChatMentions } from "../messages/mention-admission";
@@ -38,7 +31,6 @@ import {
 import type { ComposerInputElement } from "../messages/composer-dom";
 import {
   attachmentDraft,
-  attachmentDraftCount,
   transferAttachmentDraft,
   type AttachmentDraft,
 } from "../messages/attachment-draft";
@@ -131,29 +123,6 @@ function NewChatEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
-  /** A send held because these people already have a DM with the viewer. */
-  const [fork, setFork] = useState<{
-    dm: ChannelSummary;
-    people: readonly MentionRecipient[];
-    /** The DM already holds a draft, which this one must not replace. */
-    occupied: boolean;
-    /** Starts the separate chat, with a chosen name or the starting title. */
-    send(name?: string): void;
-    draft: MentionDraft;
-    files: AttachmentDraft;
-    /** Agents chosen in the pill but not mentioned in the text. */
-    pill: readonly MentionRecipient[];
-    /** No agent will answer, so none will name the chat: ask for a name. */
-    unnamed: boolean;
-  }>();
-  /** The name step, after choosing a separate chat that no agent will name. */
-  const [naming, setNaming] = useState<{
-    initial: string;
-    create(name: string): void;
-    /** Why the last create failed, as the page's error line would say. */
-    failed?: string | boolean | undefined;
-  }>();
-  const openDm = useRef<HTMLButtonElement>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -167,70 +136,9 @@ function NewChatEditor({
     files: AttachmentDraft,
     addressed?: readonly MentionRecipient[],
     explicitRecipientIds?: readonly string[],
-    separate = false,
-    chosenName?: string,
   ) {
     const text = composerMarkdown(draft);
     if (submitting.current || !text.trim() || !available) return;
-    // Exactly the people of an existing DM ask first, agents or not: a DM is
-    // its people, so a chat of them is a separate, deliberate thing.
-    if (!separate && session.viewer) {
-      const people = addressed ?? mentionDraft(draft).recipients;
-      const agents = knownAgentPubkeys(
-        session.profiles.snapshot(),
-        session.agentChoices.snapshot(),
-      );
-      const others = [
-        ...new Map(
-          people
-            .filter((item) => item.pubkey !== session.viewer)
-            .map((item) => [item.pubkey, item]),
-        ).values(),
-      ];
-      const isAgent = (item: MentionRecipient) =>
-        !!item.agent || agents.has(item.pubkey);
-      const humans = others.filter((item) => !isAgent(item));
-      const dm =
-        humans.length > 0 &&
-        existingDirectMessage(
-          session.channels.list().channels,
-          session.viewer,
-          humans.map((item) => item.pubkey),
-          (key) => agents.has(key),
-        );
-      if (dm) {
-        const held = readView<MentionDraft | string | null>(
-          scope,
-          `draft:${dm.id}`,
-          null,
-        );
-        const inText = new Set(
-          mentionDraft(draft).recipients.map((item) => item.pubkey),
-        );
-        const addressedAgents = others.filter(isAgent);
-        setFork({
-          dm,
-          people: humans,
-          occupied:
-            !!(typeof held === "string" ? held : held?.text)?.trim() ||
-            attachmentDraftCount(session, `${scope}:draft:${dm.id}`) > 0,
-          send: (name?: string) =>
-            void start(
-              draft,
-              files,
-              addressed,
-              explicitRecipientIds,
-              true,
-              name,
-            ),
-          draft,
-          files,
-          pill: addressedAgents.filter((item) => !inText.has(item.pubkey)),
-          unnamed: !addressedAgents.length,
-        });
-        return;
-      }
-    }
     submitting.current = true;
     setBusy(true);
     setError(undefined);
@@ -254,9 +162,10 @@ function NewChatEditor({
     const startedWith = tagged.find(
       (item) => item.agent || item.pubkey === defaultAgent?.pubkey,
     )?.pubkey;
-    const name =
-      chosenName ??
-      startingChatTitle(draft, splitPartition(scope)?.communityOrigin);
+    const name = startingChatTitle(
+      draft,
+      splitPartition(scope)?.communityOrigin,
+    );
     try {
       // Finish uploads before anything is created, so a failed file blocks
       // the start instead of leaving an empty chat behind.
@@ -286,8 +195,6 @@ function NewChatEditor({
           labels: [
             CHAT_LABEL,
             replies === "thread" ? REPLIES_THREAD_LABEL : REPLIES_HERE_LABEL,
-            // A name the person typed is chosen, never replaced automatically.
-            ...(chosenName ? [SOLO_NAMED_LABEL] : []),
           ],
         },
       );
@@ -334,8 +241,6 @@ function NewChatEditor({
       writeView(scope, `${composerKey}:agents`, null);
       draftEdited(undefined);
       if (mounted.current) {
-        setFork(undefined);
-        setNaming(undefined);
         onStarted(channelId);
       }
       // A create the relay refused made no chat: give the message back.
@@ -354,78 +259,13 @@ function NewChatEditor({
         );
       });
     } catch (reason) {
-      if (mounted.current) {
-        setFork(undefined);
-        // The name step shows its own failure and stays open to retry.
-        if (chosenName !== undefined)
-          setNaming(
-            (step) =>
-              step && {
-                ...step,
-                failed: reason instanceof Error ? reason.message : true,
-              },
-          );
-        else
-          setError(reason instanceof Error ? reason.message : String(reason));
-      }
+      if (mounted.current)
+        setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
       submitting.current = false;
       if (mounted.current) setBusy(false);
     }
   }
-
-  /** Opens the DM with this draft in its composer, unsent. A DM that already
-   * holds a draft keeps it, and this one stays here. */
-  function openExistingDm() {
-    if (!fork) return;
-    const { dm, files, occupied } = fork;
-    // The pill's agents lead the draft as mentions: a DM has no pill.
-    const draft = withLeadingMentions(fork.draft, fork.pill);
-    if (!occupied) {
-      const target = attachmentDraft(
-        session,
-        `${scope}:draft:${dm.id}`,
-        dm.id,
-        false,
-        [scope, `draft:${dm.id}:files`],
-      );
-      try {
-        if (files.snapshot().length) transferAttachmentDraft(files, target);
-        writeView(scope, `draft:${dm.id}`, draft);
-        writeView(scope, composerKey, "");
-        writeView(scope, `${composerKey}:agents`, null);
-        draftEdited(undefined);
-      } catch (reason) {
-        // Files still uploading couldn't move: keep everything here.
-        console.warn("New chat's draft stays in New chat", reason);
-      }
-    }
-    setFork(undefined);
-    onStarted(dm.id);
-  }
-  /** "Start a new chat": a chat no agent will name asks for a name first. */
-  function startSeparate() {
-    if (!fork) return;
-    if (!fork.unnamed) return fork.send();
-    const { draft, send } = fork;
-    setFork(undefined);
-    setNaming({
-      initial: startingChatTitle(draft, splitPartition(scope)?.communityOrigin),
-      failed: undefined,
-      create: send,
-    });
-  }
-  const composerInput = () =>
-    prompt.current?.querySelector<HTMLElement>(
-      'textarea, [contenteditable="true"]',
-    ) ?? null;
-  const forkNames = fork?.people.map((item) => item.name) ?? [];
-  const forkTitle =
-    forkNames.length === 1
-      ? `You already have a DM with ${forkNames[0]}`
-      : forkNames.length <= 3
-        ? `You already have a DM with ${forkNames.slice(0, -1).join(", ")} and ${forkNames.at(-1)}`
-        : "You already have a DM with these people";
 
   return (
     <SoloDraftView
@@ -484,47 +324,6 @@ function NewChatEditor({
           <p role="alert" className={`${styles.note} text-body-sm text-danger`}>
             {error}
           </p>
-        )}
-        {fork && (
-          <AlertDialog
-            title={forkTitle}
-            description={
-              fork.occupied
-                ? "The DM already has a draft, so this one stays here. Or start a separate chat."
-                : "Open it and your draft comes with you, unsent. Or start a separate chat."
-            }
-            pending={busy}
-            initialFocus={openDm}
-            onClose={() => setFork(undefined)}
-            actions={
-              <>
-                <Button disabled={busy} onClick={startSeparate}>
-                  Start a new chat
-                </Button>
-                <Button
-                  ref={openDm}
-                  variant="primary"
-                  disabled={busy}
-                  onClick={openExistingDm}
-                >
-                  Open DM
-                </Button>
-              </>
-            }
-          />
-        )}
-        {naming && (
-          <NameChatDialog
-            initialName={naming.initial}
-            pending={busy}
-            error={naming.failed ?? false}
-            finalFocus={composerInput}
-            onCreate={(name) => {
-              setNaming((step) => step && { ...step, failed: undefined });
-              naming.create(name);
-            }}
-            onClose={() => setNaming(undefined)}
-          />
         )}
       </div>
     </SoloDraftView>
