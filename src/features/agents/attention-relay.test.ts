@@ -457,7 +457,8 @@ describe("the mirror", () => {
         return r.io.send(...args);
       }) as typeof r.io.send,
     };
-    const landed: [string, string | undefined, string | undefined][] = [];
+    const landed: [string, string | undefined, string | undefined, boolean][] =
+      [];
     await expect(
       publishChanges(
         io,
@@ -467,15 +468,32 @@ describe("the mirror", () => {
           { slug: "interest/y", value: interest },
         ],
         undefined,
-        async (slug, prior, head) => {
-          landed.push([slug, prior, head]);
+        async (slug, prior, head, found) => {
+          landed.push([slug, prior, head, found]);
         },
       ),
     ).rejects.toThrow();
     const set = await r.set();
     expect(landed).toEqual([
-      ["interest/x", undefined, set.heads["interest/x"]?.id],
+      ["interest/x", undefined, set.heads["interest/x"]?.id, false],
     ]);
+  });
+  it("tells a head another writer created with the same value from its own", async () => {
+    const r = relay();
+    const before = await r.set();
+    // Another writer creates it after this one read the set.
+    await publishChange(r.io, before, { slug: "interest/x", value: interest });
+    const landed: boolean[] = [];
+    await publishChanges(
+      r.io,
+      before,
+      [{ slug: "interest/x", value: interest }],
+      undefined,
+      async (_slug, _prior, _head, found) => {
+        landed.push(found);
+      },
+    );
+    expect(landed).toEqual([true]);
   });
   it("counts a delete it publishes, so an add after it fits at the head limit", async () => {
     const r = relay();

@@ -73,6 +73,9 @@ export type RelayHead = Readonly<{
   id: string;
   d: string;
   tags?: readonly (readonly string[])[];
+  /** A create found this head, another writer's of the same value, already
+   * there: this writer didn't write it. */
+  found?: true;
 }>;
 /** Tags each revision sets itself: NIP-AR's envelope, and the signer's own
  * NIP-OA `auth` and `ms`, which the relay checks against that signer. */
@@ -280,7 +283,8 @@ export const addWritten = (
  * time (Writing attention, steps 3 to 5). Stops at the first that fails; those before it
  * stay published. Returns the heads each replaced. `removed` is awaited
  * with each removal's revision once it lands. `written`, when given, is
- * awaited after each one lands, before the next is sent. */
+ * awaited after each one lands, before the next is sent; a head another
+ * writer's create left there, of the same value, is not one it wrote. */
 export async function publishChanges(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
@@ -290,6 +294,7 @@ export async function publishChanges(
     slug: string,
     prior: string | undefined,
     head: string | undefined,
+    found: boolean,
   ) => Promise<void>,
 ): Promise<Replaced> {
   const replaced = new Map<
@@ -313,7 +318,7 @@ export async function publishChanges(
       removed && ((revision) => removed(change.slug, revision)),
     );
     replaced.set(change.slug, { prior: prior?.id, head: head?.id });
-    await written?.(change.slug, prior?.id, head?.id);
+    await written?.(change.slug, prior?.id, head?.id, !!head?.found);
     const { [change.slug]: _, ...heads } = current.heads;
     current = {
       ...current,
@@ -582,7 +587,8 @@ export async function publishChange(
     throw new Error(`${slug} was not saved: ${restored.message}`);
   }
   const found = (await attentionSet(set.channel, [current])).attention[slug];
-  if (found && sameValue(found.value, value)) return headOf(current, d);
+  if (found && sameValue(found.value, value))
+    return { ...headOf(current, d), found: true };
   throw new AttentionError("conflict", `${slug} already exists; show it again`);
 }
 
