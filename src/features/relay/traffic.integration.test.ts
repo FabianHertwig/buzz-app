@@ -521,7 +521,7 @@ it("makes a thread title from the body the relay holds, never an edit the relay 
   ).not.toBe(corrected.content);
   // Another edit is still sending when the toggle reads the relay; the relay
   // refuses it during the first read, and it is discarded before the second.
-  const during = restored.session.messages.edit(
+  const during = await restored.session.messages.edit(
     root.id,
     "Refused during",
     root.id,

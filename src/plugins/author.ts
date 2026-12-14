@@ -212,6 +212,12 @@ export type {
 } from "../features/conversation/contracts";
 export type { RelayData, RelaySnapshot } from "../features/relay/service";
 export type {
+  ThreadTitleSync,
+  ThreadTitleSyncReceipt,
+  ThreadTitleSyncRecord,
+  ThreadTitleSyncStatus,
+} from "../features/relay/thread-title-sync-types";
+export type {
   ArtifactSyncFilter,
   ArtifactSyncSnapshot,
   ArtifactSyncStatus,

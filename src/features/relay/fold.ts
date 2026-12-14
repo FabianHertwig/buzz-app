@@ -360,6 +360,49 @@ export function threadTitleDecision(
   };
 }
 
+/** Latest live (non-deleted) NIP-TT decision edit on `event` by its signer,
+ * ignoring ordinary untagged body edits so callers can distinguish the latest
+ * title decision (used by `threadTitleSource`) from the newest edit timestamp
+ * floor (`threadTitleDecision().after`). */
+export function liveThreadTitleDecision(
+  event: EventData,
+  events: readonly EventData[],
+  signingAuthority?: string,
+): { editId: string; createdAt: number; claimed: boolean } | undefined {
+  if (event.kind !== 9 || threadReference(event)) return undefined;
+  const about = (item: EventData, id: string) =>
+    item.tags.some(([name, value]) => name === "e" && value === id);
+  const liveEdits = events
+    .filter(
+      (item) =>
+        item.kind === 40003 &&
+        item.pubkey === event.pubkey &&
+        about(item, event.id) &&
+        !events.some(
+          (removal) =>
+            (removal.kind === 5 || removal.kind === 9005) &&
+            about(removal, item.id) &&
+            deletionApplies(removal, item, signingAuthority),
+        ),
+    )
+    .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id));
+  for (const edit of liveEdits) {
+    const decisions = edit.tags.filter(([name]) => name === "thread-title");
+    if (
+      decisions.length === 1 &&
+      decisions[0]?.length === 2 &&
+      (decisions[0][1] === "1" || decisions[0][1] === "0")
+    ) {
+      return {
+        editId: edit.id,
+        createdAt: edit.created_at,
+        claimed: decisions[0][1] === "1",
+      };
+    }
+  }
+  return undefined;
+}
+
 export function foldMessages(
   channelId: string,
   relayAuthor: string,

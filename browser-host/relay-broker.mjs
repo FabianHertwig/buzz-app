@@ -3917,14 +3917,20 @@ export function relayBrokerPlugin({
               // 400 with its bounded text, so every publish path shows the same
               // reason. The text goes to this client only, never to the log. A
               // relay without NIP-PM refuses pin commands as `restricted:`.
+              const threadTitleEdit =
+                filters.kind === 40003 &&
+                Array.isArray(filters.tags) &&
+                filters.tags.some(
+                  (tag) => Array.isArray(tag) && tag[0] === "thread-title",
+                );
               if (
                 failure?.sent === false &&
                 (failure.reason?.startsWith("invalid:") ||
                   ([SCHEDULE_KIND, 40010, 40011].includes(filters.kind) &&
                     failure.reason?.startsWith("restricted:")) ||
-                  // A policy refusal of read state is not a lost send, so
-                  // the client must not resend it on its own.
-                  (readPublishing &&
+                  // A policy refusal of read state or a thread-title edit is not
+                  // a lost send, so the client must not resend it on its own.
+                  ((readPublishing || threadTitleEdit) &&
                     /^(blocked|restricted):/.test(failure.reason ?? ""))) &&
                 !(
                   readPublishing &&

@@ -1,18 +1,22 @@
 import type { OutboxStorage, OutgoingEvent } from "./outbox";
 
+export const OUTBOX_DB = "buzz-outbox-v2";
+export const OUTBOX_EVENTS_STORE = "events";
+export const OUTBOX_SCOPE_INDEX = "scope";
+
 type Row = { operation: OutgoingEvent };
 
 function openDatabase() {
   return new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open("buzz-outbox-v2", 2);
+    const request = indexedDB.open(OUTBOX_DB, 2);
     request.onupgradeneeded = () => {
       const db = request.result;
       if (!db.objectStoreNames.contains("partitions"))
         db.createObjectStore("partitions");
-      if (!db.objectStoreNames.contains("events"))
-        db.createObjectStore("events", {
+      if (!db.objectStoreNames.contains(OUTBOX_EVENTS_STORE))
+        db.createObjectStore(OUTBOX_EVENTS_STORE, {
           keyPath: ["scope", "id"],
-        }).createIndex("scope", "scope");
+        }).createIndex(OUTBOX_SCOPE_INDEX, "scope");
     };
     request.onsuccess = () => {
       request.result.onversionchange = () => request.result.close();

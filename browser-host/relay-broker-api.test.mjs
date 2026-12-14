@@ -5395,3 +5395,120 @@ test("a read state write the browser drops while queued is never sent", async ()
     await h.close();
   }
 });
+
+test("thread-title kind 40003 broker publish maps blocked/restricted refusals to HTTP 400 while keeping rate-limited retryable", async () => {
+  const key = new Uint8Array(32);
+  key[31] = 7;
+  const viewer = getPublicKey(key);
+  const root = finalizeEvent(
+    {
+      kind: 9,
+      content: "original",
+      created_at: 1700000000,
+      tags: [["h", "c"]],
+    },
+    key,
+  );
+  let replyReason = "";
+  const socketFactory = () => {
+    const socket = {
+      readyState: 1,
+      send(text) {
+        const [kind, value] = JSON.parse(text);
+        if (kind === "AUTH") queueMicrotask(() => emit(["OK", value.id, true]));
+        if (kind === "REQ") queueMicrotask(() => emit(["EOSE", value]));
+        if (kind === "EVENT") {
+          queueMicrotask(() => emit(["OK", value.id, false, replyReason]));
+        }
+      },
+      close() {
+        this.readyState = 3;
+        this.onclose?.();
+      },
+    };
+    const emit = (frame) => {
+      if (socket.readyState === 1)
+        socket.onmessage?.({ data: JSON.stringify(frame) });
+    };
+    queueMicrotask(() => emit(["AUTH", "fixture"]));
+    return socket;
+  };
+  let handler;
+  const server = createServer((req, res) => {
+    req.headers.origin = `http://${req.headers.host}`;
+    handler?.(req, res);
+  });
+  const plugin = relayBrokerPlugin({
+    archiveFile: ":memory:",
+    relayUrl: fixtureRelayUrl,
+    builderlab: {},
+    communityAliases: fixtureAliases,
+    identity: () => key,
+    socketFactory,
+    authority: async () => ({ relayAuthor: viewer }),
+    upstreamFetch: async () => Response.json([]),
+  });
+  await plugin.configureServer({
+    httpServer: server,
+    config: { logger: { info() {}, error() {} } },
+    middlewares: {
+      use(cb) {
+        handler = cb;
+      },
+    },
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  let live;
+  try {
+    live = await openBrokerSocket(await connectBrokerTransport(base));
+    const publishTitleEdit = async (createdAt, reason) => {
+      replyReason = reason;
+      const edit = finalizeEvent(
+        {
+          kind: 40003,
+          content: "original",
+          created_at: createdAt,
+          tags: [
+            ["h", "c"],
+            ["e", root.id],
+            ["thread-title", "1"],
+          ],
+        },
+        key,
+      );
+      return fetch(`${base}/api/relay/publish`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Buzz-Live-ID": live.identity(),
+        },
+        body: JSON.stringify(edit),
+      });
+    };
+
+    for (const [offset, reason] of [
+      [1, "blocked: message deleted"],
+      [2, "restricted: channel archived"],
+      [3, "invalid: malformed edit"],
+    ]) {
+      const res = await publishTitleEdit(1700000000 + offset, reason);
+      expect(res.status).toBe(400);
+      expect(await res.json()).toEqual({ error: reason });
+    }
+
+    const rateLimited = await publishTitleEdit(
+      1700000004,
+      "rate-limited: slow down",
+    );
+    expect(rateLimited.status).toBe(503);
+    expect(await rateLimited.json()).toMatchObject({
+      error: expect.stringMatching(/^rate-limited:/),
+      sent: false,
+    });
+  } finally {
+    live?.dispose();
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

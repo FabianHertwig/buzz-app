@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState, ThreadTitleSync, ThreadTitleSyncReceipt, ThreadTitleSyncRecord, ThreadTitleSyncStatus } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -82,6 +82,24 @@ export function apply(ctx: Context) {
     threadTitleAttachments === true
   ) {
     void relaySession.messages.setThreadTitle;
+  }
+  const threadTitleSync: ThreadTitleSync | undefined =
+    relaySession.messages.threadTitleSync;
+  if (threadTitleSync) {
+    const record: ThreadTitleSyncRecord | undefined = threadTitleSync.get("channel", "message");
+    const status: ThreadTitleSyncStatus | undefined = record?.status;
+    const stopSync: () => void = threadTitleSync.subscribe(() => {});
+    void threadTitleSync.ready();
+    if (typeof threadTitleSync.set === "function") {
+      const receipt: Promise<ThreadTitleSyncReceipt> = threadTitleSync.set({ id: "message" }, true);
+      void receipt;
+    }
+    // @ts-expect-error set is optional and omitted without durable off-thread sync.
+    threadTitleSync.set({ id: "message" }, true);
+    // @ts-expect-error Partition-wide snapshot is intentionally omitted.
+    void threadTitleSync.snapshot;
+    void status;
+    stopSync();
   }
   if (relaySession.supportsMigrationWrites === true) {
     void relaySession.channelCreation.create({ name: "Imported", visibility: "private", migration: "example-import" });

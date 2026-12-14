@@ -148,13 +148,30 @@ import {
 } from "./event-access";
 import { isTransientFailure, ReadError, readErrorKind } from "./errors";
 import {
+  PublishNotSent,
   PublishRejected,
   browserOutboxStorage,
   createOutbox,
   type OutboxStorage,
   type OutgoingEvent,
 } from "./outbox";
-import { relayPartition, transportPartition } from "./partition";
+import {
+  relayPartition,
+  transportOrigin,
+  transportPartition,
+} from "./partition";
+import {
+  browserThreadTitleSyncEpoch,
+  createThreadTitleSync,
+} from "./thread-title-sync";
+import { browserThreadTitleSyncStorage } from "./thread-title-sync-storage";
+import type {
+  ThreadTitleSync,
+  ThreadTitleSyncBroadcaster,
+  ThreadTitleSyncEpoch,
+  ThreadTitleSyncStorage,
+  ThreadTitleSyncWorkerFactory,
+} from "./thread-title-sync-types";
 import { communityGifs } from "./gifs";
 import { createThreadFollowSync } from "./follow-manager";
 import {
@@ -164,7 +181,7 @@ import {
 import { createMessages, replyInvocationIntents } from "./messages";
 import { createOwnerMentionStore } from "./owner-mentions";
 import { retryRead } from "./read-retry";
-import { foldMessages, messageAuthor } from "./fold";
+import { foldMessages, liveThreadTitleDecision, messageAuthor } from "./fold";
 import { createThreadView, resumeAfter, type ThreadResume } from "./threads";
 import { ByteLru } from "./budget";
 import { createRelayProfiler } from "./profiling";
@@ -279,6 +296,12 @@ export function createRelaySession(
     localAgents?: LocalAgentSource | undefined;
     presenceActivity?: PresenceActivity;
     outboxStorage?: OutboxStorage;
+    scope?: string | undefined;
+    viewer?: string | undefined;
+    threadTitleSyncStorage?: ThreadTitleSyncStorage;
+    threadTitleSyncEpoch?: ThreadTitleSyncEpoch;
+    threadTitleSyncWorker?: ThreadTitleSyncWorkerFactory;
+    threadTitleSyncBroadcaster?: () => ThreadTitleSyncBroadcaster;
     ownerMentionStore?: ReturnType<typeof createOwnerMentionStore>;
     readStateStorage?: ReadStateStorage;
     /** The device-local follow choices imported once into sync. */
@@ -397,6 +420,7 @@ export function createRelaySession(
     }
   };
   let canAccess: (id: string) => boolean = () => true;
+  let threadTitleSync: ReturnType<typeof createThreadTitleSync> | undefined;
   const typing = createTyping(
     transport?.viewer ?? "",
     (id) =>
@@ -431,6 +455,93 @@ export function createRelaySession(
       : undefined;
   const clock = new MessageClock();
   const uploadAttachment = transport?.uploadAttachment;
+  const latestViewerEditAt = new Map<string, number>();
+  const messageEditEpochs = new Map<string, number>();
+  const activeLegacyTitleReads = new Map<
+    string,
+    Set<{ seenIds: Set<string> }>
+  >();
+  const activeTitleReservations = new Map<
+    string,
+    { operationId: string; channelId: string; createdAt: number }
+  >();
+  const latestLocalBodyEditId = new Map<string, string>();
+  const pendingBodySupersedes = new Map<
+    string,
+    {
+      targetId: string;
+      channelId: string;
+      content: string;
+      tags: EventData["tags"];
+      floorCreatedAt: number;
+      bodyEditRevision: number;
+      depth: number;
+    }
+  >();
+  const bodySupersedeGuards = new Map<
+    string,
+    {
+      targetId: string;
+      expectedBodyEditRevision: number;
+      depth: number;
+    }
+  >();
+  let applyingTitleSyncEvents = false;
+  let resolveLoadedEvent: ((id: string) => EventData | undefined) | undefined;
+  const editFloorKey = (channelId: string, targetId: string) =>
+    `${channelId}\u0000${targetId}`;
+  const recordLatestViewerEditAt = (
+    channelId: string,
+    targetId: string,
+    createdAt: number,
+  ) => {
+    const key = editFloorKey(channelId, targetId);
+    const prev = latestViewerEditAt.get(key);
+    if (prev === undefined || createdAt > prev) {
+      latestViewerEditAt.set(key, createdAt);
+    }
+  };
+  const bumpMessageEditEpoch = (
+    messageId: string,
+    peerBroadcast?: {
+      channelId?: string | undefined;
+      createdAt?: number | undefined;
+    },
+  ) => {
+    const next = (messageEditEpochs.get(messageId) ?? 0) + 1;
+    messageEditEpochs.set(messageId, next);
+    threadTitleSync?.notifyOutboxActivity(messageId, next, peerBroadcast);
+    return next;
+  };
+  const affectedMessageIds = (
+    event: Pick<EventData, "id" | "kind" | "tags">,
+  ) => {
+    const ids = new Set<string>();
+    if (event.kind === 9) {
+      if (event.id) ids.add(event.id);
+      return ids;
+    }
+    if (event.kind === 40003) {
+      for (const [name, targetId] of event.tags) {
+        if (name === "e" && targetId) ids.add(targetId);
+      }
+      return ids;
+    }
+    if (event.kind === 5 || event.kind === 9005) {
+      for (const [name, targetId] of event.tags) {
+        if (name !== "e" || !targetId) continue;
+        ids.add(targetId);
+        const targetEvent =
+          resolveLoadedEvent?.(targetId) ?? recent.peek(targetId)?.event;
+        if (targetEvent?.kind === 40003) {
+          for (const [tName, originalId] of targetEvent.tags) {
+            if (tName === "e" && originalId) ids.add(originalId);
+          }
+        }
+      }
+    }
+    return ids;
+  };
   const writes =
     transport && writer
       ? createOutbox(
@@ -458,6 +569,27 @@ export function createRelaySession(
               : {}),
             profiling,
             clock,
+            editTimestampFloor: (channelId, targetId) => {
+              let floor = latestViewerEditAt.get(
+                editFloorKey(channelId, targetId),
+              );
+              const reserved = activeTitleReservations.get(targetId);
+              if (
+                reserved &&
+                reserved.channelId === channelId &&
+                (floor === undefined || reserved.createdAt > floor)
+              ) {
+                floor = reserved.createdAt;
+              }
+              const hydrated = threadTitleSync?.hydratedEditTimestamp(targetId);
+              if (
+                hydrated !== undefined &&
+                (floor === undefined || hydrated > floor)
+              ) {
+                floor = hydrated;
+              }
+              return floor;
+            },
             notifyListener: notify,
             onAccepted: (event, acknowledged) => {
               // Product feedback is accepted into a private sidecar, not queryable history.
@@ -499,6 +631,113 @@ export function createRelaySession(
                 event,
                 signal,
               );
+              if (
+                event.kind === 40003 &&
+                transport?.viewer &&
+                event.pubkey === transport.viewer &&
+                threadTitleSync
+              ) {
+                const targetId = event.tags.find(([name]) => name === "e")?.[1];
+                if (targetId) {
+                  if (event.tags.some(([name]) => name === "thread-title")) {
+                    let outboxState:
+                      | Awaited<
+                          ReturnType<
+                            typeof threadTitleSync.readLocalOutboxState
+                          >
+                        >
+                      | undefined;
+                    try {
+                      outboxState =
+                        await threadTitleSync.readLocalOutboxState(targetId);
+                    } catch {
+                      throw new PublishNotSent(
+                        "Could not verify pending message edits before updating the thread title. Try again.",
+                      );
+                    }
+                    signal.throwIfAborted();
+                    if (
+                      outboxState?.pending.some(
+                        (pendingEvent) =>
+                          pendingEvent.id !== event.id &&
+                          affectedMessageIds(pendingEvent).has(targetId),
+                      )
+                    ) {
+                      throw new PublishNotSent(
+                        "Finish or retry the pending message edit before changing the thread title.",
+                      );
+                    }
+                  } else {
+                    const guard = bodySupersedeGuards.get(event.id);
+                    if (
+                      guard &&
+                      latestLocalBodyEditId.get(targetId) !== event.id
+                    ) {
+                      bodySupersedeGuards.delete(event.id);
+                      return "retire";
+                    }
+                    if (!guard && !latestLocalBodyEditId.has(targetId)) {
+                      latestLocalBodyEditId.set(targetId, event.id);
+                    }
+                    const nowMs = (storeNow ?? Date.now)();
+                    let admission:
+                      | Awaited<
+                          ReturnType<typeof threadTitleSync.recordBodyAdmission>
+                        >
+                      | undefined;
+                    try {
+                      admission = await threadTitleSync.recordBodyAdmission({
+                        messageId: targetId,
+                        createdAt: event.created_at,
+                        now: nowMs,
+                        ...(guard
+                          ? {
+                              expectedBodyEditRevision:
+                                guard.expectedBodyEditRevision,
+                            }
+                          : {}),
+                      });
+                    } catch {
+                      // Unavailable title storage never blocks ordinary message editing.
+                    }
+                    signal.throwIfAborted();
+                    if (guard) {
+                      if (
+                        admission?.reason === "body-edit-raced" ||
+                        latestLocalBodyEditId.get(targetId) !== event.id
+                      ) {
+                        bodySupersedeGuards.delete(event.id);
+                        return "retire";
+                      }
+                      if (admission?.recorded) {
+                        guard.expectedBodyEditRevision =
+                          admission.bodyEditRevision;
+                      }
+                    }
+                    const channelId = event.tags.find(
+                      ([name]) => name === "h",
+                    )?.[1];
+                    if (
+                      channelId &&
+                      admission?.recorded &&
+                      admission.collidingTitleFloor !== undefined
+                    ) {
+                      const depth = guard?.depth ?? 0;
+                      if (depth < 3) {
+                        pendingBodySupersedes.set(event.id, {
+                          targetId,
+                          channelId,
+                          content: event.content,
+                          tags: event.tags,
+                          floorCreatedAt: admission.collidingTitleFloor,
+                          bodyEditRevision: admission.bodyEditRevision,
+                          depth: depth + 1,
+                        });
+                      }
+                    }
+                  }
+                }
+              }
               return () => {
                 validateChannelWrite(event);
                 workflows.validate(event);
@@ -771,6 +1010,7 @@ export function createRelaySession(
       unread.purge();
       localEpoch++;
       inboxFeed.purge();
+      threadTitleSync?.syncAccess();
     });
   }
   function abandonAccess(commit: () => void) {
@@ -782,6 +1022,7 @@ export function createRelaySession(
       // or writes. Only the observed projections need to recheck what they hold.
       for (const recheck of observedRechecks) recheck();
       commit();
+      threadTitleSync?.syncAccess();
     });
   }
   /** The channel of a failed or running timeline write: a message, reaction,
@@ -1193,6 +1434,35 @@ export function createRelaySession(
             revision: ++revision,
             ...(incoming ? { incoming } : {}),
           });
+          if (
+            event.kind === 40003 &&
+            transport?.viewer &&
+            event.pubkey === transport.viewer
+          ) {
+            const ch = event.tags.find(([name]) => name === "h")?.[1];
+            const target = event.tags.find(([name]) => name === "e")?.[1];
+            if (ch && target)
+              recordLatestViewerEditAt(ch, target, event.created_at);
+          }
+          if (event.kind === 40003 || event.kind === 5 || event.kind === 9005) {
+            if (
+              (!applyingTitleSyncEvents && threadTitleSync) ||
+              activeLegacyTitleReads.size > 0
+            ) {
+              for (const targetId of affectedMessageIds(event)) {
+                if (
+                  !applyingTitleSyncEvents &&
+                  threadTitleSync?.hasActiveWork(targetId)
+                ) {
+                  bumpMessageEditEpoch(targetId);
+                }
+                const watchers = activeLegacyTitleReads.get(targetId);
+                if (watchers) {
+                  for (const watcher of watchers) watcher.seenIds.add(event.id);
+                }
+              }
+            }
+          }
         }
         localEpoch++;
         if (!typingOnly) {
@@ -1209,6 +1479,18 @@ export function createRelaySession(
             ...events.filter((event) => ownWorkflowDeletion(event)),
           ]);
           if (epoch !== accessEpoch) return;
+          for (const event of visible) {
+            if (
+              event.kind === 40003 &&
+              transport?.viewer &&
+              event.pubkey === transport.viewer
+            ) {
+              bodySupersedeGuards.delete(event.id);
+              if (pendingBodySupersedes.has(event.id)) {
+                maybeEnqueueCollidingBodyFollowUp(event);
+              }
+            }
+          }
           // A profile read's signal lets the directory publish its pages once.
           profiles.accept(visible, signal);
           if (epoch !== accessEpoch) return;
@@ -1234,11 +1516,58 @@ export function createRelaySession(
     );
     return visible;
   }
+  function maybeEnqueueCollidingBodyFollowUp(event: Pick<EventData, "id">) {
+    const pending = pendingBodySupersedes.get(event.id);
+    if (!pending) return;
+    pendingBodySupersedes.delete(event.id);
+    if (
+      closed ||
+      cacheClearing ||
+      !writes ||
+      !writes.outbox.supports(40003) ||
+      !channels.canWrite(pending.channelId) ||
+      latestLocalBodyEditId.get(pending.targetId) !== event.id
+    ) {
+      return;
+    }
+    try {
+      const followUpId = writes.outbox.send({
+        kind: 40003,
+        content: pending.content,
+        tags: pending.tags
+          .filter(([name]) => name !== "client-id" && name !== "ms")
+          .map((tag) => [...tag]),
+        allocatedCreatedAt: pending.floorCreatedAt + 1,
+      });
+      bodySupersedeGuards.set(followUpId, {
+        targetId: pending.targetId,
+        expectedBodyEditRevision: pending.bodyEditRevision,
+        depth: pending.depth,
+      });
+    } catch {
+      // Best effort; the primary body edit already settled.
+    }
+  }
   /** The relay's ACK or read-back verifies an own send before any live echo. */
   function acceptOwnActivity(event: RelayEvent) {
     const channelId = event.tags.find(([name]) => name === "h")?.[1];
     if (!cacheClearing && channelId && canReadRemote(channelId))
       channelActivity.accept([event]);
+    if (
+      event.kind === 40003 &&
+      transport?.viewer &&
+      event.pubkey === transport.viewer
+    ) {
+      bodySupersedeGuards.delete(event.id);
+      if (pendingBodySupersedes.has(event.id)) {
+        maybeEnqueueCollidingBodyFollowUp(event);
+      }
+    }
+    if (!cacheClearing && threadTitleSync) {
+      for (const targetId of affectedMessageIds(event)) {
+        threadTitleSync.wakeIfPending(targetId);
+      }
+    }
   }
   function confirm(event: RelayEvent, attempt = 0) {
     if (closed || (attempt === 0 && pendingConfirmation.has(event.id))) return;
@@ -3169,10 +3498,340 @@ export function createRelaySession(
   let liveWasConnected = liveView.status === "connected";
   const stopLiveRecovery = live.subscribe(() => {
     const connected = live.snapshot().status === "connected";
+    if (transport?.threadTitleSyncHost?.kind === "broker") {
+      threadTitleSync?.updateLiveId(transport.threadTitleSyncHost.liveId());
+    }
     // The live layer owns its own reconnect recovery; retry the rest.
-    if (connected && !liveWasConnected) recovery?.retryNow(liveRecovery);
+    if (connected && !liveWasConnected) {
+      recovery?.retryNow(liveRecovery);
+      threadTitleSync?.wake();
+    }
     liveWasConnected = connected;
   });
+  const syncOrigin = transport ? transportOrigin(transport) : options.scope;
+  const syncViewer = transport?.viewer ?? options.viewer;
+  const syncScope =
+    syncOrigin && syncViewer
+      ? relayPartition(syncOrigin, syncViewer)
+      : undefined;
+  const hasDurableSyncStorage = Boolean(
+    options.threadTitleSyncStorage || typeof indexedDB !== "undefined",
+  );
+  const findMessage = (id: string) => {
+    const outgoing = local().find((item) => item.event.id === id);
+    // The optimistic projection is unsigned even after publication. Use
+    // its admitted signed record when an operation needs source evidence.
+    return (
+      outgoing?.signed ??
+      recent.peek(id)?.event ??
+      retainedEvent(id) ??
+      outgoing?.event
+    );
+  };
+  resolveLoadedEvent = findMessage;
+  const collectUnsettledOutboxTargets = () => {
+    const targets = new Set<string>();
+    if (!writes) return targets;
+    for (const item of writes.outbox.snapshot()) {
+      if (item.delivery === "seen") continue;
+      const ev = item.signed ?? item.event;
+      for (const targetId of affectedMessageIds(ev)) {
+        targets.add(targetId);
+      }
+    }
+    return targets;
+  };
+  const hasUnsettledOutboxOp = (messageId: string) =>
+    collectUnsettledOutboxTargets().has(messageId);
+  const hasUnsettledOutboxOpAfterReconcile = async (messageId: string) => {
+    if (!writes) return false;
+    const matchingIds: string[] = [];
+    for (const item of writes.outbox.snapshot()) {
+      if (item.delivery === "seen") continue;
+      const ev = item.signed ?? item.event;
+      if (affectedMessageIds(ev).has(messageId)) {
+        matchingIds.push(item.event.id);
+      }
+    }
+    if (!matchingIds.length) return false;
+    try {
+      await writes.reconcileRestored(matchingIds);
+    } catch {
+      return true;
+    }
+    return hasUnsettledOutboxOp(messageId);
+  };
+  const syncWritableChannels = () => {
+    const ids = new Set<string>();
+    for (const channel of channels.queries.list().channels) {
+      if (!channel.cached && channels.canWrite(channel.id)) ids.add(channel.id);
+    }
+    for (const id of channels.retainedChannels()) {
+      if (!channels.queries.get?.(id)?.cached && channels.canWrite(id))
+        ids.add(id);
+    }
+    return [...ids];
+  };
+  threadTitleSync =
+    syncScope && syncOrigin && syncViewer && hasDurableSyncStorage
+      ? createThreadTitleSync({
+          scope: syncScope,
+          origin: syncOrigin,
+          viewer: syncViewer,
+          relayAuthor: transport?.relayAuthor,
+          archiveAuthority: transport?.archiveAuthority,
+          storage:
+            options.threadTitleSyncStorage ??
+            browserThreadTitleSyncStorage(syncScope),
+          partitionEpoch:
+            options.threadTitleSyncEpoch ??
+            (!options.threadTitleSyncStorage &&
+            typeof localStorage !== "undefined"
+              ? browserThreadTitleSyncEpoch(syncScope)
+              : undefined),
+          host: !storeCachedOnly ? transport?.threadTitleSyncHost : undefined,
+          workerFactory: options.threadTitleSyncWorker,
+          createBroadcaster: options.threadTitleSyncBroadcaster,
+          canReadChannel: (id) => {
+            if (closed || revoking || cacheClearing) return false;
+            return !!channels.queries.get?.(id) && canAccess(id);
+          },
+          canWriteChannel: (id) => {
+            if (closed || revoking || cacheClearing || storeCachedOnly)
+              return false;
+            const channel = channels.queries.get?.(id);
+            return !!channel && !channel.cached && channels.canWrite(id);
+          },
+          isCacheClearing: () => Boolean(cacheClearing),
+          validateChannelWrite,
+          writableChannels: syncWritableChannels,
+          isRosterReady: () => {
+            const list = channels.queries.list();
+            return (
+              !storeCachedOnly &&
+              !cacheClearing &&
+              list.status === "ready" &&
+              list.rosterAsOf !== undefined &&
+              !list.channels.some((channel) => channel.cached)
+            );
+          },
+          supportsEdit: () =>
+            !closed && !storeCachedOnly && !!writes?.outbox.supports(40003),
+          findOriginal: findMessage,
+          findLoadedMessage: (channelId, id) =>
+            channels.queries
+              .window(channelId)
+              .rows.find((row) => row.id === id),
+          findLiveTitleAfter: (channelId, id) => {
+            const original = findMessage(id);
+            if (original?.kind !== 9) return undefined;
+            const loadedEvents: EventData[] = [original];
+            for (const [, item] of recent.entries()) {
+              const ev = item.event;
+              if (
+                (ev.kind === 40003 || ev.kind === 5 || ev.kind === 9005) &&
+                ev.tags.some(([n, v]) => n === "h" && v === channelId)
+              )
+                loadedEvents.push(ev);
+            }
+            for (const ev of retainedChannelEvents()) {
+              if (
+                (ev.kind === 40003 || ev.kind === 5 || ev.kind === 9005) &&
+                ev.tags.some(([n, v]) => n === "h" && v === channelId)
+              )
+                loadedEvents.push(ev);
+            }
+            return liveThreadTitleDecision(
+              original,
+              loadedEvents,
+              transport?.archiveAuthority,
+            )?.createdAt;
+          },
+          findOwnTitleEditIds: (channelId, id) => {
+            if (!writes) return [];
+            const ids: string[] = [];
+            for (const item of writes.local.snapshot()) {
+              const ev = item.signed ?? item.event;
+              if (
+                ev.kind === 40003 &&
+                ev.pubkey === syncViewer &&
+                ev.tags.some(([n, v]) => n === "h" && v === channelId) &&
+                ev.tags.some(([n, v]) => n === "e" && v === id) &&
+                ev.tags.some(([n]) => n === "thread-title")
+              ) {
+                ids.push(ev.id);
+              }
+            }
+            return ids;
+          },
+          beginPreflight: async ({ messageId }) => {
+            if (await hasUnsettledOutboxOpAfterReconcile(messageId)) {
+              return { ok: false, reason: "pending-outbox" };
+            }
+            return { ok: true, epoch: messageEditEpochs.get(messageId) ?? 0 };
+          },
+          reserveEdit: async ({
+            messageId,
+            channelId,
+            operationId,
+            createdAt,
+            preflightEpoch,
+          }) => {
+            if (await hasUnsettledOutboxOpAfterReconcile(messageId)) {
+              return { ok: false, reason: "pending-outbox" };
+            }
+            if ((messageEditEpochs.get(messageId) ?? 0) !== preflightEpoch) {
+              return { ok: false, reason: "stale-preflight" };
+            }
+            activeTitleReservations.set(messageId, {
+              operationId,
+              channelId,
+              createdAt,
+            });
+            return { ok: true, epoch: preflightEpoch };
+          },
+          authorizePublish: async ({
+            messageId,
+            channelId,
+            operationId,
+            createdAt,
+            preflightEpoch,
+          }) => {
+            if (await hasUnsettledOutboxOpAfterReconcile(messageId)) {
+              if (
+                activeTitleReservations.get(messageId)?.operationId ===
+                operationId
+              ) {
+                activeTitleReservations.delete(messageId);
+              }
+              return { ok: false, reason: "pending-outbox" };
+            }
+            if ((messageEditEpochs.get(messageId) ?? 0) !== preflightEpoch) {
+              if (
+                activeTitleReservations.get(messageId)?.operationId ===
+                operationId
+              ) {
+                activeTitleReservations.delete(messageId);
+              }
+              return { ok: false, reason: "stale-preflight" };
+            }
+            recordLatestViewerEditAt(channelId, messageId, createdAt);
+            activeTitleReservations.set(messageId, {
+              operationId,
+              channelId,
+              createdAt,
+            });
+            return { ok: true, epoch: preflightEpoch };
+          },
+          releaseEdit: ({ messageId, operationId }) => {
+            if (
+              activeTitleReservations.get(messageId)?.operationId ===
+              operationId
+            ) {
+              activeTitleReservations.delete(messageId);
+            }
+          },
+          releaseAllEdits: () => {
+            activeTitleReservations.clear();
+          },
+          onPeerOutboxActivity: ({ messageId, channelId, createdAt }) => {
+            if (closed) return;
+            if (channelId && createdAt !== undefined) {
+              recordLatestViewerEditAt(channelId, messageId, createdAt);
+            }
+            bumpMessageEditEpoch(messageId);
+          },
+          onPeerOutboxDismissed: (messageId) => {
+            if (closed || !threadTitleSync?.hasRecord(messageId)) return;
+            void hasUnsettledOutboxOpAfterReconcile(messageId).catch(() => {});
+          },
+          onConfirmedEvents: (events) => {
+            if (closed || cacheClearing) return;
+            applyingTitleSyncEvents = true;
+            try {
+              accept(events);
+              for (const event of events) acceptOwnActivity(event);
+            } finally {
+              applyingTitleSyncEvents = false;
+            }
+          },
+          notifyListener: notify,
+          now: storeNow,
+        })
+      : undefined;
+  const stopThreadTitleSyncAccess = threadTitleSync
+    ? channels.queries.subscribeList(() => {
+        threadTitleSync?.syncAccess();
+      })
+    : undefined;
+  let prevUnsettledOutboxTargets = collectUnsettledOutboxTargets();
+  const stopThreadTitleSyncSendObserver =
+    threadTitleSync && writes
+      ? writes.outbox.observeSend((event) => {
+          if (
+            event.kind !== 9 &&
+            event.kind !== 40003 &&
+            event.kind !== 5 &&
+            event.kind !== 9005
+          )
+            return;
+          const ch = event.tags.find(([name]) => name === "h")?.[1];
+          const viewerEditCreatedAt =
+            event.kind === 40003 &&
+            transport?.viewer &&
+            event.pubkey === transport.viewer
+              ? event.created_at
+              : undefined;
+          if (viewerEditCreatedAt !== undefined) {
+            const target = event.tags.find(([name]) => name === "e")?.[1];
+            if (ch && target)
+              recordLatestViewerEditAt(ch, target, viewerEditCreatedAt);
+            if (
+              target &&
+              !event.tags.some(([name]) => name === "thread-title")
+            ) {
+              latestLocalBodyEditId.set(target, event.id);
+            }
+          }
+          for (const targetId of affectedMessageIds(event)) {
+            bumpMessageEditEpoch(targetId, {
+              ...(ch ? { channelId: ch } : {}),
+              ...(viewerEditCreatedAt !== undefined
+                ? { createdAt: viewerEditCreatedAt }
+                : {}),
+            });
+          }
+        })
+      : undefined;
+  const stopThreadTitleSyncDismissObserver =
+    threadTitleSync && writes
+      ? writes.outbox.observeDismiss((item) => {
+          if (item.recovery) return;
+          const ev = item.signed ?? item.event;
+          pendingBodySupersedes.delete(ev.id);
+          bodySupersedeGuards.delete(ev.id);
+          if (
+            ev.kind !== 9 &&
+            ev.kind !== 40003 &&
+            ev.kind !== 5 &&
+            ev.kind !== 9005
+          )
+            return;
+          for (const targetId of affectedMessageIds(ev)) {
+            threadTitleSync?.broadcastOutboxDismissed(targetId);
+          }
+        })
+      : undefined;
+  const stopThreadTitleSyncOutbox =
+    threadTitleSync && writes
+      ? writes.outbox.subscribe(() => {
+          const next = collectUnsettledOutboxTargets();
+          for (const targetId of prevUnsettledOutboxTargets) {
+            if (!next.has(targetId)) threadTitleSync?.wakeIfPending(targetId);
+          }
+          prevUnsettledOutboxTargets = next;
+        })
+      : undefined;
   function ownsMessages(messages: object): boolean {
     return messages === session.messages;
   }
@@ -3522,21 +4181,202 @@ export function createRelaySession(
             },
           })
         : undefined,
-    messages: Object.freeze({
-      ...createMessages(
+    messages: (() => {
+      const copiesOf = (id: string) => [
+        ...new Map(
+          [
+            ...local().map((item) => item.event),
+            ...recent.entries().map(([, item]) => item.event),
+            ...retainedThreadEvents(),
+            ...retainedChannelEvents(),
+          ]
+            .filter((event) =>
+              event.tags.some(
+                ([name, value]) => name === "buzz:copy-of" && value === id,
+              ),
+            )
+            .map((event) => [event.id, event]),
+        ).values(),
+      ];
+      const checkTitleEditFloorReady = () => {
+        if (writes && !writes.isHydrated()) {
+          throw new Error("Message history is still loading. Try again.");
+        }
+        const floorState = threadTitleSync?.editFloorState();
+        if (floorState === "loading") {
+          throw new Error("Message history is still loading. Try again.");
+        }
+        if (floorState === "error") {
+          throw new Error("Local sync storage is unavailable. Try again.");
+        }
+      };
+      const localMinEditCreatedAt = (
+        channelId: string | undefined,
+        targetId: string,
+        nowSec: number,
+      ) => {
+        let minCreatedAt = nowSec;
+        if (channelId) {
+          const memFloor = latestViewerEditAt.get(
+            editFloorKey(channelId, targetId),
+          );
+          if (memFloor !== undefined)
+            minCreatedAt = Math.max(minCreatedAt, memFloor + 1);
+          const reserved = activeTitleReservations.get(targetId);
+          if (reserved && reserved.channelId === channelId)
+            minCreatedAt = Math.max(minCreatedAt, reserved.createdAt + 1);
+        }
+        const hydratedFloor = threadTitleSync?.hydratedEditTimestamp(targetId);
+        if (hydratedFloor !== undefined)
+          minCreatedAt = Math.max(minCreatedAt, hydratedFloor + 1);
+        if (writes) {
+          for (const item of writes.local.snapshot()) {
+            const ev = item.signed ?? item.event;
+            if (
+              ev.kind === 40003 &&
+              ev.pubkey === transport?.viewer &&
+              ev.tags.some(([n, v]) => n === "e" && v === targetId) &&
+              (!channelId ||
+                ev.tags.some(([n, v]) => n === "h" && v === channelId))
+            ) {
+              minCreatedAt = Math.max(minCreatedAt, ev.created_at + 1);
+            }
+          }
+        }
+        return minCreatedAt;
+      };
+      const titleEditCoordination = {
+        async begin(messageId: string) {
+          if (threadTitleSync) checkTitleEditFloorReady();
+          const token = { seenIds: new Set<string>() };
+          let set = activeLegacyTitleReads.get(messageId);
+          if (!set) {
+            set = new Set();
+            activeLegacyTitleReads.set(messageId, set);
+          }
+          set.add(token);
+          const dispose = () => {
+            const current = activeLegacyTitleReads.get(messageId);
+            if (!current) return;
+            current.delete(token);
+            if (!current.size) activeLegacyTitleReads.delete(messageId);
+          };
+          try {
+            const floor = await threadTitleSync?.readEditFloor(messageId);
+            return {
+              bodyEditRevision: floor?.bodyEditRevision ?? 0,
+              hasUnloadedMutation: (loadedIds: ReadonlySet<string>) => {
+                for (const id of token.seenIds) {
+                  if (!loadedIds.has(id)) return true;
+                }
+                if (writes) {
+                  for (const item of writes.local.snapshot()) {
+                    if (item.refused) continue;
+                    const ev = item.signed ?? item.event;
+                    if (
+                      (ev.kind === 40003 ||
+                        ev.kind === 5 ||
+                        ev.kind === 9005) &&
+                      !loadedIds.has(ev.id) &&
+                      ev.tags.some(
+                        ([name, value]) =>
+                          name === "e" &&
+                          !!value &&
+                          (value === messageId || loadedIds.has(value)),
+                      )
+                    ) {
+                      return true;
+                    }
+                  }
+                }
+                return false;
+              },
+              dispose,
+            };
+          } catch (error) {
+            dispose();
+            throw error;
+          }
+        },
+        async commit(
+          messageId: string,
+          snapshot: {
+            bodyEditRevision: number;
+            hasUnloadedMutation: (loadedIds: ReadonlySet<string>) => boolean;
+            dispose: () => void;
+          },
+          loadedIds: ReadonlySet<string>,
+          decisionAfter: number | undefined,
+        ): Promise<
+          { retry: true } | { retry: false; allocatedCreatedAt?: number }
+        > {
+          if (snapshot.hasUnloadedMutation(loadedIds)) return { retry: true };
+          const outboxState =
+            await threadTitleSync?.readLocalOutboxState(messageId);
+          if (outboxState) {
+            const matchesMessage = (event: EventData) =>
+              event.kind === 40003 || event.kind === 5 || event.kind === 9005
+                ? event.tags.some(
+                    ([name, value]) =>
+                      name === "e" &&
+                      !!value &&
+                      (value === messageId || loadedIds.has(value)),
+                  )
+                : false;
+            if (
+              outboxState.pending.some(
+                (event) => !loadedIds.has(event.id) && matchesMessage(event),
+              )
+            ) {
+              throw new Error(
+                "Finish or retry the pending message edit before changing the thread title.",
+              );
+            }
+            if (
+              outboxState.seen.some(
+                (event) => !loadedIds.has(event.id) && matchesMessage(event),
+              )
+            ) {
+              return { retry: true };
+            }
+          }
+          if (snapshot.hasUnloadedMutation(loadedIds)) return { retry: true };
+          if (!threadTitleSync) return { retry: false };
+          const nowMs = (storeNow ?? Date.now)();
+          const nowSec = Math.floor(nowMs / 1000);
+          const original = findMessage(messageId);
+          const channelId = original?.tags.find(([name]) => name === "h")?.[1];
+          const minCreatedAt =
+            decisionAfter !== undefined
+              ? Math.max(nowSec, decisionAfter + 1)
+              : nowSec;
+          const effectiveMin = Math.max(
+            minCreatedAt,
+            localMinEditCreatedAt(channelId, messageId, nowSec),
+          );
+          const allocated = await threadTitleSync.allocateEditTimestamp({
+            messageId,
+            minCreatedAt: effectiveMin,
+            now: nowMs,
+            source: "legacy-title",
+            expectedBodyEditRevision: snapshot.bodyEditRevision,
+            maxCreatedAt: nowSec + 60,
+          });
+          if (snapshot.hasUnloadedMutation(loadedIds)) return { retry: true };
+          if (!allocated) return { retry: false };
+          if (!allocated.allocated) {
+            if (allocated.reason === "body-edit-raced") return { retry: true };
+            throw new Error(
+              "Edits are arriving too quickly or your clock changed. Wait a moment and try again.",
+            );
+          }
+          return { retry: false, allocatedCreatedAt: allocated.createdAt };
+        },
+      };
+      const baseMessages = createMessages(
         writes?.outbox,
         transport?.viewer,
-        (id) => {
-          const outgoing = local().find((item) => item.event.id === id);
-          // The optimistic projection is unsigned even after publication. Use
-          // its admitted signed record when an operation needs source evidence.
-          return (
-            outgoing?.signed ??
-            recent.peek(id)?.event ??
-            retainedEvent(id) ??
-            outgoing?.event
-          );
-        },
+        findMessage,
         emoji.tags,
         validateMentions,
         (id, owner) =>
@@ -3570,22 +4410,7 @@ export function createRelaySession(
         transport?.archiveAuthority,
         profiles.queries,
         dmPartners,
-        (id) => [
-          ...new Map(
-            [
-              ...local().map((item) => item.event),
-              ...recent.entries().map(([, item]) => item.event),
-              ...retainedThreadEvents(),
-              ...retainedChannelEvents(),
-            ]
-              .filter((event) =>
-                event.tags.some(
-                  ([name, value]) => name === "buzz:copy-of" && value === id,
-                ),
-              )
-              .map((event) => [event.id, event]),
-          ).values(),
-        ],
+        copiesOf,
         invocationScope,
         // find() also reads the local writes, which can change apart from the
         // outbox snapshot a caller holds.
@@ -3686,29 +4511,60 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
-      ),
-      /** UI eligibility only; signing/publication recheck the same role proof. */
-      canRetry(event: Pick<EventData, "kind" | "tags">) {
-        const id = event.tags.find(([key]) => key === "h")?.[1];
-        const channel = channels.queries
-          .list()
-          .channels.find((item) => item.id === id);
-        if (
-          closed ||
-          !channel ||
-          channel.archived ||
-          channel.cached ||
-          !channels.canParticipate(channel.id)
-        )
-          return false;
-        try {
-          validateChannelWrite(event);
-          return true;
-        } catch {
-          return false;
-        }
-      },
-    }),
+        titleEditCoordination,
+      );
+      return Object.freeze({
+        ...baseMessages,
+        async setThreadTitle(
+          message: Parameters<typeof baseMessages.setThreadTitle>[0],
+          claimed: Parameters<typeof baseMessages.setThreadTitle>[1],
+        ): Promise<string> {
+          const startedAtMs = (storeNow ?? Date.now)();
+          const editId = await baseMessages.setThreadTitle(message, claimed);
+          const sent = writes?.outbox
+            .snapshot()
+            .find((item) => item.event.id === editId);
+          const createdAt = sent?.signed?.created_at ?? sent?.event.created_at;
+          await threadTitleSync?.recordLocalTitleEdit(
+            message.id,
+            editId,
+            createdAt,
+          );
+          await threadTitleSync?.supersedePending(
+            message.id,
+            startedAtMs,
+            editId,
+          );
+          return editId;
+        },
+        /** UI eligibility only; signing/publication recheck the same role proof. */
+        canRetry(event: Pick<EventData, "kind" | "tags">) {
+          const id = event.tags.find(([key]) => key === "h")?.[1];
+          const channel = channels.queries
+            .list()
+            .channels.find((item) => item.id === id);
+          if (
+            closed ||
+            !channel ||
+            channel.archived ||
+            channel.cached ||
+            !channels.canParticipate(channel.id)
+          )
+            return false;
+          try {
+            validateChannelWrite(event);
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        /** Optional local-save and off-thread background sync capability for
+         * claiming or withdrawing NIP-TT thread titles on the viewer's own
+         * top-level messages. `set` is exposed only when the session supports
+         * durable writes and off-thread background sync. */
+        threadTitleSync: threadTitleSync?.api as ThreadTitleSync | undefined,
+      });
+    })(),
     /** An owned bounded thread reader. Dispose on close; the session retains access/lifetime authority. */
     thread(
       channelId: string,
@@ -5041,11 +5897,34 @@ export function createRelaySession(
   return {
     session,
     async restore() {
-      await Promise.all([channels.restore(), sidebarPreferences.ready]);
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const syncReady = threadTitleSync
+        ? Promise.race([
+            threadTitleSync.api.ready().catch(() => {}),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 250);
+            }),
+          ]).finally(() => {
+            if (timer !== undefined) clearTimeout(timer);
+          })
+        : Promise.resolve();
+      await Promise.all([
+        channels.restore(),
+        sidebarPreferences.ready,
+        syncReady,
+      ]);
+      threadTitleSync?.syncAccess();
+      void threadTitleSync?.api
+        .ready()
+        .then(() => {
+          if (!closed) threadTitleSync?.syncAccess();
+        })
+        .catch(() => {});
     },
     async clearCache() {
       // Keep memory admission closed through asynchronous and overlapping purges.
       cacheClearing++;
+      threadTitleSync?.syncAccess();
       try {
         accessEpoch++;
         localEpoch++;
@@ -5094,11 +5973,24 @@ export function createRelaySession(
         if (failed?.status === "rejected") throw failed.reason;
       } finally {
         cacheClearing--;
+        if (!closed && cacheClearing === 0) {
+          threadTitleSync?.syncAccess();
+          threadTitleSync?.wake();
+        }
       }
     },
     dispose() {
       closed = true;
       resumes.clear();
+      stopThreadTitleSyncSendObserver?.();
+      stopThreadTitleSyncDismissObserver?.();
+      stopThreadTitleSyncOutbox?.();
+      stopThreadTitleSyncAccess?.();
+      threadTitleSync?.dispose();
+      activeTitleReservations.clear();
+      latestLocalBodyEditId.clear();
+      pendingBodySupersedes.clear();
+      bodySupersedeGuards.clear();
       stopLiveRecovery();
       recovery?.dispose();
       repositories.clearHomes();

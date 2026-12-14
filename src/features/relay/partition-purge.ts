@@ -6,6 +6,7 @@ import { clearNativeMedia, nativeMediaUsage } from "./native";
 import { createHeadPersistence } from "./persistence";
 import { purgeReadStateStorage } from "./read-state-storage";
 import { purgeSoloModelPicks } from "../messages/solo-model-picks-storage";
+import { purgeThreadTitleSyncStorage } from "./thread-title-sync-storage";
 
 type Attempt = (store: string, work: () => Promise<void>) => Promise<void>;
 
@@ -62,5 +63,8 @@ export async function purgeRelayPartition(
   await attempt("artifacts", () => purgeArtifactStorage(viewer, origin));
   await attempt("model and effort choices", () =>
     purgeSoloModelPicks(partition),
+  );
+  await attempt("thread title sync", () =>
+    purgeThreadTitleSyncStorage(partition),
   );
 }

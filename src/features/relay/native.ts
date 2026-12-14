@@ -105,7 +105,16 @@ import {
 import { nativeSidebar } from "./native-sidebar";
 import { liveReplayLag } from "./live";
 import { scheduledSendLimits as readScheduledSendLimits } from "./scheduled-sends-protocol";
-import { readApiFailure, type CommunityRefusal } from "./http-admission";
+import {
+  ApiNotSent,
+  ApiPaused,
+  readApiFailure,
+  type CommunityRefusal,
+} from "./http-admission";
+import {
+  MESSAGE_TOO_LARGE_ERROR,
+  validateThreadTitleEditTemplate,
+} from "./thread-title-sync-engine";
 
 async function nativeReadInvoke<T>(
   command: string,
@@ -603,6 +612,90 @@ export async function connectNativeTransport(
   return {
     ...transport,
     observeRefusal,
+    threadTitleSyncHost: {
+      kind: "native-ipc" as const,
+      async http(path, body, requestSignal) {
+        requestSignal.throwIfAborted();
+        try {
+          const response = await admitSignedRequest(
+            origin,
+            transport.viewer,
+            () => nativeRelayRequest(origin, path, body, requestSignal),
+            requestSignal,
+            "background",
+          );
+          requestSignal.throwIfAborted();
+          const headers: Record<string, string> = {};
+          response.headers.forEach((value, key) => {
+            headers[key] = value;
+          });
+          return {
+            status: response.status,
+            headers,
+            body: await response.text(),
+          };
+        } catch (error) {
+          if (
+            path === "/events" &&
+            (error instanceof ApiPaused || error instanceof ApiNotSent)
+          ) {
+            const notSent = new PublishNotSent(error.message);
+            if (
+              error instanceof ApiPaused &&
+              error.retryAfterMs !== undefined
+            ) {
+              (notSent as Error & { retryAfterMs?: number }).retryAfterMs =
+                error.retryAfterMs;
+            }
+            throw notSent;
+          }
+          throw error;
+        }
+      },
+      async sign(template, signSignal) {
+        signSignal.throwIfAborted();
+        validateThreadTitleEditTemplate(template);
+        if (
+          !template.tags.some(([n, v]) => n === "h" && !!v) ||
+          !template.tags.some(([n, v]) => n === "e" && !!v) ||
+          template.tags.filter(([n]) => n === "thread-title").length !== 1 ||
+          !template.tags.some(
+            ([n, v]) => n === "thread-title" && (v === "1" || v === "0"),
+          )
+        )
+          throw new PublishRejected("Invalid thread-title edit template");
+        const { kind, created_at, tags, content } = template;
+        let result: unknown;
+        try {
+          result = await invoke<unknown>("relay_sign", {
+            community: origin,
+            event: { kind, created_at, tags, content },
+          });
+        } catch (error) {
+          const text =
+            typeof error === "string"
+              ? error
+              : error instanceof Error
+                ? error.message
+                : "";
+          if (text === "Relay event is too large")
+            throw new PublishRejected(MESSAGE_TOO_LARGE_ERROR);
+          if (text === "Message rejected")
+            throw new PublishRejected("Invalid thread-title edit template");
+          throw error;
+        }
+        signSignal.throwIfAborted();
+        return result;
+      },
+      verifySignatures: verifyNativeSignatures,
+      isNotSent(error: unknown) {
+        return (
+          error instanceof ApiPaused ||
+          error instanceof ApiNotSent ||
+          Boolean(writer.isNotSent?.(error))
+        );
+      },
+    },
     ...(activityApi
       ? {
           activityApi: {

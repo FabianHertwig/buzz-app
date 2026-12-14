@@ -486,6 +486,37 @@ wire body), for a withdrawal that would drop `message-data`, for a message that
 shows its agent owner's edit, and when the read fails. It resolves to the
 edit's event ID; delivery follows the outbox like any edit.
 
+When you want a thread-title choice to commit locally before any relay round
+trip and synchronize off the UI thread, feature-detect
+`session.messages.threadTitleSync`:
+
+```ts
+const { threadTitleSync, setThreadTitle } =
+  ctx.relay.snapshot().session.messages;
+if (typeof threadTitleSync?.set === "function") {
+  const receipt = await threadTitleSync.set(message, true);
+  // receipt.durability === "saved", receipt.status === "pending"
+} else if (typeof setThreadTitle === "function") {
+  await setThreadTitle(message, true);
+}
+```
+
+- `threadTitleSync.set` is optional and present only on sessions that support
+  durable local storage and off-thread background sync; older hosts and
+  read-only or cached sessions omit it.
+- `threadTitleSync.get(channelId, messageId)` returns a reference-stable
+  `ThreadTitleSyncRecord | undefined` suited for `useSyncExternalStore` with
+  `threadTitleSync.subscribe`, restricted to locally authorized records for the
+  session's community, viewer and readable channels, and invalidated on access
+  loss or session replacement. `threadTitleSync.ready()` resolves once initial
+  local storage hydration finishes.
+- Each local save increments `revision` (ordering local choices only) and syncs
+  through a background worker using the same author, audience, access, latest
+  edit, deletion and attachment/emoji preservation rules as `setThreadTitle`.
+  Status moves from `"pending"` to `"confirmed"`, `"refused"` or `"unknown"`,
+  recovering uncertain deliveries by readback without duplicate edits or stale
+  rollbacks.
+
 ### Customize a thread-title gutter mark
 
 On hosts with `ctx.conversation.registerGutterMark`, a plugin can supply a kind

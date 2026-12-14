@@ -1052,3 +1052,47 @@ it("broker transport chunks /verify-signatures requests, exposes verifyStored, a
   await expect(pending).rejects.toMatchObject({ name: "AbortError" });
   expect(verifySignal?.aborted).toBe(true);
 });
+
+it("exposes broker threadTitleSyncHost only when kind 40003 is writable, and omits it on raw signed transport", async () => {
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      viewer: key.pubkey,
+      relayAuthor: "relay",
+      relayUrl: "https://relay.test",
+      writeKinds: [9, 40003],
+    }),
+  );
+  const writable = await connectBrokerTransport();
+  expect(writable.threadTitleSyncHost).toMatchObject({
+    kind: "broker",
+    endpoint: "/api/relay",
+  });
+
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      viewer: key.pubkey,
+      relayAuthor: "relay",
+      relayUrl: "https://relay.test",
+      writeKinds: [9],
+    }),
+  );
+  const noEdit = await connectBrokerTransport();
+  expect(noEdit.threadTitleSyncHost).toBeUndefined();
+
+  vi.stubGlobal("fetch", async () =>
+    Response.json({
+      viewer: key.pubkey,
+      relayAuthor: "relay",
+      relayUrl: "https://relay.test",
+    }),
+  );
+  const readOnly = await connectBrokerTransport();
+  expect(readOnly.threadTitleSyncHost).toBeUndefined();
+
+  const direct = await connectSignedTransport(
+    hostSigner(key),
+    "https://relay.test",
+    "relay",
+  );
+  expect(direct.threadTitleSyncHost).toBeUndefined();
+});

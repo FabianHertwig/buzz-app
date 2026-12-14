@@ -11,6 +11,10 @@ import { cp, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { diffHighlighterAliases } from "../../scripts/diff-highlighter-aliases.mjs";
+import {
+  devWorkerAliases,
+  workerConfig,
+} from "../../scripts/worker-config.mjs";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
@@ -44,9 +48,23 @@ function fixtureConfig({ plugins = [], optimizeDeps: custom, css, ...config }) {
   const flat = plugins.flat(Infinity).filter(Boolean);
   const isReact = (plugin) => plugin.name.startsWith("vite:react");
   const framework = flat.filter(isReact);
+  const existingAlias = config.resolve?.alias;
+  const alias = Array.isArray(existingAlias)
+    ? [...existingAlias, ...devWorkerAliases]
+    : existingAlias
+      ? [
+          ...Object.entries(existingAlias).map(([find, replacement]) => ({
+            find,
+            replacement,
+          })),
+          ...devWorkerAliases,
+        ]
+      : devWorkerAliases;
   return {
     ...config,
     root,
+    resolve: { ...config.resolve, alias },
+    worker: workerConfig,
     plugins: [
       ...(framework.length ? framework : react()),
       fixturePlugin(flat.filter((plugin) => !isReact(plugin))),
@@ -165,8 +183,8 @@ export async function previewFixtures(pages, { production = false } = {}) {
       plugins: [react()],
       // As in the app build, so diff fixtures load the grammars that ship.
       resolve: { alias: diffHighlighterAliases },
-      // As in vite.config.ts, for the diff highlighting worker.
-      worker: { format: "es" },
+      // As in vite.config.ts, for ES workers and worker export conditions.
+      worker: workerConfig,
       ...(production
         ? { mode: "production" }
         : {

@@ -59,6 +59,13 @@ vi.mock("../artifact-storage/store", () => ({
       : record("artifacts", viewer, origin),
 }));
 
+vi.mock("../relay/thread-title-sync-storage", () => ({
+  purgeThreadTitleSyncStorage: (scope: string) =>
+    typeof indexedDB === "undefined"
+      ? Promise.resolve()
+      : record("thread title sync", scope),
+}));
+
 const viewer = "a".repeat(64);
 const other = "b".repeat(64);
 const origin = "https://left.example";
@@ -171,6 +178,7 @@ it("purges the relay's heads, read state and outbox for the exact partition, in 
     ["outbox", `${origin}:${viewer}`],
     ["artifacts", viewer, origin],
     ["model choices", `${origin}:${viewer}`],
+    ["thread title sync", `${origin}:${viewer}`],
   ]);
 });
 
@@ -190,16 +198,19 @@ it("reports each failed relay store by name, closes heads and still clears the o
   const reads = new Error("read state blocked");
   const artifacts = new Error("artifacts blocked");
   const choices = new Error("choices blocked");
+  const threadTitleSync = new Error("thread title sync blocked");
   relay.fail
     .set("heads.clear", heads)
     .set("read state", reads)
     .set("artifacts", artifacts)
-    .set("model choices", choices);
+    .set("model choices", choices)
+    .set("thread title sync", threadTitleSync);
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([
     { store: "channel heads", error: heads },
     { store: "read state", error: reads },
     { store: "artifacts", error: artifacts },
     { store: "model and effort choices", error: choices },
+    { store: "thread title sync", error: threadTitleSync },
   ]);
   expect(relay.calls.map(([name]) => name)).toEqual([
     "heads",
@@ -211,6 +222,7 @@ it("reports each failed relay store by name, closes heads and still clears the o
     "outbox",
     "artifacts",
     "model choices",
+    "thread title sync",
   ]);
   expect(warn.mock.calls).toEqual([
     [`Couldn't clear channel heads for ${origin} on this device`, heads],
@@ -219,6 +231,10 @@ it("reports each failed relay store by name, closes heads and still clears the o
     [
       `Couldn't clear model and effort choices for ${origin} on this device`,
       choices,
+    ],
+    [
+      `Couldn't clear thread title sync for ${origin} on this device`,
+      threadTitleSync,
     ],
   ]);
 });

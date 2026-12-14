@@ -58,6 +58,10 @@ type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
   /** NIP-AP: created_at of the newest observed head this event replaces. On
    * an edit (40003): the newest observed edit of its target it must follow. */
   supersedes?: number;
+  /** Optional shared-storage allocated `created_at` (seconds) for coordinated
+   * multi-window kind-40003 edits; outbox still enforces local floors and clock
+   * skew bounds without changing persisted outbox records. */
+  allocatedCreatedAt?: number;
 };
 type Replacement = {
   input(): OutboxInput | undefined;
@@ -266,9 +270,18 @@ export function createOutbox(
     needsReceipt = () => false,
     onReceipt = (_event: EventData, _message: string | undefined) => {},
     clock = new MessageClock(),
+    editTimestampFloor,
   }: {
     /** The session's send clock, shared with its rendered views. */
     clock?: MessageClock;
+    /** Optional lower bound (seconds) from coordinated out-of-band edit writers
+     * for the same `(channelId, targetId)`, so ordinary edits strictly outrank
+     * recently reserved or published edits within the same second without
+     * changing persisted outbox records. */
+    editTimestampFloor?: (
+      channelId: string,
+      targetId: string,
+    ) => number | undefined;
     timeoutMs?: number;
     /** Commands await their receipt even after a verified echo. Never persisted. */
     needsReceipt?: (event: EventData) => boolean;
@@ -278,11 +291,12 @@ export function createOutbox(
     profiling?: RelayProfiler;
     notifyListener?: (listener: () => void) => void;
     /** Read-only pre-dispatch work under the attempt deadline. The returned
-     * synchronous check runs with no await between it and publisher entry. */
+     * synchronous check runs with no await between it and publisher entry;
+     * returning `"retire"` drops a superseded internal operation cleanly. */
     preparePublish?: (
       event: RelayEvent,
       signal: AbortSignal,
-    ) => Promise<(() => void) | undefined>;
+    ) => Promise<(() => void) | "retire" | undefined>;
     /** Work a signed event waits for before it publishes, such as its
      * channel's creation. A held event takes no delivery slot, and its
      * deadline starts when the hold ends; a rejected hold fails it. */
@@ -301,6 +315,9 @@ export function createOutbox(
   let snapshot: readonly OutgoingEvent[] = freezeArray([]);
   // Hydrated receipts are observations, not delivery owned by this window.
   const restoredReceipts = new Set<string>();
+  // IDs known to have been written to or loaded from shared storage by this window.
+  const persistedIds = new Set<string>();
+  let saveGeneration = 0;
   let visible: readonly OutgoingEvent[] = snapshot;
   let finalSnapshot: readonly OutgoingEvent[] | undefined;
   let finalVisible: readonly OutgoingEvent[] | undefined;
@@ -441,10 +458,14 @@ export function createOutbox(
     for (const listener of listeners) notifyListener(listener);
   };
   /** Remove an entry whose removal is durable. */
-  const drop = (id: string) => {
-    const dismissed = snapshot.find((item) => item.event.id === id);
+  const drop = (id: string, notifyDismiss = true) => {
+    const dismissed = notifyDismiss
+      ? snapshot.find((item) => item.event.id === id)
+      : undefined;
     deliveryWork.delete(id);
     completed.delete(id);
+    persistedIds.delete(id);
+    restoredReceipts.delete(id);
     snapshot = freezeArray(snapshot.filter((item) => item.event.id !== id));
     notify();
     if (dismissed)
@@ -459,6 +480,7 @@ export function createOutbox(
     for (const id of ids)
       if (find(id) && !present.has(id)) {
         storage.forget?.(id);
+        persistedIds.delete(id);
         restoredReceipts.delete(id);
         drop(id);
       }
@@ -469,6 +491,7 @@ export function createOutbox(
     addition?: OutgoingEvent,
     retired?: ReadonlySet<string>,
   ) => {
+    saveGeneration += 1;
     const queued = profiling.start("outbox.queue", id);
     const work = durable
       .catch(() => {})
@@ -510,6 +533,9 @@ export function createOutbox(
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
           }
+          for (const rec of records) persistedIds.add(rec.event.id);
+          if (action === "dismiss") persistedIds.delete(id);
+          for (const old of retired ?? []) persistedIds.delete(old);
           // The replacement joins visible intent only with durable retirement.
           // Other queued saves must never observe two unresolved recovery keys.
           if (addition) snapshot = freezeArray([...snapshot, addition]);
@@ -637,6 +663,7 @@ export function createOutbox(
           (item.event.kind === 9007 && confirmedKeep?.(item.event)))
       )
         completed.set(item.event.id, item);
+    for (const item of restored) persistedIds.add(item.event.id);
     for (const item of pending) restoredReceipts.add(item.event.id);
     snapshot = freezeArray([...pending, ...snapshot]);
     notify();
@@ -796,6 +823,10 @@ export function createOutbox(
       // Preparation cannot make delivery uncertain. Only entering the actual
       // transport publisher crosses that boundary, including for signed retries.
       if (closed || !find(id)) return;
+      if (check === "retire") {
+        retireFulfilled(id);
+        return;
+      }
       signal.throwIfAborted();
       const publish = () =>
         profiling.measureAsync("send.publish", id, () => {
@@ -928,7 +959,7 @@ export function createOutbox(
   };
   /** Persist replacement intent and retire its verified predecessor in one save. */
   function enqueue(
-    { supersedes, ...input }: OutboxInput,
+    { supersedes, allocatedCreatedAt, ...input }: OutboxInput,
     recovery?: OutboxRecovery,
     active?: () => boolean,
     {
@@ -1015,6 +1046,12 @@ export function createOutbox(
       // without changing the protocol's event-ID tie-break.
       if (supersedes !== undefined)
         createdAt = Math.max(createdAt, supersedes + 1);
+      if (allocatedCreatedAt !== undefined)
+        createdAt = Math.max(createdAt, allocatedCreatedAt);
+      if (target && channel && editTimestampFloor) {
+        const floor = editTimestampFloor(channel, target);
+        if (floor !== undefined) createdAt = Math.max(createdAt, floor + 1);
+      }
       for (const { event } of visible) {
         if (
           target &&
@@ -1480,6 +1517,65 @@ export function createOutbox(
       subscribe: (listener: () => void) => subscribe(localListeners, listener),
     }),
     ready,
+    isHydrated: () => hydrated,
+    /** Drop persisted inactive entries that another window already dismissed or
+     * settled to `seen` in shared storage, while preserving recovery-owned rows,
+     * active sends, and still-unsettled entries. */
+    async reconcileRestored(ids: readonly string[]) {
+      const canReconcile = (id: string) => {
+        const item = find(id);
+        return Boolean(
+          item &&
+            !item.recovery &&
+            item.delivery !== "sending" &&
+            (restoredReceipts.has(id) || persistedIds.has(id)) &&
+            !attempts.has(id) &&
+            !dismissing.has(id) &&
+            !swaps.has(id),
+        );
+      };
+      if (!ids.some(canReconcile)) return;
+      await durable.catch(() => {});
+      if (closed) return;
+      const stale = new Set(ids.filter(canReconcile));
+      if (!stale.size) return;
+      const saveGen = saveGeneration;
+      const loaded = await storage.load({ readOnly: true });
+      if (closed || saveGeneration !== saveGen) return;
+      const byId = new Map(loaded.map((item) => [item.event.id, item]));
+      for (const id of stale) {
+        if (!canReconcile(id)) continue;
+        const shared = byId.get(id);
+        if (!shared) {
+          storage.forget?.(id);
+          persistedIds.delete(id);
+          restoredReceipts.delete(id);
+          drop(id, false);
+          continue;
+        }
+        if (
+          !shared.recovery &&
+          (shared.delivery === "seen" ||
+            (shared.event.kind === 9000 && shared.acknowledged))
+        ) {
+          const decoded = decode(shared);
+          storage.forget?.(id);
+          deliveryWork.delete(id);
+          persistedIds.delete(id);
+          restoredReceipts.delete(id);
+          if (
+            !confirmedInvalidated ||
+            (decoded.event.kind === 9007 && confirmedKeep?.(decoded.event))
+          ) {
+            completed.set(id, decoded);
+          }
+          snapshot = freezeArray(
+            snapshot.filter((item) => item.event.id !== id),
+          );
+          notify();
+        }
+      }
+    },
     /** Fetched/confirmed evidence is disposable; pending intent is not. A revoke
      * during async hydration fences that old confirmed cache, not its writes. */
     purgeConfirmed(keep: (event: EventData) => boolean) {

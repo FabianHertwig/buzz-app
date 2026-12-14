@@ -1,4 +1,5 @@
 import { fixtureAliases } from "../relay-config.ts";
+import { workerConfig } from "../../scripts/worker-config.mjs";
 import { build } from "./vite-server.mjs";
 import react from "@vitejs/plugin-react";
 import { cp, mkdtemp, readdir, readFile, rm } from "node:fs/promises";
@@ -151,8 +152,8 @@ export async function buildApp(
         emptyOutDir: true,
         ...profiledBuild,
       },
-      // As in vite.config.ts, for the diff highlighting worker.
-      worker: { format: "es" },
+      // As in vite.config.ts, for ES workers and worker export conditions.
+      worker: workerConfig,
     };
     // Fixture histories are signed in 2023, so the 30-day read floor would read
     // every one of them. Journeys assert unread behavior, not retention; the

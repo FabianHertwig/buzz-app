@@ -101,6 +101,25 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
+  /** Optional cross-window coordination for `setThreadTitle` so stale relay
+   * reads retry when an edit arrives mid-read and timestamps allocate atomically. */
+  titleEditCoordination?: {
+    begin(messageId: string): Promise<{
+      bodyEditRevision: number;
+      hasUnloadedMutation: (loadedIds: ReadonlySet<string>) => boolean;
+      dispose: () => void;
+    }>;
+    commit(
+      messageId: string,
+      snapshot: {
+        bodyEditRevision: number;
+        hasUnloadedMutation: (loadedIds: ReadonlySet<string>) => boolean;
+        dispose: () => void;
+      },
+      loadedIds: ReadonlySet<string>,
+      decisionAfter: number | undefined,
+    ): Promise<{ retry: true } | { retry: false; allocatedCreatedAt?: number }>;
+  },
 ) {
   const writer = (
     kind: number,
@@ -912,38 +931,67 @@ export function createMessages(
       const owner = await verifiedOwner(
         messageAuthor(original, signingAuthority),
       );
-      // The body comes from the relay, never the caller or a window that may
-      // have missed an edit: a stale body would roll that edit back.
-      const current = await currentMessage(original, owner);
-      if (!current) throw new Error("This message was deleted");
-      const { row, events } = current;
-      // An agent owner's edit shows, but a decision copies only the signer's
-      // edits: republishing those would roll the owner's edit back.
-      if (
-        row.editId &&
-        events.find((event) => event.id === row.editId)?.pubkey !==
-          original.pubkey
-      )
-        throw new Error("This message shows an edit by someone else");
-      if (claimed && !canClaimThreadTitle(row))
-        throw new Error("This message can’t be shown as a thread title");
-      if (!claimed && row.messageData)
-        throw new Error(
-          "This message’s structured data can’t be kept in an edit",
-        );
-      const decision = threadTitleDecision(
-        original,
-        events,
-        claimed,
-        row.attachmentSourceId,
+      const maxAttempts = titleEditCoordination ? 4 : 1;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const snapshot = titleEditCoordination
+          ? await titleEditCoordination.begin(original.id)
+          : undefined;
+        try {
+          // The body comes from the relay, never the caller or a window that may
+          // have missed an edit: a stale body would roll that edit back.
+          const current = await currentMessage(original, owner);
+          if (!current) throw new Error("This message was deleted");
+          const { row, events } = current;
+          // An agent owner's edit shows, but a decision copies only the signer's
+          // edits: republishing those would roll the owner's edit back.
+          if (
+            row.editId &&
+            events.find((event) => event.id === row.editId)?.pubkey !==
+              original.pubkey
+          )
+            throw new Error("This message shows an edit by someone else");
+          if (claimed && !canClaimThreadTitle(row))
+            throw new Error("This message can’t be shown as a thread title");
+          if (!claimed && row.messageData)
+            throw new Error(
+              "This message’s structured data can’t be kept in an edit",
+            );
+          const decision = threadTitleDecision(
+            original,
+            events,
+            claimed,
+            row.attachmentSourceId,
+          );
+          if (!decision.content.trim()) throw new Error("Message is empty");
+          let allocatedCreatedAt: number | undefined;
+          if (titleEditCoordination && snapshot) {
+            const loadedIds = new Set(events.map((event) => event.id));
+            const result = await titleEditCoordination.commit(
+              original.id,
+              snapshot,
+              loadedIds,
+              decision.after,
+            );
+            if (result.retry || snapshot.hasUnloadedMutation(loadedIds))
+              continue;
+            allocatedCreatedAt = result.allocatedCreatedAt;
+          }
+          return outbox.send({
+            kind: 40003,
+            content: decision.content,
+            tags: [["h", channelId], ["e", original.id], ...decision.tags],
+            ...(decision.after !== undefined
+              ? { supersedes: decision.after }
+              : {}),
+            ...(allocatedCreatedAt !== undefined ? { allocatedCreatedAt } : {}),
+          });
+        } finally {
+          snapshot?.dispose();
+        }
+      }
+      throw new Error(
+        "This message was edited while updating its thread title. Try again.",
       );
-      if (!decision.content.trim()) throw new Error("Message is empty");
-      return outbox.send({
-        kind: 40003,
-        content: decision.content,
-        tags: [["h", channelId], ["e", original.id], ...decision.tags],
-        ...(decision.after !== undefined ? { supersedes: decision.after } : {}),
-      });
     },
     /** Verified owner edit. Empty text removes the message, as in the composer.
      * As a guest it signs only once `profiles.owner` names the viewer; an

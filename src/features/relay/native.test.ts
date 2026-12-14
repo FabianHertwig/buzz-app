@@ -2456,6 +2456,45 @@ it("signs only checked read state intents, rebuilt without extra fields", async 
   expect(requests).toHaveLength(sent);
 });
 
+it("exposes native-ipc threadTitleSyncHost returning raw HTTP responses and native signing", async () => {
+  const transport = await connectNativeTransport(community);
+  const host = transport.threadTitleSyncHost;
+  expect(host?.kind).toBe("native-ipc");
+  if (host?.kind !== "native-ipc") return;
+
+  const signal = new AbortController().signal;
+  respond = () => ({ status: 200, body: [] });
+  const queryRes = await host.http(
+    "/query",
+    [{ kinds: [9], limit: 1 }],
+    signal,
+  );
+  expect(queryRes.status).toBe(200);
+  expect(queryRes.body).toBe("[]");
+  expect(requests.at(-1)).toMatchObject({ path: "/query", method: "POST" });
+
+  const signedEdit = await host.sign(
+    {
+      kind: 40003,
+      created_at: 1_700_000_010,
+      tags: [
+        ["h", "alpha"],
+        ["e", "a".repeat(64)],
+        ["thread-title", "1"],
+      ],
+      content: "Title",
+    },
+    signal,
+  );
+  expect(signedEdit).toMatchObject({ kind: 40003, pubkey: viewer.pubkey });
+
+  respond = () => ({ status: 200, body: { accepted: true } });
+  const publishRes = await host.http("/events", signedEdit, signal);
+  expect(publishRes.status).toBe(200);
+  expect(requests.at(-1)).toMatchObject({ path: "/events", method: "POST" });
+  expect(typeof host.verifySignatures).toBe("function");
+});
+
 // Last in the file: its rate limit pauses this community's shared lane.
 it("a relay /buzz/v1 refusal keeps its status and code natively; a rate limit pauses the lane", async () => {
   discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
