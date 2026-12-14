@@ -1,4 +1,8 @@
-import { isThreadTitleLine, threadTitleText } from "./thread-title-line";
+import {
+  isAttachmentFilenameTitle,
+  isThreadTitleLine,
+  threadTitleText,
+} from "./thread-title-line";
 import { ForwardedMessage } from "./ForwardedMessage";
 import { DownloadImagesMenuItem } from "./MediaDownloadAction";
 import { requestWork, isSettledWork } from "../agents/request-work";
@@ -34,6 +38,7 @@ import {
   CaretRightIcon,
   DotsThreeIcon,
   LightningIcon,
+  PaperclipIcon,
   RobotIcon,
   InfoIcon,
 } from "../../shared/design-system/icons";
@@ -127,11 +132,9 @@ import {
 } from "./MessageAttachments";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import { useComposerScope } from "./composer-overlay";
-import {
-  safeMessageUrl,
-  projectMarkdownAttachments,
-} from "../relay/message-content";
+import { projectMarkdownAttachments } from "../relay/message-content";
 import styles from "./Messages.module.css";
+import { isAttachmentOnly, ownsSurface } from "./message-grouping";
 import { LinkPreviews } from "./LinkPreviews";
 import { LinkDismissalScope } from "./LinkDismissalScope";
 import { previewCards } from "./preview-links";
@@ -178,6 +181,9 @@ export type MessageLinkOrigin = Readonly<{
 }>;
 export type MessageRowProps = {
   row: ChannelMessage;
+  /** Floating actions stay below this header while it is mounted. The caller
+   * owns the ref and sticky layout; omitted or detached refs use normal bounds. */
+  actionHeaderRef?: RefObject<HTMLElement | null> | undefined;
   /** Read-only presentations can retain their own prose highlighting. */
   bodyContent?: ReactNode;
   /** Narrow previews use the available width without opposite-avatar clearance. */
@@ -244,6 +250,9 @@ export type MessageRowProps = {
   viewer?: string | undefined;
   stackPrevious?: boolean;
   stackNext?: boolean;
+  /** The row it stacks under also owns its surface (see `ownsSurface`), so
+   * the two share one ungrouped gap instead of each adding its own. */
+  previousOwnsSurface?: boolean;
   alignViewer?: boolean;
 
   mediaMode?: "inline" | "thread";
@@ -346,6 +355,7 @@ const FullMessageRow = memo(function MessageRow(props: MessageContentProps) {
 });
 function MessageRowContent({
   row,
+  actionHeaderRef,
   bodyContent,
   fullWidth = false,
   shownRow,
@@ -385,6 +395,7 @@ function MessageRowContent({
   viewer = session?.viewer,
   stackPrevious = layout === "continuation",
   stackNext: stacksNext = false,
+  previousOwnsSurface = false,
   representedAgents,
   repliedAgents,
   followingAgents,
@@ -736,12 +747,7 @@ function MessageRowContent({
     timeReply && !row.forward
       ? { ...shown, content: timeReply.content }
       : shown;
-  const attachmentOnly =
-    !row.content.trim() &&
-    !row.diff &&
-    !row.agentEnvelope &&
-    row.attachments.length > 0 &&
-    row.attachments.every((attachment) => !!safeMessageUrl(attachment.url));
+  const attachmentOnly = isAttachmentOnly(row);
   // Own-message surface colours apply to a bubble, never to a shown thread root.
   const ownBubble =
     !flat &&
@@ -979,11 +985,10 @@ function MessageRowContent({
   const editedInBody = markdownBody && !row.forward;
   // A renderer that draws the whole message owns its surface, like a diff;
   // its fallback text goes back in the bubble.
-  const unboxed =
-    !!row.diff ||
-    (bodyShown &&
-      !!messageRenderer?.ownsSurface &&
-      messageRenderer !== failedRenderer);
+  const unboxed = ownsSurface(
+    row,
+    messageRenderer !== failedRenderer ? messageRenderer : undefined,
+  );
   const linkPreviewRegistry = extensions?.linkPreviews;
   const previewed = useMemo(
     () =>
@@ -1309,6 +1314,7 @@ function MessageRowContent({
     <MessageActionBar
       withToolbar={withToolbar}
       rowRef={rowRef}
+      actionHeaderRef={actionHeaderRef}
       menuTriggerRef={menuTrigger}
       messageId={row.id}
       onForward={forward ? () => forward(row) : undefined}
@@ -1761,6 +1767,7 @@ function MessageRowContent({
         data-stack-previous={stackPrevious || undefined}
         data-stack-next={stackNext || undefined}
         data-unboxed-row={unboxed || undefined}
+        data-previous-unboxed={previousOwnsSurface || undefined}
         data-viewer-message={viewerAligned ? "" : undefined}
         data-own={(!attachmentOnly && !row.huddle && ownBubble) || undefined}
       >
@@ -2674,9 +2681,8 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
 
 /** A thread title is one line only in the timeline, where it can open its
  * thread, and only while the title is all there is to show: a failed send
- * keeps its Retry; a body an edit added, a message renderer's card,
- * attachments, forwards and agent or workflow rows keep their own
- * presentation. */
+ * keeps its Retry; a body an edit added, a message renderer's card, forwards
+ * and agent or workflow rows keep their own presentation. */
 const titleLine = (
   {
     row,
@@ -2707,7 +2713,15 @@ function ThreadTitleRow(props: MessageRowProps) {
     row.authorId,
     props.profile?.name ?? row.authorId.slice(0, 10),
   );
-  const title = threadTitleText(row.content);
+  const bodyTitle = threadTitleText(row.content);
+  const title = bodyTitle || threadTitleText(row.content, row.attachments);
+  const attachmentCount = row.attachments.length;
+  const attachmentNotice =
+    bodyTitle && attachmentCount
+      ? `, ${attachmentCount === 1 ? "1 attachment" : `${attachmentCount} attachments`}`
+      : !bodyTitle && isAttachmentFilenameTitle(row.attachments)
+        ? ", 1 attachment"
+        : "";
   return (
     <FullMessageRow
       {...props}
@@ -2745,7 +2759,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 type="button"
                 data-buzz-ui=""
                 className={styles.relayedTrigger}
-                aria-label={`${open ? `${open.title}: ` : ""}Thread by ${name}: ${title}${row.edited ? " (edited)" : ""}, ${formatFullTimestamp(row.createdAt)}`}
+                aria-label={`${open ? `${open.title}: ` : ""}Thread by ${name}: ${title}${attachmentNotice}${row.edited ? " (edited)" : ""}, ${formatFullTimestamp(row.createdAt)}`}
                 onClick={(event) => {
                   event.currentTarget.focus({ preventScroll: true });
                   if (open?.activate()) return;
@@ -2777,7 +2791,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 aria-hidden="true"
               />
               <span className={styles.threadTitleText} aria-hidden="true">
-                {props.extensions ? (
+                {props.extensions && bodyTitle ? (
                   <InlineText
                     registry={props.extensions.inline}
                     content={{ text: title, message: row }}
@@ -2787,6 +2801,15 @@ function ThreadTitleRow(props: MessageRowProps) {
                   title
                 )}
               </span>
+              {attachmentCount > 0 && (
+                <span
+                  className={styles.threadTitleAttachments}
+                  aria-hidden="true"
+                >
+                  <PaperclipIcon className={styles.threadTitleAttachmentIcon} />
+                  {bodyTitle && attachmentCount > 1 && attachmentCount}
+                </span>
+              )}
               {row.edited && (
                 <span aria-hidden="true">
                   <EditedMarker />

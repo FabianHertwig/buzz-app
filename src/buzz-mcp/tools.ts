@@ -2,7 +2,11 @@ import {
   readSubthread,
   verifiedSubthreadReplyAnchors,
 } from "../features/relay/subthread";
-import { messageAuthor } from "../features/relay/fold";
+import { foldMessages, messageAuthor } from "../features/relay/fold";
+import {
+  canClaimThreadTitle,
+  isThreadTitleLine,
+} from "../features/messages/thread-title-line";
 import { relayedFromClaim } from "../features/relay/relayed-from";
 import { contextTags } from "../features/relay/context-size";
 // The Buzz tools: what an agent does in Buzz, in the wire formats the `buzz`
@@ -131,10 +135,12 @@ const final = {
   type: "boolean",
   description: "Your last message this turn; ends the turn.",
 } as const;
-const title = {
+// Shared by send and edit: the NIP-TT thread-title claim, which the timeline
+// shows as a compact row.
+const threadTitle = {
   type: "boolean",
   description:
-    "Show this new top-level agents post as its thread's one-line title row; the brief and the work follow as replies. Needs audience agents and one line of text.",
+    "Show the message as a thread title: one compact line whose thread holds the content, what people call a compact or minimized row. Use it only when the person you work for explicitly asked for a compact row, in this request or in a standing instruction they gave you; never on your own judgment. A sent one must be one line of text (or attachments) at the channel's top level, with audience everyone or agents; an agents title starts a quiet thread, such as one for delegated work, that never counts as unread. On edit, true makes your own top-level message a thread title and false shows it in full again; without text, the edit keeps the current text and attachments.",
 } as const;
 /** The channel types a channel list can ask for, as NIP-CL names them. */
 const CHANNEL_TYPES = ["stream", "forum", "dm", "workflow", "system"];
@@ -275,7 +281,7 @@ export const TOOLS: readonly Tool[] = [
       audience,
       request,
       final,
-      title,
+      title: threadTitle,
     },
     ["audience"],
   ),
@@ -300,7 +306,12 @@ export const TOOLS: readonly Tool[] = [
     { channel: str, thread: str, text: str },
     ["channel", "text"],
   ),
-  tool("edit", "Edit your message.", { id: str, text: str }, ["id", "text"]),
+  tool(
+    "edit",
+    "Edit your message.",
+    { id: str, text: str, title: threadTitle },
+    ["id"],
+  ),
   tool(
     "delete",
     "Delete one of your own messages: only the message with this id, never another author's.",
@@ -874,11 +885,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       throw new Error(
         "This chat stays at the top level: send again without reply.",
       );
-    const audienceTags = [
-      ...audienceOf(args),
-      ...requestOf(args),
-      ...threadTitleOf(args, reply),
-    ];
+    const audienceTags = [...audienceOf(args), ...requestOf(args)];
     const thread = reply ? await tools.threadTags(reply, channel) : [];
     // The thread a reply joins: its reply link, which names the task
     // subthread rather than the physical root.
@@ -926,18 +933,42 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
     const target = await tools.event(id);
     const channel = tag(target, "h");
     if (!channel) throw new Error(`${id} is not a channel message.`);
-    const content = required(args, "text");
-    await checkCodeBlocks(content);
+    const claim = threadTitleOf(args);
+    if (
+      claim !== undefined &&
+      (target.kind !== 9 ||
+        threadReference(target) ||
+        target.pubkey !== tools.client.pubkey)
+    )
+      throw new Error(
+        "Only your own top-level message can be made a thread title or shown in full. Nothing was edited.",
+      );
+    if (claim === undefined) required(args, "text");
     if (!tools.client.effectiveEdit)
       throw new Error("This host cannot obtain effective edit state.");
     const effective = await tools.client.effectiveEdit(id, channel);
+    // Claiming or withdrawing without text keeps the text the message shows,
+    // and the custom emoji it shows: the newest edit's, else the original's.
+    const keep = !(typeof args.text === "string" && args.text);
+    const content = keep ? effective.content.trim() : (args.text as string);
+    if (!content.trim()) throw new Error("text is required.");
+    // As the app's own thread-title edits: copying another key's edit (an
+    // agent owner's) would replace it, and an edit can't keep message-data.
+    if (
+      claim !== undefined &&
+      ((effective.kind === 40003 && effective.pubkey !== target.pubkey) ||
+        effective.tags.some((t) => t[0] === "message-data"))
+    )
+      throw new Error(
+        "This message shows an edit by someone else or structured data an edit can't keep. Nothing was edited.",
+      );
+    await checkCodeBlocks(content);
     const after = (effective.created_at + 1) * 1000;
     if (after - Date.now() > 5000)
       throw new Error(
         "The message was just changed; try again when the clock catches up.",
       );
-    await waitUntil(after);
-    await tools.client.publish({
+    const template: Template = {
       kind: 40003,
       content,
       // An edit replaces attachments too, including an explicitly empty set.
@@ -945,9 +976,38 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         ["h", channel],
         ["e", id],
         ...effective.tags.filter((t) => t[0] === "imeta"),
-        ...(await tools.emoji(content)),
+        ...(keep
+          ? (effective.tags.some((t) => t[0] === "emoji")
+              ? effective
+              : target
+            ).tags.filter((t) => t[0] === "emoji")
+          : await tools.emoji(content)),
+        ...(claim === undefined ? [] : [["thread-title", claim ? "1" : "0"]]),
       ],
-    });
+    };
+    // The message as the timeline folds it once this edit is its newest.
+    if (claim) {
+      const [row] = foldMessages(
+        channel,
+        "",
+        [
+          target,
+          ...(effective.kind === 40003 ? [effective] : []),
+          {
+            ...template,
+            id: "0".repeat(64),
+            pubkey: target.pubkey,
+            created_at: effective.created_at + 1,
+          },
+        ].map((event) => ({ ...event, tags: event.tags.map((t) => [...t]) })),
+      );
+      if (!row || !canClaimThreadTitle(row))
+        throw new Error(
+          "This message can't show as a thread title: it needs visible text or attachments and cannot have details audience or other unsupported content beside it. Nothing was edited.",
+        );
+    }
+    await waitUntil(after);
+    await tools.client.publish(template);
     return "edited";
   },
 
@@ -2216,25 +2276,14 @@ function requestOf(args: Args): string[][] {
   return [["buzz:request", id]];
 }
 
-/** The NIP-TT claim that a new top-level agents post is only its thread's
- * title, refused where the title row could not show it. */
-function threadTitleOf(args: Args, reply: string | undefined): string[][] {
-  if (!args.title) return [];
-  const refusal = threadTitleRefusal(args, reply);
-  if (refusal) throw new Error(refusal);
-  return [["thread-title", "1"]];
-}
-
-/** Why a title claim would not show as a title row, if it would not. */
-function threadTitleRefusal(args: Args, reply: string | undefined) {
-  if (args.title !== true) return "title must be true or false.";
-  if (reply) return "title is for a new top-level post: send it without reply.";
-  if (args.audience !== "agents") return "title needs audience agents.";
-  const line = text(args.text);
-  if (!line || /[\r\n]/.test(line)) return "title needs one line of text.";
-  if (text(args.path) || list(args.files).length)
-    return "title takes no path or files.";
-  return undefined;
+/** Whether to make (true) or withdraw (false) a thread-title claim; left
+ * out, or false on a new message, it leaves none. */
+function threadTitleOf(args: Args): boolean | undefined {
+  const { title: claim } = args;
+  if (claim === undefined) return undefined;
+  if (typeof claim !== "boolean")
+    throw new Error("title must be true or false.");
+  return claim;
 }
 
 /** The tags for a message's required audience. */
@@ -2269,6 +2318,15 @@ function ownConversation(
   );
 }
 
+function messageWithAttachmentLinks(
+  body: string,
+  links: readonly string[],
+): string {
+  if (!links.length) return body;
+  const parts = body.trim() ? [body, ...links] : links;
+  return parts.join("\n\n");
+}
+
 /** Publishes `args`' text, files and mentions as a message in `channel`,
  * with `thread`'s e-tags and any `extra` tags. In the thread `root`, or at
  * the top level when undefined: a message in the session's own conversation
@@ -2286,6 +2344,45 @@ async function post(
   // Refuse an overlong message or invalid code block before uploading its files.
   checkLength(args.audience as "everyone" | "details" | "agents", body);
   await checkCodeBlocks(body);
+  // The claim, checked as the timeline would fold the message it sends.
+  const claim = threadTitleOf(args) ? [["thread-title", "1"]] : [];
+  if (claim.length) {
+    const placeholders = paths.map((path, index) => {
+      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+      const url = `https://placeholder.invalid/${index}`;
+      return {
+        tag: ["imeta", `url ${url}`, `filename ${name}`],
+        link: attachmentMarkdown(name, {
+          url,
+          type: "application/octet-stream",
+        }),
+      };
+    });
+    const tags = [
+      ["h", channel],
+      ...thread,
+      ...extra,
+      ...claim,
+      ...placeholders.map((item) => item.tag),
+    ];
+    const [row] = foldMessages(channel, "", [
+      {
+        id: "0".repeat(64),
+        pubkey: tools.client.pubkey,
+        kind: 9,
+        content: messageWithAttachmentLinks(
+          body,
+          placeholders.map((item) => item.link),
+        ),
+        tags,
+        created_at: 0,
+      },
+    ]);
+    if (!row || !isThreadTitleLine(row))
+      throw new Error(
+        "A thread title must be one line of text (or attachments) at the channel's top level (pass channel and omit reply), with audience everyone or agents. Nothing was posted.",
+      );
+  }
   // Uploads come after every refusal; their links name no one.
   // One deadline bounds every relay read the recipients need, so a stalled
   // relay delays a send once, not once per read.
@@ -2308,7 +2405,7 @@ async function post(
     deadline,
   );
   const files = await tools.attach(paths);
-  const content = `${body}${files.links}`;
+  const content = messageWithAttachmentLinks(body, files.links);
   const template: Template = {
     kind: 9,
     content,
@@ -2319,6 +2416,7 @@ async function post(
       ...files.tags,
       ...(await tools.emoji(content)),
       ...extra,
+      ...claim,
       ...(ownConversation(tools, channel, root)
         ? contextTags(tools.client.contextTokens?.())
         : []),
@@ -3601,7 +3699,7 @@ class Tools {
    * Any file the community accepts attaches; it decides the type. */
   async attach(paths: readonly string[]) {
     const tags: string[][] = [];
-    let links = "";
+    const links: string[] = [];
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
@@ -3649,7 +3747,7 @@ class Tools {
       }
       const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
       tags.push([...imeta(upload), `filename ${name}`]);
-      links += `\n${attachmentMarkdown(name, upload)}`;
+      links.push(attachmentMarkdown(name, upload));
     }
     return {
       tags,

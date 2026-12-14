@@ -2680,7 +2680,9 @@ export function subscribeRelayTraffic(
     },
     prioritize(input) {
       liveChannels(input); // Same bounded ID validation, but preserve demand order.
-      priority = [...new Set(input)].slice(0, 64);
+      const next = [...new Set(input)].slice(0, 64);
+      if (sameStrings(next, priority)) return;
+      priority = next;
       priorityRanks = new WeakMap();
       if (!closed) syncInterests();
     },

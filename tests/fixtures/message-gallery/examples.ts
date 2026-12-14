@@ -1109,6 +1109,15 @@ export const groups: Group[] = [
         ],
       },
       {
+        id: "card-then-card",
+        title: "Two cards in a row",
+        description: "Two grouped cards sit one ungrouped row gap apart.",
+        rows: [
+          message("card-pair-first", "Rename the view?"),
+          message("card-pair-second", "Archive the old one?"),
+        ],
+      },
+      {
         id: "card-then-other",
         title: "Card, then another author",
         description: "Another author's row already has the full gap.",

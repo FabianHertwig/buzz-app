@@ -788,7 +788,7 @@ it("keeps new Solo chats available when project creation is unavailable", async 
 
 it("renders one contributed region heading with no built-in creation action", async () => {
   const h = createSoloRegionFixture(viewer);
-  await h.register({ title: "Nexus", component: () => null });
+  await h.register({ title: "Example region", component: () => null });
   const target = conversationTarget(h.scope, "owned");
   const view = render(
     <ToastProvider>
@@ -799,7 +799,7 @@ it("renders one contributed region heading with no built-in creation action", as
   );
   try {
     expect(screen.queryByRole("tab")).toBeNull();
-    expect(screen.getAllByText("Nexus")).toHaveLength(1);
+    expect(screen.getAllByText("Example region")).toHaveLength(1);
     // Headings carry no creation of their own; the New menu owns it.
     expect(
       screen.queryByRole("button", { name: "Create" }),
@@ -813,7 +813,7 @@ it("renders one contributed region heading with no built-in creation action", as
 it("omits a contributed create action whose menu fails", async () => {
   const h = createSoloRegionFixture(viewer);
   await h.register({
-    title: "Nexus",
+    title: "Example region",
     component: () => null,
     actions: () => [
       {
@@ -839,7 +839,7 @@ it("omits a contributed create action whose menu fails", async () => {
     </ToastProvider>,
   );
   try {
-    expect(screen.getAllByText("Nexus")).toHaveLength(1);
+    expect(screen.getAllByText("Example region")).toHaveLength(1);
     expect(
       screen.queryByRole("button", { name: "Create" }),
     ).not.toBeInTheDocument();
@@ -884,10 +884,10 @@ it("shows a region channel group with its Team row", async () => {
           controls="source-tasks"
           disclosureLabel="Toggle Source tasks"
           onToggle={() => setExpanded(!expanded)}
-          onNewTask={create}
+          headerCreateAction={{ label: "Log call", onActivate: create }}
           headerLeading={{
-            icon: <span>Lead</span>,
-            label: "Open Lead",
+            icon: <span>Summary</span>,
+            label: "Open summary",
             onActivate() {},
           }}
           rowControls={[
@@ -906,7 +906,7 @@ it("shows a region channel group with its Team row", async () => {
       </>
     );
   }
-  const source = await h.register({ title: "Nexus", component: Body });
+  const source = await h.register({ title: "Example region", component: Body });
   expect(source.handle.teamRowChannelGroups).toBe(true);
   let rows: ReturnType<SidebarRows["snapshot"]> = [];
   const rowListeners = new Set<() => void>();
@@ -965,7 +965,7 @@ it("shows a region channel group with its Team row", async () => {
     expect(screen.getAllByText("Source")).toHaveLength(1);
     // The row keeps a plain caret: the region's leading action stays there.
     expect(
-      screen.queryByRole("button", { name: "Open Lead" }),
+      screen.queryByRole("button", { name: "Open summary" }),
     ).not.toBeInTheDocument();
     const disclosure = screen.getByRole("button", {
       name: "Toggle Source tasks",
@@ -976,7 +976,7 @@ it("shows a region channel group with its Team row", async () => {
     expect(draft).not.toBeVisible();
     await user.click(disclosure);
     await user.click(
-      screen.getByRole("button", { name: "New task in Source" }),
+      screen.getByRole("button", { name: "Log call in Source" }),
     );
     expect(create).toHaveBeenCalledOnce();
 
@@ -988,7 +988,7 @@ it("shows a region channel group with its Team row", async () => {
       view.container.querySelector('[data-solo-channel-group="source"]'),
     ).toContainElement(screen.getByRole("textbox", { name: "Task draft" }));
     expect(
-      screen.getByRole("button", { name: "Open Lead" }),
+      screen.getByRole("button", { name: "Open summary" }),
     ).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Move tasks" }));
     expect(group()).toContainElement(
@@ -998,7 +998,7 @@ it("shows a region channel group with its Team row", async () => {
     // Focus in the group's controls returns to the row when they leave it.
     const controls = [
       "Toggle Source tasks",
-      "New task in Source",
+      "Log call in Source",
       "Open status: Source",
     ];
     for (const name of controls) {
@@ -1136,7 +1136,7 @@ it("shows a channel group's row controls after its Team row's name, in order", a
       </>
     );
   }
-  const source = await h.register({ title: "Nexus", component: Body });
+  const source = await h.register({ title: "Example region", component: Body });
   expect(source.handle.teamRowControls).toBe(true);
   const view = render(
     <ToastProvider>
@@ -1263,7 +1263,7 @@ it("collapses contributed Solo rows while leaving the single ordinary chat in So
       .channels.map((channel) => ({ ...channel, cached: true })),
   );
   await h.register({
-    title: "Nexus",
+    title: "Example region",
     component: ({ ui }) => (
       <ui.Conversation channelId="owned">
         {(c) => <c.Link label={c.name} />}
@@ -2040,10 +2040,22 @@ it("gives an independent source native workspace controls while preserving Solo,
         throw new Error("Independent source must not receive chat composition");
       return (
         <>
-          <Workspace id="work" onNewTask={() => newWorkspaceTask("work")}>
+          <Workspace
+            id="work"
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => newWorkspaceTask("work"),
+            }}
+          >
             <button type="button">Work item</button>
           </Workspace>
-          <Workspace id="mixed" onNewTask={() => newWorkspaceTask("mixed")}>
+          <Workspace
+            id="mixed"
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => newWorkspaceTask("mixed"),
+            }}
+          >
             <button type="button">Mixed item</button>
           </Workspace>
           <ui.Conversation channelId="owned">
@@ -2158,7 +2170,7 @@ it("gives an independent source native workspace controls while preserving Solo,
     await user.click(within(items).getByRole("button", { name: "New item" }));
     expect(newItem).toHaveBeenCalledOnce();
     await user.click(
-      within(items).getByRole("button", { name: "New task in Mixed" }),
+      within(items).getByRole("button", { name: "New doc in Mixed" }),
     );
     expect(newWorkspaceTask).toHaveBeenCalledExactlyOnceWith("mixed");
   } finally {

@@ -2394,7 +2394,7 @@ export function createUnread({
   let cachedChannels = cachedIds(initialList);
   let channelTypes = types(initialList);
   let accessKey = [...channelTypes.keys()].sort().join(",");
-  const stopChannels = channels.subscribeList(() => {
+  const onChannels = () => {
     const list = channels.list();
     const nextTypes = types(list);
     const next = [...nextTypes.keys()].sort().join(",");
@@ -2431,7 +2431,8 @@ export function createUnread({
         if (!refresh) void repair();
       }
     }
-  });
+  };
+  const stopChannels = channels.subscribeList(onChannels, { traffic: false });
   // Conversation membership for unread replies whose parent conversation is
   // not decided by retained evidence: the parent may be the viewer's own older
   // message, or the viewer may have replied to it outside the sampled window.

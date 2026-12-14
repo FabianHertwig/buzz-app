@@ -2181,9 +2181,12 @@
       opacity: 0;
     }
 
+    /* :focus-within shares its compound with the heading class: WebKit keys
+       focus invalidation by that compound, and a bare one restyles the whole
+       subtree of every ancestor on each focus change. */
     .navigation-section-heading:where(
         :not(
-          :focus-within,
+          .navigation-section-heading:focus-within,
           :has([aria-expanded="true"][aria-haspopup]),
           [data-context-menu-present] > *
         )
