@@ -45,18 +45,9 @@ const PROGRAMS: Readonly<Record<string, readonly string[]>> = {
 };
 /** The one install on PATH, as the version every managed process reports. */
 const INSTALLED = "installed";
-/** Variables every tool gets: locale, paths, TLS and proxies. */
-const BASELINE =
-  /^(PATH|HOME|USER|SHELL|TERM|TZ|TMPDIR|LANG|LC_\w+|XDG_\w+|SSL_CERT_(FILE|DIR)|NODE_EXTRA_CA_CERTS|GIT_SSL_CAINFO|REQUESTS_CA_BUNDLE|CURL_CA_BUNDLE|(HTTPS?|ALL|NO)_PROXY|(https?|all|no)_proxy)$/;
-/** Each tool's own variables, on top of the baseline. */
-const OWN: Readonly<Record<string, RegExp>> = {
-  goose:
-    /^(GOOSE_\w+|(OPENAI|ANTHROPIC|DATABRICKS|GOOGLE|GEMINI|AZURE_OPENAI|OPENROUTER|OLLAMA|LITELLM|XAI|GROQ|AWS)_\w+)$/,
-  codex: /^(CODEX_\w+|OPENAI_\w+)$/,
-  // Bedrock and Vertex sign in with their cloud's variables.
-  claude:
-    /^(CLAUDE_\w+|ANTHROPIC_\w+|AWS_\w+|CLOUD_ML_\w+|GOOGLE_\w+|VERTEX_\w+)$/,
-};
+/** The provider variables goose can sign in with. */
+const GOOSE_PROVIDERS =
+  /^(OPENAI|ANTHROPIC|DATABRICKS|GOOGLE|GEMINI|AZURE_OPENAI|OPENROUTER|OLLAMA|LITELLM|XAI|GROQ|AWS)_\w+$/;
 /** Pinned tools never update themselves here. */
 const PINNED: Readonly<Record<string, Record<string, string>>> = {
   claude: {
@@ -114,8 +105,7 @@ export function signedIn(id: string, from: NodeJS.ProcessEnv) {
 const credential = (from: NodeJS.ProcessEnv) =>
   Object.keys(from).some(
     (name) =>
-      !name.startsWith("GOOSE_") &&
-      OWN.goose?.test(name) &&
+      GOOSE_PROVIDERS.test(name) &&
       /_(API_KEY|TOKEN|HOST|ENDPOINT|PROFILE|ACCESS_KEY_ID)$/.test(name) &&
       from[name],
   );
@@ -131,16 +121,12 @@ export function toolStatus(
   );
 }
 
-/** The environment one tool is started with. */
+/** The environment one tool is started with: the operator's, plus its pins. */
 export function toolEnv(
   id: string,
   from: NodeJS.ProcessEnv = process.env,
 ): Record<string, string | undefined> {
-  const own = OWN[id];
-  const env: Record<string, string | undefined> = {};
-  for (const [name, value] of Object.entries(from))
-    if (BASELINE.test(name) || own?.test(name)) env[name] = value;
-  return { ...env, ...PINNED[id] };
+  return { ...from, ...PINNED[id] };
 }
 const MAX_BODY = 16 * 1024 * 1024;
 /** Unattended safeguards: a runaway output line, a turn that goes quiet,

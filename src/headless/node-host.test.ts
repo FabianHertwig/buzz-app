@@ -64,28 +64,17 @@ it("test_codex_home_links_to_the_operators_codex_home", async () => {
   }
 });
 
-it("test_each_tool_gets_only_its_own_variables", () => {
-  const from = {
-    PATH: "/bin",
-    HTTPS_PROXY: "http://proxy",
-    OPENAI_API_KEY: "openai",
-    ANTHROPIC_API_KEY: "anthropic",
-    BUZZ_AGENT_SECRET: "never",
-  };
-  expect(toolEnv("codex", from)).toEqual({
-    PATH: "/bin",
-    HTTPS_PROXY: "http://proxy",
-    OPENAI_API_KEY: "openai",
-  });
+it("test_each_tool_gets_the_operators_environment_and_its_pins", () => {
+  const from = { PATH: "/bin", GITHUB_TOKEN: "gh", BUZZ_PRIVATE_KEY: "key" };
+  expect(toolEnv("codex", from)).toEqual(from);
   expect(toolEnv("claude", from)).toMatchObject({
-    ANTHROPIC_API_KEY: "anthropic",
+    GITHUB_TOKEN: "gh",
     DISABLE_AUTOUPDATER: "1",
   });
-  expect(toolEnv("claude", from)).not.toHaveProperty("OPENAI_API_KEY");
   expect(
-    toolEnv("claude", { AWS_REGION: "us-east-1", CLOUD_ML_REGION: "us" }),
-  ).toMatchObject({ AWS_REGION: "us-east-1", CLOUD_ML_REGION: "us" });
-  expect(toolEnv("goose", from)).not.toHaveProperty("BUZZ_AGENT_SECRET");
+    spawnEnv("codex", { env: { BUZZ_PRIVATE_KEY: null } }, from)
+      .BUZZ_PRIVATE_KEY,
+  ).toBeUndefined();
 });
 
 const node = (script: string) => [process.execPath, "-e", script];

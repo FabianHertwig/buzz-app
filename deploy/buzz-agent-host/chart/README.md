@@ -24,7 +24,6 @@ Each tool is found on `PATH`, or at `GOOSE_BIN`, `CODEX_BIN` or `CLAUDE_BIN`.
 
 Put each tool's credentials in a Secret and name it in `envFromSecret`, for
 example `OPENAI_API_KEY` for Codex, `ANTHROPIC_API_KEY` for Claude Code and
-goose's `GOOSE_PROVIDER`, `GOOSE_MODEL` and provider key. Each tool is given
-only its own variables (`GOOSE_*` and provider keys, `CODEX_*` and
-`OPENAI_*`, `CLAUDE_*` and `ANTHROPIC_*`) plus `PATH`, `HOME`, locale, TLS
-and proxy settings.
+goose's `GOOSE_PROVIDER`, `GOOSE_MODEL` and provider key. Every tool gets the
+container's full environment, so any variable set here (for example a
+`GITHUB_TOKEN` for `gh`) reaches every agent.
