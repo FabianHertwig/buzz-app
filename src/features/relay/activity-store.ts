@@ -504,6 +504,9 @@ export class ActivityStore {
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
+  /** The read in flight, until it has installed its answer: a write's
+   * answer lands after it, never under a stale copy. */
+  private installing: Promise<void> | undefined;
   /** Live messages applied while a read is in flight, applied again to what
    * it returns: the relay may have answered from before them. */
   private live: LiveSeen[] | undefined;
@@ -674,7 +677,10 @@ export class ActivityStore {
       this.again = false;
       if (this.status === "empty") this.status = "loading";
       this.emit();
-      await this.readAndApply();
+      const read = this.readAndApply();
+      this.installing = read;
+      await read;
+      this.installing = undefined;
       this.emit();
       // A read asked for while owed marks go out runs after them.
       if (!this.again) await this.flushOwed();
@@ -700,9 +706,14 @@ export class ActivityStore {
    * their own unknowns. */
   private async post(intents: readonly ReadIntent[], mark: boolean) {
     const epoch = this.epoch;
+    const sentAt = this.list.marker;
     const { outcomes, rows } = await this.write(intents);
+    // A read in flight installs first, and the next one may start from a
+    // copy made before this answer lands, so wait until none is.
+    while (this.installing) await this.installing;
     if (this.closed || epoch !== this.epoch) return outcomes;
     for (const row of rows) this.list.put(row, true);
+    this.rewind(sentAt);
     const returned = new Set(rows.map(activityRowKey));
     intents.forEach((intent, index) => {
       this.settle(intent, outcomes[index], mark, returned);
@@ -710,6 +721,17 @@ export class ActivityStore {
     this.persist();
     this.emit();
     return outcomes;
+  }
+
+  /** A write's rows are the relay's as of its answer. A read that installed
+   * since it was sent may hold a newer change to one of them, such as another
+   * device's flag, under a marker past it, so the next `since` would skip it.
+   * Going back to the marker the write was sent at re-delivers it; rows are
+   * idempotent. With no marker then, nothing was listed to be newer. */
+  private rewind(marker: string | null) {
+    if (marker === null || this.list.marker === marker) return;
+    this.list.marker = marker;
+    void this.sync();
   }
 
   private settle(

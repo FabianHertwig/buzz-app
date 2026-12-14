@@ -833,6 +833,112 @@ test("a live mention counts after a read that brings no totals, and once when th
   expect(mentions()).toBe(3);
 });
 
+/** Answers a `since` read from the page scripted for its marker, whenever
+ * asked; `asked` lists the markers read. Other requests go on to the relay. */
+function sinceRelay(
+  relay: ReturnType<typeof scriptedRelay>,
+  pages: Record<string, unknown>,
+) {
+  const request = relay.host.request;
+  const asked: string[] = [];
+  relay.host.request = async (path, body, signal) => {
+    const since = /since=([0-9.]+)/.exec(path)?.[1];
+    const page = body === undefined && since ? pages[since] : undefined;
+    if (!page) return request(path, body, signal);
+    asked.push(since as string);
+    return new Response(JSON.stringify(page));
+  };
+  return asked;
+}
+
+const mark = {
+  type: "mark_through",
+  target: { channelId: CHANNEL },
+  messageId: hex("a"),
+} as const;
+
+test("a write answered after a read moved the marker is read again from where it was sent", async () => {
+  const { relay, store, storage } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const row = () => store.snapshot().rows.get(`channel:${CHANNEL}`);
+  // The write is answered with the read copy of an old, quiet conversation.
+  const writes = holdWrites(relay);
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const sending = store.send([mark]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // Meanwhile another device flagged it unread, and a read saved that under
+  // a newer marker, after which nothing newer touches the row.
+  const flagged = conversationRow(CHANNEL);
+  const asked = sinceRelay(relay, {
+    "100.5": {
+      rows: [flagged],
+      totals: totals({ channel: 1 }),
+      marker: "101.0",
+    },
+    "101.0": { rows: [], totals: null, marker: "101.0" },
+  });
+  const reading = store.sync();
+  await vi.waitFor(() =>
+    expect(storage.value).toMatchObject({ marker: "101.0" }),
+  );
+  const reads = holdReads(relay);
+  writes.release();
+  await sending;
+  // What is saved now restarts from the marker the write was sent at.
+  const saved = JSON.parse(JSON.stringify(storage.value));
+  expect(saved).toMatchObject({ marker: "100.5" });
+  const later = scriptedRelay();
+  const redelivered = sinceRelay(later, {
+    "100.5": {
+      rows: [flagged],
+      totals: totals({ channel: 1 }),
+      marker: "101.0",
+    },
+  });
+  const restarted = createActivityStore({
+    host: later.host,
+    storage: memoryStorage(saved),
+  });
+  await restarted.sync();
+  expect(redelivered).toEqual(["100.5"]);
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  // The running store reads again too, and the flag comes back.
+  reads.release();
+  await reading;
+  expect(asked).toEqual(["100.5", "100.5"]);
+  expect(row()?.unread).toBe(true);
+  expect(store.snapshot().totals?.channel).toBe(1);
+});
+
+test("a write answered while a read is in flight lands over what the read returns", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const asked = sinceRelay(relay, {
+    "100.5": { rows: [], totals: null, marker: "101.0" },
+  });
+  const reads = holdReads(relay);
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  const sending = store.send([mark]);
+  await vi.waitFor(() => expect(relay.writes()).toHaveLength(1));
+  // Every read is held, the one that follows too.
+  await vi.waitFor(() => {
+    reads.release();
+    expect(asked).toHaveLength(2);
+  });
+  await Promise.all([reading, sending]);
+  // The read returned nothing and installed the list it started from; the
+  // write's row is not lost under it, and a read from before follows.
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(store.snapshot().totals?.channel).toBe(0);
+  expect(asked).toEqual(["100.5", "100.5"]);
+});
+
 test("a held mark does not hide a message that arrives after it", async () => {
   const { relay, store } = loaded([conversationRow(CHANNEL)]);
   await store.sync();
