@@ -23,12 +23,16 @@
     /* Hugs the text it sits in rather than stretching the line. */
     line-height: 1.35;
     vertical-align: baseline;
-    /* A chip is an object: dragging or double-clicking must not select into
-       its label the way it would with text. */
-    user-select: none;
     transition:
       background-color var(--duration-state) var(--easing-state),
       color var(--duration-state) var(--easing-state);
+  }
+
+  /* In an editor a chip is an object: dragging or double-clicking must not
+     select into its label the way it would with text. Read in a message, it
+     is part of the sentence, so a selection takes its name with the rest. */
+  [contenteditable] .inline-chip {
+    user-select: none;
   }
 
   .inline-chip[data-kind="person"],
