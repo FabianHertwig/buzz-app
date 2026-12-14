@@ -109,8 +109,8 @@ export function ProfileMention({
     ? avatarMedia(profiles.get(key)?.picture, media)
     : undefined;
   const kind = agent ? "agent" : "person";
-  // A chip truncates a long name, so its title and accessible name carry the
-  // whole of it, and selection copy reads the identity and the whole label
+  // A chip truncates a long name, so its accessible name carries the whole of
+  // it, and selection copy reads the identity and the whole label
   // (selection-copy.ts).
   return (
     <InlineChipFrame
@@ -123,7 +123,7 @@ export function ProfileMention({
       data-mention-kind={kind}
       data-profile-target={target}
       data-mention-name={label}
-      title={reference ? `${label} wasn't notified` : label}
+      title={reference ? `${label} wasn't notified` : undefined}
       aria-label={
         onOpen
           ? `View ${label} profile`

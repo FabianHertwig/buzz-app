@@ -121,7 +121,7 @@
    */
   .inline-chip[data-muted] {
     background: transparent;
-    color: var(--text-metadata);
+    color: var(--mention-text, var(--text-metadata));
     box-shadow: inset 0 0 0 1px var(--border-standard);
   }
 
