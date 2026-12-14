@@ -632,7 +632,7 @@ export class AcpRuntime {
       ...(effort ? { effort } : {}),
       // A pick runs on its own level; a synced one is checked.
       ...(synced?.effort && !model && !effort ? { kept: synced.effort } : {}),
-      ...(topLevel && named ? { named } : {}),
+      ...(named ? { named } : {}),
       activityScope: topLevel ? channel : place.root,
       ...(step ? { step } : {}),
       ...(acknowledged ? { acknowledged } : {}),

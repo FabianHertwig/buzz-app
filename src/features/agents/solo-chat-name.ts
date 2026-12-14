@@ -1,3 +1,4 @@
+import type { ChannelSummary } from "../relay/contracts";
 import type { RelayData } from "../relay/service";
 import type { RelayEvent } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
@@ -9,6 +10,15 @@ import { ownSolo, SOLO_NAMED_LABEL } from "../solo/labels";
 import { isStartingChatTitle } from "../solo/chat-title";
 import { splitPartition } from "../relay/partition";
 import { plainChat } from "../chat/labels";
+
+/** Whether an agent's own title may name this chat: the owner's Solo chat,
+ * or a chat the owner started from New chat. Hosts offer a title only here. */
+export function agentNamesChat(
+  chat: Pick<ChannelSummary, "channelType" | "labels" | "creator"> | undefined,
+  owner: string,
+) {
+  return ownSolo(chat, owner) || (plainChat(chat) && chat?.creator === owner);
+}
 
 /**
  * Names the owner's Solo chat with an agent harness's own title, once. Only a
@@ -38,9 +48,7 @@ export async function nameSoloChat(
     const chat = session.channels
       .list()
       .channels.find((item) => item.id === channel);
-    return (
-      ownSolo(chat, owner) || (plainChat(chat) && chat?.creator === owner)
-    );
+    return agentNamesChat(chat, owner);
   };
   if (!channel || !solo()) return skip("not the owner's chat");
   const name = [...canonicalDetailsName(title.replace(/\s+/g, " "))]

@@ -6,6 +6,7 @@
 
 import { interestPaused } from "./attention";
 import { chatReplies } from "../chat/replies";
+import { agentNamesChat } from "./solo-chat-name";
 import {
   hasInvocationIntent,
   type AgentSessionAssociation,
@@ -4292,8 +4293,11 @@ export class AgentRunners {
       lifetime,
     );
     const trigger = job.trigger;
+    // Offered only where a title may name the chat, whatever the turn's
+    // place: a Solo chat's turns are flat, a new chat's may be in a thread.
     const named =
-      trigger.type === "mention"
+      trigger.type === "mention" &&
+      agentNamesChat(this.host.channel(agent, trigger.event), agent.owner)
         ? (title: string) => this.host.named(agent, trigger.event, title)
         : undefined;
     let attempted = false;

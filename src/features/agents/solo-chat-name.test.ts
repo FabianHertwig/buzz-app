@@ -1,7 +1,8 @@
 import { expect, it, vi } from "vitest";
 import type { RelayData } from "../relay/service";
 import type { RelayEvent } from "../relay/events";
-import { nameSoloChat } from "./solo-chat-name";
+import { agentNamesChat, nameSoloChat } from "./solo-chat-name";
+import { CHAT_LABEL } from "../chat/labels";
 
 const first = "a".repeat(64),
   second = "b".repeat(64),
@@ -433,4 +434,55 @@ it("an agent tag without a caption retains the session-card starting title", asy
       chatCards: ["[Session: Fix](buzz://channel/session-id)"],
     }),
   ).toBe("Session: Fix");
+});
+
+it("names a New chat started with only an agent in the pill", async () => {
+  // The agent rides in the pill, so the text has no mention: only its `p` tag.
+  const start = {
+    ...event,
+    content: "Plan the launch",
+    tags: [
+      ["h", "chat"],
+      ["p", first],
+    ],
+  } as unknown as RelayEvent;
+  const chat = {
+    id: "chat",
+    channelType: "stream",
+    creator: owner,
+    labels: [CHAT_LABEL, "buzz.replies.here"],
+  } as const;
+  expect(agentNamesChat(chat, owner)).toBe(true);
+  // Someone else's chat, or an ordinary channel, is never offered a title.
+  expect(agentNamesChat({ ...chat, creator: second }, owner)).toBe(false);
+  expect(agentNamesChat({ ...chat, labels: [] }, owner)).toBe(false);
+  let name = start.content;
+  const save = vi.fn(async (_base, draft) => {
+    name = draft.name;
+  });
+  const relay = connection(() => ({
+    status: "ready",
+    viewer: owner,
+    session: {
+      channels: {
+        list: () => ({ status: "ready", channels: [chat] }),
+      },
+      read: async () => [start],
+      profiles: { snapshot: () => new Map() },
+      agentChoices: { snapshot: () => ({ identities: [] }) },
+      channelDetails: {
+        available: true,
+        load: async () => ({
+          name,
+          canEdit: true,
+          channelId: "chat",
+          version: "v1",
+          labels: chat.labels,
+        }),
+        save,
+      },
+    },
+  }));
+  await nameSoloChat(relay, owner, first, start, "Launch plan");
+  expect(name).toBe("Launch plan");
 });
