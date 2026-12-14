@@ -113,6 +113,39 @@ it("reaches a page shared in a thread from a channel-scoped agent's whole-channe
   ).resolves.toEqual({ text: "Page" });
 });
 
+it("reaches a page shared in a DM or Solo chat from a call in any of its threads", async () => {
+  const native: BrowserControl = {
+    available: vi.fn(async () => true),
+    grant: vi.fn(async () => ({ token: "internal-only", revision: 1 })),
+    revoke: vi.fn(async () => {}),
+    execute: vi.fn(async () => ({ text: "Page" })),
+  };
+  const access = new BrowserAccess(
+    native,
+    () => true,
+    (channel) => channel === "solo",
+  );
+  const shared = { agent: "agent", scope: "community:owner", channel: "solo" };
+  await access.forRecipient(shared).grant("view");
+  expect(
+    access.reaches(caller("agent"), { channel: "solo", root: "x" }, shared),
+  ).toBe(true);
+  expect(
+    access.reaches(
+      caller("agent"),
+      { channel: "chat", root: "x" },
+      { ...shared, channel: "chat" },
+    ),
+  ).toBe(false);
+  await expect(
+    access.execute(
+      caller("agent"),
+      { channel: "solo", root: "x" },
+      { action: "observe" },
+    ),
+  ).resolves.toEqual({ text: "Page" });
+});
+
 it("rejects a grant or operation once the recipient is no longer eligible", async () => {
   const f = fixture();
   await f.control.grant("view");

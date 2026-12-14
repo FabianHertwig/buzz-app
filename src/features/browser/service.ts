@@ -45,7 +45,16 @@ export class BrowserService implements Browser {
         ctx.agents.relay(agent.key)?.snapshot().scope === recipient.scope
       );
     };
-    const access = control && new BrowserAccess(control, eligible);
+    const oneConversation = (channel: string) => {
+      const connection = ctx.relay?.snapshot();
+      if (connection?.status !== "ready") return false;
+      const type = connection.session.channels
+        .list()
+        .channels.find((item) => item.id === channel)?.channelType;
+      return type === "dm" || type === "solo";
+    };
+    const access =
+      control && new BrowserAccess(control, eligible, oneConversation);
     const sessions = new BrowserSessions(this.platform);
     const onControlEnded =
       access &&

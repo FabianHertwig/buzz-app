@@ -51,6 +51,9 @@ export class BrowserAccess {
   constructor(
     private readonly native: BrowserControl,
     private readonly eligible: (recipient: BrowserRecipient) => boolean,
+    /** A DM or Solo chat is one conversation whatever thread a call names. */
+    private readonly oneConversation: (channel: string) => boolean = () =>
+      false,
   ) {}
 
   forRecipient(recipient: BrowserRecipient): BrowserRecipientControl {
@@ -146,14 +149,14 @@ export class BrowserAccess {
     // A top-level call's conversation is the channel's top level, not the
     // thread its root names.
     const { root: _thread, ...topLevel } = context;
+    const conversation = this.oneConversation(recipient.channel)
+      ? { ...context, wholeChannel: true }
+      : context.topLevel
+        ? topLevel
+        : context;
     return (
       recipient.agent === client.key &&
-      ownConversation(
-        client,
-        context.topLevel ? topLevel : context,
-        recipient.channel,
-        recipient.root,
-      )
+      ownConversation(client, conversation, recipient.channel, recipient.root)
     );
   }
 
