@@ -109,9 +109,20 @@ export const applied = (count: number, rows: WireRow[] = []) => ({
   rows,
 });
 
-export function memoryStorage(initial?: unknown): ActivityStorage & {
+export function memoryStorage(
+  initial?: unknown,
+  savedFlags?: unknown,
+): ActivityStorage & {
   value: unknown;
+  flags: { value: unknown };
 } {
+  const flags = {
+    value: savedFlags,
+    load: () => flags.value,
+    save: (value: unknown) => {
+      flags.value = JSON.parse(JSON.stringify(value));
+    },
+  };
   const storage = {
     value: initial,
     load: () => storage.value,
@@ -121,6 +132,7 @@ export function memoryStorage(initial?: unknown): ActivityStorage & {
     clear: () => {
       storage.value = undefined;
     },
+    flags,
   };
   return storage;
 }

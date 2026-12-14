@@ -35,10 +35,19 @@ export type ActivityState = Readonly<{
   mutesMoved: boolean;
 }>;
 
+/** Whether the carryover and mute move ran, kept apart from the list: a
+ * corrupt or forgotten list never loses them, and they only ever turn on. */
+export interface ActivityFlagStorage {
+  load(): unknown;
+  save(value: unknown): void;
+}
+
 export interface ActivityStorage {
   load(): unknown;
   save(value: unknown): void;
+  /** Forgets the list only, never `flags`. */
   clear(): void;
+  flags: ActivityFlagStorage;
 }
 
 /** The first-page fill stops after this many pages; a list this long is
@@ -73,35 +82,31 @@ function retryAfter(response: Response, now: number) {
   return Number.isFinite(date) ? Math.max(0, date - now) : 0;
 }
 
-type Saved = Readonly<{
-  /** Absent when only the flags survived a `clear`. */
-  page: ActivityPage | undefined;
-  carried: boolean;
-  mutesMoved: boolean;
-}>;
-
 /** The saved list, parsed again as a relay page, or undefined when it is
  * missing or unreadable (the next start reads page one). */
-function loadSaved(storage: ActivityStorage): Saved | undefined {
+function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   try {
     const raw = storage.load() as Record<string, unknown> | undefined;
-    if (raw?.v !== 1) return;
-    const page =
-      typeof raw.marker === "string"
-        ? parseActivityPage({
-            rows: raw.rows,
-            totals: raw.totals,
-            marker: raw.marker,
-          })
-        : undefined;
-    return {
-      page,
-      carried: raw.carried === true,
-      mutesMoved: raw.mutesMoved === true,
-    };
+    if (raw?.v !== 1 || typeof raw.marker !== "string") return;
+    return parseActivityPage({
+      rows: raw.rows,
+      totals: raw.totals,
+      marker: raw.marker,
+    });
   } catch {
     return;
   }
+}
+
+type Flags = Readonly<{ carried: boolean; mutesMoved: boolean }>;
+
+/** The saved flags; any that can't be read are off. */
+function loadFlags(storage: ActivityFlagStorage): Flags {
+  const raw = storage.load() as Record<string, unknown> | null | undefined;
+  return {
+    carried: raw?.carried === true,
+    mutesMoved: raw?.mutesMoved === true,
+  };
 }
 
 export type ActivityStoreOptions = Readonly<{
@@ -447,11 +452,12 @@ export class ActivityStore {
     this.storage = storage;
     this.now = now ?? Date.now;
     this.random = random ?? Math.random;
-    const saved = loadSaved(storage);
-    this.list = new ActivityList(saved?.page);
-    this.status = saved?.page ? "ready" : "empty";
-    this.carried = saved?.carried ?? false;
-    this.mutesMoved = saved?.mutesMoved ?? false;
+    const page = loadSaved(storage);
+    this.list = new ActivityList(page);
+    this.status = page ? "ready" : "empty";
+    const flags = loadFlags(storage.flags);
+    this.carried = flags.carried;
+    this.mutesMoved = flags.mutesMoved;
     this.pending = new PendingMarks(this.carried);
   }
 
@@ -490,8 +496,17 @@ export class ActivityStore {
       marker: this.list.marker,
       rows: this.list.wire(),
       totals: this.list.totals,
-      carried: this.carried,
-      mutesMoved: this.mutesMoved,
+    });
+  }
+
+  /** Saves the flags, keeping any another window saved on: an older window
+   * still holding them off never turns them back off. */
+  private persistFlags() {
+    const saved = loadFlags(this.storage.flags);
+    this.storage.flags.save({
+      v: 1,
+      carried: this.carried || saved.carried,
+      mutesMoved: this.mutesMoved || saved.mutesMoved,
     });
   }
 
@@ -784,7 +799,7 @@ export class ActivityStore {
   settleCarryover() {
     if (this.closed || this.carried) return;
     this.carried = true;
-    this.persist();
+    this.persistFlags();
     this.pending.open();
     this.emit();
   }
@@ -792,14 +807,15 @@ export class ActivityStore {
   settleMutes() {
     if (this.closed || this.mutesMoved) return;
     this.mutesMoved = true;
-    this.persist();
+    this.persistFlags();
     this.emit();
   }
 
   /** Access changed: forget the list. Reads and writes in flight are dropped
    * when they land, and the next read starts from page one. Whether the
-   * carryover and mute move ran is kept, saved too: they are already on the
-   * relay, and running them again would carry stale NIP-RS unread. */
+   * carryover and mute move ran is kept, and stays saved in its own key: they
+   * are already on the relay, and running them again would carry stale
+   * NIP-RS unread. */
   clear() {
     this.epoch++;
     this.list = new ActivityList();
@@ -807,12 +823,6 @@ export class ActivityStore {
     this.pending.clear();
     this.owed = [];
     this.storage.clear();
-    if (this.carried || this.mutesMoved)
-      this.storage.save({
-        v: 1,
-        carried: this.carried,
-        mutesMoved: this.mutesMoved,
-      });
     this.failures = 0;
     this.retryAt = 0;
     clearTimeout(this.retryTimer);
@@ -832,10 +842,9 @@ export class ActivityStore {
 export const createActivityStore = (options: ActivityStoreOptions) =>
   new ActivityStore(options);
 
-/** `localStorage` under one partition; a full or blocked store keeps the list
- * in memory only. */
-export function browserActivityStorage(scope: string): ActivityStorage {
-  const key = activityStorageKey(scope);
+/** One `localStorage` key; a full or blocked store keeps its value in memory
+ * only. */
+function localStorageKey(key: string) {
   return {
     load() {
       try {
@@ -844,7 +853,7 @@ export function browserActivityStorage(scope: string): ActivityStorage {
         return;
       }
     },
-    save(value) {
+    save(value: unknown) {
       try {
         localStorage.setItem(key, JSON.stringify(value));
       } catch {
@@ -852,31 +861,37 @@ export function browserActivityStorage(scope: string): ActivityStorage {
       }
     },
     clear() {
-      purgeActivityStorage(scope);
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // Unavailable storage holds nothing to forget.
+      }
     },
   };
 }
+
 const activityStorageKey = (scope: string) => `buzz-activity-v2:${scope}`;
+const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
+
+/** The list and its flags under one partition. */
+export function browserActivityStorage(scope: string): ActivityStorage {
+  const flags = localStorageKey(activityFlagsKey(scope));
+  return {
+    ...localStorageKey(activityStorageKey(scope)),
+    flags: { load: flags.load, save: flags.save },
+  };
+}
 
 /** Clear cache and an access refusal: forget the saved rows, previews and
  * marker, so the next connect reads page one, but keep whether the carryover
  * and mute move ran, as `clear` does: running them again would carry stale
  * NIP-RS unread. */
 export function forgetActivityList(scope: string) {
-  const storage = browserActivityStorage(scope);
-  const saved = loadSaved(storage);
-  storage.clear();
-  if (saved?.carried || saved?.mutesMoved)
-    storage.save({
-      v: 1,
-      carried: saved.carried,
-      mutesMoved: saved.mutesMoved,
-    });
+  browserActivityStorage(scope).clear();
 }
+
+/** Sign-out and partition erase: the list and its flags. */
 export function purgeActivityStorage(scope: string) {
-  try {
-    localStorage.removeItem(activityStorageKey(scope));
-  } catch {
-    // Unavailable storage holds nothing to forget.
-  }
+  localStorageKey(activityStorageKey(scope)).clear();
+  localStorageKey(activityFlagsKey(scope)).clear();
 }

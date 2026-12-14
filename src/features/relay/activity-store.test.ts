@@ -1,5 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { browserActivityStorage, createActivityStore } from "./activity-store";
+import {
+  browserActivityStorage,
+  createActivityStore,
+  purgeActivityStorage,
+} from "./activity-store";
 import { relayPartition } from "./partition";
 import { purgeRelayCache } from "./partition-purge";
 import {
@@ -522,13 +526,65 @@ test("clear keeps the carryover and mute flags, saved, for a restart", async () 
   await store.sync();
   store.settleCarryover();
   store.clear();
-  expect(storage.value).toEqual({ v: 1, carried: true, mutesMoved: false });
+  expect(storage.value).toBeUndefined();
+  expect(storage.flags.value).toEqual({
+    v: 1,
+    carried: true,
+    mutesMoved: false,
+  });
   const restarted = createActivityStore({ host: relay.host, storage });
   expect(restarted.snapshot()).toMatchObject({
     status: "empty",
     carried: true,
   });
 });
+
+test("a corrupt saved list keeps the flags", () => {
+  const storage = memoryStorage(
+    { v: 1, marker: "1.0", rows: [{ kind: "channel" }], totals: totals() },
+    { v: 1, carried: true, mutesMoved: true },
+  );
+  const store = createActivityStore({ host: scriptedRelay().host, storage });
+  expect(store.snapshot()).toMatchObject({
+    status: "empty",
+    carried: true,
+    mutesMoved: true,
+  });
+});
+
+test("flags set before the list has a marker are saved", () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createActivityStore({ host: relay.host, storage });
+  store.settleCarryover();
+  store.settleMutes();
+  expect(storage.value).toBeUndefined();
+  const restarted = createActivityStore({ host: relay.host, storage });
+  expect(restarted.snapshot()).toMatchObject({
+    carried: true,
+    mutesMoved: true,
+  });
+});
+
+test.each([
+  ["carryover", "settleCarryover", "settleMutes"],
+  ["mute move", "settleMutes", "settleCarryover"],
+] as const)(
+  "a second window still holding the %s flag off never saves it back off",
+  (_, first, second) => {
+    const relay = scriptedRelay();
+    const storage = memoryStorage();
+    const older = createActivityStore({ host: relay.host, storage });
+    const newer = createActivityStore({ host: relay.host, storage });
+    newer[first]();
+    older[second]();
+    expect(storage.flags.value).toEqual({
+      v: 1,
+      carried: true,
+      mutesMoved: true,
+    });
+  },
+);
 
 /** Holds every read until `release`; `waiting` says one is held. */
 function holdReads(relay: ReturnType<typeof scriptedRelay>) {
@@ -772,13 +828,16 @@ test("Clear cache forgets the saved list but keeps the carryover and mute flags"
     marker: "100.5",
     rows: [conversationRow(CHANNEL)],
     totals: totals({ channel: 1 }),
+  });
+  storage.flags.save({ v: 1, carried: true, mutesMoved: false });
+  await purge();
+  expect(storage.load()).toBe(null);
+  expect(storage.flags.load()).toEqual({
+    v: 1,
     carried: true,
     mutesMoved: false,
   });
-  await purge();
-  expect(storage.load()).toEqual({ v: 1, carried: true, mutesMoved: false });
-  // With neither flag set, nothing is left.
-  storage.save({ v: 1, marker: "1.0", rows: [], totals: totals() });
-  await purge();
-  expect(storage.load()).toBe(null);
+  // Erasing the partition forgets the flags too.
+  purgeActivityStorage(relayPartition(origin, ME));
+  expect(values.size).toBe(0);
 });
