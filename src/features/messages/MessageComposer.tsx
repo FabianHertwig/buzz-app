@@ -5827,6 +5827,7 @@ function Composer({
                       inviteAgents={agentChoices && !editing.target}
                       recipients={recipients}
                       audience={audience}
+                      mentionsTyped={textTagsOnly || agentRoute}
                       {...toolCommands}
                     />
                   ) : (
@@ -5879,6 +5880,7 @@ function Composer({
                   inviteAgents={agentChoices && !editing.target}
                   recipients={recipients}
                   audience={audience}
+                  mentionsTyped={textTagsOnly || agentRoute}
                   {...toolCommands}
                 />
               )}

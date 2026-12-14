@@ -46,19 +46,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
       insertMentions,
       inviteAgents,
       audience,
+      mentionsTyped,
       focus,
-    }) => (
-      <MentionPicker
-        session={session}
-        scope={scope}
-        channelId={channelId}
-        disabled={disabled}
-        inviteAgents={inviteAgents}
-        audience={audience}
-        select={insertMention}
-        selectTeam={insertMentions}
-        focusDraft={focus}
-      />
-    ),
+    }) =>
+      mentionsTyped && !audience ? null : (
+        <MentionPicker
+          session={session}
+          scope={scope}
+          channelId={channelId}
+          disabled={disabled}
+          inviteAgents={inviteAgents}
+          audience={audience}
+          select={insertMention}
+          selectTeam={insertMentions}
+          focusDraft={focus}
+        />
+      ),
   });
 };
