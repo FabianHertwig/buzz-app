@@ -335,7 +335,17 @@ export function agentConfigs(
   void refreshTeams();
 
   async function sidesIn(agent: ConfigAgent, channel: string) {
-    const which = agent.schema ? SIDES : (["instructions"] as const);
+    const settings = {
+      owner,
+      community,
+      subject: agent.pubkey,
+      channel,
+      type: SIDE_TYPE.settings,
+    };
+    const which =
+      agent.schema || store.hadVersion(settings)
+        ? SIDES
+        : (["instructions"] as const);
     return new Map(
       await Promise.all(
         which.map(async (side): Promise<[Side, WriteSide]> => {
@@ -417,12 +427,13 @@ export function agentConfigs(
     const member = await channels.addMember(channel.id, agent.pubkey, signal);
     if (member.status !== "confirmed")
       throw new Error(member.error ?? "The agent's membership is unconfirmed");
-    const sides = await sidesIn(agent, channel.id);
     await bind({
       family: "agent-config",
       subject: agent.pubkey,
       channel: channel.id,
     });
+    if (disposed) return;
+    const sides = await sidesIn(agent, channel.id);
     if (disposed) return;
     sidesOf.set(agent.pubkey, sides);
     const binding: AgentBinding = {};

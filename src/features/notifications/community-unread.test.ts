@@ -67,12 +67,18 @@ function fakeSession() {
   const unread = new Map<string, Partial<UnreadSnapshot>>();
   const activity = new Map<string, Partial<ThreadActivitySnapshot>>();
   const activitySnapshots = new Map<string, ThreadActivitySnapshot>();
+  const snapshots: string[] = [];
   let liveStatus = "connected";
   const ensure = vi.fn(async () => {});
   const prefs = signal(),
     list = signal(),
-    rows = signal(),
     live = signal();
+  const watchers = new Map<string, Set<() => void>>();
+  const rows = {
+    get size() {
+      return [...watchers.values()].reduce((sum, set) => sum + set.size, 0);
+    },
+  };
   const session = {
     live: {
       snapshot: () => ({ status: liveStatus, routes: [] }),
@@ -92,17 +98,30 @@ function fakeSession() {
       subscribeList: list.subscribe,
     },
     unread: {
-      snapshot: ({ channelId }: { channelId: string }) => ({
-        manual: "none",
-        observedCount: 0,
-        attentionCount: 0,
-        coverage: "observed",
-        freshness: "observed",
-        ...unread.get(channelId),
-      }),
-      // One listener per channel, as the real capability holds them.
-      subscribe: (_target: unknown, listener: () => void) =>
-        rows.subscribe(() => listener()),
+      snapshot: ({ channelId }: { channelId: string }) => {
+        snapshots.push(channelId);
+        return {
+          manual: "none",
+          observedCount: 0,
+          attentionCount: 0,
+          coverage: "observed",
+          freshness: "observed",
+          ...unread.get(channelId),
+        };
+      },
+      // Each channel's listeners hear only that channel's changes, as in the
+      // real capability.
+      subscribe: (
+        { channelId }: { channelId: string },
+        listener: () => void,
+      ) => {
+        const set = watchers.get(channelId) ?? new Set<() => void>();
+        watchers.set(channelId, set);
+        set.add(listener);
+        return () => {
+          set.delete(listener);
+        };
+      },
       // A snapshot keeps its identity until its evidence changes, as the
       // real capability's does.
       activity: (channelId: string) => {
@@ -158,12 +177,17 @@ function fakeSession() {
     },
     set(id: string, snapshot: Partial<UnreadSnapshot>) {
       unread.set(id, snapshot);
-      rows.emit();
+      for (const listener of [...(watchers.get(id) ?? [])]) listener();
+    },
+    /** The channels whose unread was read since the last call. */
+    reads() {
+      return snapshots.splice(0);
     },
     activity(id: string, snapshot: Partial<ThreadActivitySnapshot>) {
       activity.set(id, snapshot);
       activitySnapshots.delete(id);
-      rows.emit();
+      for (const set of [...watchers.values()])
+        for (const listener of [...set]) listener();
     },
     preferences(next: typeof preferences) {
       preferences = next;
@@ -202,6 +226,34 @@ it("counts items that need you and reports ordinary unread as a dot", () => {
   expect(state()).toEqual({ unread: true, attention: 0 });
   fake.set("b", { observedCount: 2, attentionCount: 2 });
   expect(state()).toEqual({ unread: true, attention: 2 });
+});
+
+it("keeps the totals right as channels change, leave and are muted, without rereading the others", () => {
+  const fake = fakeSession();
+  const state = observe(fake);
+  const ids = Array.from({ length: 50 }, (_, i) => `c${i}`);
+  fake.join(...ids);
+  fake.reads();
+  fake.set("c7", { observedCount: 2, attentionCount: 2 });
+  fake.set("c9", { observedCount: 1, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 3 });
+  expect(fake.reads()).toEqual(["c7", "c9"]);
+  fake.join(...ids);
+  expect(fake.reads()).toEqual([]);
+  fake.set("c7", { observedCount: 0, attentionCount: 0 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
+  fake.join(...ids.filter((id) => id !== "c9"));
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c9", { observedCount: 4, attentionCount: 4 });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 5, attentionCount: 0 });
+  expect(state()).toEqual({ unread: true, attention: 0 });
+  fake.preferences({ status: "ready", data: { muted: ["c3"] } });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 6, attentionCount: 0 });
+  expect(state()).toEqual({ unread: false, attention: 0 });
+  fake.set("c3", { observedCount: 6, attentionCount: 1 });
+  expect(state()).toEqual({ unread: true, attention: 1 });
 });
 
 it("follows the sidebar row a visit quieted, and keeps manual unread", () => {

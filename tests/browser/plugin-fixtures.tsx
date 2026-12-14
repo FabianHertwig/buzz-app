@@ -18,7 +18,11 @@ import type { BundledPlugin } from "../../src/plugins/manager";
 import type { Navigation } from "../../src/features/navigation/controller";
 import type { PageProps } from "../../src/features/pages/service";
 import type { PageNavigation } from "../../src/features/navigation/service";
-import type { PageTabTarget } from "../../src/features/conversation/contracts";
+import type {
+  ConversationWorkspaceHandle,
+  PageTabTarget,
+  WorkspaceMessageTarget,
+} from "../../src/features/conversation/contracts";
 import type { RelayData } from "../../src/features/relay/service";
 import { ModelPicker } from "../../src/features/agents/ModelPicker";
 import { PanelSubview } from "../../src/features/panels/PanelSubview";
@@ -89,11 +93,15 @@ declare global {
     /** Adds or removes the reader's aside in place; undefined follows the route. */
     fixtureAside?: (size: AsideSize | null | undefined) => void;
     fixtureReplyHold?: (held: boolean) => void;
+    /** Set when the workspace refused the card's Open source message. */
+    fixtureOpenSourceRefused?: true;
     fixturePageBroken?: boolean;
     fixtureSidebarWorkIconThrows?: boolean;
     fixtureSidebarRecovery?: boolean;
     /** Adds a tall sidebar card registered without a header. */
     fixtureHeaderlessCard?: boolean;
+    /** Adds headerless and titled sidebar cards registered with `padding: false`. */
+    fixtureUnpaddedCards?: boolean;
     delayFixture?: { started: boolean; release?: () => void };
     stopFixtureDependency?: () => Promise<void>;
     startFixtureDependency?: () => void;
@@ -299,19 +307,21 @@ export const fixturePlugins: readonly BundledPlugin[] = [
         const off = params.getAll("row-button-off");
         ctx.panels.register({
           id: "row-button-panel",
-          title: "New Lead",
+          title: "New sketch",
           matches: () => false,
           channelPlacement: "side",
           channelMenu: {
-            label: "New Lead",
+            label: "New sketch",
             eligible: () => !params.has("row-button-ineligible"),
             rowButton: {
-              text: "Lead",
+              text: "Sketch",
               eligible: (channel) => !off.includes(channel.id),
             },
           },
           component: ({ target }) => (
-            <p data-fixture-row-button-panel={target}>New Lead for {target}</p>
+            <p data-fixture-row-button-panel={target}>
+              New sketch for {target}
+            </p>
           ),
         });
       },
@@ -471,6 +481,45 @@ export const fixturePlugins: readonly BundledPlugin[] = [
             header: false,
             component: AgendaCardFixture,
           });
+        if (window.fixtureUnpaddedCards) {
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-scene",
+            title: "Scene",
+            header: false,
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="headerless"
+                style={{
+                  minHeight: "7rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Headerless bleed
+              </div>
+            ),
+          });
+          ctx.reflect.get("sidebarSections")?.registerCard?.({
+            id: "bleed-titled",
+            title: "Live preview",
+            padding: false,
+            component: () => (
+              <div
+                data-bleed-body="titled"
+                style={{
+                  minHeight: "6rem",
+                  background: "var(--surface-sidebar-selected)",
+                  color: "var(--text-sidebar-selected)",
+                  padding: "var(--space-3)",
+                }}
+              >
+                Titled bleed
+              </div>
+            ),
+          });
+        }
       },
     },
   },
@@ -674,6 +723,8 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   trailing?: "none" | "short" | "long";
                   aside?: AsideSize;
                   hold?: boolean;
+                  /** The message the trailing card is about. */
+                  source?: WorkspaceMessageTarget;
                   /** Each task gets its own workspace, as a task page does. */
                   task?: string;
                 })
@@ -713,20 +764,29 @@ export const fixturePlugins: readonly BundledPlugin[] = [
               aside: __,
               hold: ___,
               task: ____,
+              source: _____,
               ...target
             } = params;
             return target;
           }, [params]);
           // Approving removes the card in place, as a plugin's decision does.
           const [approved, setApproved] = useState<string>();
+          const workspace = useRef<ConversationWorkspaceHandle>(null);
+          const source = params?.source;
           const card = useMemo(
             () =>
               trailing &&
               trailing !== approved &&
-              trailingCard(trailingBrief(trailing), () =>
-                setApproved(trailing),
+              trailingCard(
+                trailingBrief(trailing),
+                () => setApproved(trailing),
+                source &&
+                  (() => {
+                    if (!workspace.current?.openMessage(source))
+                      window.fixtureOpenSourceRefused = true;
+                  }),
               ),
-            [trailing, approved],
+            [trailing, approved, source],
           );
           useEffect(() => {
             if (connection.status === "ready" && Workspace && params)
@@ -776,6 +836,7 @@ export const fixturePlugins: readonly BundledPlugin[] = [
                   scope={connection.scope}
                   label="Transcript fixture"
                   target={target as PageTabTarget}
+                  ref={workspace}
                   {...(held ? { replyHold: true } : {})}
                   {...(card ? { trailing: card } : {})}
                   {...(asideSize

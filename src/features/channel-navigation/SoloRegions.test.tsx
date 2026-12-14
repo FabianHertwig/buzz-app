@@ -2815,7 +2815,7 @@ it.each([
             controls="source-tasks"
             disclosureLabel="Hide source tasks"
             onToggle={() => {}}
-            onNewTask={() => {}}
+            headerCreateAction={{ label: "Log call", onActivate: () => {} }}
           >
             Task content
           </Group>
@@ -2828,7 +2828,7 @@ it.each([
     );
     expect(!!screen.queryByText("Task content")).toBe(visible);
     expect(
-      !!screen.queryByRole("button", { name: "New task in Source channel" }),
+      !!screen.queryByRole("button", { name: "Log call in Source channel" }),
     ).toBe(writable);
   },
 );
@@ -2860,7 +2860,10 @@ it("shows channel actions with artwork and help below details for the row that s
           controls={`${id}-tasks`}
           disclosureLabel="Show tasks"
           onToggle={() => {}}
-          onNewTask={() => {}}
+          {...(id === channel.id
+            ? { headerCreateAction: { label: "Log call", onActivate() {} } }
+            : // Plugins built before headerCreateAction pass onNewTask.
+              { onNewTask() {} })}
           headerMenuActions={
             id === channel.id
               ? [
@@ -2898,7 +2901,7 @@ it("shows channel actions with artwork and help below details for the row that s
   const menu = within(await screen.findByRole("menu"));
   const action = menu.getByRole("menuitem", { name: "Inspect catalog" });
   expect(menu.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(
-    ["New task", "View channel details", "Inspect catalog"],
+    ["Log call", "View channel details", "Inspect catalog"],
   );
   expect(within(action).getByTestId("catalog-icon")).toBeVisible();
   await user.click(action);
@@ -3120,7 +3123,7 @@ it("channel groups separate selection from disclosure, preserve children, and re
         controls="source-tasks"
         disclosureLabel="Toggle source tasks"
         onToggle={() => setExpanded(!expanded)}
-        onNewTask={create}
+        headerCreateAction={{ label: "Log call", onActivate: create }}
       >
         <input aria-label="Task draft" defaultValue="Saved draft" />
       </Group>
@@ -3155,15 +3158,15 @@ it("channel groups separate selection from disclosure, preserve children, and re
   }
   await user.click(disclosure);
   expect(screen.getByRole("textbox", { name: "Task draft" })).toBe(draft);
-  const newTask = screen.getByRole("button", {
-    name: "New task in Source channel",
+  const createButton = screen.getByRole("button", {
+    name: "Log call in Source channel",
   });
   // The connection can lose its writer before a roster notification rerenders it.
   h.session.channelWrites = { ...h.session.channelWrites, available: false };
-  await user.click(newTask);
+  await user.click(createButton);
   expect(create).not.toHaveBeenCalled();
   h.session.channelWrites = { ...h.session.channelWrites, available: true };
-  await user.click(newTask);
+  await user.click(createButton);
   expect(create).toHaveBeenCalledOnce();
   await user.click(
     screen.getByRole("button", { name: "Actions for Source channel" }),
@@ -3261,7 +3264,7 @@ it("keeps a Team-row group out of its channel's tile, which shows the group's at
         controls="source-tasks"
         disclosureLabel="Hide Source tasks"
         onToggle={() => {}}
-        onNewTask={() => {}}
+        headerCreateAction={{ label: "Log call", onActivate: () => {} }}
         tileAttention={attention}
       >
         Source tasks
@@ -3486,9 +3489,12 @@ it("renders native workspace controls for an independent source without consumin
               select("work");
               setSelected("work");
             }}
-            onNewTask={() => create("work")}
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => create("work"),
+            }}
             headerLeading={{
-              icon: <span>Lead</span>,
+              icon: <span>Summary</span>,
               label: "Open Work summary",
               onActivate: leadingActivate,
             }}
@@ -3501,6 +3507,7 @@ it("renders native workspace controls for an independent source without consumin
           >
             <button type="button">Work item</button>
           </Workspace>
+          {/* Plugins built before headerCreateAction pass onNewTask. */}
           <Workspace id="other" onNewTask={() => create("other")}>
             <button type="button">Other item</button>
           </Workspace>
@@ -3520,8 +3527,10 @@ it("renders native workspace controls for an independent source without consumin
   await user.click(screen.getByRole("button", { name: "Show tasks in Work" }));
   expect(screen.getByRole("button", { name: "Work item" })).toBeVisible();
 
-  await user.click(screen.getByRole("button", { name: "New task in Work" }));
+  await user.click(screen.getByRole("button", { name: "New doc in Work" }));
   expect(create).toHaveBeenCalledExactlyOnceWith("work");
+  await user.click(screen.getByRole("button", { name: "New task in Other" }));
+  expect(create).toHaveBeenLastCalledWith("other");
 
   await user.click(screen.getByRole("button", { name: "Open Work summary" }));
   expect(leadingActivate).toHaveBeenCalledTimes(1);

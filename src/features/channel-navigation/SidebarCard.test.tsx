@@ -690,3 +690,169 @@ it("moves a card without a header by its body, but not from its fields", async (
   expect(checked).toHaveBeenCalledOnce();
   expect(done).toBeChecked();
 });
+
+it("marks unpadded titled and headerless cards and restores the padded titled frame on failure", async () => {
+  const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+  let fail = true;
+  const titled: RegisteredSidebarCard = {
+    id: "scene",
+    title: "Scene",
+    padding: false,
+    component: () => <p>Full-bleed canvas</p>,
+    key: "fixture/scene",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const headerless: RegisteredSidebarCard = {
+    id: "widget",
+    title: "Widget",
+    header: false,
+    padding: false,
+    component: () => {
+      if (fail) throw new Error("widget crashed");
+      return <p>Widget ready</p>;
+    },
+    key: "fixture/widget",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const registry = { snapshot: () => [titled, headerless] };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={() => null}
+    >
+      <SidebarCard
+        entry={titled}
+        registry={registry}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable={false}
+        move={{}}
+      />
+      <SidebarCard
+        entry={headerless}
+        registry={registry}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={1}
+        reorderable={false}
+        move={{}}
+      />
+    </ChannelSidebarDnd>,
+  );
+
+  const titledCard = screen
+    .getByText("Full-bleed canvas")
+    .closest("[data-sidebar-card]");
+  expect(titledCard).toHaveAttribute("data-sidebar-unpadded");
+  expect(titledCard).not.toHaveAttribute("data-sidebar-headerless");
+
+  // A crashing unpadded headerless card falls back to a normal padded titled card.
+  const fallbackCard = screen
+    .getByText(/Widget is unavailable/)
+    .closest("[data-sidebar-card]");
+  expect(fallbackCard).not.toHaveAttribute("data-sidebar-unpadded");
+  expect(fallbackCard).not.toHaveAttribute("data-sidebar-headerless");
+
+  fail = false;
+  await userEvent.setup().click(screen.getByRole("button", { name: "Retry" }));
+  const recoveredCard = screen
+    .getByRole("group", { name: "Widget" })
+    .closest("[data-sidebar-card]");
+  expect(recoveredCard).toHaveAttribute("data-sidebar-unpadded");
+  expect(recoveredCard).toHaveAttribute("data-sidebar-headerless");
+  expect(screen.getByText("Widget ready")).toBeVisible();
+  consoleError.mockRestore();
+});
+
+it("marks the drag preview unpadded only for unpadded headerless cards", async () => {
+  const unpaddedHeaderless: RegisteredSidebarCard = {
+    id: "bleed",
+    title: "Bleed",
+    header: false,
+    padding: false,
+    component: () => <p>Full-bleed body</p>,
+    key: "fixture/bleed",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const unpaddedTitled: RegisteredSidebarCard = {
+    id: "titled",
+    title: "Titled",
+    padding: false,
+    component: () => <p>Titled bleed body</p>,
+    key: "fixture/titled",
+    pluginId: "fixture",
+    revision: "one",
+  };
+  const registry = { snapshot: () => [unpaddedHeaderless, unpaddedTitled] };
+  render(
+    <ChannelSidebarDnd
+      writable={false}
+      onMove={() => {}}
+      onReorder={() => {}}
+      overlay={(id) => id}
+    >
+      <SidebarCard
+        entry={unpaddedHeaderless}
+        registry={registry}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={0}
+        reorderable
+        move={{}}
+      />
+      <SidebarCard
+        entry={unpaddedTitled}
+        registry={registry}
+        navigator={navigatorAt(target)}
+        target={target}
+        open
+        onToggle={() => {}}
+        groupIndex={1}
+        reorderable
+        move={{}}
+      />
+    </ChannelSidebarDnd>,
+  );
+
+  const pull = (from: Element) => {
+    fireEvent.pointerDown(from, {
+      isPrimary: true,
+      button: 0,
+      clientX: 0,
+      clientY: 0,
+    });
+    fireEvent.pointerMove(document, {
+      isPrimary: true,
+      clientX: 0,
+      clientY: 20,
+    });
+  };
+
+  pull(screen.getByText("Full-bleed body"));
+  const headerlessPreview = document.querySelector("[data-card-drag-preview]");
+  expect(headerlessPreview).toHaveAttribute("data-fit");
+  expect(headerlessPreview).toHaveAttribute("data-unpadded");
+  fireEvent.pointerUp(document);
+
+  const titledSummary = screen.getByText("Titled").closest("summary");
+  if (!titledSummary) throw new Error("Titled summary unavailable");
+  pull(titledSummary);
+  const titledPreview = document.querySelector("[data-card-drag-preview]");
+  expect(titledPreview).not.toHaveAttribute("data-fit");
+  expect(titledPreview).not.toHaveAttribute("data-unpadded");
+  fireEvent.pointerUp(document);
+  // dnd-kit itself swallows clicks for 50 ms after a drag ends.
+  await act(() => new Promise((resolve) => setTimeout(resolve, 60)));
+});

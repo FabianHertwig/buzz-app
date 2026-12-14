@@ -309,9 +309,19 @@ fn valid_message_template(event: &EventTemplate) -> bool {
                 && hex_key(&references[0][1])
                 && event.tags.iter().all(|tag| {
                     tag.first().is_some_and(|name| {
-                        matches!(name.as_str(), "h" | "e" | "emoji" | "client-id" | "imeta")
+                        matches!(
+                            name.as_str(),
+                            "h" | "e" | "emoji" | "client-id" | "imeta" | "thread-title"
+                        )
                     })
                 })
+                // NIP-TT: at most one thread-title decision, "1" claims, "0" withdraws.
+                && event
+                    .tags
+                    .iter()
+                    .filter(|tag| tag[0] == "thread-title")
+                    .all(|tag| tag.len() == 2 && matches!(tag[1].as_str(), "1" | "0"))
+                && event.tags.iter().filter(|tag| tag[0] == "thread-title").count() <= 1
         }
         7 => {
             event.content == event.content.trim()
@@ -1200,6 +1210,26 @@ mod tests {
                 &max_cjk,
                 vec![tag(&["h", CHAN]), tag(&["e", &a])],
             ),
+            ev(
+                40003,
+                NOW,
+                "title",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["thread-title", "1"]),
+                ],
+            ),
+            ev(
+                40003,
+                NOW,
+                "title",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["thread-title", "0"]),
+                ],
+            ),
         ] {
             assert!(validate_event_at(COMMUNITY, &valid, NOW).is_ok());
         }
@@ -1230,6 +1260,37 @@ mod tests {
                 NOW,
                 &over_cjk,
                 vec![tag(&["h", CHAN]), tag(&["e", &a])],
+            ),
+            ev(
+                40003,
+                NOW,
+                "title",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["thread-title", "yes"]),
+                ],
+            ),
+            ev(
+                40003,
+                NOW,
+                "title",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["thread-title", "1", "extra"]),
+                ],
+            ),
+            ev(
+                40003,
+                NOW,
+                "title",
+                vec![
+                    tag(&["h", CHAN]),
+                    tag(&["e", &a]),
+                    tag(&["thread-title", "1"]),
+                    tag(&["thread-title", "0"]),
+                ],
             ),
         ] {
             assert!(validate_event_at(COMMUNITY, &invalid, NOW).is_err());

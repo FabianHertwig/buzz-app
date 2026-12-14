@@ -3,6 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import * as React from "react";
 import {
   createPluginManager,
+  pluginEnabled,
   type PluginManager,
   type BundledPlugin,
 } from "./manager";
@@ -853,4 +854,12 @@ it("retires an in-flight lazy preload when disabled back to the committed catalo
   await vi.advanceTimersByTimeAsync(0);
   expect(applyLazy).not.toHaveBeenCalled();
   expect(plugins.snapshot().activation["lazy.toggle"]).toBeUndefined();
+});
+
+it("counts a plugin as on only when it is installed, enabled and not paused", () => {
+  expect(pluginEnabled(ready(), "example")).toBe(true);
+  expect(pluginEnabled(ready(false), "example")).toBe(false);
+  expect(pluginEnabled(ready(true, true), "example")).toBe(false);
+  expect(pluginEnabled(ready(), "missing")).toBe(false);
+  expect(pluginEnabled({ status: "loading" }, "example")).toBe(false);
 });

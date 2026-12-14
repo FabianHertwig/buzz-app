@@ -55,8 +55,8 @@ impl PreparationError {
 // The frontend owns container recognition. The host accepts only this fixed
 // mode table, never paths, URLs or caller-provided ffmpeg arguments. ffmpeg's
 // fixed demuxer validates the actual input; header sniffing is not a sandbox.
-fn allowed_mode(mode: &str, size: usize) -> Option<(&'static str, bool, bool)> {
-    let result = match mode {
+fn allowed_mode(mode: &str) -> Option<(&'static str, bool, bool)> {
+    Some(match mode {
         "image:mov" => ("mov", true, false),
         "video:mov" => ("mov", false, false),
         "video:avi" => ("avi", false, false),
@@ -75,11 +75,7 @@ fn allowed_mode(mode: &str, size: usize) -> Option<(&'static str, bool, bool)> {
         "voice:amr" => ("amr", false, true),
         "voice:mov" => ("mov", false, true),
         _ => return None,
-    };
-    if result.2 && size > 128 * 1024 * 1024 {
-        return None;
-    }
-    Some(result)
+    })
 }
 
 pub(crate) fn ffmpeg_command(program: &Path) -> Command {
@@ -372,12 +368,11 @@ async fn prepare_file_with_program(
     if size == 0 || size > MAX_INPUT {
         return Err(PreparationError::Size);
     }
-    let (demuxer, image, voice) =
-        allowed_mode(mode, size).ok_or(if mode.starts_with("image:") {
-            PreparationError::Image
-        } else {
-            PreparationError::Video
-        })?;
+    let (demuxer, image, voice) = allowed_mode(mode).ok_or(if mode.starts_with("image:") {
+        PreparationError::Image
+    } else {
+        PreparationError::Video
+    })?;
     if cancelled.try_recv().is_ok() {
         return Err(PreparationError::Cancelled);
     }
@@ -949,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn modes_allow_only_fixed_demuxers_and_bound_voice_input() {
+    fn modes_allow_only_fixed_demuxers() {
         for demuxer in [
             "mov",
             "avi",
@@ -961,18 +956,17 @@ mod tests {
             "mpegvideo",
         ] {
             assert_eq!(
-                allowed_mode(&format!("video:{demuxer}"), 1),
+                allowed_mode(&format!("video:{demuxer}")),
                 Some((demuxer, false, false))
             );
         }
         for demuxer in ["mov", "wav", "flac", "ogg", "aiff", "mp3", "aac", "amr"] {
             assert_eq!(
-                allowed_mode(&format!("voice:{demuxer}"), 128 * 1024 * 1024),
+                allowed_mode(&format!("voice:{demuxer}")),
                 Some((demuxer, false, true))
             );
-            assert!(allowed_mode(&format!("voice:{demuxer}"), 128 * 1024 * 1024 + 1).is_none());
         }
-        assert_eq!(allowed_mode("image:mov", 1), Some(("mov", true, false)));
+        assert_eq!(allowed_mode("image:mov"), Some(("mov", true, false)));
         for mode in [
             "image:concat",
             "video:concat",
@@ -981,7 +975,7 @@ mod tests {
             "image:avi",
             "mov",
         ] {
-            assert!(allowed_mode(mode, 1).is_none());
+            assert!(allowed_mode(mode).is_none());
         }
         assert_eq!(PreparationError::Ffmpeg.status(), 503);
     }
