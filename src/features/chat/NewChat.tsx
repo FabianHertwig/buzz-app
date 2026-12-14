@@ -8,6 +8,9 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import { withLeadingMentions } from "./carry-draft";
+import { NameChatDialog } from "./NameChatDialog";
+import { SOLO_NAMED_LABEL } from "../solo/labels";
 import {
   REPLIES_HERE_LABEL,
   REPLIES_THREAD_LABEL,
@@ -134,9 +137,20 @@ function NewChatEditor({
     people: readonly MentionRecipient[];
     /** The DM already holds a draft, which this one must not replace. */
     occupied: boolean;
-    send(): void;
+    /** Starts the separate chat, with a chosen name or the starting title. */
+    send(name?: string): void;
     draft: MentionDraft;
     files: AttachmentDraft;
+    /** Agents chosen in the pill but not mentioned in the text. */
+    pill: readonly MentionRecipient[];
+    /** No agent will answer, so none will name the chat: ask for a name. */
+    unnamed: boolean;
+  }>();
+  /** The name step, after choosing a separate chat that no agent will name. */
+  const [naming, setNaming] = useState<{
+    initial: string;
+    create(name: string): void;
+    failed: boolean;
   }>();
   const openDm = useRef<HTMLButtonElement>(null);
   const mounted = useRef(true);
@@ -153,11 +167,12 @@ function NewChatEditor({
     addressed?: readonly MentionRecipient[],
     explicitRecipientIds?: readonly string[],
     separate = false,
+    chosenName?: string,
   ) {
     const text = composerMarkdown(draft);
     if (submitting.current || !text.trim() || !available) return;
-    // With no agent, exactly the people of an existing DM ask first: a DM is
-    // those people, so a chat of them alone is a separate, deliberate thing.
+    // Exactly the people of an existing DM ask first, agents or not: a DM is
+    // its people, so a chat of them is a separate, deliberate thing.
     if (!separate && session.viewer) {
       const people = addressed ?? mentionDraft(draft).recipients;
       const agents = knownAgentPubkeys(
@@ -171,12 +186,15 @@ function NewChatEditor({
             .map((item) => [item.pubkey, item]),
         ).values(),
       ];
+      const isAgent = (item: MentionRecipient) =>
+        !!item.agent || agents.has(item.pubkey);
+      const humans = others.filter((item) => !isAgent(item));
       const dm =
-        !others.some((item) => item.agent || agents.has(item.pubkey)) &&
+        humans.length > 0 &&
         existingDirectMessage(
           session.channels.list().channels,
           session.viewer,
-          others.map((item) => item.pubkey),
+          humans.map((item) => item.pubkey),
           (key) => agents.has(key),
         );
       if (dm) {
@@ -185,16 +203,29 @@ function NewChatEditor({
           `draft:${dm.id}`,
           null,
         );
+        const inText = new Set(
+          mentionDraft(draft).recipients.map((item) => item.pubkey),
+        );
+        const addressedAgents = others.filter(isAgent);
         setFork({
           dm,
-          people: others,
+          people: humans,
           occupied:
             !!(typeof held === "string" ? held : held?.text)?.trim() ||
             attachmentDraftCount(session, `${scope}:draft:${dm.id}`) > 0,
-          send: () =>
-            void start(draft, files, addressed, explicitRecipientIds, true),
+          send: (name?: string) =>
+            void start(
+              draft,
+              files,
+              addressed,
+              explicitRecipientIds,
+              true,
+              name,
+            ),
           draft,
           files,
+          pill: addressedAgents.filter((item) => !inText.has(item.pubkey)),
+          unnamed: !addressedAgents.length,
         });
         return;
       }
@@ -222,10 +253,9 @@ function NewChatEditor({
     const startedWith = tagged.find(
       (item) => item.agent || item.pubkey === defaultAgent?.pubkey,
     )?.pubkey;
-    const name = startingChatTitle(
-      draft,
-      splitPartition(scope)?.communityOrigin,
-    );
+    const name =
+      chosenName ??
+      startingChatTitle(draft, splitPartition(scope)?.communityOrigin);
     try {
       // Finish uploads before anything is created, so a failed file blocks
       // the start instead of leaving an empty chat behind.
@@ -255,6 +285,8 @@ function NewChatEditor({
           labels: [
             CHAT_LABEL,
             replies === "thread" ? REPLIES_THREAD_LABEL : REPLIES_HERE_LABEL,
+            // A name the person typed is chosen, never replaced automatically.
+            ...(chosenName ? [SOLO_NAMED_LABEL] : []),
           ],
         },
       );
@@ -302,6 +334,7 @@ function NewChatEditor({
       draftEdited(undefined);
       if (mounted.current) {
         setFork(undefined);
+        setNaming(undefined);
         onStarted(channelId);
       }
       // A create the relay refused made no chat: give the message back.
@@ -322,7 +355,11 @@ function NewChatEditor({
     } catch (reason) {
       if (mounted.current) {
         setFork(undefined);
-        setError(reason instanceof Error ? reason.message : String(reason));
+        // The name step shows its own failure and stays open to retry.
+        if (chosenName !== undefined)
+          setNaming((step) => step && { ...step, failed: true });
+        else
+          setError(reason instanceof Error ? reason.message : String(reason));
       }
     } finally {
       submitting.current = false;
@@ -334,7 +371,9 @@ function NewChatEditor({
    * holds a draft keeps it, and this one stays here. */
   function openExistingDm() {
     if (!fork) return;
-    const { dm, draft, files, occupied } = fork;
+    const { dm, files, occupied } = fork;
+    // The pill's agents lead the draft as mentions: a DM has no pill.
+    const draft = withLeadingMentions(fork.draft, fork.pill);
     if (!occupied) {
       const target = attachmentDraft(
         session,
@@ -357,6 +396,22 @@ function NewChatEditor({
     setFork(undefined);
     onStarted(dm.id);
   }
+  /** "Start a new chat": a chat no agent will name asks for a name first. */
+  function startSeparate() {
+    if (!fork) return;
+    if (!fork.unnamed) return fork.send();
+    const { draft, send } = fork;
+    setFork(undefined);
+    setNaming({
+      initial: startingChatTitle(draft, splitPartition(scope)?.communityOrigin),
+      failed: false,
+      create: send,
+    });
+  }
+  const composerInput = () =>
+    prompt.current?.querySelector<HTMLElement>(
+      'textarea, [contenteditable="true"]',
+    ) ?? null;
   const forkNames = fork?.people.map((item) => item.name) ?? [];
   const forkTitle =
     forkNames.length === 1
@@ -436,7 +491,7 @@ function NewChatEditor({
             onClose={() => setFork(undefined)}
             actions={
               <>
-                <Button disabled={busy} onClick={fork.send}>
+                <Button disabled={busy} onClick={startSeparate}>
                   Start a new chat
                 </Button>
                 <Button
@@ -449,6 +504,19 @@ function NewChatEditor({
                 </Button>
               </>
             }
+          />
+        )}
+        {naming && (
+          <NameChatDialog
+            initialName={naming.initial}
+            pending={busy}
+            error={naming.failed}
+            finalFocus={composerInput}
+            onCreate={(name) => {
+              setNaming((step) => step && { ...step, failed: false });
+              naming.create(name);
+            }}
+            onClose={() => setNaming(undefined)}
           />
         )}
       </div>
