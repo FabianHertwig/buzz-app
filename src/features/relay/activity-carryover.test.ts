@@ -495,6 +495,52 @@ test.each([
   },
 );
 
+test("a cut-off channel NIP-RS holds marked unread is carried, whatever its relay row shows", async () => {
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { unread: false }),
+    conversationRow(DM, { kind: "dm", unread: false, createdAt: 5 }),
+  ]);
+  const markedUnread: ReadState = {
+    ...stored,
+    overrides: { [DM]: { set: 6, clear: 0, baseline: 5 } },
+  };
+  relay.write(applied(2));
+  await createCarryover(
+    source(cutOffDm(), markedUnread, new Set()),
+    store,
+  ).run();
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "carry_unread", target: { channel_id: CHANNEL } },
+        { type: "carry_unread", target: { channel_id: DM } },
+      ],
+    },
+  ]);
+});
+
+test("a muted cut-off channel NIP-RS holds marked unread is still carried", async () => {
+  const { relay, store } = await loadedStore(rows);
+  const markedUnread: ReadState = {
+    ...stored,
+    overrides: { [DM]: { set: 6, clear: 0, baseline: 5 } },
+  };
+  store.settleMutes();
+  relay.write(applied(2));
+  await createCarryover(
+    source(cutOffDm(), markedUnread, new Set([DM])),
+    store,
+  ).run();
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "carry_unread", target: { channel_id: CHANNEL } },
+        { type: "carry_unread", target: { channel_id: DM } },
+      ],
+    },
+  ]);
+});
+
 test("a muted cut-off channel is not carried by its relay row", async () => {
   const { relay, store } = await loadedStore(rows);
   const base = cutOffDm();

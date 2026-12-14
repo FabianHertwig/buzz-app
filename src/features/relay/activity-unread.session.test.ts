@@ -25,8 +25,6 @@ const saved = (unread: boolean) => ({
   marker: "100.5",
   rows: [conversationRow(CHANNEL, { unread, preview: hex("a") })],
   totals: totals({ channel: unread ? 1 : 0 }),
-  carried: false,
-  mutesMoved: false,
 });
 
 /** A session on a relay that serves `/buzz/v1`, started from a saved list. */

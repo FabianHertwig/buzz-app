@@ -768,6 +768,47 @@ test("a held mark does not hide a message that arrives after it", async () => {
   expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
 });
 
+test("a held mark through an older message leaves the row's newer preview unread", async () => {
+  // Scrolled up: the row shows hex("a") at 1796742805, and the reader marks
+  // through an earlier message.
+  const { store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("9"),
+      },
+    ],
+    () => 1796742700,
+  );
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+test("a held mark made before its row is listed reads the row once it arrives", async () => {
+  // The marked message (an agents message, say) is newer than the preview
+  // page one brings.
+  const relay = scriptedRelay();
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("9"),
+      },
+    ],
+    () => 1796742900,
+  );
+  relay.read(firstPage([conversationRow(CHANNEL)]));
+  await store.sync();
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+});
+
 const preview = (id: string, createdAt: number) => ({
   id,
   pubkey: OTHER,

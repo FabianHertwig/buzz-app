@@ -89,6 +89,7 @@ function nipRs() {
       dispose() {},
     }),
     markChannelRead: vi.fn(ok),
+    markTimelineRead: vi.fn(ok),
     markAllChannelsRead: vi.fn(async () => []),
     markUnreadLocal: vi.fn(ok),
     markThrough: vi.fn(ok),
@@ -117,9 +118,9 @@ async function setup(events: RelayEvent[] = [], rows: unknown[] = ROWS) {
   });
   const sent: ReadIntent[][] = [];
   const send = store.send;
-  store.send = async (intents) => {
+  store.send = async (intents, timeOf) => {
     sent.push([...intents]);
-    return send(intents);
+    return send(intents, timeOf);
   };
   const base = nipRs();
   const byId = new Map(events.map((event) => [event.id, event]));
@@ -131,6 +132,28 @@ async function setup(events: RelayEvent[] = [], rows: unknown[] = ROWS) {
   });
   return { relay, store, base, unread, sent, loaded: () => store.sync() };
 }
+
+test("reading an older message while scrolled up leaves the row's newer message unread", async () => {
+  // The unread row shows hex("a") at 1796742805; the reader reads an earlier
+  // message, held behind the carryover.
+  const older = message(peer, CHANNEL, "earlier", 1796742700);
+  const h = await setup(
+    [older],
+    [conversationRow(CHANNEL, { unread: true, preview: hex("a") })],
+  );
+  await h.loaded();
+  await h.unread.markTimelineRead(CHANNEL, [older.id]);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: older.id,
+      },
+    ],
+  ]);
+  expect(h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
 
 test("before the list loads, NIP-RS answers unchanged", async () => {
   const h = await setup();
@@ -409,7 +432,7 @@ test("a reply whose root is unknown follows its thread row, not the timeline's",
   const h = await setup(
     [reply, gone],
     [
-      conversationRow(CHANNEL, { unread: false }),
+      conversationRow(CHANNEL, { unread: true }),
       threadRow(ROOT_A, CHANNEL, { unread: true }),
       threadRow(ROOT_B, CHANNEL, { unread: false }),
     ],
@@ -430,6 +453,38 @@ test("a reply whose root is unknown follows its thread row, not the timeline's",
   });
   await h.loaded();
   expect(h.unread.inbox().items.map((item) => item.id)).toEqual(["unread"]);
+});
+
+test("an item led by a reply whose root is unknown stays while its timeline row is unread", async () => {
+  // A DM item holds an unread top-level message and a reply in a thread the
+  // relay lists as read; the reply leads the item.
+  const top = message(peer, DM, "top", 4);
+  const reply = message(peer, DM, "reply", 5, [
+    ["e", ROOT_B, "", "root"],
+    ["e", ROOT_B, "", "reply"],
+  ]);
+  const h = await setup(
+    [top, reply],
+    [
+      conversationRow(DM, { kind: "dm", unread: true }),
+      threadRow(ROOT_B, DM, { unread: false }),
+    ],
+  );
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      {
+        ...inboxItem(DM),
+        target: { kind: "channel", channelId: DM },
+        messageId: reply.id,
+        messageIds: [reply.id, top.id],
+        rootUnknown: true,
+      } as InboxItem,
+    ],
+  });
+  await h.loaded();
+  expect(h.unread.inbox().items).toHaveLength(1);
 });
 
 test("mark all read also clears muted rows whose mention still counts", async () => {

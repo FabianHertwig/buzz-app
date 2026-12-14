@@ -104,17 +104,19 @@ const evidenceDecides = (
  * conversation's newest timeline message (block/buzz `docs/buzz-v1-activity.md`
  * "preview"), so the timeline is unread exactly when that message is someone
  * else's and newer than NIP-RS's read position. Thread replies never make a
- * timeline unread, and a muted channel's timeline is never unread. */
+ * timeline unread, and a muted channel's timeline is never unread, but a Mark
+ * as unread NIP-RS still holds counts even when muted, as in `rowUnread`. */
 function previewUnread(
   source: CarryoverSource,
   state: ReadState,
   { id, row }: Listed,
   muted: ReadonlySet<string>,
 ) {
+  const frontier = ownValue(state.frontiers, id);
+  if (overrideActive(ownValue(state.overrides, id), frontier)) return true;
   const preview = row.preview;
   if (!preview || muted.has(id)) return false;
   if (preview.pubkey === source.viewer) return false;
-  const frontier = ownValue(state.frontiers, id);
   return frontier === undefined || preview.createdAt > frontier;
 }
 

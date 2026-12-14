@@ -147,13 +147,19 @@ const readOnRelay = (row: ActivityRow | undefined) =>
  * holds its own root (a mention of you that has replies) also needs the
  * timeline row read, since the root is a timeline message. A reply whose
  * root isn't known here is unread on its thread's row when the relay lists
- * it, as replies never make the timeline row unread. */
+ * it, as replies never make the timeline row unread; any other messages the
+ * item holds may be timeline messages, so then the timeline row must be read
+ * too. */
 function itemRows(item: InboxItem, index: RowIndex, event: EventLookup) {
   const { target } = item;
   const conversation = index.conversation.get(item.channelId);
   if (target.kind === "thread") return threadItemRows(item, target, index);
-  if (item.rootUnknown)
-    return [unknownRootRow(item, index, event) ?? conversation];
+  if (item.rootUnknown) {
+    const thread = unknownRootRow(item, index, event);
+    if (!thread) return [conversation];
+    const others = item.messageIds.some((id) => id !== item.messageId);
+    return others ? [conversation, thread] : [thread];
+  }
   if (target.kind !== "channel" || !item.rootId) return [conversation];
   const thread = index.thread.get(item.rootId);
   return item.threadOnly ? [thread] : [conversation, thread];
@@ -556,7 +562,8 @@ export function createActivityUnread({
   const rows = new RelayRows(store);
   const intents = new ActivityIntents(rows, base, event);
   const send: Send = (sent) => {
-    if (sent.length) void store.send(sent).catch(() => {});
+    if (sent.length)
+      void store.send(sent, (id) => event(id)?.created_at).catch(() => {});
   };
   const tagsYou = (id: string) => {
     const found = event(id);

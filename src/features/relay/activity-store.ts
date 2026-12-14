@@ -335,6 +335,14 @@ function replaced(
   return gone;
 }
 
+/** A message's `created_at`, when known here. */
+export type TimeOf = (messageId: string) => number | undefined;
+
+type MarkedAt = Readonly<{
+  createdAt: number | undefined;
+  shown: ActivityRow["preview"] | undefined;
+}>;
+
 /** Marks from `send` the relay has not answered yet: held until the
  * carryover settles (the contract's step 4), then in flight, or owed a
  * retry. Snapshots show them over the relay's rows, so a read never undoes
@@ -342,12 +350,9 @@ function replaced(
 class PendingMarks {
   shown: ReadIntent[] = [];
   private queued: ReadIntent[] = [];
-  /** The preview of each `mark_through`'s row when it was made: a message
-   * newer than that arrived after the mark, so the mark does not cover it. */
-  private readonly seen = new Map<
-    ReadIntent,
-    ActivityRow["preview"] | undefined
-  >();
+  /** Each `mark_through`'s message time, when known here, and its row's
+   * preview when it was made, which stands in only without that time. */
+  private readonly seen = new Map<ReadIntent, MarkedAt>();
   private release: (() => void) | undefined;
   gate: Promise<void>;
 
@@ -359,10 +364,13 @@ class PendingMarks {
         });
   }
 
-  add(intents: readonly ReadIntent[], list: ActivityList) {
+  add(intents: readonly ReadIntent[], list: ActivityList, timeOf: TimeOf) {
     for (const intent of intents)
       if (intent.type === "mark_through")
-        this.seen.set(intent, list.previewOf(intent));
+        this.seen.set(intent, {
+          createdAt: timeOf(intent.messageId),
+          shown: list.previewOf(intent),
+        });
     this.shown.push(...intents);
     this.queued.push(...intents);
   }
@@ -391,16 +399,19 @@ class PendingMarks {
   }
 
   /** A `mark_through` reads its row only while the row's preview is the
-   * message it marked or what the row showed then, or older: a message that
-   * came after it, held or in flight, is still unread. Seconds tie between
-   * different messages, so a tie with another message is newer. */
+   * message it marked, or older: a message that came after it, held or in
+   * flight, is still unread. Without the marked message's time, what the row
+   * showed when marked stands in for it. Seconds tie between different
+   * messages, so a tie with another message is newer. */
   private covers(intent: ReadIntent, view: ActivityList) {
     if (intent.type !== "mark_through") return true;
     const preview = view.previewOf(intent);
     if (!preview || preview.id === intent.messageId) return true;
-    const then = this.seen.get(intent);
+    const { createdAt, shown } = this.seen.get(intent) ?? {};
+    if (createdAt !== undefined) return preview.createdAt < createdAt;
     return (
-      !!then && (preview.id === then.id || preview.createdAt < then.createdAt)
+      !!shown &&
+      (preview.id === shown.id || preview.createdAt < shown.createdAt)
     );
   }
 
@@ -725,9 +736,12 @@ export class ActivityStore {
   /** Sends marks, held until the carryover settles; their rows change at
    * once. Owed retries go first, then a `since` read brings the totals the
    * write changed. */
-  send = async (intents: readonly ReadIntent[]) => {
+  send = async (
+    intents: readonly ReadIntent[],
+    timeOf: TimeOf = () => undefined,
+  ) => {
     if (this.closed || !intents.length) return;
-    this.pending.add(intents, this.list);
+    this.pending.add(intents, this.list, timeOf);
     this.emit();
     await this.pending.gate;
     const batch = this.pending.take();
