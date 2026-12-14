@@ -1258,6 +1258,13 @@ function DefaultAgentInventory({
     scope,
     (pubkey) => props.agents.find((agent) => agent.pubkey === pubkey)?.place,
     (pubkey) => {
+      // Chosen as Bestie, an agent waiting to be adopted is adopted, as when
+      // its panel opens.
+      const chosen = props.agents.find((agent) => agent.pubkey === pubkey);
+      if (chosen?.relay)
+        props
+          .typeOf(chosen)
+          ?.remote?.opened?.({ pubkey, community: chosen.relay });
       // Celebrate only this successful choice, never account restoration or sync.
       if (
         document.visibilityState === "visible" &&

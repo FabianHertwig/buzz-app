@@ -13,6 +13,7 @@ import type { AgentType } from "../../../features/agents/service";
 import {
   AdoptExistingAgent,
   adoptionOpened,
+  pendingAdoption,
   rememberAdoption,
 } from "../../../features/agents/adopt-existing-agent";
 import type { RelayData } from "../../../features/relay/service";
@@ -303,7 +304,7 @@ export function builderlabType(
           }
           if (draft) await client.configure(pubkey, draft, signal);
         }),
-      reregister: ({ pubkey, name, signal }) =>
+      reregister: ({ pubkey, name, community, signal }) =>
         pinned(signal, async (signal) => {
           await session.ensureSignedIn(signal);
           const saved = identity(pubkey);
@@ -320,10 +321,20 @@ export function builderlabType(
               ));
           if (!saved || !first) return { pubkey };
           const firstAgent = true as const;
-          // Attested, or past Beekeeper's replay window, its key can't be
-          // replayed, and a new key could make a second agent: attest the one
-          // it made.
-          if (!saved.registration || registrationExpired(saved.registration))
+          if (!saved.registration) return { pubkey, firstAgent };
+          // Kept with the agent, so its activation keeps the status too.
+          if (!saved.first)
+            remember(pubkey, saved.id, saved.registration, first);
+          const adopting = pendingAdoption([
+            saved.target,
+            saved.subject,
+            name.trim(),
+            community,
+          ]);
+          if (adopting?.request === saved.registration.key) throw adopting;
+          // Past Beekeeper's replay window its key can't be replayed, and a
+          // new key could make a second agent: attest the one it made.
+          if (registrationExpired(saved.registration))
             return { pubkey, firstAgent };
           const agent = await client.register(
             name,

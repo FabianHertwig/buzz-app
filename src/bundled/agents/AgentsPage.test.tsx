@@ -5834,6 +5834,82 @@ it("offers Make my bestie for a remote agent, asking first, and Cancel saves not
   );
 });
 
+it("ends a pending adoption when its winner is made Bestie from its card, without opening its panel", async () => {
+  const user = userEvent.setup();
+  const opened = vi.fn();
+  const ada = agent("Ada", 1);
+  const far: Agent = {
+    ...agent("Far", 3),
+    type: "test/cloud",
+    place: "elsewhere",
+    attention: {},
+  };
+  const view = setup([ada, far]);
+  view.types.push({
+    ...view.types[0],
+    key: "test/cloud",
+    title: "Cloud",
+    remote: { opened },
+  } as unknown as RegisteredAgentType);
+  const rows = [ada, far].map((each) => ({
+    pubkey: each.pubkey,
+    name: each.name,
+    managed: true,
+  }));
+  const choices = {
+    status: "ready",
+    complete: true,
+    pending: false,
+    identities: rows,
+    selectable: rows,
+    archives: { status: "unavailable", archived: [] },
+  };
+  const mainAgent = {
+    read: async () => null,
+    write: vi.fn(async (_agent: string | null) => {}),
+  };
+  const connection = {
+    status: "ready",
+    scope: "adopt-by-bestie",
+    session: {
+      mainAgent,
+      agentChoices: {
+        snapshot: () => choices,
+        subscribe: () => () => {},
+        retain: () => () => {},
+      },
+    },
+  };
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
+  const card = await screen.findByRole("gridcell", { name: /^Far/ });
+  await user.click(
+    within(card).getByRole("button", { name: "Actions for Far" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Make my bestie" }),
+  );
+  await user.click(
+    within(
+      await screen.findByRole("alertdialog", {
+        name: "Use Far as your bestie?",
+      }),
+    ).getByRole("button", { name: "Use as bestie" }),
+  );
+
+  expect(mainAgent.write).toHaveBeenCalledWith(far.pubkey);
+  await vi.waitFor(() =>
+    expect(opened).toHaveBeenCalledWith({
+      pubkey: far.pubkey,
+      community: far.relay,
+    }),
+  );
+  expect(screen.queryByRole("heading", { name: "Far" })).toBeNull();
+});
+
 it("removes a Bestie on another device from its card, asking first", async () => {
   const user = userEvent.setup();
   const ada: Agent = { ...agent("Ada", 1), place: "elsewhere" };

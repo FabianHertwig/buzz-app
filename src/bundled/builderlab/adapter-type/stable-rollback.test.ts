@@ -254,6 +254,30 @@ describe("after Stable recovered a lost first agent's request as an ordinary one
     expect(sent).toEqual([]);
   });
 
+  it("keeps its provenance when Stable cleared the replay slot as its activation started but setup did not finish", async () => {
+    const { after } = await recoveredByStable();
+    stableCompletes();
+    expect(await reregister(after)).toEqual({ pubkey, firstAgent: true });
+    // With Stable's copy gone its age is unknown, so the agent it made is
+    // attested rather than its key replayed.
+    expect(sent).toEqual([]);
+  });
+
+  it("keeps the provenance it restored past the replay window through activation, for a later upgrade to restore again", async () => {
+    const { after } = await recoveredByStable();
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7 * 86_400_000);
+    expect(await reregister(after)).toEqual({ pubkey, firstAgent: true });
+    await after.remote.activate({
+      ...provision,
+      pubkey,
+      auth: ["auth", "cd".repeat(32), "", "ef".repeat(64)],
+    });
+    // Configuration failed and Stable rewrote the unfinished setup without
+    // its first-agent flag, so the next upgrade asks again.
+    expect(await reregister(after)).toEqual({ pubkey, firstAgent: true });
+    expect(sent.filter(({ first }) => first)).toEqual([]);
+  });
+
   it("leaves an ordinary agent of the same name ordinary", async () => {
     const h = await beta();
     await h.remote.provision(provision);

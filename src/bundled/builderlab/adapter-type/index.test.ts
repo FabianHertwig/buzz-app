@@ -894,6 +894,26 @@ it("claims and enqueues the owner's welcome through Beekeeper, never starting si
   expect(h.request).not.toHaveBeenCalled();
 });
 
+it("resumes the saved adoption on Finish setup past the replay window, never the losing agent", async () => {
+  const h = await fixture();
+  h.request.mockResolvedValueOnce(response(registration));
+  await h.remote.provision({ ...provision, firstAgent: true });
+  const winner = "cd".repeat(32);
+  h.request.mockResolvedValueOnce(
+    response({ status: 12, agent_pubkey: winner }),
+  );
+  await expect(
+    h.remote.activate({ ...provision, pubkey, auth: proof }),
+  ).rejects.toMatchObject({ name: "AdoptExistingAgent", pubkey: winner });
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 7 * 86_400_000);
+  h.request.mockClear();
+
+  await expect(
+    h.remote.reregister?.({ ...provision, pubkey }),
+  ).rejects.toMatchObject({ name: "AdoptExistingAgent", pubkey: winner });
+  expect(h.request).not.toHaveBeenCalled();
+});
+
 it("keeps a first agent's provenance when an ordinary creation recovers its lost request", async () => {
   const h = await fixture();
   h.request.mockRejectedValueOnce(new Error("offline"));

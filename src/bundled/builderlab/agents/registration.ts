@@ -213,8 +213,11 @@ export function retireFirstAgent(
         where !== community
       )
         continue;
-      const intent = savedIntent(storageKey);
-      if (intent) requests.push(intent);
+      // Retired by its key alone: one past the replay window still holds its
+      // name through the ordinary copy.
+      const key = JSON.parse(localStorage.getItem(storageKey) ?? "null")?.key;
+      if (typeof key === "string" && UUID.test(key))
+        requests.push({ storageKey, key });
     } catch {
       // An unusable request can't be replayed, so nothing waits on it.
     }
@@ -242,7 +245,9 @@ export function firstAgentHoldingSlot(
 /** The community of the first agent's request saved under exactly `key` for
  * `name`, which a build that knows no first agents may have replayed and
  * recorded as an ordinary request. It names provenance only, so it is found
- * past the replay window too; one the Stable build completed is not. */
+ * past the replay window too, and after the Stable build cleared its copy as
+ * it began activation: asked only for an unfinished setup, which that build
+ * did not complete. */
 export function firstAgentRequest(
   target: string,
   subject: string,
@@ -261,11 +266,6 @@ export function firstAgentRequest(
     const storageKey = localStorage.key(i);
     if (!storageKey?.startsWith(firstPrefix) || keyAt(storageKey) !== key)
       continue;
-    if (
-      wasMirrored(storageKey) &&
-      keyAt(ordinarySlot(target, subject, name)) !== key
-    )
-      return undefined;
     return { community: JSON.parse(storageKey.slice(PREFIX.length))[4] };
   }
   return undefined;
@@ -335,7 +335,8 @@ function requireMirror(
 
 /** Whether `intent` may be too old for Beekeeper to replay: by its own age,
  * else, for an intent saved without one, by its pending creation's. An age
- * neither records can't be shown to be inside the window. */
+ * neither records, or one in the future, can't be shown to be inside the
+ * window. */
 export function registrationExpired(intent: RegistrationIntent) {
   let createdAt = intent.createdAt;
   if (createdAt === undefined)
@@ -347,10 +348,12 @@ export function registrationExpired(intent: RegistrationIntent) {
     } catch {
       // Unreadable, so its age is unknown.
     }
+  const now = Date.now();
   return (
     typeof createdAt !== "number" ||
     !Number.isFinite(createdAt) ||
-    Date.now() - createdAt >= RETRY_WINDOW
+    createdAt > now ||
+    now - createdAt >= RETRY_WINDOW
   );
 }
 

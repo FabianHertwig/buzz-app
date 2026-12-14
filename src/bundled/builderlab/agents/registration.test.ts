@@ -3,7 +3,9 @@ import {
   clearRegistration,
   legacyReadable,
   pendingFirstAgent,
+  registrationExpired,
   registrationIntent,
+  retireFirstAgent,
 } from "./registration";
 import * as stable from "../../../../tests/fixtures/stable-v1.0.14-registration/registration";
 
@@ -221,6 +223,41 @@ it("retires a first agent's request that the Stable build took to completion thr
     pendingFirstAgent(target, "account", "Other", community.community),
   ).toEqual(community);
   expect(localStorage.getItem(kept.storageKey)).not.toBeNull();
+});
+
+it("retires an adopted first agent's request and its ordinary copy after the replay window, so the name creates again", () => {
+  const adopted = registrationIntent(
+    target,
+    "account",
+    "Helper",
+    undefined,
+    community,
+  );
+  vi.setSystemTime(new Date("2026-10-14T00:00:00Z"));
+
+  retireFirstAgent(target, "account", community.community);
+
+  expect(localStorage.getItem(adopted.storageKey)).toBeNull();
+  expect(localStorage.getItem(ordinarySlot("Helper"))).toBeNull();
+  expect(registrationIntent(target, "account", "Helper").key).not.toBe(
+    adopted.key,
+  );
+});
+
+it("treats a request saved with the clock ahead as too old to replay, as an ordinary pending one is", () => {
+  const ahead = {
+    storageKey: ordinarySlot("Helper"),
+    key: crypto.randomUUID(),
+  };
+  expect(
+    registrationExpired({ ...ahead, createdAt: Date.now() + 60_000 }),
+  ).toBe(true);
+  localStorage.setItem(
+    ahead.storageKey,
+    JSON.stringify({ key: ahead.key, createdAt: Date.now() + 60_000 }),
+  );
+  expect(registrationExpired(ahead)).toBe(true);
+  expect(registrationExpired({ ...ahead, createdAt: Date.now() })).toBe(false);
 });
 
 const firstAgentRecords = () =>
