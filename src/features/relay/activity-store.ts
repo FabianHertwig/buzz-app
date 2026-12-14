@@ -572,6 +572,16 @@ export class ActivityStore {
   /** Settles once this window has taken over the marks of windows that
    * closed; until then nothing is sent, so those go first. */
   private readonly adopting: Promise<void>;
+  /** This window holds its claim, so a read can take over the marks of
+   * windows that closed since it started. */
+  private owns = false;
+  private readopting = false;
+  /** Scopes this window has marked: a mark left unanswered by a window that
+   * closed later may predate one of these, and never lands after it. */
+  private readonly marked = new Set<string>();
+  /** Channels whose rows a read dropped while the access check refused
+   * them: a `since` read never sends those rows again. */
+  private readonly fenced = new Set<string>();
   /** A read has been asked for, so the connection is up. */
   private asked = false;
   /** The outstanding marks as last saved, to save again only on a change. */
@@ -639,32 +649,65 @@ export class ActivityStore {
     this.confirmed = unreadKeys(this.list);
     // Marks closed windows never saw answered show again and go out again,
     // after the gate, in their original order.
-    const adopt = (running: (other: string) => boolean) => this.adopt(running);
-    if (storage.windows)
-      this.adopting = storage.windows
-        .open(this.window, adopt)
+    const windows = storage.windows;
+    if (windows) {
+      let claimed = false;
+      this.adopting = windows
+        .open(this.window)
+        .then(() => {
+          claimed = true;
+          return windows.adopt((running) => this.adopt(running));
+        })
         .catch(() => undefined)
-        .finally(() => this.adoptedAll());
-    else {
-      adopt(() => false);
+        .finally(() => {
+          this.owns = claimed;
+          this.adoptedAll();
+        });
+    } else {
+      this.adopt(() => false);
       this.adoptedAll();
       this.adopting = Promise.resolve();
     }
   }
 
-  /** Takes over closed windows' marks. */
-  private adopt(running: (other: string) => boolean) {
-    const intents = adoptIntents(this.storage.intents, this.window, running);
+  /** Takes over closed windows' marks. One a window that closed after this
+   * one started left for a scope this one marked since gives way to it. */
+  private adopt(running: (other: string) => boolean, late = false) {
+    // Cleared: those marks are from before the access change.
+    if (this.closed || this.epoch !== 0) return;
+    const keep = (intent: ReadIntent) =>
+      !late || !this.marked.has(scopeKey(intent));
+    const intents = adoptIntents(
+      this.storage.intents,
+      this.window,
+      running,
+      keep,
+    );
     if (!intents.length) return;
     this.pending.restore(intents);
     this.restored = true;
     this.emit();
+    if (late) this.adoptedAll();
   }
 
   private adoptedAll() {
     if (this.closed) return;
     this.saveIntents();
     if (this.asked) this.resend();
+  }
+
+  /** A read is when another window's close matters (this one has focus
+   * again, or reconnected): its unanswered marks are taken over then. */
+  private readopt() {
+    const windows = this.storage.windows;
+    if (!this.owns || !windows || this.readopting) return;
+    this.readopting = true;
+    void windows
+      .adopt((running) => this.adopt(running, true))
+      .catch(() => undefined)
+      .finally(() => {
+        this.readopting = false;
+      });
   }
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
@@ -828,6 +871,7 @@ export class ActivityStore {
     const epoch = this.epoch;
     const started = ++this.clock;
     const evictions = this.evictions;
+    this.readmit();
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
@@ -910,6 +954,7 @@ export class ActivityStore {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
     this.asked = true;
     this.resend();
+    this.readopt();
     if (this.reading) {
       this.again = true;
       return this.reading;
@@ -1103,6 +1148,7 @@ export class ActivityStore {
     timeOf: TimeOf = () => undefined,
   ) => {
     if (this.closed || !intents.length) return;
+    for (const intent of intents) this.marked.add(scopeKey(intent));
     this.pending.add(intents, this.list, timeOf);
     this.emit();
     await this.dispatch();
@@ -1231,10 +1277,21 @@ export class ActivityStore {
    * is its marker then, as in `retain`. */
   private fence(list: ActivityList, since: number) {
     const gone = this.refusedIn(list);
+    for (const id of gone) this.fenced.add(id);
     if (since !== this.evictions)
       for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
     if (since !== this.evictions) list.marker = null;
+  }
+
+  /** A channel a read's rows were dropped for is readable now (the roster
+   * caught up with a join): the next read is page one, which sends them. */
+  private readmit() {
+    const canRead = this.canRead;
+    if (!canRead || !this.fenced.size) return;
+    const back = [...this.fenced].filter((id) => canRead(id));
+    for (const id of back) this.fenced.delete(id);
+    if (back.length) this.list.marker = null;
   }
 
   /** The channels in `list` the last `retain`'s access check refuses. */
@@ -1297,6 +1354,7 @@ export class ActivityStore {
     this.saveIntents();
     this.savedList = false;
     this.evicted.clear();
+    this.fenced.clear();
     this.canRead = undefined;
     this.storage.clear();
     this.failures = 0;

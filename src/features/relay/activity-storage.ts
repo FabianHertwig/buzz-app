@@ -5,7 +5,7 @@
  * run.
  */
 
-import { intentWire, parseIntentWire } from "./activity-api";
+import { intentWire, parseIntentWire, type ReadIntent } from "./activity-api";
 
 /** Whether the carryover and mute move ran, kept apart from the list: a
  * corrupt or forgotten list never loses them, and they only ever turn on. */
@@ -25,13 +25,12 @@ export interface ActivityIntentStorage extends ActivityFlagStorage {
  * the marks of windows that closed: a running window settles its own, and a
  * copy resent from elsewhere could land after its later marks. */
 export interface ActivityWindows {
-  /** Holds `id`'s claim until `close`, then runs `adopt` alone among the
-   * partition's windows, with a check of which entries' windows still run.
-   * Resolves once `adopt` has run. */
-  open(
-    id: string,
-    adopt: (running: (other: string) => boolean) => void,
-  ): Promise<void>;
+  /** Holds `id`'s claim until `close`; rejects when it can't be held. */
+  open(id: string): Promise<void>;
+  /** Runs `adopt` alone among the partition's windows, with a check of
+   * which entries' windows still run. Gives up, running nothing, when that
+   * waits past `ADOPT_WAIT_MS`: a stalled window must not hold up marks. */
+  adopt(adopt: (running: (other: string) => boolean) => void): Promise<void>;
   close(id: string): void;
 }
 
@@ -85,14 +84,15 @@ export function saveWindowIntents(
   );
 }
 
-/** At start, the marks windows that no longer run saved and never saw
- * answered: they are this window's to send now, in each window's order, and
- * move to its entry. A running window's entry stays its own. Anything
- * unreadable is skipped. */
+/** The marks windows that no longer run saved and never saw answered, as
+ * far as `keep` takes them: they are this window's to send now, in each
+ * window's order, and move to its entry. A running window's entry stays its
+ * own. Anything unreadable, or not kept, is dropped. */
 export function adoptIntents(
   storage: ActivityIntentStorage,
   id: string,
   running: (other: string) => boolean,
+  keep: (intent: ReadIntent) => boolean = () => true,
 ) {
   const windows = loadWindows(storage);
   const { [id]: own = [], ...others } = windows;
@@ -101,7 +101,9 @@ export function adoptIntents(
   for (const [other, entry] of Object.entries(others))
     if (running(other)) kept[other] = entry;
     else wires.push(...entry);
-  const intents = wires.flatMap((wire) => parseIntentWire(wire) ?? []);
+  const intents = wires
+    .flatMap((wire) => parseIntentWire(wire) ?? [])
+    .filter(keep);
   const mine = [...intents.map(intentWire), ...own];
   saveWindows(storage, mine.length ? { ...kept, [id]: mine } : kept);
   return intents;
@@ -153,9 +155,12 @@ const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
 const activityIntentsKey = (scope: string) =>
   `buzz-activity-intents-v1:${scope}`;
 
+/** How long a start or a read waits for another window's adoption. */
+export const ADOPT_WAIT_MS = 5_000;
+
 /** Web Locks tell a partition's running windows apart: each holds a lock
- * named for its entry while it runs, and a start adopts under one lock for
- * the partition, so two starts never take the same entry. Undefined where
+ * named for its entry while it runs, and adoption runs under one lock for
+ * the partition, so two windows never take the same entry. Undefined where
  * the browser has none. */
 function webLockWindows(scope: string): ActivityWindows | undefined {
   const locks = globalThis.navigator?.locks;
@@ -164,23 +169,37 @@ function webLockWindows(scope: string): ActivityWindows | undefined {
   const releases = new Map<string, () => void>();
   const closed = new Set<string>();
   return {
-    async open(id, adopt) {
-      await new Promise<void>((granted) => {
-        void locks.request(
-          lockOf(id),
-          () =>
-            new Promise<void>((release) => {
-              if (closed.has(id)) release();
-              else releases.set(id, release);
-              granted();
-            }),
+    open(id) {
+      return new Promise<void>((granted, refused) => {
+        locks
+          .request(
+            lockOf(id),
+            () =>
+              new Promise<void>((release) => {
+                if (closed.has(id)) release();
+                else releases.set(id, release);
+                granted();
+              }),
+          )
+          .catch(refused);
+      });
+    },
+    async adopt(adopt) {
+      const waited = new AbortController();
+      const timer = setTimeout(() => waited.abort(), ADOPT_WAIT_MS);
+      try {
+        await locks.request(
+          `buzz-activity-adopt:${scope}`,
+          { signal: waited.signal },
+          async () => {
+            const { held = [] } = await locks.query();
+            const names = new Set(held.map((lock) => lock.name));
+            adopt((other) => names.has(lockOf(other)));
+          },
         );
-      });
-      await locks.request(`buzz-activity-adopt:${scope}`, async () => {
-        const { held = [] } = await locks.query();
-        const names = new Set(held.map((lock) => lock.name));
-        adopt((other) => names.has(lockOf(other)));
-      });
+      } finally {
+        clearTimeout(timer);
+      }
     },
     close(id) {
       closed.add(id);
