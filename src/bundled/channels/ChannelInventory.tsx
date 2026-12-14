@@ -1805,7 +1805,11 @@ export function ChannelInventory({
         />,
       );
     actions.push(
-      <ChannelCopyLinkMenuItem key="copy-link" channelId={channel.id} />,
+      <ChannelCopyLinkMenuItem
+        key="copy-link"
+        channelId={channel.id}
+        communityOrigin={splitPartition(queries.scope)?.communityOrigin}
+      />,
     );
     if (!surface && !channel.archived) {
       actions.push(
@@ -2174,7 +2178,11 @@ export function ChannelInventory({
       // A not-joined preview has no sidebar row to place, mute or mark read.
       if (channel.readOnly && channel.viewerRole !== "guest")
         return [
-          <ChannelCopyLinkMenuItem key="copy-link" channelId={channel.id} />,
+          <ChannelCopyLinkMenuItem
+            key="copy-link"
+            channelId={channel.id}
+            communityOrigin={splitPartition(queries.scope)?.communityOrigin}
+          />,
         ];
       const placement = sections.find((section) =>
         section.rows.some((row) => row.id === channel.id),
@@ -2993,6 +3001,7 @@ export function ChannelInventory({
                   <SidebarCard
                     key={entry.key}
                     entry={entry}
+                    scope={scope}
                     registry={contributedSections ?? emptySidebarSections}
                     navigator={navigator}
                     target={target}

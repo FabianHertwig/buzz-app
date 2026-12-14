@@ -2042,6 +2042,13 @@ export const test = base.extend({
           ),
         ];
       }
+      // A thread's catch-up read: its replies since a time.
+      if (filter.since !== undefined && filter["#e"]?.length === 1)
+        return (
+          community === "primary"
+            ? (threadReplies.get(filter["#e"][0]) ?? [])
+            : []
+        ).filter((event) => event.created_at >= filter.since);
       // Unread conversation lookup: the viewer's replies to undecided parents.
       if (
         filter.kinds?.includes(9) &&

@@ -464,8 +464,12 @@ export function createMessages(
           ),
       ),
     );
+    // Custom emoji need no upload record: the relay grants emoji media
+    // through the community's emoji sets, never through a message's `emoji`
+    // tag, so forwarding one grants nothing. An emoji whose set was deleted
+    // just shows as its :shortcode: text.
     if (
-      [...sourceAttachments, ...(snapshot.emoji ?? [])].some((attachment) => {
+      sourceAttachments.some((attachment) => {
         const hash = localHash(attachment.url);
         return hash && !sharedHashes.has(hash);
       })

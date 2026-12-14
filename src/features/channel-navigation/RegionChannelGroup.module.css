@@ -241,7 +241,7 @@
     }
   }
 
-  .teamRow:has(
+  .teamRow:has(> .teamRowSlot > [data-solo-disclosure]):has(
       > :first-child:hover,
       > [data-action-menu-open],
       > .teamRowSlot > :not(.teamRowBody):hover,

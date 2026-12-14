@@ -10,13 +10,16 @@
 //! identity never changes within a process, and signing out deletes the whole
 //! cache directory.
 //!
-//! Originals, such as full-size photos, are saved beside the relay thumbnails
-//! of the same channel or community, so purges drop them too. Their file names
-//! end in `.original` and count against a separate, shorter-lived budget, so
-//! they cannot evict the avatars and thumbnails every view needs. Thumbnails
-//! keep the names older builds use. Older builds never read an `.original`
-//! file but still count and evict it; this build never reads the plain-named
-//! originals they save, which age out with the thumbnails.
+//! Originals, such as full-size photos, and the relay's large variants are
+//! saved beside the thumbnails of the same channel or community, so purges
+//! drop them too. Their file names end in `.original` and count against a
+//! separate, shorter-lived budget, so they cannot evict the avatars, emoji and
+//! timeline images every view needs. Thumbnails and the emoji and medium
+//! variants keep plain names, as older builds name thumbnails. Older builds
+//! never read an `.original` file but still count and evict it. This build
+//! reads the plain-named originals they save only when the relay can't serve a
+//! variant of that original, such as offline; the copies age out with the
+//! thumbnails.
 
 use sha2::{Digest, Sha256};
 use std::{
@@ -64,10 +67,14 @@ fn digest(value: &str) -> String {
     hex::encode(Sha256::digest(value.as_bytes()))
 }
 
-/// Anything but a relay thumbnail (`/media/<sha256>.thumb.<ext>`): what the
-/// uploader sent, such as a full-size photo, emoji or GIF.
+/// Relay variants drawn on every view of a conversation: thumbnails, emoji and
+/// timeline (medium) images.
+const LONG_TERM: [&str; 3] = [".thumb.", ".emoji.", ".medium."];
+
+/// Anything opened on demand: what the uploader sent, such as a full-size
+/// photo or a GIF, and the large variant the gallery shows.
 fn is_original(url: &Url) -> bool {
-    !url.path().contains(".thumb.")
+    !LONG_TERM.iter().any(|variant| url.path().contains(variant))
 }
 
 /// Ends the name of every file saved for `url`, which picks its budget.
@@ -161,11 +168,15 @@ impl MediaCache {
 
     /// A channel's images sit in a folder of the community's.
     fn path(&self, url: &Url, channel: Option<&str>) -> Option<PathBuf> {
+        self.named(url, channel, suffix(url))
+    }
+
+    fn named(&self, url: &Url, channel: Option<&str>, suffix: &str) -> Option<PathBuf> {
         let mut path = self.partition(url)?;
         if let Some(channel) = channel {
             path.push(digest(channel));
         }
-        Some(path.join(digest(url.as_str()) + suffix(url)))
+        Some(path.join(digest(url.as_str()) + suffix))
     }
 
     /// Taken before a fetch and passed to `put`.
@@ -175,29 +186,45 @@ impl MediaCache {
 
     /// The cached `Content-Type` and body for `url`.
     pub(super) fn get(&self, url: &Url, channel: Option<&str>) -> Option<(String, Vec<u8>)> {
-        let path = self.path(url, channel)?;
-        let mut bytes = fs::read(&path).ok()?;
+        self.read_path(&self.path(url, channel)?)
+    }
+
+    /// The copy of original `url` that builds before the originals' budget
+    /// saved under a plain name.
+    pub(super) fn get_legacy(&self, url: &Url, channel: Option<&str>) -> Option<(String, Vec<u8>)> {
+        self.read_path(&self.named(url, channel, "")?)
+    }
+
+    fn read_path(&self, path: &Path) -> Option<(String, Vec<u8>)> {
+        let mut bytes = fs::read(path).ok()?;
         let split = bytes.iter().position(|&b| b == b'\n')?;
         let kind = std::str::from_utf8(&bytes[..split]).ok()?.to_owned();
         bytes.drain(..=split);
-        let stale = fs::metadata(&path)
+        let stale = fs::metadata(path)
             .and_then(|meta| meta.modified())
             .is_ok_and(|at| at.elapsed().is_ok_and(|age| age > TOUCH_AFTER));
         if stale {
             let _ = fs::File::options()
                 .write(true)
-                .open(&path)
+                .open(path)
                 .and_then(|file| file.set_modified(SystemTime::now()));
         }
         Some((kind, bytes))
     }
 
-    /// [`get`](Self::get) off the async runtime.
-    pub(super) async fn read(&self, url: &Url, channel: Option<&str>) -> Option<(String, Vec<u8>)> {
-        let (cache, url, channel) = (self.clone(), url.clone(), channel.map(str::to_owned));
-        tauri::async_runtime::spawn_blocking(move || cache.get(&url, channel.as_deref()))
-            .await
-            .ok()?
+    /// The first of `keys` that is saved, read off the async runtime.
+    pub(super) async fn read(
+        &self,
+        keys: &[Url],
+        channel: Option<&str>,
+    ) -> Option<(String, Vec<u8>)> {
+        let (cache, keys, channel) = (self.clone(), keys.to_vec(), channel.map(str::to_owned));
+        tauri::async_runtime::spawn_blocking(move || {
+            keys.iter()
+                .find_map(|key| cache.get(key, channel.as_deref()))
+        })
+        .await
+        .ok()?
     }
 
     /// Stores a complete image response unless a purge ran since `ticket`.
@@ -588,6 +615,25 @@ mod tests {
         );
         let photos = ["b", "c", "d"].map(|name| cache.get(&photo(name), Some("channel")).is_some());
         assert_eq!(photos.iter().filter(|kept| **kept).count(), 2);
+    }
+
+    #[test]
+    fn emoji_and_medium_variants_keep_plain_names_and_large_ones_count_as_originals() {
+        let cache = MediaCache::new(Some(PathBuf::from("/cache")));
+        let saved = |name: &str| {
+            let url = format!("https://relay.example.org/media/{}.{name}", "a".repeat(64));
+            let path = cache.path(&Url::parse(&url).unwrap(), None).unwrap();
+            path.to_string_lossy().ends_with(ORIGINAL)
+        };
+        for (name, original) in [
+            ("thumb.webp", false),
+            ("emoji.webp", false),
+            ("medium.webp", false),
+            ("large.webp", true),
+            ("png", true),
+        ] {
+            assert_eq!(saved(name), original, "{name}");
+        }
     }
 
     #[test]

@@ -83,7 +83,9 @@ export function savedItemAddTool(
       if (label !== undefined && !LABELS.includes(label as string))
         throw new Error(`label must be one of ${LABELS.join(", ")}.`);
       const link =
-        typeof messageUrl === "string" ? parseBuzzLink(messageUrl) : null;
+        typeof messageUrl === "string"
+          ? parseBuzzLink(messageUrl, client.communityOrigin)
+          : null;
       const message =
         link?.format === "legacy" && link.messageId ? link : undefined;
       if (messageUrl !== undefined && !message)

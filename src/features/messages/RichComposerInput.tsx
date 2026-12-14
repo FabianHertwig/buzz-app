@@ -23,6 +23,7 @@ import {
 } from "./composer-document";
 import { messageLinkParts } from "./message-link-parts";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { messageReferences } from "./message-references";
 import { EditableInput, type EditableInputProps } from "./EditableInput";
 
@@ -354,10 +355,13 @@ export function RichComposerInput({
     }
     // A labeled channel link is one chip, like a mention: editing never
     // exposes its Markdown or separates its label from its channel.
+    const communityOrigin = splitPartition(
+      scope ?? session.scope ?? "",
+    )?.communityOrigin;
     messageLinkParts(
       context.text,
       (start, end, _label, url) => {
-        const link = parseBuzzLink(url);
+        const link = parseBuzzLink(url, communityOrigin);
         add(
           start,
           end,

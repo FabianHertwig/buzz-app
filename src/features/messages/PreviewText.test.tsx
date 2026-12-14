@@ -771,3 +771,41 @@ it("shows a mentioned profile's safe avatar in a preview chip and keeps the icon
   expect(unsafe?.querySelector("svg")).not.toBeNull();
   expect(media).toHaveBeenCalledWith("https://example.org/tomb.png", "small");
 });
+
+it("renders same-community HTTPS /open/ links as channel chips and leaves other origins literal", () => {
+  const origin = "https://community.example";
+  const joined = {
+    ...session,
+    scope: `${origin}:${"f".repeat(64)}`,
+    channels: {
+      list: () => ({
+        channels: [{ id: "beta", name: "Beta", channelType: "stream" }],
+      }),
+      subscribeList: () => () => {},
+    },
+  } as unknown as RelaySession;
+  const body = `${origin}/open/channel/beta ${origin}/open/message?channel=beta&id=${tomb} https://other.example/open/channel/beta`;
+  const view = render(
+    <PreviewText
+      text={body}
+      mentions={{ content: body, mentions: [] }}
+      session={joined}
+      channelId="room"
+    />,
+  ).container;
+  expect(
+    [...view.querySelectorAll("[data-link-kind]")].map((name) => [
+      name
+        .querySelector("svg")
+        ?.getAttribute("class")
+        ?.match(/icon-([\w-]+)/)?.[1],
+      name.textContent,
+    ]),
+  ).toEqual([
+    ["hash", "Beta"],
+    ["message-2", "Beta"],
+  ]);
+  expect(view).toHaveTextContent(
+    "#Beta Beta https://other.example/open/channel/beta",
+  );
+});
