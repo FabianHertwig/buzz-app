@@ -367,6 +367,53 @@ test("a failed first load and a local mark move nothing until a fetch lands", as
   expect(store.snapshot().carried).toBe(true);
 });
 
+test("a saved list does not settle the carryover before the first read of this session", async () => {
+  // The saved list predates QUIET, a channel joined since with stored state.
+  const relay = scriptedRelay();
+  const storage = memoryStorage({
+    v: 1,
+    marker: "1.0",
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals(),
+  });
+  const request = relay.host.request;
+  let release = () => {};
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined)
+      await new Promise<void>((go) => {
+        release = go;
+      });
+    return request(path, body, signal);
+  };
+  relay.read({
+    rows: [conversationRow(QUIET, { unread: false })],
+    totals: totals(),
+    marker: "2.0",
+  });
+  const store = createActivityStore({ host: relay.host, storage });
+  expect(store.snapshot()).toMatchObject({ status: "ready", refreshed: false });
+  const state: ReadState = { frontiers: { [QUIET]: 5 }, overrides: {} };
+  const carryover = createCarryover(
+    source(nipRs({ [QUIET]: true }), state, new Set()),
+    store,
+  );
+  const reading = store.sync();
+  // Everything else is ready, and the cached list still shows.
+  await carryover.run();
+  expect(relay.writes()).toEqual([]);
+  expect(store.snapshot().carried).toBe(false);
+  expect(storage.flags.value).toBeUndefined();
+
+  relay.write(applied(1));
+  release();
+  await reading;
+  await carryover.run();
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: QUIET } }] },
+  ]);
+  expect(storage.flags.value).toMatchObject({ carried: true });
+});
+
 test("the carryover waits for a confirmed roster and sampled, fresh evidence", async () => {
   vi.useFakeTimers();
   const { relay, store } = await loadedStore(rows);

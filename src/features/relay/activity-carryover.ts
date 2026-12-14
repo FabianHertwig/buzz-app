@@ -314,10 +314,13 @@ async function settle(store: ActivityStore, intents: readonly ReadIntent[]) {
   return !left.length;
 }
 
-/** The sidebar mutes, once the move can run: the relay list has loaded,
- * NIP-RS has settled and the mutes are known. Undefined until then. */
+/** The sidebar mutes, once the move can run: a read of the relay list has
+ * succeeded this session (the saved list shows, but is not what the relay
+ * lists now), NIP-RS has settled and the mutes are known. Undefined until
+ * then. */
 function readyMutes(source: CarryoverSource, store: ActivityStore) {
-  if (store.snapshot().status !== "ready") return;
+  const { status, refreshed } = store.snapshot();
+  if (status !== "ready" || !refreshed) return;
   if (!nipRsSettled(source.base.sync())) return;
   return source.muted();
 }

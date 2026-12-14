@@ -29,6 +29,10 @@ export type ActivityState = Readonly<{
   status: ActivityStatus;
   rows: ReadonlyMap<string, ActivityRow>;
   totals: ActivityTotals | null;
+  /** A read has succeeded in this session. The saved list shows from the
+   * start, but only a read says what the relay lists now, so the one-time
+   * carryover and mute move wait for it. */
+  refreshed: boolean;
   /** NIP-RS carryover has a known outcome for every scope it sent. */
   carried: boolean;
   /** Mutes kept in synced sidebar preferences have moved to the relay. */
@@ -500,6 +504,7 @@ export class ActivityStore {
    * sent later; a later mark that covers one (an unread and a read that
    * cross) drops it instead. */
   private owed: ReadIntent[] = [];
+  private refreshed = false;
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -545,6 +550,7 @@ export class ActivityStore {
       status: this.status,
       rows: new Map(list.rows),
       totals: list.totals,
+      refreshed: this.refreshed,
       carried: this.carried,
       mutesMoved: this.mutesMoved,
     });
@@ -662,6 +668,7 @@ export class ActivityStore {
       this.failures = 0;
       this.retryAt = 0;
       this.status = "ready";
+      this.refreshed = true;
       this.persist();
     } catch (error) {
       if (this.closed || epoch !== this.epoch) return;
@@ -932,6 +939,7 @@ export class ActivityStore {
     this.epoch++;
     this.list = new ActivityList();
     this.status = "empty";
+    this.refreshed = false;
     this.pending.clear();
     this.owed = [];
     this.storage.clear();

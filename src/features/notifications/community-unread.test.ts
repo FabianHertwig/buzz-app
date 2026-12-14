@@ -817,6 +817,7 @@ const relayState = (
 ): ActivityState => ({
   status,
   totals,
+  refreshed: true,
   carried: true,
   mutesMoved: true,
   rows: new Map(rows.map((row, index) => [String(index), row as ActivityRow])),
@@ -895,6 +896,7 @@ it("on /buzz/v1, a left-out channel takes off only its unread mentions, once the
   const state: ActivityState = {
     status: "ready",
     totals: relayTotals({ channel: 1, thread: 1, mention: 3 }),
+    refreshed: true,
     carried: true,
     mutesMoved: true,
     rows: new Map([
@@ -945,6 +947,7 @@ it("on /buzz/v1, a left-out channel's mentions come off once its evidence arrive
   const state: ActivityState = {
     status: "ready",
     totals: relayTotals({ channel: 1, mention: 1 }),
+    refreshed: true,
     carried: true,
     mutesMoved: true,
     rows: new Map([
