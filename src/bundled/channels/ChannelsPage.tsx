@@ -3742,7 +3742,8 @@ function ChannelWorkspace({
                   !routedThread)
             }
             trailingTool={
-              solo ? (
+              // New chats file into a workspace the same way Solo chats do.
+              chatLook ? (
                 <WorkspaceControl session={queries} channelId={current.id} />
               ) : undefined
             }

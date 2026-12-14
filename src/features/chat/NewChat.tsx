@@ -8,6 +8,7 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import { WorkspaceControl } from "../solo/WorkspaceControl";
 import {
   REPLIES_HERE_LABEL,
   REPLIES_THREAD_LABEL,
@@ -15,7 +16,7 @@ import {
 } from "./replies";
 import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
-import { writeView } from "../../shared/view-state";
+import { readView, writeView } from "../../shared/view-state";
 import { knownAgentPubkeys } from "../agents/known";
 import { MessageComposer } from "../messages/MessageComposer";
 import { NoRecipientNotice } from "../messages/NoRecipientNotice";
@@ -121,6 +122,19 @@ function NewChatEditor({
   }, [focusRequest]);
   const [restored, setRestored] = useState(0);
   const [busy, setBusy] = useState(false);
+  // The workspace this chat will be filed in, kept with the draft. It starts
+  // as the workspace New chat was opened from.
+  const projectKey = `${draftKey}:new-project`;
+  const [selectedProject, setSelectedProject] = useState(() => {
+    const saved = readView<unknown>(scope, projectKey, projectId ?? "");
+    return typeof saved === "string" ? saved : (projectId ?? "");
+  });
+  // The workspace control and `#` in the prompt both choose with this.
+  const chooseProject = (project: string) => {
+    if (project === selectedProject) return;
+    setSelectedProject(project);
+    writeView(scope, projectKey, project);
+  };
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
   const mounted = useRef(true);
@@ -166,14 +180,15 @@ function NewChatEditor({
       draft,
       splitPartition(scope)?.communityOrigin,
     );
+    const project = selectedProject;
     try {
       // Finish uploads before anything is created, so a failed file blocks
       // the start instead of leaving an empty chat behind.
       const uploaded = await files.prepareForSend(new AbortController().signal);
       if (!mounted.current) return;
-      if (projectId)
+      if (project)
         void session.sidebarPreferences
-          .assign(channelId, projectId)
+          .assign(channelId, project)
           .catch((reason) =>
             console.warn("New chat could not join its workspace", reason),
           );
@@ -239,6 +254,7 @@ function NewChatEditor({
       }
       writeView(scope, composerKey, "");
       writeView(scope, `${composerKey}:agents`, null);
+      writeView(scope, projectKey, null);
       draftEdited(undefined);
       if (mounted.current) {
         onStarted(channelId);
@@ -292,6 +308,24 @@ function NewChatEditor({
               </div>
             }
             defaultMention={defaultAgent}
+            trailingTool={
+              session.sidebarPreferences ? (
+                <WorkspaceControl
+                  session={session}
+                  value={selectedProject}
+                  onChange={chooseProject}
+                  disabled={busy}
+                />
+              ) : undefined
+            }
+            workspace={
+              session.sidebarPreferences && !busy
+                ? {
+                    preferences: session.sidebarPreferences,
+                    choose: chooseProject,
+                  }
+                : undefined
+            }
             submission={{
               draftKey: composerKey,
               locked: busy,
