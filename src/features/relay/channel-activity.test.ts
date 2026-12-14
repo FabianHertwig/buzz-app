@@ -265,12 +265,18 @@ it("ignores unsupported kinds, ambiguous scopes and out-of-batch activity", asyn
 it("publishes settled readiness even for empty activity and failure without changing values", async () => {
   const wire = deferredReader();
   const activity = createChannelActivity(wire.read);
+  const settled = vi.fn();
+  activity.subscribeSettled(settled);
   expect(activity.status()).toBe("idle");
   const empty = activity.refresh(["quiet"]);
   expect(activity.status()).toBe("loading");
   take(wire.pending).resolve([]);
   await empty;
   expect(activity.status()).toBe("ready");
+  expect(settled).toHaveBeenCalledTimes(2);
+  activity.accept([message(keypair(), "quiet", "hello", 50)]);
+  expect(activity.last("quiet")).toBe(50);
+  expect(settled).toHaveBeenCalledTimes(2);
   const failure = activity.refresh(["quiet"]);
   const rejected = expect(failure).rejects.toThrow("offline");
   take(wire.pending).reject(new Error("offline"));

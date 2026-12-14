@@ -258,6 +258,55 @@ test("a toolbar clears the nearest mark when a day divider splits title runs", a
   }
 });
 
+test("a single mark whose plugin mark has a destination expands on click and Enter", async ({
+  page,
+}) => {
+  const server = await createServer({
+    configFile: false,
+    envFile: false,
+    logLevel: "error",
+    server: { host: "127.0.0.1", port: 0, strictPort: false },
+  });
+  await server.listen();
+  try {
+    await page.setViewportSize({ width: 860, height: 700 });
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html?thread-title&gutter&task-mark`,
+    );
+    await page.getByRole("button", { name: "Bubbles", exact: true }).click();
+    await page.getByRole("button", { name: "Channel actions" }).click();
+    await page.getByRole("menuitemradio", { name: "Gutter marks" }).click();
+    await page.keyboard.press("Escape");
+    const history = page.getByRole("region", {
+      name: "Channel message history",
+    });
+    const mark = history.getByRole("button", { name: /Task: Third title$/ });
+    // The title line is named for its mark's kind.
+    const titleRow = history.getByRole("button", {
+      name: /^Task by .*: Third title/,
+    });
+    await virtuaIdle(page, history);
+    await expect(mark).toHaveAttribute("aria-expanded", "false");
+    await mark.click();
+    await expect(mark).toHaveAttribute("aria-expanded", "true");
+    await expect(titleRow).toBeVisible();
+    await mark.click();
+    await expect(mark).toHaveAttribute("aria-expanded", "false");
+    await mark.press("Enter");
+    await expect(mark).toHaveAttribute("aria-expanded", "true");
+    await expect(page.locator("output")).toHaveCount(0);
+    // A hover row still opens the destination.
+    await mark.press("Escape");
+    await expect(mark).toHaveAttribute("aria-expanded", "false");
+    await page.mouse.move(0, 0);
+    await hoverRow(page, mark, history);
+    await page.getByRole("button", { name: /^Task: Third title by / }).click();
+    await expect(page.locator("output")).toHaveText(/^Opened thread task /);
+  } finally {
+    await server.close();
+  }
+});
+
 test("closing the tray with Escape leaves incoming messages free to follow the bottom", async ({
   page,
 }) => {

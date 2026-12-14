@@ -4965,10 +4965,16 @@ html[data-keyboard-navigation]
 }
 /* A thread title's line: its title gives up room first, so who started it,
    its summary and the time stay readable. */
+/* A plugin badge may draw at any size; the box sizes it like the thread icon. */
 .threadTitleIcon {
+  display: grid;
   flex: none;
   inline-size: var(--space-4);
   block-size: var(--space-4);
+}
+.threadTitleIcon svg {
+  inline-size: 100%;
+  block-size: 100%;
 }
 /* Reactions and the work the title started sit under its text, inside the
    line's fill: the entry takes the fill from its header and grows to hold
