@@ -5,7 +5,7 @@ import { relayPartition } from "./partition";
 import { clearNativeMedia, nativeMediaUsage } from "./native";
 import { createHeadPersistence } from "./persistence";
 import { purgeReadStateStorage } from "./read-state-storage";
-import { forgetActivityList, purgeActivityStorage } from "./activity-store";
+import { forgetActivityList, purgeActivityStorage } from "./activity-storage";
 import { purgeSoloModelPicks } from "../messages/solo-model-picks-storage";
 
 type Attempt = (store: string, work: () => Promise<void>) => Promise<void>;

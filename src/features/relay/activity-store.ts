@@ -8,12 +8,12 @@
 
 import {
   ACTIVITY_MAX_INTENTS,
+  ACTIVITY_PAGE_LIMIT,
   activityQuery,
   activityRowWire,
   intentWire,
   parseActivityPage,
   parseIntentResponse,
-  parseIntentWire,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
@@ -21,6 +21,12 @@ import {
   type IntentOutcome,
   type ReadIntent,
 } from "./activity-api";
+import {
+  adoptIntents,
+  loadFlags,
+  saveWindowIntents,
+  type ActivityStorage,
+} from "./activity-storage";
 
 /** `empty`: never loaded. `stale`: the last read failed; the rows shown are
  * the last good ones. */
@@ -47,37 +53,26 @@ export type ActivityState = Readonly<{
   healed: boolean;
 }>;
 
-/** Whether the carryover and mute move ran, kept apart from the list: a
- * corrupt or forgotten list never loses them, and they only ever turn on. */
-export interface ActivityFlagStorage {
-  load(): unknown;
-  save(value: unknown): void;
-}
-
-/** The marks each running window still owes the relay, apart from the list,
- * so one window's list save never drops another's marks. */
-export interface ActivityIntentStorage extends ActivityFlagStorage {
-  clear(): void;
-}
-
-export interface ActivityStorage {
-  load(): unknown;
-  save(value: unknown): void;
-  /** Forgets the list only, never `flags` or `intents`. */
-  clear(): void;
-  flags: ActivityFlagStorage;
-  intents: ActivityIntentStorage;
-}
-
-/** The first-page fill stops after this many pages; a list this long is
- * still useful, and `since` keeps what it holds current. */
-const FILL_PAGES = 20;
+/** The most rows the list holds, in memory and saved: about 2 MB saved, in
+ * the `localStorage` every community on the origin shares. Past it, read
+ * rows go first, oldest first. */
+const LIST_MAX_ROWS = 5_000;
+/** The first-page fill stops at the cap; a list this long is still useful,
+ * and `since` keeps what it holds current. */
+const FILL_PAGES = LIST_MAX_ROWS / ACTIVITY_PAGE_LIMIT;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
 const NO_INTENTS = "[]";
+/** A live reply in a thread the list lacks reads `since` after this long,
+ * up to twice it with jitter, so replies close together share one read and
+ * the people one message tags don't all read at once. */
+const UNLISTED_READ_MS = 2_000;
+/** The read that brings a mark's totals waits this long, so marks close
+ * together share one. */
+const WRITTEN_READ_MS = 1_000;
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 /** Every row key `intent` can land on, listed or not. */
@@ -117,77 +112,18 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   try {
     const raw = storage.load() as Record<string, unknown> | undefined;
     if (raw?.v !== 1 || typeof raw.marker !== "string") return;
-    return parseActivityPage({
-      rows: raw.rows,
-      totals: raw.totals,
-      marker: raw.marker,
-    });
+    return parseActivityPage(
+      { rows: raw.rows, totals: raw.totals, marker: raw.marker },
+      LIST_MAX_ROWS,
+    );
   } catch {
     return;
   }
 }
 
-type SavedIntents = Record<string, readonly unknown[]>;
-
-/** Each window's saved marks, by window; anything unreadable is none. */
-function loadWindows(storage: ActivityIntentStorage): SavedIntents {
-  try {
-    const raw = storage.load() as Record<string, unknown> | null | undefined;
-    const windows = raw?.v === 1 ? raw.windows : undefined;
-    if (typeof windows !== "object" || !windows) return {};
-    return Object.fromEntries(
-      Object.entries(windows).filter(([, wires]) => Array.isArray(wires)),
-    ) as SavedIntents;
-  } catch {
-    return {};
-  }
-}
-
-function saveWindows(storage: ActivityIntentStorage, windows: SavedIntents) {
-  if (Object.keys(windows).length) storage.save({ v: 1, windows });
-  else storage.clear();
-}
-
-/** Saves one window's outstanding marks, leaving every other window's. */
-function saveWindowIntents(
-  storage: ActivityIntentStorage,
-  id: string,
-  wires: readonly unknown[],
-) {
-  const { [id]: _, ...others } = loadWindows(storage);
-  saveWindows(storage, wires.length ? { ...others, [id]: wires } : others);
-}
-
-/** At start, the marks every window saved and never saw answered: they are
- * this window's to send now, in each window's order. Anything unreadable is
- * skipped. */
-function adoptIntents(storage: ActivityIntentStorage, id: string) {
-  const wires = Object.values(loadWindows(storage)).flat();
-  const intents = wires.flatMap((wire) => parseIntentWire(wire) ?? []);
-  const own = intents.map(intentWire);
-  saveWindows(storage, own.length ? { [id]: own } : {});
-  return intents;
-}
-
 /** A name for this window's entry among the saved marks. */
 const windowId = () =>
   globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-
-type Flags = Readonly<{
-  carried: boolean;
-  mutesMoved: boolean;
-  healed: boolean;
-}>;
-
-/** The saved flags; any that can't be read are off. */
-function loadFlags(storage: ActivityFlagStorage): Flags {
-  const raw = storage.load() as Record<string, unknown> | null | undefined;
-  return {
-    carried: raw?.carried === true,
-    mutesMoved: raw?.mutesMoved === true,
-    healed: raw?.healed === true,
-  };
-}
 
 export type ActivityStoreOptions = Readonly<{
   host: ActivityApiHost;
@@ -206,6 +142,9 @@ export type LiveActivityMessage = Readonly<{
   broadcast: boolean;
   agents: boolean;
   own: boolean;
+  /** The relay lists its thread for the viewer: a reply from someone else to
+   * the viewer's message, or one that tags them. */
+  listsThread?: boolean | undefined;
 }>;
 
 /** What a read in flight saw arrive, for replaying live messages onto its
@@ -302,20 +241,38 @@ class ActivityList {
     this.totals = Object.freeze({ ...current, [row.kind]: Math.max(0, count) });
   }
 
-  /** A removed conversation takes its threads with it. */
-  private drop(entry: Readonly<{ kind: string; id: string }>) {
-    this.rows.delete(`${entry.kind}:${entry.id}`);
-    if (!CONVERSATIONS.has(entry.kind)) return;
-    for (const [key, row] of this.rows)
-      if (row.kind === "thread" && row.channelId === entry.id)
-        this.rows.delete(key);
+  /** Drops removed entries in one pass over the rows. A removed
+   * conversation takes its threads with it. */
+  private drop(removed: ActivityPage["removed"]) {
+    if (!removed.length) return;
+    const keys = new Set(removed.map(activityRowKey));
+    const left = new Set(
+      removed.filter((entry) => CONVERSATIONS.has(entry.kind)).map((e) => e.id),
+    );
+    for (const [key, row] of this.rows) {
+      const leftWith = row.kind === "thread" && left.has(row.channelId);
+      if (leftWith || keys.has(key)) this.rows.delete(key);
+    }
   }
 
   apply(page: ActivityPage) {
     for (const row of page.rows) this.put(row, false);
-    for (const entry of page.removed) this.drop(entry);
+    this.drop(page.removed);
+    this.trim();
     if (page.totals) this.totals = page.totals;
     if (page.marker) this.marker = page.marker;
+  }
+
+  /** Keeps the list within `LIST_MAX_ROWS`: rows that are read and not
+   * muted go first, oldest first. Totals stay the relay's. */
+  trim() {
+    const over = this.rows.size - LIST_MAX_ROWS;
+    if (over <= 0) return;
+    const kept = (row: ActivityRow) => Number(row.unread || row.muted);
+    const order = [...this.rows].sort(
+      ([, a], [, b]) => kept(a) - kept(b) || a.at - b.at,
+    );
+    for (const [key] of order.slice(0, over)) this.rows.delete(key);
   }
 
   /** Drops these channels' rows and threads, and what they counted. True
@@ -516,6 +473,21 @@ class PendingMarks {
     this.queued.push(...intents);
   }
 
+  /** Marks from an earlier run, ahead of anything this run asked for: they
+   * were made first. Not the saved list's previews: a read may have saved a
+   * newer message as one after the mark, and it must not stand in for what
+   * was marked. A restored `mark_through` covers only its own message until
+   * answered. */
+  restore(intents: readonly ReadIntent[]) {
+    const queued = this.queued;
+    const shown = this.shown.filter((intent) => !queued.includes(intent));
+    this.queued = [];
+    this.shown = shown;
+    this.add(intents, new ActivityList(), () => undefined);
+    this.shown.push(...queued);
+    this.queued.push(...queued);
+  }
+
   /** A live message, which no mark made before it covers. */
   arrive(message: LiveActivityMessage) {
     const scopes = scopesOf(message);
@@ -601,10 +573,27 @@ export class ActivityStore {
   private resending: readonly ReadIntent[] = [];
   /** Marks saved from an earlier run, still to be sent. */
   private restored = false;
+  /** Settles once this window has taken over the marks of windows that
+   * closed; until then nothing is sent, so those go first. */
+  private readonly adopting: Promise<void>;
+  /** This window holds its claim, so a read can take over the marks of
+   * windows that closed since it started. */
+  private owns = false;
+  private readopting = false;
+  /** Scopes this window has marked: a mark left unanswered by a window that
+   * closed later may predate one of these, and never lands after it. */
+  private readonly marked = new Set<string>();
+  /** Channels whose rows a read dropped while the access check refused
+   * them: a `since` read never sends those rows again. */
+  private readonly fenced = new Set<string>();
+  /** A read has been asked for, so the connection is up. */
+  private asked = false;
   /** The outstanding marks as last saved, to save again only on a change. */
   private savedIntents = NO_INTENTS;
   /** The saved record holds a list, under a marker. */
   private savedList: boolean;
+  /** The flags turned on but could not be saved yet. */
+  private flagsOwed = false;
   /** This window's entry among the saved marks. */
   private readonly window = windowId();
   private refreshed = false;
@@ -620,6 +609,8 @@ export class ActivityStore {
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private unlistedTimer: ReturnType<typeof setTimeout> | undefined;
+  private writtenTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
   /** The read in flight, until it has installed its answer: a write's
    * answer lands after it, never under a stale copy. */
@@ -666,17 +657,67 @@ export class ActivityStore {
     this.carriedBefore = this.carried;
     this.pending = new PendingMarks(this.carried);
     this.confirmed = unreadKeys(this.list);
-    // Marks the last run never saw answered show again and go out again,
+    // Marks closed windows never saw answered show again and go out again,
     // after the gate, in their original order.
-    const intents = adoptIntents(storage.intents, this.window);
-    if (intents.length) {
-      // Not the saved list's previews: a read may have saved a newer message
-      // as one after the mark, and it must not stand in for what was marked.
-      // A restored `mark_through` covers only its own message until answered.
-      this.pending.add(intents, new ActivityList(), () => undefined);
-      this.savedIntents = JSON.stringify(intents.map(intentWire));
-      this.restored = true;
+    const windows = storage.windows;
+    if (windows) {
+      let claimed = false;
+      this.adopting = windows
+        .open(this.window)
+        .then(() => {
+          claimed = true;
+          return windows.adopt((running) => this.adopt(running));
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          this.owns = claimed;
+          this.adoptedAll();
+        });
+    } else {
+      this.adopt(() => false);
+      this.adoptedAll();
+      this.adopting = Promise.resolve();
     }
+  }
+
+  /** Takes over closed windows' marks. One a window that closed after this
+   * one started left for a scope this one marked since gives way to it. */
+  private adopt(running: (other: string) => boolean, late = false) {
+    // Cleared: those marks are from before the access change.
+    if (this.closed || this.epoch !== 0) return;
+    const keep = (intent: ReadIntent) =>
+      !late || !this.marked.has(scopeKey(intent));
+    const intents = adoptIntents(
+      this.storage.intents,
+      this.window,
+      running,
+      keep,
+    );
+    if (!intents.length) return;
+    this.pending.restore(intents);
+    this.restored = true;
+    this.emit();
+    if (late) this.adoptedAll();
+  }
+
+  private adoptedAll() {
+    if (this.closed) return;
+    this.saveIntents();
+    if (this.asked) this.resend();
+  }
+
+  /** A read is when another window's close matters (this one has focus
+   * again, or reconnected): its unanswered marks are taken over then. */
+  private readopt() {
+    const windows = this.storage.windows;
+    if (!this.owns || !windows || this.readopting) return;
+    this.readopting = true;
+    void windows
+      .adopt((running) => this.adopt(running, true))
+      .catch(() => undefined)
+      .finally(() => {
+        this.readopting = false;
+      });
   }
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
@@ -743,15 +784,19 @@ export class ActivityStore {
   private persist() {
     if (this.closed) return;
     this.saveIntents();
+    if (this.flagsOwed) this.persistFlags();
     const { marker } = this.list;
     if (marker === null) return this.forgetList();
-    this.savedList = true;
-    this.storage.save({
+    const saved = this.storage.save({
       v: 1,
       marker,
       rows: this.list.wire(),
       totals: this.list.totals,
     });
+    // A list too big to save frees what the last one took: a restart reads
+    // page one rather than squeezing out other communities' saves.
+    this.savedList = true;
+    if (!saved) this.forgetList();
   }
 
   private forgetList() {
@@ -761,7 +806,8 @@ export class ActivityStore {
   }
 
   /** Saves this window's outstanding marks when they differ from what is
-   * saved; other windows' entries stay as they are. */
+   * saved; other windows' entries stay as they are. A save that fails is
+   * tried again on the next change. */
   private saveIntents() {
     const quiet = !this.owed.length && !this.resending.length;
     if (quiet && !this.pending.shown.length && this.savedIntents === NO_INTENTS)
@@ -769,15 +815,15 @@ export class ActivityStore {
     const intents = this.outstanding();
     const saved = JSON.stringify(intents);
     if (saved === this.savedIntents) return;
-    this.savedIntents = saved;
-    saveWindowIntents(this.storage.intents, this.window, intents);
+    if (saveWindowIntents(this.storage.intents, this.window, intents))
+      this.savedIntents = saved;
   }
 
   /** Saves the flags, keeping any another window saved on: an older window
    * still holding them off never turns them back off. */
   private persistFlags() {
     const saved = loadFlags(this.storage.flags);
-    this.storage.flags.save({
+    this.flagsOwed = !this.storage.flags.save({
       v: 1,
       carried: this.carried || saved.carried,
       mutesMoved: this.mutesMoved || saved.mutesMoved,
@@ -844,6 +890,7 @@ export class ActivityStore {
     const epoch = this.epoch;
     const started = ++this.clock;
     const evictions = this.evictions;
+    this.readmit();
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
@@ -924,7 +971,9 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
+    this.asked = true;
     this.resend();
+    this.readopt();
     if (this.reading) {
       this.again = true;
       return this.reading;
@@ -942,7 +991,7 @@ export class ActivityStore {
     const epoch = this.epoch;
     const sentAt = this.list.marker;
     const evictions = this.evictions;
-    const { outcomes, rows } = await this.write(intents);
+    const { outcomes, rows } = await this.writeSendable(intents);
     // A read in flight installs first, and the next one may start from a
     // copy made before this answer lands, so wait until none is.
     while (this.installing) await this.installing;
@@ -951,6 +1000,7 @@ export class ActivityStore {
     for (const key of intents.flatMap(intentKeys))
       this.wrote.set(key, answered);
     for (const row of rows) this.list.put(row, true);
+    this.list.trim();
     this.fence(this.list, evictions);
     this.rewind(sentAt);
     const returned = new Set(rows.map(activityRowKey));
@@ -1005,6 +1055,27 @@ export class ActivityStore {
     if (intent.type === "carry_unread") return false;
     const key = this.list.targetKey(intent);
     return !key || !returned.has(key);
+  }
+
+  /** Writes the intents still to be sent, checked as the request leaves:
+   * one that gave way, or whose channel the last `retain` refuses, was
+   * queued before that and comes back `blocked`, unsent. */
+  private async writeSendable(intents: readonly ReadIntent[]) {
+    const canRead = this.canRead ?? (() => true);
+    const sendable = intents.filter(
+      (intent) => !this.gaveWay.has(intent) && canRead(intent.target.channelId),
+    );
+    if (sendable.length === intents.length) return this.write(intents);
+    const answer = sendable.length
+      ? await this.write(sendable)
+      : { outcomes: [], rows: [] };
+    const outcome = new Map(
+      sendable.map((intent, index) => [intent, answer.outcomes[index]]),
+    );
+    return {
+      outcomes: intents.map((intent) => outcome.get(intent) ?? "blocked"),
+      rows: answer.rows,
+    };
   }
 
   /** The relay's outcomes, every one unknown when the request failed. */
@@ -1098,6 +1169,7 @@ export class ActivityStore {
   ): Promise<readonly IntentOutcome[]> => {
     const unknown = () => intents.map(() => "unknown" as const);
     if (this.closed || !intents.length) return unknown();
+    for (const intent of intents) this.marked.add(scopeKey(intent));
     this.pending.add(intents, this.list, timeOf);
     this.emit();
     const sent = await this.dispatch();
@@ -1113,6 +1185,7 @@ export class ActivityStore {
     outcomes: readonly IntentOutcome[];
   }> {
     await this.pending.gate;
+    await this.adopting;
     const batch = this.pending.take();
     if (this.closed || !batch.length) return { batch, outcomes: [] };
     const epoch = this.epoch;
@@ -1126,8 +1199,18 @@ export class ActivityStore {
       return outcomes;
     };
     const outcomes = await this.serial(epoch, job, () => []);
-    void this.sync();
+    this.readWritten();
     return { batch, outcomes };
+  }
+
+  /** One `since` read soon brings the totals the marks sent meanwhile
+   * changed; their rows came back with each write. */
+  private readWritten() {
+    if (this.writtenTimer) return;
+    this.writtenTimer = setTimeout(() => {
+      this.writtenTimer = undefined;
+      void this.sync();
+    }, WRITTEN_READ_MS);
   }
 
   /** A retry still unknown after its one resend gives way to a newer mark
@@ -1177,6 +1260,19 @@ export class ActivityStore {
     this.live?.push({ message, at, mention: false });
     this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
+    const unlisted = !this.list.rows.has(`thread:${message.rootId}`);
+    if (message.listsThread && message.rootId && unlisted) this.readUnlisted();
+  }
+
+  /** The relay has started a thread row the list lacks: one `since` read
+   * soon brings it, rather than at the next focus or reconnect. */
+  private readUnlisted() {
+    if (this.unlistedTimer) return;
+    const wait = UNLISTED_READ_MS * (1 + this.random());
+    this.unlistedTimer = setTimeout(() => {
+      this.unlistedTimer = undefined;
+      void this.sync();
+    }, wait);
   }
 
   /** A newly arrived message, already observed, that tags the viewer counts
@@ -1213,15 +1309,27 @@ export class ActivityStore {
     this.emit();
   }
 
-  /** Rows an answer returned for channels dropped since it was asked for
-   * are not kept: it may predate the access change. Nor is its marker, as
-   * in `retain`. */
+  /** An answer keeps no row for a channel the last `retain` refuses,
+   * whenever it was asked for. Rows it returned for channels dropped since it
+   * was asked for are not kept either: it may predate the access change. Nor
+   * is its marker then, as in `retain`. */
   private fence(list: ActivityList, since: number) {
-    if (since === this.evictions) return;
     const gone = this.refusedIn(list);
-    for (const [id, at] of this.evicted) if (at > since) gone.add(id);
+    for (const id of gone) this.fenced.add(id);
+    if (since !== this.evictions)
+      for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
-    list.marker = null;
+    if (since !== this.evictions) list.marker = null;
+  }
+
+  /** A channel a read's rows were dropped for is readable now (the roster
+   * caught up with a join): the next read is page one, which sends them. */
+  private readmit() {
+    const canRead = this.canRead;
+    if (!canRead || !this.fenced.size) return;
+    const back = [...this.fenced].filter((id) => canRead(id));
+    for (const id of back) this.fenced.delete(id);
+    if (back.length) this.list.marker = null;
   }
 
   /** The channels in `list` the last `retain`'s access check refuses. */
@@ -1284,6 +1392,7 @@ export class ActivityStore {
     this.saveIntents();
     this.savedList = false;
     this.evicted.clear();
+    this.fenced.clear();
     this.canRead = undefined;
     this.storage.clear();
     this.failures = 0;
@@ -1295,7 +1404,10 @@ export class ActivityStore {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    this.storage.windows?.close(this.window);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.unlistedTimer);
+    clearTimeout(this.writtenTimer);
     this.lifetime.abort();
     this.pending.open();
     this.listeners.clear();
@@ -1305,63 +1417,3 @@ export class ActivityStore {
 
 export const createActivityStore = (options: ActivityStoreOptions) =>
   new ActivityStore(options);
-
-/** One `localStorage` key; a full or blocked store keeps its value in memory
- * only. */
-function localStorageKey(key: string) {
-  return {
-    load() {
-      try {
-        return JSON.parse(localStorage.getItem(key) ?? "null");
-      } catch {
-        return;
-      }
-    },
-    save(value: unknown) {
-      try {
-        localStorage.setItem(key, JSON.stringify(value));
-      } catch {
-        // Over quota or unavailable: the next start reads page one.
-      }
-    },
-    clear() {
-      try {
-        localStorage.removeItem(key);
-      } catch {
-        // Unavailable storage holds nothing to forget.
-      }
-    },
-  };
-}
-
-const activityStorageKey = (scope: string) => `buzz-activity-v2:${scope}`;
-const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
-const activityIntentsKey = (scope: string) =>
-  `buzz-activity-intents-v1:${scope}`;
-
-/** The list, its flags and the outstanding marks under one partition. */
-export function browserActivityStorage(scope: string): ActivityStorage {
-  const flags = localStorageKey(activityFlagsKey(scope));
-  return {
-    ...localStorageKey(activityStorageKey(scope)),
-    flags: { load: flags.load, save: flags.save },
-    intents: localStorageKey(activityIntentsKey(scope)),
-  };
-}
-
-/** Clear cache and an access refusal: forget the saved rows, previews and
- * marker, so the next connect reads page one, but keep whether the carryover,
- * mute move and self-heal ran, as `clear` does: running them again would
- * carry stale NIP-RS unread. */
-export function forgetActivityList(scope: string) {
-  const storage = browserActivityStorage(scope);
-  storage.clear();
-  storage.intents.clear();
-}
-
-/** Sign-out and partition erase: the list, its flags and the saved marks. */
-export function purgeActivityStorage(scope: string) {
-  localStorageKey(activityStorageKey(scope)).clear();
-  localStorageKey(activityFlagsKey(scope)).clear();
-  localStorageKey(activityIntentsKey(scope)).clear();
-}

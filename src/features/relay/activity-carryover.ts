@@ -294,20 +294,22 @@ const unreadThreads = (base: UnreadCapability, channelId: string) =>
 const threadStored = (state: ReadState, channelId: string, rootId: string) =>
   effectiveFrontier(state, `thread:${rootId}`, channelId) !== undefined;
 
-/** `set_state muted` for each conversation muted in preferences that the
- * relay lists and does not yet show muted. */
+/** `set_state` for each conversation the relay lists, other than a thread,
+ * whose muted flag differs from sidebar preferences: muted where preferences
+ * mute it, default where they do not. Preferences are what this client
+ * follows, so the relay row is brought to them, in both directions. */
 export function muteIntents(
   muted: ReadonlySet<string>,
   store: ActivityStore,
-): ReadIntent[] {
+): SetState[] {
   return [...store.snapshot().rows.values()]
     .filter(
-      (row) => row.kind !== "thread" && muted.has(row.channelId) && !row.muted,
+      (row) => row.kind !== "thread" && muted.has(row.channelId) !== row.muted,
     )
     .map((row) => ({
       type: "set_state",
       target: { channelId: row.channelId },
-      state: "muted",
+      state: muted.has(row.channelId) ? "muted" : "default",
     }));
 }
 
@@ -454,11 +456,14 @@ function refreshFor(moved: false | "evidence", store: ActivityStore) {
   return moved === "evidence" ? store.sync() : Promise.resolve();
 }
 
-/** After mutes have moved, a mute or unmute in sidebar preferences is sent
- * as `set_state` too. The preference is still written, so the NIP-RS path
- * keeps working; the relay never writes back to it here. The baseline is
- * what the relay has a known outcome for: a change whose outcome is unknown
- * is sent again after a backoff, and one more trigger meanwhile waits for it. */
+/** After mutes have moved, sidebar preferences stay the source of truth for
+ * mute: on each trigger the relay's listed rows are brought to them with
+ * `set_state` (`muteIntents`), in both directions. The preference is still
+ * written, so the NIP-RS path keeps working; the relay never writes back to
+ * it here. Nothing is remembered between runs, so a change made while this
+ * client was closed, or one whose outcome was lost with it, is found in the
+ * rows. A write whose outcome is unknown is sent again after a backoff, and
+ * one more trigger meanwhile waits for it. */
 export function followMutes(
   store: ActivityStore,
   muted: () => ReadonlySet<string> | undefined,
@@ -470,15 +475,21 @@ export function followMutes(
   });
 }
 
+type SetState = Extract<ReadIntent, { type: "set_state" }>;
+
+/** Mutes have moved and a read of the relay list has succeeded this session
+ * (the saved list is not what the relay lists now). */
+const relayListsMoved = ({ status, refreshed, mutesMoved }: ActivityState) =>
+  mutesMoved && refreshed && status === "ready";
+
 class MuteFollower {
-  private last: ReadonlySet<string> | undefined;
   private running = false;
   private again = false;
   private failures = 0;
-  /** Channels whose last `set_state` has an unknown outcome: the relay may
-   * hold either state, so each is sent again as the preferences have it now,
-   * even when that equals the baseline. */
-  private unknown: ReadonlySet<string> = new Set();
+  /** The state the relay refused (blocked or invalid) for a channel whose
+   * row still differs from preferences: asked again only when preferences
+   * change, so a row that cannot change is not written on every run. */
+  private refused = new Map<string, SetState["state"]>();
   private waiting: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
@@ -486,9 +497,7 @@ class MuteFollower {
     private readonly store: ActivityStore,
     private readonly muted: () => ReadonlySet<string> | undefined,
     private readonly random: () => number,
-  ) {
-    this.last = muted();
-  }
+  ) {}
 
   follow = () => {
     if (this.closed || this.waiting) return;
@@ -496,8 +505,9 @@ class MuteFollower {
       this.again = true;
       return;
     }
-    const pair = this.pair();
-    if (pair) this.start(pair.previous, pair.next);
+    const changes = this.changes();
+    if (changes.length) this.start(changes);
+    else this.failures = 0;
   };
 
   dispose() {
@@ -505,25 +515,28 @@ class MuteFollower {
     clearTimeout(this.waiting);
   }
 
-  /** The baseline and current mutes to send between, once both are known
-   * and mutes have moved. */
-  private pair() {
-    const next = this.muted();
-    if (!next) return;
-    const previous = this.last;
-    if (!previous) {
-      this.last = next;
-      return;
-    }
-    // Until the move is done, changes stay against the set it started from,
-    // so one made while it runs is sent once it has.
-    if (!this.store.snapshot().mutesMoved) return;
-    return { previous, next };
+  /** The writes that bring the relay's rows to preferences, once both are
+   * known and mutes have moved. */
+  private changes() {
+    const muted = this.muted();
+    if (!muted || !relayListsMoved(this.store.snapshot())) return [];
+    const differing = muteIntents(muted, this.store);
+    this.refused = new Map(
+      differing
+        .filter(
+          (change) =>
+            this.refused.get(change.target.channelId) === change.state,
+        )
+        .map((change) => [change.target.channelId, change.state]),
+    );
+    return differing.filter(
+      (change) => !this.refused.has(change.target.channelId),
+    );
   }
 
-  private start(previous: ReadonlySet<string>, next: ReadonlySet<string>) {
+  private start(changes: readonly SetState[]) {
     this.running = true;
-    void this.send(previous, next).finally(() => {
+    void this.send(changes).finally(() => {
       this.running = false;
       if (!this.again) return;
       this.again = false;
@@ -531,17 +544,16 @@ class MuteFollower {
     });
   }
 
-  private async send(previous: ReadonlySet<string>, next: ReadonlySet<string>) {
-    const changes = muteChanges(previous, next, this.unknown);
-    if (!changes.length) {
-      this.failures = 0;
-      return;
-    }
+  private async send(changes: readonly SetState[]) {
     const outcomes = await this.store.carry(changes).catch(() => []);
     if (this.closed) return;
-    this.last = knownMutes(previous, changes, outcomes);
-    this.unknown = unknownChannels(changes, outcomes);
-    if (sameSet(this.last, next) && !this.unknown.size) {
+    const lost = (index: number) =>
+      !outcomes[index] || outcomes[index] === "unknown";
+    changes.forEach((change, index) => {
+      if (outcomes[index] === "blocked" || outcomes[index] === "invalid")
+        this.refused.set(change.target.channelId, change.state);
+    });
+    if (!changes.some((_, index) => lost(index))) {
       this.failures = 0;
       return;
     }
@@ -553,60 +565,6 @@ class MuteFollower {
       carryBackoff(this.failures++, this.random),
     );
   }
-}
-
-type SetState = Extract<ReadIntent, { type: "set_state" }>;
-
-/** The muted set the relay has a known outcome for: `previous` with each
- * change applied whose outcome came back, leaving out unknown ones. */
-function knownMutes(
-  previous: ReadonlySet<string>,
-  changes: readonly SetState[],
-  outcomes: readonly (IntentOutcome | undefined)[],
-): ReadonlySet<string> {
-  const known = new Set(previous);
-  changes.forEach((change, index) => {
-    const outcome = outcomes[index];
-    if (!outcome || outcome === "unknown") return;
-    if (change.state === "muted") known.add(change.target.channelId);
-    else known.delete(change.target.channelId);
-  });
-  return known;
-}
-
-/** The channels whose change came back with no known outcome. */
-function unknownChannels(
-  changes: readonly SetState[],
-  outcomes: readonly (IntentOutcome | undefined)[],
-): ReadonlySet<string> {
-  return new Set(
-    changes
-      .filter((_, index) => !outcomes[index] || outcomes[index] === "unknown")
-      .map((change) => change.target.channelId),
-  );
-}
-
-function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>) {
-  return a.size === b.size && [...b].every((id) => a.has(id));
-}
-
-/** `set_state` for each channel muted or unmuted between two sets, and for
- * each in `again`, to the state `next` has for it. */
-function muteChanges(
-  previous: ReadonlySet<string>,
-  next: ReadonlySet<string>,
-  again: ReadonlySet<string>,
-): SetState[] {
-  const changed = new Set([
-    ...[...next].filter((id) => !previous.has(id)),
-    ...[...previous].filter((id) => !next.has(id)),
-    ...again,
-  ]);
-  return [...changed].map((id) => ({
-    type: "set_state" as const,
-    target: { channelId: id },
-    state: next.has(id) ? ("muted" as const) : ("default" as const),
-  }));
 }
 
 /** Whether NIP-RS has stopped merging other installations' read state: after

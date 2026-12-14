@@ -247,6 +247,12 @@ function relayUnread(
   event: EventLookup,
 ): InboxItem {
   if (item.target.kind !== "channel" || locallyUnread(item)) return item;
+  // A `threadOnly` item holds no unread message, so it names its latest
+  // reply's thread alone; a flag on the DM's own timeline is not that thread's,
+  // and opening it should target the DM.
+  const { threadOnly, ...whole } = item;
+  const timeline = threadOnly && index.conversation.get(item.channelId)?.unread;
+  if (timeline) return Object.freeze({ ...whole, unreadCount: 1 });
   const flagged = itemRows(item, index, event).some((row) => row?.unread);
   return flagged ? Object.freeze({ ...item, unreadCount: 1 }) : item;
 }
@@ -373,12 +379,27 @@ class ActivityIntents {
     ];
   }
 
-  /** Every row Mark all as read clears, read through its preview. */
-  all(): ReadIntent[] {
+  /** Every row Mark all as read clears, read through its preview: those in
+   * `channelIds` when given, otherwise the whole community. */
+  all(channelIds?: ReadonlySet<string>): ReadIntent[] {
     return this.rows
       .all()
+      .filter((row) => !channelIds || channelIds.has(row.channelId))
       .filter((row) => this.attending(row))
       .flatMap((row) => this.throughRow(rowTarget(row)));
+  }
+
+  /** Whether the relay already lists this target read through the message:
+   * the row is read and shows that message or a later one, so a mark would
+   * change nothing. A pending Mark as unread shows as an unread row, and a
+   * muted or unlisted row is never taken as read, so those still get theirs. */
+  covered(target: ReadTarget, messageId: string) {
+    const row = this.rows.row(target);
+    const preview = row?.preview;
+    if (!readOnRelay(row) || !preview) return false;
+    if (preview.id === messageId) return true;
+    const at = this.event(messageId)?.created_at;
+    return at !== undefined && preview.createdAt > at;
   }
 
   /** A message's scope: its thread when it is a reply. */
@@ -527,8 +548,12 @@ function relayReading(
         const read = (await handle.catchUp(messageId, replyRoot)) ?? true;
         if (!read) return false;
         const root = replyRoot ?? rootId;
-        const target = root ? { channelId, rootId: root } : { channelId };
-        send([{ type: "mark_through", target, messageId }]);
+        const target: ReadTarget = root
+          ? { kind: "thread", channelId, rootId: root }
+          : { kind: "channel", channelId };
+        // Dwelling again at an already-read bottom sends nothing.
+        if (!intents.covered(target, messageId))
+          send(intents.through(target, messageId));
         return true;
       },
     });
@@ -622,10 +647,10 @@ function rowMarks(
         base.prepareThreadRead(channelId, rootId),
         intents.throughRow({ kind: "thread", channelId, rootId }),
       ),
-    async markAllChannelsRead() {
-      const all = intents.all();
+    async markAllChannelsRead(channelIds?: ReadonlySet<string>) {
+      const all = intents.all(channelIds);
       try {
-        return await base.markAllChannelsRead();
+        return await base.markAllChannelsRead(channelIds);
       } finally {
         send(all);
       }

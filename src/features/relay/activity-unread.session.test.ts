@@ -9,6 +9,7 @@ import {
   hex,
   memoryStorage,
   scriptedRelay,
+  threadRow,
   totals,
 } from "./activity-relay-fixture";
 import { keypair, message, metadata, roster } from "./testing";
@@ -237,4 +238,42 @@ it("losing a channel drops its relay row, saved and shown, before any later read
   expect(h.session.relayActivity?.snapshot().rows.size).toBe(0);
   // Saved without it, and without a marker, so a restart reads page one.
   expect(storage.value).toBeUndefined();
+});
+
+it("a reply to your message in a thread the list lacks reads the list soon, once for replies close together", async () => {
+  vi.useFakeTimers();
+  const h = setup(memoryStorage(saved(false)));
+  h.relay.read({ rows: [], totals: null, marker: "100.5" });
+  await vi.advanceTimersByTimeAsync(10_000);
+  const reads = h.relay.reads().length;
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  const root = message(h.viewer, CHANNEL, "question", 20);
+  live(root);
+  const reply = (content: string, at: number) =>
+    message(h.peer, CHANNEL, content, at, [["e", root.id, "", "reply"]]);
+  h.relay.read({
+    rows: [threadRow(root.id, CHANNEL)],
+    totals: totals({ thread: 1 }),
+    marker: "101.0",
+  });
+  live(reply("answer", 21));
+  live(reply("and more", 22));
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.relay.reads()).toHaveLength(reads + 1);
+  expect(h.relay.reads().at(-1)?.path).toBe("/me/activity?since=100.5");
+  // Listed now: the next reply changes its row and reads nothing.
+  live(reply("thanks", 23));
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.relay.reads()).toHaveLength(reads + 1);
+  expect(
+    h.session.relayActivity?.snapshot().rows.get(`thread:${root.id}`)?.preview
+      ?.createdAt,
+  ).toBe(23);
+  // A reply in someone else's thread that doesn't tag you reads nothing.
+  const theirs = message(h.peer, CHANNEL, "theirs", 24);
+  live(theirs);
+  live(message(h.peer, CHANNEL, "reply", 25, [["e", theirs.id, "", "reply"]]));
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.relay.reads()).toHaveLength(reads + 1);
 });

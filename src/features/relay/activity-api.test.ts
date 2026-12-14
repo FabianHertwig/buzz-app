@@ -94,6 +94,8 @@ test("reads a version 2 page, ignoring row kinds this client does not know", () 
     { ...page, rows: ["row"] },
     { ...page, removed: ["chan-1"] },
     { ...page, removed: [{ id: "chan-1" }] },
+    // Longer than a page can be: an unbounded answer is not a list to keep.
+    { ...page, removed: Array.from({ length: 1_001 }, () => page.removed[0]) },
   ])
     expect(() => parseActivityPage(broken)).toThrow();
 });

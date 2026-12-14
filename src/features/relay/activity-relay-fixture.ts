@@ -2,7 +2,7 @@
  * the wire rows it returns. */
 
 import type { ActivityApiHost } from "./activity-api";
-import type { ActivityStorage } from "./activity-store";
+import type { ActivityStorage } from "./activity-storage";
 
 export const CHANNEL = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
 export const DM = "0d1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d";
@@ -144,6 +144,7 @@ export function memoryStorage(
     load: () => flags.value,
     save: (value: unknown) => {
       flags.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
   };
   const intents = {
@@ -151,6 +152,7 @@ export function memoryStorage(
     load: () => intents.value,
     save: (value: unknown) => {
       intents.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
     clear: () => {
       intents.value = undefined;
@@ -161,6 +163,7 @@ export function memoryStorage(
     load: () => storage.value,
     save: (value: unknown) => {
       storage.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
     clear: () => {
       storage.value = undefined;
