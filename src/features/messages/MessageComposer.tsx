@@ -858,26 +858,23 @@ function Composer({
   const agentChoices = inviteAgents || solo;
   // A thread keeps the channel's own tagging.
   const agentRoute = requestedAgentRoute && !threadRootId;
-  // The pill and the untagged notice both need to tell agents from people.
-  const readsAgents = agentRoute || !!untaggedNotice;
   const routeProfiles = useSyncExternalStore(
-    readsAgents ? session.profiles.subscribe : noSubscription,
+    agentRoute ? session.profiles.subscribe : noSubscription,
     session.profiles.snapshot,
     session.profiles.snapshot,
   );
   const routeLibrary = useSyncExternalStore(
-    readsAgents ? session.agentChoices.subscribe : noSubscription,
+    agentRoute ? session.agentChoices.subscribe : noSubscription,
     session.agentChoices.snapshot,
     session.agentChoices.snapshot,
   );
   /** Who may stand in the pill: known agents. An unread profile is a person,
    * tagged in the text and notified, until it reads as an agent. */
-  const knownAgents = useMemo(
+  const routeAgents = useMemo(
     () =>
-      readsAgents ? knownAgentPubkeys(routeProfiles, routeLibrary) : undefined,
-    [readsAgents, routeProfiles, routeLibrary],
+      agentRoute ? knownAgentPubkeys(routeProfiles, routeLibrary) : undefined,
+    [agentRoute, routeProfiles, routeLibrary],
   );
-  const routeAgents = agentRoute ? knownAgents : undefined;
   // A top-level composer whose page supplies no default takes the first
   // plugin's (see ComposerDefault), ahead of the viewer's latest message. A
   // workspace's main composer, thread or not, takes the workspace's instead.
@@ -5104,8 +5101,7 @@ function Composer({
         {active &&
         untaggedNotice &&
         !editing.target &&
-        // Only an agent replies: tagging people alone still shows it.
-        !addressed.some((person) => knownAgents?.has(person.pubkey)) &&
+        !addressed.length &&
         !value.pending?.length
           ? untaggedNotice
           : null}

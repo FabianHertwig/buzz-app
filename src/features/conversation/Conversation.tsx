@@ -34,7 +34,8 @@ import { ComposerScopeProvider } from "../messages/composer-overlay";
 import { useListedChannel } from "../relay/listed-channel";
 import type { ConversationKind } from "./contracts";
 import { ownSolo } from "../solo/labels";
-import { useSoloHasPeople } from "../solo/people";
+import { useSoloHasPeople, useSoloMembers } from "../solo/people";
+import { NoRecipientNotice } from "../messages/NoRecipientNotice";
 import { RepliesNote, useRepliesNote } from "../chat/replies-note";
 import {
   ConversationHost,
@@ -391,6 +392,13 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
   );
   const chat = shared.chatPresentation && !shared.soloConversation;
   const replies = useRepliesNote(shared.session, shared.channelId, chat);
+  // Alone in a chat with no agent tagged, a message reaches no one: say so.
+  // Between people it would sit there on every message, so it doesn't.
+  const othersPresent = useSoloMembers(
+    shared.session,
+    shared.channelId,
+    chat,
+  ).withPeople;
   return (
     <MessageComposer
       evidenceOwner={hostComposerProvenance}
@@ -406,6 +414,9 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
       // A started chat keeps the agents its messages tagged, as Solo does,
       // outside the text; people are tagged inline.
       agentRoute={chat}
+      {...(chat && !othersPresent
+        ? { untaggedNotice: <NoRecipientNotice /> }
+        : {})}
       {...(replies.ask
         ? {
             repliesNotice: (focusComposer: () => void) => (
