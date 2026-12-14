@@ -980,6 +980,7 @@ it("on /buzz/v1, a left-out channel's evidence is listened to only while the cou
   const state: ActivityState = {
     status: "ready",
     totals: relayTotals({ channel: 1, mention: 1 }),
+    refreshed: true,
     carried: true,
     mutesMoved: true,
     rows: new Map([
