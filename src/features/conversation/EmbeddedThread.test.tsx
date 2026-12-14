@@ -425,3 +425,33 @@ it("the shared conversation host supplies live actions and retires them while it
   fireEvent.click(screen.getByText("Open profile"));
   expect(screen.getByText("Linked content")).toBeVisible();
 });
+
+it("an embedded reader's link actions keep their identity across host renders and follow panel availability", () => {
+  const h = fixture();
+  // Like a plugin context, every service read returns a new proxy.
+  const host = new Proxy(h.props.host, {
+    get(target, key) {
+      const value = Reflect.get(target, key);
+      return value && typeof value === "object" ? new Proxy(value, {}) : value;
+    },
+  });
+  let captured: ConversationInteractions | undefined;
+  const mount = () => (
+    <ConversationHost {...h.props} host={host} threadId={h.props.messageId}>
+      {(interactions) => {
+        captured = interactions;
+        return null;
+      }}
+    </ConversationHost>
+  );
+  const view = render(mount());
+  const first = captured;
+  view.rerender(mount());
+  expect(captured?.onOpenLink).toBe(first?.onOpenLink);
+  expect(captured?.onOpenMediaReview).toBe(first?.onOpenMediaReview);
+  expect(captured?.canOpenLink).toBe(first?.canOpenLink);
+  expect(captured?.canOpenLink?.("fixture:one")).toBe(true);
+  h.removePanels();
+  expect(captured?.canOpenLink).not.toBe(first?.canOpenLink);
+  expect(captured?.canOpenLink?.("fixture:one")).toBe(false);
+});
