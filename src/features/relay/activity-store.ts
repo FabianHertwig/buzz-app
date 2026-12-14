@@ -14,7 +14,6 @@ import {
   intentWire,
   parseActivityPage,
   parseIntentResponse,
-  parseIntentWire,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
@@ -22,6 +21,12 @@ import {
   type IntentOutcome,
   type ReadIntent,
 } from "./activity-api";
+import {
+  adoptIntents,
+  loadFlags,
+  saveWindowIntents,
+  type ActivityStorage,
+} from "./activity-storage";
 
 /** `empty`: never loaded. `stale`: the last read failed; the rows shown are
  * the last good ones. */
@@ -40,47 +45,6 @@ export type ActivityState = Readonly<{
   /** Mutes kept in synced sidebar preferences have moved to the relay. */
   mutesMoved: boolean;
 }>;
-
-/** Whether the carryover and mute move ran, kept apart from the list: a
- * corrupt or forgotten list never loses them, and they only ever turn on. */
-export interface ActivityFlagStorage {
-  load(): unknown;
-  /** False when the value could not be saved, such as over quota. */
-  save(value: unknown): boolean;
-}
-
-/** The marks each running window still owes the relay, apart from the list,
- * so one window's list save never drops another's marks. */
-export interface ActivityIntentStorage extends ActivityFlagStorage {
-  clear(): void;
-}
-
-/** Which of a partition's windows still run, so a start takes over only
- * the marks of windows that closed: a running window settles its own, and a
- * copy resent from elsewhere could land after its later marks. */
-export interface ActivityWindows {
-  /** Holds `id`'s claim until `close`, then runs `adopt` alone among the
-   * partition's windows, with a check of which entries' windows still run.
-   * Resolves once `adopt` has run. */
-  open(
-    id: string,
-    adopt: (running: (other: string) => boolean) => void,
-  ): Promise<void>;
-  close(id: string): void;
-}
-
-export interface ActivityStorage {
-  load(): unknown;
-  /** False when the list could not be saved. */
-  save(value: unknown): boolean;
-  /** Forgets the list only, never `flags` or `intents`. */
-  clear(): void;
-  flags: ActivityFlagStorage;
-  intents: ActivityIntentStorage;
-  /** Absent where windows can't be told apart: a start then takes every
-   * saved entry, as a single window would. */
-  windows?: ActivityWindows | undefined;
-}
 
 /** The most rows the list holds, in memory and saved: about 2 MB saved, in
  * the `localStorage` every community on the origin shares. Past it, read
@@ -141,79 +105,9 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   }
 }
 
-type SavedIntents = Record<string, readonly unknown[]>;
-
-/** Each window's saved marks, by window; anything unreadable is none. */
-function loadWindows(storage: ActivityIntentStorage): SavedIntents {
-  try {
-    const raw = storage.load() as Record<string, unknown> | null | undefined;
-    const windows = raw?.v === 1 ? raw.windows : undefined;
-    if (typeof windows !== "object" || !windows) return {};
-    return Object.fromEntries(
-      Object.entries(windows).filter(([, wires]) => Array.isArray(wires)),
-    ) as SavedIntents;
-  } catch {
-    return {};
-  }
-}
-
-/** False when the marks could not be saved. */
-function saveWindows(storage: ActivityIntentStorage, windows: SavedIntents) {
-  if (Object.keys(windows).length) return storage.save({ v: 1, windows });
-  storage.clear();
-  return true;
-}
-
-/** Saves one window's outstanding marks, leaving every other window's.
- * False when they could not be saved. */
-function saveWindowIntents(
-  storage: ActivityIntentStorage,
-  id: string,
-  wires: readonly unknown[],
-) {
-  const { [id]: _, ...others } = loadWindows(storage);
-  return saveWindows(
-    storage,
-    wires.length ? { ...others, [id]: wires } : others,
-  );
-}
-
-/** At start, the marks windows that no longer run saved and never saw
- * answered: they are this window's to send now, in each window's order, and
- * move to its entry. A running window's entry stays its own. Anything
- * unreadable is skipped. */
-function adoptIntents(
-  storage: ActivityIntentStorage,
-  id: string,
-  running: (other: string) => boolean,
-) {
-  const windows = loadWindows(storage);
-  const { [id]: own = [], ...others } = windows;
-  const kept: SavedIntents = {};
-  const wires: unknown[] = [];
-  for (const [other, entry] of Object.entries(others))
-    if (running(other)) kept[other] = entry;
-    else wires.push(...entry);
-  const intents = wires.flatMap((wire) => parseIntentWire(wire) ?? []);
-  const mine = [...intents.map(intentWire), ...own];
-  saveWindows(storage, mine.length ? { ...kept, [id]: mine } : kept);
-  return intents;
-}
-
 /** A name for this window's entry among the saved marks. */
 const windowId = () =>
   globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
-
-type Flags = Readonly<{ carried: boolean; mutesMoved: boolean }>;
-
-/** The saved flags; any that can't be read are off. */
-function loadFlags(storage: ActivityFlagStorage): Flags {
-  const raw = storage.load() as Record<string, unknown> | null | undefined;
-  return {
-    carried: raw?.carried === true,
-    mutesMoved: raw?.mutesMoved === true,
-  };
-}
 
 export type ActivityStoreOptions = Readonly<{
   host: ActivityApiHost;
@@ -339,9 +233,10 @@ class ActivityList {
     const left = new Set(
       removed.filter((entry) => CONVERSATIONS.has(entry.kind)).map((e) => e.id),
     );
-    for (const [key, row] of this.rows)
-      if (keys.has(key) || (row.kind === "thread" && left.has(row.channelId)))
-        this.rows.delete(key);
+    for (const [key, row] of this.rows) {
+      const leftWith = row.kind === "thread" && left.has(row.channelId);
+      if (leftWith || keys.has(key)) this.rows.delete(key);
+    }
   }
 
   apply(page: ActivityPage) {
@@ -1355,103 +1250,3 @@ export class ActivityStore {
 
 export const createActivityStore = (options: ActivityStoreOptions) =>
   new ActivityStore(options);
-
-/** One `localStorage` key; a full or blocked store keeps its value in memory
- * only. */
-function localStorageKey(key: string) {
-  return {
-    load() {
-      try {
-        return JSON.parse(localStorage.getItem(key) ?? "null");
-      } catch {
-        return;
-      }
-    },
-    save(value: unknown) {
-      try {
-        localStorage.setItem(key, JSON.stringify(value));
-        return true;
-      } catch {
-        // Over quota or unavailable: the caller decides what to keep.
-        return false;
-      }
-    },
-    clear() {
-      try {
-        localStorage.removeItem(key);
-      } catch {
-        // Unavailable storage holds nothing to forget.
-      }
-    },
-  };
-}
-
-const activityStorageKey = (scope: string) => `buzz-activity-v2:${scope}`;
-const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
-const activityIntentsKey = (scope: string) =>
-  `buzz-activity-intents-v1:${scope}`;
-
-/** Web Locks tell a partition's running windows apart: each holds a lock
- * named for its entry while it runs, and a start adopts under one lock for
- * the partition, so two starts never take the same entry. Undefined where
- * the browser has none. */
-function webLockWindows(scope: string): ActivityWindows | undefined {
-  const locks = globalThis.navigator?.locks;
-  if (!locks) return;
-  const lockOf = (id: string) => `buzz-activity-window:${scope}:${id}`;
-  const releases = new Map<string, () => void>();
-  const closed = new Set<string>();
-  return {
-    async open(id, adopt) {
-      await new Promise<void>((granted) => {
-        void locks.request(
-          lockOf(id),
-          () =>
-            new Promise<void>((release) => {
-              if (closed.has(id)) release();
-              else releases.set(id, release);
-              granted();
-            }),
-        );
-      });
-      await locks.request(`buzz-activity-adopt:${scope}`, async () => {
-        const { held = [] } = await locks.query();
-        const names = new Set(held.map((lock) => lock.name));
-        adopt((other) => names.has(lockOf(other)));
-      });
-    },
-    close(id) {
-      closed.add(id);
-      releases.get(id)?.();
-      releases.delete(id);
-    },
-  };
-}
-
-/** The list, its flags and the outstanding marks under one partition. */
-export function browserActivityStorage(scope: string): ActivityStorage {
-  const flags = localStorageKey(activityFlagsKey(scope));
-  return {
-    ...localStorageKey(activityStorageKey(scope)),
-    flags: { load: flags.load, save: flags.save },
-    intents: localStorageKey(activityIntentsKey(scope)),
-    windows: webLockWindows(scope),
-  };
-}
-
-/** Clear cache and an access refusal: forget the saved rows, previews and
- * marker, so the next connect reads page one, but keep whether the carryover
- * and mute move ran, as `clear` does: running them again would carry stale
- * NIP-RS unread. */
-export function forgetActivityList(scope: string) {
-  const storage = browserActivityStorage(scope);
-  storage.clear();
-  storage.intents.clear();
-}
-
-/** Sign-out and partition erase: the list, its flags and the saved marks. */
-export function purgeActivityStorage(scope: string) {
-  localStorageKey(activityStorageKey(scope)).clear();
-  localStorageKey(activityFlagsKey(scope)).clear();
-  localStorageKey(activityIntentsKey(scope)).clear();
-}

@@ -1,9 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { createActivityStore } from "./activity-store";
 import {
   browserActivityStorage,
-  createActivityStore,
   purgeActivityStorage,
-} from "./activity-store";
+} from "./activity-storage";
 import { relayPartition } from "./partition";
 import { purgeRelayCache } from "./partition-purge";
 import {

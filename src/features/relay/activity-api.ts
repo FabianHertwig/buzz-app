@@ -188,12 +188,9 @@ const malformed = () => new Error("Relay read state is malformed");
 function parseRows(
   raw: unknown,
   malformedRow: "fail" | "skip",
-  maxRows: number,
 ): readonly ActivityRow[] {
-  const values = list(raw);
-  if (values.length > maxRows && malformedRow === "fail") throw malformed();
   const rows: ActivityRow[] = [];
-  for (const value of values.slice(0, maxRows)) {
+  for (const value of list(raw)) {
     const row = parseActivityRow(value);
     if (row) rows.push(row);
     else if (malformedRow === "fail" && readable(value)) throw malformed();
@@ -258,8 +255,9 @@ export function parseActivityPage(
   maxRows = ACTIVITY_PAGE_MAX_CHANGES,
 ): ActivityPage {
   if (!record(raw) || !Array.isArray(raw.rows)) throw malformed();
+  if (raw.rows.length > maxRows) throw malformed();
   return Object.freeze({
-    rows: parseRows(raw.rows, "fail", maxRows),
+    rows: parseRows(raw.rows, "fail"),
     totals: parseTotals(raw.totals),
     removed: parseRemoved(raw.removed),
     next: token(raw.next, CURSOR),
@@ -387,7 +385,10 @@ export function parseIntentResponse(
     outcomes: Object.freeze(
       Array.from({ length: count }, (_, index) => outcomeOf(values[index])),
     ),
-    rows: parseRows(body.rows, "skip", ACTIVITY_PAGE_MAX_CHANGES),
+    rows: parseRows(
+      list(body.rows).slice(0, ACTIVITY_PAGE_MAX_CHANGES),
+      "skip",
+    ),
   });
 }
 
