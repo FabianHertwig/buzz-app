@@ -71,8 +71,10 @@ test("copying a timeline selection keeps mentions, channel refs and links in bot
     type: "pointer selection",
     description: JSON.stringify(selected),
   });
-  expect(selected).toBe(
-    "Ping Fixture Reader about Beta and https://example.test/docs",
+  // A chip is an inline box, so the browser's own string breaks around it;
+  // the copy below is what Buzz writes.
+  expect(selected?.replace(/\s+/g, " ")).toBe(
+    "Ping @Fixture Reader about Beta and https://example.test/docs",
   );
   await copySelection(page, browserName);
   await expect
