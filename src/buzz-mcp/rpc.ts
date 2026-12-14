@@ -83,7 +83,12 @@ export async function respond(
           args as Record<string, unknown>,
           added,
         );
-        return result({ content: content(reply) });
+        return result({
+          content: content(reply),
+          ...(typeof reply === "object" && "structuredContent" in reply
+            ? { structuredContent: reply.structuredContent }
+            : {}),
+        });
       } catch (error) {
         return result({
           content: [{ type: "text", text: errorText(error) }],
@@ -103,10 +108,17 @@ export async function respond(
 export const content = (reply: Reply) =>
   typeof reply === "string"
     ? [{ type: "text" as const, text: reply }]
-    : [
-        { type: "image" as const, data: reply.data, mimeType: reply.type },
-        ...(reply.text ? [{ type: "text" as const, text: reply.text }] : []),
-      ];
+    : "structuredContent" in reply
+      ? [
+          {
+            type: "text" as const,
+            text: JSON.stringify(reply.structuredContent),
+          },
+        ]
+      : [
+          { type: "image" as const, data: reply.data, mimeType: reply.type },
+          ...(reply.text ? [{ type: "text" as const, text: reply.text }] : []),
+        ];
 
 export const errorText = (error: unknown) =>
   error instanceof Error ? error.message : String(error);

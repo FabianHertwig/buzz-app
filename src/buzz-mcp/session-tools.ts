@@ -47,6 +47,7 @@ export type AddedTool = Readonly<{
   name: string;
   description: string;
   inputSchema: Readonly<Record<string, unknown>>;
+  outputSchema?: Readonly<Record<string, unknown>>;
   /** A provider operation checked with these exact tool arguments. */
   operation?: AgentToolOperation;
   /** Runs as the agent in `context`. Use `client.signal` to cancel waits and
@@ -58,7 +59,10 @@ export type AddedTool = Readonly<{
     proof?: AgentToolProof,
   ): Promise<Reply>;
 }>;
-type Listed = Pick<AddedTool, "name" | "description" | "inputSchema">;
+type Listed = Pick<
+  AddedTool,
+  "name" | "description" | "inputSchema" | "outputSchema"
+>;
 
 export { isFinalMessage, isMessageTool, MESSAGE_TOOLS } from "./message-tools";
 
@@ -79,10 +83,16 @@ export const BUZZ_SESSION: BuzzSession = Object.freeze({
   ],
 });
 
-const listed = ({ name, description, inputSchema }: AddedTool): Listed => ({
+const listed = ({
   name,
   description,
   inputSchema,
+  outputSchema,
+}: AddedTool): Listed => ({
+  name,
+  description,
+  inputSchema,
+  ...(outputSchema === undefined ? {} : { outputSchema }),
 });
 
 /** A tool as a session lists it. `search` means a harness that can load
@@ -290,7 +300,31 @@ async function dispatchSessionTool(
     // A plugin's tool doesn't get the agent's device settings, Bestie or
     // the owner's workspaces.
     const { settings: _, bestie: __, workspaces: ___, ...plugin } = client;
-    return tool.call(plugin, context, args);
+    const reply = await tool.call(plugin, context, args);
+    if (
+      tool.outputSchema &&
+      (typeof reply !== "object" ||
+        reply === null ||
+        !("structuredContent" in reply))
+    )
+      throw new Error(
+        "Tool with an output schema must return structured content.",
+      );
+    if (
+      typeof reply === "object" &&
+      reply !== null &&
+      "structuredContent" in reply
+    ) {
+      const value = reply.structuredContent;
+      if (!value || typeof value !== "object" || Array.isArray(value))
+        throw new Error("Structured content must be an object.");
+      try {
+        JSON.stringify(value);
+      } catch {
+        throw new Error("Structured content must be JSON serializable.");
+      }
+    }
+    return reply;
   }
   if (isSoloWorkerTool(name)) return callSoloWorkerTool(client, name, args);
   if (isPluginTool(name)) return callPluginTool(client, context, name, args);

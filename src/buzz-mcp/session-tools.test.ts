@@ -33,6 +33,84 @@ it("keys the added tools whatever order plugins started in", () => {
   ).not.toBe(key);
 });
 
+it("lists a plugin output schema and changes its session key when it changes", async () => {
+  const outputSchema = {
+    type: "object",
+    properties: { id: { type: "string" } },
+  };
+  const typed = { ...tool("typed_lookup"), outputSchema };
+  const list = (await respond(undefined, {}, { id: 1, method: "tools/list" }, [
+    typed,
+  ])) as {
+    result: { tools: { name: string; outputSchema?: unknown }[] };
+  };
+  expect(
+    list.result.tools.find((item) => item.name === typed.name)?.outputSchema,
+  ).toEqual(outputSchema);
+  expect(addedKey([typed])).not.toBe(addedKey([tool("typed_lookup")]));
+});
+
+it("returns a structured result with a text fallback through MCP", async () => {
+  const client = {} as import("./client").BuzzClient;
+  const added = [
+    {
+      ...tool("typed_lookup"),
+      outputSchema: { type: "object" },
+      call: async () => ({ structuredContent: { id: "x1" } }),
+    },
+  ];
+  const response = await respond(
+    client,
+    {},
+    {
+      id: 1,
+      method: "tools/call",
+      params: { name: "typed_lookup", arguments: {} },
+    },
+    added,
+  );
+  expect("result" in response).toBe(true);
+  if (!("result" in response)) throw new Error("Expected result");
+  expect(response.result).toEqual({
+    content: [{ type: "text", text: '{"id":"x1"}' }],
+    structuredContent: { id: "x1" },
+  });
+});
+
+it("rejects malformed or missing structured results for typed tools", async () => {
+  const client = {} as import("./client").BuzzClient;
+  const schema = { type: "object" };
+  const bad = [
+    "text",
+    { structuredContent: null },
+    { structuredContent: [] },
+    { structuredContent: { id: 1n } },
+  ];
+  for (const value of bad) {
+    const added = [
+      {
+        ...tool("typed_lookup"),
+        outputSchema: schema,
+        call: async () => value,
+      },
+    ] as unknown as AddedTool[];
+    const response = await respond(
+      client,
+      {},
+      {
+        id: 1,
+        method: "tools/call",
+        params: { name: "typed_lookup", arguments: {} },
+      },
+      added,
+    );
+    expect(
+      "result" in response &&
+        (response.result as { isError?: boolean }).isError,
+    ).toBe(true);
+  }
+});
+
 it("titles every Buzz tool, and lists the title with it", async () => {
   // Every tool set a session has: the Buzz, attention, Solo worker, plugin,
   // settings and Bestie tools.

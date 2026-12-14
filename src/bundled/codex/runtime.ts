@@ -4140,15 +4140,22 @@ export class CodexRuntime {
       contentItems:
         typeof reply === "string"
           ? [{ type: "inputText", text: reply }]
-          : [
-              {
-                type: "inputImage",
-                imageUrl: `data:${reply.type};base64,${reply.data}`,
-              },
-              ...(reply.text
-                ? [{ type: "inputText" as const, text: reply.text }]
-                : []),
-            ],
+          : "structuredContent" in reply
+            ? [
+                {
+                  type: "inputText",
+                  text: JSON.stringify(reply.structuredContent),
+                },
+              ]
+            : [
+                {
+                  type: "inputImage",
+                  imageUrl: `data:${reply.type};base64,${reply.data}`,
+                },
+                ...(reply.text
+                  ? [{ type: "inputText" as const, text: reply.text }]
+                  : []),
+              ],
     };
   }
   /** The agent's memory, or only entry `slug`, as its community's reads give

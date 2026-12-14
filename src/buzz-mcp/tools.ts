@@ -667,6 +667,7 @@ type Args = Readonly<Record<string, unknown>>;
  * with any `text` about it. */
 export type Reply =
   | string
+  | Readonly<{ structuredContent: Readonly<Record<string, unknown>> }>
   | Readonly<{ data: string; type: string; text?: string }>;
 type Handler = (tools: Tools, args: Args) => Promise<Reply>;
 
