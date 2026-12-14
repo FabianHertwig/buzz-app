@@ -90,6 +90,7 @@ import { AgentsContext } from "../agents/react";
 import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
 import { SETTLE_MS } from "./ComposerLinkPreviews";
+import { replyTarget, setReplyTarget, threadDraftKey } from "./reply-target";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { FixedDirectMessage } from "./mention-admission";
 import { ThreadPanel } from "./ThreadPanel";
@@ -2113,6 +2114,7 @@ async function mountUploadComposer(
     mediaTargetUrl?: string;
     replyParentId?: string;
     onSend?: MessageComposerProps["onSend"];
+    saveOutbox?: () => void;
     publish?: (event: RelayEvent, signal?: AbortSignal) => Promise<void>;
     emojiRead?: () => Promise<RelayEvent[]>;
     profiles?: readonly RelayEvent[];
@@ -2234,7 +2236,9 @@ async function mountUploadComposer(
       },
       writer: { kinds: options.editable ? [9, 40003, 5] : [9], sign, publish },
     },
-    { outboxStorage: { load: () => [], save() {} } },
+    {
+      outboxStorage: { load: () => [], save: options.saveOutbox ?? (() => {}) },
+    },
   );
   const other = { members: [] as string[], time: 1700000000 };
   /** Changes membership of an unrelated channel; losing it revokes access. */
@@ -3930,6 +3934,37 @@ it("reports a background reply in the task that publishes it", async () => {
   });
   await waitFor(() => expect(order).toHaveLength(2));
   expect(order).toEqual(["onSend", "microtask"]);
+});
+
+it("restores a background reply and keeps its target on journal refusal", async () => {
+  const root = "b".repeat(64);
+  const parent = "c".repeat(64);
+  const onSend = vi.fn();
+  const h = await mountUploadComposer({
+    threadRootId: root,
+    replyParentId: parent,
+    onSend,
+    saveOutbox() {
+      throw new Error("outbox full");
+    },
+  });
+  const key = threadDraftKey("channel", root);
+  setReplyTarget(h.owner.session, h.scope, key, parent);
+  h.fill("caption");
+  attachByPaste(h.input(), attachmentFile("reply.txt"));
+  await waitFor(() => expect(h.send()).toBeEnabled());
+  fireEvent.click(h.send());
+  await waitFor(() => expect(h.uploadCalls).toHaveLength(1));
+  await act(async () => {
+    h.uploadCalls[0]?.result.resolve(uploadDescriptor());
+  });
+  await waitFor(() => expect(h.input()).toHaveValue("caption"));
+  expect(within(h.form()).getByText("reply.txt")).toBeVisible();
+  expect(replyTarget(h.owner.session, h.scope, key)).toBe(parent);
+  expect(onSend).toHaveBeenCalledWith(expect.any(String), "optimistic");
+  expect(h.owner.session.outbox?.snapshot()).toEqual([]);
+  expect(h.sign).not.toHaveBeenCalled();
+  expect(h.publish).not.toHaveBeenCalled();
 });
 
 it("names a failed background reply's thread and opens that thread", async () => {

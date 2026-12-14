@@ -62,7 +62,7 @@ vi.mock("./MessageRow", () => ({
   ),
 }));
 // A background send keeps the onSend from the render where Send happened.
-let heldSend: ((id: string) => void) | undefined;
+let heldSend: MessageComposerProps["onSend"];
 vi.mock("./MessageComposer", () => ({
   MessageComposer: ({
     replyContext,
@@ -448,6 +448,17 @@ it.each([
     expect(shown()).toEqual(days);
   },
 );
+it("keeps a reply target while an optimistic upload awaits admission", () => {
+  setup();
+  fireEvent.click(screen.getByRole("button", { name: "Reply to parent" }));
+  fireEvent.click(screen.getByRole("button", { name: "Send fixture upload" }));
+  act(() => heldSend?.("new", "optimistic"));
+  expect(screen.getByLabelText("Composer")).toHaveAttribute(
+    "data-parent",
+    "parent",
+  );
+});
+
 it("targets a child, cancels on repeated Reply, resets after send and reveals the own branch", () => {
   const h = setup();
   fireEvent.click(screen.getByRole("button", { name: "Reply to parent" }));

@@ -3398,7 +3398,7 @@ function ThreadMessages({
             onOpenLink={onOpenLink}
             canOpenLink={canOpenLink}
             onDraftSaved={onDraftSaved}
-            onSend={(id) => {
+            onSend={(id, phase) => {
               onSend?.(id);
               intent.current++;
               restSheet();
@@ -3416,8 +3416,8 @@ function ThreadMessages({
                       ...tree.ancestors(selectedParent.id),
                     ]),
                 );
-              // A background send may publish after the user picked a new target.
-              if (targetKey)
+              // The background composer retires its target after admission.
+              if (targetKey && phase !== "optimistic")
                 retireReplyTarget(session, scope, targetKey, replyParent);
               setSent(id);
             }}

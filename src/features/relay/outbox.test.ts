@@ -393,6 +393,61 @@ it("never publishes when durable storage fails and reports that failure on the s
   expect(h.publish).not.toHaveBeenCalled();
   expect(h.sign).not.toHaveBeenCalled();
 });
+it("keeps a refused reaction out of other saves until an explicit retry", async () => {
+  const storage = memoryStorage();
+  const save = storage.save;
+  let full = true;
+  storage.save = (rows) => {
+    if (full && rows.some((row) => row.event.kind === 7))
+      throw new Error("outbox full");
+    return save(rows);
+  };
+  const h = setup(storage);
+  const id = h.outbox.send({ kind: 7, content: "+", tags: [["h", "c"]] });
+  await flush();
+  expect(h.outbox.snapshot()[0]).toMatchObject({
+    delivery: "failed",
+    error: "outbox full",
+  });
+  expect(h.sign).not.toHaveBeenCalled();
+  const message = h.send();
+  await h.outbox.admitDraft?.(message);
+  expect((await storage.load()).map((row) => row.event.id)).toEqual([message]);
+  full = false;
+  h.outbox.retry(id);
+  await flush();
+  expect((await storage.load()).some((row) => row.event.id === id)).toBe(true);
+  expect(h.sign).toHaveBeenCalledTimes(2);
+});
+
+it("releases refused queued attempts immediately even when all slots are busy", async () => {
+  vi.useFakeTimers();
+  const storage = memoryStorage();
+  const h = setup(storage, 100);
+  for (let i = 0; i < 3; i++) h.send(String(i));
+  await vi.advanceTimersByTimeAsync(1);
+  expect(h.sign).toHaveBeenCalledTimes(3);
+  const timers = vi.getTimerCount();
+  storage.save = () => {
+    throw new Error("outbox full");
+  };
+  const raw = h.outbox.send({ kind: 7, content: "+", tags: [["h", "c"]] });
+  const draft = h.send("draft");
+  await expect(h.outbox.admitDraft?.(draft)).rejects.toThrow("outbox full");
+  await vi.advanceTimersByTimeAsync(1);
+  expect(vi.getTimerCount()).toBe(timers);
+  expect(h.outbox.snapshot().some((row) => row.event.id === draft)).toBe(false);
+  const reaction = () =>
+    h.outbox.snapshot().find((row) => row.event.id === raw);
+  expect(reaction()).toMatchObject({
+    delivery: "failed",
+    error: "outbox full",
+  });
+  await vi.advanceTimersByTimeAsync(101);
+  expect(reaction()?.error).toBe("outbox full");
+  expect(h.sign).toHaveBeenCalledTimes(3);
+});
+
 it("two identical sends in the same second are separate events", () => {
   const h = setup();
   const one = h.send(),

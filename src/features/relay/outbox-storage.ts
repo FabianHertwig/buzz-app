@@ -248,6 +248,12 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
             put();
           } else {
             lookup(id, (primary, extra) => {
+              // Preserve an existing overflow slot across downgrade retries.
+              // New operations and recovery receipts always use primary.
+              if (extra && !primary && !operation.recovery) {
+                events.put({ scope: spill, id, operation });
+                return;
+              }
               if (
                 primary ||
                 extra ||
@@ -262,7 +268,7 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
         for (const id of legacyIds) if (!next.has(id)) remove(id);
         // All lookups above have queued their writes by this callback.
         // Count after those writes, before commit, so two windows cannot
-        // spend the same slot. This build only writes the primary scope.
+        // spend the same slot. Only primary grows.
         partitions.put(true, scope).onsuccess = () => {
           if (!growing) return;
           const index = events.index("scope");

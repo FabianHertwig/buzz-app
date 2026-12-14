@@ -642,7 +642,7 @@ test("stale windows can discard after the primary scope refuses multiple sends",
   await peer.evaluate(() => window.dispose());
 });
 
-test("reads future overflow and removes it during purge or after a legacy purge", async ({
+test("updates future overflow at capacity and removes it on purge or after a legacy purge", async ({
   page,
   context,
   sourceOrigin,
@@ -683,17 +683,38 @@ test("reads future overflow and removes it during purge or after a legacy purge"
         count.onsuccess = () => resolve(count.result);
       });
     try {
+      const primary = Array.from({ length: 256 }, (_, i) => ({
+        event: { id: String(i), kind: 9 },
+        delivery: "failed",
+      }));
+      await storage.save(primary);
       await seed(true);
       const restored = await storage.load();
+      const retry = restored.map((row) =>
+        row.event.id === "old" ? { ...row, delivery: "sending" } : row,
+      );
+      await storage.save(retry);
+      await storage.save(retry.filter((row) => row.event.id !== "0"));
+      const saved = await storage.load();
+      const updated = saved.find((row) => row.event.id === "old");
+      const overflow = await remaining();
       await purgeOutboxStorage(scope);
       const purged = await remaining();
       await seed(false);
       const ignored = await storage.load();
-      return [restored.length, purged, ignored.length, await remaining()];
+      return [
+        restored.length,
+        saved.length,
+        updated?.delivery,
+        overflow,
+        purged,
+        ignored.length,
+        await remaining(),
+      ];
     } finally {
       db.close();
       storage.close();
     }
   });
-  expect(counts).toEqual([1, 0, 0, 0]);
+  expect(counts).toEqual([257, 256, "sending", 1, 0, 0, 0]);
 });

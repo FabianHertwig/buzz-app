@@ -717,10 +717,12 @@ export function createOutbox(
     },
   );
 
-  function expire(id: string) {
+  function failAttempt(
+    id: string,
+    error = new Error("Delivery timed out; check or retry this message"),
+  ) {
     const attempt = attempts.get(id);
     if (!attempt) return;
-    const error = new Error("Delivery timed out; check or retry this message");
     if (attempt.controller) attempt.controller.abort(error);
     else {
       clearTimeout(attempt.timer);
@@ -752,7 +754,7 @@ export function createOutbox(
     attempts.set(id, {
       expiresAt: Date.now() + timeoutMs,
       previousDelivery,
-      timer: setTimeout(() => expire(id), timeoutMs),
+      timer: setTimeout(() => failAttempt(id), timeoutMs),
       ...(intent ? { intent } : {}),
     });
     void deliver(id);
@@ -762,7 +764,7 @@ export function createOutbox(
     if (closed || !attempt || attempt.controller || inflight() >= 3) return;
     if (!find(id)) return;
     if (Date.now() >= attempt.expiresAt) {
-      expire(id);
+      failAttempt(id);
       return;
     }
     const controller = new AbortController();
@@ -824,7 +826,7 @@ export function createOutbox(
         clearTimeout(attempt.timer);
         await Promise.race([hold, aborted]);
         attempt.expiresAt = Date.now() + timeoutMs;
-        attempt.timer = setTimeout(() => expire(id), timeoutMs);
+        attempt.timer = setTimeout(() => failAttempt(id), timeoutMs);
       }
       if (attempt.held) {
         while (inflight() >= 3) await Promise.race([nextSlot(), aborted]);
@@ -1143,8 +1145,15 @@ export function createOutbox(
         retired,
       );
     });
-    void intent.catch(() => {
+    void intent.catch((error) => {
       if (deferred) deliveryWork.delete(event.id);
+      // A queued send has no running deliver() to observe the refusal.
+      const attempt = attempts.get(event.id);
+      if (attempt?.intent === intent && !attempt.controller)
+        failAttempt(
+          event.id,
+          error instanceof Error ? error : new Error(String(error)),
+        );
     });
     // Committed into the snapshot, or failed and released.
     const release = () => {
@@ -1429,14 +1438,8 @@ export function createOutbox(
         await attempts.get(id)?.intent;
       } catch (error) {
         if (unsaved.has(id)) {
-          // A queued attempt has no running deliver() to release its timer.
-          const attempt = attempts.get(id);
-          if (attempt && !attempt.controller) {
-            clearTimeout(attempt.timer);
-            attempts.delete(id);
-            admissionGates.delete(id);
-            sendHolds.delete(id);
-          }
+          admissionGates.delete(id);
+          sendHolds.delete(id);
           drop(id, false);
         }
         throw error;

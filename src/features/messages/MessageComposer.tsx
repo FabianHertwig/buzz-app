@@ -436,7 +436,7 @@ export type MessageComposerProps = {
   inviteAgents?: boolean | undefined;
   /** Narrows a submission's agents to those its owner accepts. */
   agentFilter?: ((pubkey: string) => boolean) | undefined;
-  onSend?: (id: string) => void;
+  onSend?: (id: string, phase?: "optimistic") => void;
   /** A plain slash command with no recipients or attachments may be consumed by
    * its conversation owner. Return false to send it as an ordinary message. */
   onCommand?:
@@ -4574,12 +4574,13 @@ function Composer({
             // Report a synchronous publication before the new row can render.
             const result = publish(uploaded);
             const sent = typeof result === "string" ? result : await result;
-            if (sent) {
-              pending.sent = sent;
-              answered(sent);
-            }
-            if (sent && live.current) onSend?.(sent);
-            if (sent) await host?.outbox?.admitDraft?.(sent);
+            if (!sent) return;
+            // The reader needs the optimistic id synchronously. Retiring the
+            // reply target and announcing success require a durable send.
+            if (live.current) onSend?.(sent, "optimistic");
+            await host?.outbox?.admitDraft?.(sent);
+            pending.sent = sent;
+            answered(sent);
           },
           (files, preparationError) => {
             // Only the original saved draft or the untouched follow-up can be
