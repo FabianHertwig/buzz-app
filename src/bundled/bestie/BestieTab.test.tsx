@@ -3,7 +3,7 @@ import "@testing-library/jest-dom/vitest";
 import { useSyncExternalStore } from "react";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, AgentChange, Agents } from "../../features/agents/service";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
@@ -331,6 +331,103 @@ it("offers a remote agent in Change, and says what it can't do before switching"
     within(confirmation).getByRole("button", { name: "Switch to Cara" }),
   );
   expect(mainAgent.write).toHaveBeenCalledWith(cara.pubkey);
+});
+
+describe("ends a pending adoption only once a Bestie save succeeds", () => {
+  const adopting = (listed: Agent[]) => {
+    const opened = vi.fn();
+    const { agents } = host([], listed);
+    const types = () => [
+      { key: "test/echo", adopt: () => ({}), remote: { opened } },
+    ];
+    return { agents: { ...agents, types } as unknown as typeof agents, opened };
+  };
+  type Outcome = "saved" | "cancelled" | "failed";
+  const outcomes: Outcome[] = ["saved", "cancelled", "failed"];
+
+  it.each(outcomes)("from Change: %s", async (outcome) => {
+    const user = userEvent.setup();
+    const { relay, mainAgent } = community(ada.pubkey);
+    if (outcome === "failed")
+      mainAgent.write.mockRejectedValueOnce(new Error("offline"));
+    const { agents, opened } = adopting([ada, bea]);
+    const tab = bestieTab(relay, agents, navigation, settingsCards);
+    const stop = tab.subscribe?.(() => {});
+    await vi.waitFor(() => expect(tab.when?.(ada)).toBe(true));
+    const Tab = tab.component;
+    render(<Tab agent={ada} />);
+    await user.click(screen.getByRole("button", { name: "Change" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Bea" }));
+    const confirmation = await screen.findByRole("alertdialog", {
+      name: "Make Bea your bestie?",
+    });
+    await user.click(
+      within(confirmation).getByRole("button", {
+        name: outcome === "cancelled" ? "Keep Ada" : "Switch to Bea",
+      }),
+    );
+    if (outcome === "saved")
+      await vi.waitFor(() =>
+        expect(opened).toHaveBeenCalledExactlyOnceWith({
+          pubkey: bea.pubkey,
+          community: bea.relay,
+        }),
+      );
+    else {
+      if (outcome === "failed")
+        expect(await within(confirmation).findByRole("alert")).toBeVisible();
+      expect(opened).not.toHaveBeenCalled();
+    }
+    stop?.();
+  });
+
+  it.each(outcomes)(
+    "from a Former Bestie's Make my Bestie again: %s",
+    async (outcome) => {
+      const user = userEvent.setup();
+      const { relay, mainAgent } = community(null);
+      if (outcome === "failed")
+        mainAgent.write.mockRejectedValueOnce(new Error("offline"));
+      const remote = {
+        ...ada,
+        place: "elsewhere",
+        config: { instructions: withFeature("Be brief.", memory, true) },
+      } as Agent;
+      const { agents, opened } = adopting([bea, remote]);
+      const Tab = formerBestieTab(
+        relay,
+        agents,
+        navigation,
+        settingsCards,
+      ).component;
+      await act(async () => {
+        render(<Tab agent={remote} />);
+      });
+      await user.click(
+        screen.getByRole("button", { name: "Make my Bestie again" }),
+      );
+      const ask = await screen.findByRole("alertdialog", {
+        name: "Use Ada as your bestie?",
+      });
+      await user.click(
+        within(ask).getByRole("button", {
+          name: outcome === "cancelled" ? "Cancel" : "Use as bestie",
+        }),
+      );
+      if (outcome === "saved")
+        await vi.waitFor(() =>
+          expect(opened).toHaveBeenCalledExactlyOnceWith({
+            pubkey: remote.pubkey,
+            community: remote.relay,
+          }),
+        );
+      else {
+        if (outcome === "failed")
+          expect(await within(ask).findByRole("alert")).toBeVisible();
+        expect(opened).not.toHaveBeenCalled();
+      }
+    },
+  );
 });
 
 it("says nothing of remote agents when switching to one on this device", async () => {

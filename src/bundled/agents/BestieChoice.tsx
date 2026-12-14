@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import type { AgentChoicesSnapshot } from "../../features/agents/choices";
-import type { AgentPlace } from "../../features/agents/service";
+import type { AgentPlace, Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
 import {
   agentChangingBestie,
@@ -25,6 +25,20 @@ export function onBestieMade(listener: (pubkey: string) => void) {
   return () => void made.delete(listener);
 }
 
+/** An agent waiting to be adopted is adopted once it is made Bestie, as when
+ * its panel opens. */
+function adopted(
+  agents: Pick<Agents, "find" | "types"> | undefined,
+  pubkey: string,
+) {
+  const agent = agents?.find(pubkey);
+  if (!agent?.relay) return;
+  agents
+    ?.types()
+    .find((type) => type.key === agent.type)
+    ?.remote?.opened?.({ pubkey, community: agent.relay });
+}
+
 /** What a remote agent as Bestie can't do, said before it is chosen. */
 export const REMOTE_BESTIE_WARNING =
   "Some bestie features aren’t available with remote agents.";
@@ -35,16 +49,18 @@ export const remoteAgent = (place: AgentPlace | undefined) =>
 
 /** Making an agent Bestie, wherever it is offered: `make` asks before
  * replacing an explicitly saved Bestie, and before choosing a remote agent
- * (`placeOf` says where each runs), in the dialog `view` renders. `remove`
+ * (`agents` says where each runs), in the dialog `view` renders. A save
+ * also ends a pending adoption of the agent, as opening it does. `remove`
  * asks before saving no Bestie, from any device, as it edits only the
  * account; it is absent without an account to save none to, as this device
  * would then pick another agent at once. */
 export function useBestieChoice(
   session: RelaySession,
   scope: string,
-  placeOf?: (pubkey: string) => AgentPlace | undefined,
+  agents?: Pick<Agents, "find" | "types">,
   onMade?: (pubkey: string) => void,
 ) {
+  const placeOf = (pubkey: string) => agents?.find(pubkey)?.place;
   // Bestie names only the explicit account-saved choice.
   const saved = useSavedAgent(session, scope);
   const choices = useAgentChoices(session, true, true);
@@ -109,6 +125,7 @@ export function useBestieChoice(
     setSavingBestie(pubkey);
     chooseDefaultAgent(session, scope, pubkey)
       .then(() => {
+        adopted(agents, pubkey);
         for (const listener of made) listener(pubkey);
         if (choice !== latest.current) return;
         if (!gone.current) onMade?.(pubkey);
@@ -132,7 +149,7 @@ export function useBestieChoice(
     setError("");
     const previous = choices.identities.find((agent) => agent.pubkey === saved);
     if (previous) setReplacement({ current: previous, replacing });
-    else if (remoteAgent(placeOf?.(pubkey))) setRemote(replacing);
+    else if (remoteAgent(placeOf(pubkey))) setRemote(replacing);
     else save(pubkey);
   };
   const view = (
@@ -140,7 +157,7 @@ export function useBestieChoice(
       {replacement && (
         <BestieReplacement
           {...replacement}
-          remote={remoteAgent(placeOf?.(replacement.replacing.pubkey))}
+          remote={remoteAgent(placeOf(replacement.replacing.pubkey))}
           pending={savingBestie !== undefined}
           error={error}
           onClose={() => {
@@ -179,7 +196,7 @@ export function useBestieChoice(
           name={removing.name}
           // Its Former Bestie tab shows only where its instructions can be
           // edited.
-          remote={placeOf?.(removing.pubkey) === "elsewhere"}
+          remote={placeOf(removing.pubkey) === "elsewhere"}
           remove={() =>
             agentChangingBestie(session)
               ? Promise.reject(new Error(AGENT_CHANGING))
