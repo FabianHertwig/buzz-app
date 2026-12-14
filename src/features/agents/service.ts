@@ -1,3 +1,4 @@
+import { chatReplies } from "../chat/replies";
 import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
@@ -1774,23 +1775,11 @@ export class AgentsService extends Service implements Agents {
       soloChat: (agent, channel, signal) =>
         soloChat(() => this.relay(agent.key), agent.owner, channel, signal),
       flatChannel: (agent, channel) => {
-        // Only a community that knows the channel's kind now: one
-        // reconnecting, or still listing its channels, leaves the turn's
-        // place to the harness, which waits for it.
-        const snapshot = this.relay(agent.key)?.snapshot();
-        if (
-          snapshot?.status !== "ready" ||
-          snapshot.cached ||
-          snapshot.viewer !== agent.owner
-        )
-          return undefined;
-        const { channels } = snapshot.session;
-        const kind = (
-          channels.get?.(channel) ??
-          channels.list().channels.find(({ id }) => id === channel)
-        )?.channelType;
+        const kind = this.knownChannel(agent, channel)?.channelType;
         return kind ? kind === "solo" : undefined;
       },
+      repliesHere: (agent, channel) =>
+        chatReplies(this.knownChannel(agent, channel)) === "here",
       remembered: (key, slug, body) => this.coreMemory.wrote(key, slug, body),
       woke: (key, object, events) => {
         const at = Math.floor(Date.now() / 1000);
@@ -8724,6 +8713,23 @@ export class AgentsService extends Service implements Agents {
     for (const listener of this.listeners) listener();
   }
   /** The event's channel as the agent's community knows it, if at all. */
+  /** The channel as its community knows it now, for the turn's place. One
+   * reconnecting, or still listing its channels, knows none: the harness
+   * then waits and decides by the same rule. */
+  private knownChannel(agent: Agent, channel: string) {
+    const snapshot = this.relay(agent.key)?.snapshot();
+    if (
+      snapshot?.status !== "ready" ||
+      snapshot.cached ||
+      snapshot.viewer !== agent.owner
+    )
+      return undefined;
+    const { channels } = snapshot.session;
+    return (
+      channels.get?.(channel) ??
+      channels.list().channels.find(({ id }) => id === channel)
+    );
+  }
   private channelOf(agent: Agent, event: Pick<RelayEvent, "tags">) {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     const channels = this.bindingOf(agent)?.session.channels;

@@ -434,6 +434,9 @@ export type MessageComposerProps = {
   inviteAgents?: boolean | undefined;
   /** Shown above the composer while the draft tags no one. */
   untaggedNotice?: ReactNode;
+  /** A chat's one-time question about where agents reply, stacked with the
+   * other notices above the composer. Never holds back a send. */
+  repliesNotice?: ReactNode;
   /** The toolbar pill alone says which agents answer, as in a Solo chat
    * alone with agents, but it holds agents only and may be empty: people are
    * tagged in the text, notified and never in the pill. */
@@ -766,6 +769,7 @@ function Composer({
   chatPresentation = false,
   inviteAgents = false,
   untaggedNotice,
+  repliesNotice,
   agentRoute: requestedAgentRoute = false,
   trailingTool,
   workspace,
@@ -5077,6 +5081,9 @@ function Composer({
           announcementHost,
         )}
       <ComposerDockSlot dockRef={composerView ? dockRef : undefined}>
+        {active && repliesNotice && !editing.target && !threadRootId
+          ? repliesNotice
+          : null}
         {active && !editing.target && !submission ? outside.strip : null}
         {active &&
         untaggedNotice &&

@@ -35,6 +35,7 @@ import { useListedChannel } from "../relay/listed-channel";
 import type { ConversationKind } from "./contracts";
 import { ownSolo } from "../solo/labels";
 import { useSoloHasPeople } from "../solo/people";
+import { RepliesNote, useRepliesNote } from "../chat/replies-note";
 import {
   ConversationHost,
   type ConversationHostServices,
@@ -388,6 +389,8 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
     shared.channelId,
     shared.soloConversation,
   );
+  const chat = shared.chatPresentation && !shared.soloConversation;
+  const replies = useRepliesNote(shared.session, shared.channelId, chat);
   return (
     <MessageComposer
       evidenceOwner={hostComposerProvenance}
@@ -401,7 +404,8 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
         : {})}
       chatPresentation={shared.chatPresentation}
       // A new chat's pill says which agents answer; people are tagged inline.
-      agentRoute={shared.chatPresentation && !shared.soloConversation}
+      agentRoute={chat}
+      {...(replies.ask ? { repliesNotice: <RepliesNote {...replies} /> } : {})}
       requireMention={shared.soloConversation}
       {...props}
     />

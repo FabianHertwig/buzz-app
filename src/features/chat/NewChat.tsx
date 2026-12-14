@@ -8,6 +8,11 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import {
+  REPLIES_HERE_LABEL,
+  REPLIES_THREAD_LABEL,
+  startingReplies,
+} from "./replies";
 import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
 import { readView, writeView } from "../../shared/view-state";
@@ -200,6 +205,19 @@ function NewChatEditor({
     // Everyone tagged joins: people and agents alike.
     const tagged = addressed ?? mentionDraft(draft).recipients;
     const members = [...new Set(tagged.map((item) => item.pubkey))];
+    // Agents answer in threads when people are in it from the start.
+    const known = knownAgentPubkeys(
+      session.profiles.snapshot(),
+      session.agentChoices.snapshot(),
+    );
+    const replies = startingReplies(
+      tagged.filter(
+        (item) =>
+          item.pubkey !== session.viewer &&
+          !item.agent &&
+          !known.has(item.pubkey),
+      ).length,
+    );
     // The next new chat starts with the agent this one did.
     const startedWith = tagged.find(
       (item) => item.agent || item.pubkey === defaultAgent?.pubkey,
@@ -232,7 +250,13 @@ function NewChatEditor({
         undefined,
         false,
         undefined,
-        { solo: false, labels: [CHAT_LABEL] },
+        {
+          solo: false,
+          labels: [
+            CHAT_LABEL,
+            replies === "thread" ? REPLIES_THREAD_LABEL : REPLIES_HERE_LABEL,
+          ],
+        },
       );
       if (startedWith) {
         const at = Date.now();

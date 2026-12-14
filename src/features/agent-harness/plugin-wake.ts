@@ -53,13 +53,15 @@ type Addressed = Extract<Trigger, { type: "mention" }> | ConversationWake;
 /** The one rule for where a turn lives. The host applies it once and sends
  * the answer as `Delivery.place`; `turnOf` applies it for a host that sent
  * none. `flat`: the channel's own turns are at its top level (a Solo chat).
- * A mention goes where a plugin placed it, else its thread, or a thread on
+ * A mention goes where a plugin placed it, else its thread, or, outside a
+ * thread, the top level of a chat whose agents reply `here`, else a thread on
  * it; a wake where it says. Undefined: a wake with nowhere to go. */
 export function placeOf(
   trigger: Addressed,
   channel: string,
   flat: boolean,
   placement?: MentionPlacement,
+  repliesHere = false,
 ): TurnPlace | undefined {
   if (flat) return { channel, topLevel: true };
   if (trigger.type === "mention") {
@@ -68,7 +70,11 @@ export function placeOf(
         ? { channel, topLevel: true }
         : { channel, root: placement.root };
     const { event } = trigger;
-    return { channel, root: threadReference(event)?.rootId ?? event.id };
+    const thread = threadReference(event)?.rootId;
+    if (thread) return { channel, root: thread };
+    // Only after a flat chat and a plugin's placement: a chat's own setting.
+    if (repliesHere) return { channel, topLevel: true };
+    return { channel, root: event.id };
   }
   if (trigger.topLevel === true) return { channel, topLevel: true };
   if (trigger.root) return { channel, root: trigger.root };

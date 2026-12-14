@@ -5,6 +5,7 @@
 // desktop app and a standalone host run agents with the same code.
 
 import { interestPaused } from "./attention";
+import { chatReplies } from "../chat/replies";
 import {
   hasInvocationIntent,
   type AgentSessionAssociation,
@@ -822,6 +823,9 @@ export type RunnerHost = RunnerHandleHost & {
   /** Whether the channel's turns are at its top level (a Solo chat), when
    * its community knows the channel's kind now; undefined when it doesn't. */
   flatChannel?(agent: Agent, channel: string): boolean | undefined;
+  /** Whether agents answer a top-level mention in this chat at its top
+   * level (`buzz.replies.here`), when its community knows the chat now. */
+  repliesHere?(agent: Agent, channel: string): boolean;
   woke?(
     key: AgentKey,
     object: AttentionObject,
@@ -1259,7 +1263,13 @@ export class AgentRunners {
     const flat = this.host.flatChannel?.(agent, channel);
     return flat === undefined
       ? undefined
-      : placeOf(trigger, channel, flat, placement);
+      : placeOf(
+          trigger,
+          channel,
+          flat,
+          placement,
+          this.host.repliesHere?.(agent, channel) ?? false,
+        );
   }
   wakeIn(key: AgentKey, trigger: PluginTrigger) {
     const runner = this.runners.get(key);
@@ -3975,6 +3985,7 @@ export class AgentRunners {
             channelId,
             channel?.channelType === "solo",
             job.placed?.placement,
+            chatReplies(channel) === "here",
           )
         : undefined;
     const threadRootId =
