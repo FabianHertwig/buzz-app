@@ -1,4 +1,4 @@
-import { readForward } from "./forwarded-message";
+import { forwardQuote, readForward } from "./forwarded-message";
 import { workflowOwner } from "./workflow-attribution";
 import type { CustomEmoji } from "./emoji";
 import { validatedBlurhash } from "./blurhash";
@@ -69,6 +69,48 @@ function attachmentName(url: string): string | undefined {
       ? safeAttachmentName(segment)
       : undefined;
   }
+}
+
+/** Each part owns its Markdown definitions and attachment labels. */
+export function projectForward(
+  { note, snapshot }: NonNullable<ChannelMessage["forward"]>,
+  urls: ReadonlySet<string>,
+) {
+  const copied = new Set(snapshot.attachmentUrls ?? urls);
+  const noteUrls = new Set([...urls].filter((url) => !copied.has(url)));
+  const snapshotUrls = new Set([...urls].filter((url) => copied.has(url)));
+  return {
+    note: projectMarkdownAttachments(note, noteUrls),
+    snapshot: projectMarkdownAttachments(snapshot.content, snapshotUrls),
+    snapshotUrls,
+  };
+}
+function projectForwardBody(
+  forward: NonNullable<ChannelMessage["forward"]>,
+  urls: ReadonlySet<string>,
+) {
+  const { note, snapshot } = projectForward(forward, urls);
+  const quote = forwardQuote({
+    ...forward.snapshot,
+    content: snapshot.content,
+  });
+  const content = [note.content, quote].filter(Boolean).join("\n\n");
+  // Map seams back into the fallback body. forwardQuote prefixes every quoted
+  // line with "> ", so each newline at or after a seam moves it 2 fewer.
+  let offset = content.length - snapshot.content.length;
+  let end = snapshot.content.length;
+  const copiedSeams = [...snapshot.seams].reverse().map((seam) => {
+    while (end > seam) {
+      if (snapshot.content[--end] === "\n") offset -= 2;
+    }
+    return offset + seam;
+  });
+  return {
+    content,
+    seams: freezeArray([...note.seams, ...copiedSeams.reverse()]),
+    urls: [...note.urls, ...snapshot.urls],
+    names: [...note.names, ...snapshot.names],
+  };
 }
 
 export function imetaAttachmentUrls(event: {
@@ -498,11 +540,14 @@ export function foldMessages(
       edits.find((edit) => edit.tags.some(([name]) => name === "imeta")) ??
       event;
     const imetaUrls = imetaAttachmentUrls(attachmentEvent);
+    const forward = readForward({ ...event, content });
     // Every CommonMark image begins with `![`, and every attachment title link
     // needs an imeta URL match; avoid parsing ordinary messages.
     const projected =
       event.kind !== 40008 && (content.includes("![") || imetaUrls.size)
-        ? projectMarkdownAttachments(content, imetaUrls)
+        ? forward
+          ? projectForwardBody(forward, imetaUrls)
+          : projectMarkdownAttachments(content, imetaUrls)
         : {
             content,
             seams: freezeArray([] as number[]),
@@ -535,7 +580,6 @@ export function foldMessages(
         ? reply.pubkey
         : author;
     });
-    const forward = readForward({ ...event, content });
     const audience = messageAudience(event);
     const relayed = relayedFromClaim(event);
     const thread = threadReference(event);

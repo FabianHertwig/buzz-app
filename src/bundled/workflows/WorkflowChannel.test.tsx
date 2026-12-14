@@ -571,17 +571,16 @@ it.each([
       // "Workflow settings" is only an accessible name, so the steps describe
       // the switch by what the author can see from here.
       expect(lostIt).toHaveTextContent(
-        /^Lost it\? Close these settings, turn off Enabled in configuration, change the trigger and save\. /,
+        /^Lost it\? Close these settings, turn off the Enabled switch, change the trigger and save\. /,
       );
       // Issuing a new secret never needs the workflow on, so the steps keep a
       // deliberately disabled workflow off and leave enabling to the author.
       expect(lostIt).toHaveTextContent(
         /save again to get a new secret\. Leave the workflow off for both saves\. Turn it on later only if you want it to run\.$/,
       );
-      expect(lostIt).not.toHaveTextContent(/turn Enabled in configuration on/);
       expect(
         within(aside).queryByRole("switch", {
-          name: "Enabled in configuration",
+          name: "Enabled",
         }),
       ).toBeNull();
     }
@@ -607,9 +606,7 @@ it.each([
       await user.click(
         within(aside).getByRole("button", { name: "Close inspector" }),
       );
-      expect(
-        screen.getByRole("switch", { name: "Enabled in configuration" }),
-      ).toBeEnabled();
+      expect(screen.getByRole("switch", { name: "Enabled" })).toBeEnabled();
     }
   },
 );
@@ -811,17 +808,16 @@ steps:
   // doesn't show.
   const lostIt = screen.getByText(/^Lost it\?/);
   expect(lostIt).toHaveTextContent(
-    /^Lost it\? Turn off Enabled in configuration above, change the trigger and save\. /,
+    /^Lost it\? Turn off the Enabled switch above, change the trigger and save\. /,
   );
   expect(lostIt).toHaveTextContent(
     /Leave the workflow off for both saves\. Turn it on later only if you want it to run\.$/,
   );
-  expect(lostIt).not.toHaveTextContent(/turn Enabled in configuration on/);
   expect(
     screen.queryByText(/Close these settings|Workflow settings/),
   ).toBeNull();
   const toggle = screen.getByRole("switch", {
-    name: "Enabled in configuration",
+    name: "Enabled",
   });
   expect(
     toggle.compareDocumentPosition(address) & Node.DOCUMENT_POSITION_FOLLOWING,

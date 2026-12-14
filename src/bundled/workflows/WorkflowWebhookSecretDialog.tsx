@@ -140,8 +140,8 @@ export function WorkflowWebhookAddress({
           </p>
           <p className="text-body-sm text-subtle">
             {surface === "yaml"
-              ? "Lost it? Turn off Enabled in configuration above, change the trigger and save."
-              : "Lost it? Close these settings, turn off Enabled in configuration, change the trigger and save."}{" "}
+              ? "Lost it? Turn off the Enabled switch above, change the trigger and save."
+              : "Lost it? Close these settings, turn off the Enabled switch, change the trigger and save."}{" "}
             The old secret stops working. Then change the trigger back to
             Webhook and save again to get a new secret. Leave the workflow off
             for both saves. Turn it on later only if you want it to run.
