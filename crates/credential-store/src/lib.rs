@@ -228,13 +228,65 @@ pub fn update_secret<E: From<Error>>(
     account: &str,
     change: impl FnOnce(Option<&[u8]>, Write<'_>) -> std::result::Result<(), E>,
 ) -> std::result::Result<(), E> {
-    update_entry(
-        &entry(service, account)?,
-        &lock_root()?,
-        service,
-        account,
-        change,
-    )
+    #[cfg(target_os = "windows")]
+    let entry = &LocalEntry(entry(service, account)?, service, account);
+    #[cfg(target_os = "linux")]
+    let entry = &entry(service, account)?;
+    update_entry(entry, &lock_root()?, service, account, change)
+}
+
+/// An item whose raw bytes are written to stay on this computer. keyring
+/// writes one that roams with a domain account's profile.
+#[cfg(all(not(test), target_os = "windows"))]
+struct LocalEntry<'a>(keyring::Entry, &'a str, &'a str);
+
+#[cfg(all(not(test), target_os = "windows"))]
+impl Backend for LocalEntry<'_> {
+    fn read(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.0.read()
+    }
+    fn write(&self, value: &str) -> Result<()> {
+        self.0.write(value)
+    }
+    fn read_secret(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.0.read_secret()
+    }
+    fn write_secret(&self, value: &[u8]) -> Result<()> {
+        use windows_sys::Win32::Security::Credentials::{
+            CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+        };
+        let Self(_, service, account) = self;
+        let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        // keyring names an item `<account>.<service>` and finds it by that.
+        let mut target = wide(&format!("{account}.{service}"));
+        let mut user = wide(account);
+        let mut blob = Zeroizing::new(value.to_vec());
+        let credential = CREDENTIALW {
+            Type: CRED_TYPE_GENERIC,
+            TargetName: target.as_mut_ptr(),
+            CredentialBlobSize: u32::try_from(blob.len()).map_err(|_| Error::Unavailable)?,
+            CredentialBlob: blob.as_mut_ptr(),
+            Persist: CRED_PERSIST_LOCAL_MACHINE,
+            UserName: user.as_mut_ptr(),
+            ..Default::default()
+        };
+        // SAFETY: the strings are NUL-terminated and, like the blob, outlive
+        // the call, which copies them; the other fields are zero.
+        if unsafe { CredWriteW(&credential, 0) } != 0 {
+            return Ok(());
+        }
+        const ERROR_NO_SUCH_LOGON_SESSION: u32 = 1312;
+        // SAFETY: GetLastError takes nothing and cannot fail.
+        Err(
+            match unsafe { windows_sys::Win32::Foundation::GetLastError() } {
+                ERROR_NO_SUCH_LOGON_SESSION => Error::Denied,
+                _ => Error::Unavailable,
+            },
+        )
+    }
+    fn delete(&self) -> Result<()> {
+        self.0.delete()
+    }
 }
 
 #[cfg(any(target_os = "windows", target_os = "linux", test))]

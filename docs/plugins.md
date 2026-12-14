@@ -90,8 +90,9 @@ home, app data location and signed-in identity, holding every value that
 identity saved there. Copies of Buzz using the same plugin home and data
 folder share them; any other copy never sees or removes them. Plugin profiles
 in one home keep their values apart in the same item. Items name plugins and
-slots only by hashes. On Windows an item holds at most 2,560 bytes, so a save
-that would exceed it is refused until you clear another credential.
+slots only by hashes. On Windows an item stays on that computer rather than
+roaming with a domain account, and holds at most 2,560 bytes, so a save that
+would exceed it is refused until you clear another credential.
 
 - Changing a slot's request policy, disabling, uninstalling or recovering a
   plugin forgets its saved values before the change applies, by changing
