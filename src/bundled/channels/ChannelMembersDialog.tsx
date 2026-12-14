@@ -121,6 +121,7 @@ import { useMemberOwners } from "./useMemberOwners";
 import { useSoloShare } from "./useSoloShare";
 import { useReauthorizedRetry } from "../../features/relay/RecoveryNotice";
 import { ChannelGeneralAccess } from "./ChannelGeneralAccess";
+import { plainChat } from "../../features/chat/labels";
 import { avatarMedia } from "../../shared/avatar-source";
 import { channelIcon, channelText } from "../../features/channels/channel-icon";
 import { writeClipboardText } from "../../shared/clipboard";
@@ -950,8 +951,10 @@ export function ChannelMembersDialog({
     : dm
       ? canAddToDirectMessage(session, channel)
       : canAddMembers(session, channel);
+  // A plain chat from New chat keeps access out of the way for now.
   const generalAccess =
     channel &&
+    !plainChat(channel) &&
     (solo ||
       channel.channelType === "stream" ||
       channel.channelType === "forum") &&
