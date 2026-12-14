@@ -1168,8 +1168,13 @@ export class ActivityStore {
     this.live?.push({ message, at, mention: false });
     this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
-    const unlisted = !this.list.rows.has(`thread:${message.rootId}`);
-    if (message.listsThread && message.rootId && unlisted) this.readUnlisted();
+    if (this.unlistedReply(message)) this.readUnlisted();
+  }
+
+  /** A reply whose thread the list should hold, and doesn't. */
+  private unlistedReply(message: LiveActivityMessage) {
+    if (!message.listsThread || !message.rootId) return false;
+    return !this.list.rows.has(`thread:${message.rootId}`);
   }
 
   /** The relay has started a thread row the list lacks: one `since` read
