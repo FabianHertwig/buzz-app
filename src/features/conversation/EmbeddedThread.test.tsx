@@ -17,7 +17,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { EmbeddedThread } from "./EmbeddedThread";
 import { ConversationChannel } from "./Conversation";
 import type { Context } from "@deepseek-ai/cordis";
-import type { ComponentProps } from "react";
+import { Profiler, type ComponentProps } from "react";
 import { createAgentLibrary } from "../agents/library";
 import type { MessageRowProps } from "../messages/MessageRow";
 import type { PanelProps, RegisteredPanel } from "../panels/service";
@@ -128,7 +128,7 @@ function fixture(
   };
   const viewer = "a".repeat(64);
   const profiles = new Map();
-  const channels = {
+  let channels = {
     channels: [
       { id: "c", name: "Channel", channelType, members: [viewer], creator },
       { id: "d", name: "Other", channelType, members: [viewer] },
@@ -145,6 +145,7 @@ function fixture(
     leaveChannel: vi.fn(),
     setChannelActive: vi.fn(),
   };
+  const listListeners = new Set<() => void>();
   const outbox = {
     subscribe: () => () => {},
     observeSend: () => () => {},
@@ -163,7 +164,12 @@ function fixture(
       dispose() {},
     }),
     channels: {
-      subscribeList: () => () => {},
+      subscribeList: (fn: () => void) => {
+        listListeners.add(fn);
+        return () => {
+          listListeners.delete(fn);
+        };
+      },
       list: () => channels,
       window: () => ({ rows: [] }),
     },
@@ -209,6 +215,17 @@ function fixture(
     outbox,
     listeners,
     panelProps: () => captured,
+    /** Replaces the list and every summary, as each message does. */
+    publishList(change: { id: string; name?: string; creator?: string }) {
+      act(() => {
+        channels = {
+          channels: channels.channels.map((item) =>
+            item.id === change.id ? { ...item, ...change } : { ...item },
+          ),
+        };
+        for (const fn of listListeners) fn();
+      });
+    },
     removePanels() {
       act(() => {
         panels = [];
@@ -323,6 +340,24 @@ it("selecting a channel supplies its readers without remounting the page below",
   expect(input).toHaveValue("kept");
   view.rerender(page());
   expect(screen.getByLabelText("Page state")).toBe(input);
+});
+
+it("channel list traffic re-renders the hosted thread only for its own facts", async () => {
+  const h = fixture();
+  const commits = vi.fn();
+  render(
+    <Profiler id="thread" onRender={commits}>
+      <EmbeddedThread {...h.props} />
+    </Profiler>,
+  );
+  await act(async () => {});
+  commits.mockClear();
+  h.publishList({ id: "d", name: "Renamed" });
+  // The page names the channel, so a listed rename is not shown either.
+  h.publishList({ id: "c", name: "Renamed" });
+  expect(commits).not.toHaveBeenCalled();
+  h.publishList({ id: "c", creator: "c".repeat(64) });
+  expect(commits).toHaveBeenCalled();
 });
 
 it("offers recovery for a failed edit left in the outbox", () => {
