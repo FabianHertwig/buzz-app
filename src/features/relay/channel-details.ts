@@ -19,6 +19,11 @@ import {
 } from "./channel-details-protocol";
 import { channelIdentityUnsupported } from "./channel-labels";
 import { SOLO_NAMED_LABEL, soloLabels } from "../solo/labels";
+import { CHAT_LABEL } from "../chat/labels";
+
+/** A chat whose title starts automatic: a Solo chat or a new chat. */
+const titledChat = (labels: readonly string[] | undefined) =>
+  soloLabels(labels) || !!labels?.includes(CHAT_LABEL);
 
 export type DetailsAttempt = Readonly<{
   draft: ChannelDetailsDraft;
@@ -268,10 +273,10 @@ export function createChannelDetails({
         throw new Error("Check the previous change before saving again.");
       const input = automaticName ? { ...base, name: edit.name } : edit;
       validateDetailsDraft(input);
-      // Renaming a Solo chat records that its title is chosen, not automatic.
+      // Renaming a chat records that its title is chosen, not automatic.
       const chosenName =
-        soloLabels(base.labels) &&
-        soloLabels(input.labels ?? base.labels) &&
+        titledChat(base.labels) &&
+        titledChat(input.labels ?? base.labels) &&
         input.name !== base.name;
       if (chosenName && !labels) throw channelIdentityUnsupported();
       const draft = Object.freeze({

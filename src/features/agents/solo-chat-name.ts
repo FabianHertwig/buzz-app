@@ -8,6 +8,7 @@ import type { DraftRecipient } from "../messages/mention-draft";
 import { ownSolo, SOLO_NAMED_LABEL } from "../solo/labels";
 import { isStartingChatTitle } from "../solo/chat-title";
 import { splitPartition } from "../relay/partition";
+import { plainChat } from "../chat/labels";
 
 /**
  * Names the owner's Solo chat with an agent harness's own title, once. Only a
@@ -32,12 +33,16 @@ export async function nameSoloChat(
   if (snapshot?.status !== "ready" || snapshot.viewer !== owner)
     return skip("owner not connected");
   const { session } = snapshot;
-  const solo = () =>
-    ownSolo(
-      session.channels.list().channels.find((item) => item.id === channel),
-      owner,
+  // A new chat the owner started is named the same way.
+  const solo = () => {
+    const chat = session.channels
+      .list()
+      .channels.find((item) => item.id === channel);
+    return (
+      ownSolo(chat, owner) || (plainChat(chat) && chat?.creator === owner)
     );
-  if (!channel || !solo()) return skip("not the owner's Solo chat");
+  };
+  if (!channel || !solo()) return skip("not the owner's chat");
   const name = [...canonicalDetailsName(title.replace(/\s+/g, " "))]
     .slice(0, 120)
     .join("");

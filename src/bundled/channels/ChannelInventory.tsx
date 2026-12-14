@@ -13,7 +13,8 @@ import { SoloChatName } from "./SoloChatName";
 import { ChannelMembersDialog } from "./ChannelMembersDialog";
 import { ConvertToChannel } from "../../features/solo/ConvertToChannel";
 import { useChatConversions } from "../../features/solo/conversion";
-import { canEditLifetime } from "../../features/solo/Lifetime";
+import { canEditLifetime, canRenameChat } from "../../features/solo/Lifetime";
+import { plainChat } from "../../features/chat/labels";
 import { TeamSidebarSections, TeamSidebarSection } from "./TeamSidebarSource";
 import type { WorkspaceSidebarComposition } from "./sidebar-environment";
 import { revealCreatedChannel } from "../../features/channel-navigation/created-channel";
@@ -128,6 +129,7 @@ import {
   BellIcon,
   BellSlashIcon,
   ChatCircleIcon,
+  PencilSimpleIcon,
   FolderSimpleIcon,
   MinusIcon,
   PlusIcon,
@@ -892,7 +894,8 @@ export function ChannelInventory({
   const renamingSection = sections.find(({ rows }) =>
     rows.some(
       (channel) =>
-        channel.id === renamingChat && channel.channelType === "solo",
+        channel.id === renamingChat &&
+        (channel.channelType === "solo" || plainChat(channel)),
     ),
   )?.key;
   if (renamingChat && !renamingSection) setRenamingChat(undefined);
@@ -1590,6 +1593,16 @@ export function ChannelInventory({
           session={queries}
           channelId={channel.id}
         />,
+      );
+    // A new chat's only chat tool for now is Rename, as in its Solo menu.
+    if (!surface && plainChat(channel) && canRenameChat(queries, channel))
+      actions.push(
+        <MenuItem key="rename-chat" onClick={() => setRenamingChat(channel.id)}>
+          <MenuIcon>
+            <PencilSimpleIcon size={14} />
+          </MenuIcon>
+          Rename
+        </MenuItem>,
       );
     if (!surface && channel.channelType === "solo") {
       actions.push(
@@ -2942,9 +2955,8 @@ export function ChannelInventory({
                                     navigation={navigator}
                                     pendingClick={pendingChatClick}
                                     onRename={
-                                      channel.channelType === "solo" &&
                                       !renamingChat &&
-                                      canEditLifetime(queries, channel)
+                                      canRenameChat(queries, channel)
                                         ? renameChat
                                         : undefined
                                     }

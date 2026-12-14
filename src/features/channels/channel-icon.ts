@@ -4,6 +4,7 @@ import {
   HashIcon,
   LockIcon,
 } from "../../shared/design-system/icons/index";
+import { CHAT_LABEL } from "../chat/labels";
 
 /** What names a channel and chooses how it is shown. */
 export type ChannelLabel = Pick<
@@ -34,17 +35,23 @@ export function channelIcon(
     | {
         readonly private?: true | undefined;
         readonly channelType?: string | undefined;
+        readonly labels?: readonly string[] | undefined;
       }
     | undefined,
 ) {
-  if (channel?.channelType === "solo" || channel?.channelType === "dm")
+  if (
+    channel?.channelType === "solo" ||
+    channel?.channelType === "dm" ||
+    channel?.labels?.includes(CHAT_LABEL)
+  )
     return ChatCircleIcon;
   return channel?.private ? LockIcon : HashIcon;
 }
 
 /** What `channelIcon` shows, in words, for readers who can't see it. */
 export function channelIconLabel(channel: Parameters<typeof channelIcon>[0]) {
-  if (channel?.channelType === "solo") return "Chat";
+  if (channel?.channelType === "solo" || channel?.labels?.includes(CHAT_LABEL))
+    return "Chat";
   if (channel?.channelType === "dm") return "Direct message";
   return channel?.private ? "Private channel" : "Public channel";
 }

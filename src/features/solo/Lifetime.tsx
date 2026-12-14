@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { CHAT_LABEL, plainChat } from "../chat/labels";
 import type { RelaySession } from "../relay/session";
 import type { ChannelSummary } from "../relay/contracts";
 import {
@@ -10,6 +11,21 @@ import { DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS } from "../relay/channel-writes";
 import { soloLabels } from "./labels";
 
 /** Presentation only: the details owner rechecks fresh signed edit authority. */
+/** Whether the sidebar may rename this chat in place: a Solo chat, or a
+ * chat started from New chat. */
+export function canRenameChat(session: RelaySession, channel?: ChannelSummary) {
+  return (
+    canEditLifetime(session, channel) ||
+    !!(
+      session.channelDetails?.available &&
+      plainChat(channel) &&
+      !channel?.cached &&
+      !channel?.readOnly &&
+      !channel?.archived
+    )
+  );
+}
+
 export function canEditLifetime(
   session: RelaySession,
   channel?: ChannelSummary,
@@ -51,7 +67,10 @@ export function useLifetime({
   const pending = useRef(false);
   const confirmedTtl = useRef<number | undefined>(undefined);
   const refreshBeforeSave = useRef(false);
-  const eligible = !!base?.canEdit && soloLabels(base.labels);
+  // A new chat renames here too; its lifetime isn't offered anywhere.
+  const eligible =
+    !!base?.canEdit &&
+    (soloLabels(base.labels) || !!base.labels?.includes(CHAT_LABEL));
   const matchingAttempt = !!base && matchesLifetime(base, attempt?.draft);
   // Persisted automatic-name provenance is deferred. Blank preserves the current title.
   const normalized = canonicalDetailsName(name) || confirmedName.current;
