@@ -416,6 +416,7 @@ test("bundled plugin details show captioned screenshots", async ({
     const details = page.getByRole("dialog", { name: "Plugin details" });
     const media = details.getByRole("region", { name: `${name} media` });
     const slides = gallery[`buzz.${name.toLowerCase()}`];
+    expect(slides).toHaveLength(4);
     for (const [index, { caption }] of slides.entries()) {
       const image = button(media, `Open ${caption} image`);
       await expect(image.getByText(caption, { exact: true })).toBeVisible();
