@@ -1,11 +1,15 @@
-/* Scrolling sideways clips the block axis too, so the inset gives focus rings
-   room and the negative margin keeps the row where the cards sit. The small
-   slot is the box every opted-in card gets, whatever it draws. */
-.previews {
+/* The small slot is the box every opted-in card gets, whatever it draws, in
+   any rail: a message's or the composer's. */
+.rail {
   /* SmallCard's height: a 2.5rem tile, card padding and a 1px edge. Rem, so
      the slot grows with enlarged text instead of clipping it. */
   --rail-small-height: calc(3.5rem + 2px);
   --rail-small-width: min(100%, 24rem);
+  --rail-large-height: 15rem;
+}
+/* Scrolling sideways clips the block axis too, so the inset gives focus rings
+   room and the negative margin keeps the row where the cards sit. */
+.previews {
   align-items: flex-start;
   gap: var(--space-2);
   margin: calc(var(--space-half) - var(--space-1)) calc(-1 * var(--space-1))
@@ -32,6 +36,13 @@
 .previews[data-align="end"] {
   justify-content: safe flex-end;
 }
+/* A large card's height never shrinks. The width is definite, not `min(100%,
+   …)`, so a bubble sized to its content still grows to the slot; the row's
+   max-width narrows it to the column. */
+.slot[data-rail-slot="large"] {
+  width: calc(var(--rail-large-height) * var(--rail-ratio));
+  height: var(--rail-large-height);
+}
 .previews:not([data-drawn]) {
   margin: 0;
   padding: 0;
@@ -41,6 +52,10 @@
 .previews[data-sent][data-drawn] {
   margin-block: calc(var(--space-2) - var(--space-1))
     calc(var(--space-4) - var(--space-1));
+}
+/* A large rail below sits a card gap away, as the cards in a rail do. */
+.previews[data-sent][data-drawn]:has(+ [data-large-rail][data-drawn]) {
+  margin-block-end: calc(-1 * var(--space-1));
 }
 .previews:focus {
   outline: none;

@@ -99,6 +99,7 @@ function editingFixture(split: boolean, save = vi.fn(async () => {})) {
       classifier: () => "unavailable",
       memberships: () => [],
       configHistory: () => undefined,
+      memoryEditable: () => false,
       addedTabs: () => [],
       registerTab: () => {},
       controlAttention: () => {},
@@ -408,6 +409,7 @@ it.each(["here", "hosted"] as const)(
             subscribe: () => () => {},
             memberships: () => [],
             configHistory: () => undefined,
+            memoryEditable: () => false,
             addedTabs: () => [],
             registerTab: () => {},
             controlAttention: () => {},
@@ -479,6 +481,7 @@ it("places plugin tabs after Activity and before Settings", () => {
       agents={
         {
           ...props.agents,
+          memoryEditable: () => false,
           addedTabs: () => [
             {
               id: "watching",

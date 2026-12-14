@@ -91,10 +91,13 @@ pub(crate) fn parse_origin(value: &str) -> Result<Url> {
 
 fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
     let allowed = match method {
-        "GET" => matches!(path, "/" | "/api/join-policy") || invite_list(path),
+        "GET" => {
+            matches!(path, "/" | "/api/join-policy") || invite_list(path) || activity_read(path)
+        }
         "POST" => matches!(
             path,
             "/query"
+                | "/buzz/v1/me/read-state"
                 | "/events"
                 | "/api/invites"
                 | "/api/invites/revoke"
@@ -128,10 +131,48 @@ fn invite_list(path: &str) -> bool {
     })
 }
 
-/// Whether `relay_http` signs a request: every write, and the invite list,
-/// which is an owner/admin-only read.
+/// `GET /buzz/v1/me/activity` with the query this client sends: a page
+/// (`limit` and `before`, either optional) or a `since` read. The relay owns
+/// the cursor and marker; this bounds their syntax only.
+fn activity_read(path: &str) -> bool {
+    let Some(query) = path.strip_prefix("/buzz/v1/me/activity?") else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if !activity_param(name, value) || seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    let since_alone = !seen.contains(&"since") || seen.len() == 1;
+    !seen.is_empty() && since_alone
+}
+
+/// One list-read parameter: a page size, an opaque base64url cursor, or a
+/// `since` marker of digits and dots.
+fn activity_param(name: &str, value: &str) -> bool {
+    let bounded = |max: usize, allowed: fn(u8) -> bool| {
+        (1..=max).contains(&value.len()) && value.bytes().all(allowed)
+    };
+    match name {
+        "limit" => {
+            bounded(3, |b| b.is_ascii_digit())
+                && (1..=500).contains(&value.parse::<u16>().unwrap_or(0))
+        }
+        "before" => bounded(512, |b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "since" => bounded(64, |b| b.is_ascii_digit() || b == b'.'),
+        _ => false,
+    }
+}
+
+/// Whether `relay_http` signs a request: every write, the invite list,
+/// which is an owner/admin-only read, and the viewer's own read state.
 fn signed_http(method: &str, path: &str) -> bool {
-    method == "POST" || invite_list(path)
+    method == "POST" || invite_list(path) || activity_read(path)
 }
 
 fn workflow_uuid(value: &str) -> bool {
@@ -644,7 +685,11 @@ const CANCELLED_READ: u16 = 499;
 /// Searches and reads the renderer may abandon. A dispatched write may already
 /// have reached the relay, so it is never cancelled. Mirrors `nativeRelayRequest`.
 fn cancellable_read(method: &str, path: &str) -> bool {
-    method == "POST" && matches!(path, "/query" | "/profiles/search" | "/gifs/search")
+    match method {
+        "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
+        "GET" => activity_read(path),
+        _ => false,
+    }
 }
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
@@ -1609,24 +1654,36 @@ async fn cached_media(
     url: Url,
     channel: Option<String>,
 ) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
-    let read = cache.clone();
-    let (key, from) = (url.clone(), channel.clone());
-    if let Ok(Some((kind, body))) =
-        tauri::async_runtime::spawn_blocking(move || read.get(&key, from.as_deref())).await
-    {
+    // Taken first, so a purge at any point while this read waits keeps it from
+    // saving into the folder the purge dropped.
+    let ticket = cache.ticket();
+    // A saved image needs no turn, so a stalled fetch of it holds up nothing.
+    // A miss waits for the read already fetching it, which may have saved it.
+    let mut turn = None;
+    let mut saved = cache.read(&url, channel.as_deref()).await;
+    if saved.is_none() {
+        turn = cache.turn(&url, channel.as_deref()).await;
+        saved = cache.read(&url, channel.as_deref()).await;
+    }
+    if let Some((kind, body)) = saved {
         return media_headers(kind, false)
             .status(200)
             .body(body)
             .map_err(|_| 502);
     }
-    let ticket = cache.ticket();
     let (_, response) = serve_media(host, fi, url.clone(), None).await?;
     if let Some(kind) = saved_kind(&response) {
         let cache = cache.clone();
         let body = response.body().clone();
         // A full or unwritable disk only costs the next launch a refetch.
+        // Reads waiting for this entry resume once it is saved, before any
+        // scan of the whole cache.
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            let scan = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            drop(turn);
+            if scan.unwrap_or(false) {
+                cache.scan();
+            }
         });
     }
     Ok(response)

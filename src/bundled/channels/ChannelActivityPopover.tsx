@@ -1,8 +1,7 @@
 import { workflowLabel } from "../../features/relay/workflow-attribution";
 import { useChannelActivitySubscription } from "../../features/agents/use-channel-agent-activity";
 import { useIsPresent } from "motion/react";
-import { CaretDownIcon, LightningIcon } from "../../shared/design-system/icons";
-import { useWorkingPreviewPreference } from "../../features/agents/working-preview-preference";
+import { LightningIcon } from "../../shared/design-system/icons";
 import { useChannelIdentityNames } from "../../features/identity-names/react";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
@@ -15,7 +14,6 @@ import {
 import {
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -224,10 +222,6 @@ export function ChannelActivityPopover({
   const items = snapshot.items ?? [];
   const mentions = snapshot.mentions ?? [];
   const activeAgents = agents ?? [];
-  // The row's badge already shows working agents; the card lists them only
-  // when the viewer asks for it.
-  const showWorking = useWorkingPreviewPreference().enabled;
-  const workingAgents = showWorking ? activeAgents : [];
   const [open, setOpen] = useState(false);
   // Re-entry during the row's exit must not resurrect its old popup.
   if (!present && open) setOpen(false);
@@ -244,7 +238,7 @@ export function ChannelActivityPopover({
   // Hover opens a transient preview. Selecting its row may still take focus.
   const [preview, setPreview] = useState(false);
   const unread = items.length + mentions.length;
-  const hasActivity = unread > 0 || workingAgents.length > 0;
+  const hasActivity = unread > 0 || activeAgents.length > 0;
   useEffect(() => {
     if (!hasActivity && open) actions.current?.close();
   }, [hasActivity, open]);
@@ -286,19 +280,16 @@ export function ChannelActivityPopover({
         setPreview(next && details.reason === "trigger-hover");
         setOpen(next);
         if (next) handoff.current = false;
-        // Every reply author too: a thread folds once each one's owner is
-        // verified.
         if (next && unread)
           void session.profiles
             .ensure(
               [
-                ...new Set([
-                  ...[...mentions, ...items].map(
+                ...new Set(
+                  [...mentions, ...items].map(
                     ({ authorId, workflowOwnerId }) =>
                       workflowOwnerId ?? authorId,
                   ),
-                  ...items.flatMap(({ replyAuthorIds = [] }) => replyAuthorIds),
-                ]),
+                ),
               ],
               "background",
             )
@@ -328,8 +319,7 @@ export function ChannelActivityPopover({
             session={session}
             channelId={channelId}
             channelName={channelName}
-            agents={activeAgents}
-            workingAgents={workingAgents}
+            activeAgents={activeAgents}
             agentProfiles={agentProfiles}
             items={items}
             mentions={mentions}
@@ -353,8 +343,7 @@ function ActivityPopupBody({
   session,
   channelId,
   channelName,
-  agents,
-  workingAgents: activeAgents,
+  activeAgents,
   agentProfiles,
   items,
   mentions,
@@ -369,10 +358,7 @@ function ActivityPopupBody({
   session: RelaySession;
   channelId: string;
   channelName: string;
-  /** Agents working here, which shape their avatars. */
-  agents: readonly string[];
-  /** The working agents the card lists. */
-  workingAgents: readonly string[];
+  activeAgents: readonly string[];
   agentProfiles?: ReadonlyMap<string, Profile> | undefined;
   items: readonly ThreadActivityItem[];
   mentions: readonly MentionActivityItem[];
@@ -430,36 +416,6 @@ function ActivityPopupBody({
     label?: string;
   } | null)[];
   const keyLabels = publicKeyLabels(activeAgents);
-  // Threads where only agents replied since the viewer read them fold into
-  // one row, unless a reply mentions the viewer. They stay unread.
-  const listed = items.filter((item) => !item.agentsOnly || item.mention);
-  const folded = items.filter((item) => item.agentsOnly && !item.mention);
-  const [expanded, setExpanded] = useState(false);
-  const foldId = useId();
-  const threadRow = (item: ThreadActivityItem) => (
-    <ActivityRow
-      key={item.rootId}
-      item={item}
-      noun="thread"
-      session={session}
-      agents={agents}
-      onOpen={() => {
-        handoff.current = true;
-        close();
-        onOpenThread(item);
-      }}
-      read={() =>
-        session.unread.markThrough(
-          {
-            kind: "thread",
-            channelId: item.channelId,
-            rootId: item.rootId,
-          },
-          item.latestMessageId,
-        )
-      }
-    />
-  );
   return (
     <div className={activityStyles.activityList}>
       {stale && <p className={styles.activityStale}>May be out of date</p>}
@@ -509,7 +465,7 @@ function ActivityPopupBody({
               noun="mention"
               previewId={mention.messageId}
               session={session}
-              agents={agents}
+              agents={activeAgents}
               onOpen={() => {
                 handoff.current = true;
                 close();
@@ -534,37 +490,30 @@ function ActivityPopupBody({
           <h2 className={activityStyles.activitySectionLabel}>
             Unread threads
           </h2>
-          {listed.map(threadRow)}
-          {folded.length > 0 && (
-            <>
-              <div className={activityStyles.activityItem}>
-                <NavigationItem
-                  type="button"
-                  aria-expanded={expanded}
-                  aria-controls={foldId}
-                  onClick={() => setExpanded((value) => !value)}
-                  label={
-                    <span className={styles.activityFoldLabel}>
-                      {folded.length === 1
-                        ? "1 thread with agent updates"
-                        : `${folded.length} threads with agent updates`}
-                    </span>
-                  }
-                  trailing={
-                    <span
-                      className={styles.activityFoldCaret}
-                      data-expanded={expanded || undefined}
-                    >
-                      <CaretDownIcon strokeWidth={2.5} size={15} />
-                    </span>
-                  }
-                />
-              </div>
-              <div id={foldId} hidden={!expanded}>
-                {expanded && folded.map(threadRow)}
-              </div>
-            </>
-          )}
+          {items.map((item) => (
+            <ActivityRow
+              key={item.rootId}
+              item={item}
+              noun="thread"
+              session={session}
+              agents={activeAgents}
+              onOpen={() => {
+                handoff.current = true;
+                close();
+                onOpenThread(item);
+              }}
+              read={() =>
+                session.unread.markThrough(
+                  {
+                    kind: "thread",
+                    channelId: item.channelId,
+                    rootId: item.rootId,
+                  },
+                  item.latestMessageId,
+                )
+              }
+            />
+          ))}
         </section>
       )}
     </div>

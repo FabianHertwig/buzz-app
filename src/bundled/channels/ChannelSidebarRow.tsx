@@ -1,4 +1,5 @@
 import { FadingLabel } from "./FadingLabel";
+import { sidebarHome } from "./sidebar-sections";
 import { activeChannelRows } from "../../features/channel-navigation/active-channel-rows";
 import {
   TeamRowControlsContext,
@@ -25,6 +26,7 @@ import {
   type ChannelRowButton,
 } from "../../features/channel-navigation/ChannelNavigationState";
 import { placeAfterName } from "../../features/channel-navigation/place-after-name";
+import { keepPressedRowClick } from "../../features/channel-navigation/pressed-row-click";
 import { useIsPresent } from "motion/react";
 import {
   useCallback,
@@ -196,6 +198,9 @@ export function ChannelSidebarRow({
         onPrepare(channel.id);
         if (rowButtonsLent) refresh();
       }}
+      onPointerDown={
+        sidebarHome(channel) === "channels" ? keepPressedRowClick : undefined
+      }
       {...(onRename ? soloActivation : { onClick: activate })}
       {...springLoaded}
       selected={selected === channel.id}

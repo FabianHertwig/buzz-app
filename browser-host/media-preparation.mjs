@@ -11,7 +11,7 @@ import {
   videoDemuxer,
   isHeic,
   isVoiceNote,
-  audioDemuxer,
+  audioUploadDemuxer,
   VIDEO_PREPARATION_MS,
 } from "../src/features/relay/video-preparation.ts";
 import { UploadError, UPLOAD_MAX_BYTES } from "./attachment-upload.mjs";
@@ -100,15 +100,10 @@ export async function prepareMedia(req, callerSignal, deliver) {
     const name = req.headers["x-attachment-name"]
       ? decodeURIComponent(req.headers["x-attachment-name"])
       : "";
-    const voice = isVoiceNote(name);
+    const audio = audioUploadDemuxer(name, spool.header);
+    const voice = isVoiceNote(name) || !!audio;
     const heic = !voice && isHeic(spool.header, name);
-    if (voice && spool.size > 128 * 1024 * 1024)
-      throw new UploadError("size", 413);
-    const demuxer = voice
-      ? audioDemuxer(spool.header)
-      : heic
-        ? "mov"
-        : videoDemuxer(spool.header);
+    const demuxer = voice ? audio : heic ? "mov" : videoDemuxer(spool.header);
     if (!demuxer) throw new UploadError("video");
     const type = heic ? "image/jpeg" : "video/mp4";
     const limit = mediaByteLimit(type);

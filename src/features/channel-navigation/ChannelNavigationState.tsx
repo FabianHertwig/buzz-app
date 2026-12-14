@@ -509,6 +509,12 @@ export function ChannelNavigationProvider({
             action={state.lifecycleDialog.action}
             confirmed={state.lifecycleDialog.confirmed ?? false}
             autoJoin={state.lifecycleDialog.channel.autoJoin ?? false}
+            visibility={
+              state.lifecycleDialog.channel.archived ||
+              state.lifecycleDialog.channel.metadataCached
+                ? undefined
+                : state.lifecycleDialog.channel.visibility
+            }
             undo={() => {
               // The toast outlives this dialog: Undo restores the channel it archived.
               if (archived) value.undoArchive(archived);

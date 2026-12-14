@@ -23,7 +23,7 @@ uuid = { version = "1", features = ["v4"] }
 
 tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "macros", "time", "net"] }
 # No features: "unstable" would unify into the host and break Cmd+Z (see src-tauri/Cargo.toml).
-tauri = { version = "=2.12.4", features = [] }
+tauri = { version = "=2.13.0", features = [] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
 futures-util = { version = "0.3" }
@@ -39,7 +39,7 @@ objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["NSW
 objc2-foundation = { version = "=0.3.2", default-features = false, features = ["NSGeometry", "objc2-core-foundation"] }
 
 [dev-dependencies]
-tauri = { version = "=2.12.4", features = ["test"] }
+tauri = { version = "=2.13.0", features = ["test"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [[test]]

@@ -39,6 +39,9 @@ export function appClient(
      * directory. */
     read(path: string): Promise<Uint8Array>;
     relayAuthor?: string | undefined;
+    /** As `BuzzClient.verifiedProfileAuthority`; the agent's community's by
+     * default. */
+    verifiedProfileAuthority?: BuzzClient["verifiedProfileAuthority"];
     /** As `BuzzClient.signingAuthority`; undefined when unknown. */
     signingAuthority?: string | null | undefined;
     /** Whether the relay advertises `buzz-search-from`; undefined when unknown. */
@@ -248,6 +251,9 @@ export function appClient(
     key: agent.key,
     owner: agent.owner,
     relayAuthor: options.relayAuthor,
+    verifiedProfileAuthority:
+      options.verifiedProfileAuthority ??
+      (() => agent.verifiedProfileAuthority?.()),
     // Absent when the host can't learn the relay's key.
     ...(options.signingAuthority !== undefined
       ? { signingAuthority: options.signingAuthority }

@@ -147,6 +147,8 @@ function SharedAgentList({
           ? catalog.more()
           : catalog.refresh(),
     );
+    // A search cleared or left stops reading the rest of the catalog.
+    return searching ? () => catalog.release() : undefined;
   }, [catalog, searching, attempt]);
   const agents = sharedAgents(events);
   const sharers = useSharerNames(
