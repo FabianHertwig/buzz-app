@@ -2423,9 +2423,10 @@ describe("GooseRuntime", () => {
     });
     await flush(100);
     expect(named).toHaveBeenCalledExactlyOnceWith("Fix login bug");
-    // A channel's session keeps Buzz's title, which goose never replaces.
+    // A channel's session keeps Buzz's title, which goose never replaces: the
+    // host offers no title where a chat can't be named.
     const team = setup({ hold: true });
-    await team.deliver(message("1", "@Gander hi"), { named: vi.fn() });
+    await team.deliver(message("1", "@Gander hi"));
     await flush(100);
     expect(team.goose()?.opened[0]?._meta).toMatchObject({
       sessionTitle: "Buzz agent · #general · 11111111",

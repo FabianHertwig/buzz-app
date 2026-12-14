@@ -7478,10 +7478,12 @@ it("titles a new Solo chat once, from its first message on an ephemeral read-onl
   expect(named).toHaveBeenCalledOnce();
 });
 
-it("does not title a conversation outside a Solo chat", async () => {
+// The host offers a title only where a chat may be named; with none, no
+// titling thread starts.
+it("does not title a conversation the host offers no title for", async () => {
   const f = fixture();
   const named = vi.fn();
-  await f.runtime.run({ ...f.delivery("@Codex fix the login bug"), named });
+  await f.runtime.run(f.delivery("@Codex fix the login bug"));
   await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
   await f.complete(0, "FIRST");
   await vi.waitFor(() =>
