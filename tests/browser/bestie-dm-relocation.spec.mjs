@@ -33,7 +33,9 @@ test("the former pinned DM opens in Direct messages with its draft, history and 
   await expect
     .poll(() =>
       page.evaluate(
-        (key) => !!window.localAgentFixture?.services().agents.find(key),
+        (key) =>
+          !!window.localAgentFixture?.ready() &&
+          !!window.localAgentFixture.services().agents.find(key),
         agent,
       ),
     )
@@ -68,8 +70,9 @@ test("the former pinned DM opens in Direct messages with its draft, history and 
     .poll(() =>
       page.evaluate(
         ({ dm, agent }) => {
+          if (!window.localAgentFixture?.ready()) return false;
           const connection = window.localAgentFixture
-            ?.services()
+            .services()
             .relay.snapshot();
           const list = connection?.session.channels.list();
           const channel = list?.channels.find((channel) => channel.id === dm);

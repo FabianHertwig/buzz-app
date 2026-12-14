@@ -37,6 +37,7 @@ const latest = (id: string) => {
   return row;
 };
 const controls = {
+  ready: () => !!services,
   services: () => {
     if (!services) throw new Error("Local agent fixture is not ready");
     return services;
