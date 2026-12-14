@@ -122,10 +122,13 @@ that would exceed it is refused until you clear another credential.
   record. If it still won't start, the record is damaged or its folders can't
   be trusted. Leave it in place and ask for help in the Buzz community.
 - Removing saved credentials is a sign-out's only optional step. If the
-  credential store refuses, Buzz removes your key and local data as usual,
-  warns that some saved credentials may remain, and won't try again, so
-  signing in again later could make them usable. If the plugin home can't be
-  found when you sign out, its credentials are left.
+  credential store refuses, Buzz removes your key and local data as usual and
+  warns you. It records what it couldn't delete beside the app's data, keeps
+  those credentials unavailable even if you sign in again, and retries each
+  time it opens; resetting saved plugin credentials retries too. If the
+  plugin home can't be found when you sign out, or that record can't be
+  written, its credentials are left and Buzz won't try again, so signing in
+  again later could make them usable.
 
 Being in the same process also means a React error boundary can't contain an
 infinite loop or undo a side effect. If a plugin freezes startup, launch with

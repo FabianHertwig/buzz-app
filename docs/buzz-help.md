@@ -862,6 +862,10 @@ computer running Buzz, then select **Retry upload**.
 
 - **Buzz couldn't open** or **Buzz stopped working**: **Reload** or **Restart
   Buzz**. Messages and settings are safe.
+- **Signed out, but some saved plugin credentials couldn't be removed**: the
+  sign-out finished. Those credentials stay unavailable, even if you sign in
+  again, and Buzz tries to remove them each time it opens. Allow access to
+  the OS credential store and reopen Buzz.
 - **Signed out, but some saved plugin credentials may not have been removed**:
   the sign-out finished, but some plugin credentials couldn't be removed, and
   Buzz won't try again. Saved plugin credentials stay unavailable until Buzz

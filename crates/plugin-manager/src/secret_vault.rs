@@ -46,6 +46,10 @@ const ROW: usize = 8 + 8 + 8 + 8 + 16 + 8 + 8 + 2;
 /// is refused like any other unknown version.
 const INTENT_VERSION: u32 = 2;
 const MAX_INTENT: u64 = 64 * 1024;
+/// The record of deletions finished sign-outs still owe; bounded like a
+/// sign-out record.
+const LEFT_VERSION: u32 = 1;
+const MAX_LEFT: usize = 64;
 const MAX_VALUE: usize = 512;
 /// The most bytes Windows Credential Manager keeps in one item.
 pub const WINDOWS_CAPACITY: usize = 2560;
@@ -105,6 +109,9 @@ pub enum Error {
     SigningOut,
     /// A sign-out finished after this process admitted custody.
     Stale,
+    /// A finished sign-out couldn't delete this identity's credentials. They
+    /// stay unavailable until a launch or a reset deletes them.
+    Owed,
     /// No credential is saved for this slot and policy.
     Missing,
     /// Saved credentials can't be read: the item is malformed. Reset clears it.
@@ -126,6 +133,10 @@ impl std::fmt::Display for Error {
                 "Buzz is signing out; saved plugin credentials are unavailable until it finishes",
             ),
             Self::Stale => f.write_str("Buzz signed out in another window; restart Buzz"),
+            Self::Owed => f.write_str(
+                "Saved plugin credentials from an earlier sign-out couldn't be removed yet; \
+                 reopen Buzz to try again",
+            ),
             Self::Missing => f.write_str("No credential is saved"),
             Self::Unreadable => {
                 f.write_str("The saved credential can't be read; reset saved plugin credentials")
@@ -434,6 +445,163 @@ impl Custodian {
         }
         outcome
     }
+
+    fn left_file(&self) -> PathBuf {
+        Path::new(&self.data).join(format!(
+            ".{}.plugin-credentials-left.{}.json",
+            self.service,
+            self.build.name()
+        ))
+    }
+
+    /// What finished sign-outs here still owe. A record that is malformed,
+    /// oversized, a link or writable by another account is an error, never
+    /// nothing owed.
+    fn left(&self) -> Result<Vec<Leftover>> {
+        let invalid = Error::Invalid("owed credential cleanup");
+        let file = match open_nofollow(&self.left_file(), false, false) {
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+            other => other.map_err(io)?,
+        };
+        let private = private(&file.metadata().map_err(io)?);
+        let bytes = match read_bounded(file, MAX_INTENT) {
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => return Err(invalid),
+            other => other.map_err(io)?,
+        };
+        serde_json::from_slice::<Left>(&bytes)
+            .ok()
+            .filter(|owed| {
+                private && owed.version == LEFT_VERSION && owed.left.iter().all(Leftover::valid)
+            })
+            .map(|owed| owed.left)
+            .ok_or(invalid)
+    }
+
+    /// Replace the record, or remove it once nothing is owed.
+    fn write_left(&self, left: &[Leftover]) -> Result<()> {
+        let dir = Path::new(&self.data);
+        if left.is_empty() {
+            match fs::remove_file(self.left_file()) {
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                other => other.map_err(io)?,
+            }
+            return sync_dir(dir).map_err(io);
+        }
+        let bytes = serde_json::to_vec(&Left {
+            version: LEFT_VERSION,
+            left: left.to_vec(),
+        })
+        .map_err(|e| Error::Io(e.to_string()))?;
+        let mut temp = tempfile::Builder::new()
+            .prefix(".plugin-credentials-left.")
+            .suffix(".tmp")
+            .tempfile_in(dir)
+            .map_err(io)?;
+        temp.write_all(&bytes)
+            .and_then(|()| temp.as_file().sync_all())
+            .map_err(io)?;
+        temp.persist(self.left_file()).map_err(|e| io(e.error))?;
+        sync_dir(dir).map_err(io)
+    }
+
+    /// Held while the record is read, acted on and replaced, so a copy never
+    /// deletes for an entry another copy has already settled. Never waits.
+    #[allow(clippy::incompatible_msrv)] // `File` locking.
+    fn left_lock(&self) -> Result<LeftLock> {
+        let mut path = self.left_file().into_os_string();
+        path.push(".lock");
+        let lock = open_nofollow(Path::new(&path), true, true).map_err(io)?;
+        lock.try_lock()
+            .map_err(|_| Error::Io("owed credential cleanup is busy".into()))?;
+        Ok(LeftLock(lock))
+    }
+
+    /// Durably record that `leftover` couldn't be deleted. Until
+    /// [`Self::settle`] deletes it, [`Vault`] refuses the identities it
+    /// covers, so nothing is saved that a later retry would delete.
+    pub fn owe(&self, leftover: Leftover) -> Result<()> {
+        if !leftover.valid() {
+            return Err(Error::Invalid("owed credential cleanup"));
+        }
+        let _lock = self.left_lock()?;
+        let mut left = self.left()?;
+        if left.contains(&leftover) {
+            return Ok(());
+        }
+        if left.len() >= MAX_LEFT {
+            return Err(Error::Invalid("owed credential cleanup"));
+        }
+        left.push(leftover);
+        self.write_left(&left)
+    }
+
+    /// Retry every owed deletion, keeping those that still fail: whether any
+    /// remain. Takes no lock and touches no key when nothing is owed.
+    pub fn settle(&self, keys: &dyn Keys) -> Result<bool> {
+        if self.left()?.is_empty() {
+            return Ok(false);
+        }
+        let _lock = self.left_lock()?;
+        let owed = self.left()?;
+        let remaining: Vec<Leftover> = owed
+            .iter()
+            .filter(|leftover| {
+                match &leftover.owner {
+                    Some(owner) => self.retire_owner(keys, &leftover.home, owner),
+                    None => self.remove_all(keys, &leftover.home),
+                }
+                .is_err()
+            })
+            .cloned()
+            .collect();
+        if remaining.len() != owed.len() {
+            self.write_left(&remaining)?;
+        }
+        Ok(!remaining.is_empty())
+    }
+
+    /// Whether a finished sign-out still owes deleting `viewer`'s item for
+    /// the plugin home `home` here.
+    fn owes(&self, home: &str, viewer: &str) -> Result<bool> {
+        Ok(self
+            .left()?
+            .iter()
+            .any(|leftover| leftover.covers(home, viewer)))
+    }
+}
+
+/// Unlocks when dropped, not when its file closes: a process started
+/// meanwhile shares the open file and would keep the lock until it runs.
+struct LeftLock(File);
+impl Drop for LeftLock {
+    #[allow(clippy::incompatible_msrv)] // `File` locking.
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Credentials a finished sign-out couldn't delete: one identity's item for a
+/// plugin home at this native location, or every identity's when `owner` is
+/// none.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct Leftover {
+    pub home: String,
+    pub owner: Option<String>,
+}
+impl Leftover {
+    fn valid(&self) -> bool {
+        valid_hash(&self.home) && self.owner.as_deref().is_none_or(valid_viewer)
+    }
+    fn covers(&self, home: &str, viewer: &str) -> bool {
+        self.home == home && self.owner.as_deref().is_none_or(|owner| owner == viewer)
+    }
+}
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Left {
+    version: u32,
+    left: Vec<Leftover>,
 }
 
 #[cfg(unix)]
@@ -873,9 +1041,17 @@ impl Vault {
         &self.custodian
     }
 
-    /// `viewer`'s item, refusing while a sign-out is pending here or after one
-    /// finished since the baseline.
+    /// `viewer`'s item, refusing while a sign-out is pending here, after one
+    /// finished since the baseline, or while one still owes deleting it.
     fn admit(&self, viewer: &str) -> Result<String> {
+        let account = self.item(viewer)?;
+        if self.custodian.owes(&self.home, viewer)? {
+            return Err(Error::Owed);
+        }
+        Ok(account)
+    }
+    /// [`Self::admit`], whatever a finished sign-out still owes.
+    fn item(&self, viewer: &str) -> Result<String> {
         if !valid_hash(&self.home) {
             return Err(Error::Invalid("plugin home"));
         }
@@ -992,13 +1168,17 @@ impl Vault {
     }
 
     /// Delete `viewer`'s item: every credential it saved in this plugin home
-    /// here, across profiles.
+    /// here, across profiles. Allowed while a sign-out owes that deletion,
+    /// which it then retries along with anything else owed here.
     pub fn reset(&self, viewer: &str) -> Result<()> {
-        let account = self.admit(viewer)?;
+        let account = self.item(viewer)?;
         match self.keys.delete(&account) {
-            Ok(()) | Err(StoreError::Absent) => Ok(()),
-            Err(error) => Err(Error::Store(error)),
+            Ok(()) | Err(StoreError::Absent) => {}
+            Err(error) => return Err(Error::Store(error)),
         }
+        // Best effort: what stays owed stays refused.
+        let _ = self.custodian.settle(self.keys.as_ref());
+        Ok(())
     }
 }
 

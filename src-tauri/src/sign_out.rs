@@ -50,6 +50,8 @@ const LINKED: &str = "Erasing is unavailable because a Buzz storage folder is a 
 const DEV_WIPE: &str = "Erasing is unavailable in development builds because they share agent keys with the installed Buzz";
 const LEFT: &str = "Signed out, but some saved plugin credentials may not have been removed. \
     Buzz won't try again; signing in again or restoring their storage could make them usable.";
+const OWED: &str = "Signed out, but some saved plugin credentials couldn't be removed. \
+    Buzz will try again each time it opens; until then they stay unavailable.";
 pub(crate) mod legacy_identifier;
 mod recorded;
 // TEMPORARY agents rename: remove after 2026-10-18; see the migration module.
@@ -476,6 +478,11 @@ impl Startup<'_> {
                 handoff();
             }
         }
+        // Retry what earlier sign-outs here couldn't delete. What stays owed
+        // stays unavailable, so this never removes anything saved since.
+        if let Err(error) = custodian.settle(paths.vault_keys.as_ref()) {
+            eprintln!("buzz: owed saved plugin credentials weren't removed: {error}");
+        }
         migrate_agents::migrate(paths, &locks.all)?;
         Ok(Instance {
             marker: paths.marker.clone(),
@@ -699,28 +706,20 @@ impl Startup<'_> {
         owed: &secret_vault::Intent,
         native: Option<Choices>,
     ) -> Result<(), String> {
-        let mut left = false;
-        let mut optional = |result: Result<(), secret_vault::Error>| {
-            if let Err(error) = result {
-                eprintln!("buzz: saved plugin credentials may remain: {error}");
-                left = true;
-            }
-        };
         // This native location's apps are held off by the locks taken, so
         // no credential is used meanwhile.
-        match &owed.home {
-            Some(home) => {
-                let keys = paths.vault_keys.as_ref();
-                optional(match (&owed.owner, owed.wipe) {
-                    (_, true) => slot.remove_all(keys, home),
-                    (Some(owner), false) => slot.retire_owner(keys, home, owner),
-                    (None, false) => Ok(()),
-                });
-            }
+        let keys = paths.vault_keys.as_ref();
+        let warning = match (&owed.home, &owed.owner, owed.wipe) {
+            (Some(home), _, true) => remove_credentials(slot, keys, home, None),
+            (Some(home), Some(owner), false) => remove_credentials(slot, keys, home, Some(owner)),
+            (Some(_), None, false) => None,
             // Named none, because its plugin home couldn't be found then, so
             // nothing says which home's credentials remain.
-            None => optional(Err(secret_vault::Error::Invalid("plugin home"))),
-        }
+            (None, ..) => {
+                eprintln!("buzz: saved plugin credentials may remain: no plugin home recorded");
+                Some(LEFT)
+            }
+        };
         if let Some(choices) = native {
             finish(
                 paths,
@@ -737,11 +736,41 @@ impl Startup<'_> {
             .map_err(|error| format!("record the finished sign-out: {error}"))?;
         slot.retire()
             .map_err(|error| format!("remove the sign-out record: {error}"))?;
-        if left {
-            self.warning = Some(LEFT);
+        if warning.is_some() {
+            self.warning = warning;
         }
         Ok(())
     }
+}
+
+/// Delete `owner`'s saved credentials for the plugin home `home` at `slot`, or
+/// every identity's when none. One that can't be deleted is owed before the
+/// sign-out's record goes: it stays unavailable and every launch retries.
+/// Returns what to tell the user, if anything.
+fn remove_credentials(
+    slot: &secret_vault::Custodian,
+    keys: &dyn secret_vault::Keys,
+    home: &str,
+    owner: Option<&str>,
+) -> Option<&'static str> {
+    let removed = match owner {
+        Some(owner) => slot.retire_owner(keys, home, owner),
+        None => slot.remove_all(keys, home),
+    };
+    let error = removed.err()?;
+    eprintln!("buzz: saved plugin credentials couldn't be removed: {error}");
+    let owed = slot.owe(secret_vault::Leftover {
+        home: home.to_owned(),
+        owner: owner.map(str::to_owned),
+    });
+    Some(match owed {
+        Ok(()) => OWED,
+        // Not recorded, so nothing retries or refuses them.
+        Err(error) => {
+            eprintln!("buzz: saved plugin credentials may remain: {error}");
+            LEFT
+        }
+    })
 }
 
 fn sync_folder(folder: &Path) -> std::io::Result<()> {

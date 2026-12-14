@@ -2585,23 +2585,32 @@ fn a_failed_local_step_keeps_the_intent_and_the_retry_finishes_every_step() {
 }
 
 #[test]
-fn credentials_that_cant_be_removed_are_left_and_the_sign_out_still_finishes() {
+fn credentials_that_cant_be_removed_stay_unavailable_until_a_launch_removes_them() {
     let (_dir, paths, keys) = with_credentials();
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
-    // The key store refuses: the rest finishes, and says what may remain.
+    // The key store refuses: the rest finishes, and says what is owed.
     keys.refuse_delete.store(true, Ordering::SeqCst);
     let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
-    keys.refuse_delete.store(false, Ordering::SeqCst);
-    assert_eq!(instance.warning(), Some(LEFT));
+    assert_eq!(instance.warning(), Some(OWED));
     assert!(keys.has(OWNER_A));
     assert_eq!(intent(&paths), None);
     assert!(!paths.marker.exists());
     assert_eq!(finished(&paths.finished).unwrap(), 1);
     drop(instance);
-    // Never retried, and only that launch says so.
+    // Signing in again can't use them, and a launch that still can't
+    // remove them keeps it so.
+    drop(boot(&paths, no_agents, |_| panic!("signed out once")).unwrap());
+    keys.refuse_delete.store(false, Ordering::SeqCst);
+    assert_eq!(read_saved(&paths, OWNER_A), Err(secret_vault::Error::Owed));
+    assert_eq!(read_saved(&paths, OWNER_B).unwrap(), SAVED_VALUE);
+    // The next launch removes them, and only the first says anything.
     let instance = boot(&paths, no_agents, |_| panic!("signed out once")).unwrap();
     assert_eq!(instance.warning(), None);
-    assert!(keys.has(OWNER_A));
+    assert!(!keys.has(OWNER_A) && keys.has(OWNER_B));
+    assert_eq!(
+        read_saved(&paths, OWNER_A),
+        Err(secret_vault::Error::Missing)
+    );
     drop(instance);
 }
 
@@ -2633,17 +2642,17 @@ fn a_startup_error_includes_the_cleanup_warning_after_retiring_the_record() {
     fs::create_dir(paths.app_data.join(migrate_agents::LEGACY)).unwrap();
     let error = boot(&paths, no_agents, |_| Ok(())).err().unwrap();
     assert!(intent(&paths).is_none() && keys.has(OWNER_A));
-    assert!(error.contains("agents2") && error.contains(LEFT), "{error}");
+    assert!(error.contains("agents2") && error.contains(OWED), "{error}");
 }
 
 #[test]
-fn an_erase_that_left_credentials_never_repeats_on_what_comes_after() {
+fn an_erase_that_owes_credentials_repeats_nothing_else_on_what_comes_after() {
     let (_dir, paths, keys) = with_credentials();
     sign_out_as(&paths, WIPE, Some(OWNER_A));
     keys.refuse_delete.store(true, Ordering::SeqCst);
     let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
     keys.refuse_delete.store(false, Ordering::SeqCst);
-    assert_eq!(instance.warning(), Some(LEFT));
+    assert_eq!(instance.warning(), Some(OWED));
     assert!(!paths.app_data.join("archive.sqlite3").exists());
     drop(instance);
     // A new identity's data, and its key, outlast every later launch.
@@ -2658,7 +2667,8 @@ fn an_erase_that_left_credentials_never_repeats_on_what_comes_after() {
         fs::read(paths.app_data.join("archive.sqlite3")).unwrap(),
         b"new"
     );
-    assert!(keys.has(OWNER_A) && keys.has(OWNER_B));
+    // Only the credentials the erase owed are removed later.
+    assert!(!keys.has(OWNER_A) && !keys.has(OWNER_B));
 }
 
 #[test]

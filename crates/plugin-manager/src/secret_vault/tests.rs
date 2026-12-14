@@ -639,6 +639,34 @@ fn signing_out_one_identity_or_erasing_everything_stays_in_its_home_and_location
 }
 
 #[test]
+fn credentials_a_sign_out_couldnt_delete_stay_unavailable_until_deleted() {
+    let f = fixture();
+    f.save(&api(), VALUE).unwrap();
+    f.vault.save(B, &f.profile, PLUGIN, &api(), VALUE).unwrap();
+    let owed = Leftover {
+        home: f.home.clone(),
+        owner: Some(A.into()),
+    };
+    f.custodian.owe(owed).unwrap();
+    // Only the owed identity is refused, to read and to save.
+    assert_eq!(f.read(&api()), Err(Error::Owed));
+    assert_eq!(f.save(&api(), VALUE), Err(Error::Owed));
+    f.vault.read(B, &f.profile, PLUGIN, &api()).unwrap();
+    // A retry the key store still refuses keeps it owed.
+    f.keys.refuse(&f.account(A), StoreError::Denied);
+    assert_eq!(f.custodian.settle(f.keys.as_ref()), Ok(true));
+    assert_eq!(f.read(&api()), Err(Error::Owed));
+    assert!(f.keys.has(&f.account(A)));
+    f.keys.refuse.lock().unwrap().clear();
+    // A reset deletes it and settles what was owed.
+    f.vault.reset(A).unwrap();
+    assert_eq!(f.custodian.settle(f.keys.as_ref()), Ok(false));
+    assert_eq!(f.read(&api()), Err(Error::Missing));
+    f.save(&api(), VALUE).unwrap();
+    assert!(f.keys.has(&f.account(B)));
+}
+
+#[test]
 fn native_locations_keep_their_names_without_unicode_conversion() {
     let dir = tempfile::tempdir().unwrap();
     #[cfg(unix)]
