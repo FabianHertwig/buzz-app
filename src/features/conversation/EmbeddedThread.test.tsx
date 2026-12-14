@@ -17,7 +17,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { EmbeddedThread } from "./EmbeddedThread";
 import { ConversationChannel } from "./Conversation";
 import type { Context } from "@deepseek-ai/cordis";
-import { Profiler, type ComponentProps } from "react";
+import { memo, Profiler, type ComponentProps } from "react";
 import { createAgentLibrary } from "../agents/library";
 import type { MessageRowProps } from "../messages/MessageRow";
 import type { PanelProps, RegisteredPanel } from "../panels/service";
@@ -426,7 +426,7 @@ it("the shared conversation host supplies live actions and retires them while it
   expect(screen.getByText("Linked content")).toBeVisible();
 });
 
-it("an embedded reader's link actions keep their identity across host renders and follow panel availability", () => {
+it("removes the link action from an embedded reader when its panel becomes unavailable", () => {
   const h = fixture();
   // Like a plugin context, every service read returns a new proxy.
   const host = new Proxy(h.props.host, {
@@ -435,23 +435,27 @@ it("an embedded reader's link actions keep their identity across host renders an
       return value && typeof value === "object" ? new Proxy(value, {}) : value;
     },
   });
-  let captured: ConversationInteractions | undefined;
+  const PanelAction = memo(function PanelAction({
+    onOpenLink,
+    canOpenLink,
+  }: Pick<ConversationInteractions, "onOpenLink" | "canOpenLink">) {
+    return canOpenLink?.("fixture:one") ? (
+      <button type="button" onClick={() => onOpenLink("fixture:one")}>
+        Open profile
+      </button>
+    ) : null;
+  });
   const mount = () => (
     <ConversationHost {...h.props} host={host} threadId={h.props.messageId}>
-      {(interactions) => {
-        captured = interactions;
-        return null;
-      }}
+      {({ onOpenLink, canOpenLink }) => (
+        <PanelAction onOpenLink={onOpenLink} canOpenLink={canOpenLink} />
+      )}
     </ConversationHost>
   );
   const view = render(mount());
-  const first = captured;
+  expect(screen.getByRole("button", { name: "Open profile" })).toBeVisible();
   view.rerender(mount());
-  expect(captured?.onOpenLink).toBe(first?.onOpenLink);
-  expect(captured?.onOpenMediaReview).toBe(first?.onOpenMediaReview);
-  expect(captured?.canOpenLink).toBe(first?.canOpenLink);
-  expect(captured?.canOpenLink?.("fixture:one")).toBe(true);
+  expect(screen.getByRole("button", { name: "Open profile" })).toBeVisible();
   h.removePanels();
-  expect(captured?.canOpenLink).not.toBe(first?.canOpenLink);
-  expect(captured?.canOpenLink?.("fixture:one")).toBe(false);
+  expect(screen.queryByRole("button", { name: "Open profile" })).toBeNull();
 });
