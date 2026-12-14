@@ -25,12 +25,15 @@ export function AgentIdentityDialog({
   agent,
   agents,
   onClose,
+  onSaved,
   finalFocus,
   communities,
 }: {
   agent: Agent;
   agents: Agents;
   onClose(): void;
+  /** Called once the avatar change has saved, just before the dialog closes. */
+  onSaved?(): void;
   finalFocus: RefObject<HTMLButtonElement | null>;
   communities?: CommunityReader | undefined;
 }) {
@@ -70,6 +73,7 @@ export function AgentIdentityDialog({
     try {
       const picture = await picker.prepare(agent.relay);
       await agents.save(agent.key, { picture: picture || null });
+      onSaved?.();
       onClose();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));

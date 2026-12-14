@@ -97,7 +97,7 @@ export function useOwnerWelcome({
         .then(
           (claim) => ({
             claimed: claim.agent,
-            claimedChat: claim.channel,
+            claimedChat: claim.solo ?? claim.channel,
             unclaimed: false,
           }),
           (reason: unknown) => {
@@ -122,6 +122,7 @@ export function useOwnerWelcome({
             session.viewer,
             agent,
             greeted,
+            true,
           )?.id !== greeted
         )
           throw new Error("The greeted DM isn't available here yet.");

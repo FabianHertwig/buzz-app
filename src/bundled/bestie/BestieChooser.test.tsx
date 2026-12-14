@@ -464,47 +464,63 @@ it("opens the agent another device claimed, even if it appears only on a later r
   expect(welcomedChat(scope, pollen)).toBe(claim.channel);
 });
 
-it("saves the claimed agent's greeted DM before a manual choice of it is kept", async () => {
-  const type = welcomeType(async () => claim);
-  const retire = vi.fn();
-  Object.assign(type.remote, { retire });
-  const f = fixture(async () => {}, [], "hosted", [type]);
-  appearsOnRead(f, 2);
-  const set = Storage.prototype.setItem;
-  const full = vi
-    .spyOn(Storage.prototype, "setItem")
-    .mockImplementation(function (this: Storage, key, value) {
-      if (key.includes("bestie-owner-welcome")) throw new Error("full");
-      return set.call(this, key, value);
-    });
-  f.mount();
-  const user = userEvent.setup();
-  await user.click(screen.getByRole("button", { name: "Create an agent" }));
-  expect(await screen.findByRole("alert", {}, slow)).toHaveTextContent(
-    "couldn’t be saved",
-  );
-  const confirm = () =>
-    user.click(
-      within(
-        screen.getByRole("alertdialog", { name: "Use Pollen as your bestie?" }),
-      ).getByRole("button", { name: "Use as bestie" }),
+const greetedSolo = "55555555-5555-4555-8555-555555555555";
+it.each([
+  { greeted: "DM", answer: claim, chat: claim.channel },
+  {
+    greeted: "Solo",
+    answer: { ...claim, channel: greetedSolo, solo: greetedSolo },
+    chat: greetedSolo,
+  },
+])(
+  "saves the claimed agent's greeted $greeted before a manual choice of it is kept, then retires its claim",
+  async ({ answer, chat }) => {
+    const type = welcomeType(async () => answer as never);
+    const retire = vi.fn();
+    Object.assign(type.remote, { retire });
+    const f = fixture(async () => {}, [], "hosted", [type]);
+    appearsOnRead(f, 2);
+    const set = Storage.prototype.setItem;
+    const full = vi
+      .spyOn(Storage.prototype, "setItem")
+      .mockImplementation(function (this: Storage, key, value) {
+        if (key.includes("bestie-owner-welcome")) throw new Error("full");
+        return set.call(this, key, value);
+      });
+    f.mount();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Create an agent" }));
+    expect(await screen.findByRole("alert", {}, slow)).toHaveTextContent(
+      "couldn’t be saved",
     );
-  await user.click(screen.getByRole("combobox", { name: instruction }));
-  await user.click(await screen.findByRole("option", { name: /^Pollen / }));
-  await confirm();
-  expect(await screen.findByRole("alert")).toHaveTextContent(
-    "couldn’t be saved",
-  );
-  expect(f.session.mainAgent?.write).not.toHaveBeenCalledWith(pollen);
-  expect(retire).not.toHaveBeenCalled();
+    const confirm = () =>
+      user.click(
+        within(
+          screen.getByRole("alertdialog", {
+            name: "Use Pollen as your bestie?",
+          }),
+        ).getByRole("button", { name: "Use as bestie" }),
+      );
+    await user.click(screen.getByRole("combobox", { name: instruction }));
+    await user.click(await screen.findByRole("option", { name: /^Pollen / }));
+    await confirm();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "couldn’t be saved",
+    );
+    expect(f.session.mainAgent?.write).not.toHaveBeenCalledWith(pollen);
+    expect(retire).not.toHaveBeenCalled();
 
-  full.mockRestore();
-  await confirm();
-  await waitFor(() =>
-    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
-  );
-  expect(welcomedChat(scope, pollen)).toBe(claim.channel);
-});
+    full.mockRestore();
+    await confirm();
+    await waitFor(() =>
+      expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+    );
+    expect(welcomedChat(scope, pollen)).toBe(chat);
+    expect(retire).toHaveBeenCalledWith({
+      community: "wss://community.example",
+    });
+  },
+);
 
 it("ends the active account's saved adoption, and only it, once a chooser opened after a restart picks its winner", async () => {
   const community = "wss://community.example";
@@ -595,6 +611,56 @@ it("doesn't report an adopted claim as remembered when its greeted DM can't be s
     slow,
   );
   expect(welcomedChat(scope, pollen)).toBe(claim.channel);
+  await user.click(screen.getByRole("button", { name: "Use as bestie" }));
+  await waitFor(() =>
+    expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),
+  );
+  expect(
+    screen.queryByRole("button", { name: "Finish creation" }),
+  ).not.toBeInTheDocument();
+  expect(type.remote.welcome.enqueue).not.toHaveBeenCalled();
+  expect(type.remote.welcome.claim).toHaveBeenCalledTimes(1);
+});
+
+it("doesn't report an adopted claim as remembered when its greeted Solo can't be saved, and a retry reuses the claim without creating anything", async () => {
+  const solo = "55555555-5555-4555-8555-555555555555";
+  const type = welcomeType(
+    async () => ({ ...claim, channel: solo, solo }) as never,
+  );
+  const f = fixture(async () => {}, [], "hosted", [type]);
+  appearsOnRead(f, 2);
+  const set = Storage.prototype.setItem;
+  const full = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, key, value) {
+      if (key.includes("bestie-owner-welcome")) throw new Error("full");
+      return set.call(this, key, value);
+    });
+  f.mount();
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "Create an agent" }));
+  expect(await screen.findByRole("alert", {}, slow)).toHaveTextContent(
+    "couldn’t be saved",
+  );
+  expect(welcomedChat(scope, pollen)).toBeUndefined();
+  expect(f.session.mainAgent?.write).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Create an agent" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: "Finish creation" }),
+  ).not.toBeInTheDocument();
+  expect(type.remote.welcome.enqueue).not.toHaveBeenCalled();
+
+  full.mockRestore();
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByRole(
+    "alertdialog",
+    { name: "Use Pollen as your bestie?" },
+    slow,
+  );
+  expect(welcomedChat(scope, pollen)).toBe(solo);
   await user.click(screen.getByRole("button", { name: "Use as bestie" }));
   await waitFor(() =>
     expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen),

@@ -26,6 +26,38 @@ already-verified exact DM stays usable; opening a missing one still requires a
 selectable agent. Known-archived agents and agents confirmed absent from a complete
 inventory do not keep a pinned conversation.
 
+A first hosted agent whose provider reserves the owner's Solo opens that private
+Solo instead, which Bestie makes before the owner types (see the Builderlab
+README); it is the canonical conversation only while this device remembers it as
+the greeted chat, and the DM rules above apply otherwise.
+
+The Solo is only the Bestie conversation while this run has checked it: the
+provider's claim must name it for this agent, and a strong relay read must show
+exactly the owner and the agent in a private Solo, on open and when Buzz regains
+focus. A Solo that fails is forgotten and Bestie returns to the DM.
+
+Beside that Solo a **Set up Buzz** strip shows the next step of the provider's
+`onboarding` progress (read from `get-owner-welcome`, again on open and focus),
+and nothing else: it keeps no device-local state, so every device and every
+restart agree. Each press posts an owner-signed message in the Solo that carries
+an `onboarding` tag (`done`, `skip`, `later` or `stop`, see
+`onboarding-command.ts`), which the provider validates and applies whether or
+not the agent takes a turn. The strip stays pending until the provider's
+revision moves; a failed send or a silent provider shows Retry, which sends the
+same signed event again. **Choose an avatar** opens the existing editor and sends
+`done` once it has saved. **Search channels** suggests public channels from the
+read-only directory that fit the saved goal, with typed search beside them;
+**Preview** opens the existing read-only preview, whose own **Join** is the only
+thing that joins, and `done` is sent once the relay shows the owner joined a
+channel they previewed. Open channels the owner is already in are listed too,
+each with **I joined this**, so Channels can be finished after a restart; the
+provider checks the membership itself, and this never joins anything. **Invite teammates** asks first and only then opens
+Settings → Membership, which can create an invite link; that hands over and does
+not complete the step, which the explicit **I’m done inviting** does; that
+button shows whenever the provider's next step is Invite, restart or not. Every step
+has **Skip** and **Later**, and **Stop setup** ends onboarding after a
+confirmation.
+
 The page uses the ordinary conversation owners for history, drafts, sending,
 threads and unread state. `BestieConversation` owns the local welcome. Its
 workspace reuses Messages’ tab state and tab host, with a retained main

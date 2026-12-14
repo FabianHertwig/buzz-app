@@ -1,7 +1,12 @@
 import { useSyncExternalStore } from "react";
 import { viewerMember } from "../../features/relay/membership";
 import type { ChannelSummary } from "../../features/relay/contracts";
-import { readView, subscribeView, writeView } from "../../shared/view-state";
+import {
+  clearView,
+  readView,
+  subscribeView,
+  writeView,
+} from "../../shared/view-state";
 
 const welcomedKey = (agent: string) => `bestie-owner-welcome.v2:${agent}`;
 
@@ -9,6 +14,10 @@ const welcomedKey = (agent: string) => `bestie-owner-welcome.v2:${agent}`;
 export function welcomedChat(scope: string, agent: string) {
   const channel = readView<unknown>(scope, welcomedKey(agent), null);
   return typeof channel === "string" ? channel : undefined;
+}
+
+export function forgetWelcomedChat(scope: string, agent: string) {
+  clearView(scope, welcomedKey(agent));
 }
 
 /** Whether the greeted DM was saved. */
@@ -34,24 +43,36 @@ export function useWelcomedChat(
 }
 
 /** The verified one-to-one DM with this Bestie, `preferred` while it is one,
- * else the most recent. Solo chats stay separate. */
+ * else the most recent. The private Solo the Bestie's provider greeted the
+ * owner in counts only as `preferred`, and only once `soloVerified`: this run
+ * checked it against the provider's claim and the relay's roster. Other Solo
+ * chats stay separate. */
 export function bestieChat(
   channels: readonly ChannelSummary[],
   viewer: string | undefined,
   bestie: string | undefined,
   preferred?: string,
+  soloVerified = false,
 ) {
   if (!viewer || !bestie) return;
+  const exact = (channel: ChannelSummary) =>
+    !channel.cached &&
+    !channel.archived &&
+    viewerMember(channel, viewer) &&
+    onlyOther(channel.members, viewer) === bestie;
   const chats = channels.filter(
-    (channel) =>
-      channel.channelType === "dm" &&
-      !channel.cached &&
-      !channel.archived &&
-      viewerMember(channel, viewer) &&
-      onlyOther(channel.members, viewer) === bestie,
+    (channel) => channel.channelType === "dm" && exact(channel),
   );
   return (
     chats.find((channel) => channel.id === preferred) ??
+    channels.find(
+      (channel) =>
+        soloVerified &&
+        channel.id === preferred &&
+        channel.channelType === "solo" &&
+        channel.private &&
+        exact(channel),
+    ) ??
     chats
       .sort(
         (a, b) =>

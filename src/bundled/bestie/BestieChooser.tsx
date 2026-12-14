@@ -65,7 +65,7 @@ export function BestieChooser({
   const reservation = useRef<{
     agent: string;
     confirmed: boolean;
-    channel?: string | undefined;
+    chat?: string | undefined;
     ungreeted?: boolean;
   }>({ agent: "", confirmed: false });
   const beforeCreating = useRef<(() => boolean) | undefined>(undefined);
@@ -112,7 +112,7 @@ export function BestieChooser({
       // The claimed agent's greeted DM is kept before it is chosen, as the
       // claim it came from goes once it is.
       if (reservation.current.agent === pubkey)
-        rememberGreeted(pubkey, reservation.current.channel);
+        rememberGreeted(pubkey, reservation.current.chat);
       await chooseDefaultAgent(session, scope, pubkey);
       if (adopting.current?.pubkey === pubkey)
         completeAdoption(adopting.current);
@@ -152,7 +152,7 @@ export function BestieChooser({
         )
           setError(anotherDevice);
       } else if (created && unchanged()) {
-        rememberGreeted(created, reservation.current.channel);
+        rememberGreeted(created, reservation.current.chat);
         await choose(created, true, created === agent && confirmed);
       }
     } catch (reason) {
@@ -180,7 +180,7 @@ export function BestieChooser({
       if (claim)
         return {
           agent: claim.agent,
-          channel: claim.channel,
+          chat: claim.solo ?? claim.channel,
           here: await selectableAfterRefresh(session, claim.agent).catch(
             () => false,
           ),
@@ -193,22 +193,22 @@ export function BestieChooser({
   const reserve = (
     agent: string,
     confirmed: boolean,
-    channel?: string,
+    chat?: string,
     ungreeted = false,
   ) => {
-    reservation.current = { agent, confirmed, channel, ungreeted };
+    reservation.current = { agent, confirmed, chat, ungreeted };
     setCreated(agent);
   };
-  /** Saves the DM the provider greeted the owner in, which a failed write
+  /** Saves the chat the provider greeted the owner in, which a failed write
    * leaves for Try again to save. */
-  const rememberGreeted = (agent: string, channel: string | undefined) => {
+  const rememberGreeted = (agent: string, chat: string | undefined) => {
     const { ungreeted, agent: held } = reservation.current;
     // Its DM asks for the greeting, which the winning device may never have.
     if (ungreeted && held === agent && !rememberFirstAgent(scope, agent))
       throw new Error(
         "Your agent's greeting couldn’t be saved on this device. Try again.",
       );
-    if (channel && !rememberWelcomedChat(scope, agent, channel))
+    if (chat && !rememberWelcomedChat(scope, agent, chat))
       throw new Error(
         "Your chat with this agent couldn’t be saved on this device. Try again.",
       );
@@ -221,9 +221,9 @@ export function BestieChooser({
   ) => {
     if (!claimed) return false;
     followProviderName(scope, claimed.agent);
-    reserve(claimed.agent, confirmed, claimed.channel);
+    reserve(claimed.agent, confirmed, claimed.chat);
     try {
-      rememberGreeted(claimed.agent, claimed.channel);
+      rememberGreeted(claimed.agent, claimed.chat);
     } catch (reason) {
       setError(message(reason));
       return true;

@@ -89,3 +89,30 @@ it("requires the Bestie to be the one other member", () => {
     )?.id,
   ).toBe("dup");
 });
+
+it("shows the private Solo its provider greeted in only as the preferred chat, once verified", () => {
+  const solo = chat("solo", { channelType: "solo", private: true });
+  expect(bestieChat([solo], viewer, bestie, "solo", true)?.id).toBe("solo");
+  expect(bestieChat([solo], viewer, bestie, "solo")).toBeUndefined();
+  expect(bestieChat([solo], viewer, bestie, undefined, true)).toBeUndefined();
+  expect(bestieChat([chat("dm"), solo], viewer, bestie, "solo", true)?.id).toBe(
+    "solo",
+  );
+  expect(bestieChat([chat("dm"), solo], viewer, bestie, "solo")?.id).toBe("dm");
+  expect(bestieChat([chat("dm"), solo], viewer, bestie)?.id).toBe("dm");
+});
+
+it("never takes a preferred Solo that is public, archived, cached or has another roster", () => {
+  const unsuitable = [
+    chat("open", { channelType: "solo" }),
+    chat("archived", { channelType: "solo", private: true, archived: true }),
+    chat("cached", { channelType: "solo", private: true, cached: true }),
+    chat("group", {
+      channelType: "solo",
+      private: true,
+      members: [viewer, bestie, "third"],
+    }),
+  ];
+  for (const { id } of unsuitable)
+    expect(bestieChat(unsuitable, viewer, bestie, id, true)).toBeUndefined();
+});

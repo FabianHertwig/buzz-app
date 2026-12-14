@@ -402,6 +402,10 @@ export function builderlabType(
           pinned(signal, (signal) =>
             client.enqueueOwnerWelcome(welcome, signal),
           ),
+        reserveSolo: ({ signal, ...reservation }) =>
+          pinned(signal, (signal) =>
+            client.reserveOwnerSolo(reservation, signal),
+          ),
       },
       remove: ({ pubkey, signal }) =>
         pinned(signal, async (signal) => {
