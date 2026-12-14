@@ -8,6 +8,7 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
+import type { MentionPicks } from "../relay/messages";
 import { WorkspaceControl } from "../solo/WorkspaceControl";
 import {
   REPLIES_HERE_LABEL,
@@ -150,6 +151,7 @@ function NewChatEditor({
     files: AttachmentDraft,
     addressed?: readonly MentionRecipient[],
     explicitRecipientIds?: readonly string[],
+    picks?: MentionPicks,
   ) {
     const text = composerMarkdown(draft);
     if (submitting.current || !text.trim() || !available) return;
@@ -221,18 +223,34 @@ function NewChatEditor({
         );
       }
       void ready.catch(() => {});
+      // Model and effort go only to agents the first message reaches.
+      const firstPicks: MentionPicks = Object.fromEntries(
+        Object.entries(picks ?? {}).filter(([pubkey]) =>
+          members.includes(pubkey),
+        ),
+      );
       try {
         signMessageTokens(draftTokens(draft), () =>
           sendWithOwnerMentions(
             session,
             explicitRecipientIds?.filter((id) => members.includes(id)),
             () =>
-              session.messages.send(
-                channelId,
-                text,
-                members,
-                ...(uploaded.length ? [uploaded] : []),
-              ),
+              Object.keys(firstPicks).length
+                ? session.messages.send(
+                    channelId,
+                    text,
+                    members,
+                    uploaded,
+                    undefined,
+                    [],
+                    firstPicks,
+                  )
+                : session.messages.send(
+                    channelId,
+                    text,
+                    members,
+                    ...(uploaded.length ? [uploaded] : []),
+                  ),
           ),
         );
         files.clear();
@@ -331,17 +349,24 @@ function NewChatEditor({
               locked: busy,
               disabled: busy || !available,
               attachments: true,
+              models: true,
               onDraftChange: draftEdited,
               submit: (
                 draft,
                 files,
                 addressed,
-                _picks,
+                picks,
                 _draftPicks,
                 _revision,
                 explicitRecipientIds,
               ) => {
-                void start(draft, files, addressed, explicitRecipientIds);
+                void start(
+                  draft,
+                  files,
+                  addressed,
+                  explicitRecipientIds,
+                  picks,
+                );
               },
             }}
           />

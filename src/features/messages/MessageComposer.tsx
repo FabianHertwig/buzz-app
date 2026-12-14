@@ -497,6 +497,9 @@ export type MessageComposerProps = {
     allowAttachmentOnly?: boolean;
     /** New Solo chats keep their picks on the stable draft until creation. */
     modelPicksKey?: string;
+    /** Offer model and effort for the agents the first message addresses, as
+     * a channel does; submit receives the picks to send with it. */
+    models?: boolean;
     /** Told after each save whether the editor holds a draft it could not
      * save, which view state then misses. */
     unsaved?: ((held: boolean) => void) | undefined;
@@ -4139,7 +4142,9 @@ function Composer({
           captured,
           attachments.store,
           routing ? capturedRecipients : undefined,
-          ownSoloConversation ? capturedRunPicks : undefined,
+          ownSoloConversation || submission.models
+            ? capturedRunPicks
+            : undefined,
           ownSoloConversation ? capturedPicks : undefined,
           ownSoloConversation ? capturedPicksRevision : undefined,
           ...(explicit ? [explicit] : []),
@@ -5837,7 +5842,7 @@ function Composer({
               )}
               {active &&
                 !editing.target &&
-                (!submission || ownSoloConversation) &&
+                (!submission || ownSoloConversation || submission.models) &&
                 !!addressedKeys.length && (
                   <ComposerModels
                     profiles={session.profiles}
