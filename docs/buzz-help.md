@@ -925,11 +925,16 @@ Keyring.
 
 ### Notifications aren't appearing (macOS)
 
-For the selected community, the Dock badge counts unread conversations in
-Activity: mentions, direct messages and replies in threads you follow. When
-the community's relay keeps your read state, the relay supplies the number:
-unread direct messages and followed threads, plus each unread mention. It
-hides the number while Buzz is offline. When Activity has none, other unread messages show a dot; turn that off with
+For the selected community, the Dock badge number counts unread conversations
+in Activity, one each: a direct message, a thread you follow, or a
+conversation with a mention of you, so two mentions in one thread add one. In
+channels you muted only mentions count, and while Focus is on only your solo
+chats count. The number is hidden while Buzz is offline. When there is no
+number, other unread messages show a dot. When the community's relay keeps
+your read state, it can mark any conversation read, and a direct message
+unread, from another device; the dot then follows the relay's totals, which
+count a thread and each mention separately, so it can show when the number
+doesn't. Turn the dot off with
 **Settings → Notifications → Show a dot for other unread messages**. An enabled
 plugin can replace the badge with its own number, and its description explains
 what the number counts. Buzz still owns badge permission.

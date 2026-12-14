@@ -51,12 +51,19 @@ export interface ActivityFlagStorage {
   save(value: unknown): void;
 }
 
+/** The marks each running window still owes the relay, apart from the list,
+ * so one window's list save never drops another's marks. */
+export interface ActivityIntentStorage extends ActivityFlagStorage {
+  clear(): void;
+}
+
 export interface ActivityStorage {
   load(): unknown;
   save(value: unknown): void;
-  /** Forgets the list only, never `flags`. */
+  /** Forgets the list only, never `flags` or `intents`. */
   clear(): void;
   flags: ActivityFlagStorage;
+  intents: ActivityIntentStorage;
 }
 
 /** The first-page fill stops after this many pages; a list this long is
@@ -117,17 +124,51 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   }
 }
 
-/** The marks the saved record still owes the relay, with their targets and
- * order. Anything unreadable is skipped, so older data loads as none. */
-function loadIntents(storage: ActivityStorage): ReadIntent[] {
+type SavedIntents = Record<string, readonly unknown[]>;
+
+/** Each window's saved marks, by window; anything unreadable is none. */
+function loadWindows(storage: ActivityIntentStorage): SavedIntents {
   try {
-    const raw = storage.load() as Record<string, unknown> | undefined;
-    if (raw?.v !== 1 || !Array.isArray(raw.intents)) return [];
-    return raw.intents.flatMap((wire) => parseIntentWire(wire) ?? []);
+    const raw = storage.load() as Record<string, unknown> | null | undefined;
+    const windows = raw?.v === 1 ? raw.windows : undefined;
+    if (typeof windows !== "object" || !windows) return {};
+    return Object.fromEntries(
+      Object.entries(windows).filter(([, wires]) => Array.isArray(wires)),
+    ) as SavedIntents;
   } catch {
-    return [];
+    return {};
   }
 }
+
+function saveWindows(storage: ActivityIntentStorage, windows: SavedIntents) {
+  if (Object.keys(windows).length) storage.save({ v: 1, windows });
+  else storage.clear();
+}
+
+/** Saves one window's outstanding marks, leaving every other window's. */
+function saveWindowIntents(
+  storage: ActivityIntentStorage,
+  id: string,
+  wires: readonly unknown[],
+) {
+  const { [id]: _, ...others } = loadWindows(storage);
+  saveWindows(storage, wires.length ? { ...others, [id]: wires } : others);
+}
+
+/** At start, the marks every window saved and never saw answered: they are
+ * this window's to send now, in each window's order. Anything unreadable is
+ * skipped. */
+function adoptIntents(storage: ActivityIntentStorage, id: string) {
+  const wires = Object.values(loadWindows(storage)).flat();
+  const intents = wires.flatMap((wire) => parseIntentWire(wire) ?? []);
+  const own = intents.map(intentWire);
+  saveWindows(storage, own.length ? { [id]: own } : {});
+  return intents;
+}
+
+/** A name for this window's entry among the saved marks. */
+const windowId = () =>
+  globalThis.crypto?.randomUUID?.() ?? `${Date.now()}-${Math.random()}`;
 
 type Flags = Readonly<{ carried: boolean; mutesMoved: boolean }>;
 
@@ -555,11 +596,16 @@ export class ActivityStore {
   private savedIntents = NO_INTENTS;
   /** The saved record holds a list, under a marker. */
   private savedList: boolean;
+  /** This window's entry among the saved marks. */
+  private readonly window = windowId();
   private refreshed = false;
   /** Bumped by `retain`, and when each channel's rows were dropped, so a
    * read or write begun before that never brings them back. */
   private evictions = 0;
   private readonly evicted = new Map<string, number>();
+  /** The access check the last `retain` passed: a read or write begun
+   * before it installs no row for a channel it refuses, loaded then or not. */
+  private canRead: ((channelId: string) => boolean) | undefined;
   /** Marks that gave way: an answer still unknown never makes them owed. */
   private readonly gaveWay = new WeakSet<ReadIntent>();
   private failures = 0;
@@ -607,9 +653,12 @@ export class ActivityStore {
     this.confirmed = unreadKeys(this.list);
     // Marks the last run never saw answered show again and go out again,
     // after the gate, in their original order.
-    const intents = loadIntents(storage);
+    const intents = adoptIntents(storage.intents, this.window);
     if (intents.length) {
-      this.pending.add(intents, this.list, () => undefined);
+      // Not the saved list's previews: a read may have saved a newer message
+      // as one after the mark, and it must not stand in for what was marked.
+      // A restored `mark_through` covers only its own message until answered.
+      this.pending.add(intents, new ActivityList(), () => undefined);
       this.savedIntents = JSON.stringify(intents.map(intentWire));
       this.restored = true;
     }
@@ -665,42 +714,40 @@ export class ActivityStore {
     return this.outstandingIntents().map(intentWire);
   }
 
-  /** Saves the list, its marker and the outstanding marks. Stable builds
-   * read only the list and ignore `intents`. */
+  /** Saves the list and its marker, and the outstanding marks in their own
+   * key. With no marker, nothing is listed to save: a restart reads page
+   * one. */
   private persist() {
     if (this.closed) return;
-    const intents = this.outstanding();
+    this.saveIntents();
     const { marker } = this.list;
-    if (marker === null) return this.persistIntentsOnly(intents);
-    this.savedIntents = JSON.stringify(intents);
+    if (marker === null) return this.forgetList();
     this.savedList = true;
     this.storage.save({
       v: 1,
       marker,
       rows: this.list.wire(),
       totals: this.list.totals,
-      ...(intents.length ? { intents } : {}),
     });
   }
 
-  /** Before any list has loaded, a record with no marker holds only the
-   * outstanding marks, and is dropped when none are left. */
-  private persistIntentsOnly(intents: readonly unknown[]) {
-    const saved = JSON.stringify(intents);
-    if (saved === this.savedIntents && !this.savedList) return;
-    this.savedIntents = saved;
+  private forgetList() {
+    if (!this.savedList) return;
     this.savedList = false;
-    if (intents.length) this.storage.save({ v: 1, intents });
-    else this.storage.clear();
+    this.storage.clear();
   }
 
-  /** Saves again when the outstanding marks differ from what is saved. */
+  /** Saves this window's outstanding marks when they differ from what is
+   * saved; other windows' entries stay as they are. */
   private saveIntents() {
     const quiet = !this.owed.length && !this.resending.length;
     if (quiet && !this.pending.shown.length && this.savedIntents === NO_INTENTS)
       return;
-    if (JSON.stringify(this.outstanding()) !== this.savedIntents)
-      this.persist();
+    const intents = this.outstanding();
+    const saved = JSON.stringify(intents);
+    if (saved === this.savedIntents) return;
+    this.savedIntents = saved;
+    saveWindowIntents(this.storage.intents, this.window, intents);
   }
 
   /** Saves the flags, keeping any another window saved on: an older window
@@ -904,11 +951,11 @@ export class ActivityStore {
    * since it was sent may hold a newer change to one of them, such as another
    * device's flag, under a marker past it, so the next `since` would skip it.
    * Going back to the marker the write was sent at re-delivers it; rows are
-   * idempotent. With no marker then, nothing was listed to be newer. */
+   * idempotent. Sent with no marker, as page one was loading, going back
+   * means reading page one again. */
   private rewind(marker: string | null) {
     // No marker now is already the furthest back: page one comes next.
-    if (marker === null || this.list.marker === null) return;
-    if (this.list.marker === marker) return;
+    if (this.list.marker === null || this.list.marker === marker) return;
     this.list.marker = marker;
     void this.sync();
   }
@@ -1128,10 +1175,17 @@ export class ActivityStore {
    * in `retain`. */
   private fence(list: ActivityList, since: number) {
     if (since === this.evictions) return;
-    const gone = new Set<string>();
+    const gone = this.refusedIn(list);
     for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
     list.marker = null;
+  }
+
+  /** The channels in `list` the last `retain`'s access check refuses. */
+  private refusedIn(list: ActivityList) {
+    const canRead = this.canRead ?? (() => true);
+    const channels = [...list.rows.values()].map((row) => row.channelId);
+    return new Set(channels.filter((id) => !canRead(id)));
   }
 
   /** Access to some channels was lost: drops the rows and threads of every
@@ -1139,6 +1193,7 @@ export class ActivityStore {
    * from the saved list, and reads page one. */
   retain(canRead: (channelId: string) => boolean) {
     if (this.closed) return;
+    this.canRead = canRead;
     const gone = new Set<string>();
     const refused = (channelId: string) => {
       if (!canRead(channelId)) gone.add(channelId);
@@ -1146,7 +1201,8 @@ export class ActivityStore {
     for (const row of this.list.rows.values()) refused(row.channelId);
     for (const intent of this.outstandingIntents())
       refused(intent.target.channelId);
-    if (!gone.size) return;
+    // A read in flight may bring a lost channel the list never held.
+    if (!gone.size && !this.reading) return;
     this.evictions++;
     for (const id of gone) this.evicted.set(id, this.evictions);
     this.list.dropChannels(gone);
@@ -1182,9 +1238,10 @@ export class ActivityStore {
     this.wrote.clear();
     this.resending = [];
     this.restored = false;
-    this.savedIntents = NO_INTENTS;
+    this.saveIntents();
     this.savedList = false;
     this.evicted.clear();
+    this.canRead = undefined;
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;
@@ -1236,13 +1293,16 @@ function localStorageKey(key: string) {
 
 const activityStorageKey = (scope: string) => `buzz-activity-v2:${scope}`;
 const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
+const activityIntentsKey = (scope: string) =>
+  `buzz-activity-intents-v1:${scope}`;
 
-/** The list and its flags under one partition. */
+/** The list, its flags and the outstanding marks under one partition. */
 export function browserActivityStorage(scope: string): ActivityStorage {
   const flags = localStorageKey(activityFlagsKey(scope));
   return {
     ...localStorageKey(activityStorageKey(scope)),
     flags: { load: flags.load, save: flags.save },
+    intents: localStorageKey(activityIntentsKey(scope)),
   };
 }
 
@@ -1251,11 +1311,14 @@ export function browserActivityStorage(scope: string): ActivityStorage {
  * and mute move ran, as `clear` does: running them again would carry stale
  * NIP-RS unread. */
 export function forgetActivityList(scope: string) {
-  browserActivityStorage(scope).clear();
+  const storage = browserActivityStorage(scope);
+  storage.clear();
+  storage.intents.clear();
 }
 
-/** Sign-out and partition erase: the list and its flags. */
+/** Sign-out and partition erase: the list, its flags and the saved marks. */
 export function purgeActivityStorage(scope: string) {
   localStorageKey(activityStorageKey(scope)).clear();
   localStorageKey(activityFlagsKey(scope)).clear();
+  localStorageKey(activityIntentsKey(scope)).clear();
 }
