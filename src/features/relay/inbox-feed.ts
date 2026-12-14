@@ -269,8 +269,15 @@ export function createInboxFeed({
   }
   const retainedIncomplete = () =>
     freezeArray(snapshot.incomplete.filter((id) => retainedEvent(id)));
+  // Restart mention history without treating the independent reaction feed as
+  // disconnected. Confirmed membership and mute changes invalidate its cursor.
+  const restart = () => {
+    clear(retainedIncomplete(), false);
+    return refresh();
+  };
   return Object.freeze({
     reactions,
+    restart,
     snapshot: () => snapshot,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -283,10 +290,7 @@ export function createInboxFeed({
     refresh: () => refresh(),
     more: () => refresh(false),
     muteChanged() {
-      if (requested) {
-        clear(retainedIncomplete(), false);
-        void refresh();
-      }
+      if (requested) void restart();
     },
     stale() {
       reactions.stale();
