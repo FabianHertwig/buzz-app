@@ -2,6 +2,7 @@
  * the wire rows it returns. */
 
 import type { ActivityApiHost } from "./activity-api";
+import { createActivityStore } from "./activity-store";
 import type { ActivityStorage } from "./activity-storage";
 
 export const CHANNEL = "a5f83450-f4a9-41a6-8190-73d99d534a8e";
@@ -151,4 +152,46 @@ export function memoryStorage(
     intents,
   };
   return storage;
+}
+
+export const firstPage = (
+  rows: unknown[],
+  extra: Record<string, unknown> = {},
+) => ({
+  rows,
+  totals: totals({ channel: 1, thread: 1 }),
+  next: null,
+  marker: "100.5",
+  ...extra,
+});
+
+/** Holds every write until `release`; `waiting` says one is held. */
+export function holdWrites(relay: ReturnType<typeof scriptedRelay>) {
+  const request = relay.host.request;
+  const held: (() => void)[] = [];
+  relay.host.request = async (path, body, signal) => {
+    if (body !== undefined) await new Promise<void>((go) => held.push(go));
+    return request(path, body, signal);
+  };
+  return {
+    waiting: () => held.length > 0,
+    release: () => {
+      for (const go of held.splice(0)) go();
+    },
+  };
+}
+
+export const markUnread = {
+  type: "mark_unread",
+  target: { channelId: CHANNEL },
+} as const;
+
+export function loaded(
+  rows: unknown[] = [conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)],
+) {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  relay.read(firstPage(rows));
+  const store = createActivityStore({ host: relay.host, storage });
+  return { relay, storage, store };
 }

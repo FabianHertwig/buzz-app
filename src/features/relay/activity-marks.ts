@@ -106,8 +106,9 @@ export class MarkLedger {
     const newer = marks.some(
       (other) => kind(other) && (this.times.get(other) ?? -1) > (at ?? -1),
     );
-    if (newer) return;
+    // Its time goes with it either way: it is saved again with the mark.
     if (at !== undefined) this.times.set(intent, at);
+    if (newer) return;
     this.marks.set(scope, [...marks.filter((other) => !kind(other)), intent]);
   }
 }

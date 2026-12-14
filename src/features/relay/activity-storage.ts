@@ -288,13 +288,28 @@ export function browserActivityStorage(scope: string): ActivityStorage {
  * NIP-RS unread. A key that cannot be removed throws, so the caller's purge
  * reports it. */
 export function forgetActivityList(scope: string) {
-  localStorageKey(activityStorageKey(scope)).purge();
-  localStorageKey(activityIntentsKey(scope)).purge();
+  purgeKeys([activityStorageKey(scope), activityIntentsKey(scope)]);
+}
+
+/** Removes every key, even after one fails, then rethrows the first failure,
+ * so one key that cannot go does not leave the others on disk. */
+function purgeKeys(keys: readonly string[]) {
+  const failures = keys.flatMap((key) => {
+    try {
+      localStorageKey(key).purge();
+      return [];
+    } catch (error) {
+      return [error];
+    }
+  });
+  if (failures.length) throw failures[0];
 }
 
 /** Sign-out and partition erase: the list, its flags and the saved marks. */
 export function purgeActivityStorage(scope: string) {
-  localStorageKey(activityStorageKey(scope)).purge();
-  localStorageKey(activityFlagsKey(scope)).purge();
-  localStorageKey(activityIntentsKey(scope)).purge();
+  purgeKeys([
+    activityStorageKey(scope),
+    activityFlagsKey(scope),
+    activityIntentsKey(scope),
+  ]);
 }
