@@ -1129,7 +1129,7 @@ test("a read does not keep a phantom unread DM or drop a live one", async () => 
   expect(state()).toEqual({ unread: true, dm: 1 });
 });
 
-test("Clear cache forgets the saved list but keeps the carryover and mute flags", async () => {
+test("Clear cache forgets the saved list and marks but keeps the carryover and mute flags", async () => {
   const values = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => values.get(key) ?? null,
@@ -1149,14 +1149,18 @@ test("Clear cache forgets the saved list but keeps the carryover and mute flags"
     totals: totals({ channel: 1 }),
   });
   storage.flags.save({ v: 1, carried: true, mutesMoved: false });
+  const marks = { v: 1, windows: { other: [{ type: "mark_read" }] } };
+  storage.intents.save(marks);
   await purge();
   expect(storage.load()).toBe(null);
+  expect(storage.intents.load()).toBe(null);
   expect(storage.flags.load()).toEqual({
     v: 1,
     carried: true,
     mutesMoved: false,
   });
-  // Erasing the partition forgets the flags too.
+  // Erasing the partition forgets the flags and any marks saved since.
+  storage.intents.save(marks);
   purgeActivityStorage(relayPartition(origin, ME));
   expect(values.size).toBe(0);
 });
