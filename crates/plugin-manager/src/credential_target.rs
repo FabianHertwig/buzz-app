@@ -89,6 +89,10 @@ impl Incarnation {
     }
 }
 
+/// The registry lock, held: no management in any copy of Buzz using this
+/// profile commits until it drops.
+pub struct RegistryHold(#[allow(dead_code)] File);
+
 /// An enabled plugin's declared credential slot, as its current release says.
 pub struct CredentialTarget {
     pub id: String,
@@ -211,6 +215,22 @@ impl Manager {
             return Err(CHANGED.into());
         }
         Ok(())
+    }
+
+    /// [`Self::credential_current`], then the registry lock while the
+    /// registry is still the file `target` was read from, so `target` stands
+    /// until the hold drops.
+    pub fn credential_held(
+        &self,
+        target: &CredentialTarget,
+        viewer: &str,
+    ) -> std::result::Result<RegistryHold, Stale> {
+        self.credential_current(target, viewer)?;
+        let lock = self.try_lock()?;
+        if !Incarnation::of(&self.root.join("registry.json"))?.same(&target.registry) {
+            return Err(CHANGED.into());
+        }
+        Ok(RegistryHold(lock))
     }
 
     fn registry_seen(&self) -> std::result::Result<(Registry, Incarnation), Stale> {

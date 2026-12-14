@@ -858,6 +858,11 @@ impl Hold {
     fn after_commit(f: &Fixture) -> Arc<Self> {
         Self::install(&f.secrets.0.after_commit)
     }
+    /// Once a request's answer is chosen, before its registry hold is let
+    /// go. It blocks the request's own task, and so one runtime worker.
+    pub(crate) fn answer_chosen(f: &Fixture) -> Arc<Self> {
+        Self::install(&f.secrets.0.answer_chosen)
+    }
     fn install(hook: &Hook) -> Arc<Self> {
         let gate = Arc::new(Self::default());
         let hold = gate.clone();

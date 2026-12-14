@@ -150,8 +150,12 @@ would exceed it is refused until you clear another credential.
   unknown outcome; nothing is undone. A request already sent runs on its own
   copy of the value, so nothing waits for it. A change to the saved value,
   here or from another copy, can't recall a sent request, and Buzz still
-  removes echoes of the original value. Replacing the plugin registry in any
-  copy discards the response.
+  removes echoes of the original value. A plugin change in any copy before
+  the answer is chosen discards it; Buzz checks the release once more and
+  holds off plugin changes until it has chosen. A plugin change in another
+  copy can't stop a request that copy didn't start, even one not yet sent.
+  A sign-out in another copy doesn't wait for a request already sent, but
+  its answer is discarded.
 - Sign out is recorded beside the app's data, shared by every copy using that
   data folder, and the next launch there finishes it: it deletes the departing
   identity's item for the plugin home, and Sign out and erase deletes every

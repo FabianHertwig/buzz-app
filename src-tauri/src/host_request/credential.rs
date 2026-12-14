@@ -5,8 +5,12 @@
 //! The request task keeps the sign-out fence until it ends. The original
 //! value travels with the request and its echo scrubber, so a later save
 //! cannot change either, and nothing waits for the request. The answer is
-//! chosen only if the vault still admits work and the release still stands
-//! when checked after the response. That check needs no key-store worker.
+//! chosen only if the vault still admits work and the release still stands,
+//! checked after the response under the registry lock, which is held until
+//! the answer is chosen, so no copy's management commits in between. That
+//! check needs no key-store worker. Management in another copy that commits
+//! after the credential is read and before the request reaches the network
+//! doesn't stop it; its answer is then discarded.
 //!
 //! Local retirement stops dispatch or discards an outstanding response.
 //! An issued request is never retried. A failed or repeated call can report
@@ -247,6 +251,8 @@ async fn run(
     consume: Option<impl FnOnce() -> Result<(), String>>,
 ) -> Result<HostResponse, Failure> {
     let issued = async {
+        // Built first, so nothing slow runs between the read and the send.
+        let client = client(true)?;
         let prepared = Arc::new(prepared);
         let check = prepared.clone();
         let (live, read) = live
@@ -261,7 +267,6 @@ async fn run(
         let (name, value) = credential_header(&target.slot, &saved)?;
         let scrubber = Scrubber::new(&saved);
         drop(saved);
-        let client = client(true)?;
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let mut headers = prepared.headers.clone();
         headers.insert(name, value);
@@ -302,14 +307,15 @@ async fn run(
                     .map_err(|_| UNADMITTED.to_owned())
                     .and_then(|()| {
                         manager
-                            .credential_current(&target, &viewer)
+                            .credential_held(&target, &viewer)
                             .map_err(|_| STALE.to_owned())
                     });
                 (checked, current)
             })
             .await
             .map_err(|_| WORKER.to_owned())?;
-        current?;
+        // Held until the answer is chosen.
+        let held = current?;
         live.deliver(&identity, deadline).map_err(|error| {
             if error == LATE_REQUEST {
                 TIMED_OUT
@@ -318,7 +324,9 @@ async fn run(
             }
             .to_owned()
         })?;
-        drop(live);
+        #[cfg(test)]
+        live.answer_chosen();
+        drop((held, live));
         checked
     };
     answered.await.map_err(Failure::Unknown)

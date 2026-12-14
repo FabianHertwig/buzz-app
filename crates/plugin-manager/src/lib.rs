@@ -17,7 +17,7 @@ use std::{
 pub mod access;
 pub mod automatic;
 mod credential_target;
-pub use credential_target::{CredentialTarget, Retire, Stale};
+pub use credential_target::{CredentialTarget, RegistryHold, Retire, Stale};
 pub mod gateway;
 pub mod imports;
 pub mod managed;
@@ -4137,6 +4137,20 @@ mod tests {
             before
         );
         assert!(manager.credential_current(&form, &viewer).is_err());
+        // While a current target is held, no copy's management commits.
+        let form = target(&manager).unwrap();
+        let held = manager.credential_held(&form, &viewer).unwrap();
+        let disabling = std::thread::spawn({
+            let other = other.clone();
+            move || other.change("disable", "example.page").map(drop)
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(!disabling.is_finished());
+        drop(held);
+        disabling.join().unwrap().unwrap();
+        assert!(manager.credential_held(&form, &viewer).is_err());
+        other.change("enable", "example.page").unwrap();
+        let form = target(&manager).unwrap();
         // A new save of what the form shows may authorize it afresh.
         let attempt = manager.credential_attempt(&form, &viewer).unwrap();
         manager.credential_current(&attempt, &viewer).unwrap();

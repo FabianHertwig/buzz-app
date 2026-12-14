@@ -386,6 +386,10 @@ struct Owner {
     /// vault, so tests can hold it there.
     #[cfg(test)]
     after_commit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Runs once a request's answer is chosen, before the registry hold it
+    /// was chosen under is let go, so tests can hold it there.
+    #[cfg(test)]
+    answer_chosen: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 /// Holds a custody worker's place until the worker itself returns.
@@ -442,6 +446,8 @@ impl HostSecrets {
             notify: OnceLock::new(),
             #[cfg(test)]
             after_commit: Mutex::new(None),
+            #[cfg(test)]
+            answer_chosen: Mutex::new(None),
         }))
     }
     /// Where status invalidations go: the main window, once the app exists.
@@ -1394,6 +1400,13 @@ impl Live {
     /// finished; see [`Vault::check`]. Blocking.
     pub(crate) fn check(&self) -> Result<(), secret_vault::Error> {
         self.vault.check()
+    }
+    #[cfg(test)]
+    pub(crate) fn answer_chosen(&self) {
+        let hook = self.owner.0.answer_chosen.lock().unwrap().clone();
+        if let Some(hook) = hook {
+            hook();
+        }
     }
     /// The request's handoff: `send` runs under the state gate, only while
     /// this request is unretired, its page and identity current and its

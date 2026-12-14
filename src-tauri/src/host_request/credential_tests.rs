@@ -3,11 +3,11 @@
 //! HTTPS server that trusts nothing but its test root.
 use super::credential::{self, Authorize};
 use super::*;
-use crate::host_secrets::tests::{fixture_for, Fixture, PLUGIN};
+use crate::host_secrets::tests::{fixture_for, Fixture, Hold, PLUGIN};
 use crate::host_secrets::{HostSecrets, Mode};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzzodz_plugins::secret_vault::Vault;
-use buzzodz_plugins::Retire;
+use buzzodz_plugins::{Manager, Retire};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -681,6 +681,23 @@ async fn an_answer_is_chosen_only_while_the_vault_still_admits_work() {
     let mut server = server().await;
     let f = plugin(&server.origin);
     let url = format!("{}/v1/items", server.origin);
+    // Another copy's management commits only once the answer is chosen.
+    let other = Manager::open(Some(f.plugins.clone()), "test", false).unwrap();
+    let gate = Hold::answer_chosen(&f);
+    let running = start(&f, "main", input(url.clone(), "GET", "api"), None);
+    let request = server.next().await;
+    request.reply.send(json("{}")).unwrap();
+    gate.reached().await;
+    let disabling = std::thread::spawn(move || other.change("disable", PLUGIN).map(drop));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!disabling.is_finished());
+    gate.release();
+    assert!(running.await.unwrap().is_ok());
+    disabling.join().unwrap().unwrap();
+    f.manager.change("enable", PLUGIN).unwrap();
+    f.vault
+        .save(&f.viewer, &f.profile, PLUGIN, &f.slot, VALUE.as_bytes())
+        .unwrap();
     // A sign-out finished elsewhere after the handoff: the answer is
     // discarded, never retried.
     let running = start(&f, "main", input(url, "GET", "api"), None);
@@ -692,7 +709,7 @@ async fn an_answer_is_chosen_only_while_the_vault_still_admits_work() {
         error.contains("custody") && error.ends_with("outcome unknown"),
         "{error}"
     );
-    assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
+    assert_eq!(server.accepted.load(Ordering::SeqCst), 2);
     f.idle().await;
 }
 
