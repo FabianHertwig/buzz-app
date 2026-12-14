@@ -11,6 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { ChannelActivityPopover } from "./ChannelActivityPopover";
+import { stepConversation } from "./conversation-rows";
 import { Button } from "../../shared/design-system/ui/Button";
 import { ChannelSidebarRows } from "../../features/channel-navigation/ChannelSidebarRows";
 import type { RelaySession } from "../../features/relay/session";
@@ -830,6 +831,96 @@ test("a press while there is no activity does not block the hover preview once a
     for (const listener of listeners) listener();
   });
   await user.hover(trigger);
+  expect(
+    await screen.findByRole("dialog", { name: "Activity in Studio" }),
+  ).toBeVisible();
+});
+
+test("keyboard conversation stepping activates the row without opening its Activity popup", async () => {
+  const user = userEvent.setup();
+  const selectStudio = vi.fn();
+  const snapshot: ThreadActivitySnapshot = {
+    channelId: "studio",
+    items: [
+      {
+        channelId: "studio",
+        rootId: "thread",
+        latestMessageId: "message",
+        authorId: "alex",
+        createdAt: 1,
+        preview: "Please review the designs",
+        unreadCount: 1,
+      },
+    ],
+    coverage: "observed",
+    freshness: "observed",
+  };
+  const session = {
+    unread: {
+      activity: () => snapshot,
+      inbox: () => ({
+        status: "ready" as const,
+        items: [],
+        freshness: "unknown" as const,
+      }),
+      subscribeInbox: () => () => {},
+      subscribeActivity: () => () => {},
+    },
+    profiles: {
+      snapshot: () => new Map(),
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    agentChoices: { snapshot: () => ({ identities: [] }) },
+    inboxFeed: settledFeed,
+  } as unknown as RelaySession;
+  render(
+    <nav aria-label="Subscribed channels">
+      <button
+        type="button"
+        data-solo-destination-id="item-1"
+        aria-current="page"
+      >
+        Fix the release checklist
+      </button>
+      <ChannelActivityPopover
+        session={session}
+        channelId="studio"
+        channelName="Studio"
+        trigger={
+          <Button data-channel-id="studio" onClick={selectStudio}>
+            Studio
+          </Button>
+        }
+        onOpenThread={vi.fn()}
+        onOpenMention={vi.fn()}
+      />
+    </nav>,
+  );
+  const pluginRow = screen.getByRole("button", {
+    name: "Fix the release checklist",
+  });
+  const studioRow = screen.getByRole("button", { name: "Studio" });
+  pluginRow.focus();
+  act(() => {
+    stepConversation("next", false);
+  });
+  expect(selectStudio).toHaveBeenCalledTimes(1);
+  expect(
+    screen.queryByRole("dialog", { name: "Activity in Studio" }),
+  ).toBeNull();
+
+  // Stepping onto an already-focused row still skips the popup, while Enter opens it.
+  studioRow.focus();
+  act(() => {
+    stepConversation("next", false);
+  });
+  expect(selectStudio).toHaveBeenCalledTimes(2);
+  expect(
+    screen.queryByRole("dialog", { name: "Activity in Studio" }),
+  ).toBeNull();
+
+  await user.keyboard("{Enter}");
   expect(
     await screen.findByRole("dialog", { name: "Activity in Studio" }),
   ).toBeVisible();

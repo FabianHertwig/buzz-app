@@ -33,6 +33,11 @@
 .buzz-scroll-row:has(> :not([hidden]) ~ :not([hidden])) > * {
   max-width: calc(100% - var(--space-8));
 }
+/* Until someone moves the row it rests at its start: snapping would carry it
+   off to keep its item in place when items draw in ahead of that one. */
+.buzz-scroll-row:not([data-moved]) {
+  scroll-snap-type: none;
+}
 /* A drag, and the glide after it, place the row themselves. */
 .buzz-scroll-row:is([data-dragging], [data-settling]) {
   scroll-snap-type: none;

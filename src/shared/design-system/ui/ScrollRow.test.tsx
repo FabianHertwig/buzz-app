@@ -89,3 +89,34 @@ it("glides past a hidden item rather than stopping on it", () => {
   // Let go at 250 with no speed: the nearest item start is the first's.
   expect(left).toBe(0);
 });
+
+it("settles the first sideways wheel on an item, though snapping starts with it", async () => {
+  render(
+    <ScrollRow data-testid="row">
+      <div data-testid="first">First</div>
+      <div data-testid="second">Second</div>
+    </ScrollRow>,
+  );
+  const row = screen.getByTestId("row");
+  let left = 0;
+  Object.defineProperties(row, {
+    scrollWidth: { value: 800 },
+    clientWidth: { value: 400 },
+    scrollLeft: { get: () => left, set: (value: number) => (left = value) },
+  });
+  for (const [testId, start] of [
+    ["first", 0],
+    ["second", 150],
+  ] as const) {
+    const item = screen.getByTestId(testId);
+    const box = () => ({ left: start - left }) as DOMRect;
+    item.getBoundingClientRect = box;
+    item.getClientRects = () => [box()] as unknown as DOMRectList;
+  }
+  fireEvent.wheel(row, { deltaX: 120 });
+  // The browser scrolled the row before its snapping applied.
+  left = 120;
+  fireEvent.scroll(row);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  expect(left).toBe(150);
+});

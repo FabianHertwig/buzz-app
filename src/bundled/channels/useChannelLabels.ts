@@ -4,6 +4,7 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
 import { selectProfiles } from "../../features/relay/profile-selection";
+import { useProfileGeneration } from "../../features/relay/react";
 import {
   dmNamedParticipants,
   sortParticipantNames,
@@ -34,17 +35,20 @@ export function useChannelLabels(
     [channels],
   );
   const ids = useMemo(() => (key ? key.split(":") : []), [key]);
-  const selection = useMemo(() => selectProfiles(queries, ids), [queries, ids]);
+  // This inventory includes offscreen rows and must not pin the whole base.
+  // The directory already protects a bounded set of DM partners.
+  const selection = useMemo(
+    () => selectProfiles(queries, ids, { retain: false }),
+    [queries, ids],
+  );
   const profiles = useSyncExternalStore(
     selection.subscribe,
     selection.snapshot,
     selection.snapshot,
   );
-  // A name read can come back empty or fail (offline), and a full cache clear
-  // empties the directory, without changing DM participants. Retry missing
-  // names when channel membership changes, not for message previews/renders;
-  // keep enrichment in the background, which skips names a read on this
-  // connection found absent.
+  // Enrich once per participant or channel-list change and after a purge.
+  // Don't refill offscreen labels on each eviction: another view may need
+  // that cache room. Background enrichment also skips known absences.
   const membership = useMemo(
     () =>
       roster
@@ -53,11 +57,15 @@ export function useChannelLabels(
         .join(":"),
     [roster],
   );
-  const missing = ids.filter((id) => !profiles.has(id)).join(":");
+  const generation = useProfileGeneration(queries);
   useEffect(() => {
-    if (membership && missing)
-      void queries.ensure(missing.split(":"), "background").catch(() => {});
-  }, [queries, missing, membership]);
+    if (!membership) return;
+    void generation;
+    const loaded = queries.snapshot();
+    const missing = ids.filter((id) => !loaded.has(id));
+    if (missing.length)
+      void queries.ensure(missing, "background").catch(() => {});
+  }, [queries, ids, membership, generation]);
   const labelled = useRef(
     new WeakMap<
       ChannelSummary,

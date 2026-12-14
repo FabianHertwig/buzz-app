@@ -1,5 +1,7 @@
 import type { ArtifactSummaryReader } from "../relay/artifact-summaries";
+import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import type { PublishOptions } from "../../buzz-mcp/client";
+import type { MemoryDelete, MemoryWrite } from "../../buzz-mcp/memory-write";
 import type {
   AgentModelSettings,
   AgentModelSettingsContext,
@@ -12,6 +14,7 @@ import type {
   RoutedInvocation,
 } from "./session-admission";
 import type { MentionPlacement, MentionPlacer } from "./mention-placement";
+import type { MentionContextSource } from "./mention-context";
 import type {
   AgentExecution,
   AgentExecutionBinding,
@@ -533,6 +536,9 @@ export type AgentHandle = Readonly<{
    * any reconnect. With `gateway`, for a gateway turn, it then waits for
    * the gateway access check a reload started. Says whether it waited. */
   settle?(signal: AbortSignal, gateway?: boolean): Promise<boolean>;
+  /** Its community's verified-profile authority now, undefined while the
+   * community advertises none or is not connected. */
+  verifiedProfileAuthority?(): VerifiedProfileAuthority | undefined;
   /** Installed local types and owner-reviewed creation requests. */
   agentTypes?(): readonly Readonly<{ key: string; title: string }>[];
   createAgent?(
@@ -974,6 +980,8 @@ export type Model = Readonly<{
   efforts: readonly Effort[];
   /** The effort a run on it uses without a pick, when known. */
   effort?: string;
+  /** The concrete provider model ID when `id` is an alias (e.g. `opus`). */
+  resolvedModel?: string;
 }>;
 /** The models an owner can pick from, and the id of the one used without a pick. */
 export type Models = Readonly<{
@@ -1139,6 +1147,11 @@ export type AgentType<Config = unknown> = {
     agent?: AgentCreateProps<Config>["agent"];
     disabled: boolean;
   }>;
+  /** Recovery action beside a failed creation or unfinished setup. The host
+   * keeps the error message visible and passes the original failure. A host
+   * that would cover where the action navigates, such as a dialog, passes
+   * `close`: call it before navigating away. */
+  SetupErrorAction?: ComponentType<{ error: unknown; close?(): void }>;
   /** Provider-owned account notice, pinned outside the agent's tab content.
    * Return null when no account notice is needed. The active settings view may
    * replace this slot through the AgentSaveFooter context's setPanelNotice(content),
@@ -1536,6 +1549,9 @@ export type AgentsSnapshot = Readonly<{
   /** Running agents that were working when the app last closed or reloaded,
    * until the owner resumes or forgets those turns. */
   interrupted: readonly Agent[];
+  /** Interrupted agents this page resumed without asking, as the owner chose
+   * in Settings, until the owner dismisses the notice that says so. */
+  resumedAutomatically?: readonly Agent[];
   /** Local event-watch history failures for the viewer's running agents.
    * Absent on older hosts. Runtime only, cleared on app restart. */
   watchReadFailures?: readonly WatchReadFailure[];
@@ -1646,6 +1662,11 @@ export type Agents = {
    * reload that stops the turn resumes it in the same place, with the same
    * notes. Feature-detect. */
   registerMentionPlacement?(placer: MentionPlacer): void;
+  /** Supplies a private note for the first delivery of an admitted, signed
+   * owner mention that starts at a channel root. Sources return local text synchronously.
+   * The host caps their combined text at 2,000 characters and gives it only
+   * to this request. Feature-detect on older hosts. */
+  registerMentionContext?(source: MentionContextSource): void;
   registerExecution(provider: AgentExecutionProvider): void;
   /** Select the adapter while the agent is idle. This is write-once. */
   bindExecution(
@@ -1705,6 +1726,25 @@ export type Agents = {
    * device only while such a plugin is on; with none, it is off for every
    * agent. */
   controlAttention(): void;
+  /** Whether the owner can edit this agent's memory here: its key is on
+   * this device. A hosted agent's memory is read-only. */
+  memoryEditable(agent: Agent): boolean;
+  /** Bundled plugins only: writes memory entry `slug` as the agent, for the
+   * Memory tab. Creates it without `expected`, otherwise replaces it only
+   * while it is at version `expected`. */
+  writeMemory(
+    agent: Agent,
+    slug: string,
+    body: string,
+    expected: string | undefined,
+  ): Promise<MemoryWrite>;
+  /** Bundled plugins only: deletes `mem/` entry `slug` as the agent, for the
+   * Memory tab, only while it is at version `expected`. */
+  deleteMemory(
+    agent: Agent,
+    slug: string,
+    expected: string,
+  ): Promise<MemoryDelete>;
   /** Adds a tool to every agent session in the app, beside the Buzz tools.
    * The tool acts as the agent, like the rest of a trusted plugin's code
    * acts as its owner. A session lists
@@ -1881,9 +1921,14 @@ export type Agents = {
   resumeInterrupted(): void;
   /** Forgets the turns `interrupted` agents were working on. */
   dismissInterrupted(): void;
+  /** Clears `resumedAutomatically`. */
+  dismissResumedAutomatically?(): void;
   /** Each mention an `interrupted` agent was working on, with its channel
    * when this device knows it. */
   interruptedTurns(agent: Agent): readonly InterruptedTurn[];
+  /** Whether a change of harness stopped some of an `interrupted` agent's
+   * turns, rather than Buzz closing or reloading. */
+  interruptedBySwitch(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;
@@ -1987,12 +2032,16 @@ export type Agents = {
   /** Makes it an agent of `type` in every community it is in, keeping its
    * identity and attention. Its new config is the type's defaults with
    * whatever the old type carries and the new one adopts, or the reviewed
-   * destination draft; returns what of the old config stayed behind.
-   * Refused mid-turn. */
+   * destination draft, saved against the `base` its preview showed; returns
+   * what of the old config stayed behind. Once it can save, it stops any turn
+   * the agent is working on, in every community, leaving the mentions it
+   * stopped `interrupted` for the owner to resume. */
   retype(
     agent: AgentKey,
     type: string,
     change?: Readonly<{ config: unknown }>,
+    base?: ConfigBase,
+    onRevision?: (side: Side, revision: string) => void,
   ): Promise<readonly (keyof Carry)[]>;
   /** Stops it for good, leaves its channels and archives it in its
    * community, and only then deletes its record, key and settings. When that

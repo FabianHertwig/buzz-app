@@ -7,6 +7,7 @@
 // The Buzz side (owner check, conversation context, memory, replies) follows
 // the goose runtime's.
 import { type AgentKey, pubkeyOf } from "../../features/agents/membership";
+import { takeNotesForActualTurn } from "../../features/agents/mention-context";
 import type { Context, Memories } from "../../buzz-mcp/client";
 import {
   MemoryReads,
@@ -601,7 +602,10 @@ export class AcpRuntime {
           ? ((await wakeText?.()) ?? wake.text)
           : undefined;
         if (!settled)
-          notes = [...notes, ...(agent.notes?.(channel, noteRoot) ?? [])];
+          notes = [
+            ...notes,
+            ...takeNotesForActualTurn(agent, channel, noteRoot, place.root),
+          ];
         const prompt = turnPrompt({
           ...turn,
           agent: agent.key,
@@ -939,6 +943,7 @@ export class AcpRuntime {
       context: unseen,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(project ? { project } : {}),
     };
