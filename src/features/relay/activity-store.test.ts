@@ -1805,6 +1805,18 @@ test("a mark made while a start adopts a closed window's marks goes after them",
   ]);
 });
 
+test("a read with no closed window's marks to take leaves the saved marks alone", async () => {
+  const { other, second } = await twoWindows();
+  const saved = vi.spyOn(localStorage, "setItem");
+  other.read({ rows: [], marker: "102.0" });
+  await second.sync();
+  await adoption();
+  const intentSaves = saved.mock.calls.filter(([key]) =>
+    key.startsWith("buzz-activity-intents-v1:"),
+  );
+  expect(intentSaves).toEqual([]);
+});
+
 test("a window that closes while another runs hands its unanswered mark to the other's next read", async () => {
   const { first, other, second } = await twoWindows();
   expect(other.writes()).toEqual([]);
@@ -1851,6 +1863,35 @@ test("a window whose lock is refused still sends its marks", async () => {
   expect(relay.writes().map((request) => request.body)).toEqual([unreadBody]);
 });
 
+test("a start waits only so long for its own window's lock", async () => {
+  // A lock manager that never grants, honouring only an abort.
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: (_name: string, options: { signal?: AbortSignal }) =>
+        new Promise((_granted, refused) =>
+          options.signal?.addEventListener("abort", () =>
+            refused(new Error("AbortError")),
+          ),
+        ),
+      query: async () => ({}),
+    },
+  });
+  const open = sharedWindows();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({ host: relay.host, storage: open() });
+  await store.sync();
+  store.settleCarryover();
+  relay.write(applied(1));
+  const sending = store.send([markUnread]);
+  await vi.advanceTimersByTimeAsync(ADOPT_WAIT_MS - 1);
+  expect(relay.writes()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  await sending;
+  expect(relay.writes().map((request) => request.body)).toEqual([unreadBody]);
+});
+
 test("a start waits only so long for a stalled window's adoption", async () => {
   const open = sharedWindows();
   const release = await stallAdoption(open.scope);
@@ -1890,6 +1931,13 @@ test("a window cleared while it waits to adopt takes no closed window's marks", 
   await second.sync();
   await adoption();
   expect(other.writes()).toEqual([]);
+  // Dropped, not left for the next start.
+  const again = scriptedRelay();
+  again.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const restarted = createActivityStore({ host: again.host, storage: open() });
+  await restarted.sync();
+  await adoption();
+  expect(again.writes()).toEqual([]);
 });
 
 test("rows a read dropped for a channel the roster lacked come back once it has it", async () => {

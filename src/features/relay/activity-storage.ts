@@ -25,10 +25,11 @@ export interface ActivityIntentStorage extends ActivityFlagStorage {
  * the marks of windows that closed: a running window settles its own, and a
  * copy resent from elsewhere could land after its later marks. */
 export interface ActivityWindows {
-  /** Holds `id`'s claim until `close`; rejects when it can't be held. */
+  /** Holds `id`'s claim until `close`; rejects when it can't be held, or
+   * isn't within `ADOPT_WAIT_MS`. */
   open(id: string): Promise<void>;
   /** Runs `adopt` alone among the partition's windows, with a check of
-   * which entries' windows still run. Gives up, running nothing, when that
+   * which entries' windows still run. Rejects without running it when that
    * waits past `ADOPT_WAIT_MS`: a stalled window must not hold up marks. */
   adopt(adopt: (running: (other: string) => boolean) => void): Promise<void>;
   close(id: string): void;
@@ -104,6 +105,9 @@ export function adoptIntents(
   const intents = wires
     .flatMap((wire) => parseIntentWire(wire) ?? [])
     .filter(keep);
+  // Nothing to take: rewriting the key could put back a stale copy of an
+  // entry another window saved meanwhile.
+  if (!wires.length) return intents;
   const mine = [...intents.map(intentWire), ...own];
   saveWindows(storage, mine.length ? { ...kept, [id]: mine } : kept);
   return intents;
@@ -155,7 +159,9 @@ const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
 const activityIntentsKey = (scope: string) =>
   `buzz-activity-intents-v1:${scope}`;
 
-/** How long a start or a read waits for another window's adoption. */
+/** How long a start waits for its window's lock and for another window's
+ * adoption before sending without adopting; a read's adoption waits as long
+ * without holding anything up. */
 export const ADOPT_WAIT_MS = 5_000;
 
 /** Web Locks tell a partition's running windows apart: each holds a lock
@@ -170,10 +176,13 @@ function webLockWindows(scope: string): ActivityWindows | undefined {
   const closed = new Set<string>();
   return {
     open(id) {
+      const waited = new AbortController();
+      const timer = setTimeout(() => waited.abort(), ADOPT_WAIT_MS);
       return new Promise<void>((granted, refused) => {
         locks
           .request(
             lockOf(id),
+            { signal: waited.signal },
             () =>
               new Promise<void>((release) => {
                 if (closed.has(id)) release();
@@ -182,7 +191,7 @@ function webLockWindows(scope: string): ActivityWindows | undefined {
               }),
           )
           .catch(refused);
-      });
+      }).finally(() => clearTimeout(timer));
     },
     async adopt(adopt) {
       const waited = new AbortController();

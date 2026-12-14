@@ -647,12 +647,15 @@ export class ActivityStore {
   }
 
   /** Takes over closed windows' marks. One a window that closed after this
-   * one started left for a scope this one marked since gives way to it. */
+   * one started left for a scope this one marked since gives way to it:
+   * marks carry no time, and this window's is the one its person saw last.
+   * After a clear, closed windows' marks are from before the access change,
+   * and are dropped. */
   private adopt(running: (other: string) => boolean, late = false) {
-    // Cleared: those marks are from before the access change.
-    if (this.closed || this.epoch !== 0) return;
+    if (this.closed) return;
+    const cleared = this.epoch !== 0;
     const keep = (intent: ReadIntent) =>
-      !late || !this.marked.has(scopeKey(intent));
+      !cleared && (!late || !this.marked.has(scopeKey(intent)));
     const intents = adoptIntents(
       this.storage.intents,
       this.window,
