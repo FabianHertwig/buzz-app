@@ -437,10 +437,14 @@ function InboxList({
   // any later press or key, such as selecting another tab, cancels the offer.
   const offering = useRef<AbortController>(undefined);
   useEffect(() => () => offering.current?.abort(), []);
+  // `show` opens the row here; `offered` says pages already declined it, so
+  // its fallback visit must not offer it again. `claimed` runs when a page
+  // takes the row instead, before its page replaces Activity.
   const offerThread = (
     tab: PageTabTarget,
-    show: () => void,
+    show: (offered: boolean) => void,
     rootUnknown?: boolean,
+    claimed?: () => void,
   ) => {
     offering.current?.abort();
     offering.current = undefined;
@@ -451,7 +455,7 @@ function InboxList({
       !tab.threadId ||
       !tab.messageId
     ) {
-      show();
+      show(false);
       return;
     }
     const request = new AbortController();
@@ -472,7 +476,7 @@ function InboxList({
       );
     };
     if (!confirmed()) {
-      show();
+      show(false);
       return;
     }
     offering.current = request;
@@ -530,7 +534,7 @@ function InboxList({
     };
     const decline = () => {
       settle();
-      if (current()) show();
+      if (current()) show(true);
     };
     void threads
       .offer(
@@ -542,10 +546,11 @@ function InboxList({
         },
         live,
         AbortSignal.any([request.signal, access.signal, interrupt.signal]),
+        claimed,
       )
-      .then((claimed) => {
-        if (claimed) settle();
-        else decline();
+      .then((taken) => {
+        if (!taken) return decline();
+        settle();
       }, decline);
   };
   const [selectedTarget, setSelectedTarget] = useState(
@@ -1002,18 +1007,20 @@ function InboxList({
     })();
   }
 
-  /** `threadId` is the thread an opened tab shows, which bounds a DM read. */
+  /** `threadId` is the thread an opened tab shows, which bounds a DM read.
+   * A `detached` read outlives the page, as Undo does: it is for a row whose
+   * thread a page claimed, which replaces Activity while the read saves. */
   function mutate(
     item: InboxItem,
     unread: boolean,
     onSuccess?: () => void,
     onFailure?: () => void,
     threadId?: string,
+    detached = false,
   ) {
     // An open menu is not authority: recheck the current session at action entry.
     if (
-      !active.current ||
-      busy.current ||
+      (!detached && (!active.current || busy.current)) ||
       session.unread.sync().capability !== "frontier-sync"
     )
       return;
@@ -1034,7 +1041,7 @@ function InboxList({
         .list()
         .channels.find((entry) => entry.id === item.channelId);
       return (
-        active.current &&
+        (detached || active.current) &&
         intentRevision.current === intent &&
         session.unread.sync().capability === "frontier-sync" &&
         !!channel &&
@@ -1088,6 +1095,16 @@ function InboxList({
         }
       }
     };
+    if (detached) {
+      void (async () => {
+        try {
+          if (valid()) await work();
+        } catch {
+          notify("Couldn't mark as read", "error");
+        }
+      })();
+      return;
+    }
     // An interrupted read (Close, Escape, a newer intent) does not continue.
     void run(
       work,
@@ -1304,7 +1321,7 @@ function InboxList({
                             ),
                             messageId: item.message.id,
                           };
-                          offerThread(target, () => {
+                          offerThread(target, (offered) => {
                             const shown = openTab(target);
                             setOpened(shown ? target : undefined);
                             cancelRetry();
@@ -1323,7 +1340,10 @@ function InboxList({
                                 ...(item.message.threadRootId
                                   ? {
                                       threadRootId: item.message.threadRootId,
-                                      messageLink: "thread",
+                                      // Pages already declined it.
+                                      ...(!offered && {
+                                        messageLink: "thread" as const,
+                                      }),
                                     }
                                   : {}),
                               });
@@ -1387,9 +1407,23 @@ function InboxList({
                           onClick={() => {
                             // A row is inert while its read state changes.
                             if (busy.current) return;
+                            // Opening an unread row reads it, here or in the
+                            // page that claims its thread.
+                            const read = (detached?: boolean) => {
+                              if (selectedId === item.id || !unread || !canRead)
+                                return;
+                              mutate(
+                                item,
+                                false,
+                                undefined,
+                                undefined,
+                                tabTarget(item, channel).threadId,
+                                detached,
+                              );
+                            };
                             offerThread(
                               tabTarget(item, channel),
-                              () => {
+                              (offered) => {
                                 if (busy.current) return;
                                 // The selected row reveals its current message in
                                 // its captured tab, even after regrouping or
@@ -1424,7 +1458,10 @@ function InboxList({
                                     messageId: item.messageId,
                                     ...(item.rootId && {
                                       threadRootId: item.rootId,
-                                      messageLink: "thread",
+                                      // Pages already declined it.
+                                      ...(!offered && {
+                                        messageLink: "thread" as const,
+                                      }),
                                     }),
                                   });
                                 // The selected row is the same visit, even when its
@@ -1432,16 +1469,12 @@ function InboxList({
                                 if (selectedId === item.id) return;
                                 cancelRetry();
                                 setSelectedTarget(targetOf(item));
-                                if (unread && canRead)
-                                  mutate(
-                                    item,
-                                    false,
-                                    undefined,
-                                    undefined,
-                                    tabTarget(item, channel).threadId,
-                                  );
+                                read();
                               },
                               item.rootUnknown,
+                              () => {
+                                if (!busy.current) read(true);
+                              },
                             );
                           }}
                         />

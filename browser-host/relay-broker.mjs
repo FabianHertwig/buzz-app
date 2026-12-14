@@ -641,7 +641,16 @@ export function validMessageTemplate(event) {
           references[0].length === 2 &&
           /^[0-9a-f]{64}$/.test(references[0][1]) &&
           event.tags.every(([name]) =>
-            ["h", "e", "emoji", "client-id", "imeta"].includes(name),
+            ["h", "e", "emoji", "client-id", "imeta", "thread-title"].includes(
+              name,
+            ),
+          ) &&
+          // NIP-TT: at most one thread-title decision, "1" claims, "0" withdraws.
+          event.tags.filter(([name]) => name === "thread-title").length <= 1 &&
+          event.tags.every(
+            (tag) =>
+              tag[0] !== "thread-title" ||
+              (tag.length === 2 && ["1", "0"].includes(tag[1])),
           )
         );
       if (event.kind === 7)

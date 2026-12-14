@@ -2,6 +2,7 @@ import { afterEach, expect, test, vi } from "vitest";
 import {
   carryIntents,
   createCarryover,
+  evidenceReady,
   followMutes,
   muteIntents,
   nipRsSettled,
@@ -15,6 +16,7 @@ import {
   CHANNEL,
   conversationRow,
   DM,
+  hex,
   ME,
   memoryStorage,
   ROOT,
@@ -366,6 +368,53 @@ test("a failed first load and a local mark move nothing until a fetch lands", as
   expect(store.snapshot().carried).toBe(true);
 });
 
+test("a saved list does not settle the carryover before the first read of this session", async () => {
+  // The saved list predates QUIET, a channel joined since with stored state.
+  const relay = scriptedRelay();
+  const storage = memoryStorage({
+    v: 1,
+    marker: "1.0",
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals(),
+  });
+  const request = relay.host.request;
+  let release = () => {};
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined)
+      await new Promise<void>((go) => {
+        release = go;
+      });
+    return request(path, body, signal);
+  };
+  relay.read({
+    rows: [conversationRow(QUIET, { unread: false })],
+    totals: totals(),
+    marker: "2.0",
+  });
+  const store = createActivityStore({ host: relay.host, storage });
+  expect(store.snapshot()).toMatchObject({ status: "ready", refreshed: false });
+  const state: ReadState = { frontiers: { [QUIET]: 5 }, overrides: {} };
+  const carryover = createCarryover(
+    source(nipRs({ [QUIET]: true }), state, new Set()),
+    store,
+  );
+  const reading = store.sync();
+  // Everything else is ready, and the cached list still shows.
+  await carryover.run();
+  expect(relay.writes()).toEqual([]);
+  expect(store.snapshot().carried).toBe(false);
+  expect(storage.flags.value).toBeUndefined();
+
+  relay.write(applied(1));
+  release();
+  await reading;
+  await carryover.run();
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: QUIET } }] },
+  ]);
+  expect(storage.flags.value).toMatchObject({ carried: true });
+});
+
 test("the carryover waits for a confirmed roster and sampled, fresh evidence", async () => {
   vi.useFakeTimers();
   const { relay, store } = await loadedStore(rows);
@@ -551,6 +600,117 @@ test("a muted cut-off channel is not carried by its relay row", async () => {
   expect(relay.writes().map((request) => request.body)).toEqual([
     { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
   ]);
+});
+
+/** NIP-RS with a full repair batch that cut CHANNEL off and left no evidence
+ * of it or of any thread. */
+const cutOffChannel = () =>
+  nipRs(
+    {},
+    {},
+    {
+      cutOff: [CHANNEL],
+      evidence: { [CHANNEL]: { sampled: undefined, coverage: "unknown" } },
+    },
+  );
+
+test("a cut-off channel and thread the relay lists as read are carried by their rows", async () => {
+  // The batch left out the unread messages, so there is no local item. The
+  // relay lists both as read (they predate the account), but their newest
+  // messages are someone else's and newer than NIP-RS's positions.
+  const { relay, store } = await loadedStore(rows);
+  relay.write(applied(2));
+  await createCarryover(
+    source(cutOffChannel(), stored, new Set()),
+    store,
+  ).run();
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "carry_unread", target: { channel_id: CHANNEL } },
+        {
+          type: "carry_unread",
+          target: { channel_id: CHANNEL, root_id: ROOT },
+        },
+      ],
+    },
+  ]);
+  expect(store.snapshot().carried).toBe(true);
+});
+
+test("a cut-off scope whose newest message was read by itself is not carried", async () => {
+  const { store } = await loadedStore(rows);
+  const readIndividually: ReadState = {
+    ...stored,
+    frontiers: {
+      ...stored.frontiers,
+      [`msg:${hex("a")}`]: 1796742805,
+      [`msg:${hex("b")}`]: 1796742805,
+    },
+  };
+  expect(
+    carryIntents(source(cutOffChannel(), readIndividually, new Set()), store),
+  ).toEqual([]);
+  // A read of an older message does not cover a newer preview.
+  const readEarlier: ReadState = {
+    ...stored,
+    frontiers: { ...stored.frontiers, [`msg:${hex("a")}`]: 9 },
+  };
+  expect(
+    carryIntents(source(cutOffChannel(), readEarlier, new Set()), store),
+  ).toHaveLength(2);
+});
+
+test("a cut-off scope the relay shows no preview for holds the carryover", async () => {
+  vi.useFakeTimers();
+  const unrebuilt = { preview: null };
+  const rebuiltRows = [
+    conversationRow(CHANNEL, { unread: false }),
+    threadRow(ROOT, CHANNEL, { unread: false }),
+  ];
+  for (const listed of [
+    [{ ...conversationRow(CHANNEL, { unread: false }), ...unrebuilt }],
+    [
+      conversationRow(CHANNEL, { unread: false }),
+      { ...threadRow(ROOT, CHANNEL, { unread: false }), ...unrebuilt },
+    ],
+  ]) {
+    const { relay, store } = await loadedStore(listed);
+    const base = cutOffChannel();
+    expect(evidenceReady(source(base, stored, new Set()), store)).toBe(false);
+    const carryover = createCarryover(source(base, stored, new Set()), store);
+    await carryover.run();
+    expect(relay.writes()).toEqual([]);
+    expect(store.snapshot().carried).toBe(false);
+    carryover.dispose();
+  }
+  // Once the relay has rebuilt them, a later read lists their previews.
+  const { store } = await loadedStore(rebuiltRows);
+  expect(evidenceReady(source(cutOffChannel(), stored, new Set()), store)).toBe(
+    true,
+  );
+});
+
+test("a cut-off channel with no preview is decided without one when muted or marked unread", async () => {
+  const { store } = await loadedStore([
+    { ...conversationRow(DM, { kind: "dm", unread: false }), preview: null },
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  const base = cutOffDm();
+  expect(evidenceReady(source(base, stored, new Set()), store)).toBe(false);
+  // Muted: its timeline is never unread, whatever it holds.
+  expect(evidenceReady(source(base, stored, new Set([DM])), store)).toBe(true);
+  // NIP-RS holds a Mark as unread: carried without the relay's row.
+  const markedUnread: ReadState = {
+    ...stored,
+    overrides: { [DM]: { set: 6, clear: 0, baseline: 5 } },
+  };
+  expect(evidenceReady(source(base, markedUnread, new Set()), store)).toBe(
+    true,
+  );
+  // No stored state for it: it is never carried, so nothing is missing.
+  const onlyChannel: ReadState = { frontiers: { [CHANNEL]: 5 }, overrides: {} };
+  expect(evidenceReady(source(base, onlyChannel, new Set()), store)).toBe(true);
 });
 
 test("evidence ready on one attempt starts the wait over", async () => {

@@ -84,6 +84,7 @@ export function SidebarSection({
   removalFocus,
   heightScope,
   iconView = false,
+  unpadded = false,
   rename,
   children,
 }: {
@@ -110,6 +111,8 @@ export function SidebarSection({
   heightScope?: string | undefined;
   /** Offer showing the card's rows as identity tiles instead of names. */
   iconView?: boolean;
+  /** Let the card's body sit flush against the left, right and bottom edges. */
+  unpadded?: boolean;
   createChannel?:
     | { available: boolean; open: (trigger: HTMLButtonElement) => void }
     | undefined;
@@ -459,6 +462,7 @@ export function SidebarSection({
       dropEdge={dropEdge}
       dragging={dragging}
       menuOpen={menuOpen && !inSubnav}
+      unpadded={unpadded}
     >
       <NavigationSectionHeading
         disclosure

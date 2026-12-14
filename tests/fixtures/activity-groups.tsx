@@ -1,11 +1,15 @@
 import { ChannelHeaderMenu } from "../../src/bundled/channels/ChannelHeaderMenu";
 // Real timeline and Virtua, with local data and no broker or live credentials.
 import { createRoot } from "react-dom/client";
-import { useState, useRef } from "react";
+import { useMemo, useState, useRef, type ReactNode } from "react";
 import { ChannelTimeline } from "../../src/features/messages/ChannelTimeline";
+import { MessageManagement } from "../../src/features/messages/MessageManagement";
 import { createRelaySession } from "../../src/features/relay/session";
 import { keypair, metadata, roster } from "../../src/features/relay/testing";
-import type { ChannelMessage } from "../../src/features/relay/contracts";
+import type {
+  ChannelMessage,
+  ChannelWindow,
+} from "../../src/features/relay/contracts";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
 import styles from "../../src/features/messages/Messages.module.css";
@@ -17,6 +21,14 @@ const titles = new URLSearchParams(location.search).has("thread-title");
 const gutter = new URLSearchParams(location.search).has("gutter");
 const splitDays = new URLSearchParams(location.search).has("split-days");
 const tailHistory = new URLSearchParams(location.search).has("tail-history");
+// Peer rows from this ID on are unread, so the New messages line lands there.
+const newMessages = new URLSearchParams(location.search).get("new-messages");
+// A one-line relayed row follows the viewer's titles, under a thread summary.
+const relayedNeighbor = new URLSearchParams(location.search).has(
+  "relayed-neighbor",
+);
+// Earlier history above a gutter mark on the newest message.
+const endMark = new URLSearchParams(location.search).has("end-mark");
 // Follows the system scheme, so its screenshots can show both themes.
 const appearance = titles ? createAppearance() : undefined;
 const viewer = keypair();
@@ -39,7 +51,61 @@ const owner = createRelaySession({
       ),
     ),
 });
-if (relayed !== null) owner.session.channels.ensureList();
+if (relayed !== null || relayedNeighbor) owner.session.channels.ensureList();
+const unreadFrom = (rows: readonly ChannelMessage[]) => {
+  const first = rows.findIndex((row) => row.id === newMessages);
+  return new Set(first < 0 ? [] : rows.slice(first).map((row) => row.id));
+};
+let unreadIds = new Set<string>();
+let currentWindow: ChannelWindow = {
+  channelId: "solo",
+  rows: [],
+  status: "loading",
+  hasMore: false,
+  loadingOlder: false,
+  freshness: "cached",
+  error: undefined,
+};
+const channelList = {
+  status: "ready" as const,
+  channels: [{ id: "solo", name: "Example channel", members: [viewer.pubkey] }],
+};
+// Stores hand React the same snapshot until it changes.
+const unreadSnapshot = {
+  target: { kind: "channel" as const, channelId: "solo" },
+  observedCount: 1,
+  attentionCount: 0,
+  coverage: "observed" as const,
+  freshness: "observed" as const,
+  manual: "none" as const,
+};
+const unreadSync = {
+  ...owner.session.unread.sync(),
+  completeness: "snapshot" as const,
+};
+const session =
+  newMessages === null
+    ? owner.session
+    : {
+        ...owner.session,
+        channels: {
+          ...owner.session.channels,
+          window: () => currentWindow,
+          list: () => channelList,
+          subscribeList: () => () => {},
+        },
+        unread: {
+          ...owner.session.unread,
+          enterChannel: async () => {},
+          snapshot: () => unreadSnapshot,
+          sync: () => unreadSync,
+          attention: (_channel: string, id: string) => ({
+            status: "eligible" as const,
+            unread: unreadIds.has(id),
+            viewing: false,
+          }),
+        },
+      };
 const agent = keypair().pubkey;
 const update = (index: number, activity = true): ChannelMessage => ({
   id: `activity-${index}`,
@@ -62,13 +128,23 @@ function Fixture() {
   const [rows, setRows] = useState<ChannelMessage[]>(
     titles
       ? [
-          ...(tailHistory
+          ...(tailHistory || endMark
             ? Array.from({ length: 80 }, (_, i) => ({
                 ...update(i - 80, false),
                 content: `Earlier message ${i}`,
               }))
             : []),
-          { ...update(0, false), content: "Ordinary chat message" },
+          {
+            ...update(0, false),
+            content: "Ordinary chat message",
+            ...(relayedNeighbor
+              ? {
+                  id: "5".repeat(64),
+                  replyCount: 11,
+                  participants: [agent, owner.session.viewer],
+                }
+              : {}),
+          },
           {
             ...update(1, false),
             // Thread read state is keyed by event ID.
@@ -96,14 +172,37 @@ function Fixture() {
             ? [
                 {
                   ...update(3, false),
+                  ...(relayedNeighbor
+                    ? { authorId: owner.session.viewer }
+                    : {}),
                   threadTitle: true,
                   content: "Third title",
                 },
-                {
-                  ...update(4, false),
-                  id: "4".repeat(64),
-                  content: "The surrounding conversation continues here.",
-                },
+                ...(endMark
+                  ? []
+                  : [
+                      relayedNeighbor
+                        ? {
+                            ...update(4, false),
+                            id: "4".repeat(64),
+                            authorId: owner.session.viewer,
+                            content:
+                              "WORKER REPORT: candidate ready for review. The checks passed and the branch is up to date.",
+                            relayedFrom: {
+                              agent,
+                              channelId: source,
+                              verified: true,
+                            },
+                            replyCount: 2,
+                            participants: [agent],
+                          }
+                        : {
+                            ...update(4, false),
+                            id: "4".repeat(64),
+                            content:
+                              "The surrounding conversation continues here.",
+                          },
+                    ]),
               ]
             : []),
         ]
@@ -132,6 +231,30 @@ function Fixture() {
           ]
         : Array.from({ length: 16 }, (_, index) => update(index)),
   );
+  const channelWindow = useMemo(
+    () => ({
+      channelId: "solo",
+      rows,
+      status: "ready" as const,
+      hasMore: false,
+      loadingOlder: false,
+      freshness: "verified" as const,
+      error: undefined,
+    }),
+    [rows],
+  );
+  // The visit and unread evidence follow the rows the fixture shows.
+  currentWindow = channelWindow;
+  unreadIds = unreadFrom(rows);
+  // Only the New messages case owns a visit; other cases keep a bare timeline.
+  const wrap = (timeline: ReactNode) =>
+    newMessages === null ? (
+      timeline
+    ) : (
+      <MessageManagement session={session} channelId="solo">
+        {timeline}
+      </MessageManagement>
+    );
   const [inlineTarget, setTarget] = useState<{
     messageId: string;
     signal: AbortSignal;
@@ -232,31 +355,26 @@ function Fixture() {
         </output>
       )}
       <div className={styles.thread} style={{ flex: 1 }}>
-        <ChannelTimeline
-          transient
-          viewer={viewer.pubkey}
-          channelId="solo"
-          scope={gutter ? owner.session.scope : "activity-groups-fixture"}
-          queries={owner.session}
-          chatPresentation={!gutter}
-          inlineTarget={inlineTarget}
-          window={{
-            channelId: "solo",
-            rows,
-            status: "ready",
-            hasMore: false,
-            loadingOlder: false,
-            freshness: "verified",
-            error: undefined,
-          }}
-          onOpenLink={() => false}
-          {...(titles
-            ? {
-                onOpenThread: (_id: string, rootId: string) =>
-                  setOpened(rootId),
-              }
-            : {})}
-        />
+        {wrap(
+          <ChannelTimeline
+            transient
+            viewer={viewer.pubkey}
+            channelId="solo"
+            scope={gutter ? owner.session.scope : "activity-groups-fixture"}
+            queries={session}
+            marksRead={newMessages === null}
+            chatPresentation={!gutter}
+            inlineTarget={inlineTarget}
+            window={channelWindow}
+            onOpenLink={() => false}
+            {...(titles
+              ? {
+                  onOpenThread: (_id: string, rootId: string) =>
+                    setOpened(rootId),
+                }
+              : {})}
+          />,
+        )}
       </div>
     </main>
   );

@@ -89,6 +89,7 @@ export function ChannelLifecycleDialog({
   confirmed = false,
   undo,
   autoJoin = false,
+  visibility,
 }: {
   channelId: string;
   channelName: string;
@@ -108,6 +109,8 @@ export function ChannelLifecycleDialog({
   undo?(): void;
   /** A starter channel: the relay keeps the flag while archived. */
   autoJoin?: boolean;
+  /** Unknown keeps the private-channel caveat when leaving. */
+  visibility?: "public" | "private" | undefined;
 }) {
   const callbacks = useRef({ completed, failed });
   useLayoutEffect(() => {
@@ -121,7 +124,9 @@ export function ChannelLifecycleDialog({
   const description =
     action === "archive" && autoJoin
       ? `${copy.detail} It’s a starter channel, so new members will be added to it again once it’s unarchived. To stop that, turn off Starter channel for new members in Settings first.`
-      : copy.detail;
+      : action === "leave" && noun === "channel" && visibility === "public"
+        ? "Leave this channel and remove it from your sidebar."
+        : copy.detail;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   // A paused delete keeps its confirmation, with Retry once the pause ends.

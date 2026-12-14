@@ -1,15 +1,28 @@
 import type { Node as EditorNode } from "prosemirror-model";
 import { EditorState, TextSelection } from "prosemirror-state";
 import { expect, it } from "vitest";
-import { composerBlockPrefix, composerCodeBlockExit } from "./composer-blocks";
+import {
+  composerBlockPrefix,
+  composerCodeBlockExit,
+  composerJoinBackward,
+  composerJoinForward,
+} from "./composer-blocks";
 import {
   projectComposerDocument,
   composerSchema as schema,
 } from "./composer-document";
 import { composerMarkdown } from "./composer-markdown";
 
-const { blockquote, bullet_list, code_block, doc, list_item, paragraph } =
-  schema.nodes;
+const {
+  blockquote,
+  bullet_list,
+  code_block,
+  doc,
+  heading,
+  list_item,
+  ordered_list,
+  paragraph,
+} = schema.nodes;
 const text = (value: string) => schema.text(value);
 const code = (value = "") => code_block.create(null, value ? text(value) : []);
 const prose = (value: string) => paragraph.create(null, text(value));
@@ -177,4 +190,254 @@ it("copies a typed blank line beside a code block", () => {
   const draft = projectComposerDocument(node).draft;
   expect(composerMarkdown(draft, { authored: true })).toBe("\n\n```\none\n```");
   expect(composerMarkdown(draft)).toBe("```\none\n```");
+});
+
+function run(
+  state: EditorState,
+  command: typeof composerJoinBackward,
+): EditorState | undefined {
+  let next: EditorState | undefined;
+  command(state, (tr) => {
+    next = state.apply(tr);
+  });
+  return next;
+}
+
+it.each([
+  ["blank", ""],
+  ["non-empty", "after"],
+])(
+  "joins a %s paragraph after a nested list into its deepest item without creating a bullet",
+  (_, trailing) => {
+    const nested = ordered_list.create(
+      null,
+      list_item.create(null, prose("two")),
+    );
+    const list = bullet_list.create(
+      null,
+      list_item.create(null, [prose("one"), nested]),
+    );
+    const tail = trailing ? prose(trailing) : paragraph.create();
+    const node = doc.create(null, [list, tail]);
+    const afterStart = list.nodeSize + 1;
+
+    const backward = run(at(node, afterStart), composerJoinBackward);
+    const expected = doc.create(
+      null,
+      bullet_list.create(
+        null,
+        list_item.create(null, [
+          prose("one"),
+          ordered_list.create(
+            null,
+            list_item.create(null, prose(`two${trailing}`)),
+          ),
+        ]),
+      ),
+    );
+    expect(backward?.doc.toJSON()).toEqual(expected.toJSON());
+
+    const nestedItemEnd = list.nodeSize - 5;
+    const forward = run(at(node, nestedItemEnd), composerJoinForward);
+    expect(forward?.doc.toJSON()).toEqual(expected.toJSON());
+  },
+);
+
+it("joins a paragraph after a blockquote into the quote's last paragraph", () => {
+  const quote = blockquote.create(null, prose("quoted"));
+  const node = doc.create(null, [quote, paragraph.create()]);
+  const next = run(at(node, quote.nodeSize + 1), composerJoinBackward);
+  expect(next?.doc.toJSON()).toEqual(doc.create(null, quote).toJSON());
+});
+
+it("lifts out of a list item or blockquote when Backspace starts at offset 0", () => {
+  const nestedItem = list_item.create(null, prose("two"));
+  const nested = bullet_list.create(null, nestedItem);
+  const withNested = doc.create(
+    null,
+    bullet_list.create(null, list_item.create(null, [prose("one"), nested])),
+  );
+
+  // First item that holds a nested list lifts cleanly out of the outer list.
+  const liftedFirst = run(at(withNested, 3), composerJoinBackward);
+  expect(liftedFirst?.doc.toJSON()).toEqual(
+    doc.create(null, [prose("one"), nested]).toJSON(),
+  );
+
+  // Nested item outdents into the outer list.
+  const nestedStart = 3 + prose("one").content.size + 4;
+  const outdented = run(at(withNested, nestedStart), composerJoinBackward);
+  expect(outdented?.doc.toJSON()).toEqual(
+    doc
+      .create(
+        null,
+        bullet_list.create(null, [
+          list_item.create(null, prose("one")),
+          list_item.create(null, prose("two")),
+        ]),
+      )
+      .toJSON(),
+  );
+
+  // Blockquote at start of document lifts to a paragraph.
+  const quoted = doc.create(null, blockquote.create(null, prose("hi")));
+  const unquoted = run(at(quoted, 2), composerJoinBackward);
+  expect(unquoted?.doc.toJSON()).toEqual(
+    doc.create(null, prose("hi")).toJSON(),
+  );
+});
+
+it("deletes a blank line above a heading or code block without stripping its format", () => {
+  const withHeading = doc.create(null, [
+    paragraph.create(),
+    heading.create({ level: 1 }, text("Title")),
+  ]);
+  const expectedHeading = doc.create(
+    null,
+    heading.create({ level: 1 }, text("Title")),
+  );
+  expect(run(at(withHeading, 3), composerJoinBackward)?.doc.toJSON()).toEqual(
+    expectedHeading.toJSON(),
+  );
+  expect(run(at(withHeading, 1), composerJoinForward)?.doc.toJSON()).toEqual(
+    expectedHeading.toJSON(),
+  );
+
+  const withCode = doc.create(null, [paragraph.create(), code("const x = 1;")]);
+  const expectedCode = doc.create(null, code("const x = 1;"));
+  expect(run(at(withCode, 1), composerJoinForward)?.doc.toJSON()).toEqual(
+    expectedCode.toJSON(),
+  );
+});
+
+it("joins a formatted paragraph into a preceding code block as plain text", () => {
+  const boldText = schema.text("bold", [schema.marks.bold.create()]);
+  const node = doc.create(null, [
+    code("code"),
+    paragraph.create(null, boldText),
+  ]);
+  const expected = doc.create(null, code("codebold"));
+
+  expect(run(at(node, 7), composerJoinBackward)?.doc.toJSON()).toEqual(
+    expected.toJSON(),
+  );
+  expect(run(at(node, 5), composerJoinForward)?.doc.toJSON()).toEqual(
+    expected.toJSON(),
+  );
+});
+
+it.each([
+  ["bullet", bullet_list, "- onetwo\n- three"],
+  ["ordered", ordered_list, "1. onetwo\n2. three"],
+])(
+  "rejoins a split %s list when a second Backspace merges a lifted item back into the previous one",
+  (_, listType, markdown) => {
+    const firstItem = list_item.create(null, prose("one"));
+    const node = doc.create(
+      null,
+      listType.create(null, [
+        firstItem,
+        list_item.create(null, prose("two")),
+        list_item.create(null, prose("three")),
+      ]),
+    );
+    const secondItemStart = 1 + firstItem.nodeSize + 2;
+
+    const lifted = run(at(node, secondItemStart), composerJoinBackward);
+    if (!lifted) throw new Error("expected first Backspace to lift item");
+    const merged = run(lifted, composerJoinBackward);
+    if (!merged) throw new Error("expected second Backspace to merge item");
+    expect(merged.doc.toJSON()).toEqual(
+      doc
+        .create(
+          null,
+          listType.create(null, [
+            list_item.create(null, prose("onetwo")),
+            list_item.create(null, prose("three")),
+          ]),
+        )
+        .toJSON(),
+    );
+    expect(merged.selection.from).toBe(3 + "one".length);
+    expect(composerMarkdown(projectComposerDocument(merged.doc).draft)).toBe(
+      markdown,
+    );
+  },
+);
+
+it("joins adjacent same-type lists when removing a blank line between them, but keeps mixed list types separate", () => {
+  const first = bullet_list.create(null, list_item.create(null, prose("one")));
+  const second = bullet_list.create(null, list_item.create(null, prose("two")));
+  const sameType = doc.create(null, [first, paragraph.create(), second]);
+  const expectedMerged = doc.create(
+    null,
+    bullet_list.create(null, [
+      list_item.create(null, prose("one")),
+      list_item.create(null, prose("two")),
+    ]),
+  );
+
+  const backward = run(at(sameType, first.nodeSize + 1), composerJoinBackward);
+  if (!backward) throw new Error("expected Backspace to remove blank line");
+  expect(backward.doc.toJSON()).toEqual(expectedMerged.toJSON());
+  expect(composerMarkdown(projectComposerDocument(backward.doc).draft)).toBe(
+    "- one\n- two",
+  );
+
+  const forward = run(at(sameType, first.nodeSize - 3), composerJoinForward);
+  expect(forward?.doc.toJSON()).toEqual(expectedMerged.toJSON());
+
+  const mixed = doc.create(null, [
+    first,
+    paragraph.create(),
+    ordered_list.create(null, list_item.create(null, prose("two"))),
+  ]);
+  const mixedAfter = run(at(mixed, first.nodeSize + 1), composerJoinBackward);
+  if (!mixedAfter) throw new Error("expected Backspace to remove blank line");
+  expect(mixedAfter.doc.toJSON()).toEqual(
+    doc
+      .create(null, [
+        first,
+        ordered_list.create(null, list_item.create(null, prose("two"))),
+      ])
+      .toJSON(),
+  );
+  expect(composerMarkdown(projectComposerDocument(mixedAfter.doc).draft)).toBe(
+    "- one\n\n1. two",
+  );
+});
+
+it("deletes a blank line above a list or quote without unwrapping its first block", () => {
+  const list = bullet_list.create(null, [
+    list_item.create(null, prose("one")),
+    list_item.create(null, prose("two")),
+  ]);
+  const quote = blockquote.create(null, prose("quoted"));
+  for (const container of [list, quote]) {
+    const node = doc.create(null, [prose("a"), paragraph.create(), container]);
+    const blank = prose("a").nodeSize + 1;
+    const next = run(at(node, blank), composerJoinForward);
+    expect(next?.doc.toJSON()).toEqual(
+      doc.create(null, [prose("a"), container]).toJSON(),
+    );
+    // The caret moves to the start of the block that followed the blank line,
+    // matching Backspace on that same line.
+    expect(next?.selection.$from.parent.textContent).toBe(
+      container === list ? "one" : "quoted",
+    );
+    expect(next?.selection.$from.parentOffset).toBe(0);
+    expect(run(at(node, blank), composerJoinBackward)?.doc.toJSON()).toEqual(
+      next?.doc.toJSON(),
+    );
+  }
+
+  const first = bullet_list.create(null, list_item.create(null, prose("one")));
+  const second = bullet_list.create(null, list_item.create(null, prose("two")));
+  const between = doc.create(null, [first, paragraph.create(), second]);
+  const joined = run(at(between, first.nodeSize + 1), composerJoinForward);
+  if (!joined) throw new Error("expected Delete to remove blank line");
+  expect(composerMarkdown(projectComposerDocument(joined.doc).draft)).toBe(
+    "- one\n- two",
+  );
+  expect(joined.selection.$from.parent.textContent).toBe("two");
 });

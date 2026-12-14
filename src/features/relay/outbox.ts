@@ -55,7 +55,8 @@ export type OutgoingEvent = Readonly<{
   refused?: true | undefined;
 }>;
 type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
-  /** NIP-AP: created_at of the newest observed head this event replaces. */
+  /** NIP-AP: created_at of the newest observed head this event replaces. On
+   * an edit (40003): the newest observed edit of its target it must follow. */
   supersedes?: number;
 };
 type Replacement = {
@@ -602,6 +603,10 @@ export function createOutbox(
             ? "failed"
             : "unknown",
       ...(item.error ? { error: clip(item.error) } : {}),
+      // A refusal survives a restart: a retry is what clears it.
+      ...(item.delivery === "failed" && item.refused === true
+        ? { refused: true as const }
+        : {}),
     });
   }
   function retireFulfilled(id: string) {
@@ -1005,8 +1010,11 @@ export function createOutbox(
         throw new Error("Message history is still loading. Try again.");
       const target = input.tags.find(([name]) => name === "e")?.[1];
       const channel = input.tags.find(([name]) => name === "h")?.[1];
-      // Edits use second precision on every client. Preserve retained local
-      // submission order without changing the protocol's event-ID tie-break.
+      // Edits use second precision on every client. Follow the newest edit
+      // the caller observed, then preserve retained local submission order
+      // without changing the protocol's event-ID tie-break.
+      if (supersedes !== undefined)
+        createdAt = Math.max(createdAt, supersedes + 1);
       for (const { event } of visible) {
         if (
           target &&

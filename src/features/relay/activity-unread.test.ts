@@ -14,7 +14,8 @@ import {
   totals,
 } from "./activity-relay-fixture";
 import type { RelayEvent } from "./events";
-import type { InboxItem, InboxSnapshot } from "./inbox";
+import { hasUnread, type InboxItem, type InboxSnapshot } from "./inbox";
+import { ordinaryUnread } from "../../bundled/channels/UnreadBadge";
 import { keypair, message } from "./testing";
 import {
   rowUnread,
@@ -38,6 +39,13 @@ const inboxItem = (channelId: string, rootId?: string) =>
     unreadCount: 1,
     manual: false,
   }) as unknown as InboxItem;
+
+/** The Inbox items Activity counts as unread. */
+const unreadIds = (unread: UnreadCapability) =>
+  unread
+    .inbox()
+    .items.filter(hasUnread)
+    .map((item) => item.id);
 
 /** NIP-RS with one unread channel, two threads and an Inbox of three. */
 function nipRs() {
@@ -186,10 +194,17 @@ test("before the list loads, NIP-RS answers unchanged", async () => {
   );
 });
 
-test("rows read on the relay leave the Inbox and thread list", async () => {
+test("rows read on the relay show read in the Inbox and leave the thread list", async () => {
   const h = await setup();
   await h.loaded();
-  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([DM]);
+  // Read conversations stay, so Activity → All lists them and its own filter
+  // decides what Unread only shows.
+  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([
+    CHANNEL,
+    ROOT_A,
+    DM,
+  ]);
+  expect(unreadIds(h.unread)).toEqual([DM]);
   expect(h.unread.activity(CHANNEL).items?.map((item) => item.rootId)).toEqual([
     ROOT_B,
   ]);
@@ -210,7 +225,7 @@ test("rows read on the relay leave the Inbox and thread list", async () => {
   });
 });
 
-test("a DM reply unread on its thread row stays in the Inbox", async () => {
+test("a DM reply unread on its thread row stays unread in the Inbox", async () => {
   const ROOT_C = hex("3");
   const ROOT_D = hex("4");
   const h = await setup(
@@ -239,10 +254,81 @@ test("a DM reply unread on its thread row stays in the Inbox", async () => {
   });
   await h.loaded();
   // The DM timeline is read on the relay, but ROOT_C's reply is not.
-  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([
-    "unread-thread",
-    "mixed",
+  expect(unreadIds(h.unread)).toEqual(["unread-thread", "mixed"]);
+});
+
+test("reading a selected DM keeps it in the Inbox, shown read, with Mark as unread to offer", async () => {
+  const h = await setup(
+    [],
+    [conversationRow(DM, { kind: "dm", unread: true, preview: hex("c") })],
+  );
+  const dmItem = { ...inboxItem(DM), messageIds: [hex("c")], unreadCount: 2 };
+  const unreadDm = {
+    ...dmItem,
+    manual: true,
+    moreUnread: { count: 1, senders: [] },
+    mention: { ...dmItem, unreadCount: 1 },
+  } as unknown as InboxItem;
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [unreadDm],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([DM]);
+  await h.unread.markChannelRead(DM);
+  // The relay lists it read: it stays in Activity, shown read with its
+  // mention projection, so the page's selection and Mark as unread still
+  // find it and its Unread-only filter keeps only what is unread.
+  const [item] = h.unread.inbox().items;
+  expect(item).toMatchObject({
+    id: DM,
+    unreadCount: 0,
+    manual: false,
+    mention: { unreadCount: 0 },
+  });
+  expect(item).not.toHaveProperty("moreUnread");
+  expect(unreadIds(h.unread)).toEqual([]);
+});
+
+test("a DM with an unread reply stays unread when its timeline or another thread is read", async () => {
+  const top = message(peer, DM, "top", 4);
+  const replyA = message(peer, DM, "a", 5, [
+    ["e", ROOT_A, "", "root"],
+    ["e", ROOT_A, "", "reply"],
   ]);
+  const replyB = message(peer, DM, "b", 6, [
+    ["e", ROOT_B, "", "root"],
+    ["e", ROOT_B, "", "reply"],
+  ]);
+  const h = await setup(
+    [top, replyA, replyB],
+    [
+      conversationRow(DM, { kind: "dm", unread: false }),
+      threadRow(ROOT_A, DM, { unread: false }),
+      threadRow(ROOT_B, DM, { unread: true }),
+    ],
+  );
+  const dmItem = (id: string, messageIds: string[], rootId?: string) =>
+    ({
+      ...inboxItem(DM),
+      id,
+      messageIds,
+      ...(rootId ? { rootId } : {}),
+    }) as InboxItem;
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      // The first unread message is on the timeline, read on the relay.
+      dmItem("timeline-first", [top.id, replyB.id]),
+      // The first unread thread is read; the second is not.
+      dmItem("thread-first", [replyA.id, replyB.id], ROOT_A),
+      dmItem("all-read", [top.id, replyA.id], ROOT_A),
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual(["timeline-first", "thread-first"]);
 });
 
 test("live messages count only the relay's eligible kinds", () => {
@@ -656,14 +742,17 @@ test("a read begun before this device's read answers keeps its answer, not the r
   nextPage(h, [dmRow(true)]);
   const reading = h.store.sync();
   h.relay.write({ outcomes: ["applied"], rows: [dmRow(false)] });
-  await h.store.send([
+  // Its answer lands once the read in flight has installed.
+  const sending = h.store.send([
     { type: "mark_through", target: { channelId: DM }, messageId: hex("c") },
   ]);
+  await vi.waitFor(() => expect(h.relay.writes()).toHaveLength(1));
   nextPage(h, [dmRow(false)]);
   for (let read = 0; read < 2; read++) {
     reads.release();
     await quiet();
   }
+  await sending;
   await reading;
   expect(h.relay.reads()).toHaveLength(3);
   expect(h.base.clearUnreadLocal).not.toHaveBeenCalled();
@@ -730,9 +819,7 @@ test("a mention that roots a read thread stays in the Inbox while its timeline r
     ],
   });
   await h.loaded();
-  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([
-    "root-mention",
-  ]);
+  expect(unreadIds(h.unread)).toEqual(["root-mention"]);
 });
 
 test("a reply whose root is unknown follows its thread row, not the timeline's", async () => {
@@ -769,7 +856,7 @@ test("a reply whose root is unknown follows its thread row, not the timeline's",
     items: [unknownRoot("unread", reply.id), unknownRoot("read", gone.id)],
   });
   await h.loaded();
-  expect(h.unread.inbox().items.map((item) => item.id)).toEqual(["unread"]);
+  expect(unreadIds(h.unread)).toEqual(["unread"]);
 });
 
 test("an item led by a reply whose root is unknown stays while its timeline row is unread", async () => {
@@ -801,7 +888,7 @@ test("an item led by a reply whose root is unknown stays while its timeline row 
     ],
   });
   await h.loaded();
-  expect(h.unread.inbox().items).toHaveLength(1);
+  expect(unreadIds(h.unread)).toEqual([DM]);
 });
 
 test("mark all read also clears muted rows whose mention still counts", async () => {
@@ -825,6 +912,26 @@ test("mark all read also clears muted rows whose mention still counts", async ()
   expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
     { channelId: CHANNEL },
     { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test("mark all read also clears a muted row that holds only a local mark", async () => {
+  const h = await setup(
+    [],
+    [conversationRow(CHANNEL, { unread: false, muted: true })],
+  );
+  const local = h.base.snapshot.bind(h.base);
+  // Marked unread while muted: no attention, only the flag, which the relay
+  // keeps for when the row is unmuted.
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) => ({
+    ...local(target),
+    attentionCount: 0,
+    manual: "local-only",
+  }));
+  await h.loaded();
+  await h.unread.markAllChannelsRead();
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL },
   ]);
 });
 
@@ -865,6 +972,28 @@ test("an unread thread counts for its channel while the timeline is read", async
     observedCount: 0,
     attentionCount: 0,
   });
+});
+
+test("an unread thread does not hide an unread timeline before local evidence arrives", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: true }),
+      threadRow(ROOT_A, CHANNEL, { unread: true }),
+    ],
+  );
+  const local = h.base.snapshot.bind(h.base);
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) => ({
+    ...local(target),
+    observedCount: null,
+    attentionCount: null,
+    coverage: "unknown",
+  }));
+  await h.loaded();
+  const channel = h.unread.snapshot({ kind: "channel", channelId: CHANNEL });
+  // The thread is attention; the timeline is ordinary unread beside it.
+  expect(channel.attentionCount).toBe(1);
+  expect(ordinaryUnread(channel, false)).toBe(true);
 });
 
 test("mentions leave a channel's activity once its timeline is read on the relay", async () => {
