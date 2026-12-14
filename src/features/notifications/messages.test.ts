@@ -1394,7 +1394,20 @@ it("channel-wide delivery ignores replay, own sends, copies and edits", async ()
     ],
     "live",
   );
-  h.emit([message(h.peer, "room", "stale", 1_779_999_000, tags)], "live");
+  for (const at of [1_779_999_000, 1_780_000_031]) {
+    const outsideWindow = message(
+      h.peer,
+      "room",
+      "outside live window",
+      at,
+      tags,
+    );
+    h.emit([outsideWindow], "replay");
+    h.emit([{ ...outsideWindow }], "live");
+    expect(
+      h.owner.session.unread.attention("room", outsideWindow.id).category,
+    ).toBeUndefined();
+  }
   h.emit([h.make("barrier")], "live");
   await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
   expect(h.show.mock.calls[0]?.[0].body).toBe("barrier");
@@ -1491,5 +1504,42 @@ it.each(["dm", "solo"] as const)(
     expect(h.owner.session.unread.attention("room", event.id).category).toBe(
       type === "dm" ? "direct" : undefined,
     );
+  },
+);
+
+it.each(["history", "replay", "finite"] as const)(
+  "alerts once when a fresh everyone message arrives live after %s",
+  async (source) => {
+    vi.spyOn(Date, "now").mockReturnValue(1_780_000_000_000);
+    const h = await setup();
+    h.emit([
+      metadata(h.relay, "room", "Room", 1_780_000_000, [["t", "stream"]]),
+    ]);
+    const event = message(
+      h.peer,
+      "room",
+      "everyone after history",
+      1_780_000_000,
+      [["mention-all", "people"]],
+    );
+    if (source === "finite") {
+      h.query.mockResolvedValueOnce([event]);
+      await h.owner.session.readRemote([
+        { kinds: [9], "#h": ["room"], limit: 10 },
+      ]);
+    } else h.emit([event], source === "replay" ? "replay" : undefined);
+    expect(
+      h.owner.session.unread.attention("room", event.id).category,
+    ).toBeUndefined();
+    expect(h.show).not.toHaveBeenCalled();
+    // A separately decoded live copy must promote the retained object.
+    h.emit([{ ...event, tags: event.tags.map((tag) => [...tag]) }], "live");
+    expect(h.owner.session.unread.attention("room", event.id).category).toBe(
+      "channel-wide",
+    );
+    await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+    h.emit([event], "live");
+    await flush();
+    expect(h.show).toHaveBeenCalledOnce();
   },
 );

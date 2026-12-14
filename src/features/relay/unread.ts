@@ -3085,6 +3085,18 @@ export function createUnread({
         bytes -= eventBytes(event);
       }
   }
+  function markLiveChannelMention(event: RelayEvent) {
+    if (
+      liveChannelMentions.has(event) ||
+      !channelMention(event) ||
+      !channelMentionSupported(channelById(channelOf(event) ?? "")?.channelType)
+    )
+      return false;
+    const age = Date.now() - event.created_at * 1000;
+    if (age < -30000 || age > 120000) return false;
+    liveChannelMentions.add(event);
+    return true;
+  }
   function accept(batch: readonly RelayEvent[], live = false) {
     if (closed) return false;
     retract(batch);
@@ -3093,10 +3105,20 @@ export function createUnread({
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));
     let evicted = false;
     for (const event of batch) {
-      if (!ACCEPTED_KINDS.has(event.kind) || events.has(event.id)) continue;
+      if (!ACCEPTED_KINDS.has(event.kind)) continue;
       const channels = owners(event);
       if (!channels || [...channels].some((channel) => !allowed(channel)))
         continue;
+      const retained = events.get(event.id);
+      if (retained) {
+        // History may win the race with live delivery. Promote the retained
+        // object, which owns the weak-set evidence and indexed attention.
+        if (live && markLiveChannelMention(retained)) {
+          indexed = false;
+          for (const channel of channels) changed.add(channel);
+        }
+        continue;
+      }
       const size = eventBytes(event);
       if (size > EVIDENCE_BYTES) {
         events.clear();
@@ -3119,16 +3141,7 @@ export function createUnread({
         evictOldest(size);
         evicted = true;
       }
-      if (
-        live &&
-        channelMention(event) &&
-        channelMentionSupported(
-          channelById(channelOf(event) ?? "")?.channelType,
-        )
-      ) {
-        const age = Date.now() - event.created_at * 1000;
-        if (age >= -30000 && age <= 120000) liveChannelMentions.add(event);
-      }
+      if (live) markLiveChannelMention(event);
       events.set(event.id, event);
       bytes += size;
       if (indexed && !extendIndex(event)) indexed = false;
