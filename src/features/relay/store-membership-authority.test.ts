@@ -1,6 +1,8 @@
 import { expect, it, vi } from "vitest";
 import type { RelayEvent } from "./events";
 import type { HeadPersistence } from "./persistence";
+import { mergeEvents } from "./channel-roster-persistence";
+import { matchesEvent } from "./projection";
 import { createRelaySession } from "./session";
 import {
   cachedRoster,
@@ -90,4 +92,89 @@ it("restores a saved channel whose authority signs its roster", async () => {
   } finally {
     owner.dispose();
   }
+});
+
+it("checks writes and mentions against the authority's roster", async () => {
+  const events = [list, decided];
+  const publish = vi.fn(async () => {});
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      membershipAuthority: true,
+      media: () => undefined,
+      query: async (filters) =>
+        filters.flatMap((filter) =>
+          events
+            .filter((event) => matchesEvent(event, filter))
+            .slice(0, filter.limit),
+        ),
+      writer: {
+        kinds: [9, 9007],
+        sign: async (template) => signed(viewer, template),
+        publish,
+      },
+    },
+    { outboxStorage: { load: () => [], save: () => {} } },
+  );
+  try {
+    owner.session.channels.ensureList();
+    await vi.waitFor(() =>
+      expect(owner.session.channels.list().status).toBe("ready"),
+    );
+    await expect(
+      owner.session.channelWrites.refreshMembership(channel),
+    ).resolves.toMatchObject({ id: channel });
+    // A mention is checked against a fresh roster before it is sent.
+    owner.session.outbox?.send({
+      kind: 9,
+      content: "hello",
+      tags: [
+        ["h", channel],
+        ["p", authority.pubkey],
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(publish).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 9, content: "hello" }),
+        expect.anything(),
+      ),
+    );
+  } finally {
+    owner.dispose();
+  }
+});
+
+it("saves a newer authority roster over an older incoming one, never another signer's", () => {
+  const older: RelayEvent = signed(authority, {
+    kind: 39002,
+    content: "",
+    created_at: 1_700_000_050,
+    tags: list.tags,
+  });
+  const forged: RelayEvent = signed(relay, {
+    kind: 39002,
+    content: "",
+    created_at: 1_700_000_200,
+    tags: list.tags,
+  });
+  const saved = (events: RelayEvent[]) => ({
+    scope: "scope",
+    channelId: channel,
+    events,
+  });
+  expect(
+    mergeEvents(
+      [older, decided],
+      saved([list, decided]) as never,
+      relay.pubkey,
+    ),
+  ).toEqual([list, decided]);
+  expect(
+    mergeEvents(
+      [list, decided],
+      saved([forged, decided]) as never,
+      relay.pubkey,
+    ),
+  ).toEqual([list, decided]);
 });

@@ -3325,11 +3325,13 @@ export function createChannelStore(
             ...(settings?.consistency
               ? { consistency: settings.consistency }
               : {}),
-            // NIP-MA: a channel's roster may be its authority's, named by
-            // metadata this same read returns. The signer is checked below.
-            ...(discovery.membershipAuthority
+            // NIP-MA: a roster may be its channel's authority's. With every
+            // channel's metadata known, ask its signer; otherwise the metadata
+            // this same read returns names it, and the signer is checked below.
+            ...(discovery.membershipAuthority &&
+            ids.some((id) => !discovery.named(id))
               ? {}
-              : { authors: [transport.relayAuthor] }),
+              : { authors: discovery.rosterSigners(ids) }),
             "#d": ids,
             "#p": [transport.viewer],
             limit: ids.length + 1,
@@ -3361,10 +3363,12 @@ export function createChannelStore(
       )
     )
       throw new Error("Channel discovery exceeded its read budget");
-    // A roster counts only from its channel's signer, by the metadata this
-    // read returned or else the metadata already known.
+    // A roster counts only from its channel's signer: as discovery knows it,
+    // or else as the metadata this read returned names it.
     const rosterFrom = (event: RelayEvent, id: string) => {
       if (event.kind !== 39002 || tag(event, "d") !== id) return false;
+      if (discovery.named(id))
+        return event.pubkey === discovery.rosterSigner(id);
       const metadata = events.reduce<RelayEvent | undefined>(
         (current, candidate) =>
           candidate.kind === 39000 &&
@@ -3372,7 +3376,7 @@ export function createChannelStore(
           tag(candidate, "d") === id
             ? newer(current, candidate)
             : current,
-        discovery.metadataVersion(id),
+        undefined,
       );
       return (
         event.pubkey ===

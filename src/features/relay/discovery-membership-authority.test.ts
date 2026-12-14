@@ -100,6 +100,42 @@ describe("a channel with a membership authority", () => {
     expect(state.revoked(channel)).toBe(true);
   });
 
+  it("keeps the authority's early roster when another key's newer one arrives", () => {
+    const state = new DiscoveryState(
+      viewer.pubkey,
+      relay.pubkey,
+      undefined,
+      true,
+    );
+    state.accept(list(authority, [owner, member]));
+    state.accept(list(stranger, [owner, member], 1_700_000_200));
+    state.accept(metadata());
+    expect(state.authorized(channel)).toBe(true);
+  });
+
+  it("keeps the first authority its metadata names", () => {
+    const state = new DiscoveryState(
+      viewer.pubkey,
+      relay.pubkey,
+      undefined,
+      true,
+    );
+    state.accept(metadata());
+    state.accept(list(authority, [owner, member]));
+    // Later metadata cannot hand the roster back to the relay or a new key.
+    state.accept(
+      signed(relay, {
+        ...metadata(stranger.pubkey),
+        created_at: 1_700_000_300,
+      }),
+    );
+    state.accept(list(stranger, [owner], 1_700_000_400));
+    expect(state.get(channel)).toMatchObject({
+      membershipAuthority: authority.pubkey,
+      viewerRole: "member",
+    });
+  });
+
   it("stays invisible on a relay that does not support NIP-MA", () => {
     const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
     state.accept(list(authority, [owner, member]));

@@ -12,10 +12,14 @@ import { newer, hasTag, tag, type RelayEvent } from "./events";
 import type { ChannelSummary } from "./contracts";
 import { channelIdentity } from "./channel-labels";
 import { freezeArray } from "../../shared/freeze-array.ts";
-import {
-  metadataMembershipAuthority,
-  rosterSigner,
-} from "./membership-authority";
+import { metadataMembershipAuthority } from "./membership-authority";
+
+type Held = {
+  event: RelayEvent;
+  cached: boolean;
+  observedAt?: number | undefined;
+  receivedAt?: number | undefined;
+};
 
 const names = new WeakMap<RelayEvent, string | undefined>();
 /** Display name from signed channel metadata; the content body overrides the tag. */
@@ -164,18 +168,14 @@ export class DiscoveryState {
     string,
     Pick<RelayEvent, "id" | "created_at">
   >();
-  /** NIP-MA: a roster signed by a key other than the relay's, waiting for
-   * the channel's metadata to say whether that key is its membership
-   * authority. Never access; never saved. */
-  private held = new Map<
-    string,
-    {
-      event: RelayEvent;
-      cached: boolean;
-      observedAt?: number | undefined;
-      receivedAt?: number | undefined;
-    }
-  >();
+  /** NIP-MA: per channel, then per signer, the newest roster signed by a
+   * key other than the relay's, waiting for the channel's metadata to say
+   * whether that key is its membership authority. Counted in the byte
+   * budget. Never access; never saved. */
+  private held = new Map<string, Map<string, Held>>();
+  /** NIP-MA: the membership authority each channel's metadata first named.
+   * The spec makes it permanent, so later metadata cannot change it. */
+  private authorities = new Map<string, string>();
   constructor(
     readonly viewer: string,
     readonly relayAuthor: string,
@@ -215,14 +215,42 @@ export class DiscoveryState {
     );
   }
   /** Who must sign this channel's roster: its membership authority when the
-   * relay supports NIP-MA and the channel's metadata names one, else the
+   * relay supports NIP-MA and the channel's metadata named one, else the
    * relay. Unknown metadata answers the relay. */
   rosterSigner(id: string): string {
-    return rosterSigner(
-      this.metadata.get(id),
-      this.relayAuthor,
-      this.membershipAuthority,
+    return (
+      (this.membershipAuthority && this.authorities.get(id)) || this.relayAuthor
     );
+  }
+  private hold(id: string, held: Held): void {
+    const signers = this.held.get(id) ?? new Map<string, Held>();
+    const previous = signers.get(held.event.pubkey);
+    if (previous && newer(previous.event, held.event) !== held.event) return;
+    const bytes =
+      this.retainedBytes +
+      cachedByteSize(held.event) -
+      (previous ? cachedByteSize(previous.event) : 0);
+    if (bytes > this.maxBytes) {
+      this.overflowRevision++;
+      return;
+    }
+    this.retainedBytes = bytes;
+    signers.set(held.event.pubkey, held);
+    this.held.set(id, signers);
+  }
+  /** Drops this channel's held rosters, or only those `keep` refuses. */
+  private release(id: string, keep: (held: Held) => boolean = () => false) {
+    const signers = this.held.get(id);
+    if (!signers) return [];
+    const released: Held[] = [];
+    for (const [signer, held] of signers) {
+      if (keep(held)) continue;
+      signers.delete(signer);
+      this.retainedBytes -= cachedByteSize(held.event);
+      released.push(held);
+    }
+    if (!signers.size) this.held.delete(id);
+    return released;
   }
   /** Whether a 39000/39002 comes from the key that speaks for it: metadata
    * from the relay; a roster from the channel's membership authority when
@@ -238,15 +266,8 @@ export class DiscoveryState {
     if (event.kind === 39000) return event.pubkey === this.relayAuthor;
     if (this.metadata.has(id)) return event.pubkey === this.rosterSigner(id);
     if (event.pubkey === this.relayAuthor) return true;
-    if (!this.membershipAuthority) return false;
-    // Held rosters are short-lived, but still bounded by the same budget.
-    if (cachedByteSize(event) > this.byteHeadroom()) {
-      this.overflowRevision++;
-      return false;
-    }
-    const held = this.held.get(id);
-    if (!held || newer(held.event, event) === event)
-      this.held.set(id, { event, cached, observedAt, receivedAt });
+    if (this.membershipAuthority)
+      this.hold(id, { event, cached, observedAt, receivedAt });
     return false;
   }
   /** A 39002 from the key that signs its channel's roster (`rosterSigner`). */
@@ -280,6 +301,13 @@ export class DiscoveryState {
     if (event.kind !== 39000) return changed;
     const id = tag(event, "d");
     if (!id || !this.metadata.has(id)) return changed;
+    const named = this.membershipAuthority
+      ? metadataMembershipAuthority(this.metadata.get(id))
+      : undefined;
+    if (named && !this.authorities.has(id)) {
+      this.authorities.set(id, named);
+      this.invalidateSummary(id);
+    }
     // Metadata decides the roster's signer: a roster from another key, taken
     // before it arrived, never counted.
     const roster = this.rosters.get(id);
@@ -293,18 +321,18 @@ export class DiscoveryState {
       if (accessible && !this.canAccess(id)) this.accessRevision++;
       changed = true;
     }
-    const held = this.held.get(id);
-    if (!held) return changed;
-    this.held.delete(id);
-    return (
-      this.acceptSigned(
-        held.event,
-        held.cached,
-        held.observedAt,
-        held.receivedAt,
-        scanObservations,
-      ) || changed
-    );
+    const signer = this.rosterSigner(id);
+    for (const held of this.release(id))
+      if (held.event.pubkey === signer)
+        changed =
+          this.acceptSigned(
+            held.event,
+            held.cached,
+            held.observedAt,
+            held.receivedAt,
+            scanObservations,
+          ) || changed;
+    return changed;
   }
   private acceptSigned(
     event: RelayEvent,
@@ -508,7 +536,7 @@ export class DiscoveryState {
     return changed;
   }
   denyAll() {
-    this.held.clear();
+    for (const id of [...this.held.keys()]) this.release(id);
     this.accessRevision++;
     this.complete = true;
     this.starting.clear();
@@ -694,10 +722,9 @@ export class DiscoveryState {
         ? huddleParent(tag(creation, "about"))
         : undefined;
     const identity = event && channelIdentity(event);
-    const authority =
-      this.membershipAuthority && event
-        ? metadataMembershipAuthority(event)
-        : undefined;
+    const authority = this.membershipAuthority
+      ? this.authorities.get(id)
+      : undefined;
     const ttlSeconds = event && channelTtl(event);
     // Legacy generated rooms lack creation proof. This is presentation only;
     // their parent still needs independent signed lifecycle evidence.
@@ -761,7 +788,8 @@ export class DiscoveryState {
     };
   }
   clearCached() {
-    for (const [id, held] of this.held) if (held.cached) this.held.delete(id);
+    for (const id of [...this.held.keys()])
+      this.release(id, (held) => !held.cached);
     for (const id of this.cached) {
       this.deny(id);
       this.invalidateSummary(id);

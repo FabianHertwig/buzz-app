@@ -329,7 +329,7 @@ export function createChannelWrites(
       reject: (error: DOMException) => void;
     };
   };
-  /** Channels with a strong roster read in flight, each with the one read
+  /** Channels (and their roster signers) with a strong roster read in flight, each with the one read
    * that the callers who arrived during it share once it ends. */
   const rosterReads = new Map<string, RosterRead>();
   /** A strong roster read that starts after this call. A read already in
@@ -340,7 +340,7 @@ export function createChannelWrites(
     author: string,
     signer: string,
   ): Promise<Roster> {
-    const held = rosterReads.get(id);
+    const held = rosterReads.get(`${id}:${signer}`);
     if (!held) return startRoster(id, author, signer);
     if (!held.next) {
       let settle!: (read: Promise<Roster>) => void;
@@ -354,12 +354,13 @@ export function createChannelWrites(
     return held.next.promise;
   }
   function startRoster(id: string, author: string, signer: string) {
+    const key = `${id}:${signer}`;
     const held: RosterRead = {};
-    rosterReads.set(id, held);
+    rosterReads.set(key, held);
     const running = readRoster(id, author, signer, signal);
     const ended = () => {
       if (held.next) held.next.settle(startRoster(id, author, signer));
-      else rosterReads.delete(id);
+      else rosterReads.delete(key);
     };
     running.then(ended, ended);
     return running;

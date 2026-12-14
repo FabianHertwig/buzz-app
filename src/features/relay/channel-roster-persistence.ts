@@ -131,7 +131,9 @@ function legacyChannels(saved: SavedDiscovery) {
   );
 }
 
-function mergeEvents(
+/** The events saved for a channel: the incoming ones, each replaced by its
+ * newer saved version when one exists and comes from the same signer. */
+export function mergeEvents(
   events: readonly RelayEvent[],
   old: Channel | undefined,
   relayAuthor: string,
