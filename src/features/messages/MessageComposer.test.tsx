@@ -18206,6 +18206,27 @@ it("a Solo thread reply keeps the chat's recipient rule, checked again when it s
   expect(h.input()).toHaveValue(draft);
   expect(addAgents).not.toHaveBeenCalled();
   expect(h.messages.reply).toHaveBeenCalledTimes(2);
+  // A person tagged beside a member agent leaves the same way: the reply
+  // does not go to the agent alone with the person's tag as a reference.
+  channel.members = [first.pubkey, human.pubkey];
+  act(() => {
+    list = { status: "ready", channels: [{ ...channel }] };
+    for (const listener of listeners) listener();
+  });
+  act(() => h.commands().insertMention(human));
+  expect(h.commands().recipients).toEqual([first, human]);
+  const mixed = h.input().value;
+  channel.members = [first.pubkey];
+  h.submit();
+  await waitFor(() =>
+    expect(refreshMembership).toHaveBeenCalledTimes(reads + 3),
+  );
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "A selected recipient is no longer in this chat. Remove it before sending.",
+  );
+  expect(h.input()).toHaveValue(mixed);
+  expect(addAgents).not.toHaveBeenCalled();
+  expect(h.messages.reply).toHaveBeenCalledTimes(2);
 });
 
 it.each([true, false])(

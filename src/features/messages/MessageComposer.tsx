@@ -3637,6 +3637,14 @@ function Composer({
       )
     )
       throw new Error("Someone joined this chat. Tag an agent to send.");
+    // A thread reply tags only the chat's members and never changes who is
+    // in it: only the chat's own composer adds an agent or sends a tag as a
+    // reference. If anyone it tags has since left, person or agent, the
+    // draft waits for the sender.
+    if (!solo && explicit.some((key) => !channel.members?.includes(key)))
+      throw new Error(
+        "A selected recipient is no longer in this chat. Remove it before sending.",
+      );
     let references: readonly string[] = [];
     if (explicit.some((key) => !channel.members?.includes(key))) {
       // Only your agents join. Anyone else outside the chat is a reference,
@@ -3676,13 +3684,6 @@ function Composer({
         throw new Error("Tag an agent to send.");
     }
     const missing = recipients.filter((key) => !channel.members?.includes(key));
-    // A thread reply never changes who is in the chat: only the chat's own
-    // composer adds an agent. Someone tagged who has since left stays out,
-    // and the draft waits for the sender.
-    if (missing.length && !solo)
-      throw new Error(
-        "A selected recipient is no longer in this chat. Remove it before sending.",
-      );
     if (missing.length) {
       if (
         missing.some(
