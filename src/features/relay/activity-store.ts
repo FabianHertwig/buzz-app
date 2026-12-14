@@ -55,6 +55,20 @@ export interface ActivityIntentStorage extends ActivityFlagStorage {
   clear(): void;
 }
 
+/** Which of a partition's windows still run, so a start takes over only
+ * the marks of windows that closed: a running window settles its own, and a
+ * copy resent from elsewhere could land after its later marks. */
+export interface ActivityWindows {
+  /** Holds `id`'s claim until `close`, then runs `adopt` alone among the
+   * partition's windows, with a check of which entries' windows still run.
+   * Resolves once `adopt` has run. */
+  open(
+    id: string,
+    adopt: (running: (other: string) => boolean) => void,
+  ): Promise<void>;
+  close(id: string): void;
+}
+
 export interface ActivityStorage {
   load(): unknown;
   /** False when the list could not be saved. */
@@ -63,6 +77,9 @@ export interface ActivityStorage {
   clear(): void;
   flags: ActivityFlagStorage;
   intents: ActivityIntentStorage;
+  /** Absent where windows can't be told apart: a start then takes every
+   * saved entry, as a single window would. */
+  windows?: ActivityWindows | undefined;
 }
 
 /** The most rows the list holds, in memory and saved: about 2 MB saved, in
@@ -154,14 +171,25 @@ function saveWindowIntents(
   );
 }
 
-/** At start, the marks every window saved and never saw answered: they are
- * this window's to send now, in each window's order. Anything unreadable is
- * skipped. */
-function adoptIntents(storage: ActivityIntentStorage, id: string) {
-  const wires = Object.values(loadWindows(storage)).flat();
+/** At start, the marks windows that no longer run saved and never saw
+ * answered: they are this window's to send now, in each window's order, and
+ * move to its entry. A running window's entry stays its own. Anything
+ * unreadable is skipped. */
+function adoptIntents(
+  storage: ActivityIntentStorage,
+  id: string,
+  running: (other: string) => boolean,
+) {
+  const windows = loadWindows(storage);
+  const { [id]: own = [], ...others } = windows;
+  const kept: SavedIntents = {};
+  const wires: unknown[] = [];
+  for (const [other, entry] of Object.entries(others))
+    if (running(other)) kept[other] = entry;
+    else wires.push(...entry);
   const intents = wires.flatMap((wire) => parseIntentWire(wire) ?? []);
-  const own = intents.map(intentWire);
-  saveWindows(storage, own.length ? { [id]: own } : {});
+  const mine = [...intents.map(intentWire), ...own];
+  saveWindows(storage, mine.length ? { ...kept, [id]: mine } : kept);
   return intents;
 }
 
@@ -524,6 +552,21 @@ class PendingMarks {
     this.queued.push(...intents);
   }
 
+  /** Marks from an earlier run, ahead of anything this run asked for: they
+   * were made first. Not the saved list's previews: a read may have saved a
+   * newer message as one after the mark, and it must not stand in for what
+   * was marked. A restored `mark_through` covers only its own message until
+   * answered. */
+  restore(intents: readonly ReadIntent[]) {
+    const queued = this.queued;
+    const shown = this.shown.filter((intent) => !queued.includes(intent));
+    this.queued = [];
+    this.shown = shown;
+    this.add(intents, new ActivityList(), () => undefined);
+    this.shown.push(...queued);
+    this.queued.push(...queued);
+  }
+
   /** A live message, which no mark made before it covers. */
   arrive(message: LiveActivityMessage) {
     const scopes = scopesOf(message);
@@ -608,6 +651,11 @@ export class ActivityStore {
   private resending: readonly ReadIntent[] = [];
   /** Marks saved from an earlier run, still to be sent. */
   private restored = false;
+  /** Settles once this window has taken over the marks of windows that
+   * closed; until then nothing is sent, so those go first. */
+  private readonly adopting: Promise<void>;
+  /** A read has been asked for, so the connection is up. */
+  private asked = false;
   /** The outstanding marks as last saved, to save again only on a change. */
   private savedIntents = NO_INTENTS;
   /** The saved record holds a list, under a marker. */
@@ -658,17 +706,34 @@ export class ActivityStore {
     this.carried = flags.carried;
     this.mutesMoved = flags.mutesMoved;
     this.pending = new PendingMarks(this.carried);
-    // Marks the last run never saw answered show again and go out again,
+    // Marks closed windows never saw answered show again and go out again,
     // after the gate, in their original order.
-    const intents = adoptIntents(storage.intents, this.window);
-    if (intents.length) {
-      // Not the saved list's previews: a read may have saved a newer message
-      // as one after the mark, and it must not stand in for what was marked.
-      // A restored `mark_through` covers only its own message until answered.
-      this.pending.add(intents, new ActivityList(), () => undefined);
-      this.savedIntents = JSON.stringify(intents.map(intentWire));
-      this.restored = true;
+    const adopt = (running: (other: string) => boolean) => this.adopt(running);
+    if (storage.windows)
+      this.adopting = storage.windows
+        .open(this.window, adopt)
+        .catch(() => undefined)
+        .finally(() => this.adoptedAll());
+    else {
+      adopt(() => false);
+      this.adoptedAll();
+      this.adopting = Promise.resolve();
     }
+  }
+
+  /** Takes over closed windows' marks. */
+  private adopt(running: (other: string) => boolean) {
+    const intents = adoptIntents(this.storage.intents, this.window, running);
+    if (!intents.length) return;
+    this.pending.restore(intents);
+    this.restored = true;
+    this.emit();
+  }
+
+  private adoptedAll() {
+    if (this.closed) return;
+    this.saveIntents();
+    if (this.asked) this.resend();
   }
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
@@ -880,6 +945,7 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
+    this.asked = true;
     this.resend();
     if (this.reading) {
       this.again = true;
@@ -1070,6 +1136,7 @@ export class ActivityStore {
   /** Sends the marks queued so far, once the carryover has settled. */
   private async dispatch() {
     await this.pending.gate;
+    await this.adopting;
     const batch = this.pending.take();
     if (this.closed || !batch.length) return;
     const epoch = this.epoch;
@@ -1241,6 +1308,7 @@ export class ActivityStore {
   dispose() {
     if (this.closed) return;
     this.closed = true;
+    this.storage.windows?.close(this.window);
     clearTimeout(this.retryTimer);
     this.lifetime.abort();
     this.pending.open();
@@ -1286,6 +1354,43 @@ const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
 const activityIntentsKey = (scope: string) =>
   `buzz-activity-intents-v1:${scope}`;
 
+/** Web Locks tell a partition's running windows apart: each holds a lock
+ * named for its entry while it runs, and a start adopts under one lock for
+ * the partition, so two starts never take the same entry. Undefined where
+ * the browser has none. */
+function webLockWindows(scope: string): ActivityWindows | undefined {
+  const locks = globalThis.navigator?.locks;
+  if (!locks) return;
+  const lockOf = (id: string) => `buzz-activity-window:${scope}:${id}`;
+  const releases = new Map<string, () => void>();
+  const closed = new Set<string>();
+  return {
+    async open(id, adopt) {
+      await new Promise<void>((granted) => {
+        void locks.request(
+          lockOf(id),
+          () =>
+            new Promise<void>((release) => {
+              if (closed.has(id)) release();
+              else releases.set(id, release);
+              granted();
+            }),
+        );
+      });
+      await locks.request(`buzz-activity-adopt:${scope}`, async () => {
+        const { held = [] } = await locks.query();
+        const names = new Set(held.map((lock) => lock.name));
+        adopt((other) => names.has(lockOf(other)));
+      });
+    },
+    close(id) {
+      closed.add(id);
+      releases.get(id)?.();
+      releases.delete(id);
+    },
+  };
+}
+
 /** The list, its flags and the outstanding marks under one partition. */
 export function browserActivityStorage(scope: string): ActivityStorage {
   const flags = localStorageKey(activityFlagsKey(scope));
@@ -1293,6 +1398,7 @@ export function browserActivityStorage(scope: string): ActivityStorage {
     ...localStorageKey(activityStorageKey(scope)),
     flags: { load: flags.load, save: flags.save },
     intents: localStorageKey(activityIntentsKey(scope)),
+    windows: webLockWindows(scope),
   };
 }
 

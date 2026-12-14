@@ -1631,3 +1631,126 @@ test("a list too big to save frees its key, so a restart reads page one", async 
   await store.sync();
   expect(storage.value).toBeUndefined();
 });
+
+/** Windows of one partition sharing `localStorage` and this runtime's Web
+ * Locks, as a browser's windows do. */
+function sharedWindows() {
+  const values = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => values.get(key) ?? null,
+    setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
+  });
+  const scope = relayPartition(`wss://${crypto.randomUUID()}.example`, ME);
+  return () => browserActivityStorage(scope);
+}
+
+/** Long enough for a start's adoption to run. */
+const adoption = () => new Promise((done) => setTimeout(done, 20));
+
+const markThrough = {
+  type: "mark_through",
+  target: { channelId: CHANNEL },
+  messageId: hex("a"),
+} as const;
+
+test("a window opened while another runs never resends its marks, even after it closes", async () => {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage: open() });
+  await first.sync();
+  first.settleCarryover();
+  // Offline: the first window's mark is saved, unanswered.
+  const writes = holdWrites(relay);
+  relay.write(applied(1));
+  relay.read({ rows: [], marker: "101.0" });
+  const sending = first.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // A second window opens and closes before anything is answered.
+  const other = scriptedRelay();
+  other.read({ rows: [], marker: "101.0" });
+  const second = createActivityStore({ host: other.host, storage: open() });
+  await second.sync();
+  await adoption();
+  second.dispose();
+  // The first window's mark lands, then the person reads the channel.
+  writes.release();
+  await sending;
+  relay.write(applied(1));
+  relay.read({ rows: [], marker: "102.0" });
+  const reading = first.send([markThrough]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  writes.release();
+  await reading;
+  first.dispose();
+  // A restart has nothing left to send.
+  const again = scriptedRelay();
+  again.read({ rows: [], marker: "103.0" });
+  const restarted = createActivityStore({ host: again.host, storage: open() });
+  await restarted.sync();
+  await adoption();
+  expect(other.writes()).toEqual([]);
+  expect(again.writes()).toEqual([]);
+});
+
+test("a window that closed with a mark unanswered hands it to the next start", async () => {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage: open() });
+  await first.sync();
+  first.settleCarryover();
+  const writes = holdWrites(relay);
+  void first.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  first.dispose();
+  const again = scriptedRelay();
+  again.read({ rows: [], marker: "101.0" });
+  again.write(applied(1));
+  again.read({ rows: [], marker: "102.0" });
+  const restarted = createActivityStore({ host: again.host, storage: open() });
+  // Asked for before the adoption lands: the adopted mark shows over the
+  // saved row, and goes out once adopted.
+  await restarted.sync();
+  await vi.waitFor(() =>
+    expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+      true,
+    ),
+  );
+  await vi.waitFor(() =>
+    expect(again.writes().map((request) => request.body)).toEqual([
+      { intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }] },
+    ]),
+  );
+});
+
+test("a mark made while a start adopts a closed window's marks goes after them", async () => {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage: open() });
+  await first.sync();
+  first.settleCarryover();
+  const writes = holdWrites(relay);
+  void first.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  first.dispose();
+  const again = scriptedRelay();
+  again.write(applied(2));
+  again.read({ rows: [], marker: "101.0" });
+  const restarted = createActivityStore({ host: again.host, storage: open() });
+  await restarted.send([markThrough]);
+  expect(again.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "mark_unread", target: { channel_id: CHANNEL } },
+        {
+          type: "mark_through",
+          target: { channel_id: CHANNEL },
+          message_id: hex("a"),
+        },
+      ],
+    },
+  ]);
+});
