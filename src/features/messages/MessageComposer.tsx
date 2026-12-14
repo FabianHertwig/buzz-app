@@ -3676,6 +3676,13 @@ function Composer({
         throw new Error("Tag an agent to send.");
     }
     const missing = recipients.filter((key) => !channel.members?.includes(key));
+    // A thread reply never changes who is in the chat: only the chat's own
+    // composer adds an agent. Someone tagged who has since left stays out,
+    // and the draft waits for the sender.
+    if (missing.length && !solo)
+      throw new Error(
+        "A selected recipient is no longer in this chat. Remove it before sending.",
+      );
     if (missing.length) {
       if (
         missing.some(

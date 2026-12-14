@@ -18193,6 +18193,19 @@ it("a Solo thread reply keeps the chat's recipient rule, checked again when it s
   expect(h.messages.reply.mock.calls[1]?.[1]).toBe(root);
   expect(h.messages.reply.mock.calls[1]?.[3]).toEqual([first.pubkey]);
   expect(addAgents).not.toHaveBeenCalled();
+  // The tagged agent is removed elsewhere before this device shows it: a
+  // thread reply never adds it back. The draft stays and nothing is published.
+  h.fill("one more");
+  act(() => h.commands().insertMention(first));
+  const draft = h.input().value;
+  channel.members = [];
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "A selected recipient is no longer in this chat. Remove it before sending.",
+  );
+  expect(h.input()).toHaveValue(draft);
+  expect(addAgents).not.toHaveBeenCalled();
+  expect(h.messages.reply).toHaveBeenCalledTimes(2);
 });
 
 it.each([true, false])(
