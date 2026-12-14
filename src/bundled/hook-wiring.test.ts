@@ -109,3 +109,58 @@ it.each(["claude", "codex", "pi"] as const)(
     }
   },
 );
+
+it.each(["claude", "codex"] as const)(
+  "gives %s hooks the agent's pubkey and the turn's conversation",
+  async (name) => {
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
+    const dispatchHook = vi.fn(
+      async (_h: string, _e: string, _i: unknown, _c: AgentHookContext) =>
+        undefined,
+    );
+    ({ claude, codex })[name]({
+      pluginOwner: { id: `buzz.${name}`, revision: "r1" },
+      host: { request: vi.fn(), serveMcp: vi.fn() },
+      agents: {
+        register: vi.fn(),
+        relay: () => undefined,
+        subscribe: () => () => {},
+        snapshot: () => ({ status: "ready", running: [] }),
+        dispatchHook,
+      },
+      settingsCards: { register: vi.fn() },
+      agentProtection: { registerModels: vi.fn() },
+      effect: vi.fn(),
+    } as never);
+    const agent = `${"a".repeat(64)}:relay`;
+    const turns = [
+      ["channel/root", { channelId: "channel", root: "root" }],
+      ["channel", { channelId: "channel" }],
+      [undefined, undefined],
+    ] as const;
+    for (const [key, conversation] of turns)
+      await (name === "claude"
+        ? vi
+            .mocked(ClaudeRuntime)
+            .mock.calls.at(-1)?.[7]?.(agent, "session", "Stop", {}, key)
+        : vi
+            .mocked(CodexRuntime)
+            .mock.calls.at(-1)?.[7]
+            ?.run(agent, "session", "Stop", {}, conversation));
+    expect(dispatchHook.mock.calls.map((call) => call[3])).toEqual([
+      {
+        agent,
+        pubkey: "a".repeat(64),
+        session: "session",
+        conversation: { channelId: "channel", root: "root" },
+      },
+      {
+        agent,
+        pubkey: "a".repeat(64),
+        session: "session",
+        conversation: { channelId: "channel" },
+      },
+      { agent, pubkey: "a".repeat(64), session: "session" },
+    ]);
+  },
+);

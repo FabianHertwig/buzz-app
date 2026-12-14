@@ -87,14 +87,21 @@ export const apply: PluginModule["apply"] = (ctx) => {
     ctx.host.serveMcp
       ? {
           serve: ctx.host.serveMcp.bind(ctx.host),
-          run: async (agent, session, event, input) => {
+          run: async (agent, session, event, input, conversation) => {
             return ((await ctx.agents.dispatchHook(
               typeKey,
               event,
               input,
               {
                 agent,
+                pubkey: pubkeyOf(agent),
                 session,
+                ...(conversation && {
+                  conversation: {
+                    channelId: conversation.channelId,
+                    ...(conversation.root && { root: conversation.root }),
+                  },
+                }),
                 ...hookTurn(ctx.host, input, session, codexTurn),
               },
               {

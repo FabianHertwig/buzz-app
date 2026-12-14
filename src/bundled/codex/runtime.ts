@@ -757,6 +757,7 @@ export class CodexRuntime {
         session: string,
         event: string,
         input: unknown,
+        conversation?: Readonly<{ channelId: string; root?: string }>,
       ): Promise<Record<string, unknown>>;
     },
     private readonly execution?: Agents["execution"],
@@ -4411,7 +4412,7 @@ export class CodexRuntime {
       !disabled && this.ordinary(rpc) ? this.hooks : undefined;
     const bridge = hookAdapter
       ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
-          hookAdapter.run(agent.key, session, event, input),
+          hookAdapter.run(agent.key, session, event, input, conversation),
         )
       : undefined;
     // Codex sets it on this thread's commands only; app-server has none.

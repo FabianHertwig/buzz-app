@@ -15,6 +15,12 @@ import type { AgentStore } from "./store";
 export const conversationKey = (channelId: string, root?: string) =>
   root ? `${channelId}/${root}` : channelId;
 
+/** The conversation a `conversationKey` names. */
+export const conversationOf = (key: string) => {
+  const [channelId = key, root] = key.split("/");
+  return root ? { channelId, root } : { channelId };
+};
+
 /** What the record holds once the conversation started in the agent's
  * workspace. A folder is an absolute path, so it never equals this. */
 const WORKSPACE = "workspace";

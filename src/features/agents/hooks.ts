@@ -10,7 +10,12 @@ export type AgentTurnEntry = Readonly<{
 /** Trusted routing supplied by the harness adapter, never by hook input. */
 export type AgentHookContext = Readonly<{
   agent: string;
+  /** The agent's public key. */
+  pubkey: string;
   session: string;
+  /** The Buzz conversation the turn is in: a channel and, in a thread, its
+   * root. Absent for a one-off turn and harnesses that don't say. */
+  conversation?: Readonly<{ channelId: string; root?: string }>;
   /** The current turn from its latest user prompt, read on first call from
    * the harness's own transcript once that is verified to belong to
    * `session`. Long entries keep their end and the oldest are dropped, to at

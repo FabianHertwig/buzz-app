@@ -7,6 +7,7 @@ import { repositoriesContext } from "../../features/communities/repositories";
 // Claude answers with the in-process Buzz tools.
 import { isTauri } from "@tauri-apps/api/core";
 import { type ComponentType, createElement } from "react";
+import { conversationOf } from "../../features/agents/conversation-folders";
 import { pubkeyOf } from "../../features/agents/membership";
 import { ownerReads, readyOwnerReads } from "../../features/agents/reads";
 import { withProviderWords } from "../../features/agents/failure-words";
@@ -204,12 +205,18 @@ export const apply: PluginModule["apply"] = (ctx) => {
     (raw, remote) => (remote ? config(raw) : providerDefaults.resolve(raw)),
     () => agents.tools(),
     repositoriesContext,
-    async (agent, session, event, input) => {
+    async (agent, session, event, input, conversation) => {
       return ((await agents.dispatchHook(
         typeKey,
         event,
         input,
-        { agent, session, ...hookTurn(host, input, session, claudeTurn) },
+        {
+          agent,
+          pubkey: pubkeyOf(agent),
+          session,
+          ...(conversation && { conversation: conversationOf(conversation) }),
+          ...hookTurn(host, input, session, claudeTurn),
+        },
         {
           accepts: (output) =>
             !!output &&

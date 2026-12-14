@@ -468,6 +468,7 @@ export class ClaudeRuntime {
       session: string,
       event: string,
       input: unknown,
+      conversation?: string,
     ) => Promise<Record<string, unknown>> = async () => ({}),
     private readonly execution?: Agents["execution"],
     private readonly inspect?: Agents["inspectExecution"],
@@ -2666,7 +2667,7 @@ export class ClaudeRuntime {
               }
             : {}),
           hook: (session, event, input) =>
-            this.hook(agent, session, event, input),
+            this.hook(agent, session, event, input, key),
           tools: tools(cwd),
           systemPrompt: systemPrompt({
             scope,
