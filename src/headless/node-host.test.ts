@@ -64,17 +64,21 @@ it("test_codex_home_links_to_the_operators_codex_home", async () => {
   }
 });
 
-it("test_each_tool_gets_the_operators_environment_and_its_pins", () => {
-  const from = { PATH: "/bin", GITHUB_TOKEN: "gh", BUZZ_PRIVATE_KEY: "key" };
-  expect(toolEnv("codex", from)).toEqual(from);
+it("test_each_tool_gets_the_operators_environment_without_buzz_variables", () => {
+  const from = {
+    PATH: "/bin",
+    GITHUB_TOKEN: "gh",
+    BUZZ_PRIVATE_KEY: "key",
+    BUZZ_RELAY_URL: "wss://relay",
+    BUZZ_AGENT_HOST_DATA: "/data",
+    buzz_auth_tag: "tag",
+    NOSTR_SECRET: "nsec",
+  };
+  expect(toolEnv("codex", from)).toEqual({ PATH: "/bin", GITHUB_TOKEN: "gh" });
   expect(toolEnv("claude", from)).toMatchObject({
     GITHUB_TOKEN: "gh",
     DISABLE_AUTOUPDATER: "1",
   });
-  expect(
-    spawnEnv("codex", { env: { BUZZ_PRIVATE_KEY: null } }, from)
-      .BUZZ_PRIVATE_KEY,
-  ).toBeUndefined();
 });
 
 const node = (script: string) => [process.execPath, "-e", script];

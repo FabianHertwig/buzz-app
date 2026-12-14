@@ -121,12 +121,16 @@ export function toolStatus(
   );
 }
 
-/** The environment one tool is started with: the operator's, plus its pins. */
+/** The environment one tool is started with: the operator's, without Buzz
+ * and Nostr identity variables, plus its pins. */
 export function toolEnv(
   id: string,
   from: NodeJS.ProcessEnv = process.env,
 ): Record<string, string | undefined> {
-  return { ...from, ...PINNED[id] };
+  const env = Object.fromEntries(
+    Object.entries(from).filter(([name]) => !/^(BUZZ_|NOSTR_)/i.test(name)),
+  );
+  return { ...env, ...PINNED[id] };
 }
 const MAX_BODY = 16 * 1024 * 1024;
 /** Unattended safeguards: a runaway output line, a turn that goes quiet,
