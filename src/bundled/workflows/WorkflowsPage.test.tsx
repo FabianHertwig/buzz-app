@@ -1903,6 +1903,7 @@ function navigatedPage(
     const navigation = useMemo(() => {
       const request: PageNavigation = {
         entryId: snapshot.entry.id,
+        openingId: snapshot.attempt.id,
         target: snapshot.entry.target,
         signal: snapshot.attempt.signal,
         position: (key) => positions.get(`${snapshot.entry.id}:${key}`),
@@ -2405,16 +2406,38 @@ it("clears another visit's workflow when Back reaches a link still waiting for i
     ).toBeVisible();
     act(() => page.navigator.back());
     await closed();
-    // After a failed read the channel's workflows stay selectable, but neither
-    // the visit of one selected from them nor the link can apply; Back still
-    // closes its workflow.
-    act(() =>
+    // Fail an active refresh, not the retained observer of a completed read.
+    // Cached workflows stay selectable, but neither the visit of one selected
+    // from them nor the link can apply; Back still closes its workflow.
+    let finishRefresh = () => {};
+    const pendingRefresh = new Promise<void>((resolve) => {
+      finishRefresh = resolve;
+    });
+    const definitions = page.capability.definitions;
+    vi.spyOn(page.capability, "definitions").mockImplementationOnce(
+      (...args) => {
+        const view = definitions(...args);
+        return {
+          ...view,
+          async refresh() {
+            page.definitions.update({ status: "loading", data });
+            await pendingRefresh;
+          },
+        };
+      },
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Refresh workflows" }));
+    await act(async () => {
       page.definitions.update({
         status: "error",
         error: "Read unavailable",
         data,
-      }),
-    );
+      });
+      finishRefresh();
+    });
+    expect(
+      screen.getByRole("button", { name: "Retry workflow discovery" }),
+    ).toBeVisible();
     fireEvent.click(
       screen.getByRole("button", { name: /^Open Other helper:/ }),
     );
@@ -2425,8 +2448,14 @@ it("clears another visit's workflow when Back reaches a link still waiting for i
     act(() => page.navigator.back());
     await closed();
     expect(page.routed()).toEqual({ channel: fixtureChannel });
-    act(() => page.definitions.update({ status: "ready", data }));
-    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await act(async () => {
+      fireEvent.click(
+        screen.getByRole("button", { name: "Retry workflow discovery" }),
+      );
+    });
+    expect(
+      screen.queryByRole("button", { name: "Retry workflow discovery" }),
+    ).toBeNull();
     // The link still applies once its channel is listed.
     act(() =>
       page.setChannels({
