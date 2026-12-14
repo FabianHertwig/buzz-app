@@ -2103,6 +2103,42 @@ it("posts Codex's last message when a mention's turn never reached Buzz", async 
   });
   f.runtime.dispose();
 });
+it("leaves a protected agent's unreviewed words out of its unreached-reply notice", async () => {
+  const f = protectedPreview();
+  const handle = f.handle;
+  if (!handle?.protection) throw new Error("Missing protected handle");
+  try {
+    await f.runtime.run({
+      ...f.delivery("@Codex hello"),
+      agent: handle,
+      config: f.agent.config,
+    });
+    await vi.waitFor(() => expect(f.worker.starts()).toHaveLength(1));
+    const params = f.worker.starts()[0]?.params as { threadId: string };
+    const threadId = params.threadId;
+    f.worker.emit({
+      method: "item/completed",
+      params: {
+        threadId,
+        item: {
+          type: "agentMessage",
+          text: "UNREVIEWED",
+          phase: "final_answer",
+        },
+      },
+    });
+    f.worker.emit({
+      method: "turn/completed",
+      params: { threadId, turn: { id: "turn-1", status: "completed" } },
+    });
+    await vi.waitFor(() => expect(f.publish).toHaveBeenCalledOnce());
+    const posted = f.publish.mock.calls[0]?.[0] as { content: string };
+    expect(posted.content).toContain("never posted");
+    expect(posted.content).not.toContain("UNREVIEWED");
+  } finally {
+    f.runtime.dispose();
+  }
+});
 it("refuses a synced effort its model lacks, where a local one falls back", async () => {
   const f = fixture();
   const xhigh = (content: string) => {

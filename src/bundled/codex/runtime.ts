@@ -4000,7 +4000,8 @@ export class CodexRuntime {
   }
   /** A mention must get a reply. When Codex answered one in its own words
    * but no Buzz tool call reached Buzz, its tools could not run, so Buzz
-   * posts those words with a notice in place of the reply that never left. */
+   * posts a notice in place of the reply that never left. A protected agent's
+   * words skipped its protection review, so its notice leaves them out. */
   private async postUnreachedReply(active: Active) {
     const mentionStillOwed = active.requests.some(
       (taken) =>
@@ -4010,9 +4011,14 @@ export class CodexRuntime {
     );
     const words = active.latestAgentMessage?.trim();
     if (!mentionStillOwed || active.buzzToolCalls > 0 || !words) return;
+    const notice =
+      "Codex ended this turn without reaching Buzz, so its reply was never posted.";
+    const unreviewedWordsMayShow = !active.reply.agent.protection;
     await this.publishOwed(
       active,
-      `Codex ended this turn without reaching Buzz, so its reply was never posted. Its last message:\n\n${words}`,
+      unreviewedWordsMayShow
+        ? `${notice} Its last message:\n\n${words}`
+        : `${notice} Send another mention to retry.`,
     );
   }
   private publish(request: Request, content: string) {
