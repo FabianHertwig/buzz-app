@@ -7,7 +7,7 @@
 import type { Context as BuzzToolContext } from "../../buzz-mcp/client";
 import {
   runAttentionPrototype,
-  type AttentionPrototypeRoute,
+  type AttentionPrototype,
 } from "./attention-runner-prototype";
 import { composeBase } from "../agent-harness/sections/compose";
 import { ownerInstructions } from "../agent-harness/plugin-instructions";
@@ -654,7 +654,7 @@ export type RunnerMember = Readonly<{
 /** What the runner needs of its host. Each agent it names is a membership,
  * by its key. */
 export type RunnerHost = RunnerHandleHost & {
-  attentionPrototypeRoute?: AttentionPrototypeRoute;
+  attentionPrototype?: AttentionPrototype;
   /** Session controls refresh when this copy gains or loses native custody. */
   ownershipChanged?(): void;
   /** A failed watch read set or cleared its retry status. */
@@ -4223,7 +4223,7 @@ export class AgentRunners {
     ]);
     const trigger = job.trigger;
     const prototype = !addressed(trigger)
-      ? this.host.attentionPrototypeRoute
+      ? this.host.attentionPrototype
       : undefined;
     const anchor = conversationWake(trigger, "");
     this.showWork(runner, job, anchor);
@@ -4292,11 +4292,11 @@ export class AgentRunners {
           throw new Error(
             "No authorized Attention route for the configured model and account.",
           );
-        const complete = prototype({
+        const complete = prototype.route({
           agent: configured,
           model: model.id,
           ...(model.effort && { effort: model.effort }),
-          signal,
+          signal: lifetime,
         });
         if (!complete)
           throw new Error(
@@ -4356,15 +4356,19 @@ export class AgentRunners {
         ]
           .filter(Boolean)
           .join("\n\n");
-        woke();
-        await runAttentionPrototype(
-          complete,
-          handle,
-          context,
-          instructions,
-          signal,
-          current,
-        );
+        const authority = prototype.authority(configured);
+        await standalone(lifetime, (turn) => {
+          woke();
+          return runAttentionPrototype(
+            complete,
+            handle,
+            authority,
+            context,
+            instructions,
+            turn,
+            current,
+          );
+        });
         return;
       }
       if (

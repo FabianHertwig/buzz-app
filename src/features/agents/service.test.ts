@@ -282,6 +282,27 @@ const prototypeTimer = (armedAt: number) =>
     expires_at: null,
   }) as const;
 
+/** Answers the prototype's roster reads with `members`, and archive list
+ * reads with `archives`. */
+const prototypeReads = (
+  native: ReturnType<typeof fakeNative>,
+  members: readonly string[],
+  archives: readonly RelayEvent[] = [],
+) =>
+  native.query.mockImplementation(async (_agent, filters) =>
+    filters.flatMap((raw) => {
+      const filter = raw as ReadFilter;
+      if (filter.kinds?.includes(39002))
+        return [
+          event("prototype-roster", {
+            kind: 39002,
+            tags: [["d", channel], ...members.map((key) => ["p", key])],
+          }),
+        ];
+      return filter.kinds?.includes(13535) ? [...archives] : [];
+    }),
+  );
+
 describe("the disabled Attention runner prototype", () => {
   it("runs saved timer and watch wakes with their own read/send sessions under the agent identity", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
@@ -894,6 +915,176 @@ describe("the disabled Attention runner prototype", () => {
       ),
     ).toEqual(["Error: Relay acknowledgement lost", "Report"]);
     expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("replays a call ID whose arguments only changed key order, and refuses a reordered array", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const other = "d".repeat(64);
+    const calls = [
+      {
+        id: "send",
+        name: "send",
+        arguments: { text: "Report", audience: "everyone", mentions: [viewer] },
+      },
+      {
+        id: "send",
+        name: "send",
+        arguments: { mentions: [viewer], audience: "everyone", text: "Report" },
+      },
+      {
+        id: "list",
+        name: "send",
+        arguments: {
+          text: "Pair",
+          audience: "agents",
+          mentions: [viewer, other],
+        },
+      },
+      {
+        id: "list",
+        name: "send",
+        arguments: {
+          text: "Pair",
+          audience: "agents",
+          mentions: [other, viewer],
+        },
+      },
+    ];
+    let finished: readonly { result: { ok: boolean } }[] = [];
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) => {
+          const call = calls[history.length];
+          if (!call) finished = history;
+          return call;
+        },
+    });
+    prototypeReads(f.native, [bot, viewer, other]);
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(finished).toHaveLength(calls.length));
+    expect(finished.map(({ result }) => result.ok)).toEqual([
+      true,
+      true,
+      true,
+      false,
+    ]);
+    expect(finished[1]?.result).toEqual(finished[0]?.result);
+    expect(finished[3]?.result).toMatchObject({
+      error: expect.stringContaining("other arguments"),
+    });
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Report", "Pair"]);
+  });
+
+  it("gives a wake's model calls the standalone deadline, not the handover watchdog", async () => {
+    const realWait = (ms: number) =>
+      new Promise((resolve) => setTimeout(resolve, ms));
+    vi.useFakeTimers({ now: 1_000_000 });
+    const f = await setup({
+      timeoutMs: 200,
+      attentionPrototypeRoute:
+        () =>
+        async ({ history, signal }) => {
+          if (history.length) return undefined;
+          await realWait(400);
+          signal.throwIfAborted();
+          return {
+            id: "send",
+            name: "send",
+            arguments: { text: "Slow report", audience: "everyone" },
+          };
+        },
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(
+      () =>
+        expect(f.activity.reader.work()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              attentionTimerId: "watch/timer",
+              state: "done",
+            }),
+          ]),
+        ),
+      { timeout: 3000 },
+    );
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Slow report"]);
+  });
+
+  it("refuses a send that mentions a relay-archived identity", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const relayKey = generateSecretKey();
+    const archived = viewer;
+    const archive = eventDto(
+      finalizeEvent(
+        {
+          kind: 13535,
+          content: "",
+          created_at: 100,
+          tags: [["-"], ["p", archived]],
+        },
+        relayKey,
+      ),
+    );
+    let finished: readonly { result: { ok: boolean } }[] = [];
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) => {
+          if (history.length) {
+            finished = history;
+            return undefined;
+          }
+          return {
+            id: "send",
+            name: "send",
+            arguments: {
+              text: "See this",
+              audience: "everyone",
+              mentions: [archived],
+            },
+          };
+        },
+      extend: ({ session }) => {
+        Object.assign(session, { workflowAuthority: getPublicKey(relayKey) });
+      },
+    });
+    prototypeReads(f.native, [bot, viewer], [archive]);
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(finished).toHaveLength(1));
+    expect(finished[0]?.result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("is archived. Nothing was posted."),
+    });
+    expect(await published(f.native, 9)).toEqual([]);
   });
 
   it("runs a source wake in its own read/send session", async () => {

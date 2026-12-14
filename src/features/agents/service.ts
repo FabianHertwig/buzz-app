@@ -1140,7 +1140,23 @@ export class AgentsService extends Service implements Agents {
     let savedProgress: Checkpoints = {};
     const runners = new AgentRunners({
       ...(import.meta.env.MODE === "test" &&
-        attentionPrototypeRoute && { attentionPrototypeRoute }),
+        attentionPrototypeRoute && {
+          attentionPrototype: {
+            route: attentionPrototypeRoute,
+            authority: (agent) => {
+              const source = ownerReads(
+                this.relay(agent.key),
+                pubkeyOf(agent.key),
+              );
+              if (!source)
+                throw new Error("The agent's community is not connected");
+              return {
+                relayAuthor: source.relayAuthor?.(),
+                signingAuthority: source.workflowAuthority() ?? null,
+              };
+            },
+          },
+        }),
       placeMention: (agent, channel, event, signal) =>
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>

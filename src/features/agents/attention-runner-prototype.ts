@@ -4,6 +4,7 @@ import { errorText } from "../../buzz-mcp/rpc";
 import { callSessionTool, sessionTools } from "../../buzz-mcp/session-tools";
 import type { Reply } from "../../buzz-mcp/tools";
 import { abortable } from "../agent-harness/core-memory";
+import { canonical } from "./attention-objects";
 import type { Agent, AgentHandle } from "./service";
 
 const tools = sessionTools().flatMap(({ load: _, ...tool }) => {
@@ -60,9 +61,20 @@ export type AttentionPrototypeRoute = (
   }>,
 ) => Complete | undefined;
 
+/** What the test-only host supplies: the scripted route, and the relay
+ * authority every agent session's tool client checks sends against. */
+export type AttentionPrototype = Readonly<{
+  route: AttentionPrototypeRoute;
+  authority(agent: Agent): Readonly<{
+    relayAuthor: string | undefined;
+    signingAuthority: string | null;
+  }>;
+}>;
+
 export async function runAttentionPrototype(
   complete: Complete,
   agent: AgentHandle,
+  authority: ReturnType<AttentionPrototype["authority"]>,
   context: Context,
   instructions: string,
   signal: AbortSignal,
@@ -92,6 +104,7 @@ export async function runAttentionPrototype(
   };
   const client = () =>
     appClient(agent, {
+      ...authority,
       check,
       signal,
       read: unavailable,
@@ -118,7 +131,7 @@ export async function runAttentionPrototype(
       )
         throw new Error("Attention can send inline message text only.");
       if (!call.id) throw new Error("Attention tool calls must have an ID.");
-      const request = JSON.stringify([call.name, call.arguments]);
+      const request = JSON.stringify([call.name, canonical(call.arguments)]);
       const previous = calls.get(call.id);
       if (previous && previous.request !== request)
         throw new Error(
