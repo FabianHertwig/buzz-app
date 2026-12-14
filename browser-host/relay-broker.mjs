@@ -498,6 +498,32 @@ async function relayAuthority(fetch, relay, signal) {
     ...(scheduledSends ? { scheduledSends } : {}),
   };
 }
+/** Variants a relay builds on first request, as native `BUILT_VARIANTS`. While
+ * building it answers 503 with `Retry-After: 1`. */
+const BUILT_VARIANTS = ["emoji.webp", "medium.webp", "large.webp"];
+/** Retries, a second apart, of a variant the relay is still building. */
+const BUSY_RETRIES = 10;
+/**
+ * Mirrors native `fallback`: what to load when the relay answers 404 for a
+ * variant. Relays before WebP thumbnails, and images uploaded before them,
+ * have only the `.thumb.jpg` every relay writes. Relays before the other
+ * variants, and variants that can't be built, leave the original, which
+ * `/media/<sha256>` serves without its extension.
+ */
+function builtVariant(path) {
+  return BUILT_VARIANTS.find((name) => path.endsWith(`.${name}`));
+}
+function variantFallback(target) {
+  const path = target.pathname;
+  const built = builtVariant(path);
+  const stem = path.endsWith(".thumb.webp")
+    ? path.replace(/\.webp$/, ".jpg")
+    : built && path.slice(0, -built.length - 1);
+  if (!stem) return undefined;
+  const fallback = new URL(target.href);
+  fallback.pathname = stem;
+  return fallback;
+}
 /**
  * Mirrors native `media_url` (src-tauri/src/relay.rs): an absolute URL on this
  * relay naming one `/media/<sha256>[.ext]` blob, with no credentials, query or
@@ -527,6 +553,7 @@ function relayMediaTarget(raw, relay) {
     (extension === "" ||
       extension === "thumb.jpg" ||
       extension === "thumb.webp" ||
+      BUILT_VARIANTS.includes(extension) ||
       /^[a-z0-9]{1,8}$/.test(extension))
     ? target
     : undefined;
@@ -2924,17 +2951,25 @@ export function relayBrokerPlugin({
               signal: mediaDeadline,
             };
             let upstream = await fetchUpstream(target, init);
-            // Relays before WebP thumbnails, and images uploaded before them,
-            // have only the `.thumb.jpg` that every relay writes.
-            if (
-              upstream.status === 404 &&
-              target.pathname.endsWith(".thumb.webp")
+            // A ranged read is of a video, which has no built variant. Only a
+            // build sends Retry-After; other 503s (auth or storage outages)
+            // answer at once.
+            const variant = !range && builtVariant(target.pathname);
+            const building = () =>
+              upstream.status === 503 && upstream.headers.has("retry-after");
+            for (
+              let retry = 0;
+              variant && building() && retry < BUSY_RETRIES;
+              retry++
             ) {
               await upstream.body?.cancel();
-              upstream = await fetchUpstream(
-                new URL(target.href.replace(/\.thumb\.webp$/, ".thumb.jpg")),
-                init,
-              );
+              await new Promise((resolve) => setTimeout(resolve, 1000));
+              upstream = await fetchUpstream(target, init);
+            }
+            const fallback = upstream.status === 404 && variantFallback(target);
+            if (fallback) {
+              await upstream.body?.cancel();
+              upstream = await fetchUpstream(fallback, init);
             }
             stats.media++;
             if (!upstream.ok) {
