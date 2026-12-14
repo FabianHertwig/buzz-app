@@ -1361,6 +1361,148 @@ describe("the disabled Attention runner prototype", () => {
     expect(await published(f.native, 9)).toEqual([]);
   });
 
+  /** A route that reads `channel`, tries a tool it lacks, sends `text` there
+   * and finishes, recording what each wake's session had once it did. */
+  const standaloneScript = (text: string) => {
+    const finished: {
+      sessionId: string;
+      tools: string[];
+      instructions: string;
+      results: boolean[];
+    }[] = [];
+    const calls = [
+      { id: "read", name: "read", arguments: { channel } },
+      { id: "search", name: "search", arguments: { q: "release" } },
+      {
+        id: "send",
+        name: "send",
+        arguments: { channel, text, audience: "everyone" },
+      },
+    ];
+    const route: AttentionPrototypeRoute =
+      () =>
+      async ({ sessionId, tools, instructions, history }) => {
+        if (history.length === calls.length)
+          finished.push({
+            sessionId,
+            tools: tools.map(({ name }) => name).sort(),
+            instructions,
+            results: history.map(({ result }) => result.ok),
+          });
+        return calls[history.length];
+      };
+    return { finished, route };
+  };
+
+  it("runs each destination-less watch wake from live events in its own read/send session", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const warn = vi.spyOn(console, "warn");
+    onTestFinished(() => warn.mockRestore());
+    const { finished, route } = standaloneScript("Watch report");
+    const f = await setup({ attentionPrototypeRoute: route });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/channel": null,
+        "watch/deploys": {
+          type: "event",
+          interest_id: "default",
+          enabled: true,
+          since: 1,
+          channels: [channel],
+          kinds: [9],
+          tags: { t: ["deploy"] },
+        },
+      },
+    });
+    for (const [index, id] of ["d1", "d2"].entries()) {
+      f.emit({
+        events: [
+          event(id, {
+            pubkey: viewer,
+            tags: [
+              ["h", channel],
+              ["t", "deploy"],
+            ],
+          }),
+        ],
+      });
+      await vi.waitFor(() => expect(finished).toHaveLength(index + 1));
+    }
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(finished).toHaveLength(2);
+    expect(finished.map(({ tools }) => tools)).toEqual([
+      ["read", "send"],
+      ["read", "send"],
+    ]);
+    expect(finished.map(({ results }) => results)).toEqual([
+      [true, false, true],
+      [true, false, true],
+    ]);
+    expect(new Set(finished.map(({ sessionId }) => sessionId)).size).toBe(2);
+    for (const { instructions } of finished) {
+      expect(instructions).toContain("Inspect the release.");
+      expect(instructions).toContain("deploy");
+      expect(instructions).not.toContain("Buzz destination");
+    }
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Watch report", "Watch report"]);
+    expect(f.run).not.toHaveBeenCalled();
+    expect(
+      warn.mock.calls.filter(([text]) => String(text).includes("turn failed")),
+    ).toEqual([]);
+  });
+
+  it("runs a destination-less catch-up of missed events in its own read/send session", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const warn = vi.spyOn(console, "warn");
+    onTestFinished(() => warn.mockRestore());
+    const { finished, route } = standaloneScript("Catch-up report");
+    const f = await setup({
+      identities: [echo],
+      attentionPrototypeRoute: route,
+    });
+    const now = nowSeconds();
+    vi.setSystemTime(now * 1000);
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/channel": null,
+        "watch/chat": chat["watch/chat"],
+      },
+    });
+    await settle();
+    vi.setSystemTime((now + 60) * 1000);
+    f.history.push(
+      posted("Missed deploy one", now + 10),
+      posted("Missed deploy two", now + 11),
+    );
+    f.recover();
+    await vi.waitFor(() => expect(finished).toHaveLength(1));
+    await settle();
+    expect(finished).toHaveLength(1);
+    const [turn] = finished;
+    expect(turn?.tools).toEqual(["read", "send"]);
+    expect(turn?.results).toEqual([true, false, true]);
+    expect(turn?.instructions).toContain("Missed deploy one");
+    expect(turn?.instructions).toContain("Missed deploy two");
+    expect(turn?.instructions).not.toContain("Buzz destination");
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Catch-up report"]);
+    expect(f.run).not.toHaveBeenCalled();
+    expect(
+      warn.mock.calls.filter(([text]) => String(text).includes("turn failed")),
+    ).toEqual([]);
+  });
+
   it("runs a source wake in its own read/send session", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const complete = vi.fn<ReturnType<AttentionPrototypeRoute> & {}>(
