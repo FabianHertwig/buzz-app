@@ -1499,6 +1499,148 @@ function gate<T = void>() {
   return { promise, resolve };
 }
 
+it("finishes a large membership import while an unrelated message can send", async () => {
+  const viewer = keypair();
+  const relay = keypair();
+  const recipients = people(2);
+  const ordinaryChannel = crypto.randomUUID();
+  const channels = new Map(
+    Array.from({ length: 301 }, (_, index) => {
+      const id = index === 300 ? ordinaryChannel : crypto.randomUUID();
+      const members = recipients.slice(0, (index % 2) + 1);
+      return [
+        id,
+        {
+          members,
+          applyAll: index % 4 !== 1,
+          metadata: signed(relay, {
+            kind: 39000,
+            content: "",
+            tags: [
+              ["d", id],
+              ["t", "stream"],
+              ["private"],
+              ["name", `Room ${index}`],
+            ],
+          }),
+          roster: roster(relay, id, [viewer.pubkey], 10),
+          added: new Set<string>(),
+        },
+      ];
+    }),
+  );
+  let confirming = false;
+  const releaseConfirmation = gate();
+  const published = new Map<string, RelayEvent>();
+  let records: readonly OutgoingEvent[] = [];
+  let peakPending = 0;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      query: async (filters) => {
+        const ids = new Set(filters.flatMap((filter) => filter["#d"] ?? []));
+        if (
+          ids.size &&
+          filters.some((filter) => filter.kinds?.includes(39002))
+        ) {
+          if ([...ids].some((id) => channels.get(id)?.added.size)) {
+            confirming = true;
+            await releaseConfirmation.promise;
+          }
+        }
+        return [...channels]
+          .filter(([id]) => !ids.size || ids.has(id))
+          .flatMap(([, channel]) => [channel.metadata, channel.roster])
+          .filter((event) =>
+            filters.some((filter) => matchesEvent(event, filter)),
+          );
+      },
+      writer: {
+        kinds: [9, 9000, 9007],
+        sign: async (template) => signed(viewer, template),
+        publish: async (event) => {
+          published.set(event.id, event);
+          if (event.kind !== 9000) return;
+          const id = event.tags.find(([tag]) => tag === "h")?.[1];
+          const channel = channels.get(id ?? "");
+          assert(id && channel);
+          const added = event.tags.flatMap(([tag, key]) =>
+            tag === "p" && key ? [key] : [],
+          );
+          for (const key of channel.applyAll ? added : added.slice(0, 1))
+            channel.added.add(key);
+          channel.roster = roster(
+            relay,
+            id,
+            [viewer.pubkey, ...channel.added],
+            10 + channel.added.size,
+          );
+        },
+      },
+    },
+    {
+      outboxStorage: {
+        lock: async (_id, run) => run(),
+        load: () => records,
+        save(next) {
+          records = next;
+          peakPending = Math.max(
+            peakPending,
+            records.filter(
+              (item) => item.event.kind === 9000 && !item.acknowledged,
+            ).length,
+          );
+        },
+      },
+    },
+  );
+  let additions: Promise<PromiseSettledResult<void>[]> | undefined;
+  try {
+    const { session } = owner;
+    session.channels.ensureList();
+    await vi.waitFor(() =>
+      expect(session.channels.list().status).toBe("ready"),
+    );
+    additions = Promise.allSettled(
+      [...channels].flatMap(([id, channel]) =>
+        id === ordinaryChannel
+          ? []
+          : channel.members.map((pubkey) =>
+              session.memberAdditions.add(id, pubkey, {
+                migration: "example-import",
+              }),
+            ),
+      ),
+    );
+    await vi.waitFor(() => expect(confirming).toBe(true), { timeout: 10_000 });
+    const sent = session.messages.send(ordinaryChannel, "Checking in");
+    await vi.waitFor(() =>
+      expect(published.get(sent)?.content).toBe("Checking in"),
+    );
+    releaseConfirmation.resolve();
+    const settled = await additions;
+    expect(settled.filter((result) => result.status === "rejected")).toEqual(
+      [],
+    );
+    expect(
+      [...published.values()].filter((event) => event.kind === 9000),
+    ).toHaveLength(375);
+    for (const [id, channel] of channels)
+      if (id !== ordinaryChannel)
+        expect(channel.added).toEqual(new Set(channel.members));
+    expect(peakPending).toBeLessThanOrEqual(8);
+    expect(
+      records.filter((item) => item.event.kind === 9000 && !item.acknowledged),
+    ).toEqual([]);
+  } finally {
+    releaseConfirmation.resolve();
+    owner.dispose();
+    await additions;
+  }
+}, 20_000);
+
 it("adds people requested together in one write per role and 100 people", async () => {
   const t = batchSetup();
   await t.ready();

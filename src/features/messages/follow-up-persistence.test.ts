@@ -43,7 +43,9 @@ const message: FollowUpMessage = {
 };
 const cleanup: (() => void)[] = [];
 const journals = new Map<string, readonly OutgoingEvent[]>();
+let beforeLockRequest: ((name: string) => void) | undefined;
 beforeEach(() => {
+  beforeLockRequest = undefined;
   localStorage.clear();
   journals.clear();
   const locks = new Map<string, Promise<unknown>>();
@@ -61,6 +63,7 @@ beforeEach(() => {
         if (callback) {
           return Promise.resolve(callback(locks.has(name) ? null : {}));
         }
+        beforeLockRequest?.(name);
         const run = options as () => unknown;
         const next = (locks.get(name) ?? Promise.resolve()).then(run);
         const held = next.catch(() => {});
@@ -344,6 +347,7 @@ it.each([
   "already releasing",
   "second row",
   "second row in another window",
+  "second row while another window takes the lock",
   "direct send",
   "second row after removal",
   "direct send after removal",
@@ -362,7 +366,8 @@ it.each([
     const second = state.startsWith("second row");
     const removed = state.includes("after removal");
     const beforeRosterRead = state.endsWith("before the roster read");
-    const anotherWindow = state.endsWith("in another window");
+    const racingWindow = state.endsWith("takes the lock");
+    const anotherWindow = racingWindow || state.endsWith("in another window");
     const initial = fixture();
     const first = !direct || removed ? initial.enqueue() : undefined;
     const nextText = "Second follow-up";
@@ -408,13 +413,16 @@ it.each([
     );
     const bulk = Promise.allSettled(
       Array.from({ length: 7 }, (_, n) =>
-        writes.refreshMembership(`bulk-${n}`),
+        writes.refreshMembership(`bulk-${n}`, { interactive: n === 3 }),
       ),
     );
     try {
       await vi.waitFor(() => expect(reads).toHaveLength(4));
       let slot = 0;
-      if (state === "already releasing" || second || removed) {
+      if (
+        !racingWindow &&
+        (state === "already releasing" || second || removed)
+      ) {
         h.finish();
         await vi.waitFor(() => expect(validations).toBe(1));
         // Automatic release leaves the earlier bulk check first.
@@ -441,6 +449,13 @@ it.each([
           second && !removed ? 1 : 0
         ];
         if (!button) throw new Error("Send button is missing");
+        if (racingWindow)
+          beforeLockRequest = (name) => {
+            if (name !== `buzz-follow-up-chat:${scope}:${message.channelId}`)
+              return;
+            beforeLockRequest = undefined;
+            h.finish();
+          };
         fireEvent.click(button);
       }
       allowRosterRead();

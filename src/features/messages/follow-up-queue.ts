@@ -447,10 +447,6 @@ function createQueue(session: RelaySession) {
       emit();
     }
   }
-  function prioritizeRelease(entry: Omit<Entry, "id">) {
-    entry.prioritizeRelease?.();
-    if (entry.message) storage?.requestRosterPriority(entry.channelId);
-  }
   async function release(
     entry: Entry,
     locked = false,
@@ -465,9 +461,14 @@ function createQueue(session: RelaySession) {
         entry.prioritizeRelease?.();
       });
       try {
-        await storage.lockChat(entry.channelId, () =>
+        const lock = storage.lockChat(entry.channelId, () =>
           storage.lock(entry.id, () => release(entry, true, () => interactive)),
         );
+        // A competing release can take the lock until this request is queued.
+        // Send priority after that point so its holder is already listening.
+        if (passing.has(entry.id) || requested.has(entry.id))
+          storage.requestRosterPriority(entry.channelId);
+        await lock;
       } catch (error) {
         entries = entries.map((item) =>
           item === entry
@@ -953,7 +954,7 @@ function createQueue(session: RelaySession) {
       if (clear) {
         passing.add(id);
         // A removed row can still hold the chat lock during validation.
-        prioritizeRelease(entry);
+        entry.prioritizeRelease?.();
       }
       watch();
       emit();
@@ -1169,7 +1170,7 @@ function createQueue(session: RelaySession) {
       const entry = entries.find((item) => item.id === id);
       if (entry) {
         requested.set(id, beforePublish);
-        prioritizeRelease(entry);
+        entry.prioritizeRelease?.();
         void release(entry);
       }
     },

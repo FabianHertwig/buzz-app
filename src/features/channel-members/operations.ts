@@ -12,6 +12,7 @@ type Addition = Readonly<{
 
 const differentRole =
   "This member is already being added with another role. Wait for it to finish, then try again.";
+const migrationConcurrency = 4;
 
 /** Session-owned continuation and recovery; closing a view never cancels intent. */
 export function createMemberAdditions(
@@ -33,14 +34,47 @@ export function createMemberAdditions(
   const listeners = new Set<() => void>();
   const pending = new Map<string, Promise<void>>();
   const intents = new Map<string, MemberAdditionIntent>();
+  const waitingMigrations: { start(): void; cancel(): void }[] = [];
+  let activeMigrations = 0;
+  function runAddition(
+    intent: MemberAdditionIntent,
+    run: () => Promise<void>,
+  ): Promise<void> {
+    // Keep room in Outbox through confirmation and receipt retirement. A
+    // foreground Retry owns an existing receipt and can proceed independently.
+    if (
+      intent.migration === undefined ||
+      intent.retry ||
+      intent.batchReceipt !== undefined
+    )
+      return run();
+    signal.throwIfAborted();
+    return new Promise<void>((resolve, reject) => {
+      const start = () => {
+        activeMigrations++;
+        void Promise.resolve()
+          .then(() => {
+            signal.throwIfAborted();
+            return run();
+          })
+          .then(resolve, reject)
+          .finally(() => {
+            activeMigrations--;
+            waitingMigrations.shift()?.start();
+          });
+      };
+      if (activeMigrations < migrationConcurrency) start();
+      else
+        waitingMigrations.push({ start, cancel: () => reject(signal.reason) });
+    });
+  }
+  type BatchMember = {
+    intent: MemberAdditionIntent;
+    resolve(): void;
+    reject(error: unknown): void;
+  };
   /** Only same-turn additions for the same channel and source share a batch. */
-  const batches = new Map<
-    string,
-    {
-      people: Map<string, MemberAdditionIntent>;
-      shown: Promise<ReadonlySet<string>>;
-    }
-  >();
+  const batches = new Map<string, Map<string, BatchMember>>();
   function batch(
     channelId: string,
     pubkey: string,
@@ -51,20 +85,47 @@ export function createMemberAdditions(
       intent.migration,
       intent.batchReceipt,
     ]);
-    let current = batches.get(key);
-    if (!current) {
-      const people = new Map<string, MemberAdditionIntent>();
-      const shown = Promise.resolve().then(() => {
-        batches.delete(key);
-        return people.size > 1 && addAtOnce
-          ? addAtOnce(channelId, [...people.keys()], people)
-          : new Set<string>();
-      });
-      current = { people, shown };
-      batches.set(key, current);
+    const people = batches.get(key) ?? new Map<string, BatchMember>();
+    if (!batches.has(key)) {
+      batches.set(key, people);
+      void Promise.resolve()
+        .then(() => {
+          batches.delete(key);
+          return runAddition(intent, async () => {
+            signal.throwIfAborted();
+            const intents = new Map(
+              [...people].map(([pubkey, member]) => [pubkey, member.intent]),
+            );
+            const attempt =
+              people.size > 1
+                ? addAtOnce?.(channelId, [...people.keys()], intents)
+                : undefined;
+            const shown = await (intent.migration === undefined
+              ? attempt?.catch(() => undefined)
+              : attempt);
+            // The batch can still own a receipt while single-person fallbacks
+            // run. Keep its admission slot until those receipts are settled.
+            await Promise.all(
+              [...people].map(async ([pubkey, member]) => {
+                try {
+                  signal.throwIfAborted();
+                  if (shown?.has(pubkey)) member.intent.confirmed = true;
+                  else await add(channelId, pubkey, member.intent);
+                  member.resolve();
+                } catch (error) {
+                  member.reject(error);
+                }
+              }),
+            );
+          });
+        })
+        .catch((error: unknown) => {
+          for (const member of people.values()) member.reject(error);
+        });
     }
-    current.people.set(pubkey, intent);
-    return current.shown;
+    return new Promise<void>((resolve, reject) => {
+      people.set(pubkey, { intent, resolve, reject });
+    });
   }
   const stopReceipts = trackMemberAdditionReceipts(receipts, () =>
     intents.values(),
@@ -76,6 +137,7 @@ export function createMemberAdditions(
   signal.addEventListener(
     "abort",
     () => {
+      for (const migration of waitingMigrations.splice(0)) migration.cancel();
       stopReceipts?.();
       intents.clear();
       publish([]);
@@ -140,7 +202,7 @@ export function createMemberAdditions(
       intent.batchReceipt = batchReceipt;
       let confirmed = previous?.confirmed ?? false;
       // Retry only finishes an existing receipt, so it never joins a batch.
-      const shown =
+      const batchAddition =
         confirmed || options.retry || !addAtOnce
           ? undefined
           : batch(channelId, pubkey, intent);
@@ -155,11 +217,8 @@ export function createMemberAdditions(
         .then(async () => {
           signal.throwIfAborted();
           if (!confirmed) {
-            const roster = await (migration === undefined
-              ? shown?.catch(() => undefined)
-              : shown);
-            if (roster?.has(pubkey)) intent.confirmed = true;
-            else await add(channelId, pubkey, intent);
+            await (batchAddition ??
+              runAddition(intent, () => add(channelId, pubkey, intent)));
             confirmed = true;
           }
           signal.throwIfAborted();

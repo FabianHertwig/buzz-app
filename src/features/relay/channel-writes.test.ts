@@ -1761,7 +1761,7 @@ describe("starting a Solo chat", () => {
       );
       const bulk = Promise.allSettled(
         Array.from({ length: 5 }, (_, n) =>
-          test.service.refreshMembership(`bulk-${n}`),
+          test.service.refreshMembership(`bulk-${n}`, { interactive: n === 3 }),
         ),
       );
       const { ready } = test.service.start(id, "Work", [agent]);
@@ -2030,7 +2030,7 @@ describe("strong roster reads", () => {
     await expect(waiting).resolves.toBe("read 3");
   });
 
-  it("keeps at most four roster reads in the reader across 2,000 channels", async () => {
+  it("leaves room for Send across 2,000 background roster checks", async () => {
     const count = 2_000;
     const test = setup(true, undefined, undefined, relay.pubkey);
     let inFlight = 0,
@@ -2050,13 +2050,13 @@ describe("strong roster reads", () => {
       ids.map((id) => test.service.refreshMembership(id)),
     );
     expect(asked).toBe(count);
-    expect(most).toBe(4);
+    expect(most).toBe(3);
   });
 
   it("shares a waiting roster read with a caller that asks before it starts", async () => {
     const { call, end, reads } = held();
-    const running = background.map((channelId) =>
-      call("background", channelId),
+    const running = background.map((channelId, index) =>
+      call("running", channelId, index === 3),
     );
     const first = call("A");
     const same = call("B");
@@ -2081,8 +2081,8 @@ describe("strong roster reads", () => {
 
   it("advances an interactive roster check ahead of bulk checks at the next free slot", async () => {
     const { call, end, reads } = held();
-    const running = background.map((channelId) =>
-      call("background", channelId),
+    const running = background.map((channelId, index) =>
+      call("running", channelId, index === 3),
     );
     const earlier = call("earlier", other);
     const waiting = call("waiting");
@@ -2102,6 +2102,24 @@ describe("strong roster reads", () => {
     for (let n = 2; n <= 4; n++) await end(n);
     await Promise.all(running);
     expect(reads).toHaveLength(6);
+  });
+
+  it("starts an interactive roster check while earlier bulk reads are stalled", async () => {
+    const { call, end, reads } = held();
+    const bulk = background.map((channelId) => call("background", channelId));
+    const interactive = call("write", id, true);
+    await flush();
+    expect(reads.map((read) => read.id)).toEqual([
+      ...background.slice(0, 3),
+      id,
+    ]);
+    await end(4);
+    await expect(interactive).resolves.toBe("read 4");
+    expect(reads).toHaveLength(4);
+    await end(1);
+    expect(reads[4]?.id).toBe(background[3]);
+    for (const read of [2, 3, 5]) await end(read);
+    await Promise.all(bulk);
   });
 
   it("does not serve a caller from a read that started before it asked", async () => {

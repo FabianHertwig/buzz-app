@@ -39,8 +39,9 @@ function pause(ms: number, signal: AbortSignal) {
   });
 }
 
-// Keep bulk roster checks from filling the shared relay reader.
+// Keep one slot available for an interactive check while bulk reads stall.
 const ROSTER_READS = 4;
+const BULK_ROSTER_READS = ROSTER_READS - 1;
 
 /** Channel write commands use the same durable outbox and connection lifetime. */
 export function createChannelWrites(
@@ -336,10 +337,16 @@ export function createChannelWrites(
   const waitingRosters: RosterRead[] = [];
   const interactiveRosters: RosterRead[] = [];
   let rosterReadsInFlight = 0;
+  let bulkRosterReadsInFlight = 0;
 
   function admitRoster() {
-    if (rosterReadsInFlight < ROSTER_READS)
-      (interactiveRosters.shift() ?? waitingRosters.shift())?.start();
+    if (rosterReadsInFlight >= ROSTER_READS) return;
+    const next =
+      interactiveRosters.shift() ??
+      (bulkRosterReadsInFlight < BULK_ROSTER_READS
+        ? waitingRosters.shift()
+        : undefined);
+    next?.start();
   }
   function enqueueRoster(read: RosterRead) {
     (read.interactive ? interactiveRosters : waitingRosters).push(read);
@@ -380,10 +387,13 @@ export function createChannelWrites(
       start = () => {
         delete held.pending;
         held.running = true;
+        const bulk = !pending.interactive;
         rosterReadsInFlight++;
+        if (bulk) bulkRosterReadsInFlight++;
         const running = readRoster(id, author, signal);
         const ended = () => {
           rosterReadsInFlight--;
+          if (bulk) bulkRosterReadsInFlight--;
           held.running = false;
           if (held.pending) enqueueRoster(held.pending);
           else {
