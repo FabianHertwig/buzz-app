@@ -20,6 +20,9 @@ export function conversationRow(
     unread: boolean;
     muted: boolean;
     preview: string;
+    /** The preview message's author and time. */
+    author: string;
+    createdAt: number;
   }> = {},
 ): WireRow {
   return {
@@ -29,8 +32,8 @@ export function conversationRow(
     at: 1796742805,
     preview: {
       id: fields.preview ?? hex("a"),
-      pubkey: OTHER,
-      created_at: 1796742805,
+      pubkey: fields.author ?? OTHER,
+      created_at: fields.createdAt ?? 1796742805,
     },
     unread: fields.unread ?? true,
     state: fields.muted ? "muted" : "default",

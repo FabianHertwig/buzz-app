@@ -219,6 +219,12 @@ class ActivityList {
       : this.conversationKey(intent.target.channelId);
   }
 
+  /** The preview of the row `intent` targets, if listed. */
+  previewOf(intent: ReadIntent) {
+    const key = this.targetKey(intent);
+    return key ? this.rows.get(key)?.preview : undefined;
+  }
+
   /** Applies `intent` to its row, if listed; returns the row before. */
   intend(intent: ReadIntent) {
     const key = this.targetKey(intent);
@@ -331,6 +337,12 @@ function replaced(
 class PendingMarks {
   shown: ReadIntent[] = [];
   private queued: ReadIntent[] = [];
+  /** The preview of each `mark_through`'s row when it was made: a message
+   * newer than that arrived after the mark, so the mark does not cover it. */
+  private readonly seen = new Map<
+    ReadIntent,
+    ActivityRow["preview"] | undefined
+  >();
   private release: (() => void) | undefined;
   gate: Promise<void>;
 
@@ -342,7 +354,10 @@ class PendingMarks {
         });
   }
 
-  add(intents: readonly ReadIntent[]) {
+  add(intents: readonly ReadIntent[], list: ActivityList) {
+    for (const intent of intents)
+      if (intent.type === "mark_through")
+        this.seen.set(intent, list.previewOf(intent));
     this.shown.push(...intents);
     this.queued.push(...intents);
   }
@@ -358,14 +373,30 @@ class PendingMarks {
   settle(intents: readonly ReadIntent[]) {
     const done = new Set(intents);
     this.shown = this.shown.filter((intent) => !done.has(intent));
+    for (const intent of done) this.seen.delete(intent);
   }
 
   /** `list`, or a copy of it with every pending mark applied. */
   over(list: ActivityList) {
     if (!this.shown.length) return list;
     const view = list.clone();
-    for (const intent of this.shown) view.intend(intent);
+    for (const intent of this.shown)
+      if (this.covers(intent, view)) view.intend(intent);
     return view;
+  }
+
+  /** A `mark_through` reads its row only while the row's preview is the
+   * message it marked or what the row showed then, or older: a message that
+   * came after it, held or in flight, is still unread. Seconds tie between
+   * different messages, so a tie with another message is newer. */
+  private covers(intent: ReadIntent, view: ActivityList) {
+    if (intent.type !== "mark_through") return true;
+    const preview = view.previewOf(intent);
+    if (!preview || preview.id === intent.messageId) return true;
+    const then = this.seen.get(intent);
+    return (
+      !!then && (preview.id === then.id || preview.createdAt < then.createdAt)
+    );
   }
 
   open() {
@@ -377,6 +408,7 @@ class PendingMarks {
   clear() {
     this.shown = [];
     this.queued = [];
+    this.seen.clear();
   }
 }
 
@@ -518,7 +550,9 @@ export class ActivityStore {
 
   private async readAndApply() {
     const epoch = this.epoch;
-    const list = this.list;
+    // A copy: what arrives meanwhile (`observe`) is replayed onto what the
+    // relay returned, never mixed into the list the read starts from.
+    const list = this.list.clone();
     const live: LiveSeen[] = [];
     this.live = live;
     try {
@@ -678,7 +712,7 @@ export class ActivityStore {
    * write changed. */
   send = async (intents: readonly ReadIntent[]) => {
     if (this.closed || !intents.length) return;
-    this.pending.add(intents);
+    this.pending.add(intents, this.list);
     this.emit();
     await this.pending.gate;
     const batch = this.pending.take();
@@ -710,6 +744,8 @@ export class ActivityStore {
     if (!gone.size) return;
     this.pending.settle([...gone]);
     this.owed = this.owed.filter((intent) => !gone.has(intent));
+    // Subscribers may hold a snapshot that still shows them.
+    this.emit();
   }
 
   /** `carry_unread` and `set_state` only: never held, and each outcome comes

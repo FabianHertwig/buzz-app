@@ -6,7 +6,12 @@
  * until both have a known outcome for every scope.
  */
 
-import type { ActivityTarget, IntentOutcome, ReadIntent } from "./activity-api";
+import type {
+  ActivityRow,
+  ActivityTarget,
+  IntentOutcome,
+  ReadIntent,
+} from "./activity-api";
 import type { ActivityState, ActivityStore } from "./activity-store";
 import {
   effectiveFrontier,
@@ -15,7 +20,11 @@ import {
   type ReadState,
 } from "./read-state-model";
 import type { ReadSyncSnapshot } from "./read-state";
-import { rowUnread, type UnreadCapability } from "./unread";
+import {
+  rowUnread,
+  type UnreadCapability,
+  type UnreadSnapshot,
+} from "./unread";
 
 /** Each request is retried this many times before the move waits for the
  * next trigger (a `since` read) to try again. */
@@ -33,27 +42,25 @@ export type CarryoverSource = Readonly<{
   confirmed(): boolean;
   /** Channels muted in synced sidebar preferences; undefined until known. */
   muted(): ReadonlySet<string> | undefined;
+  /** The viewer's pubkey: their own newest message is read. */
+  viewer: string;
 }>;
-
-const SETTLED: ReadonlySet<ReadSyncSnapshot["status"]> = new Set([
-  "local",
-  "pending",
-  "accepted",
-  "reconciled",
-]);
 
 /** NIP-RS has fetched and decrypted its state, or confirmed it has none: a
  * fetch has enumerated it (`completeness`). A failed or timed-out fetch is
  * not "none", and neither is `pending` from a local mark made before any
- * fetch landed: keep holding until a fetch succeeds. */
+ * fetch landed: keep holding until a fetch succeeds. The status is not
+ * asked: `error` is also a saved capacity or clear warning restored from the
+ * journal, which says nothing about whether the state was read. */
 export function nipRsSettled(sync: ReadSyncSnapshot) {
-  if (sync.capability === "unsupported") return true;
-  return SETTLED.has(sync.status) && sync.completeness !== "unknown";
+  return sync.capability === "unsupported" || sync.completeness !== "unknown";
 }
 
-/** The relay lists this conversation. */
-const listed = (rows: ActivityState["rows"], id: string) =>
-  ["channel", "dm", "solo"].some((name) => rows.has(`${name}:${id}`));
+/** The relay's row for this conversation, if it lists one. */
+const conversationRow = (rows: ActivityState["rows"], id: string) =>
+  ["channel", "dm", "solo"]
+    .map((name) => rows.get(`${name}:${id}`))
+    .find((row) => row !== undefined);
 
 /** Whether NIP-RS stores any read position or unread override at all. With
  * none, nothing can be carried, whatever the evidence shows. */
@@ -61,24 +68,72 @@ const storesAny = (state: ReadState) =>
   Object.keys(state.frontiers).length > 0 ||
   Object.keys(state.overrides).length > 0;
 
-/** NIP-RS evidence can decide every channel the relay lists: none is stale,
- * and a repair has sampled each since evidence was last emptied. A channel
- * with no evidence at all is decided once the repair has sampled others: it
- * found nothing there. Missing evidence reads as read, and a settled
- * carryover is final, so until then nothing is carried. */
+type Listed = Readonly<{
+  id: string;
+  dm: boolean;
+  row: ActivityRow;
+  snapshot: UnreadSnapshot;
+}>;
+
+/** The channels the relay lists, each with its row and NIP-RS's evidence. */
+function listedEvidence(source: CarryoverSource, store: ActivityStore) {
+  const rows = store.snapshot().rows;
+  return source.channels().flatMap(({ id, dm }): Listed[] => {
+    const row = conversationRow(rows, id);
+    if (!row) return [];
+    const snapshot = source.base.snapshot({ kind: "channel", channelId: id });
+    return [{ id, dm, row, snapshot }];
+  });
+}
+
+/** What the evidence shows for this channel is all there is to know: it is
+ * not stale, a repair sampled it or sampled others and found nothing here,
+ * and its last repair batch did not fill its limit past its read position
+ * (`cutOff`). Past a full batch's cut, older unread rows may exist that
+ * evidence lacks, and without them the channel looks read. */
+const evidenceDecides = (
+  source: CarryoverSource,
+  { id, snapshot }: Listed,
+  sampled: boolean,
+) =>
+  snapshot.freshness !== "stale" &&
+  !source.base.cutOff?.(id) &&
+  (snapshot.sampled || (sampled && snapshot.coverage === "unknown"));
+
+/** The relay row decides a channel the evidence cannot: its preview is the
+ * conversation's newest timeline message (block/buzz `docs/buzz-v1-activity.md`
+ * "preview"), so the timeline is unread exactly when that message is someone
+ * else's and newer than NIP-RS's read position. Thread replies never make a
+ * timeline unread, and a muted channel's timeline is never unread. */
+function previewUnread(
+  source: CarryoverSource,
+  state: ReadState,
+  { id, row }: Listed,
+  muted: ReadonlySet<string>,
+) {
+  const preview = row.preview;
+  if (!preview || preview.pubkey === source.viewer || muted.has(id))
+    return false;
+  const frontier = ownValue(state.frontiers, id);
+  return frontier === undefined || preview.createdAt > frontier;
+}
+
+/** Every channel the relay lists can be decided: none is stale, and a
+ * repair has sampled each since evidence was last emptied. A channel with no
+ * evidence at all is decided once the repair has sampled others: it found
+ * nothing there. A channel a full batch cut off is decided by its relay row
+ * (`previewUnread`). Missing evidence reads as read, and a settled carryover
+ * is final, so until then nothing is carried. */
 export function evidenceReady(source: CarryoverSource, store: ActivityStore) {
   if (!storesAny(source.readState())) return true;
-  const rows = store.snapshot().rows;
-  const snapshots = source
-    .channels()
-    .filter(({ id }) => listed(rows, id))
-    .map(({ id }) => source.base.snapshot({ kind: "channel", channelId: id }));
-  if (snapshots.some((snapshot) => snapshot.freshness === "stale"))
+  const channels = listedEvidence(source, store);
+  if (channels.some(({ snapshot }) => snapshot.freshness === "stale"))
     return false;
-  const sampled = snapshots.some((snapshot) => snapshot.sampled);
-  return snapshots.every(
-    (snapshot) =>
-      snapshot.sampled || (sampled && snapshot.coverage === "unknown"),
+  const sampled = channels.some(({ snapshot }) => snapshot.sampled);
+  return channels.every(
+    (channel) =>
+      source.base.cutOff?.(channel.id) ||
+      evidenceDecides(source, channel, sampled),
   );
 }
 
@@ -93,23 +148,28 @@ function channelStored(state: ReadState, channelId: string) {
 }
 
 /** The `carry_unread` intents for what NIP-RS shows as unread now: listed
- * channels, and listed threads, that have stored state and a relay row. */
+ * channels, and listed threads, that have stored state. A channel the
+ * evidence cannot decide (cut off, or still unsampled or stale when the wait
+ * ran out) is carried when its relay row shows a newer message than NIP-RS
+ * read (`previewUnread`), since reading it as read would be final. */
 export function carryIntents(
   source: CarryoverSource,
   store: ActivityStore,
 ): ReadIntent[] {
   const state = source.readState();
   const muted = source.muted() ?? new Set<string>();
-  const rows = store.snapshot().rows;
-  return source.channels().flatMap(({ id: channelId, dm }) => {
-    if (!listed(rows, channelId)) return [];
-    const snapshot = source.base.snapshot({ kind: "channel", channelId });
-    const carried =
-      channelStored(state, channelId) &&
-      rowUnread(snapshot, dm, muted.has(channelId));
+  const channels = listedEvidence(source, store);
+  const sampled = channels.some(({ snapshot }) => snapshot.sampled);
+  return channels.flatMap((channel) => {
+    const { id: channelId, dm, snapshot } = channel;
+    const shown =
+      rowUnread(snapshot, dm, muted.has(channelId)) ||
+      (!evidenceDecides(source, channel, sampled) &&
+        previewUnread(source, state, channel, muted));
+    const carried = channelStored(state, channelId) && shown;
     return [
       ...(carried ? [carryUnread({ channelId })] : []),
-      ...threadCarries(source.base, state, rows, channelId),
+      ...threadCarries(source.base, state, channelId),
     ];
   });
 }
@@ -119,18 +179,18 @@ const carryUnread = (target: ActivityTarget): ReadIntent => ({
   target,
 });
 
-/** A channel's listed threads with unread replies and stored state. */
+/** A channel's listed threads with unread replies and stored state. The
+ * relay may have no row for one yet (a followed thread never posted in): the
+ * carry gives it one. */
 function threadCarries(
   base: UnreadCapability,
   state: ReadState,
-  rows: ActivityState["rows"],
   channelId: string,
 ) {
   return (base.activity(channelId).items ?? [])
     .filter(
       (item) =>
         item.unreadCount > 0 &&
-        rows.has(`thread:${item.rootId}`) &&
         effectiveFrontier(state, `thread:${item.rootId}`, channelId) !==
           undefined,
     )
@@ -303,6 +363,10 @@ class MuteFollower {
   private running = false;
   private again = false;
   private failures = 0;
+  /** Channels whose last `set_state` has an unknown outcome: the relay may
+   * hold either state, so each is sent again as the preferences have it now,
+   * even when that equals the baseline. */
+  private unknown: ReadonlySet<string> = new Set();
   private waiting: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
@@ -356,7 +420,7 @@ class MuteFollower {
   }
 
   private async send(previous: ReadonlySet<string>, next: ReadonlySet<string>) {
-    const changes = muteChanges(previous, next);
+    const changes = muteChanges(previous, next, this.unknown);
     if (!changes.length) {
       this.failures = 0;
       return;
@@ -364,7 +428,8 @@ class MuteFollower {
     const outcomes = await this.store.carry(changes).catch(() => []);
     if (this.closed) return;
     this.last = knownMutes(previous, changes, outcomes);
-    if (sameSet(this.last, next)) {
+    this.unknown = unknownChannels(changes, outcomes);
+    if (sameSet(this.last, next) && !this.unknown.size) {
       this.failures = 0;
       return;
     }
@@ -397,26 +462,37 @@ function knownMutes(
   return known;
 }
 
+/** The channels whose change came back with no known outcome. */
+function unknownChannels(
+  changes: readonly SetState[],
+  outcomes: readonly (IntentOutcome | undefined)[],
+): ReadonlySet<string> {
+  return new Set(
+    changes
+      .filter((_, index) => !outcomes[index] || outcomes[index] === "unknown")
+      .map((change) => change.target.channelId),
+  );
+}
+
 function sameSet(a: ReadonlySet<string>, b: ReadonlySet<string>) {
   return a.size === b.size && [...b].every((id) => a.has(id));
 }
 
-/** `set_state` for each channel muted or unmuted between two sets. */
+/** `set_state` for each channel muted or unmuted between two sets, and for
+ * each in `again`, to the state `next` has for it. */
 function muteChanges(
   previous: ReadonlySet<string>,
   next: ReadonlySet<string>,
+  again: ReadonlySet<string>,
 ): SetState[] {
-  const state = (channelId: string, value: "muted" | "default") => ({
+  const changed = new Set([
+    ...[...next].filter((id) => !previous.has(id)),
+    ...[...previous].filter((id) => !next.has(id)),
+    ...again,
+  ]);
+  return [...changed].map((id) => ({
     type: "set_state" as const,
-    target: { channelId },
-    state: value,
-  });
-  return [
-    ...[...next]
-      .filter((id) => !previous.has(id))
-      .map((id) => state(id, "muted")),
-    ...[...previous]
-      .filter((id) => !next.has(id))
-      .map((id) => state(id, "default")),
-  ];
+    target: { channelId: id },
+    state: next.has(id) ? ("muted" as const) : ("default" as const),
+  }));
 }

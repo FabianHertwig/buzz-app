@@ -547,9 +547,15 @@ function holdReads(relay: ReturnType<typeof scriptedRelay>) {
 }
 
 test("an unknown mark gives way to a later one for its scope applied in the same drain", async () => {
+  vi.useFakeTimers();
   const { relay, store } = loaded();
   await store.sync();
   store.settleCarryover();
+  // A subscriber holds each snapshot, as a hook does, and a read backoff
+  // keeps the store from emitting again by itself.
+  store.subscribe(() => void store.snapshot());
+  relay.read({}, { status: 429, headers: { "retry-after": "3600" } });
+  await store.sync();
   const target = { channelId: CHANNEL };
   relay.write({
     outcomes: [{ status: "unknown", retryable: true }, "applied"],
@@ -618,6 +624,19 @@ const live = (id: string, createdAt: number) => ({
   own: false,
 });
 
+/** Reads, with `message` arriving while the read is in flight. */
+async function readDuring(
+  store: ReturnType<typeof createActivityStore>,
+  reads: ReturnType<typeof holdReads>,
+  message: ReturnType<typeof live>,
+) {
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.observe(message);
+  reads.release();
+  await reading;
+}
+
 /** CHANNEL's row as the relay answers it: read, with this preview. */
 const readRow = (id: string, createdAt: number) => ({
   ...conversationRow(CHANNEL, { unread: false }),
@@ -630,14 +649,8 @@ test("a live message that lands during a read stays applied after it", async () 
   ]);
   const reads = holdReads(relay);
   const unread = () => store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread;
-  /** Reads, with `message` arriving while the read is in flight. */
-  const during = async (message: ReturnType<typeof live>) => {
-    const reading = store.sync();
-    await vi.waitFor(() => expect(reads.waiting()).toBe(true));
-    store.observe(message);
-    reads.release();
-    await reading;
-  };
+  const during = (message: ReturnType<typeof live>) =>
+    readDuring(store, reads, message);
   // The first page was read before the message arrived.
   await during(live(hex("c"), 1796742900));
   expect(unread()).toBe(true);
@@ -669,6 +682,76 @@ test("a live message that lands during a read stays applied after it", async () 
   });
   await during(live(hex("2"), 1796743100));
   expect(unread()).toBe(true);
+});
+
+test("a held mark does not hide a message that arrives after it", async () => {
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  const row = (id: string) => store.snapshot().rows.get(id);
+  // The carryover has not settled, so the mark is held and shown.
+  void store.send([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
+  ]);
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(false);
+  // A newer message arrives live.
+  store.observe(live(hex("c"), 1796742900));
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+  // A read that returns a newer preview for the marked row shows it too.
+  relay.read({
+    rows: [
+      { ...conversationRow(CHANNEL), preview: preview(hex("d"), 1796743000) },
+    ],
+    totals: totals({ channel: 1 }),
+    marker: "101.0",
+  });
+  await store.sync();
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+const preview = (id: string, createdAt: number) => ({
+  id,
+  pubkey: OTHER,
+  created_at: createdAt,
+});
+
+test("a read does not keep a phantom unread DM or drop a live one", async () => {
+  const dm = (unread: boolean) => conversationRow(DM, { kind: "dm", unread });
+  const relay = scriptedRelay();
+  relay.read(firstPage([dm(true)], { totals: totals({ dm: 1 }) }));
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  await store.sync();
+  const reads = holdReads(relay);
+  const during = (message: ReturnType<typeof live>) =>
+    readDuring(store, reads, { ...message, channelId: DM });
+  const state = () => ({
+    unread: store.snapshot().rows.get(`dm:${DM}`)?.unread,
+    dm: store.snapshot().totals?.dm,
+  });
+  // Your own reply during a read answered from before it, which carries
+  // another change: the DM is read, with no phantom unread in the total.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals({ dm: 1 }),
+    marker: "101.0",
+  });
+  await during({ ...live(hex("e"), 1796743000), pubkey: ME, own: true });
+  expect(state()).toEqual({ unread: false, dm: 0 });
+  // Then a DM that arrives during a read answered from before it is neither
+  // lost from the row nor the total.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals({ dm: 0 }),
+    marker: "102.0",
+  });
+  await during(live(hex("c"), 1796743100));
+  expect(state()).toEqual({ unread: true, dm: 1 });
 });
 
 test("Clear cache forgets the saved list but keeps the carryover and mute flags", async () => {

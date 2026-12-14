@@ -913,12 +913,14 @@ it("unread messages say when evidence is known to stop short of history", async 
 it("a subscriber sees a full repair batch mark the list incomplete", async () => {
   const h = setup();
   h.grant("room");
+  h.grant("quiet");
   let repair = [message(h.alice, "room", "first", 11)];
   h.query.mockImplementation(async (filters) =>
     filters[0]?.limit === 500 ? repair : [],
   );
   await h.session.unread.ensure();
   expect(unreadMessages(h.session.unread, "room").incomplete).toBeUndefined();
+  expect(h.session.unread.cutOff?.("quiet")).toBe(false);
   const seen: (true | undefined)[] = [];
   const stop = h.session.unread.subscribe(h.target, () =>
     seen.push(unreadMessages(h.session.unread, "room").incomplete),
@@ -930,6 +932,9 @@ it("a subscriber sees a full repair batch mark the list incomplete", async () =>
   stop();
   expect(seen.length).toBeGreaterThan(0);
   expect(seen.every((incomplete) => incomplete === true)).toBe(true);
+  // Readable on its own, for a channel the batch carried nothing of.
+  expect(h.session.unread.cutOff?.("room")).toBe(true);
+  expect(h.session.unread.cutOff?.("quiet")).toBe(true);
 });
 
 /** A quiet channel read through 200, then sampled by a full batch whose

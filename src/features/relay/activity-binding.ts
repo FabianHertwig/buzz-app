@@ -25,7 +25,6 @@ const SEEN_LIMIT = 4096;
 export type RelayActivityBinding = Readonly<{
   store: ActivityStore;
   source: CarryoverSource;
-  viewer: string;
   subscribeRoster(listener: () => void): () => void;
   subscribeMuted(listener: () => void): () => void;
   random?: () => number;
@@ -65,7 +64,6 @@ function joinWatcher(source: CarryoverSource, joined: () => void) {
 export function bindRelayActivity({
   store,
   source,
-  viewer,
   subscribeRoster,
   subscribeMuted,
   random = Math.random,
@@ -94,7 +92,7 @@ export function bindRelayActivity({
   sync();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, viewer),
+    live: liveObserver(store, source.viewer),
     reconnect() {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);

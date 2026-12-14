@@ -4428,8 +4428,8 @@ export function createRelaySession(
     relayActivity &&
     bindRelayActivity({
       store: relayActivity,
-      viewer: transport?.viewer ?? "",
       source: {
+        viewer: transport?.viewer ?? "",
         base: unread.capability,
         readState: () => reads.state(),
         muted: mutedPreference,
