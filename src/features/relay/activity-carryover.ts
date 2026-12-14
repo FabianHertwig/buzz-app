@@ -112,8 +112,8 @@ function previewUnread(
   muted: ReadonlySet<string>,
 ) {
   const preview = row.preview;
-  if (!preview || preview.pubkey === source.viewer || muted.has(id))
-    return false;
+  if (!preview || muted.has(id)) return false;
+  if (preview.pubkey === source.viewer) return false;
   const frontier = ownValue(state.frontiers, id);
   return frontier === undefined || preview.createdAt > frontier;
 }

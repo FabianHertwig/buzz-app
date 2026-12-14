@@ -437,12 +437,10 @@ test("evidence that stays stale holds the carryover only for the wait", async ()
   carryover.dispose();
 });
 
-test("a channel the repair cut off is decided by its relay row, without waiting", async () => {
-  // A full repair batch left out older rows of DM, which has no evidence:
-  // its unread, if any, is older than the cut. Its relay row's newest
-  // message is someone else's and newer than its NIP-RS read position.
-  const { relay, store } = await loadedStore(rows);
-  const base = nipRs(
+/** NIP-RS showing CHANNEL unread, with DM cut off by a full repair batch and
+ * no evidence for it. */
+const cutOffDm = () =>
+  nipRs(
     { [CHANNEL]: true },
     {},
     {
@@ -450,6 +448,13 @@ test("a channel the repair cut off is decided by its relay row, without waiting"
       evidence: { [DM]: { sampled: undefined, coverage: "unknown" } },
     },
   );
+
+test("a channel the repair cut off is decided by its relay row, without waiting", async () => {
+  // A full repair batch left out older rows of DM, which has no evidence:
+  // its unread, if any, is older than the cut. Its relay row's newest
+  // message is someone else's and newer than its NIP-RS read position.
+  const { relay, store } = await loadedStore(rows);
+  const base = cutOffDm();
   relay.write(applied(2));
   await createCarryover(source(base, stored, new Set()), store).run();
   expect(relay.writes().map((request) => request.body)).toEqual([
@@ -492,14 +497,7 @@ test.each([
 
 test("a muted cut-off channel is not carried by its relay row", async () => {
   const { relay, store } = await loadedStore(rows);
-  const base = nipRs(
-    { [CHANNEL]: true },
-    {},
-    {
-      cutOff: [DM],
-      evidence: { [DM]: { sampled: undefined, coverage: "unknown" } },
-    },
-  );
+  const base = cutOffDm();
   store.settleMutes();
   relay.write(applied(1));
   await createCarryover(source(base, stored, new Set([DM])), store).run();
