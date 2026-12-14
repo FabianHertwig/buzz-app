@@ -434,6 +434,10 @@ export type MessageComposerProps = {
   inviteAgents?: boolean | undefined;
   /** Shown above the composer while the draft tags no one. */
   untaggedNotice?: ReactNode;
+  /** The toolbar pill alone says which agents answer, as in a Solo chat
+   * alone with agents, but it holds agents only and may be empty: people are
+   * tagged in the text, notified and never in the pill. */
+  agentRoute?: boolean | undefined;
   /** Narrows a submission's agents to those its owner accepts. */
   agentFilter?: ((pubkey: string) => boolean) | undefined;
   onSend?: (id: string) => void;
@@ -762,6 +766,7 @@ function Composer({
   chatPresentation = false,
   inviteAgents = false,
   untaggedNotice,
+  agentRoute: requestedAgentRoute = false,
   trailingTool,
   workspace,
   ownerProvenance,
@@ -846,6 +851,25 @@ function Composer({
     !threadRootId && !solo && channelType !== "dm" && channelType !== "solo";
   const host = fullSession(session);
   const agentChoices = inviteAgents || solo;
+  // A thread keeps the channel's own tagging.
+  const agentRoute = requestedAgentRoute && !threadRootId;
+  const routeProfiles = useSyncExternalStore(
+    agentRoute ? session.profiles.subscribe : noSubscription,
+    session.profiles.snapshot,
+    session.profiles.snapshot,
+  );
+  const routeLibrary = useSyncExternalStore(
+    agentRoute ? session.agentChoices.subscribe : noSubscription,
+    session.agentChoices.snapshot,
+    session.agentChoices.snapshot,
+  );
+  /** Who may stand in the pill: known agents. An unread profile is a person,
+   * tagged in the text and notified, until it reads as an agent. */
+  const routeAgents = useMemo(
+    () =>
+      agentRoute ? knownAgentPubkeys(routeProfiles, routeLibrary) : undefined,
+    [agentRoute, routeProfiles, routeLibrary],
+  );
   // A top-level composer whose page supplies no default takes the first
   // plugin's (see ComposerDefault), ahead of the viewer's latest message. A
   // workspace's main composer, thread or not, takes the workspace's instead.
@@ -1064,7 +1088,9 @@ function Composer({
     // An own Solo chat alone with agents seeds its toolbar, not the text.
     const source =
       threadSeed ??
-      (seedsFromWindow && !(ownSoloConversation && agentsOnly && !withPeople)
+      (seedsFromWindow &&
+      !agentRoute &&
+      !(ownSoloConversation && agentsOnly && !withPeople)
         ? windowSeed()
         : undefined);
     if (!source || submission || !untouchedDraft(saved))
@@ -1417,8 +1443,14 @@ function Composer({
   // nobody, so it goes along with whoever the message is for.
   const sendRecipients = () => {
     const { text, recipients: typed } = valueRef.current;
+    // With an agent pill, the pill's agents and every tag go along.
     return routing
-      ? soloAudience(text, typed, routed, (key) => !referenced(key)).recipients
+      ? soloAudience(
+          text,
+          typed,
+          routed,
+          (key) => !agentRoute && !referenced(key),
+        ).recipients
       : typed;
   };
   const compactingNow = (
@@ -1796,7 +1828,9 @@ function Composer({
   // A member not yet known to be an agent (say, an unloaded profile) is a
   // person: routing stays off and mentions in the text decide.
   const routing =
-    solo && !withPeople && agentsOnly && !editing.target && !replacing;
+    (agentRoute || (solo && !withPeople && agentsOnly)) &&
+    !editing.target &&
+    !replacing;
   /** A Solo chat only references a person outside it: that tag notifies
    * nobody, so it neither replaces the toolbar's agents nor joins them. Until
    * the session has read all its agents, an outside name may be the viewer's
@@ -1835,12 +1869,18 @@ function Composer({
     : recipients;
   /** Who hears this message: a draft that opens with a tag is for whoever it
    * tags; otherwise its tags join the toolbar's agents. */
+  // With an agent pill, a tag never replaces the pill, and only an agent's
+  // tag joins it.
   const routedAudience = routing
     ? soloAudience(
         draft,
-        value.recipients.filter((person) => !referenced(person.pubkey)),
+        value.recipients.filter((person) =>
+          routeAgents
+            ? routeAgents.has(person.pubkey)
+            : !referenced(person.pubkey),
+        ),
         routed,
-        () => true,
+        () => !agentRoute,
       )
     : undefined;
   // True while the text's tags alone decide, so menu picks edit those tags.
@@ -1919,6 +1959,7 @@ function Composer({
             // The toolbar keeps at least one agent: with no other tag to
             // address the draft, its only agent stays, and so does its tag.
             if (
+              !agentRoute &&
               routed.length === 1 &&
               routed[0]?.pubkey === pubkey &&
               !named.some((person) => person.pubkey !== pubkey)
@@ -1934,7 +1975,10 @@ function Composer({
             if (routed.some((person) => person.pubkey === pubkey)) {
               if (routed.length > 1)
                 choose(routed.filter((person) => person.pubkey !== pubkey));
-              else if (named.some((person) => person.pubkey !== pubkey))
+              else if (
+                agentRoute ||
+                named.some((person) => person.pubkey !== pubkey)
+              )
                 setAside();
             }
             return;
@@ -2003,8 +2047,9 @@ function Composer({
             if (reachable.length < 32) choose([...reachable, { pubkey, name }]);
           } else if (routed.length > 1)
             choose(routed.filter((person) => person.pubkey !== pubkey));
-          // Tags still address the draft, so its last agent can go.
-          else if (named.length) setAside();
+          // Tags still address the draft, so its last agent can go. An agent
+          // pill may always be emptied.
+          else if (agentRoute || named.length) setAside();
         },
       }
     : undefined;
@@ -3389,7 +3434,8 @@ function Composer({
     // Alone with agents, the agent joins the toolbar, never the text. An empty
     // pill is always refilled, even after a send, so removed mentions fall back.
     if (routing) {
-      if (routed.length || (named.length && replaced)) return;
+      // An emptied agent pill stays empty until the viewer picks again.
+      if (routed.length || ((agentRoute || named.length) && replaced)) return;
       // A saved pick is restored whole, however discovery stands; the send
       // checks each agent and asks the viewer about any it can't reach.
       const chosen = readView<unknown>(scope, pillKey, null);
@@ -3397,7 +3443,7 @@ function Composer({
       // Reopened, it stays aside while they remain; once they are gone, the
       // main agent stands in.
       if (Array.isArray(chosen) && !chosen.length) {
-        if (!replaced) {
+        if (agentRoute || !replaced) {
           setReplacedKey(draftKey);
           return;
         }
@@ -4709,13 +4755,18 @@ function Composer({
       // The toolbar keeps whoever heard this message for the follow-up; a
       // reference named only this message.
       if (routing) {
-        setRouted(
-          capturedRecipients.filter((person) =>
-            recipients.includes(person.pubkey),
-          ),
+        // An agent pill keeps its agents, people never; an empty one stays.
+        const heard = capturedRecipients.filter(
+          (person) =>
+            recipients.includes(person.pubkey) &&
+            (!routeAgents || routeAgents.has(person.pubkey)),
         );
-        setReplacedKey(undefined);
-        keepPick(null);
+        if (agentRoute && !heard.length) setAside();
+        else {
+          setRouted(heard);
+          setReplacedKey(undefined);
+          keepPick(null);
+        }
       }
       if (!stickyPicks) setPicks({});
       // An unchanged prefill may not render. Do not leave a caret command for
@@ -4840,7 +4891,7 @@ function Composer({
     removeMention: (pubkey: string) => {
       const others = (person: MentionRecipient) => person.pubkey !== pubkey;
       const person =
-        routing && (addressed.some(others) || routed.some(others))
+        routing && (agentRoute || addressed.some(others) || routed.some(others))
           ? addressed.find((item) => item.pubkey === pubkey)
           : undefined;
       if (person) audience?.toggle(person);

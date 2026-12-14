@@ -258,6 +258,7 @@ function NewChatEditor({
             channelName="this chat"
             label="Start a chat"
             inviteAgents
+            agentRoute
             untaggedNotice={
               <div className={styles.noticeAnchor}>
                 <NoRecipientNotice />
