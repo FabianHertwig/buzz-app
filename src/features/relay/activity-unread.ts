@@ -302,6 +302,11 @@ class RelayRows {
   }
 }
 
+/** The preview of a row the relay lists read, when that read is the relay's
+ * own: not one a live message here changed (`local`). */
+const relayReadPreview = (row: ActivityRow | undefined) =>
+  readOnRelay(row) && !row?.local ? row?.preview : undefined;
+
 /** Which intents each local mark becomes. */
 class ActivityIntents {
   constructor(
@@ -370,11 +375,13 @@ class ActivityIntents {
   /** Whether the relay already lists this target read through the message:
    * the row is read and shows that message or a later one, so a mark would
    * change nothing. A pending Mark as unread shows as an unread row, and a
-   * muted or unlisted row is never taken as read, so those still get theirs. */
+   * muted or unlisted row is never taken as read, so those still get theirs.
+   * Nor is one a live message here changed (`local`): your own post shows the
+   * row read, but the relay keeps a manual flag across it, so only a read the
+   * relay has answered, or one of this client's own still pending, counts. */
   covered(target: ReadTarget, messageId: string) {
-    const row = this.rows.row(target);
-    const preview = row?.preview;
-    if (!readOnRelay(row) || !preview) return false;
+    const preview = relayReadPreview(this.rows.row(target));
+    if (!preview) return false;
     if (preview.id === messageId) return true;
     const at = this.event(messageId)?.created_at;
     return at !== undefined && preview.createdAt > at;

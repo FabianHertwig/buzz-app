@@ -107,6 +107,27 @@ export function dropSavedIntents(
   if (dropped) saveWindows(storage, kept);
 }
 
+/** A mark as saved, and when it was made (ms since the epoch) when that is
+ * known: marks made before a clear, and an older mark beside a newer one that
+ * conflicts with it, are told apart by it. The time is kept in the saved
+ * record only; the request body is rebuilt from the typed intent. */
+export type SavedIntent = Readonly<{
+  intent: ReadIntent;
+  at: number | undefined;
+}>;
+
+export const savedWire = (intent: ReadIntent, at: number | undefined) => ({
+  ...intentWire(intent),
+  ...(at === undefined ? {} : { at }),
+});
+
+function parseSaved(wire: unknown): SavedIntent | undefined {
+  const intent = parseIntentWire(wire);
+  if (!intent) return;
+  const at = (wire as { at?: unknown }).at;
+  return { intent, at: typeof at === "number" ? at : undefined };
+}
+
 /** The marks windows that no longer run saved and never saw answered, as
  * far as `keep` takes them: they are this window's to send now, in each
  * window's order, and move to its entry. A running window's entry stays its
@@ -115,7 +136,7 @@ export function adoptIntents(
   storage: ActivityIntentStorage,
   id: string,
   running: (other: string) => boolean,
-  keep: (intent: ReadIntent) => boolean = () => true,
+  keep: (saved: SavedIntent) => boolean = () => true,
 ) {
   const windows = loadWindows(storage);
   const { [id]: own = [], ...others } = windows;
@@ -124,15 +145,16 @@ export function adoptIntents(
   for (const [other, entry] of Object.entries(others))
     if (running(other)) kept[other] = entry;
     else wires.push(...entry);
-  const intents = wires
-    .flatMap((wire) => parseIntentWire(wire) ?? [])
-    .filter(keep);
+  const taken = wires.flatMap((wire) => parseSaved(wire) ?? []).filter(keep);
   // Nothing to take: rewriting the key could put back a stale copy of an
   // entry another window saved meanwhile.
-  if (!wires.length) return intents;
-  const mine = [...intents.map(intentWire), ...own];
+  if (!wires.length) return taken;
+  const mine = [
+    ...taken.map(({ intent, at }) => savedWire(intent, at)),
+    ...own,
+  ];
   saveWindows(storage, mine.length ? { ...kept, [id]: mine } : kept);
-  return intents;
+  return taken;
 }
 
 export type Flags = Readonly<{ carried: boolean; mutesMoved: boolean }>;
@@ -172,6 +194,13 @@ function localStorageKey(key: string) {
       } catch {
         // Unavailable storage holds nothing to forget.
       }
+    },
+    /** `clear` for a purge, which must report a removal that did not happen:
+     * `removeItem` throws. Where there is no `localStorage` there is nothing
+     * to remove. */
+    purge() {
+      if (typeof localStorage === "undefined") return;
+      localStorage.removeItem(key);
     },
   };
 }
@@ -256,16 +285,16 @@ export function browserActivityStorage(scope: string): ActivityStorage {
 /** Clear cache and an access refusal: forget the saved rows, previews and
  * marker, so the next connect reads page one, but keep whether the carryover
  * and mute move ran, as `clear` does: running them again would carry stale
- * NIP-RS unread. */
+ * NIP-RS unread. A key that cannot be removed throws, so the caller's purge
+ * reports it. */
 export function forgetActivityList(scope: string) {
-  const storage = browserActivityStorage(scope);
-  storage.clear();
-  storage.intents.clear();
+  localStorageKey(activityStorageKey(scope)).purge();
+  localStorageKey(activityIntentsKey(scope)).purge();
 }
 
 /** Sign-out and partition erase: the list, its flags and the saved marks. */
 export function purgeActivityStorage(scope: string) {
-  localStorageKey(activityStorageKey(scope)).clear();
-  localStorageKey(activityFlagsKey(scope)).clear();
-  localStorageKey(activityIntentsKey(scope)).clear();
+  localStorageKey(activityStorageKey(scope)).purge();
+  localStorageKey(activityFlagsKey(scope)).purge();
+  localStorageKey(activityIntentsKey(scope)).purge();
 }

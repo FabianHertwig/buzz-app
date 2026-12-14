@@ -1,9 +1,10 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { intentWire } from "./activity-api";
+import { intentWire, type ReadIntent } from "./activity-api";
 import { createActivityStore } from "./activity-store";
 import {
   ADOPT_WAIT_MS,
   browserActivityStorage,
+  forgetActivityList,
   purgeActivityStorage,
 } from "./activity-storage";
 import { relayPartition } from "./partition";
@@ -1171,10 +1172,33 @@ test("Clear cache forgets the saved list and marks but keeps the carryover and m
   expect(values.size).toBe(0);
 });
 
+test("Clear cache and a partition erase report a key that could not be removed", () => {
+  vi.stubGlobal("localStorage", {
+    getItem: () => null,
+    setItem: () => {},
+    removeItem: () => {
+      throw new Error("blocked");
+    },
+  });
+  expect(() => forgetActivityList("partition")).toThrow("blocked");
+  expect(() => purgeActivityStorage("partition")).toThrow("blocked");
+  // With no storage at all there is nothing to forget.
+  vi.stubGlobal("localStorage", undefined);
+  expect(() => forgetActivityList("partition")).not.toThrow();
+  expect(() => purgeActivityStorage("partition")).not.toThrow();
+});
+
 const markUnread = {
   type: "mark_unread",
   target: { channelId: CHANNEL },
 } as const;
+
+/** The saved form of `markUnread`: its wire and when it was made. */
+const savedUnread = {
+  type: "mark_unread",
+  target: { channel_id: CHANNEL },
+  at: expect.any(Number),
+};
 
 /** Each window's saved marks. */
 const windowsOf = (storage: { intents: { value: unknown } }) =>
@@ -1239,9 +1263,7 @@ test("a mark the relay never answered survives a restart and is sent again", asy
     rows: [expect.objectContaining({ id: CHANNEL, unread: false })],
     totals: expect.anything(),
   });
-  expect(Object.values(windowsOf(storage))).toEqual([
-    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
-  ]);
+  expect(Object.values(windowsOf(storage))).toEqual([[savedUnread]]);
   store.dispose();
 
   const again = scriptedRelay();
@@ -1303,9 +1325,7 @@ test("a mark held before any list has loaded is saved and sent after the carryov
   const store = createActivityStore({ host: relay.host, storage });
   void store.send([markUnread]);
   expect(storage.value).toBeUndefined();
-  expect(Object.values(windowsOf(storage))).toEqual([
-    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
-  ]);
+  expect(Object.values(windowsOf(storage))).toEqual([[savedUnread]]);
   store.dispose();
 
   const restarted = createActivityStore({ host: relay.host, storage });
@@ -1643,9 +1663,74 @@ test("marks that fail to save over quota are saved once storage has room", async
     agents: false,
     own: false,
   });
-  expect(Object.values(windowsOf(storage))).toEqual([
-    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
-  ]);
+  expect(Object.values(windowsOf(storage))).toEqual([[savedUnread]]);
+});
+
+test("flags that fail to save over quota are saved once storage has room, and the move does not run again", async () => {
+  const storage = memoryStorage();
+  let full = true;
+  const save = storage.flags.save;
+  storage.flags.save = (value) => (full ? false : save(value));
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({ host: relay.host, storage });
+  await store.sync();
+  store.settleCarryover();
+  // Settled in memory, so nothing carries again this session, but unsaved.
+  expect(store.snapshot().carried).toBe(true);
+  expect(storage.flags.value).toBeUndefined();
+  full = false;
+  // The next read saves them.
+  relay.read({ rows: [], totals: null, marker: "101.0" });
+  await store.sync();
+  expect(storage.flags.value).toEqual({
+    v: 1,
+    carried: true,
+    mutesMoved: false,
+  });
+  // A restart from them does not carry again.
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const restarted = createActivityStore({ host: relay.host, storage });
+  expect(restarted.snapshot().carried).toBe(true);
+});
+
+test("rows a write answers with are trimmed to the list's cap, read ones first", async () => {
+  const relay = scriptedRelay();
+  const thread = (index: number, unread: boolean) => ({
+    ...threadRow(index.toString(16).padStart(64, "0"), CHANNEL, { unread }),
+    at: 1_000 + index,
+  });
+  for (let page = 0; page < 10; page++)
+    relay.read({
+      rows: Array.from({ length: 500 }, (_, offset) =>
+        thread(page * 500 + offset, false),
+      ),
+      totals: page ? null : totals(),
+      next: page < 9 ? `cursor${page}` : null,
+      marker: page ? null : "100.5",
+    });
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  await store.sync();
+  store.settleCarryover();
+  expect(store.snapshot().rows.size).toBe(5_000);
+  relay.write(
+    applied(
+      1,
+      Array.from({ length: 10 }, (_, index) => thread(9_000 + index, true)),
+    ),
+  );
+  await store.send([markUnread]);
+  const { rows } = store.snapshot();
+  expect(rows.size).toBe(5_000);
+  expect(rows.has(`thread:${(0).toString(16).padStart(64, "0")}`)).toBe(false);
+  expect(rows.has(`thread:${(9).toString(16).padStart(64, "0")}`)).toBe(false);
+  expect(rows.has(`thread:${(10).toString(16).padStart(64, "0")}`)).toBe(true);
+  expect(
+    rows.get(`thread:${(9_000).toString(16).padStart(64, "0")}`)?.unread,
+  ).toBe(true);
 });
 
 test("a list too big to save frees its key, so a restart reads page one", async () => {
@@ -1699,20 +1784,35 @@ const unreadBody = {
 };
 
 /** A first window whose mark is in flight, unanswered, and a second window
- * opened beside it. */
-async function twoWindows() {
+ * opened beside it. `at` sets each window's clock: marks carry the time they
+ * were made. */
+async function twoWindows({
+  mark = markUnread,
+  at = [Date.now(), Date.now()],
+}: {
+  mark?: ReadIntent;
+  at?: readonly [number, number];
+} = {}) {
   const open = sharedWindows();
   const relay = scriptedRelay();
   relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
-  const first = createActivityStore({ host: relay.host, storage: open() });
+  const first = createActivityStore({
+    host: relay.host,
+    storage: open(),
+    now: () => at[0],
+  });
   await first.sync();
   first.settleCarryover();
   const writes = holdWrites(relay);
-  void first.send([markUnread]);
+  void first.send([mark]);
   await vi.waitFor(() => expect(writes.waiting()).toBe(true));
   const other = scriptedRelay();
   other.read({ rows: [], marker: "101.0" });
-  const second = createActivityStore({ host: other.host, storage: open() });
+  const second = createActivityStore({
+    host: other.host,
+    storage: open(),
+    now: () => at[1],
+  });
   await second.sync();
   await adoption();
   return { first, open, other, second };
@@ -1868,6 +1968,153 @@ test("a closed window's mark gives way to one the running window made since for 
   ]);
 });
 
+test("a closed window's read of a later message is sent beside this window's read of an earlier one", async () => {
+  const { first, other, second } = await twoWindows({
+    mark: { ...markThrough, messageId: hex("c") },
+  });
+  other.write(applied(1));
+  other.read({ rows: [], marker: "102.0" });
+  await second.send([markThrough]);
+  first.dispose();
+  await adoption();
+  other.write(applied(1));
+  other.read({ rows: [], marker: "103.0" });
+  await second.sync();
+  await vi.waitFor(() =>
+    expect(other.writes().map((request) => request.body)).toEqual([
+      { intents: [intentWire(markThrough)] },
+      { intents: [intentWire({ ...markThrough, messageId: hex("c") })] },
+    ]),
+  );
+});
+
+test("a closed window's newer Mark as unread is sent after this window's older read", async () => {
+  const { first, other, second } = await twoWindows({ at: [2_000, 1_000] });
+  other.write(applied(1));
+  other.read({ rows: [], marker: "102.0" });
+  await second.send([markThrough]);
+  first.dispose();
+  await adoption();
+  other.write(applied(1));
+  other.read({ rows: [], marker: "103.0" });
+  await second.sync();
+  await vi.waitFor(() =>
+    expect(other.writes().map((request) => request.body)).toEqual([
+      { intents: [intentWire(markThrough)] },
+      unreadBody,
+    ]),
+  );
+});
+
+test("a mark queued here gives way to a closed window's newer conflicting one", async () => {
+  const { first, other, second } = await twoWindows({ at: [2_000, 1_000] });
+  const writes = holdWrites(other);
+  const dmMark = {
+    type: "mark_unread",
+    target: { channelId: DM },
+  } as const;
+  // One write in flight, so the read of the channel queues behind it, unsent.
+  void second.send([dmMark]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  void second.send([markThrough]);
+  first.dispose();
+  await adoption();
+  other.read({ rows: [], marker: "102.0" });
+  other.write(applied(1));
+  other.write(applied(1));
+  void second.sync();
+  await adoption();
+  await vi.waitFor(() => {
+    writes.release();
+    expect(other.writes().map((request) => request.body)).toEqual([
+      { intents: [intentWire(dmMark)] },
+      unreadBody,
+    ]);
+  });
+});
+
+/** A window that closes with `mark`, made at `at`, unanswered. */
+async function closesOwing(
+  open: ReturnType<typeof sharedWindows>,
+  mark: ReadIntent,
+  at: number,
+) {
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({
+    host: relay.host,
+    storage: open(),
+    now: () => at,
+  });
+  await store.sync();
+  store.settleCarryover();
+  const writes = holdWrites(relay);
+  void store.send([mark]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  store.dispose();
+}
+
+test("a mark an older build saved with no time is still sent on a start, and dropped after a clear", async () => {
+  const legacy = {
+    v: 1,
+    windows: {
+      old: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+    },
+  };
+  const start = async (clearFirst: boolean) => {
+    const open = sharedWindows();
+    localStorage.setItem(
+      `buzz-activity-intents-v1:${open.scope}`,
+      JSON.stringify(legacy),
+    );
+    const relay = scriptedRelay();
+    relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+    const store = createActivityStore({ host: relay.host, storage: open() });
+    if (clearFirst) store.clear();
+    relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+    relay.write(applied(1));
+    relay.read({ rows: [], marker: "101.0" });
+    await store.sync();
+    store.settleCarryover();
+    await adoption();
+    return relay.writes().map((request) => request.body);
+  };
+  expect(await start(false)).toEqual([unreadBody]);
+  expect(await start(true)).toEqual([]);
+});
+
+test("after a clear, a mark another window made since is sent, and one it made before is not", async () => {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  let now = 1_000;
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const survivor = createActivityStore({
+    host: relay.host,
+    storage: open(),
+    now: () => now,
+  });
+  await survivor.sync();
+  survivor.settleCarryover();
+  const before = { ...markUnread, target: { channelId: DM } };
+  await closesOwing(open, before, 1_500);
+  now = 2_000;
+  survivor.clear();
+  // Offline in another window, after the clear.
+  await closesOwing(open, markUnread, 2_500);
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  relay.write(applied(1));
+  relay.read({ rows: [], marker: "101.0" });
+  await survivor.sync();
+  await adoption();
+  expect(relay.writes().map((request) => request.body)).toEqual([unreadBody]);
+  // Dropped, not left for the next start.
+  const again = scriptedRelay();
+  again.read({ rows: [], marker: "102.0" });
+  await createActivityStore({ host: again.host, storage: open() }).sync();
+  await adoption();
+  expect(again.writes()).toEqual([]);
+});
+
 test("a window whose lock is refused still sends its marks", async () => {
   vi.stubGlobal("navigator", {
     locks: {
@@ -1938,7 +2185,11 @@ test("a window cleared while it waits to adopt takes no closed window's marks", 
   const open = sharedWindows();
   const relay = scriptedRelay();
   relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
-  const first = createActivityStore({ host: relay.host, storage: open() });
+  const first = createActivityStore({
+    host: relay.host,
+    storage: open(),
+    now: () => 1_000,
+  });
   await first.sync();
   first.settleCarryover();
   const writes = holdWrites(relay);
@@ -1948,7 +2199,11 @@ test("a window cleared while it waits to adopt takes no closed window's marks", 
   const release = await stallAdoption(open.scope);
   const other = scriptedRelay();
   other.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
-  const second = createActivityStore({ host: other.host, storage: open() });
+  const second = createActivityStore({
+    host: other.host,
+    storage: open(),
+    now: () => 2_000,
+  });
   second.clear();
   release();
   await second.sync();

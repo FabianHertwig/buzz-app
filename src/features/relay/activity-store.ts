@@ -26,8 +26,10 @@ import {
   dropSavedIntents,
   loadFlags,
   saveWindowIntents,
+  savedWire,
   type ActivityStorage,
 } from "./activity-storage";
+import { covers, MarkLedger, scopeKey } from "./activity-marks";
 
 /** `empty`: never loaded. `stale`: the last read failed; the rows shown are
  * the last good ones. */
@@ -169,7 +171,9 @@ type LiveSeen = {
 };
 
 /** The row an intent leaves until the relay answers. */
-function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
+function optimistic(intent: ReadIntent, shown: ActivityRow): ActivityRow {
+  // A mark stands in for the relay's answer on the row it changes.
+  const { local: _, ...row } = shown;
   switch (intent.type) {
     case "mark_through":
       return { ...row, unread: false };
@@ -326,7 +330,8 @@ class ActivityList {
     if (replay && includes(row, key, message, replay)) return false;
     const { id, pubkey, createdAt } = message;
     const unread = !message.own && (row.unread || !row.muted);
-    this.put({ ...row, at, preview: { id, pubkey, createdAt }, unread }, true);
+    const preview = { id, pubkey, createdAt };
+    this.put({ ...row, at, preview, unread, local: true }, true);
     return true;
   }
 
@@ -361,29 +366,6 @@ function retryDelay(error: unknown, failures: number, random: () => number) {
   const asked = error instanceof ActivityReadError ? error.retryAfterMs : 0;
   const capped = Math.min(RETRY_AFTER_MAX_MS, asked);
   return Math.max(capped, backoff * (0.5 + random() / 2));
-}
-
-/** A mark's scope, whether or not the list has its row. */
-const scopeKey = (intent: ReadIntent) =>
-  `${intent.target.channelId}/${intent.target.rootId ?? ""}`;
-
-/** Resending `earlier` after `later` would undo it, per the contract's
- * intent rules: a read position only moves forward, `mark_unread` only
- * back. So only an unread and a read cross: a catch-up clears an earlier
- * Mark as unread, and a Mark as unread undoes an earlier catch-up, or an
- * earlier mention read when it unreads from a message. A mention read never
- * stands in for an earlier Mark as unread from it, which also brings back
- * the messages after it. Anything else lands
- * the same in either order (an older catch-up never moves a newer one back),
- * so it stays owed. */
-function covers(later: ReadIntent, earlier: ReadIntent) {
-  if (scopeKey(later) !== scopeKey(earlier)) return false;
-  if (later.type === "mark_through") return earlier.type === "mark_unread";
-  if (later.type !== "mark_unread") return false;
-  return (
-    earlier.type === "mark_through" ||
-    (earlier.type === "mark_read" && later.messageId !== undefined)
-  );
 }
 
 /** Unknown outcomes that a later intent, sent in the same drain and
@@ -564,9 +546,8 @@ export class ActivityStore {
    * windows that closed since it started. */
   private owns = false;
   private readopting = false;
-  /** Scopes this window has marked: a mark left unanswered by a window that
-   * closed later may predate one of these, and never lands after it. */
-  private readonly marked = new Set<string>();
+  /** When this window's marks were made, and when `clear` last ran. */
+  private readonly ledger: MarkLedger;
   /** Channels whose rows a read dropped while the access check refused
    * them: a `since` read never sends those rows again. */
   private readonly fenced = new Set<string>();
@@ -615,6 +596,7 @@ export class ActivityStore {
     this.host = host;
     this.storage = storage;
     this.now = now ?? Date.now;
+    this.ledger = new MarkLedger(this.now);
     this.random = random ?? Math.random;
     const page = loadSaved(storage);
     this.list = new ActivityList(page);
@@ -647,24 +629,25 @@ export class ActivityStore {
     }
   }
 
-  /** Takes over closed windows' marks. One a window that closed after this
-   * one started left for a scope this one marked since gives way to it:
-   * marks carry no time, and this window's is the one its person saw last.
-   * After a clear, closed windows' marks are from before the access change,
-   * and are dropped. */
+  /** Takes over closed windows' marks, in their order. A read's late take
+   * leaves one that a mark this window made since supersedes: they conflict
+   * (a read against Mark as unread, `covers`) and this window's is not older,
+   * as the marks' times say. Marks that agree are all kept, so two reads both
+   * go. A mark this window made or still owes that a newer one taken here
+   * conflicts with gives way instead. Marks saved before a clear are dropped:
+   * they are from before the access change. */
   private adopt(running: (other: string) => boolean, late = false) {
     if (this.closed) return;
-    const cleared = this.epoch !== 0;
-    const keep = (intent: ReadIntent) =>
-      !cleared && (!late || !this.marked.has(scopeKey(intent)));
-    const intents = adoptIntents(
+    const taken = adoptIntents(
       this.storage.intents,
       this.window,
       running,
-      keep,
+      (saved) => this.ledger.keeps(saved, late),
     );
-    if (!intents.length) return;
-    this.pending.restore(intents);
+    if (!taken.length) return;
+    this.giveWay(this.ledger.supersededBy(this.outstandingIntents(), taken));
+    for (const { intent, at } of taken) this.ledger.remember(intent, at);
+    this.pending.restore(taken.map(({ intent }) => intent));
     this.restored = true;
     this.emit();
     if (late) this.adoptedAll();
@@ -729,7 +712,9 @@ export class ActivityStore {
   }
 
   private outstanding() {
-    return this.outstandingIntents().map(intentWire);
+    return this.outstandingIntents().map((intent) =>
+      savedWire(intent, this.ledger.madeAt(intent)),
+    );
   }
 
   /** Saves the list and its marker, and the outstanding marks in their own
@@ -1086,7 +1071,8 @@ export class ActivityStore {
     timeOf: TimeOf = () => undefined,
   ) => {
     if (this.closed || !intents.length) return;
-    for (const intent of intents) this.marked.add(scopeKey(intent));
+    const at = this.now();
+    for (const intent of intents) this.ledger.remember(intent, at);
     this.pending.add(intents, this.list, timeOf);
     this.emit();
     await this.dispatch();
@@ -1294,6 +1280,7 @@ export class ActivityStore {
    * NIP-RS unread. */
   clear() {
     this.epoch++;
+    this.ledger.clear();
     this.list = new ActivityList();
     this.status = "empty";
     this.refreshed = false;

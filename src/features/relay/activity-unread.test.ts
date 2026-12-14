@@ -536,6 +536,41 @@ test("dwelling again at the bottom of a conversation the relay lists read sends 
   ]);
 });
 
+test("reading to the bottom after your own live post still sends the read, as the relay keeps a flag across it", async () => {
+  const mine = message(me, CHANNEL, "mine", 8);
+  const h = await setup(
+    [mine],
+    [conversationRow(CHANNEL, { unread: true, preview: hex("a") })],
+  );
+  await h.loaded();
+  // Shown read here, but the relay keeps the manual flag on your own posts
+  // until its own answer says otherwise.
+  h.store.observe({
+    channelId: CHANNEL,
+    id: mine.id,
+    pubkey: me.pubkey,
+    createdAt: 8,
+    broadcast: false,
+    agents: false,
+    own: true,
+  });
+  expect(h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+  await h.unread.reading(CHANNEL).catchUp(mine.id);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: mine.id,
+      },
+    ],
+  ]);
+  // That read is this client's own, so reading on to the same message again
+  // asks for nothing more.
+  await h.unread.reading(CHANNEL).catchUp(mine.id);
+  expect(h.sent).toHaveLength(1);
+});
+
 test("entering a channel sends nothing", async () => {
   const h = await setup();
   await h.loaded();

@@ -51,6 +51,9 @@ export type ActivityRow = Readonly<{
   preview: Readonly<{ id: string; pubkey: string; createdAt: number }> | null;
   unread: boolean;
   muted: boolean;
+  /** Set in memory only, on a row a live message here changed: its read state
+   * is this client's estimate, not the relay's answer. Never saved or sent. */
+  local?: true;
 }>;
 /** Unread rows of each kind over the whole list; `mention` stops at 99. */
 export type ActivityTotals = Readonly<{
