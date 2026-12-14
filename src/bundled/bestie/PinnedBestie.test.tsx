@@ -148,6 +148,8 @@ async function fixture({
   withReply = false,
   hasOlder = false,
   hosted = false,
+  provenance,
+  unfinished = false,
   account,
 }: {
   failed?: boolean;
@@ -159,6 +161,9 @@ async function fixture({
   withReply?: boolean;
   hasOlder?: boolean;
   hosted?: boolean;
+  /** The hosted type's provenance answer, when it has one. */
+  provenance?: (input: { pubkey: string; community: string }) => boolean;
+  unfinished?: boolean;
   account?: {
     read(): Promise<string | null>;
     write(agent: string | null): Promise<void>;
@@ -442,10 +447,24 @@ async function fixture({
     }),
   );
   const hostedTypes = [
-    { key: "test/hosted", remote: { welcome: { claim: vi.fn(), enqueue } } },
+    {
+      key: "test/hosted",
+      remote: {
+        welcome: { claim: vi.fn(), enqueue },
+        ...(provenance ? { provenance } : {}),
+      },
+    },
   ];
   const hostedAgents = new Map(
-    [pollen, fizz].map((pubkey) => [pubkey, { pubkey, type: "test/hosted" }]),
+    [pollen, fizz].map((pubkey) => [
+      pubkey,
+      {
+        pubkey,
+        type: "test/hosted",
+        relay: "wss://test.example",
+        ...(unfinished ? { unfinished: true } : {}),
+      },
+    ]),
   );
   const agents = {
     subscribe: () => () => {},
@@ -673,6 +692,33 @@ describe("a first hosted agent", () => {
     await screen.findByRole("textbox", { name: "Message Pollen" });
     expect(f.enqueue).toHaveBeenCalledOnce();
   });
+
+  it.each([
+    ["proves it", true, false, 1],
+    ["names it by name alone", false, false, 0],
+    ["is still unfinished", true, true, 0],
+  ] as const)(
+    "is greeted once its setup an older build finished, only when its provider's records prove it: %s",
+    async (_, proven, unfinished, greetings) => {
+      const provenance = vi.fn(() => proven);
+      const f = await fixture({ hosted: true, provenance, unfinished });
+      f.choose(pollen);
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" });
+      if (greetings)
+        await waitFor(() => expect(f.enqueue).toHaveBeenCalledOnce());
+      cleanup();
+      f.mount();
+      await screen.findByRole("textbox", { name: "Message Pollen" });
+      expect(f.enqueue).toHaveBeenCalledTimes(greetings);
+      if (unfinished) expect(provenance).not.toHaveBeenCalled();
+      else
+        expect(provenance).toHaveBeenCalledWith({
+          pubkey: pollen,
+          community: "wss://test.example",
+        });
+    },
+  );
 
   it("shows the older DM its provider claimed for this agent once it verifies", async () => {
     const f = await hostedFirst();

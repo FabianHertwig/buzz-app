@@ -444,7 +444,15 @@ it("adopts the winner when replaying a first agent's creation finds another devi
   await expect(
     h.remote.reregister?.({ ...provision, pubkey }),
   ).rejects.toMatchObject({ pubkey: other });
-  expect(pendingCreations()).toEqual([]);
+  // Only the copy the Stable build replays is kept, until the adoption ends.
+  expect(pendingFirstAgents()).toEqual([]);
+  expect(pendingCreations()).toHaveLength(1);
+  expect(
+    JSON.parse(storage.get(pendingCreations()[0] ?? "") ?? "{}"),
+  ).toMatchObject({
+    key: h.bodies()[0]?.idempotency_key,
+    adopting: provision.community,
+  });
   expect(h.request).toHaveBeenCalledTimes(2);
 });
 

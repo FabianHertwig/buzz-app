@@ -835,11 +835,17 @@ it.each([
       h.client.register("Helper", h.signal, h.retain, undefined, { community }),
     ).rejects.toMatchObject({ pubkey: viewer });
     expect(h.retain).not.toHaveBeenCalled();
-    // Nothing was made, so the same name registers afresh.
+    // The request is kept for the adoption, so the Stable build replays it
+    // and the same name here sends it again rather than a new key.
+    const slot = `buzz.builderlab.registration.v1:${JSON.stringify(["https://builderlab.example/api/goose", "user", "Helper"])}`;
+    expect(JSON.parse(localStorage.getItem(slot) ?? "{}")).toMatchObject({
+      key: body(h, 0).idempotency_key,
+      adopting: community,
+    });
     await h.client.register("Helper", h.signal, h.retain, undefined, {
       community,
     });
-    expect(body(h, 1).idempotency_key).not.toBe(body(h, 0).idempotency_key);
+    expect(body(h, 1).idempotency_key).toBe(body(h, 0).idempotency_key);
   },
 );
 it("keeps the winner of a recovered first-agent request pending, across a reopened dialog and a restart, until its adoption completes", async () => {

@@ -8,9 +8,11 @@ import { sessionTarget, type BuilderlabSession } from "../session";
 import { builderlabType } from "./index";
 
 /** Beta (this build) and Stable v1.0.14 share one browser storage. Stable's own
- * registration.ts, byte for byte, replays and completes what Beta saved; the
- * provider answers a replayed key with the agent it already made, as provider
- * (d) does for a first agent's key. */
+ * registration.ts, byte for byte, replays and completes what Beta saved. The
+ * provider below answers a replayed key with the agent it already made. A
+ * provider does that for a first agent's key sent without the first-agent
+ * fields only once it replays such keys; one that doesn't yet, modelled by
+ * `registry` at the end, conflicts. */
 const relay = {
   snapshot: () => ({ status: "disconnected", generation: 0 }),
   subscribe: () => () => {},
@@ -58,10 +60,14 @@ beforeEach(() => {
 afterEach(() => {
   vi.unstubAllEnvs();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
 
-/** A running Beta: a fresh adapter on the saved storage, as after a restart. */
-async function beta() {
+/** A running Beta: a fresh adapter on the saved storage, as after a restart.
+ * `answer` stands in for the provider's register-agent, when given. */
+async function beta(
+  answer?: (body: Record<string, unknown>) => Record<string, unknown>,
+) {
   const session: BuilderlabSession = createTestSession(
     async () => ({
       revision: "credential",
@@ -91,6 +97,12 @@ async function beta() {
           ],
         });
       const body = JSON.parse(input.body ?? "{}");
+      if (answer && input.url.endsWith("/register-agent")) {
+        sent.push({ key: body.idempotency_key, first: !!body.first_agent });
+        const answered = answer(body);
+        if (lose) throw new Error("offline");
+        return response(answered);
+      }
       sent.push({ key: body.idempotency_key, first: !!body.first_agent });
       registered.set(body.idempotency_key, pubkey);
       if (lose) throw new Error("offline");
@@ -284,5 +296,257 @@ describe("after Stable recovered a lost first agent's request as an ordinary one
     sent.length = 0;
     expect(await reregister(h)).toEqual({ pubkey });
     expect(sent).toEqual([]);
+  });
+});
+
+/** A provider's agent registration for one owner: one that conflicts on a
+ * replayed first agent's key sent without the first-agent fields (`replayFix`
+ * false), or one that answers it with the agent it already made. While
+ * `contested`, another device holds the first-agent reservation with `winner`. */
+function registry(replayFix: boolean, contested = true) {
+  const rows = new Map<
+    string,
+    { pubkey: string; name: string; first?: string; adopted?: true }
+  >();
+  const made: string[] = [];
+  const winner = "cd".repeat(32);
+  const answer = (body: Record<string, unknown>) => {
+    const key = String(body.idempotency_key);
+    const name = String(body.agent_name);
+    const first = body.first_agent ? String(body.community_url) : undefined;
+    const row = rows.get(key);
+    if (row) {
+      const same = row.name === name && row.first === first;
+      const stableRetry =
+        replayFix && !first && row.first !== undefined && row.name === name;
+      if (!same && !stableRetry) return { status: 5 };
+      return row.adopted
+        ? { status: 7, agent_pubkey: row.pubkey }
+        : { status: 1, agent_id: `id-${row.pubkey}`, agent_pubkey: row.pubkey };
+    }
+    if (first && contested) {
+      if (replayFix)
+        rows.set(key, { pubkey: winner, name, first, adopted: true });
+      return { status: 7, agent_pubkey: winner };
+    }
+    const agent = (made.length + 1).toString(16).padStart(2, "0").repeat(32);
+    made.push(agent);
+    rows.set(key, { pubkey: agent, name, ...(first ? { first } : {}) });
+    return { status: 1, agent_id: `id-${agent}`, agent_pubkey: agent };
+  };
+  return { answer, made, winner };
+}
+
+/** Stable v1.0.14's register-agent handling (client.ts L703-765 at
+ * v1.0.14): HTTP 200 with status 2-5 clears the saved request, and any other
+ * status but 1 throws, keeping it to retry with the same key. */
+function stableCreate(
+  target: string,
+  name: string,
+  answer: (body: Record<string, unknown>) => Record<string, unknown>,
+) {
+  const intent = stable.registrationIntent(target, subject, name);
+  const result = answer({ agent_name: name, idempotency_key: intent.key });
+  if ([2, 3, 4, 5].includes(Number(result.status))) {
+    stable.clearRegistration(intent);
+    throw new Error(`rejected ${result.status}`);
+  }
+  if (result.status !== 1)
+    throw new Error(
+      "Creation was not confirmed. Retry the same name to recover the original request.",
+    );
+  return String(result.agent_pubkey);
+}
+
+describe("Stable creating the name while another device's winner waits to be adopted", () => {
+  const slot = (target: string, account = subject) =>
+    `buzz.builderlab.registration.v1:${JSON.stringify([target, account, "Helper"])}`;
+  const RETRY_WINDOW = 7 * 24 * 60 * 60 * 1000 - 5 * 60 * 1000;
+
+  async function adoptionPending(replayFix: boolean) {
+    const provider = registry(replayFix);
+    const h = await beta(provider.answer);
+    await expect(
+      h.remote.provision({ ...provision, firstAgent: true }),
+    ).rejects.toMatchObject({
+      name: "AdoptExistingAgent",
+      pubkey: provider.winner,
+    });
+    const original = sent[0]?.key as string;
+    return { h, provider, original, kept: storage.get(slot(h.target)) };
+  }
+
+  it("keeps the original request where Stable reads it, and the registry's USE_EXISTING holds it across retries", async () => {
+    const { h, provider, original, kept } = await adoptionPending(true);
+    expect(JSON.parse(kept ?? "{}")).toMatchObject({
+      key: original,
+      adopting: provision.community,
+    });
+
+    for (const _retry of [1, 2])
+      expect(() => stableCreate(h.target, "Helper", provider.answer)).toThrow(
+        "Creation was not confirmed",
+      );
+
+    expect(provider.made).toEqual([]);
+    expect(storage.get(slot(h.target))).toBe(kept);
+  });
+
+  it("before the registry's replay change, Stable's first retry of the same key registers a second agent", async () => {
+    const { h, provider } = await adoptionPending(false);
+    expect(stableCreate(h.target, "Helper", provider.answer)).toBe(
+      provider.made[0],
+    );
+    expect(provider.made).toHaveLength(1);
+  });
+
+  it("stops Stable at the end of its replay window with the request intact, so it never registers", async () => {
+    const { h, provider, original, kept } = await adoptionPending(true);
+    const createdAt = JSON.parse(kept ?? "{}").createdAt as number;
+    const now = vi.spyOn(Date, "now");
+    now.mockReturnValue(createdAt + RETRY_WINDOW - 1);
+    expect(() => stableCreate(h.target, "Helper", provider.answer)).toThrow(
+      "Creation was not confirmed",
+    );
+    now.mockReturnValue(createdAt + RETRY_WINDOW);
+    for (const _retry of [1, 2])
+      expect(() => stableCreate(h.target, "Helper", provider.answer)).toThrow(
+        "cannot be retried safely",
+      );
+    expect(provider.made).toEqual([]);
+    expect(JSON.parse(storage.get(slot(h.target)) ?? "{}")).toMatchObject({
+      key: original,
+      createdAt,
+    });
+  });
+
+  it("is open only where the request is missing: Stable then sends a new key, which registers", async () => {
+    const { h, provider } = await adoptionPending(true);
+    storage.delete(slot(h.target));
+    stableCreate(h.target, "Helper", provider.answer);
+    expect(provider.made).toHaveLength(1);
+  });
+
+  it("releases the request once the winner opens here, so the name creates again in Stable and here", async () => {
+    const { h, provider, original } = await adoptionPending(true);
+    h.remote.opened?.({
+      pubkey: provider.winner,
+      community: provision.community,
+    });
+    expect(storage.has(slot(h.target))).toBe(false);
+
+    await h.remote.provision(provision);
+    expect(sent.at(-1)).toEqual({ key: expect.any(String), first: false });
+    expect(sent.at(-1)?.key).not.toBe(original);
+    expect(provider.made).toHaveLength(1);
+  });
+
+  it("leaves another account's creation of the same name alone, and holds this account's in other communities until the winner opens", async () => {
+    const { h, provider, kept } = await adoptionPending(true);
+    const other = `buzz.builderlab.registration.v1:${JSON.stringify([h.target, "account-b", "Helper"])}`;
+    storage.set(
+      other,
+      JSON.stringify({ key: crypto.randomUUID(), createdAt: Date.now() }),
+    );
+    const theirs = storage.get(other);
+
+    await expect(
+      h.remote.provision({ ...provision, community: "wss://other.example" }),
+    ).rejects.toThrow("waiting to be opened");
+
+    expect(storage.get(other)).toBe(theirs);
+    expect(storage.get(slot(h.target))).toBe(kept);
+    expect(provider.made).toEqual([]);
+  });
+});
+
+describe("Stable recovering a first agent's lost winning response", () => {
+  async function lostWinner(replayFix: boolean) {
+    const provider = registry(replayFix, false);
+    const h = await beta(provider.answer);
+    lose = true;
+    await expect(
+      h.remote.provision({ ...provision, firstAgent: true }),
+    ).rejects.toThrow("Retry the same name");
+    lose = false;
+    return { h, provider };
+  }
+
+  it("before the registry's replay change gets a conflict, clears the request and registers a second agent on its next try", async () => {
+    const { h, provider } = await lostWinner(false);
+    expect(() => stableCreate(h.target, "Helper", provider.answer)).toThrow(
+      "rejected 5",
+    );
+    stableCreate(h.target, "Helper", provider.answer);
+    expect(provider.made).toHaveLength(2);
+  });
+
+  it("with it recovers the agent it made, on every retry", async () => {
+    const { h, provider } = await lostWinner(true);
+    expect(stableCreate(h.target, "Helper", provider.answer)).toBe(
+      provider.made[0],
+    );
+    expect(stableCreate(h.target, "Helper", provider.answer)).toBe(
+      provider.made[0],
+    );
+    expect(provider.made).toHaveLength(1);
+  });
+});
+
+describe("a setup Beta provisioned as the first agent and Stable finished", () => {
+  const listed = (
+    h: Awaited<ReturnType<typeof beta>>,
+    community = provision.community,
+  ) => h.remote.provenance?.({ pubkey, community });
+
+  it("recovers that exact agent's first-agent provenance once, from Beta's own record of it", async () => {
+    const before = await beta();
+    await before.remote.provision({ ...provision, firstAgent: true });
+    stableCompletes();
+    before.session.dispose();
+    const after = await beta();
+
+    expect(listed(after, "wss://other.example")).toBe(false);
+    expect(listed(after)).toBe(true);
+    expect(listed(after)).toBe(false);
+  });
+
+  it("recovers it from the first agent's scoped request when Stable replayed the lost response", async () => {
+    const before = await beta();
+    lose = true;
+    await expect(
+      before.remote.provision({ ...provision, firstAgent: true }),
+    ).rejects.toThrow("Retry the same name");
+    lose = false;
+    stableReplays(before.target);
+    stableCompletes();
+    before.session.dispose();
+    const after = await beta();
+
+    expect(listed(after, "wss://other.example")).toBe(false);
+    expect(listed(after)).toBe(true);
+  });
+
+  it("never treats an agent Stable created itself as the first agent, whatever its name", async () => {
+    const h = await beta();
+    await h.remote.provision({ ...provision, name: "Other", firstAgent: true });
+    const intent = stable.registrationIntent(h.target, subject, "Helper");
+    storage.set(
+      `buzz.builderlab.adapter-identity.v1:${pubkey}`,
+      JSON.stringify({
+        target: h.target,
+        subject,
+        id: "provider-id",
+        registration: intent,
+      }),
+    );
+    stable.clearRegistration(intent);
+    // A first agent's request of the same name and community, under another key.
+    storage.set(
+      `buzz.builderlab.registration.v1:${JSON.stringify([h.target, subject, "Helper", "first-agent", provision.community])}`,
+      JSON.stringify({ key: crypto.randomUUID(), createdAt: Date.now() }),
+    );
+
+    expect(listed(h)).toBe(false);
   });
 });

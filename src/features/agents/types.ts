@@ -1378,6 +1378,12 @@ export type RemoteAgentType = Readonly<{
    * `community`, once that agent opened here, so the same name creates
    * again. Another account's are left alone. */
   opened?(input: Readonly<{ pubkey: string; community: string }>): void;
+  /** Whether this device's records tie `pubkey`, whose setup has finished and
+   * which is listed in `community`, to the owner's first-agent request there
+   * by that request's key, as when an older build finished a setup this build
+   * provisioned. It answers true once, retiring that evidence; a name alone
+   * never counts. Never asked for an unfinished setup. */
+  provenance?(input: Readonly<{ pubkey: string; community: string }>): boolean;
   /** Hands over the owner's attestation (NIP-OA), which the agent attaches to
    * what it signs. The provider publishes its profile with the name and
    * picture it was made with, and starts it. For a first agent that lost the

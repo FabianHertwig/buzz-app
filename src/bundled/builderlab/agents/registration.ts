@@ -1,3 +1,5 @@
+import { pendingAdoption } from "../../../features/agents/adopt-existing-agent";
+
 const PREFIX = "buzz.builderlab.registration.v1:";
 // Beekeeper guarantees registration replay for seven days. Leave a margin.
 const RETRY_WINDOW = 7 * 24 * 60 * 60 * 1000 - 5 * 60 * 1000;
@@ -114,11 +116,101 @@ function firstAgentIntents(target: string, subject: string, name: string) {
 }
 
 function validOrdinary(target: string, subject: string, name: string) {
+  if (adopting(target, subject, name)) return undefined;
   try {
     return savedIntent(ordinarySlot(target, subject, name));
   } catch {
     return undefined;
   }
+}
+
+/** Whether the ordinary slot of the name holds a first agent's request kept
+ * for the Stable build while the winner it named waits to be adopted. One
+ * whose adoption has ended is released here. */
+function adopting(target: string, subject: string, name: string) {
+  const storageKey = ordinarySlot(target, subject, name);
+  let saved: { key?: unknown; adopting?: unknown } | null;
+  try {
+    saved = JSON.parse(localStorage.getItem(storageKey) ?? "null");
+  } catch {
+    return false;
+  }
+  if (typeof saved?.adopting !== "string") return false;
+  let pending: ReturnType<typeof pendingAdoption>;
+  try {
+    pending = pendingAdoption([target, subject, name, saved.adopting]);
+  } catch {
+    // The adoption's fate is unknown, so the request stays for Stable.
+    return true;
+  }
+  if (pending?.request === saved.key) return true;
+  localStorage.removeItem(storageKey);
+  return false;
+}
+
+/** Keeps the ordinary copy of a first agent's request whose answer named
+ * another device's winner in `community`, marked as waiting on that adoption,
+ * and retires its other copies. The Stable build replays the copy's key, which
+ * the provider answers with the winner, so it never registers another agent.
+ * The copy is released once the adoption ends. A different request holding
+ * the slot is never replaced. */
+export function retainForAdoption(
+  intent: RegistrationIntent,
+  community: string,
+) {
+  try {
+    const [target, subject, name] = JSON.parse(
+      intent.storageKey.slice(PREFIX.length),
+    );
+    const slot = ordinarySlot(target, subject, name);
+    const readKey = (storageKey: string) =>
+      JSON.parse(localStorage.getItem(storageKey) ?? "null");
+    const original = readKey(intent.storageKey);
+    const held = readKey(slot);
+    const firstPrefix = `${slot.slice(0, -1)},${JSON.stringify(FIRST_AGENT)},`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const storageKey = localStorage.key(i);
+      if (
+        storageKey?.startsWith(firstPrefix) &&
+        readKey(storageKey)?.key === intent.key
+      )
+        localStorage.removeItem(storageKey);
+    }
+    if (held && held.key !== intent.key && validOrdinary(target, subject, name))
+      return;
+    const kept = held?.key === intent.key ? held : original;
+    localStorage.setItem(
+      slot,
+      JSON.stringify({
+        key: intent.key,
+        createdAt: kept?.createdAt ?? intent.createdAt,
+        ...((kept?.picture ?? intent.picture)
+          ? { picture: kept?.picture ?? intent.picture }
+          : {}),
+        adopting: community,
+      }),
+    );
+  } catch {
+    // Unkept, the Stable build may register again; this build adopts anyway.
+  }
+}
+
+/** Releases every request kept for an adoption of the account that has
+ * ended. */
+export function releaseAdoptions(target: string, subject: string) {
+  const names = new Set<string>();
+  for (let i = 0; i < localStorage.length; i++) {
+    const storageKey = localStorage.key(i);
+    if (!storageKey?.startsWith(PREFIX)) continue;
+    try {
+      const scope = JSON.parse(storageKey.slice(PREFIX.length));
+      if (scope.length === 3 && scope[0] === target && scope[1] === subject)
+        names.add(scope[2]);
+    } catch {
+      // Not a request this build reads.
+    }
+  }
+  for (const name of names) adopting(target, subject, name);
 }
 
 /** Copies a first agent's request into the ordinary slot, which the Stable
@@ -132,6 +224,12 @@ function mirror(
   name: string,
   intent: RegistrationIntent,
 ): "held" | "occupied" | "failed" {
+  if (adopting(target, subject, name))
+    return keptKey(target, subject, name)?.key !== intent.key
+      ? "occupied"
+      : markMirrored(intent.storageKey)
+        ? "held"
+        : "failed";
   const held = validOrdinary(target, subject, name);
   if (held) {
     if (held.key !== intent.key) return "occupied";
@@ -271,6 +369,19 @@ export function firstAgentRequest(
   return undefined;
 }
 
+/** The community of the first agent's request `intent` replays, by its key
+ * and the name it was saved under. */
+export function requestFirstAgent(intent: RegistrationIntent) {
+  try {
+    const [target, subject, name] = JSON.parse(
+      intent.storageKey.slice(PREFIX.length),
+    );
+    return firstAgentRequest(target, subject, name, intent.key);
+  } catch {
+    return undefined;
+  }
+}
+
 /** Persist only the intent, never the credential or owner proof. */
 export function registrationIntent(
   target: string,
@@ -286,10 +397,56 @@ export function registrationIntent(
     (first
       ? JSON.stringify([target, subject, name, FIRST_AGENT, first.community])
       : scopeKey(target, subject, name));
-  const saved = savedIntent(storageKey);
-  const intent = saved ?? create(storageKey, picture);
+  if (!first && adopting(target, subject, name))
+    throw new Error(
+      "Your agent from another device with this name is waiting to be opened. Open it in Agents, or choose a different name. No new agent was registered.",
+    );
+  const saved =
+    savedIntent(storageKey) ??
+    (first && resumeKept(target, subject, name, storageKey, first.community));
+  const intent = saved || create(storageKey, picture);
   if (first) requireMirror(target, subject, name, intent);
   return intent;
+}
+
+function keptKey(target: string, subject: string, name: string) {
+  try {
+    const kept = JSON.parse(
+      localStorage.getItem(ordinarySlot(target, subject, name)) ?? "null",
+    );
+    return typeof kept?.adopting === "string" ? kept : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** The request kept for the community's pending adoption, which a first agent
+ * created again with the name replays rather than send a new key. */
+function resumeKept(
+  target: string,
+  subject: string,
+  name: string,
+  storageKey: string,
+  community: string,
+) {
+  if (!adopting(target, subject, name)) return undefined;
+  const kept = keptKey(target, subject, name);
+  if (kept?.adopting !== community) return undefined;
+  try {
+    localStorage.setItem(
+      storageKey,
+      JSON.stringify({
+        key: kept.key,
+        createdAt: kept.createdAt,
+        ...(kept.picture ? { picture: kept.picture } : {}),
+      }),
+    );
+  } catch {
+    throw new Error(
+      "Could not save the pending creation. No new agent was registered.",
+    );
+  }
+  return savedIntent(storageKey);
 }
 
 function create(storageKey: string, picture?: string): RegistrationIntent {

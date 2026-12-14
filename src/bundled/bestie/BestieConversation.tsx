@@ -87,6 +87,7 @@ import {
 } from "./routes";
 import {
   FirstAgentWelcome,
+  rememberFirstAgent,
   useFirstAgentWelcome,
   useProviderGreets,
 } from "./FirstAgentWelcome";
@@ -122,7 +123,21 @@ export function BestieConversation({
   const bestie = agent.name;
   const welcome = useFirstAgentWelcome(scope, agent.pubkey, channel.id);
   const greets = useProviderGreets(scope, agent.pubkey);
-  const remote = useAgent(agents, agent.pubkey)?.type?.remote?.welcome;
+  const hosted = useAgent(agents, agent.pubkey);
+  const remote = hosted?.type?.remote?.welcome;
+  // A first agent whose setup an older build finished is greeted once its
+  // provider's records prove it, never by its name alone.
+  const proves = hosted?.type?.remote?.provenance;
+  const finished =
+    hosted && !hosted.agent.unfinished ? hosted.agent.relay : undefined;
+  useEffect(() => {
+    if (
+      !greets &&
+      finished &&
+      proves?.({ pubkey: agent.pubkey, community: finished })
+    )
+      rememberFirstAgent(scope, agent.pubkey);
+  }, [greets, finished, proves, scope, agent.pubkey]);
   const provider = greets ? remote : undefined;
   useOwnerWelcome({
     session,

@@ -29,6 +29,7 @@ import {
   type Credential,
 } from "../session";
 import {
+  retainForAdoption,
   clearRegistration,
   firstAgentHoldingSlot,
   pendingFirstAgent,
@@ -895,7 +896,7 @@ export function createAgentClient(
           throw new Error(
             "Could not save the existing agent to adopt. Retry the same name.",
           );
-        clearRegistration(intent);
+        retainForAdoption(intent, asFirst.community);
         throw winner;
       }
       const status = resultStatus(result.status);

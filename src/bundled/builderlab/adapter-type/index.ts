@@ -20,9 +20,12 @@ import type { RelayData } from "../../../features/relay/service";
 import type { AgentClient } from "../agents/client";
 import {
   clearRegistration,
+  releaseAdoptions,
+  retainForAdoption,
   firstAgentRequest,
   pendingOrdinary,
   registrationExpired,
+  requestFirstAgent,
   retireFirstAgent,
   legacyReadable,
   type RegistrationIntent,
@@ -249,6 +252,21 @@ export function builderlabType(
           return;
         }
         adoptionOpened([account.target, account.subject], pubkey, community);
+        releaseAdoptions(account.target, account.subject);
+      },
+      provenance: ({ pubkey, community }) => {
+        let saved: Identity | undefined;
+        try {
+          saved = identity(pubkey);
+        } catch {
+          return false;
+        }
+        if (!saved?.registration) return false;
+        const first = saved.first ?? requestFirstAgent(saved.registration);
+        if (first?.community !== community) return false;
+        clearRegistration(saved.registration);
+        remember(pubkey, saved.id, undefined, first);
+        return true;
       },
       release: ({ pubkey }) => {
         const saved = identity(pubkey);
@@ -288,7 +306,7 @@ export function builderlabType(
                 throw new Error(
                   "Could not save the existing agent to adopt. Retry setup in Agents.",
                 );
-              clearRegistration(saved.registration);
+              retainForAdoption(saved.registration, community);
               throw new AdoptExistingAgent(
                 error.pubkey,
                 saved.registration.key,
@@ -391,6 +409,7 @@ export function builderlabType(
           const saved = await resolve(pubkey, signal);
           await client.delete(saved, signal);
           if (saved.registration) clearRegistration(saved.registration);
+          releaseAdoptions(saved.target, saved.subject);
         }),
     },
   };
