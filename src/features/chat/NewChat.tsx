@@ -12,6 +12,7 @@ import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
 import { MessageComposer } from "../messages/MessageComposer";
+import { NoRecipientNotice } from "../messages/NoRecipientNotice";
 import { reserveChatMentions } from "../messages/mention-admission";
 import { composerMarkdown } from "../messages/composer-markdown";
 import { draftTokens, signMessageTokens } from "../messages/message-tokens";
@@ -257,12 +258,7 @@ function NewChatEditor({
             channelName="this chat"
             label="Start a chat"
             inviteAgents
-            untaggedNotice={
-              <div role="status" data-untagged-notice="">
-                No one's tagged, so this starts an empty chat. Tag an agent or
-                person to include them.
-              </div>
-            }
+            untaggedNotice={<NoRecipientNotice />}
             defaultMention={defaultAgent}
             submission={{
               draftKey: composerKey,
