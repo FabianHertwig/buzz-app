@@ -432,6 +432,8 @@ export type MessageComposerProps = {
   /** Only while the chat is new: `#` then offers its workspaces first. */
   workspace?: WorkspaceCompletionTarget | undefined;
   inviteAgents?: boolean | undefined;
+  /** Shown above the composer while the draft tags no one. */
+  untaggedNotice?: ReactNode;
   /** Narrows a submission's agents to those its owner accepts. */
   agentFilter?: ((pubkey: string) => boolean) | undefined;
   onSend?: (id: string) => void;
@@ -759,6 +761,7 @@ function Composer({
   requireMention = false,
   chatPresentation = false,
   inviteAgents = false,
+  untaggedNotice,
   trailingTool,
   workspace,
   ownerProvenance,
@@ -5024,6 +5027,13 @@ function Composer({
         )}
       <ComposerDockSlot dockRef={composerView ? dockRef : undefined}>
         {active && !editing.target && !submission ? outside.strip : null}
+        {active &&
+        untaggedNotice &&
+        !editing.target &&
+        !addressed.length &&
+        !value.pending?.length
+          ? untaggedNotice
+          : null}
         {active && outsidePlace !== "channel" ? (
           <OutsideReferenceNotice people={namedOnly} place={outsidePlace} />
         ) : null}

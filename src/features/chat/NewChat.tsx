@@ -240,7 +240,10 @@ function NewChatEditor({
   }
 
   return (
-    <SoloDraftView placement="center">
+    <SoloDraftView
+      placement="center"
+      header={<h2 className="sr-only">New chat</h2>}
+    >
       <div data-new-chat-start="" className={styles.start}>
         <div data-new-chat-prompt="" ref={prompt}>
           <MessageComposer
@@ -254,6 +257,12 @@ function NewChatEditor({
             channelName="this chat"
             label="Start a chat"
             inviteAgents
+            untaggedNotice={
+              <div role="status" data-untagged-notice="">
+                No one's tagged, so this starts an empty chat. Tag an agent or
+                person to include them.
+              </div>
+            }
             defaultMention={defaultAgent}
             submission={{
               draftKey: composerKey,
