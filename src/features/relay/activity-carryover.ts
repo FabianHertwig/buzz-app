@@ -240,7 +240,11 @@ function channelStored(state: ReadState, channelId: string) {
  * channels, and listed threads, that have stored state. A channel the
  * evidence cannot decide (cut off, or still unsampled or stale when the wait
  * ran out) is carried scope by scope when its relay rows show a newer message
- * than NIP-RS read (`timelineVerdict`, `threadVerdicts`), since reading it as read would be final. */
+ * than NIP-RS read (`timelineVerdict`, `threadVerdicts`), since reading it as
+ * read would be final. A scope whose row still shows no preview when the
+ * wait runs out is carried too: NIP-RS stores a position for it, nothing
+ * shows it read, and a carry that turns out stale costs one Mark as read,
+ * where leaving it out loses the unread for good. */
 export function carryIntents(
   source: CarryoverSource,
   store: ActivityStore,
@@ -255,11 +259,11 @@ export function carryIntents(
     const timeline = decided
       ? channelStored(state, channelId) &&
         rowUnread(channel.snapshot, channel.dm, muted.has(channelId))
-      : timelineVerdict(source, state, channel, muted);
+      : timelineVerdict(source, state, channel, muted) !== false;
     const rowThreads = decided
       ? []
       : threadVerdicts(source, state, channel)
-          .filter(({ unread }) => unread)
+          .filter(({ unread }) => unread !== false)
           .map(({ row }) => row.id);
     return [
       ...(timeline ? [carryUnread({ channelId })] : []),
@@ -417,7 +421,10 @@ export function createCarryover(
     if (moved === true || closed) return;
     waiting = setTimeout(() => {
       waiting = undefined;
-      void carryover.run();
+      // Evidence the wait is for may be a relay row with no preview yet: only
+      // a read of the relay list can bring one, and nothing else asks for it.
+      const read = moved === "evidence" ? store.sync() : Promise.resolve();
+      void read.then(() => carryover.run());
     }, backoff(moved));
   }
   const carryover = {

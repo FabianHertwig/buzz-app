@@ -690,6 +690,66 @@ test("a cut-off scope the relay shows no preview for holds the carryover", async
   );
 });
 
+test("the evidence wait reads the relay list again, so a preview listed later decides the carry", async () => {
+  vi.useFakeTimers();
+  const { relay, store } = await loadedStore([
+    { ...conversationRow(CHANNEL, { unread: false }), preview: null },
+  ]);
+  // The second read lists the rebuilt row: its newest message is unread.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: null,
+    marker: "2.0",
+  });
+  relay.write(applied(1));
+  const carryover = createCarryover(
+    source(cutOffChannel(), stored, new Set()),
+    store,
+    () => 1,
+  );
+  await carryover.run();
+  expect(relay.writes()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
+  ]);
+  expect(store.snapshot().carried).toBe(true);
+  carryover.dispose();
+});
+
+test("a scope still showing no preview when the evidence wait runs out is carried, not dropped", async () => {
+  vi.useFakeTimers();
+  const { relay, store } = await loadedStore([
+    { ...conversationRow(CHANNEL, { unread: false }), preview: null },
+    { ...threadRow(ROOT, CHANNEL, { unread: false }), preview: null },
+  ]);
+  for (let read = 0; read < 20; read++)
+    relay.read({ rows: [], totals: null, marker: "1.0" });
+  relay.write(applied(2));
+  const carryover = createCarryover(
+    source(cutOffChannel(), stored, new Set()),
+    store,
+    () => 1,
+  );
+  await carryover.run();
+  await vi.advanceTimersByTimeAsync(9 * 60_000);
+  expect(relay.writes()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "carry_unread", target: { channel_id: CHANNEL } },
+        {
+          type: "carry_unread",
+          target: { channel_id: CHANNEL, root_id: ROOT },
+        },
+      ],
+    },
+  ]);
+  expect(store.snapshot().carried).toBe(true);
+  carryover.dispose();
+});
+
 test("a cut-off channel with no preview is decided without one when muted or marked unread", async () => {
   const { store } = await loadedStore([
     { ...conversationRow(DM, { kind: "dm", unread: false }), preview: null },
