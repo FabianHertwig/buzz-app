@@ -54,7 +54,7 @@ export type OutgoingEvent = Readonly<{
    * device, being asked to wait, or going unanswered. */
   refused?: true | undefined;
 }>;
-export type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
+type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
   /** NIP-AP: created_at of the newest observed head this event replaces. On
    * an edit (40003): the newest observed edit of its target it must follow. */
   supersedes?: number;

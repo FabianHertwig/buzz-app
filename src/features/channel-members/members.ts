@@ -5,7 +5,6 @@ import type { ChannelSummary } from "../relay/contracts";
 import type {
   LocalEvents,
   Outbox,
-  OutboxInput,
   OutboxRecovery,
   OutgoingEvent,
   RecoveryJournal,
@@ -222,7 +221,7 @@ function withMemberMigration<T>(
 
 function sendNewAddition(
   outbox: Outbox,
-  input: OutboxInput,
+  input: Parameters<Outbox["send"]>[0],
   recovery: OutboxRecovery,
   check: () => void,
 ) {
