@@ -189,7 +189,9 @@ import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import {
   draftTokens,
   messageTokenTags,
+  readMessageTokens,
   signMessageTokens,
+  withKeptTokens,
 } from "./message-tokens";
 import { chipLabel } from "./composer-token";
 import { teamMentionTags } from "../relay/team-mentions";
@@ -253,7 +255,7 @@ import type {
   ComposerResource,
 } from "../conversation/contracts";
 import { pluginChip } from "./ComposerPluginChip";
-import { composerToken } from "./composer-token";
+import { composerToken, type ComposerToken } from "./composer-token";
 import { ComposerCompletions } from "../conversation/ComposerCompletions";
 import {
   chosenWorkspace,
@@ -1934,6 +1936,9 @@ function Composer({
     parentId?: string;
     mediaTargetUrl?: string;
     chips?: true;
+    /** The chips it was signed with, which its edit restores as text, and
+     * that text: a chip stays signed while the edit keeps its text. */
+    tokens?: { list: readonly ComposerToken[]; text: string };
   }>();
   const replacingRef = useRef(replacing);
   replacingRef.current = replacing;
@@ -2897,6 +2902,12 @@ function Composer({
           ? text.slice(0, -links.length - 2)
           : undefined;
     const next = editDraft(caption ?? text);
+    let signed: readonly ComposerToken[] = [];
+    try {
+      signed = readMessageTokens(item.message.tags);
+    } catch {
+      // Invalid chips were never shown; the edit signs none of them.
+    }
     const at = item.sendAt ?? Math.floor(Date.now() / 1000);
     const kept = (name: string, marker?: string) =>
       item.message?.tags.find(
@@ -2910,6 +2921,7 @@ function Composer({
       ...(parentId ? { parentId } : {}),
       ...(media ? { mediaTargetUrl: media } : {}),
       ...(caption === undefined ? {} : { chips: true as const }),
+      ...(signed.length ? { tokens: { list: signed, text: next.text } } : {}),
     };
     scheduledFiles.store.clear();
     if (caption !== undefined)
@@ -4593,7 +4605,11 @@ function Composer({
     let releaseAdded = () => {};
     let handedOff = false;
     try {
-      const tokens = draftTokens(captured);
+      const tokens = withKeptTokens(
+        draftTokens(captured),
+        replaced?.tokens,
+        composerMarkdown(captured),
+      );
       messageTokenTags(tokens, composerMarkdown(captured));
       if (command && onCommand) {
         const handled = onCommand(command, attempt.signal);
