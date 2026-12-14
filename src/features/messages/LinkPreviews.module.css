@@ -38,6 +38,8 @@
    sized to its content collapse the row to the bubble. */
 [data-sent] > .slot:not([hidden], :not([hidden]) ~ *, :has(~ :not([hidden]))) {
   flex-shrink: 1;
+  /* Shrinks to a narrow pane; overflow: clip keeps the automatic minimum. */
+  min-width: 0;
   max-width: 40rem;
   /* Only SmallCard grows to its text. A card that draws itself, such as a
      voice note sizing its waveform to the slot, would measure its own width.

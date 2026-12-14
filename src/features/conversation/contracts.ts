@@ -277,9 +277,11 @@ export type LinkPreviewRenderer = Readonly<{
   /** Opts the cards into the message's preview rail, like strict mode: the
    * host gives every card the same fixed slot, clips whatever draws past it
    * and passes `size`. The card fills the slot (`width: 100%; height: 100%`),
-   * is its final size on the first frame, keeps one line of title and one of
-   * caption, and leaves the top-right 28px square to the remove control when
-   * `dismiss` is present. `ui.SmallCard` follows all of this. Without `rail`,
+   * has its final height, lines and tile on the first frame, keeps one line
+   * of title and one of caption, and leaves the top-right 28px square to the
+   * remove control when `dismiss` is present. `ui.SmallCard` follows all of
+   * this. The host may still widen a lone card in a sent message as its text
+   * loads. Without `rail`,
    * the card keeps the size it draws itself. Hosts that predate it ignore it. */
   rail?: true | undefined;
   /** The sizes this renderer can draw `url`'s card at. The host calls it

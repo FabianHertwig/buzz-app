@@ -118,8 +118,10 @@ empty, or is hidden, doesn't count as beside.
   tile out when there's no picture or mark worth showing, and the text takes
   its width. The pill takes `Badge`'s tones; use `danger` only for a failure
   the viewer should notice. Long text ends in an ellipsis; nothing wraps.
-- A card fills its slot and is its final size on the first frame: the loading
-  state has the same lines and the same tile as the loaded one.
+- A card fills its slot and has its final height on the first frame: the
+  loading state has the same lines and the same tile as the loaded one. Only
+  the host changes its width, widening a lone `SmallCard` in a sent message
+  as its text loads.
 - The top-right 28px corner holds the remove control when the card can be
   dismissed.
 - Forms, comments, confirm steps and **Show more** go in the card's panel.

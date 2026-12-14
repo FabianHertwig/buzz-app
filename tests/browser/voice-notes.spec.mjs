@@ -523,28 +523,26 @@ test("rejects a full attachment draft before opening the microphone", async ({
   expect(uploaded.every((item) => !item.voice)).toBe(true);
 });
 
-test("a lone sent voice note keeps its waveform at a smaller interface size", async ({
+test("a lone sent voice note's seek bar comes back after an interface size change", async ({
   page,
 }) => {
-  const card = page.locator("[data-sent] > [data-rail-slot]").filter({
-    has: page.getByRole("group", { name: "Voice note", exact: true }),
-  });
-  await expect(card).toHaveCount(1);
-  const bars = () =>
-    card.evaluate((slot) => slot.querySelectorAll("[class*=bar]").length);
-  const before = await bars();
-  // The player picks its bar count from its width; a slot sized to its bars
-  // would feed back and drop a bar per frame.
-  const zoomAndSettle = (zoom) =>
+  const seek = page
+    .locator("[data-sent] > [data-rail-slot]")
+    .getByRole("slider", { name: "Seek voice note" });
+  await expect(seek).toHaveCount(1);
+  const width = async () => (await seek.boundingBox()).width;
+  const before = await width();
+  // The player draws as many bars as its width fits, so a slot sized to those
+  // bars would shrink the seek bar on every resize and never grow back.
+  const setInterfaceSize = (scale) =>
     page.evaluate(async (value) => {
-      document.documentElement.style.zoom = value;
+      document.documentElement.style.setProperty("--buzz-text-scale", value);
       for (let frame = 0; frame < 10; frame++)
         await new Promise(requestAnimationFrame);
-    }, zoom);
-  await zoomAndSettle("0.8");
-  expect(await bars()).toBe(before);
-  await zoomAndSettle("");
-  expect(await bars()).toBe(before);
+    }, scale);
+  await setInterfaceSize("0.8");
+  await setInterfaceSize("1");
+  expect(await width()).toBe(before);
 });
 
 test("a draft's link card leads its attachments, each in the small slot", async ({

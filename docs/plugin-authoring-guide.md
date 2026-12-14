@@ -762,8 +762,9 @@ width, and drafts in the composer keep it too. Hosts that predate it ignore
 
 1. **Fill the slot.** Use `width: 100%` and `height: 100%`; don't set your
    own width or maximum width.
-2. **Be the final size on the first frame.** The loading state has the same
-   size and lines as the loaded card; reserve the image's box.
+2. **Be the final height on the first frame.** The loading state has the
+   same height, lines and tile as the loaded card; reserve the image's box.
+   The host may still widen a lone sent card as its text loads.
 3. **Use the small template:** an optional 40px leading tile, a one-line
    title, one caption line, at most one status pill and at most one trailing
    action.
