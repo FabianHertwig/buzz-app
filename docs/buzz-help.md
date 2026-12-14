@@ -207,7 +207,11 @@ if that desktop app is up and running.
   never joins by itself; you join after signing in. **Use a different account**
   and **Back** after a sign-in that didn't work keep the invite. If a sign-in
   saved a key here before setup stopped, **Continue without signing in** opens
-  Buzz and the invite's join dialog.
+  Buzz and the invite's join dialog. If you quit before your identity is made,
+  Buzz names the community again when it next opens, for a day from when the
+  link first came in; reopening Buzz doesn't extend that. It keeps only
+  the community's address, not the invite code, so a community that needs one
+  asks for it when you join.
 - **While the browser is open.** Buzz shows **Continue in your browser** and
   carries on by itself when you finish there; **Let’s find your account** waits
   on its own page instead. **Open browser** opens the page again, and the back
@@ -433,6 +437,12 @@ if that desktop app is up and running.
   **Activity** (its past sessions) and plugin tabs such as **Attention**.
   Local Claude and Codex transcripts can open on recent activity. Choose
   **Load earlier activity** to see more history.
+- **Harness** in an agent's settings moves a local agent to another harness
+  when you save. Saving stops whatever it is working on, in every community,
+  and Buzz asks whether to resume the requests it stopped: **Resume** gives each
+  one to the new harness again in its conversation.
+  If settings change elsewhere while you’re reviewing a switch, choose
+  **Reload settings**, then pick the harness again to review the updated preview.
 - **Settings → Agent details → Environment variables** sets variables one local
   Claude Code, Codex, Goose or Pi agent starts with, such as API keys. They're
   kept in the OS credential store on this computer, never synced, and values

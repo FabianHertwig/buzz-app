@@ -630,11 +630,7 @@ impl FederatedIdentity {
             record: Some(root.join(format!("{account}.customers"))),
         });
         let signed_out = Some(root.join(format!("{account}.signed-out")));
-        let store = Arc::new(store::SecureStore {
-            account: account.clone(),
-            root,
-            bundled: store::BUNDLED,
-        });
+        let store = Arc::new(store::SecureStore::open(account.clone())?);
         Ok(Self::build(
             config,
             fingerprint,
@@ -2347,6 +2343,13 @@ impl FederatedIdentity {
     /// session only in this header and answers with a redirect, not followed.
     async fn revoke(&self, session: &Session) {
         let Some(config) = &self.0.config else { return };
+        // A session `just desktop me` borrowed stays Buzz.app's to end, on
+        // every path here: sign-out, a replaced record, a retired key.
+        let held = session.record.revision.clone();
+        let borrowed = self.storage(move |store| Ok(store.release_holds(&held)));
+        if matches!(borrowed.await, Ok(true)) {
+            return;
+        }
         let Ok(client) = protocol::client() else {
             return;
         };

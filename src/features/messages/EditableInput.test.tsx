@@ -5523,6 +5523,49 @@ it("leaves duplicate mentions and their positions unchanged for the same recipie
   expect(h.draft().recipients).toHaveLength(3);
 });
 
+it("removes every mention of a recipient from the draft as one undo step", () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const second = { pubkey: "b".repeat(64), name: "Mary Jane" };
+  const text = "ask @Honey about @Mary Jane and @Honey";
+  const h = mount({
+    text,
+    recipients: [
+      { ...first, start: 4, end: 10 },
+      { ...second, start: 17, end: 27 },
+      { ...first, start: 32, end: 38 },
+    ],
+  });
+  act(() => h.input.removeRecipient(first.pubkey));
+  expect(h.input).toHaveValue("ask about @Mary Jane and ");
+  expect(h.draft().recipients).toMatchObject([{ pubkey: second.pubkey }]);
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue(text);
+  expect(h.draft().recipients).toHaveLength(3);
+});
+
+it("keeps typing right after a removed mention out of the removal's undo step", async () => {
+  const first = { pubkey: "a".repeat(64), name: "Honey" };
+  const h = mount({
+    text: "@Honey ",
+    recipients: [{ ...first, start: 0, end: 6 }],
+  });
+  // History joins edits less than 500ms apart; hold the clock still.
+  const now = vi.spyOn(Date, "now").mockReturnValue(Date.now());
+  try {
+    act(() => h.input.removeRecipient(first.pubkey));
+    expect(h.input).toHaveValue("");
+    act(() => h.input.focus());
+    await h.user.keyboard("hi");
+    expect(h.input).toHaveValue("hi");
+  } finally {
+    now.mockRestore();
+  }
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("");
+  act(() => h.input.undo(false));
+  expect(h.input).toHaveValue("@Honey ");
+});
+
 it("keeps retained recipients in place while adding and removing others", () => {
   const first = { pubkey: "a".repeat(64), name: "Honey" };
   const second = { pubkey: "b".repeat(64), name: "Mary Jane" };

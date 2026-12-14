@@ -4825,6 +4825,8 @@ function Composer({
     },
     removeRecipient: (pubkey: string) => {
       input.current?.removeRecipient(pubkey);
+      // The removed avatar took focus with it; typing resumes in the draft.
+      input.current?.focus();
     },
     attach: (files: File[]) => {
       const ids = attachFiles(files);

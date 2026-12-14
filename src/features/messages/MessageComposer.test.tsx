@@ -8694,12 +8694,12 @@ it("restores live profile avatars with one removal control per exact recipient",
     }),
   );
   expect(within(region).getAllByRole("button")).toHaveLength(1);
-  expect(h.input()).toHaveValue("@Honey @Honey @Honey ");
+  expect(h.input()).toHaveValue("@Honey ");
   expect(h.input().querySelectorAll(".inline-chip")).toHaveLength(1);
   h.submit();
   expect(h.messages.send).toHaveBeenCalledWith(
     "channel",
-    "@Honey @Honey @Honey ",
+    "@Honey ",
     [first.pubkey],
     [],
   );
@@ -10208,7 +10208,6 @@ it("ends the remembered chain at the root when the viewer's latest message tagge
   h.setRows([own("1", [first.pubkey]), own("2", []), own("3", [first.pubkey])]);
   expect(h.input()).toHaveValue("@Honey ");
   act(() => h.input().removeRecipient(first.pubkey));
-  h.fill("");
   expect(h.input()).toHaveValue("");
   h.present(false);
   h.present(true);
@@ -10377,7 +10376,6 @@ it("keeps a plugin's default out of a draft holding only an attachment", async (
   await act(() => h.owner.session.profiles.ensure([key.pubkey]));
   await waitFor(() => expect(h.input()).toHaveValue("@Honey "));
   act(() => h.input().removeRecipient(key.pubkey));
-  h.fill("");
   attachByPaste(h.input(), attachmentFile());
   await waitFor(() =>
     expect(within(h.form()).getByText("notes.txt")).toBeVisible(),
@@ -10819,25 +10817,6 @@ it("seeds an untouched thread composer from the viewer's latest message without 
   });
 });
 
-it("removing the seeded mention saves an untagged draft so reopening the thread does not reseed", () => {
-  const threadSeed = editableMessage({ mentions: [first.pubkey] });
-  const h = mount({ threadRootId: "root", threadSeed });
-  h.setProfiles(honeyAgent);
-  expect(h.input()).toHaveValue("@Honey ");
-  // Removing the chip leaves its plain text; the saved draft is what sticks.
-  removeHoney();
-  expect(h.input()).toHaveValue("@Honey ");
-  expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
-  h.retarget({ threadRootId: "other", threadSeed: undefined });
-  expect(readView("scope", "draft:channel:thread:root", "")).toMatchObject({
-    text: "@Honey ",
-    recipients: [],
-  });
-  h.retarget({ threadRootId: "root", threadSeed });
-  expect(h.input()).toHaveValue("@Honey ");
-  expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
-});
-
 it("keeps a saved thread draft over the viewer's latest mentions", () => {
   writeView("scope", "draft:channel:thread:root", "Already typed");
   const h = mount({
@@ -10922,10 +10901,12 @@ it("seeds once the agent inventory classifies the agent, and never after the com
   await waitFor(() => expect(h.input()).toHaveValue("@Honey "));
   expect(viewRevision("scope", "draft:channel:thread:root")).toBeNull();
   removeHoney();
+  // Focus returns to the draft, so typing and undo reach it.
+  expect(h.input()).toHaveFocus();
   expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
   h.setLibrary([], "idle");
   h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
-  expect(h.input()).toHaveValue("@Honey ");
+  expect(h.input()).toHaveValue("");
   expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
 });
 
@@ -20032,7 +20013,6 @@ it.each([
   await choicesLoaded();
   if (sticky) {
     act(() => h.input().removeRecipient(first.pubkey));
-    h.fill("question");
     expect(h.input()).toHaveValue("question");
   } else {
     h.submit();

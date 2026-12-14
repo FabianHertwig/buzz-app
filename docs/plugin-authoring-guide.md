@@ -541,7 +541,7 @@ there.
 
 Return JSON params for your own page, or `undefined` to decline. Buzz keeps the
 link's scope and checks the params with `route.validate`. Active pages get offers
-in contribution-key order, with a shared budget of up to one second. Honor the
+in contribution-key order, with a shared budget of up to 250 ms. Honor the
 `AbortSignal` when the visit, reader, session, or page registration changes,
 when the person acts again, or when the budget ends. If that act chooses
 nothing else, Activity opens its row at once. Your page still checks access to

@@ -9,7 +9,11 @@ import type {
 } from "../relay/artifact-sync";
 import { PublishRejected } from "../relay/outbox";
 import { keypair, signed } from "../relay/testing";
-import { AgentConfigStore, syncedSettings } from "./agent-config";
+import {
+  AgentConfigStore,
+  CONFIG_STORAGE_KEY,
+  syncedSettings,
+} from "./agent-config";
 import {
   artifactD,
   artifactTemplate,
@@ -320,6 +324,74 @@ describe("migration races and restarts", () => {
       "synced",
     );
   });
+
+  it.each(["pi-first", "switched", "missing mapping"])(
+    "reopens local-only settings with the right writer (%s)",
+    async (history) => {
+      const local = { ...agent, type: "example/pi" };
+      const destination = {
+        ...agent,
+        type: "example/codex",
+        schema: { effort: ["low", "max"] },
+        config: { ...agent.config, effort: "low" },
+      };
+      const first = setup();
+      await first.configs.attach([
+        history === "pi-first" ? local : destination,
+      ]);
+      const d = await artifactD("buzz.agent.settings", channel);
+      if (history !== "pi-first") {
+        const previous = first.heads.get(d);
+        if (!previous) throw new Error("Missing initial settings head");
+        await first.configs.save(local, local.config, {
+          settings: previous.id,
+        });
+      }
+      const opened = first.heads.get(d);
+      first.configs.dispose();
+
+      if (history === "missing mapping") {
+        const stored = JSON.parse(
+          first.storage.get(CONFIG_STORAGE_KEY) ?? "{}",
+        );
+        stored.channels = Object.fromEntries(
+          Object.entries(stored.channels ?? {}).filter(
+            ([name]) => !name.endsWith(":buzz.agent.settings"),
+          ),
+        );
+        await first.storage.set(CONFIG_STORAGE_KEY, JSON.stringify(stored));
+      }
+      const again = setup({
+        heads: first.heads,
+        storage: first.storage,
+        realSync: true,
+      });
+      await again.configs.attach([local]);
+      expect(again.heads.get(d)?.id).toBe(opened?.id);
+      if (!opened) {
+        expect(again.configs.binding(agent.pubkey)?.settings).toBeUndefined();
+        await again.configs.attach([destination]);
+        expect(JSON.parse(again.heads.get(d)?.content ?? "{}")).toMatchObject({
+          agentType: destination.type,
+        });
+      } else {
+        const bound = again.configs.binding(agent.pubkey)?.settings?.subject;
+        expect(bound?.channel).toBe(channel);
+        const saved = await again.configs.save(
+          destination,
+          destination.config,
+          {
+            settings: opened.id,
+          },
+        );
+        expect(saved.settings?.status).toBe("saved");
+        expect(JSON.parse(again.heads.get(d)?.content ?? "{}")).toMatchObject({
+          agentType: destination.type,
+          settings: { effort: "low" },
+        });
+      }
+    },
+  );
 
   it("a restart before the create was confirmed migrates again from the local row", async () => {
     const first = setup({ refuse: "error: timed out" });
