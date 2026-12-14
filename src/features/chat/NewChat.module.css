@@ -10,7 +10,7 @@
 .start::before {
   content: "";
   /* Local value: no token expresses "just above the middle". */
-  flex: 0 1 38%;
+  flex: 0 1 45%;
 }
 
 /* Notes under the composer share its edges. */
