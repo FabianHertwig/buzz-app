@@ -478,7 +478,10 @@ test("mark unread from a reply flags its thread from that message", async () => 
 test("dwell reads only messages that tag you; bottom dwell marks through", async () => {
   const plain = message(peer, CHANNEL, "hello", 5);
   const mention = message(peer, CHANNEL, "hi", 6, [["p", me.pubkey]]);
-  const h = await setup([plain, mention]);
+  const h = await setup(
+    [plain, mention],
+    [conversationRow(CHANNEL, { unread: true, preview: mention.id })],
+  );
   await h.loaded();
   const reading = h.unread.reading(CHANNEL);
   await reading.observe([plain.id, mention.id]);
@@ -498,6 +501,38 @@ test("dwell reads only messages that tag you; bottom dwell marks through", async
         messageId: mention.id,
       },
     ],
+  ]);
+});
+
+test("dwelling again at the bottom of a conversation the relay lists read sends no mark, until it is marked unread", async () => {
+  const older = message(peer, CHANNEL, "earlier", 6);
+  const latest = message(peer, CHANNEL, "latest", 7);
+  const h = await setup(
+    [older, latest],
+    [
+      conversationRow(CHANNEL, {
+        unread: false,
+        preview: latest.id,
+        createdAt: 7,
+      }),
+    ],
+  );
+  await h.loaded();
+  const reading = h.unread.reading(CHANNEL);
+  // Clicks and keys at the read bottom reschedule the dwell each time.
+  await reading.catchUp(latest.id);
+  await reading.catchUp(latest.id);
+  await reading.catchUp(older.id);
+  expect(h.sent).toEqual([]);
+  // Marked unread (still pending), the next dwell reads it again.
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL });
+  await reading.catchUp(latest.id);
+  expect(h.sent.at(-1)).toEqual([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: latest.id,
+    },
   ]);
 });
 

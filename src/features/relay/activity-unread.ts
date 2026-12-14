@@ -367,6 +367,19 @@ class ActivityIntents {
       .flatMap((row) => this.throughRow(rowTarget(row)));
   }
 
+  /** Whether the relay already lists this target read through the message:
+   * the row is read and shows that message or a later one, so a mark would
+   * change nothing. A pending Mark as unread shows as an unread row, and a
+   * muted or unlisted row is never taken as read, so those still get theirs. */
+  covered(target: ReadTarget, messageId: string) {
+    const row = this.rows.row(target);
+    const preview = row?.preview;
+    if (!readOnRelay(row) || !preview) return false;
+    if (preview.id === messageId) return true;
+    const at = this.event(messageId)?.created_at;
+    return at !== undefined && preview.createdAt > at;
+  }
+
   /** A message's scope: its thread when it is a reply. */
   scope(id: string): ActivityTarget | undefined {
     const found = this.event(id);
@@ -507,8 +520,12 @@ function relayReading(
         const read = (await handle.catchUp(messageId, replyRoot)) ?? true;
         if (!read) return false;
         const root = replyRoot ?? rootId;
-        const target = root ? { channelId, rootId: root } : { channelId };
-        send([{ type: "mark_through", target, messageId }]);
+        const target: ReadTarget = root
+          ? { kind: "thread", channelId, rootId: root }
+          : { kind: "channel", channelId };
+        // Dwelling again at an already-read bottom sends nothing.
+        if (!intents.covered(target, messageId))
+          send(intents.through(target, messageId));
         return true;
       },
     });
