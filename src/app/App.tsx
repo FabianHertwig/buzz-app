@@ -1460,9 +1460,17 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           finalFocus={() => {
             // Only a return to the visit Settings covered restores the prior
             // focus; a destination opened from Settings starts at main.
-            const returning =
-              services.navigation.snapshot().entry.id ===
-              settingsReturnEntry.current;
+            const { entry, attempt } = services.navigation.snapshot();
+            const returning = entry.id === settingsReturnEntry.current;
+            // Returning focus to main would focus its first tabbable control,
+            // masking an inline reply alert's pending composer handoff.
+            if (
+              !returning &&
+              attempt.focus === "composer" &&
+              entry.target.kind === "conversation" &&
+              entry.target.inline
+            )
+              return false;
             const previous = parkedKey
               ? settingsOpeningFocus.current
               : settingsFocus.current;

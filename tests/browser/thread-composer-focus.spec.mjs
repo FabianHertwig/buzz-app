@@ -1,13 +1,209 @@
 import { test, expect } from "./fixture.mjs";
-import { activate, clickRow, open, virtuaIdle } from "./timeline.mjs";
+import { hoverMessage } from "./message-actions.mjs";
+import { activate, clickRow, frames, open, virtuaIdle } from "./timeline.mjs";
 
 test.use({
   productionBroker: true,
   readState: true,
   threadUnread: true,
   pluginFixtures: true,
+  companionFixture: true,
+  enabledPlugins: ["fixture.side-panel"],
+  video: "on",
   historyCounts: { alpha: 20, beta: 1 },
 });
+
+// Native focus, the sheet's inert handoff, and Enter's recipient need a browser.
+for (const colorScheme of ["light", "dark"]) {
+  test.describe(`inline reveal (${colorScheme})`, () => {
+    test.use({ threadPlacement: "inline", colorScheme });
+
+    for (const choice of [
+      "untouched",
+      "keyboard",
+      "pointer",
+      "focus only",
+      "keyboard across openings",
+    ]) {
+      test(`preserves ${choice} focus through a held reveal`, async ({
+        page,
+        app,
+      }, testInfo) => {
+        await open(page, app);
+        if (choice === "pointer")
+          await page
+            .getByRole("button", {
+              name: "Toggle side panel fixture",
+              exact: true,
+            })
+            .click();
+        const root = app.histories
+          .get("primary/alpha")
+          .find((row) => row.content === "Thread root 0");
+        let release;
+        let started;
+        const held = new Promise((resolve) => {
+          release = resolve;
+        });
+        const pending = new Promise((resolve) => {
+          started = resolve;
+        });
+        await page.route("**/api/relay/primary/query", async (route) => {
+          if (
+            route
+              .request()
+              .postDataJSON()
+              .some(
+                (filter) =>
+                  filter.thread_window && filter["#e"]?.includes(root.id),
+              )
+          ) {
+            started();
+            await held;
+          }
+          await route.continue().catch(() => {});
+        });
+        try {
+          await clickRow(
+            page,
+            page
+              .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
+              .getByRole("button", { name: /^View thread:/ }),
+          );
+          await pending;
+          const sheet = page.getByRole("dialog", {
+            name: "Thread",
+            exact: true,
+          });
+          await expect(sheet).toBeVisible();
+          await expect(sheet).not.toHaveAttribute("data-revealed");
+          const reply = sheet.locator(
+            '[role="textbox"][aria-label="Reply to thread"]',
+          );
+          let target = reply;
+          if (choice === "keyboard" || choice === "keyboard across openings") {
+            await sheet
+              .getByRole("button", { name: "Move to side panel", exact: true })
+              .focus();
+            await page.keyboard.press("Tab");
+            target = sheet.getByRole("button", { name: "Close", exact: true });
+            if (choice === "keyboard across openings") {
+              await expect(target).toBeFocused();
+              // With no control left focused, only the sheet remembers the key.
+              await target.blur();
+              target = page.locator("body");
+              const changed = await page.evaluate(() => {
+                const nav = window.fixtureNavigation;
+                const { attempt, entry } = nav.snapshot();
+                void nav.open(entry.target);
+                return nav.snapshot().attempt.id !== attempt.id;
+              });
+              expect(changed).toBe(true);
+              await frames(page);
+              await expect(sheet).not.toHaveAttribute("data-revealed");
+            }
+          } else if (choice === "pointer") {
+            target = page.getByRole("textbox", {
+              name: "Link to open from the panel",
+              exact: true,
+            });
+            await target.click();
+            await target.fill("buzz://channel/beta");
+          } else if (choice === "focus only") {
+            target = page.getByRole("button", {
+              name: "Your profile",
+              exact: true,
+            });
+            await target.focus();
+          }
+          if (choice !== "untouched") await expect(target).toBeFocused();
+          await target.evaluate((element) => {
+            document.addEventListener(
+              "keydown",
+              (event) => {
+                if (event.key !== "Enter") return;
+                document.documentElement.dataset.enterRecipient =
+                  event.target === element ? "chosen" : "other";
+                document.documentElement.dataset.enterTarget = JSON.stringify({
+                  tag: event.target.tagName,
+                  role: event.target.getAttribute("role"),
+                  label: event.target.getAttribute("aria-label"),
+                });
+              },
+              { once: true, capture: true },
+            );
+          });
+          release();
+          await expect(sheet).toHaveAttribute("data-revealed", "");
+          // The handoff is queued by reveal; drain its commit and passive effects.
+          await frames(page);
+          await page.screenshot({ path: testInfo.outputPath("revealed.png") });
+          await page.keyboard.press("Enter");
+          await testInfo.attach("enter-dispatch.json", {
+            body: await page.locator("html").getAttribute("data-enter-target"),
+            contentType: "application/json",
+          });
+          await expect(page.locator("html")).toHaveAttribute(
+            "data-enter-recipient",
+            "chosen",
+          );
+          if (choice === "untouched") {
+            await page.keyboard.type("Saved inline draft");
+            await page.keyboard.press("Escape");
+            await expect(sheet).toHaveCount(0);
+            await page.setViewportSize({ width: 900, height: 950 });
+            await page.evaluate(() => {
+              document.documentElement.style.fontSize = "125%";
+            });
+            await clickRow(
+              page,
+              page
+                .locator(
+                  `[data-channel-timeline] [data-message-id="${root.id}"]`,
+                )
+                .getByRole("button", { name: /^View thread:/ }),
+            );
+            await expect(reply).toBeFocused();
+            await expect(reply).toHaveText("Saved inline draft");
+            // Explicit reply actions still own focus after an opening's default expires.
+            const row = sheet.locator(`[data-message-id="${root.id}"]`);
+            await hoverMessage(row);
+            await row
+              .getByRole("button", { name: "Reply", exact: true })
+              .click();
+            await expect(reply).toBeFocused();
+            await expect(reply).toHaveText("Saved inline draft");
+            await page.keyboard.press("Escape");
+            await expect(sheet).toHaveCount(0);
+            await page.locator('button[data-channel-id="beta"]').click();
+            await expect(
+              page.getByRole("textbox", { name: "Message #Beta", exact: true }),
+            ).toBeFocused();
+            // The channel's own automatic composer handoff is not user input.
+            await page.evaluate(
+              (id) =>
+                window.fixtureNavigation.open(
+                  {
+                    version: 1,
+                    kind: "conversation",
+                    scope: history.state.buzzNavigationV1.entry.target.scope,
+                    channelId: "alpha",
+                    inline: id,
+                  },
+                  { focus: "composer" },
+                ),
+              root.id,
+            );
+            await expect(reply).toBeFocused();
+            await expect(reply).toHaveText("Saved inline draft");
+          }
+        } finally {
+          release();
+        }
+      });
+    }
+  });
+}
 
 // Browser-only: prove opener → retained portal → native editor focus, including
 // pointer tab selection and the main pane's inert transition.
