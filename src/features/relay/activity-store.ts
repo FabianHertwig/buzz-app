@@ -588,7 +588,10 @@ export class ActivityStore {
     // after the gate, in their original order.
     const intents = loadIntents(storage);
     if (intents.length) {
-      this.pending.add(intents, this.list, () => undefined);
+      // Not the saved list's previews: a read may have saved a newer message
+      // as one after the mark, and it must not stand in for what was marked.
+      // A restored `mark_through` covers only its own message until answered.
+      this.pending.add(intents, new ActivityList(), () => undefined);
       this.savedIntents = JSON.stringify(intents.map(intentWire));
       this.restored = true;
     }

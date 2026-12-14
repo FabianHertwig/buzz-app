@@ -1167,6 +1167,41 @@ test("a mark the relay never answered survives a restart and is sent again", asy
   await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
 });
 
+test("a restored mark does not cover a message a read saved as the preview after it", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { preview: hex("a"), createdAt: 100 }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const writes = holdWrites(relay);
+  void store.send([mark], () => 100);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // B arrives and a read saves it as the row's preview while A's write is
+  // still out.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { preview: hex("b"), createdAt: 200 })],
+    totals: totals({ channel: 1 }),
+    marker: "101.0",
+  });
+  // The read waits for the held write before it settles; its save does not.
+  void store.sync();
+  await vi.waitFor(() =>
+    expect(storage.value).toMatchObject({ marker: "101.0" }),
+  );
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+  const saved = JSON.parse(JSON.stringify(storage.value));
+  expect(saved.intents).toHaveLength(1);
+  // A restart before the write is answered still shows B unread.
+  const restarted = createActivityStore({
+    host: scriptedRelay().host,
+    storage: memoryStorage(saved),
+  });
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  writes.release();
+});
+
 test("a mark held before any list has loaded is saved and sent after the carryover on restart", async () => {
   const relay = scriptedRelay();
   const storage = memoryStorage();
