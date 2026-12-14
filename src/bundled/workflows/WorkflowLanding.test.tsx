@@ -1449,7 +1449,9 @@ it("warns that disabling cancels nothing only while the run history on screen li
     show("ready", "running");
     fireEvent.click(detail.getByRole("button", { name: "Load older runs" }));
     await waitFor(() =>
-      expect(detail.queryByRole("button", { name: "Load older runs" })).toBeNull(),
+      expect(
+        detail.queryByRole("button", { name: "Load older runs" }),
+      ).toBeNull(),
     );
     expect(toggle).toHaveAccessibleDescription(caveat);
     // A reason replaces the caveat, and a created run rereads the history.

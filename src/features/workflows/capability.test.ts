@@ -1090,19 +1090,24 @@ it("marks a run read the relay refused, and no other failure, while local access
     status: "error",
     data: { runs: [], next: null },
     error: "Couldn't read workflow data. Try again.",
+    cause: "access",
     denied: true,
   });
-  for (const error of [
-    new ReadError("unavailable", "busy", 503),
-    new ReadError("unavailable", "slow down", 429, 1000),
-    new Error("Relay read failed (403)"),
-  ]) {
+  for (const [error, metadata] of [
+    [new ReadError("unavailable", "busy", 503), {}],
+    [
+      new ReadError("unavailable", "slow down", 429, 1000),
+      { cause: "paused", retryAfterMs: 1000 },
+    ],
+    [new Error("Relay read failed (403)"), { cause: "access" }],
+  ] as const) {
     failure.current = error;
     await view.refresh();
     expect(view.snapshot()).toEqual({
       status: "error",
       data: { runs: [], next: null },
       error: "Couldn't read workflow data. Try again.",
+      ...metadata,
     });
   }
 });
