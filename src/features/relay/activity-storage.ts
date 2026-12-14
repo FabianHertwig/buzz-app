@@ -85,6 +85,27 @@ export function saveWindowIntents(
   );
 }
 
+/** Access to some channels was lost: every window's saved marks for them
+ * go, so no start sends them; a window still running gives its own way when
+ * its `retain` runs. Saves only when something went. */
+export function dropSavedIntents(
+  storage: ActivityIntentStorage,
+  canRead: (channelId: string) => boolean,
+) {
+  const windows = loadWindows(storage);
+  const kept: SavedIntents = {};
+  let dropped = false;
+  for (const [id, wires] of Object.entries(windows)) {
+    const readable = wires.filter((wire) => {
+      const channelId = parseIntentWire(wire)?.target.channelId;
+      return channelId !== undefined && canRead(channelId);
+    });
+    dropped ||= readable.length !== wires.length;
+    if (readable.length) kept[id] = readable;
+  }
+  if (dropped) saveWindows(storage, kept);
+}
+
 /** The marks windows that no longer run saved and never saw answered, as
  * far as `keep` takes them: they are this window's to send now, in each
  * window's order, and move to its entry. A running window's entry stays its
