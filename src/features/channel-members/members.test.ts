@@ -1411,6 +1411,7 @@ function batchSetup(
   let onSign: () => void | Promise<void> = () => {};
   let onLockWait = () => {};
   let onJournalRead: () => void | Promise<void> = () => {};
+  let onJournalSave: (next: readonly OutgoingEvent[]) => void = () => {};
   let rosterReads = 0;
   let failRosterRead = 0;
   let rosterDown = false;
@@ -1481,6 +1482,7 @@ function batchSetup(
       return records;
     },
     save: (next) => {
+      onJournalSave(next);
       records = structuredClone(next);
     },
   };
@@ -1514,6 +1516,9 @@ function batchSetup(
     },
     onJournalRead(run: typeof onJournalRead) {
       onJournalRead = run;
+    },
+    onJournalSave(run: typeof onJournalSave) {
+      onJournalSave = run;
     },
     /** Fails the relay's nth roster read from now. */
     failRosterRead(nth: number) {
@@ -1907,39 +1912,93 @@ it.each([
   },
 );
 
-it.each([true, false])(
-  "recovers a full-budget migration batch and preserves Send (batch relay=%s)",
-  async (applyAll) => {
+it.each([
+  { applyAll: true, count: 128, outboxRetry: true },
+  { applyAll: false, count: 128, outboxRetry: true },
+  { applyAll: true, count: 128, outboxRetry: false },
+  { applyAll: true, count: 144, outboxRetry: false },
+  { applyAll: false, count: 144, outboxRetry: false },
+])(
+  "recovers a full-budget migration batch and preserves Send (batch relay=$applyAll, receipts=$count, Outbox Retry=$outboxRetry)",
+  async ({ applyAll, count, outboxRetry }) => {
     const recipients = people(2);
-    const t = batchSetup(applyAll, (viewer, channelId) =>
-      Array.from({ length: 128 }, (_, index) => {
+    const t = batchSetup(applyAll, (viewer, channelId) => {
+      const records: OutgoingEvent[] = [];
+      for (let index = 0; index < count; index++) {
+        const predecessor =
+          count === 144 && index === 1 ? records[0] : undefined;
         const event = signed(viewer, {
           kind: 9000,
           content: "",
-          created_at: Math.floor(Date.now() / 1000) - 16 * 60,
+          created_at:
+            Math.floor(Date.now() / 1000) - 16 * 60 + Number(!!predecessor),
           tags: [
-            ["h", index === 0 ? channelId : crypto.randomUUID()],
+            ["h", index === 0 || predecessor ? channelId : crypto.randomUUID()],
             ...recipients.map((key) => ["p", key]),
             ["role", "member"],
             [
               "migration",
-              index > 0 && index <= 17
+              index > 1 && index <= 18
                 ? "m".repeat(30 * 1024)
                 : "example-import",
             ],
           ],
         });
-        return {
+        records.push({
           event,
           signed: event,
           delivery: "unknown",
-          recovery: { key: `member-add:batch:${index}`, value: "1" },
-        };
-      }),
-    );
+          recovery: {
+            key: `member-add:batch:${index}`,
+            value: predecessor?.event.id ?? "1",
+          },
+        });
+      }
+      return records;
+    });
     await t.ready();
     const original = t.records()[0];
     assert(original);
+    const start = () =>
+      recipients.map((pubkey) =>
+        t.session.memberAdditions.add(t.id, pubkey, {
+          migration: "example-import",
+          ...(outboxRetry && { batchReceipt: original.event.id }),
+        }),
+      );
+    const successor = count === 144 ? t.records()[1] : undefined;
+    if (successor) {
+      let failed = false;
+      t.onJournalSave((next) => {
+        if (
+          !next.find((item) => item.event.id === successor.event.id)
+            ?.acknowledged
+        )
+          return;
+        expect(
+          next.some(
+            (item) =>
+              item.recovery?.value === original.event.id &&
+              item.event.id !== successor.event.id,
+          ),
+        ).toBe(true);
+        if (!failed) {
+          failed = true;
+          throw new Error("Journal unavailable");
+        }
+        t.onJournalSave(() => {});
+      });
+      expect(await Promise.allSettled(start())).toEqual(
+        recipients.map(() => ({
+          status: "rejected",
+          reason: new Error("Journal unavailable"),
+        })),
+      );
+      expect(
+        t.records().find((item) => item.event.id === successor.event.id),
+      ).toEqual(structuredClone(successor));
+      expect(t.publish).not.toHaveBeenCalled();
+    }
     t.onPublish((event) => {
       if (event.kind !== 9000 || t.published.some((item) => item.kind === 9000))
         return;
@@ -1956,14 +2015,7 @@ it.each([true, false])(
     await vi.waitFor(() =>
       expect(t.published.some((event) => event.id === message)).toBe(true),
     );
-    await Promise.all(
-      recipients.map((pubkey) =>
-        t.session.memberAdditions.add(t.id, pubkey, {
-          migration: "example-import",
-          batchReceipt: original.event.id,
-        }),
-      ),
-    );
+    await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
       applyAll ? 1 : 2,

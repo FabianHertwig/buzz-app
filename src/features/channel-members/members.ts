@@ -4,6 +4,7 @@ import type { RelaySession } from "../relay/session";
 import type { ChannelSummary } from "../relay/contracts";
 import type {
   LocalEvents,
+  MigrationAdmission,
   Outbox,
   OutboxRecovery,
   OutgoingEvent,
@@ -155,6 +156,34 @@ export const isBatchAddition = (item: OutgoingEvent) =>
 const batchOrigin = (item: OutgoingEvent) =>
   item.recovery?.value === "1" ? item.event.id : item.recovery?.value;
 
+function expiredBatchFor(
+  candidates: readonly OutgoingEvent[],
+  covers: (item: OutgoingEvent) => boolean,
+) {
+  const cutoff = Math.floor(Date.now() / 1000) - additionLifetimeSeconds;
+  const eligible = candidates.filter(
+    (item) =>
+      item.signed &&
+      (item.delivery === "failed" || item.delivery === "unknown") &&
+      item.event.created_at < cutoff &&
+      covers(item),
+  );
+  return eligible.find((item) => item.recovery?.value !== "1") ?? eligible[0];
+}
+
+function coversBatch(
+  item: OutgoingEvent,
+  recipients: readonly string[],
+  members: readonly string[] | undefined,
+) {
+  return item.event.tags.every(
+    ([tag, value]) =>
+      tag !== "p" ||
+      (value !== undefined &&
+        (members?.includes(value) || recipients.includes(value))),
+  );
+}
+
 export type MemberAdditionIntent = {
   id?: string;
   confirmed?: boolean;
@@ -224,13 +253,13 @@ function sendNewAddition(
   input: Parameters<Outbox["send"]>[0],
   recovery: OutboxRecovery,
   check: () => boolean,
-  continuesBatch = false,
+  admission?: MigrationAdmission,
 ) {
   if (migrationSource(input.tags) === undefined)
     return outbox.send(input, recovery);
   if (!outbox.sendMigrationAddition)
     throw new Error("Migration admission is unavailable on this host.");
-  return outbox.sendMigrationAddition(input, recovery, check, continuesBatch);
+  return outbox.sendMigrationAddition(input, recovery, check, admission);
 }
 
 /** Explicit single-person intent. Membership truth and pending writes stay
@@ -321,6 +350,9 @@ async function addOneMember(
   const noRole = (event: Pick<RelayEvent, "tags">) =>
     !event.tags.some(([tag]) => tag === "role");
   let continuesBatch = intent.batchReceipt !== undefined;
+  let renewable: OutgoingEvent | undefined;
+  const coversOriginal = (item: OutgoingEvent) =>
+    coversBatch(item, [pubkey], channel()?.members);
   if (sharedJournal) {
     const records = await sharedJournal.read();
     if (!fresh) {
@@ -333,12 +365,32 @@ async function addOneMember(
       if (shared && (!intent.id || shared.event.id === intent.id))
         sharedJournal.adopt(shared);
     }
-    continuesBatch ||= records.some(
+    const batches = records.filter(
       (item) =>
         !item.acknowledged &&
         isBatchAddition(item) &&
         matchesTarget(item.event) &&
         migrationSource(item.event.tags) === intent.migration,
+    );
+    continuesBatch ||= batches.length > 0;
+    const original = batches.find(
+      (item) => item.event.id === intent.batchReceipt,
+    );
+    const role = additionRole(
+      session,
+      channelId,
+      pubkey,
+      soloParticipant,
+      intent,
+    );
+    renewable = expiredBatchFor(
+      batches.filter(
+        (item) =>
+          (intent.batchReceipt === undefined ||
+            (original && batchOrigin(item) === batchOrigin(original))) &&
+          item.event.tags.find(([tag]) => tag === "role")?.[1] === role,
+      ),
+      coversOriginal,
     );
   }
   const saved = journal.snapshot();
@@ -543,6 +595,7 @@ async function addOneMember(
 
   const send = () => {
     check();
+    const predecessor = renewable;
     if (!pending)
       return sendNewAddition(
         outbox,
@@ -552,7 +605,15 @@ async function addOneMember(
           check();
           return !channel()?.members?.includes(pubkey);
         },
-        continuesBatch,
+        {
+          continuesBatch,
+          ...(predecessor && {
+            renew: {
+              id: predecessor.event.id,
+              coversOriginal: () => coversOriginal(predecessor),
+            },
+          }),
+        },
       );
     if (pending.delivery === "failed" || pending.delivery === "unknown")
       outbox.retry(pending.event.id);
@@ -572,22 +633,32 @@ async function addOneMember(
     });
     return id;
   };
+  const predecessor = !pending ? renewable : undefined;
+  const ownerId = predecessor?.event.id ?? intent.batchReceipt;
+  const withBatch = (
+    id: string,
+    start: () => string | undefined | Promise<string | undefined>,
+  ) =>
+    withMigrationBatch(
+      outbox,
+      sharedJournal,
+      id,
+      intent.migration,
+      channelId,
+      [pubkey],
+      start,
+    );
+  if (intent.batchReceipt !== undefined && intent.batchReceipt !== ownerId)
+    await withBatch(intent.batchReceipt, () => undefined);
   const id =
-    intent.batchReceipt === undefined
+    ownerId === undefined
       ? await resume()
-      : await withMigrationBatch(
-          outbox,
-          sharedJournal,
-          intent.batchReceipt,
-          intent.migration,
-          channelId,
-          [pubkey],
-          () => {
-            if (channel()?.members?.includes(pubkey))
-              throw new Error("Membership changed during retry. Try again.");
-            return resume();
-          },
-        );
+      : await withBatch(ownerId, () => {
+          if (channel()?.members?.includes(pubkey))
+            throw new Error("Membership changed during retry. Try again.");
+          if (predecessor) sharedJournal?.adopt(predecessor);
+          return resume();
+        });
   if (id === undefined) {
     intent.confirmed = true;
     return;
@@ -828,6 +899,14 @@ async function addMemberBatch(
           };
           const id = await attempt(async () => {
             let origin: string | undefined;
+            let matchingBatch: OutgoingEvent | undefined;
+            let expiredBatch: OutgoingEvent | undefined;
+            const coversOriginal = (item: OutgoingEvent) =>
+              coversBatch(
+                item,
+                recipients,
+                channelOf(session, channelId)?.members,
+              );
             if (sharedJournal) {
               const records = await sharedJournal.read();
               const original =
@@ -847,16 +926,12 @@ async function addMemberBatch(
                   "The original migration batch is unavailable. Refresh the Outbox before retrying.",
                 );
               origin = original && batchOrigin(original);
-              const saved = records.find((item) => {
+              const matching = records.filter((item) => {
                 if (
                   item.event.kind !== 9000 ||
                   (origin !== undefined && batchOrigin(item) !== origin) ||
                   !isBatchAddition(item) ||
-                  item.acknowledged ||
-                  !item.signed ||
-                  !["failed", "unknown", "sending"].includes(item.delivery) ||
-                  Date.now() / 1000 - item.event.created_at >=
-                    additionLifetimeSeconds
+                  item.acknowledged
                 )
                   return false;
                 const { tags } = item.event;
@@ -871,10 +946,21 @@ async function addMemberBatch(
                     ([tag, value]) => tag === "h" && value === channelId,
                   ) &&
                   tags.find(([tag]) => tag === "role")?.[1] === role &&
-                  people.size === recipients.length &&
                   recipients.every((key) => people.has(key))
                 );
               });
+              const now = Date.now() / 1000;
+              const saved = matching.find(
+                (item) =>
+                  item.signed &&
+                  ["failed", "unknown", "sending"].includes(item.delivery) &&
+                  now - item.event.created_at < additionLifetimeSeconds &&
+                  new Set(
+                    item.event.tags.flatMap(([tag, key]) =>
+                      tag === "p" && key ? [key] : [],
+                    ),
+                  ).size === recipients.length,
+              );
               if (saved?.recovery) {
                 const id = saved.event.id;
                 const { withRecovery } = outbox;
@@ -905,9 +991,15 @@ async function addMemberBatch(
                 });
                 return target;
               }
+              matchingBatch = matching[0];
+              expiredBatch = expiredBatchFor(matching, coversOriginal);
+              const predecessor = expiredBatch ?? matchingBatch;
+              if (origin === undefined && predecessor)
+                origin = batchOrigin(predecessor);
             }
             const send = () => {
               if (sharedJournal) checkRecipients();
+              const renewable = expiredBatch;
               return sendNewAddition(
                 outbox,
                 {
@@ -925,19 +1017,44 @@ async function addMemberBatch(
                   value: origin ?? "1",
                 },
                 checkRecipients,
-                batchReceipt !== undefined,
+                {
+                  continuesBatch:
+                    batchReceipt !== undefined || matchingBatch !== undefined,
+                  ...(renewable && {
+                    renew: {
+                      id: renewable.event.id,
+                      coversOriginal: () => coversOriginal(renewable),
+                    },
+                  }),
+                },
               );
             };
-            return batchReceipt === undefined
+            const predecessor = expiredBatch ?? matchingBatch;
+            const ownerId =
+              expiredBatch?.event.id ?? batchReceipt ?? predecessor?.event.id;
+            if (batchReceipt !== undefined && ownerId !== batchReceipt)
+              await withMigrationBatch(
+                outbox,
+                sharedJournal,
+                batchReceipt,
+                migration,
+                channelId,
+                recipients,
+                () => undefined,
+              );
+            return ownerId === undefined
               ? send()
               : withMigrationBatch(
                   outbox,
                   sharedJournal,
-                  batchReceipt,
+                  ownerId,
                   migration,
                   channelId,
                   recipients,
-                  send,
+                  () => {
+                    if (expiredBatch) sharedJournal?.adopt(expiredBatch);
+                    return send();
+                  },
                 );
           });
           if (!id) continue;

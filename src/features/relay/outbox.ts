@@ -105,7 +105,7 @@ export interface Outbox {
     input: OutboxInput,
     recovery: OutboxRecovery,
     check: () => boolean,
-    continuesBatch?: boolean,
+    admission?: MigrationAdmission,
   ): Promise<string | undefined>;
   /** `send`, but each delivery attempt in this window calls `hold` with the
    * event's id after signing and publishes only once it resolves. Only this
@@ -153,6 +153,11 @@ type SendObserver = (
   event: EventData,
   signal: AbortSignal,
 ) => ((pending: readonly EventData[]) => void) | undefined;
+export type MigrationAdmission = {
+  continuesBatch: boolean;
+  /** The caller holds this receipt's recovery lock. */
+  renew?: { id: string; coversOriginal(): boolean } | undefined;
+};
 export type LocalEvents = Pick<Outbox, "snapshot" | "subscribe">;
 export interface OutboxStorage {
   /** Serialize receipt adoption and dismissal across windows. */
@@ -248,6 +253,13 @@ const MIGRATION_PENDING_BYTES = PENDING_MESSAGE_BYTES / 2;
 const MIGRATION_RECOVERY_LIMIT = MIGRATION_PENDING_LIMIT + 16;
 const MIGRATION_RECOVERY_BYTES =
   MIGRATION_PENDING_BYTES + PENDING_MESSAGE_BYTES / 4;
+class MigrationBudgetFull extends Error {
+  constructor(
+    message = "Too many pending migration additions. Resolve them in Outbox before continuing the import.",
+  ) {
+    super(message);
+  }
+}
 const CONFIRMED_BYTES = 8 * 1024 * 1024;
 /** Stored delivery diagnostics are clipped to this many characters. */
 const ERROR_CHARS = 256;
@@ -1036,7 +1048,11 @@ export function createOutbox(
         throw new Error(EARLIER_SAVE_SENDING);
     }
     const kept = [
-      ...snapshot.filter((item) => !retired.has(item.event.id)),
+      ...snapshot.filter(
+        (item) =>
+          !retired.has(item.event.id) &&
+          !(sharedMigrations && item.event.id === replacing),
+      ),
       ...new Set(swaps.values()),
     ];
     if (active && !active())
@@ -1075,12 +1091,13 @@ export function createOutbox(
           : byteSize(input) > OUTBOX_INPUT_MAX_BYTES)
     )
       throw new Error("Message is empty or too large");
-    if (kept.length + elsewhere >= MAX_PENDING)
-      throw new Error(
-        clearExpired()
-          ? "Clearing sends too old to retry. Try again in a moment."
-          : "Too many outstanding operations; resolve a pending operation",
-      );
+    if (kept.length + elsewhere >= MAX_PENDING) {
+      const message = clearExpired()
+        ? "Clearing sends too old to retry. Try again in a moment."
+        : "Too many outstanding operations; resolve a pending operation";
+      if (sharedMigrations) throw new MigrationBudgetFull(message);
+      throw new Error(message);
+    }
     // Rendered messages carry send order within their second; the optimistic
     // row and the signed event share this exact ms and created_at.
     const channelId = channelRowKind(input.kind)
@@ -1164,7 +1181,6 @@ export function createOutbox(
       ...(active ? { guarded: true } : {}),
       ...(hold ? { held: true as const } : {}),
     });
-    admit([...kept, operation], event.kind);
     if (sharedMigrations) {
       const migrations = new Map(
         [...sharedMigrations, ...kept, operation]
@@ -1172,6 +1188,7 @@ export function createOutbox(
             (item) =>
               item.event.kind === 9000 &&
               !item.acknowledged &&
+              item.event.id !== replacing &&
               migrationSource(item.event.tags) !== undefined,
           )
           .map((item) => [item.event.id, item]),
@@ -1184,10 +1201,9 @@ export function createOutbox(
         pendingSize([...migrations.values()]).messages >
           (continuesBatch ? MIGRATION_RECOVERY_BYTES : MIGRATION_PENDING_BYTES)
       )
-        throw new Error(
-          "Too many pending migration additions. Resolve them in Outbox before continuing the import.",
-        );
+        throw new MigrationBudgetFull();
     }
+    admit([...kept, operation], event.kind);
     if (active) admissionGates.set(event.id, active);
     if (hold) sendHolds.set(event.id, hold);
     captureSend(event);
@@ -1195,6 +1211,7 @@ export function createOutbox(
     // predecessors, so no save ever holds both.
     const deferred = !!replacing || retired.size > 0;
     for (const id of retired) swaps.set(id, operation);
+    if (replacing && sharedMigrations) swaps.set(replacing, operation);
     if (!deferred)
       profiling.measure("send.local", event.id, () => {
         snapshot = freezeArray([...snapshot, operation]);
@@ -1215,6 +1232,7 @@ export function createOutbox(
     // Committed into the snapshot, or failed and released.
     const release = () => {
       for (const id of retired) swaps.delete(id);
+      if (replacing && sharedMigrations) swaps.delete(replacing);
     };
     void intent.then(release, release);
     if (deferred)
@@ -1498,16 +1516,47 @@ export function createOutbox(
       input: OutboxInput,
       recovery: OutboxRecovery,
       check: () => boolean,
-      continuesBatch = false,
+      { continuesBatch = false, renew }: MigrationAdmission = {
+        continuesBatch: false,
+      },
     ) {
       await outbox.ready();
       return locked("member-add-migration-admission", async () => {
         const sharedMigrations = await storage.load({ readOnly: true });
+        countElsewhere(sharedMigrations);
         if (check() === false) return undefined;
-        const next = enqueue(input, recovery, undefined, {
-          sharedMigrations,
-          continuesBatch,
-        });
+        const enqueueMigration = (replacing?: string) =>
+          enqueue(input, recovery, undefined, {
+            sharedMigrations,
+            continuesBatch,
+            ...(replacing ? { replacing } : {}),
+          });
+        let next: ReturnType<typeof enqueueMigration>;
+        try {
+          next = enqueueMigration();
+        } catch (error) {
+          if (!(error instanceof MigrationBudgetFull) || !renew) throw error;
+          const saved = sharedMigrations.find(
+            (item) => item.event.id === renew.id,
+          );
+          const local = find(renew.id);
+          if (
+            !saved?.recovery ||
+            !saved.signed ||
+            saved.event.kind !== 9000 ||
+            saved.acknowledged ||
+            (saved.delivery !== "failed" && saved.delivery !== "unknown") ||
+            !local?.recovery ||
+            (local.delivery !== "failed" && local.delivery !== "unknown") ||
+            local.recovery.key !== saved.recovery.key ||
+            local.recovery.value !== saved.recovery.value ||
+            attempts.has(renew.id) ||
+            dismissing.has(renew.id) ||
+            !renew.coversOriginal()
+          )
+            throw error;
+          next = enqueueMigration(renew.id);
+        }
         await next.persisted;
         return next.id;
       });
@@ -1539,6 +1588,7 @@ export function createOutbox(
         item &&
         !(item.event.kind === 9000 && item.acknowledged) &&
         !isWorkflowOperation(item.event) &&
+        !swaps.has(id) &&
         !attempts.has(id) &&
         !dismissing.has(id)
       ) {
