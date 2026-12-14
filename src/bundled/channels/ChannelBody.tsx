@@ -53,7 +53,7 @@ export const ChannelBody = memo(function ChannelBody({
   const {
     session: queries,
     channelId,
-    ownSoloConversation: solo,
+    chatPresentation: chat,
   } = useConversation();
   // ChannelWorkspace already keys this lifetime by viewer/scope/generation.
   const continuityKey = useId();
@@ -149,8 +149,7 @@ export const ChannelBody = memo(function ChannelBody({
       marksRead={marksRead}
       offerMessageLinks={offerMessageLinks}
       navigation={navigation}
-      chatPresentation={solo}
-      historyControl={solo ? "scroll" : "button"}
+      historyControl={chat ? "scroll" : "button"}
     />
   );
 });

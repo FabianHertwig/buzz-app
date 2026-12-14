@@ -881,7 +881,8 @@ export function createChannelWrites(
       writer();
       identifier(id);
       // Solo is a channel label, so a relay without NIP-CL cannot hold one.
-      if (solo && !channelIdentity) throw channelIdentityUnsupported();
+      if ((solo || labels.length) && !channelIdentity)
+        throw channelIdentityUnsupported();
       if (!title.trim() || [...title].length > 120)
         throw new Error("Use a session title between 1 and 120 characters.");
       if (

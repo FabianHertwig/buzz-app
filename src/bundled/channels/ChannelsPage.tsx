@@ -17,6 +17,7 @@ import {
 import type { Agents } from "../../features/agents/service";
 import { SoloDraft } from "../../features/solo/SoloDraft";
 import { NewChat } from "../../features/chat/NewChat";
+import { plainChat } from "../../features/chat/labels";
 import { useChannelNavigation } from "../../features/channel-navigation/ChannelNavigationState";
 import { soloSuccessor } from "../../features/channel-navigation/solo-successor";
 import { historyPanel, useConversationTabs } from "./useConversationTabs";
@@ -1059,6 +1060,9 @@ function ChannelWorkspace({
   // The Solo treatment: an agent conversation. In the owner's own chat it
   // also files into a project; the conversation scope owns composer policy.
   const solo = current?.channelType === "solo";
+  // Shown as a chat: a Solo chat, or a plain chat from New chat. Presentation
+  // only; Solo rules still follow `solo`.
+  const chatLook = solo || plainChat(current);
   // Until a region's chat has a message, `#` can also file it, as its
   // workspace control does.
   const filed = useRegionWorkspace(queries, solo ? currentId : undefined);
@@ -1074,7 +1078,7 @@ function ChannelWorkspace({
     () => !!watched && newChat(queries.channels.window(watched)),
   );
   // Solo has no main tab workspace; its threads open beside the chat.
-  const threadPane = solo ? ("side" as const) : undefined;
+  const threadPane = chatLook ? ("side" as const) : undefined;
   // Confirmations belong to this visit; a Solo conversation that leaves the
   // owner's view opens its nearest sidebar neighbor, or else a new draft,
   // rather than an empty page.
@@ -1324,7 +1328,7 @@ function ChannelWorkspace({
   // The route addresses a thread; its tab owns presentation, the route only
   // selects it and supplies the reveal request.
   const detailSource =
-    !solo &&
+    !chatLook &&
     navigation?.target.kind === "conversation" &&
     !!navigation.target.detail &&
     navigation.target.context === "channel";
@@ -1777,7 +1781,7 @@ function ChannelWorkspace({
     extensions,
     leadingIds: settings ? ["settings"] : [],
     threadId: routedThread?.messageId,
-    mainPane: !solo,
+    mainPane: !chatLook,
     // Side thread tabs leave during an image or video review; this is what
     // hands the thread draft back from the viewer. The viewer's comment
     // composer reads the thread's saved draft when it mounts, and a thread
@@ -1906,7 +1910,7 @@ function ChannelWorkspace({
     isLive: () => !destination.current.navigation?.signal.aborted,
     openLink: (url, pane) => openLink(url, { fromThread: true, pane }),
     // A Solo conversation has no channel menu; its history takes focus instead.
-    fallbackFocus: solo ? historyContainer : settingsTrigger,
+    fallbackFocus: chatLook ? historyContainer : settingsTrigger,
     openMembers: () => setMembersOpen(true),
     eligible: (entry) =>
       !entry.panel.channelMenu ||
@@ -1977,7 +1981,8 @@ function ChannelWorkspace({
             ?.closest("[data-main-workspace]")
             ?.querySelector<HTMLElement>(
               '[role="tab"][data-tab-value="conversation"], [data-workspace-identity] button',
-            ) ?? (solo ? historyContainer.current : settingsTrigger.current);
+            ) ??
+          (chatLook ? historyContainer.current : settingsTrigger.current);
         // A dock that outlives the close, as a launcher's side panel does,
         // still covers that target, so the dock takes focus instead.
         const cover = target?.closest("[inert]");
@@ -3584,7 +3589,7 @@ function ChannelWorkspace({
       <section
         data-channel-history
         aria-label={
-          solo && current ? `Chat ${current.name}` : "Channel history"
+          chatLook && current ? `Chat ${current.name}` : "Channel history"
         }
         tabIndex={-1}
         ref={historyContainer}
@@ -3594,7 +3599,7 @@ function ChannelWorkspace({
           <ChannelBody
             onContentReady={setContentReadyChannel}
             offerMessageLinks={
-              solo || secondary.selectedMain === "conversation"
+              chatLook || secondary.selectedMain === "conversation"
             }
             viewer={viewer}
             key={current.id}
@@ -3918,7 +3923,7 @@ function ChannelWorkspace({
         ref={conversation}
         aria-label="Conversation"
         data-overlay-boundary=""
-        data-solo-focus-pane={solo ? "" : undefined}
+        data-solo-focus-pane={chatLook ? "" : undefined}
         inert={covered}
         aria-hidden={covered || undefined}
         onFocus={(event) => {
@@ -3934,7 +3939,7 @@ function ChannelWorkspace({
         }}
       >
         <div
-          className={`${styles.conversation}${solo ? ` ${styles.soloConversation}` : ""}`}
+          className={`${styles.conversation}${chatLook ? ` ${styles.soloConversation}` : ""}`}
           style={
             {
               "--channel-preview-inset": channelNotice
@@ -4076,7 +4081,7 @@ function ChannelWorkspace({
             />
           ) : (
             <>
-              {current && solo ? (
+              {current && chatLook ? (
                 <SoloHeading
                   chatMenus={chatMenus}
                   key={`${current.id}:${navigation?.entryId ?? ""}`}
@@ -4118,7 +4123,7 @@ function ChannelWorkspace({
                   {drawer.launchers}
                 </SoloHeading>
               ) : null}
-              {solo ? (
+              {chatLook ? (
                 body
               ) : (
                 <div className={styles.mainWorkspace}>

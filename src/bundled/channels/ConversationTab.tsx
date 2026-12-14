@@ -25,6 +25,7 @@ import type { MessageLinkOrigin } from "../../features/messages/MessageRow";
 import type { ThreadPanelProps } from "../../features/messages/ThreadPanel";
 import { ChannelBody } from "./ChannelBody";
 import { SoloColumn } from "../../features/solo/SoloPresentation";
+import { plainChat } from "../../features/chat/labels";
 import { rootOfTab, type ConversationTab as Tab } from "./useChannelTabState";
 import { ComposerScopeProvider } from "../../features/messages/composer-overlay";
 import { LayerReader } from "../../features/messages/LayerReader";
@@ -247,7 +248,7 @@ export function ConversationTab({
                   />
                 </PassMainDraft>
               ) : (
-                <SoloColumn enabled={soloConversation}>
+                <SoloColumn enabled={soloConversation || plainChat(channel)}>
                   {parent && !soloConversation && (
                     <p className={messageStyles.threadParent}>
                       In{" "}

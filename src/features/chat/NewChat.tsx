@@ -7,6 +7,7 @@ import { ChatNotStarted } from "../relay/channel-writes";
 import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
+import { CHAT_LABEL } from "./labels";
 import { useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
@@ -170,7 +171,7 @@ function NewChatEditor({
         undefined,
         false,
         undefined,
-        { solo: false },
+        { solo: false, labels: [CHAT_LABEL] },
       );
       void ready.catch(() => {});
       try {
@@ -269,7 +270,10 @@ function NewChatEditor({
           />
         </div>
         {!available && (
-          <p role="status" className={`${styles.note} text-body-sm text-subtle`}>
+          <p
+            role="status"
+            className={`${styles.note} text-body-sm text-subtle`}
+          >
             Chat creation is unavailable right now. Your draft is saved.
           </p>
         )}

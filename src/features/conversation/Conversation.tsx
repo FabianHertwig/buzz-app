@@ -1,4 +1,5 @@
 import { hostComposerProvenance } from "../messages/mention-draft";
+import { plainChat } from "../chat/labels";
 import { ActivityIndicatorPresentation } from "./typing-presentation";
 import { conversationKindOf } from "./conversation-kind";
 import {
@@ -49,6 +50,9 @@ type Conversation = Pick<
   ConversationInteractions & {
     soloConversation: boolean;
     ownSoloConversation: boolean;
+    /** Shown as a chat: the owner's Solo chat, or a plain chat from New chat.
+     * Presentation only; rules follow the Solo flags above. */
+    chatPresentation: boolean;
     /** For details policies, from the same relay-confirmed channel; unset
      * until its type is known. */
     conversationKind: ConversationKind | undefined;
@@ -124,6 +128,8 @@ type ChannelProps = Pick<Conversation, "session" | "scope" | "extensions"> & {
         channelType?: ChannelSummary["channelType"] | undefined;
         /** Decides whether this is the viewer's own Solo chat; see ownSolo. */
         creator?: ChannelSummary["creator"] | undefined;
+        /** Decides whether it is shown as a chat; see plainChat. */
+        labels?: ChannelSummary["labels"] | undefined;
       }
     | undefined;
   /** Presentation name, when the page labels the channel differently. */
@@ -282,6 +288,7 @@ function Provider({
   const soloConversation = channel?.channelType === "solo";
   const conversationKind = conversationKindOf(channel?.channelType);
   const ownSoloConversation = ownSolo(channel, session.viewer);
+  const chatPresentation = ownSoloConversation || plainChat(channel);
   const value = useMemo(
     () =>
       id
@@ -293,6 +300,7 @@ function Provider({
             channelName,
             soloConversation,
             ownSoloConversation,
+            chatPresentation,
             conversationKind,
             onOpenLink,
             canOpenLink,
@@ -307,6 +315,7 @@ function Provider({
       channelName,
       soloConversation,
       ownSoloConversation,
+      chatPresentation,
       conversationKind,
       onOpenLink,
       canOpenLink,
@@ -342,7 +351,8 @@ function ConversationMediaReview(props: MediaReview) {
 }
 
 export function ConversationThread(props: Own<ThreadPanelProps>) {
-  return <ThreadPanel {...useConversation()} {...props} />;
+  const { chatPresentation: _, ...shared } = useConversation();
+  return <ThreadPanel {...shared} {...props} />;
 }
 
 export function ConversationTimeline(
@@ -389,7 +399,7 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
               : "Message your agents",
           }
         : {})}
-      chatPresentation={shared.ownSoloConversation}
+      chatPresentation={shared.chatPresentation}
       requireMention={shared.soloConversation}
       {...props}
     />

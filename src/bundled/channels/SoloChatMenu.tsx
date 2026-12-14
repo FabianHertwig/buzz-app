@@ -47,12 +47,14 @@ export function SoloChatMenuItems({
   children?: ReactNode;
   session: RelaySession;
   channel: ChannelSummary;
-  onShare(): void;
+  /** Absent where access isn't offered here, as in a plain chat. */
+  onShare?: (() => void) | undefined;
   /** Absent where no host can finish a conversion. */
   onConvert?: (() => void) | undefined;
   onMove?(projectId?: string): void;
   onNewWorkspace?(): void;
-  onSettings(): void;
+  /** Absent where settings aren't offered here, as in a plain chat. */
+  onSettings?: (() => void) | undefined;
   /** Absent where the chat can't be renamed in place. */
   onRename?: (() => void) | undefined;
   /** Absent where no owner can confirm lifecycle actions. */
@@ -104,18 +106,20 @@ export function SoloChatMenuItems({
           Rename
         </MenuItem>
       )}
-      <MenuItem
-        disabled={
-          !!channel.readOnly ||
-          (!session.canvas.available && !canEditLifetime(session, channel))
-        }
-        onClick={onSettings}
-      >
-        <MenuIcon>
-          <GearIcon size={14} />
-        </MenuIcon>
-        Chat settings
-      </MenuItem>
+      {onSettings && (
+        <MenuItem
+          disabled={
+            !!channel.readOnly ||
+            (!session.canvas.available && !canEditLifetime(session, channel))
+          }
+          onClick={onSettings}
+        >
+          <MenuIcon>
+            <GearIcon size={14} />
+          </MenuIcon>
+          Chat settings
+        </MenuItem>
+      )}
       {active &&
         !regions.managed.has(channel.id) &&
         onMove &&
@@ -140,7 +144,7 @@ export function SoloChatMenuItems({
         )}
       {active && children}
       <MenuSeparator />
-      {active && (
+      {active && onShare && (
         <MenuItem
           disabled={!canShareConversation(session, channel)}
           onClick={onShare}

@@ -1,3 +1,4 @@
+import { plainChat } from "../../features/chat/labels";
 import type { Conversation } from "../../features/conversation/service";
 import { prepareSoloMove } from "../../features/channel-navigation/solo-navigation";
 import { useSoloNavigation } from "../../features/channel-navigation/solo-navigation-react";
@@ -129,6 +130,9 @@ export function SoloToolbar({
   const preferences = session.sidebarPreferences;
   const canOpenActions =
     !channel.cached && (!channel.readOnly || channel.viewerRole === "guest");
+  // A plain chat from New chat keeps its settings and access out of the way
+  // for now; the channel still has them.
+  const plain = plainChat(channel);
   return (
     <>
       {region && !region.hidden && (
@@ -145,7 +149,7 @@ export function SoloToolbar({
         <span>Archived</span>
       ) : (
         <>
-          {!membershipInHeader && (
+          {!membershipInHeader && !plain && (
             <ChannelMembersButton
               session={session}
               channelId={channel.id}
@@ -188,18 +192,25 @@ export function SoloToolbar({
             <SoloChatMenuItems
               session={session}
               channel={channel}
-              onShare={() => setSharing({ visit: signal })}
-              onConvert={onConvert && (() => onConvert(actionsTrigger.current))}
+              onShare={plain ? undefined : () => setSharing({ visit: signal })}
+              onConvert={
+                !plain && onConvert
+                  ? () => onConvert(actionsTrigger.current)
+                  : undefined
+              }
               onMove={(projectId) => {
                 if (!prepareSoloMove(session, channel.id))
                   onMove(preferences.assign(channel.id, projectId));
               }}
               onNewWorkspace={() => setCreatingWorkspace(true)}
-              onSettings={() =>
-                setSettingsOpen({
-                  visit: signal,
-                  trigger: actionsTrigger,
-                })
+              onSettings={
+                plain
+                  ? undefined
+                  : () =>
+                      setSettingsOpen({
+                        visit: signal,
+                        trigger: actionsTrigger,
+                      })
               }
               onLifecycle={(action) =>
                 onLifecycle(action, actionsTrigger.current ?? undefined)
