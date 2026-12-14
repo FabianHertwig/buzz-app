@@ -521,6 +521,7 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
               select(true);
             }}
             headerCreateAction={{ label: "New doc", onActivate: onTask }}
+            contentLabel="docs"
             headerAccessory={createPortal(
               <button type="button">Accessory popup action</button>,
               document.body,
@@ -539,7 +540,7 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     const title = await screen.findByRole("button", { name: "Work" });
     expect(screen.getAllByRole("button", { name: "Work" })).toHaveLength(1);
     await user.click(
-      screen.getByRole("button", { name: "Hide tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Hide docs and chats in Work" }),
     );
     expect(screen.queryByRole("button", { name: "Workspace task" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Planning" })).toBeNull();
@@ -548,12 +549,12 @@ it("shares a workspace frame while keeping selection, disclosure and chat creati
     expect(onSelect).toHaveBeenCalledOnce();
     expect(title).toHaveAttribute("aria-current", "page");
     expect(
-      screen.getByRole("button", { name: "Show tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Show docs and chats in Work" }),
     ).toHaveAttribute("aria-expanded", "false");
     const card = title.closest("[data-navigation-card]");
     expect(card).toHaveAttribute("data-tone", "tonal");
     await user.click(
-      screen.getByRole("button", { name: "Show tasks and chats in Work" }),
+      screen.getByRole("button", { name: "Show docs and chats in Work" }),
     );
     expect(card).toContainElement(
       screen.getByRole("button", { name: "Workspace task" }),

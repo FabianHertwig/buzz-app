@@ -158,7 +158,9 @@ import {
 } from "./conversation-sections";
 import { pluginSection } from "../agent-harness/sections";
 import type { SectionChoices } from "../agent-harness/sections/choices";
-import { replacedBy } from "../agent-harness/sections/compose";
+import { placeOf, replacedBy } from "../agent-harness/sections/compose";
+import type { InstructionSources } from "../agent-harness/instruction-blocks";
+import { worksElsewhere } from "../agent-harness/project";
 import { ownerChoices } from "./prompt-sections";
 // Agents: agents that are plugins from the start. A plugin registers an agent
 // type (its summary line, peek view, settings tabs and `run`); each agent made
@@ -1424,14 +1426,7 @@ export class AgentsService extends Service implements Agents {
           (this.records[agent.pubkey] ?? agent).config,
         );
       },
-      team: (key) => {
-        const member = this.liveMember(key);
-        const origin = member && originOf(member.relay);
-        // Only teammates in the same community, where it can reach them.
-        return member && origin
-          ? teamPrompt(this.allTeams(), this.teammates(origin), member.pubkey)
-          : "";
-      },
+      team: (key) => this.teamSections(key),
       protection: (agent) => this.protection.bind(agent),
       agentTypes: () =>
         this.types()
@@ -5149,6 +5144,103 @@ export class AgentsService extends Service implements Agents {
     return this.member(agent, { tags: [["h", channelId]] }) === false
       ? { ...saved, text: "" }
       : saved;
+  }
+  /** The team sections the agent's turns get. */
+  private teamSections(key: AgentKey) {
+    const member = this.liveMember(key);
+    const origin = member && originOf(member.relay);
+    // Only teammates in the same community, where it can reach them.
+    return member && origin
+      ? teamPrompt(this.allTeams(), this.teammates(origin), member.pubkey)
+      : "";
+  }
+  /** Internal, for the composer's instructions control, and not part of the
+   * plugin API: what the owner's agent `pubkey` reads to build its next turn
+   * in `place`, read from the sources its harness reads. "remote" when it
+   * runs elsewhere, where its prompt is put together; undefined when it is
+   * not the owner's agent or is not ready here. */
+  instructionSources(
+    pubkey: string,
+    place: SessionPlace,
+  ): InstructionSources | "remote" | undefined {
+    const listed = this.find(pubkey);
+    if (!listed) return undefined;
+    // Hosted and elsewhere agents build their turns where they run.
+    if (listed.place !== "here") return "remote";
+    const agent = this.ready(listed.key);
+    const type = agent && this.types().find((kind) => kind.key === agent.type);
+    if (!agent || !type) return undefined;
+    if (type.remote) return "remote";
+    const reads = this.conversationReads(agent.key);
+    const channelType = reads?.channelLabel(place.channelId)?.channelType;
+    const solo = channelType === "solo";
+    const scope = type.sessionControls?.scope(agent) ?? "thread";
+    // Harnesses run a DM, a Solo chat and a channel- or community-scoped
+    // agent's channel as one session. A channel's top-level message starts
+    // a thread that has nothing of its own yet.
+    const whole = solo || channelType === "dm" || scope !== "thread";
+    const root = whole ? undefined : place.root;
+    const fresh = !whole && !root;
+    // A community session's base has only the owner's choices, as its
+    // launch reads them for "@community".
+    const sections =
+      fresh || scope === "community"
+        ? this.turnSections(agent)
+        : this.turnSections(agent, place.channelId, root);
+    // Conversation instructions are kept per thread unless the channel is
+    // one conversation, and a community agent's turns read its thread's.
+    const noteRoot =
+      solo || channelType === "dm" || scope === "channel"
+        ? undefined
+        : place.root;
+    const noted =
+      scope === "community"
+        ? !!place.root || solo || channelType === "dm"
+        : !fresh;
+    const conversation = { channelId: place.channelId, ...(root && { root }) };
+    const started = this.resolve(
+      agent,
+      (this.records[agent.pubkey] ?? agent).config,
+    );
+    const carried = started.ok ? type.carry?.(started.config) : undefined;
+    // A community session works in the agent's workspace, never a
+    // conversation's folder.
+    const folder =
+      fresh || scope === "community"
+        ? undefined
+        : this.conversationFolder(agent.key, conversation);
+    const canvas = reads?.canvas?.bind(reads);
+    return {
+      member: agent.key,
+      plugins: this.turnInstructions(agent),
+      conversation: noted
+        ? this.turnConversationInstructions(agent, place.channelId, noteRoot)
+        : undefined,
+      instructions: carried?.instructions ?? "",
+      team: this.teamSections(agent.key),
+      teams: this.allTeams()
+        .filter((team) => team.members.includes(agent.pubkey))
+        .map(({ id, name }) => ({ id, name })),
+      sections,
+      facts: {
+        scope,
+        place: placeOf(
+          whole ? place.channelId : `${place.channelId}/${root ?? "new"}`,
+        ),
+        // A conversation with its own folder starts there, and its base
+        // names the agent's workspace, here as its settings spell it.
+        ...(folder && carried?.workspace
+          ? { ownFolder: carried.workspace }
+          : {}),
+      },
+      solo,
+      elsewhere: worksElsewhere(folder, sections),
+      ...(solo && canvas
+        ? { canvas: () => canvas(place.channelId, agent.owner) }
+        : {}),
+      // The copy its turns start from: the host's, read once when none is kept.
+      memory: () => this.core(agent.key),
+    };
   }
   /** Whether `place` has a root in a DM or Solo chat. Harnesses run each as
    * one conversation, so the root would name one that never runs. */

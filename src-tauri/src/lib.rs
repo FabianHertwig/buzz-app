@@ -1465,6 +1465,7 @@ pub fn run() {
                 webview.state::<pairing::Pairing>().cancel_all();
                 webview.state::<NsecBackupHost>().document_load();
                 webview.state::<relay::Spools>().cancel_all(&webview.state::<relay::Uploads>());
+                relay::cancel_reads();
                 // Processes belong to the page that started them.
                 webview.state::<Huddles>().stop_all();
                 input_mute::release();
@@ -1485,7 +1486,7 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed | tauri::WindowEvent::CloseRequested { .. }) { window.state::<pairing::Pairing>().cancel_all(); }
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); }
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::Destroyed) { window.state::<relay::Spools>().cancel_all(&window.state::<relay::Uploads>()); relay::cancel_reads(); }
             // The plugin updates its cached geometry here, for its next file save.
             window_state::window_event(window, event);
             #[cfg(target_os = "macos")]

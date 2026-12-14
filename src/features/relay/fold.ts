@@ -428,12 +428,13 @@ export function foldMessages(
   for (const event of events) {
     if (!channelRowKind(event.kind)) continue;
     if (channelRowChannel(event) !== channelId) continue;
-    if (
+    const channelReply =
       !includeReplies &&
-      event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply") &&
-      !event.tags.some((entry) => entry[0] === "broadcast" && entry[1] === "1")
-    )
-      continue;
+      event.tags.some((entry) => entry[0] === "e" && entry[3] === "reply");
+    const broadcast =
+      channelReply &&
+      event.tags.some(([name, value]) => name === "broadcast" && value === "1");
+    if (channelReply && !broadcast) continue;
     const aux = overlays.get(event.id) ?? [];
     if (deleted(event)) continue;
     if (event.kind === 48100 || event.kind === 48103) {
@@ -537,12 +538,14 @@ export function foldMessages(
     const forward = readForward({ ...event, content });
     const audience = messageAudience(event);
     const relayed = relayedFromClaim(event);
+    const thread = threadReference(event);
     rows.push(
       Object.freeze({
         id: event.id,
         channelId,
-        threadRootId: threadReference(event)?.rootId,
-        replyParentId: threadReference(event)?.parentId,
+        threadRootId: thread?.rootId,
+        replyParentId: thread?.parentId,
+        ...(broadcast && thread ? { channelBroadcast: true as const } : {}),
         ...(mediaTargetUrl ? { mediaTargetUrl } : {}),
         sentFromThread: (() => {
           const tag = event.tags.find(

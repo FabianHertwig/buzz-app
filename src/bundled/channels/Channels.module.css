@@ -1109,6 +1109,12 @@ html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
   place-items: center;
 }
 
+/* The agents a DM's name leaves out, after the name in its row. */
+.dmAgents {
+  color: var(--text-metadata);
+  font-weight: var(--type-weight-normal);
+}
+
 .dmCount {
   display: grid;
   width: 1.375rem;

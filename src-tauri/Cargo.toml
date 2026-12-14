@@ -55,7 +55,7 @@ tar = { version = "0.4", default-features = false }
 hmac = "0.13"
 base64 = "0.23"
 dunce = "1"
-reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "stream", "http2"] }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"

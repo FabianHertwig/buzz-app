@@ -162,6 +162,9 @@ export interface BuzzClient {
   isTaskThread?(channel: string, root: string): boolean;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first

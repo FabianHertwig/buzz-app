@@ -64,6 +64,8 @@ type ItemProps = {
   rowContributions?: readonly RegisteredSidebarRows[] | undefined;
   onHiddenChange?: ((id: string, hidden: boolean) => () => void) | undefined;
   channel: ChannelSummary;
+  /** The agents a DM's name leaves out, listed after it. */
+  dmAgents?: string | undefined;
   profile?: Profile | undefined;
   session: RelaySession;
   working: boolean;
@@ -171,6 +173,7 @@ function ChannelSidebarItemCore({
   chatIcon: ChatIconComponent,
   onHiddenChange,
   channel,
+  dmAgents,
   profile,
   session,
   selected,
@@ -255,6 +258,12 @@ function ChannelSidebarItemCore({
   const Icon = channelIcon(channel);
   const tiled = useContext(SidebarCardDisplayContext) === "icons";
   const solo = channel.channelType === "solo";
+  // The row greys the agents after the name, which plain text can't, so its
+  // accessible name and its tile's tooltip say so in words.
+  const dmAgentsLabel =
+    channel.channelType === "dm" && dmAgents
+      ? `${channel.name}, with agents ${dmAgents}`
+      : undefined;
   const plainRow = (
     <ChannelSidebarRow
       channel={channel}
@@ -277,8 +286,17 @@ function ChannelSidebarItemCore({
             title={channel.name}
             details={session.channelDetails}
           />
+        ) : dmAgentsLabel ? (
+          <>
+            <span className="sr-only">{dmAgentsLabel}</span>
+            <span aria-hidden="true">
+              {channel.name}
+              <span className={styles.dmAgents}>, {dmAgents}</span>
+            </span>
+          </>
         ) : undefined
       }
+      tooltip={dmAgentsLabel}
       menuAction={menuAction}
       rowActionKind={rowActionKind}
       actionMenuOpen={actionsMenuOpen}

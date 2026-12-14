@@ -5537,6 +5537,8 @@ it("announces the Bestie on its card without repeating it in actions", async () 
     snapshot: () => connection,
     subscribe: () => () => {},
   } as unknown as RelayData;
+  // Only a chosen Bestie is announced; an automatic pick isn't one.
+  setDefaultAgent("default-card", ada.pubkey);
   view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
   const card = screen.getByRole("gridcell", { name: "Ada, Bestie" });
   expect(within(card).getByText("Bestie")).toBeVisible();
@@ -5596,6 +5598,8 @@ it("offers Make my bestie from the card's actions button", async () => {
     snapshot: () => connection,
     subscribe: () => () => {},
   } as unknown as RelayData;
+  // Only a chosen Bestie is announced; an automatic pick isn't one.
+  setDefaultAgent("main-card-button", ada.pubkey);
   view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
   expect(screen.getByRole("gridcell", { name: "Ada, Bestie" })).toBeVisible();
   const card = screen.getByRole("gridcell", { name: "Bea" });

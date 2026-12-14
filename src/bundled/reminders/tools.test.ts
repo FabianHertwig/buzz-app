@@ -119,6 +119,7 @@ function setup(
     pubkey: agent,
     key: agent,
     relayAuthor,
+    communityOrigin: "https://community.example",
     signal: turn.signal,
     query: () => query(channels),
   } as unknown as BuzzClient;
@@ -141,9 +142,12 @@ it("saves a note and a linked message to the owner's Saved, with a due time and 
   await expect(
     save({ note: "Send the update", due_at: 110, label: "to-do" }),
   ).resolves.toEqual({ status: "saved", due_at: 110, label: "to-do" });
-  await expect(save({ message_url: link() })).resolves.toEqual({
-    status: "saved",
-  });
+  // Copy link hands out the community's HTTPS form.
+  await expect(
+    save({
+      message_url: `https://community.example/open/message?channel=c&id=${message.id}`,
+    }),
+  ).resolves.toEqual({ status: "saved" });
   expect(list.snapshot().reminders).toMatchObject([
     {
       note: "Send the update",

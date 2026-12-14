@@ -278,15 +278,22 @@ export function policyRelay({
           return Response.json({ accepted: true, event_id: filters.id });
         }
         // A channel head read carries the channel's newest membership notices
-        // second; each filter is answered as its own read would be.
-        if (
+        // second, and a thread's catch-up read its replies and their overlays
+        // since a time; each filter is answered as its own read would be.
+        const headRead =
           filters.length === 2 &&
           filters[0].top_level === true &&
           filters[0].until === undefined &&
           filters[1].kinds?.length === 1 &&
-          filters[1].kinds[0] === 40099
-        ) {
-          expect(filters[1]["#h"]).toEqual(filters[0]["#h"]);
+          filters[1].kinds[0] === 40099;
+        const catchUpRead =
+          filters.length === 2 &&
+          filters[0]["#e"]?.length === 1 &&
+          filters[0].since !== undefined &&
+          filters[1].since === filters[0].since &&
+          filters[1]["#e"]?.includes(filters[0]["#e"][0]);
+        if (headRead || catchUpRead) {
+          if (headRead) expect(filters[1]["#h"]).toEqual(filters[0]["#h"]);
           // Returned, not awaited: a part held and then cancelled by the app
           // is consumer cancellation, not a fault (see the presence hold).
           return Promise.all(
