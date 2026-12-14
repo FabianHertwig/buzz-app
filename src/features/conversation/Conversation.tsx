@@ -393,12 +393,14 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
   const chat = shared.chatPresentation && !shared.soloConversation;
   const replies = useRepliesNote(shared.session, shared.channelId, chat);
   // Alone in a chat with no agent tagged, a message reaches no one: say so.
-  // Between people it would sit there on every message, so it doesn't.
-  const othersPresent = useSoloMembers(
+  // Between people it would sit there on every message, so it doesn't. Only
+  // a settled roster of agents counts as alone: while members or profiles
+  // load, the notice stays hidden rather than flash.
+  const alone = useSoloMembers(
     shared.session,
     shared.channelId,
     chat,
-  ).withPeople;
+  ).agentsOnly;
   return (
     <MessageComposer
       evidenceOwner={hostComposerProvenance}
@@ -414,9 +416,7 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
       // A started chat keeps the agents its messages tagged, as Solo does,
       // outside the text; people are tagged inline.
       agentRoute={chat}
-      {...(chat && !othersPresent
-        ? { untaggedNotice: <NoRecipientNotice /> }
-        : {})}
+      {...(chat && alone ? { untaggedNotice: <NoRecipientNotice /> } : {})}
       {...(replies.ask
         ? {
             repliesNotice: (focusComposer: () => void) => (
