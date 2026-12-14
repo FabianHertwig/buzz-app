@@ -128,12 +128,33 @@ export type LiveActivityMessage = Readonly<{
   own: boolean;
 }>;
 
+/** What a read in flight saw arrive, for replaying live messages onto its
+ * answer: each one's place in arrival order, and the rows the read started
+ * from. */
+type Replay = Readonly<{
+  arrival: ReadonlyMap<string, number>;
+  before: ReadonlyMap<string, ActivityRow>;
+}>;
+
 /** The relay's row already reflects this message: its preview is the
- * message, or newer. Seconds tie between different messages, so a tie
- * counts as not included. */
-const includes = (row: ActivityRow, message: LiveActivityMessage) =>
-  !!row.preview &&
-  (row.preview.id === message.id || row.preview.createdAt > message.createdAt);
+ * message, or one that arrived live after it. The preview the read started
+ * with predates it. The relay orders by arrival, not by the sender's clock,
+ * so `createdAt` decides only when neither is known. */
+function includes(
+  row: ActivityRow,
+  key: string,
+  message: LiveActivityMessage,
+  replay: Replay,
+) {
+  const { preview } = row;
+  if (!preview) return false;
+  if (preview.id === message.id) return true;
+  const later = replay.arrival.get(preview.id);
+  if (later !== undefined) return later > (replay.arrival.get(message.id) ?? 0);
+  if (replay.before.get(key)?.preview?.id === preview.id) return false;
+  // Seconds tie between different messages, so a tie counts as not included.
+  return preview.createdAt > message.createdAt;
+}
 
 /** A live message as applied, with when it arrived (seconds). */
 type LiveSeen = Readonly<{ message: LiveActivityMessage; at: number }>;
@@ -242,7 +263,7 @@ class ActivityList {
    * unmuted row unread. True when a listed row changed. `replay` re-applies
    * one seen while a read was in flight, leaving a row the relay's answer
    * already includes it in, and any read of it since. */
-  observe(message: LiveActivityMessage, at: number, replay = false) {
+  observe(message: LiveActivityMessage, at: number, replay?: Replay) {
     const thread =
       !!message.rootId &&
       this.touch(`thread:${message.rootId}`, message, at, replay);
@@ -258,11 +279,11 @@ class ActivityList {
     key: string | undefined,
     message: LiveActivityMessage,
     at: number,
-    replay: boolean,
+    replay: Replay | undefined,
   ) {
     const row = key ? this.rows.get(key) : undefined;
-    if (!row) return false;
-    if (replay && includes(row, message)) return false;
+    if (!key || !row) return false;
+    if (replay && includes(row, key, message, replay)) return false;
     const { id, pubkey, createdAt } = message;
     const unread = !message.own && (row.unread || !row.muted);
     this.put({ ...row, at, preview: { id, pubkey, createdAt }, unread }, true);
@@ -341,7 +362,18 @@ export type TimeOf = (messageId: string) => number | undefined;
 type MarkedAt = Readonly<{
   createdAt: number | undefined;
   shown: ActivityRow["preview"] | undefined;
+  /** Messages that arrived live after the mark, in its scope. */
+  arrived: Set<string>;
 }>;
+
+/** The scopes a live message touches, as `ActivityList.observe` does. */
+function scopesOf(message: LiveActivityMessage) {
+  const scopes: string[] = [];
+  if (message.rootId) scopes.push(`${message.channelId}/${message.rootId}`);
+  const timeline = !message.rootId || message.broadcast;
+  if (timeline && !message.agents) scopes.push(`${message.channelId}/`);
+  return scopes;
+}
 
 /** Marks from `send` the relay has not answered yet: held until the
  * carryover settles (the contract's step 4), then in flight, or owed a
@@ -351,7 +383,8 @@ class PendingMarks {
   shown: ReadIntent[] = [];
   private queued: ReadIntent[] = [];
   /** Each `mark_through`'s message time, when known here, and its row's
-   * preview when it was made, which stands in only without that time. */
+   * preview when it was made, which stands in only without that time, and
+   * what arrived live since. */
   private readonly seen = new Map<ReadIntent, MarkedAt>();
   private release: (() => void) | undefined;
   gate: Promise<void>;
@@ -370,9 +403,17 @@ class PendingMarks {
         this.seen.set(intent, {
           createdAt: timeOf(intent.messageId),
           shown: list.previewOf(intent),
+          arrived: new Set(),
         });
     this.shown.push(...intents);
     this.queued.push(...intents);
+  }
+
+  /** A live message, which no mark made before it covers. */
+  arrive(message: LiveActivityMessage) {
+    const scopes = scopesOf(message);
+    for (const [intent, marked] of this.seen)
+      if (scopes.includes(scopeKey(intent))) marked.arrived.add(message.id);
   }
 
   /** The marks not yet sent, now leaving. */
@@ -400,14 +441,17 @@ class PendingMarks {
 
   /** A `mark_through` reads its row only while the row's preview is the
    * message it marked, or older: a message that came after it, held or in
-   * flight, is still unread. Without the marked message's time, what the row
-   * showed when marked stands in for it. Seconds tie between different
-   * messages, so a tie with another message is newer. */
+   * flight, is still unread. One that arrived live after the mark is newer
+   * whatever its sender's clock says. Otherwise, without the marked
+   * message's time, what the row showed when marked stands in for it.
+   * Seconds tie between different messages, so a tie with another message is
+   * newer. */
   private covers(intent: ReadIntent, view: ActivityList) {
     if (intent.type !== "mark_through") return true;
     const preview = view.previewOf(intent);
     if (!preview || preview.id === intent.messageId) return true;
-    const { createdAt, shown } = this.seen.get(intent) ?? {};
+    const { createdAt, shown, arrived } = this.seen.get(intent) ?? {};
+    if (arrived?.has(preview.id)) return false;
     if (createdAt !== undefined) return preview.createdAt < createdAt;
     return (
       !!shown &&
@@ -579,6 +623,7 @@ export class ActivityStore {
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
+    const before = new Map(list.rows);
     const live: LiveSeen[] = [];
     this.live = live;
     try {
@@ -586,7 +631,9 @@ export class ActivityStore {
       if (this.closed) return;
       // Cleared meanwhile: this read was for what came before.
       if (epoch !== this.epoch) return;
-      for (const { message, at } of live) next.observe(message, at, true);
+      const arrival = new Map(live.map((seen, at) => [seen.message.id, at]));
+      for (const { message, at } of live)
+        next.observe(message, at, { arrival, before });
       this.list = next;
       this.failures = 0;
       this.retryAt = 0;
@@ -803,6 +850,7 @@ export class ActivityStore {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
     this.live?.push({ message, at });
+    this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
   }
 

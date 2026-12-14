@@ -769,6 +769,30 @@ test("a live message that lands during a read stays applied after it", async () 
   });
   await during(live(hex("2"), 1796743100));
   expect(unread()).toBe(true);
+  // The relay orders by arrival, not by the sender's clock: an older-stamped
+  // message is not in an answer that still shows the preview the read
+  // started with.
+  relay.read({
+    rows: [readRow(hex("2"), 1796743100)],
+    totals: null,
+    marker: "104.0",
+  });
+  await during(live(hex("3"), 1796743050));
+  expect(unread()).toBe(true);
+  // But a preview that arrived live after the message includes it, whatever
+  // its stamp.
+  relay.read({
+    rows: [readRow(hex("5"), 1796743200)],
+    totals: null,
+    marker: "105.0",
+  });
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.observe(live(hex("4"), 1796743300));
+  store.observe(live(hex("5"), 1796743200));
+  reads.release();
+  await reading;
+  expect(unread()).toBe(false);
 });
 
 test("a held mark does not hide a message that arrives after it", async () => {
@@ -797,6 +821,28 @@ test("a held mark does not hide a message that arrives after it", async () => {
   });
   await store.sync();
   expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+test("a held mark does not cover a message that arrives after it with an older stamp", async () => {
+  // Marked through A (stamped 100), then another device's B (stamped 99)
+  // arrives: the relay orders by arrival, so B is unread.
+  const { store } = loaded([
+    conversationRow(CHANNEL, { preview: hex("a"), createdAt: 100 }),
+  ]);
+  await store.sync();
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("a"),
+      },
+    ],
+    () => 100,
+  );
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+  store.observe(live(hex("b"), 99));
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
 });
 
 test("a held mark through an older message leaves the row's newer preview unread", async () => {
