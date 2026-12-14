@@ -136,6 +136,27 @@ test("a failed read keeps the last rows, marks them stale and waits out Retry-Af
   expect(store.snapshot().status).toBe("ready");
 });
 
+test("an owed mark waits out a failed read's backoff before its retry", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_000_000);
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
+  relay.read({}, { status: 429, headers: { "retry-after": "30" } });
+  await store.send([{ type: "mark_unread", target: { channelId: CHANNEL } }]);
+  // The read the send asked for, still in flight.
+  await store.sync();
+  // It failed: the owed retry waits with it.
+  expect(store.snapshot().status).toBe("stale");
+  expect(relay.writes()).toHaveLength(1);
+  relay.read({ rows: [], marker: "102.0" });
+  relay.write(applied(1));
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(relay.writes()).toHaveLength(2);
+  expect(relay.writes()[1]?.body).toEqual(relay.writes()[0]?.body);
+});
+
 test("a retry timer that fires before the clock reaches its time still reads", async () => {
   vi.useFakeTimers();
   const relay = scriptedRelay();
@@ -334,6 +355,37 @@ test("an owed retry for an unlisted scope survives a mark for another one", asyn
           .intents[0]?.target.channel_id,
     );
   expect(targets.slice(0, 4)).toEqual([OTHER, OTHER, DM, OTHER]);
+});
+
+test("a clear while an owed retry is out sends no mark queued before it", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const target = { channelId: CHANNEL };
+  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
+  relay.read({ rows: [], marker: "101.0" });
+  await store.send([{ type: "mark_unread", target }]);
+  const writes = holdRequests(relay, "write");
+  relay.write(applied(1));
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const sending = store.send([
+    { type: "mark_through", target, messageId: hex("a") },
+  ]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  store.clear();
+  writes.release();
+  await sending;
+  // Only the first send and the owed retry reached the relay.
+  expect(
+    relay
+      .writes()
+      .flatMap((request) =>
+        (request.body as { intents: { type: string }[] }).intents.map(
+          (intent) => intent.type,
+        ),
+      ),
+  ).toEqual(["mark_unread", "mark_unread"]);
+  expect(store.snapshot().rows.size).toBe(0);
 });
 
 test("a retry still unknown gives way to a newer mark for its scope", async () => {
@@ -652,6 +704,8 @@ test("an unknown mark stays owed when a later one for its scope does not cover i
     outcomes: [unknown, "applied", unknown, "applied", unknown, "applied"],
   });
   relay.write({ outcomes: ["applied", "applied", "applied"] });
+  // The retries follow the read after the write.
+  relay.read({ rows: [], marker: "101.0" });
   await store.send([
     { type: "mark_read", target, messageId: hex("a") },
     { type: "mark_read", target, messageId: hex("b") },
@@ -697,15 +751,18 @@ function holdReads(relay: ReturnType<typeof scriptedRelay>) {
   };
 }
 
-/** Reads, with `message` arriving while the read is in flight. */
+/** Reads, with `message` arriving while the read is in flight, and
+ * counting as a mention when `mention`. */
 async function readDuring(
   store: ReturnType<typeof createActivityStore>,
   reads: ReturnType<typeof holdReads>,
   message: ReturnType<typeof live>,
+  mention = false,
 ) {
   const reading = store.sync();
   await vi.waitFor(() => expect(reads.waiting()).toBe(true));
   store.observe(message);
+  if (mention) store.mentioned(message);
   reads.release();
   await reading;
 }
@@ -755,6 +812,171 @@ test("a live message that lands during a read stays applied after it", async () 
   });
   await during(live(hex("2"), 1796743100));
   expect(unread()).toBe(true);
+  // The relay orders by arrival, not by the sender's clock: an older-stamped
+  // message is not in an answer that still shows the preview the read
+  // started with.
+  relay.read({
+    rows: [readRow(hex("2"), 1796743100)],
+    totals: null,
+    marker: "104.0",
+  });
+  await during(live(hex("3"), 1796743050));
+  expect(unread()).toBe(true);
+  // But a preview that arrived live after the message includes it, whatever
+  // its stamp.
+  relay.read({
+    rows: [readRow(hex("5"), 1796743200)],
+    totals: null,
+    marker: "105.0",
+  });
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.observe(live(hex("4"), 1796743300));
+  store.observe(live(hex("5"), 1796743200));
+  reads.release();
+  await reading;
+  expect(unread()).toBe(false);
+});
+
+test("a live mention counts after a read that brings no totals, and once when they include it", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  const reads = holdReads(relay);
+  const mentions = () => store.snapshot().totals?.mention;
+  const during = (id: string, createdAt: number) =>
+    readDuring(store, reads, live(id, createdAt), true);
+  // A `since` read that answers with nothing changed: the mention stays.
+  relay.read({ rows: [], totals: null, marker: "101.0" });
+  await during(hex("c"), 1796742900);
+  expect(mentions()).toBe(1);
+  // Totals that already count it, with its row, are not bumped again.
+  relay.read({
+    rows: [
+      conversationRow(CHANNEL, { preview: hex("e"), createdAt: 1796742950 }),
+    ],
+    totals: totals({ channel: 1, mention: 2 }),
+    marker: "102.0",
+  });
+  await during(hex("e"), 1796742950);
+  expect(mentions()).toBe(2);
+  // Totals from before it do not count it, so it is added.
+  relay.read({
+    rows: [
+      conversationRow(CHANNEL, { preview: hex("e"), createdAt: 1796742950 }),
+    ],
+    totals: totals({ channel: 1, mention: 2 }),
+    marker: "103.0",
+  });
+  await during(hex("f"), 1796743000);
+  expect(mentions()).toBe(3);
+});
+
+/** Answers a `since` read from the page scripted for its marker, whenever
+ * asked; `asked` lists the markers read. Other requests go on to the relay. */
+function sinceRelay(
+  relay: ReturnType<typeof scriptedRelay>,
+  pages: Record<string, unknown>,
+) {
+  const request = relay.host.request;
+  const asked: string[] = [];
+  relay.host.request = async (path, body, signal) => {
+    const since = /since=([0-9.]+)/.exec(path)?.[1];
+    const page = body === undefined && since ? pages[since] : undefined;
+    if (!page) return request(path, body, signal);
+    asked.push(since as string);
+    return new Response(JSON.stringify(page));
+  };
+  return asked;
+}
+
+const mark = {
+  type: "mark_through",
+  target: { channelId: CHANNEL },
+  messageId: hex("a"),
+} as const;
+
+test("a write answered after a read moved the marker is read again from where it was sent", async () => {
+  const { relay, store, storage } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const row = () => store.snapshot().rows.get(`channel:${CHANNEL}`);
+  // The write is answered with the read copy of an old, quiet conversation.
+  const writes = holdRequests(relay, "write");
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const sending = store.send([mark]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // Meanwhile another device flagged it unread, and a read saved that under
+  // a newer marker, after which nothing newer touches the row.
+  const flagged = conversationRow(CHANNEL);
+  const asked = sinceRelay(relay, {
+    "100.5": {
+      rows: [flagged],
+      totals: totals({ channel: 1 }),
+      marker: "101.0",
+    },
+    "101.0": { rows: [], totals: null, marker: "101.0" },
+  });
+  const reading = store.sync();
+  await vi.waitFor(() =>
+    expect(storage.value).toMatchObject({ marker: "101.0" }),
+  );
+  const reads = holdReads(relay);
+  writes.release();
+  await sending;
+  // What is saved now restarts from the marker the write was sent at.
+  const saved = JSON.parse(JSON.stringify(storage.value));
+  expect(saved).toMatchObject({ marker: "100.5" });
+  const later = scriptedRelay();
+  const redelivered = sinceRelay(later, {
+    "100.5": {
+      rows: [flagged],
+      totals: totals({ channel: 1 }),
+      marker: "101.0",
+    },
+  });
+  const restarted = createActivityStore({
+    host: later.host,
+    storage: memoryStorage(saved),
+  });
+  await restarted.sync();
+  expect(redelivered).toEqual(["100.5"]);
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  // The running store reads again too, and the flag comes back.
+  reads.release();
+  await reading;
+  expect(asked).toEqual(["100.5", "100.5"]);
+  expect(row()?.unread).toBe(true);
+  expect(store.snapshot().totals?.channel).toBe(1);
+});
+
+test("a write answered while a read is in flight lands over what the read returns", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const asked = sinceRelay(relay, {
+    "100.5": { rows: [], totals: null, marker: "101.0" },
+  });
+  const reads = holdReads(relay);
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  const sending = store.send([mark]);
+  await vi.waitFor(() => expect(relay.writes()).toHaveLength(1));
+  // Every read is held, the one that follows too.
+  await vi.waitFor(() => {
+    reads.release();
+    expect(asked).toHaveLength(2);
+  });
+  await Promise.all([reading, sending]);
+  // The read returned nothing and installed the list it started from; the
+  // write's row is not lost under it, and a read from before follows.
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+  expect(store.snapshot().totals?.channel).toBe(0);
+  expect(asked).toEqual(["100.5", "100.5"]);
 });
 
 test("a held mark does not hide a message that arrives after it", async () => {
@@ -783,6 +1005,28 @@ test("a held mark does not hide a message that arrives after it", async () => {
   });
   await store.sync();
   expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+test("a held mark does not cover a message that arrives after it with an older stamp", async () => {
+  // Marked through A (stamped 100), then another device's B (stamped 99)
+  // arrives: the relay orders by arrival, so B is unread.
+  const { store } = loaded([
+    conversationRow(CHANNEL, { preview: hex("a"), createdAt: 100 }),
+  ]);
+  await store.sync();
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("a"),
+      },
+    ],
+    () => 100,
+  );
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+  store.observe(live(hex("b"), 99));
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
 });
 
 test("a held mark through an older message leaves the row's newer preview unread", async () => {
@@ -898,4 +1142,184 @@ test("Clear cache forgets the saved list but keeps the carryover and mute flags"
   // Erasing the partition forgets the flags too.
   purgeActivityStorage(relayPartition(origin, ME));
   expect(values.size).toBe(0);
+});
+
+const markUnread = {
+  type: "mark_unread",
+  target: { channelId: CHANNEL },
+} as const;
+
+test("a mark the relay never answered survives a restart and is sent again", async () => {
+  const { store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  // Offline: the write gets no answer.
+  await store.send([markUnread]);
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+  // Stable builds read the list from this record and ignore `intents`.
+  expect(storage.value).toMatchObject({
+    v: 1,
+    marker: "100.5",
+    rows: [{ id: CHANNEL, unread: false }],
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  store.dispose();
+
+  const again = scriptedRelay();
+  const restarted = createActivityStore({ host: again.host, storage });
+  // The saved relay row is read; the owed mark still shows over it.
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  again.read({ rows: [], marker: "101.0" });
+  again.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
+  again.read({ rows: [], marker: "102.0" });
+  await restarted.sync();
+  await vi.waitFor(() => expect(again.writes()).toHaveLength(1));
+  expect(again.writes()[0]?.body).toEqual({
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+});
+
+test("a mark held before any list has loaded is saved and sent after the carryover on restart", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createActivityStore({ host: relay.host, storage });
+  void store.send([markUnread]);
+  expect(storage.value).toEqual({
+    v: 1,
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  store.dispose();
+
+  const restarted = createActivityStore({ host: relay.host, storage });
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  relay.write(applied(1));
+  await restarted.sync();
+  expect(relay.writes()).toEqual([]);
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  restarted.settleCarryover();
+  await vi.waitFor(() => expect(relay.writes()).toHaveLength(1));
+  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+});
+
+test("clear drops the marks still owed", async () => {
+  const { store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  await store.send([markUnread]);
+  store.clear();
+  expect(storage.value).toBeUndefined();
+  const restarted = createActivityStore({
+    host: scriptedRelay().host,
+    storage,
+  });
+  expect(restarted.snapshot().rows.size).toBe(0);
+});
+
+test("retain drops the rows of a channel the viewer lost, from memory and disk, for a read already in flight too", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL),
+    threadRow(ROOT, CHANNEL),
+    conversationRow(DM, { kind: "dm", unread: false }),
+  ]);
+  await store.sync();
+  const reads = holdReads(relay);
+  relay.read({
+    rows: [conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)],
+    marker: "101.0",
+  });
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.retain((id) => id !== CHANNEL);
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(store.snapshot().totals).toEqual(totals());
+  // Nothing is saved: a restart reads page one, as the store does next.
+  expect(storage.value).toBeUndefined();
+  // The store reads page one after the loss: a `since` read would never
+  // send a dropped row again. The relay lists the channel once more, as
+  // after a grant back.
+  relay.read(
+    firstPage([conversationRow(CHANNEL), conversationRow(DM, { kind: "dm" })], {
+      marker: "102.0",
+    }),
+  );
+  reads.release();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(storage.value).toBeUndefined();
+  // A read begun after the loss is the relay's word again.
+  reads.release();
+  await reading;
+  expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500");
+  expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
+});
+
+test("retain keeps a write in flight from restoring a lost channel's row, and stops resending its marks", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const writes = holdRequests(relay, "write");
+  relay.write({
+    outcomes: [{ status: "unknown", retryable: true }],
+    rows: [conversationRow(CHANNEL, { unread: true })],
+  });
+  const sending = store.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  relay.read(firstPage([]));
+  store.retain(() => false);
+  expect(store.snapshot().rows.size).toBe(0);
+  writes.release();
+  await sending;
+  expect(store.snapshot().rows.size).toBe(0);
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
+});
+
+test("retain keeps an owed retry in flight from coming back owed", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const unknown = { outcomes: [{ status: "unknown", retryable: true }] };
+  relay.write(unknown);
+  relay.read({ rows: [], marker: "101.0" });
+  const writes = holdRequests(relay, "write");
+  const sending = store.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  writes.release();
+  await sending;
+  // The retry follows the read the send asked for.
+  relay.write(unknown);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  relay.read(firstPage([]));
+  store.retain(() => false);
+  writes.release();
+  await vi.waitFor(() =>
+    expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500"),
+  );
+  expect(storage.value).not.toHaveProperty("intents");
+});
+
+test("retain drops a held mark for a lost channel, so the carryover sends none", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+    conversationRow(DM, { kind: "dm" }),
+  ]);
+  await store.sync();
+  const sending = store.send([markUnread]);
+  relay.read(firstPage([conversationRow(DM, { kind: "dm" })]));
+  store.retain((id) => id !== CHANNEL);
+  store.settleCarryover();
+  await sending;
+  expect(relay.writes()).toEqual([]);
 });

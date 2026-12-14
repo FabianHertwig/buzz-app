@@ -141,19 +141,24 @@ function channelSnapshot(
   // An unread thread is attention, as an unread reply is on the NIP-RS path.
   const attention = Math.max(counts.attention, unreadThreads);
   // With the timeline read, observed is the attention alone, so a channel is
-  // not bold for a thread's reply.
-  const observed =
-    counts.observed > 0 ? Math.max(counts.observed, attention) : attention;
+  // not bold for a thread's reply. An unread timeline keeps its own
+  // contribution beside the threads' attention, so it stays bold for its
+  // ordinary backlog.
+  const timelineObserved =
+    counts.observed > 0 ? Math.max(counts.observed, counts.attention) : 0;
+  const observed = timelineObserved + (attention - counts.attention);
   return Object.freeze({
     ...base,
     observedCount: observed,
     attentionCount: attention,
-    manual: "none",
+    // The relay never lists a muted row as unread, so a mark on it is local
+    // alone: keep it, or Mark as unread would do nothing.
+    manual: row.muted ? base.manual : "none",
     row: Object.freeze({
       observedCount: observed,
       attentionCount: attention,
       threadCount: unreadThreads,
-      markedCount: 0,
+      markedCount: row.muted ? (base.row?.markedCount ?? 0) : 0,
     }),
   });
 }
@@ -174,6 +179,13 @@ const readOnRelay = (row: ActivityRow | undefined) =>
  * item holds may be timeline messages, so then the timeline row must be read
  * too. */
 function itemRows(item: InboxItem, index: RowIndex, event: EventLookup) {
+  const rows = leadRows(item, index, event);
+  return item.target.kind === "channel"
+    ? [...rows, ...replyRows(item, index, event)]
+    : rows;
+}
+
+function leadRows(item: InboxItem, index: RowIndex, event: EventLookup) {
   const { target } = item;
   const conversation = index.conversation.get(item.channelId);
   if (target.kind === "thread") return threadItemRows(item, target, index);
@@ -186,6 +198,20 @@ function itemRows(item: InboxItem, index: RowIndex, event: EventLookup) {
   if (target.kind !== "channel" || !item.rootId) return [conversation];
   const thread = index.thread.get(item.rootId);
   return item.threadOnly ? [thread] : [conversation, thread];
+}
+
+/** The thread rows of every reply a DM item holds. The item groups the whole
+ * conversation, so its first message names only one scope: with a timeline
+ * message first, or one thread read already, a later unread reply would go
+ * unchecked. */
+function replyRows(item: InboxItem, index: RowIndex, event: EventLookup) {
+  const roots = new Set<string>();
+  for (const id of item.messageIds) {
+    const found = event(id);
+    const root = found && threadReference(found)?.rootId;
+    if (root) roots.add(root);
+  }
+  return [...roots].map((root) => index.thread.get(root));
 }
 
 /** A thread item's rows: its thread, and the timeline when it holds the root. */
@@ -206,6 +232,25 @@ function unknownRootRow(item: InboxItem, index: RowIndex, event: EventLookup) {
   const found = event(item.messageId);
   const root = found && threadReference(found)?.rootId;
   return root ? index.thread.get(root) : undefined;
+}
+
+/** An item, and its mention projection, shown read once the relay lists all
+ * its rows as read. It stays in the Inbox, as the NIP-RS path keeps recent
+ * read conversations: Activity's own filter decides whether a read one shows. */
+function relayRead(
+  item: InboxItem,
+  index: RowIndex,
+  event: EventLookup,
+): InboxItem {
+  const mention = item.mention && relayRead(item.mention, index, event);
+  const read = itemRows(item, index, event).every(readOnRelay);
+  const unread = item.unreadCount > 0 || item.manual || !!item.moreUnread;
+  if (!read || !unread)
+    return mention === item.mention
+      ? item
+      : Object.freeze({ ...item, mention });
+  const { moreUnread: _, ...rest } = item;
+  return Object.freeze({ ...rest, unreadCount: 0, manual: false, mention });
 }
 
 /** Memoises `derive(input)` by the identity of every input, so a consumer
@@ -286,13 +331,17 @@ class ActivityIntents {
   }
 
   /** Whether a mark clears this row: it is unread on the relay, or it is
-   * muted and local evidence still shows attention, as a mention gets through
-   * a mute but a muted row is never `unread`. */
+   * muted and local evidence still shows attention or a mark, as a mention
+   * gets through a mute and a mark stays local, but a muted row is never
+   * `unread`. */
   private attending(row: ActivityRow) {
+    if (row.unread) return true;
+    if (!row.muted) return false;
+    const local = this.base.snapshot(rowTarget(row));
     return (
-      row.unread ||
-      (row.muted &&
-        (this.base.snapshot(rowTarget(row)).attentionCount ?? 0) > 0)
+      (local.attentionCount ?? 0) > 0 ||
+      local.manual !== "none" ||
+      !!local.row?.markedCount
     );
   }
 
@@ -389,9 +438,7 @@ function rowViews(
   const inboxView = memo((inbox: InboxSnapshot, index: RowIndex) =>
     Object.freeze({
       ...inbox,
-      items: inbox.items.filter(
-        (item) => !itemRows(item, index, event).every(readOnRelay),
-      ),
+      items: inbox.items.map((item) => relayRead(item, index, event)),
     }),
   );
   const threadView = memo(threadSnapshot);

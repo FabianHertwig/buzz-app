@@ -72,10 +72,12 @@ import { plainText } from "../markdown/plain-text";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import type { DetailsState } from "./DetailsMessage";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
+import { findMessageRenderer } from "../conversation/MessageBody";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
   publicMessageNeighbor,
+  ownsSurface,
 } from "./message-grouping";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { ChannelJoinNotice } from "./ChannelJoinNotice";
@@ -155,7 +157,8 @@ export type ThreadPanelProps = {
   headerActions?: ReactNode | undefined;
   /** Saved drafts may compose only against a verified matching root. */
   requireReadyRoot?: boolean | undefined;
-  onDraftSaved?: (() => void) | undefined;
+  /** The composer cleaned up a sent draft; see MessageComposer's. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** The hosting preview may track delivery of this exact outgoing message. */
   onSend?: ((id: string) => void) | undefined;
   active?: boolean | undefined;
@@ -848,6 +851,11 @@ function ThreadMessages({
     view.snapshot,
     view.snapshot,
   );
+  const messageRenderers = useSyncExternalStore(
+    extensions?.messages?.subscribe ?? noSubscribe,
+    extensions?.messages?.snapshot ?? noContributions,
+    noContributions,
+  );
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
     channelId,
@@ -965,8 +973,18 @@ function ThreadMessages({
     session.agentChoices.snapshot,
     session.agentChoices.snapshot,
   );
+  // Only this level seeds the reply box: the root and the replies directly
+  // under it. A branch's nested replies are its own level, as on mobile, even
+  // before their parent's page loads.
+  const levelRows = useMemo(() => {
+    const root = snapshot.root;
+    const level = snapshot.replies.filter(
+      (row) => !row.replyParentId || row.replyParentId === root?.id,
+    );
+    return root ? [root, ...level] : level;
+  }, [snapshot.root, snapshot.replies]);
   // Remembered agents follow the viewer's latest message here, not the root.
-  // Before the viewer writes, a thread that only one of their own agents has
+  // Before the viewer writes, a level that only one of their own agents has
   // written in is addressed to that agent; any other author ends that. Rows
   // resumed from a closed view, or missing older pages, may not be the whole
   // thread, so they never seed it. Keyed by the root, so the agent's next
@@ -974,7 +992,9 @@ function ThreadMessages({
   // first page lands: the seeded root is not yet the thread.
   const threadSeed = useMemo(() => {
     if (snapshot.status !== "ready") return undefined;
-    const own = rows.filter((row) => row.authorId === session.viewer).at(-1);
+    const own = levelRows
+      .filter((row) => row.authorId === session.viewer)
+      .at(-1);
     const root = snapshot.root;
     if (
       own ||
@@ -984,7 +1004,7 @@ function ThreadMessages({
       snapshot.resumed
     )
       return own;
-    return rows.every((row) => row.authorId === root.authorId) &&
+    return levelRows.every((row) => row.authorId === root.authorId) &&
       agentChoices.identities.some(
         (choice) => choice.pubkey === root.authorId && !choice.deleting,
       )
@@ -996,7 +1016,7 @@ function ThreadMessages({
     snapshot.canLoadMore,
     snapshot.limited,
     snapshot.resumed,
-    rows,
+    levelRows,
     session.viewer,
     agentChoices,
   ]);
@@ -2481,15 +2501,24 @@ function ThreadMessages({
           ? siblings[index + 1]
           : publicMessageNeighbor(siblings, index, 1);
       const children = tree.children.get(row.id);
+      const previousRow =
+        row.audience === "agents"
+          ? previousReply
+          : publicMessageNeighbor(siblings, index, -1);
       const continuation =
         !!previousReply &&
         previousReply !== snapshot.root &&
         previousParent === parent &&
-        continuesMessageGroup(
-          row.audience === "agents"
-            ? previousReply
-            : publicMessageNeighbor(siblings, index, -1),
-          row,
+        continuesMessageGroup(previousRow, row);
+      // Only the directly rendered row above: an activity group drawn in
+      // between keeps its own gap.
+      const previousOwnsSurface =
+        continuation &&
+        !!previousRow &&
+        previousRow === previousReply &&
+        ownsSurface(
+          previousRow,
+          findMessageRenderer(messageRenderers, previousRow),
         );
       // Day dividers mark only the top level. A branch's replies can be later
       // than the next top-level reply, so dividers inside one would read out of
@@ -2546,6 +2575,7 @@ function ThreadMessages({
             row={row}
             getThreadRoot={getThreadRoot}
             stackPrevious={inside || continuation}
+            previousOwnsSurface={!inside && previousOwnsSurface}
             stackNext={
               inside ||
               presentation.bubbleAnchors.has(row.id) ||
@@ -3436,3 +3466,7 @@ function contentTop(row: HTMLElement) {
   return (row.querySelector(contentSelector) ?? row).getBoundingClientRect()
     .top;
 }
+
+const noSubscribe = () => () => {};
+const emptyContributions: readonly never[] = [];
+const noContributions = () => emptyContributions;

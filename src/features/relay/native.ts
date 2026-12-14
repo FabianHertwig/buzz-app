@@ -23,9 +23,10 @@ import { listen } from "@tauri-apps/api/event";
 import type { EventTemplate } from "nostr-tools";
 import { communityDestination, relayOrigin } from "../communities/destination";
 import {
-  audioDemuxer,
+  audioUploadDemuxer,
   isHeic,
   isVoiceNote,
+  preparedAudioName,
   videoDemuxer,
 } from "./video-preparation";
 import {
@@ -346,14 +347,10 @@ async function nativeAttachmentUpload(
   if (!file.size || file.size > UPLOAD_MAX_BYTES) throw new UploadError("size");
   const header = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
   signal.throwIfAborted();
-  const voice = isVoiceNote(file.name);
+  const audio = audioUploadDemuxer(file.name, header);
+  const voice = isVoiceNote(file.name) || !!audio;
   const heic = !voice && isHeic(header, file.name);
-  if (voice && file.size > 128 * 1024 * 1024) throw new UploadError("size");
-  const demuxer = voice
-    ? audioDemuxer(header)
-    : heic
-      ? "mov"
-      : videoDemuxer(header);
+  const demuxer = voice ? audio : heic ? "mov" : videoDemuxer(header);
   if (!demuxer) {
     if (voice || file.type.startsWith("video/")) throw new UploadError("video");
     return hostUpload(
@@ -378,7 +375,9 @@ async function nativeAttachmentUpload(
   bounded.throwIfAborted();
   const body = await readUploadResponse(response);
   const type = heic ? "image/jpeg" : "video/mp4";
-  const name = `${file.name.replace(/\.[^.]+$/, "") || "Attachment"}.${heic ? "jpg" : "mp4"}`;
+  const name = voice
+    ? preparedAudioName(file.name)
+    : `${file.name.replace(/\.[^.]+$/, "") || "Attachment"}.${heic ? "jpg" : "mp4"}`;
   bounded.throwIfAborted();
   const size = (body as { size?: number } | null)?.size;
   if (

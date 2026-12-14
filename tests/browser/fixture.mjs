@@ -175,6 +175,9 @@ export const test = base.extend({
   firstSeenHistory: [false, { option: true }],
   // Opt-in perf workload: let modeled HTTP pages arrive during wheel input.
   olderPageDelayMs: [null, { option: true }],
+  // Opt-in perf workload: every production-broker read takes this long, and
+  // older pages are served instead of held.
+  relayLatencyMs: [0, { option: true }],
   holdThreadPages: [false, { option: true }],
   membershipActivity: [false, { option: true }],
   // Joins newer than all alpha history, by distinct new members.
@@ -278,6 +281,7 @@ export const test = base.extend({
       shortMessages,
       firstSeenHistory,
       olderPageDelayMs,
+      relayLatencyMs,
       holdThreadPages,
       membershipActivity,
       membershipBurst,
@@ -2555,6 +2559,9 @@ export const test = base.extend({
                 },
               }
             : {}),
+          ...(relayLatencyMs
+            ? { latencyMs: relayLatencyMs, holdOlder: false }
+            : {}),
           discovery: (community) => ({
             self: getPublicKey(relayKey),
             ...(scheduledSends
@@ -3190,6 +3197,7 @@ export const test = base.extend({
         pending,
         served,
         histories,
+        targetEvents,
         // Signed device-cache input for the startup scale journey; same modeled
         // wire responses as a real roster/head read, without visiting every row.
         startupCache() {

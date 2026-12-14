@@ -107,13 +107,13 @@ export function agentSections({
       label: title,
       render: () => (
         <EditorBase
-          key={
+          key={`${role === "settings" ? agent.type : ""}:${
             reconcilesConfig
               ? "reconciled"
               : agent.configProblem
                 ? "unavailable"
                 : "available"
-          }
+          }`}
           agents={agents}
           agent={agent}
           openVersionHistory={recoverable ? openVersionHistory : undefined}

@@ -207,3 +207,34 @@ it("only a mention bumps the live mention total, not a DM, agent chatter or attr
   live(message(h.peer, CHANNEL, "hey you", 23, tagged));
   expect(mentions()).toBe(1);
 });
+
+it("a channel marked unread while muted keeps its flag until Mark all as read clears it", async () => {
+  const muted = {
+    ...saved(false),
+    rows: [conversationRow(CHANNEL, { unread: false, muted: true })],
+  };
+  const h = setup(memoryStorage(muted));
+  const { unread } = h.session;
+  const target = { kind: "channel", channelId: CHANNEL } as const;
+  await unread.markUnreadLocal(target);
+  // The relay never lists a muted row as unread, so the flag is local alone:
+  // the menu offers Mark as read and the marked filter finds the channel.
+  expect(h.snapshot().manual).not.toBe("none");
+  expect(rowUnread(h.snapshot(), false, true)).toBe(true);
+  await unread.markAllChannelsRead();
+  expect(h.snapshot().manual).toBe("none");
+  expect(h.snapshot().row?.markedCount).toBe(0);
+  // Unmuted, nothing comes back.
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+});
+
+it("losing a channel drops its relay row, saved and shown, before any later read", () => {
+  const storage = memoryStorage(saved(true));
+  const h = setup(storage);
+  expect(h.session.relayActivity?.snapshot().rows.size).toBe(1);
+  // The roster no longer lists the viewer.
+  h.receive([roster(h.relayKey, CHANNEL, [h.peer.pubkey], 20)]);
+  expect(h.session.relayActivity?.snapshot().rows.size).toBe(0);
+  // Saved without it, and without a marker, so a restart reads page one.
+  expect(storage.value).toBeUndefined();
+});

@@ -3738,6 +3738,34 @@ it("channel read atomically clears owned marks through the click, preserving oth
   expect(h.session.channels.window("room").rows).toHaveLength(0);
 });
 
+it("mark all limited to channel ids reads only those it may", async () => {
+  const h = setup();
+  h.grant("room");
+  h.grant("other");
+  h.grant("revoked");
+  h.emit([
+    message(h.alice, "room", "one", 11),
+    message(h.alice, "other", "two", 12),
+    message(h.alice, "revoked", "three", 13),
+  ]);
+  clock(0);
+  const unread = h.session.unread;
+  await unread.ensure();
+  h.emit([roster(h.relay, "revoked", [], 20)]);
+  const revision = h.journal()?.revision;
+  // An empty workspace marks nothing rather than the whole community.
+  expect(await unread.markAllChannelsRead(new Set())).toEqual([]);
+  expect(
+    await unread.markAllChannelsRead(new Set(["revoked", "unknown"])),
+  ).toEqual([]);
+  expect(h.journal()?.revision).toBe(revision);
+  expect(await unread.markAllChannelsRead(new Set(["room"]))).toHaveLength(1);
+  expect(h.journal()?.state.frontiers).toEqual({ room: 11 });
+  expect(
+    unread.snapshot({ kind: "channel", channelId: "other" }),
+  ).toMatchObject({ observedCount: 1 });
+});
+
 it("mark all serialises channel reads over listed channels, skips read ones and finishes the sweep past a failure", async () => {
   const h = setup();
   h.grant("room");

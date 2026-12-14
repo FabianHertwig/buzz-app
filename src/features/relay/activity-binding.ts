@@ -53,7 +53,7 @@ function liveObserver(
         message.mentionsViewer &&
         base.attention(message.channelId, message.id).category === "mention"
       )
-        store.mentioned();
+        store.mentioned(message);
     }
   };
 }

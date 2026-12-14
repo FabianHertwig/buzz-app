@@ -95,6 +95,14 @@ function leftOutMentions(
   return top + replies;
 }
 
+type RelayCount = Readonly<{
+  state: CommunityUnread;
+  stale: boolean;
+  /** The left-out channels whose mention evidence the count subtracted: it
+   * changes when theirs does. */
+  leftOut: readonly string[];
+}>;
+
 /** The session's unread from the relay, when it serves `/buzz/v1` and its
  * list has loaded, counting only `channels` and, until mutes have moved,
  * leaving out channels muted in preferences; `stale` when the last read
@@ -108,7 +116,7 @@ function relayCounter(session: RelaySession) {
         key: readonly unknown[];
         /** The activity evidence the value read, by channel. */
         evidence: readonly (readonly [string, ThreadActivitySnapshot])[];
-        value: { state: CommunityUnread; stale: boolean } | undefined;
+        value: RelayCount | undefined;
       }
     | undefined;
   return (
@@ -139,9 +147,32 @@ function relayCounter(session: RelaySession) {
         return leftOutMentions(read, relay.rows, channelId);
       },
     });
-    const value = state && { state, stale: relay.status === "stale" };
+    const value = state && {
+      state,
+      stale: relay.status === "stale",
+      leftOut: evidence.map(([id]) => id),
+    };
     last = { key, evidence, value };
     return value;
+  };
+}
+
+/** Left-out channels hear only their own evidence changes, so the relay count
+ * listens to each one whose mentions it subtracted. */
+function leftOutWatcher(session: RelaySession, changed: () => void) {
+  const stops = new Map<string, () => void>();
+  return {
+    watch(ids: readonly string[]) {
+      const wanted = new Set(ids);
+      for (const [id, stop] of stops)
+        if (!wanted.has(id)) {
+          stop();
+          stops.delete(id);
+        }
+      for (const id of wanted)
+        if (!stops.has(id))
+          stops.set(id, session.unread.subscribeActivity(id, changed));
+    },
   };
 }
 
@@ -163,49 +194,110 @@ export function observeCommunityUnread(
   known = false,
 ) {
   let closed = false;
-  type Watch = { id: string; stop: () => void; target: ReadTarget };
+  type Watch = {
+    id: string;
+    stop: () => void;
+    target: ReadTarget;
+    unread: boolean;
+    attention: number;
+    observed: boolean;
+    unsampled: boolean;
+    stale: boolean;
+  };
   const channels = new Map<string, Watch>();
   let watches: Watch[] = [];
   const dms = new Set<string>();
   const scope = { viewer, communityOrigin };
   const relayCount = relayCounter(session);
   let rosterVersion = 0;
+  let rosterAsOf: number | undefined;
   let mutedList: readonly string[] | undefined;
   let muted: ReadonlySet<string> = new Set();
+  // Each watch holds its own contribution, so one channel's change adjusts the
+  // totals instead of walking every channel. `current` is false while a watch's
+  // contribution may predate a change that notified no channel (mutes, DMs,
+  // connection state); the next full pass settles it.
+  let unreadCount = 0;
+  let attentionTotal = 0;
+  let observedCount = 0;
+  let unsampledCount = 0;
+  let staleCount = 0;
+  let current = false;
+  const leftOut = leftOutWatcher(session, () => changed());
+  const recount = (watch: Watch) => {
+    const snapshot = session.unread.snapshot(watch.target);
+    const stale = known && snapshot.freshness === "stale";
+    const counted = !stale && (!known || snapshot.coverage === "observed");
+    const unread =
+      counted && rowUnread(snapshot, dms.has(watch.id), muted.has(watch.id));
+    const attention = counted
+      ? ((snapshot.row ?? snapshot).attentionCount ?? 0)
+      : 0;
+    const observed = known && counted;
+    const unsampled = observed && !snapshot.sampled;
+    if (watch.unread !== unread) unreadCount += unread ? 1 : -1;
+    attentionTotal += attention - watch.attention;
+    if (watch.observed !== observed) observedCount += observed ? 1 : -1;
+    if (watch.unsampled !== unsampled) unsampledCount += unsampled ? 1 : -1;
+    if (watch.stale !== stale) staleCount += stale ? 1 : -1;
+    watch.unread = unread;
+    watch.attention = attention;
+    watch.observed = observed;
+    watch.unsampled = unsampled;
+    watch.stale = stale;
+  };
+  const uncount = (watch: Watch) => {
+    if (watch.unread) unreadCount--;
+    attentionTotal -= watch.attention;
+    if (watch.observed) observedCount--;
+    if (watch.unsampled) unsampledCount--;
+    if (watch.stale) staleCount--;
+  };
+  const unavailable = (status: string) =>
+    (status !== "ready" && status !== "unsupported") ||
+    (known && session.live.snapshot().status !== "connected");
+  const emit = () => {
+    if (known && (staleCount || !observedCount)) return publish(undefined);
+    publish(
+      { unread: unreadCount > 0, attention: attentionTotal },
+      known && !unsampledCount,
+    );
+  };
   const changed = () => {
     if (closed) return;
     const preferences = session.sidebarPreferences.snapshot();
-    if (preferences.status !== "ready" && preferences.status !== "unsupported")
+    if (unavailable(preferences.status)) {
+      current = false;
       return publish(undefined);
-    if (known && session.live.snapshot().status !== "connected")
-      return publish(undefined);
+    }
+    // The relay's totals decide while its list has loaded. The watches'
+    // contributions aren't kept then, so `current` stays false and every
+    // channel's change comes back here.
     const relay = relayCount(channels, preferences, rosterVersion);
-    if (relay)
+    leftOut.watch(relay?.leftOut ?? []);
+    if (relay) {
+      current = false;
       return publish(known && relay.stale ? undefined : relay.state, known);
+    }
     if (preferences.data?.muted !== mutedList) {
       mutedList = preferences.data?.muted;
       muted = new Set(mutedList ?? []);
     }
-    let unread = false;
-    let attention = 0;
-    let observed = 0;
-    let sampled = true;
-    for (let i = 0; i < watches.length; i++) {
-      const { id: channelId, target } = watches[i] as Watch;
-      const snapshot = session.unread.snapshot(target);
-      if (known) {
-        if (snapshot.freshness === "stale") return publish(undefined);
-        if (snapshot.coverage !== "observed") continue;
-        observed++;
-        if (!snapshot.sampled) sampled = false;
-      }
-      // Count what the channel's sidebar row shows.
-      if (rowUnread(snapshot, dms.has(channelId), muted.has(channelId)))
-        unread = true;
-      attention += (snapshot.row ?? snapshot).attentionCount ?? 0;
-    }
-    if (known && !observed) return publish(undefined);
-    publish({ unread, attention }, known && sampled);
+    for (let i = 0; i < watches.length; i++) recount(watches[i] as Watch);
+    current = true;
+    emit();
+  };
+  const channelChanged = (watch: Watch) => {
+    if (closed || channels.get(watch.id) !== watch) return;
+    const preferences = session.sidebarPreferences.snapshot();
+    if (
+      !current ||
+      unavailable(preferences.status) ||
+      preferences.data?.muted !== mutedList
+    )
+      return changed();
+    recount(watch);
+    emit();
   };
   // A roster publishes on every message, but only the changed row is a new
   // object, so the rest keep their row checks. Plugin gates are live
@@ -237,34 +329,54 @@ export function observeCommunityUnread(
     if (closed) return;
     rosterVersion++;
     const ids = new Set<string>();
-    for (const channel of session.channels.list().channels) {
+    let dmsChanged = false;
+    const list = session.channels.list();
+    // A roster read confirming the same channels still lets the relay's
+    // totals decide (`relayCounter` waits for one).
+    const confirmed = list.rosterAsOf !== rosterAsOf;
+    rosterAsOf = list.rosterAsOf;
+    for (const channel of list.channels) {
       if (!eligible(channel)) continue;
-      if (channel.channelType === "dm") dms.add(channel.id);
-      else dms.delete(channel.id);
+      if (channel.channelType === "dm") {
+        if (!dms.has(channel.id)) {
+          dms.add(channel.id);
+          dmsChanged = true;
+        }
+      } else if (dms.delete(channel.id)) dmsChanged = true;
       ids.add(channel.id);
     }
     let membership = false;
-    for (const [id, { stop }] of channels) {
+    for (const [id, watch] of channels) {
       if (ids.has(id)) continue;
-      stop();
+      watch.stop();
+      uncount(watch);
       channels.delete(id);
       membership = true;
     }
     for (const channelId of ids)
       if (!channels.has(channelId)) {
         const target: ReadTarget = { kind: "channel", channelId };
-        channels.set(channelId, {
+        const watch: Watch = {
           id: channelId,
-          stop: session.unread.subscribe(target, changed),
+          stop: () => {},
           target,
-        });
+          unread: false,
+          attention: 0,
+          observed: false,
+          unsampled: false,
+          stale: false,
+        };
+        watch.stop = session.unread.subscribe(target, () =>
+          channelChanged(watch),
+        );
+        channels.set(channelId, watch);
         membership = true;
       }
     if (membership) watches = [...channels.values()];
-    changed();
+    if (membership || dmsChanged || confirmed || !current) changed();
   };
   const stopPreferences = session.sidebarPreferences.subscribe(changed);
-  const stopRoster = session.channels.subscribeList(roster);
+  const stopRoster = session.channels.subscribeList(roster, { traffic: false });
   const stopGates = gates?.subscribe(roster) ?? (() => {});
   const stopLive = known ? session.live.subscribe(changed) : () => {};
   const stopRelay = session.relayActivity?.subscribe(changed) ?? (() => {});
@@ -277,6 +389,7 @@ export function observeCommunityUnread(
     stopGates();
     stopLive();
     stopRelay();
+    leftOut.watch([]);
     for (const { stop } of channels.values()) stop();
     channels.clear();
     watches = [];
@@ -310,7 +423,7 @@ function repairOnRoster(
       .catch(() => {})
       .then(repaired);
   };
-  stop = session.channels.subscribeList(check);
+  stop = session.channels.subscribeList(check, { traffic: false });
   check();
   return () => stop();
 }

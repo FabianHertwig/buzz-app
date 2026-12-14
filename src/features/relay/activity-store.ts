@@ -13,6 +13,7 @@ import {
   intentWire,
   parseActivityPage,
   parseIntentResponse,
+  parseIntentWire,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
@@ -33,6 +34,10 @@ export type ActivityState = Readonly<{
   status: ActivityStatus;
   rows: ReadonlyMap<string, ActivityRow>;
   totals: ActivityTotals | null;
+  /** A read has succeeded in this session. The saved list shows from the
+   * start, but only a read says what the relay lists now, so the one-time
+   * carryover and mute move wait for it. */
+  refreshed: boolean;
   /** NIP-RS carryover has a known outcome for every scope it sent. */
   carried: boolean;
   /** Mutes kept in synced sidebar preferences have moved to the relay. */
@@ -62,6 +67,7 @@ const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
+const NO_INTENTS = "[]";
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 /** Every row key `intent` can land on, listed or not. */
@@ -111,6 +117,18 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   }
 }
 
+/** The marks the saved record still owes the relay, with their targets and
+ * order. Anything unreadable is skipped, so older data loads as none. */
+function loadIntents(storage: ActivityStorage): ReadIntent[] {
+  try {
+    const raw = storage.load() as Record<string, unknown> | undefined;
+    if (raw?.v !== 1 || !Array.isArray(raw.intents)) return [];
+    return raw.intents.flatMap((wire) => parseIntentWire(wire) ?? []);
+  } catch {
+    return [];
+  }
+}
+
 type Flags = Readonly<{ carried: boolean; mutesMoved: boolean }>;
 
 /** The saved flags; any that can't be read are off. */
@@ -141,15 +159,41 @@ export type LiveActivityMessage = Readonly<{
   own: boolean;
 }>;
 
-/** The relay's row already reflects this message: its preview is the
- * message, or newer. Seconds tie between different messages, so a tie
- * counts as not included. */
-const includes = (row: ActivityRow, message: LiveActivityMessage) =>
-  !!row.preview &&
-  (row.preview.id === message.id || row.preview.createdAt > message.createdAt);
+/** What a read in flight saw arrive, for replaying live messages onto its
+ * answer: each one's place in arrival order, and the rows the read started
+ * from. */
+type Replay = Readonly<{
+  arrival: ReadonlyMap<string, number>;
+  before: ReadonlyMap<string, ActivityRow>;
+}>;
 
-/** A live message as applied, with when it arrived (seconds). */
-type LiveSeen = Readonly<{ message: LiveActivityMessage; at: number }>;
+/** The relay's row already reflects this message: its preview is the
+ * message, or one that arrived live after it. The preview the read started
+ * with predates it. The relay orders by arrival, not by the sender's clock,
+ * so `createdAt` decides only when neither is known. */
+function includes(
+  row: ActivityRow,
+  key: string,
+  message: LiveActivityMessage,
+  replay: Replay,
+) {
+  const { preview } = row;
+  if (!preview) return false;
+  if (preview.id === message.id) return true;
+  const later = replay.arrival.get(preview.id);
+  if (later !== undefined) return later > (replay.arrival.get(message.id) ?? 0);
+  if (replay.before.get(key)?.preview?.id === preview.id) return false;
+  // Seconds tie between different messages, so a tie counts as not included.
+  return preview.createdAt > message.createdAt;
+}
+
+/** A live message as applied, with when it arrived (seconds) and whether it
+ * counted as a mention. */
+type LiveSeen = {
+  readonly message: LiveActivityMessage;
+  readonly at: number;
+  mention: boolean;
+};
 
 /** The row an intent leaves until the relay answers. */
 function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
@@ -225,6 +269,19 @@ class ActivityList {
     if (page.marker) this.marker = page.marker;
   }
 
+  /** Drops these channels' rows and threads, and what they counted. True
+   * when any row went. */
+  dropChannels(ids: ReadonlySet<string>) {
+    let dropped = false;
+    for (const [key, row] of this.rows) {
+      if (!ids.has(row.channelId)) continue;
+      this.adjust(row, { ...row, unread: false });
+      this.rows.delete(key);
+      dropped = true;
+    }
+    return dropped;
+  }
+
   conversationKey(channelId: string) {
     return [...CONVERSATIONS]
       .map((kind) => `${kind}:${channelId}`)
@@ -255,7 +312,7 @@ class ActivityList {
    * unmuted row unread. True when a listed row changed. `replay` re-applies
    * one seen while a read was in flight, leaving a row the relay's answer
    * already includes it in, and any read of it since. */
-  observe(message: LiveActivityMessage, at: number, replay = false) {
+  observe(message: LiveActivityMessage, at: number, replay?: Replay) {
     const thread =
       !!message.rootId &&
       this.touch(`thread:${message.rootId}`, message, at, replay);
@@ -271,15 +328,24 @@ class ActivityList {
     key: string | undefined,
     message: LiveActivityMessage,
     at: number,
-    replay: boolean,
+    replay: Replay | undefined,
   ) {
     const row = key ? this.rows.get(key) : undefined;
-    if (!row) return false;
-    if (replay && includes(row, message)) return false;
+    if (!key || !row) return false;
+    if (replay && includes(row, key, message, replay)) return false;
     const { id, pubkey, createdAt } = message;
     const unread = !message.own && (row.unread || !row.muted);
     this.put({ ...row, at, preview: { id, pubkey, createdAt }, unread }, true);
     return true;
+  }
+
+  /** Whether the relay's row for this message's target already reflects it. */
+  includedIn(message: LiveActivityMessage, replay: Replay) {
+    const key = message.rootId
+      ? `thread:${message.rootId}`
+      : this.conversationKey(message.channelId);
+    const row = key ? this.rows.get(key) : undefined;
+    return !!key && !!row && includes(row, key, message, replay);
   }
 
   mentioned() {
@@ -354,7 +420,18 @@ export type TimeOf = (messageId: string) => number | undefined;
 type MarkedAt = Readonly<{
   createdAt: number | undefined;
   shown: ActivityRow["preview"] | undefined;
+  /** Messages that arrived live after the mark, in its scope. */
+  arrived: Set<string>;
 }>;
+
+/** The scopes a live message touches, as `ActivityList.observe` does. */
+function scopesOf(message: LiveActivityMessage) {
+  const scopes: string[] = [];
+  if (message.rootId) scopes.push(`${message.channelId}/${message.rootId}`);
+  const timeline = !message.rootId || message.broadcast;
+  if (timeline && !message.agents) scopes.push(`${message.channelId}/`);
+  return scopes;
+}
 
 /** Marks from `send` the relay has not answered yet: held until the
  * carryover settles (the contract's step 4), then in flight, or owed a
@@ -364,7 +441,8 @@ class PendingMarks {
   shown: ReadIntent[] = [];
   private queued: ReadIntent[] = [];
   /** Each `mark_through`'s message time, when known here, and its row's
-   * preview when it was made, which stands in only without that time. */
+   * preview when it was made, which stands in only without that time, and
+   * what arrived live since. */
   private readonly seen = new Map<ReadIntent, MarkedAt>();
   private release: (() => void) | undefined;
   gate: Promise<void>;
@@ -383,9 +461,17 @@ class PendingMarks {
         this.seen.set(intent, {
           createdAt: timeOf(intent.messageId),
           shown: list.previewOf(intent),
+          arrived: new Set(),
         });
     this.shown.push(...intents);
     this.queued.push(...intents);
+  }
+
+  /** A live message, which no mark made before it covers. */
+  arrive(message: LiveActivityMessage) {
+    const scopes = scopesOf(message);
+    for (const [intent, marked] of this.seen)
+      if (scopes.includes(scopeKey(intent))) marked.arrived.add(message.id);
   }
 
   /** The marks not yet sent, now leaving. */
@@ -399,6 +485,8 @@ class PendingMarks {
   settle(intents: readonly ReadIntent[]) {
     const done = new Set(intents);
     this.shown = this.shown.filter((intent) => !done.has(intent));
+    // One that gave way while held is never sent.
+    this.queued = this.queued.filter((intent) => !done.has(intent));
     for (const intent of done) this.seen.delete(intent);
   }
 
@@ -413,14 +501,17 @@ class PendingMarks {
 
   /** A `mark_through` reads its row only while the row's preview is the
    * message it marked, or older: a message that came after it, held or in
-   * flight, is still unread. Without the marked message's time, what the row
-   * showed when marked stands in for it. Seconds tie between different
-   * messages, so a tie with another message is newer. */
+   * flight, is still unread. One that arrived live after the mark is newer
+   * whatever its sender's clock says. Otherwise, without the marked
+   * message's time, what the row showed when marked stands in for it.
+   * Seconds tie between different messages, so a tie with another message is
+   * newer. */
   private covers(intent: ReadIntent, view: ActivityList) {
     if (intent.type !== "mark_through") return true;
     const preview = view.previewOf(intent);
     if (!preview || preview.id === intent.messageId) return true;
-    const { createdAt, shown } = this.seen.get(intent) ?? {};
+    const { createdAt, shown, arrived } = this.seen.get(intent) ?? {};
+    if (arrived?.has(preview.id)) return false;
     if (createdAt !== undefined) return preview.createdAt < createdAt;
     return (
       !!shown &&
@@ -455,10 +546,29 @@ export class ActivityStore {
    * sent later; a later mark that covers one (an unread and a read that
    * cross) drops it instead. */
   private owed: ReadIntent[] = [];
+  /** The owed marks a retry has in flight, which stay outstanding until it
+   * answers. */
+  private resending: readonly ReadIntent[] = [];
+  /** Marks saved from an earlier run, still to be sent. */
+  private restored = false;
+  /** The outstanding marks as last saved, to save again only on a change. */
+  private savedIntents = NO_INTENTS;
+  /** The saved record holds a list, under a marker. */
+  private savedList: boolean;
+  private refreshed = false;
+  /** Bumped by `retain`, and when each channel's rows were dropped, so a
+   * read or write begun before that never brings them back. */
+  private evictions = 0;
+  private readonly evicted = new Map<string, number>();
+  /** Marks that gave way: an answer still unknown never makes them owed. */
+  private readonly gaveWay = new WeakSet<ReadIntent>();
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
+  /** The read in flight, until it has installed its answer: a write's
+   * answer lands after it, never under a stale copy. */
+  private installing: Promise<unknown> | undefined;
   /** Live messages applied while a read is in flight, applied again to what
    * it returns: the relay may have answered from before them. */
   private live: LiveSeen[] | undefined;
@@ -489,11 +599,20 @@ export class ActivityStore {
     const page = loadSaved(storage);
     this.list = new ActivityList(page);
     this.status = page ? "ready" : "empty";
+    this.savedList = !!page;
     const flags = loadFlags(storage.flags);
     this.carried = flags.carried;
     this.mutesMoved = flags.mutesMoved;
     this.pending = new PendingMarks(this.carried);
     this.confirmed = unreadKeys(this.list);
+    // Marks the last run never saw answered show again and go out again,
+    // after the gate, in their original order.
+    const intents = loadIntents(storage);
+    if (intents.length) {
+      this.pending.add(intents, this.list, () => undefined);
+      this.savedIntents = JSON.stringify(intents.map(intentWire));
+      this.restored = true;
+    }
   }
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
@@ -508,6 +627,7 @@ export class ActivityStore {
       status: this.status,
       rows: new Map(list.rows),
       totals: list.totals,
+      refreshed: this.refreshed,
       carried: this.carried,
       mutesMoved: this.mutesMoved,
     });
@@ -529,17 +649,58 @@ export class ActivityStore {
   private emit() {
     this.state = undefined;
     if (this.closed) return;
+    this.saveIntents();
     for (const listener of [...this.listeners]) listener();
   }
 
+  /** Every mark the relay has not answered, in the order it will see them:
+   * a retry in flight, owed retries, then the rest as asked. */
+  private outstandingIntents() {
+    return [
+      ...new Set([...this.resending, ...this.owed, ...this.pending.shown]),
+    ];
+  }
+
+  private outstanding() {
+    return this.outstandingIntents().map(intentWire);
+  }
+
+  /** Saves the list, its marker and the outstanding marks. Stable builds
+   * read only the list and ignore `intents`. */
   private persist() {
-    if (this.closed || this.list.marker === null) return;
+    if (this.closed) return;
+    const intents = this.outstanding();
+    const { marker } = this.list;
+    if (marker === null) return this.persistIntentsOnly(intents);
+    this.savedIntents = JSON.stringify(intents);
+    this.savedList = true;
     this.storage.save({
       v: 1,
-      marker: this.list.marker,
+      marker,
       rows: this.list.wire(),
       totals: this.list.totals,
+      ...(intents.length ? { intents } : {}),
     });
+  }
+
+  /** Before any list has loaded, a record with no marker holds only the
+   * outstanding marks, and is dropped when none are left. */
+  private persistIntentsOnly(intents: readonly unknown[]) {
+    const saved = JSON.stringify(intents);
+    if (saved === this.savedIntents && !this.savedList) return;
+    this.savedIntents = saved;
+    this.savedList = false;
+    if (intents.length) this.storage.save({ v: 1, intents });
+    else this.storage.clear();
+  }
+
+  /** Saves again when the outstanding marks differ from what is saved. */
+  private saveIntents() {
+    const quiet = !this.owed.length && !this.resending.length;
+    if (quiet && !this.pending.shown.length && this.savedIntents === NO_INTENTS)
+      return;
+    if (JSON.stringify(this.outstanding()) !== this.savedIntents)
+      this.persist();
   }
 
   /** Saves the flags, keeping any another window saved on: an older window
@@ -606,31 +767,46 @@ export class ActivityStore {
     }, wait);
   }
 
-  private async readAndApply(): Promise<ActivityRow[]> {
+  /** What a landed read found read elsewhere (see `readElsewhere`);
+   * undefined when it failed or was dropped. */
+  private async readAndApply(): Promise<ActivityRow[] | undefined> {
     const epoch = this.epoch;
     const started = ++this.clock;
+    const evictions = this.evictions;
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
+    const before = new Map(list.rows);
+    const startTotals = list.totals;
     const live: LiveSeen[] = [];
     this.live = live;
     try {
       const next = await this.readOnce(list);
-      // Closed or cleared meanwhile: this read was for what came before.
-      if (this.closed || epoch !== this.epoch) return [];
-      for (const { message, at } of live) next.observe(message, at, true);
+      // Closed, or cleared meanwhile: this read was for what came before.
+      if (this.closed || epoch !== this.epoch) return undefined;
+      this.fence(next, evictions);
+      const arrival = new Map(live.map((seen, at) => [seen.message.id, at]));
+      const replay = { arrival, before };
+      // Totals the page brought count a mention its row already includes.
+      const fresh = next.totals !== startTotals;
+      for (const { message, at, mention } of live) {
+        const counted = mention && !(fresh && next.includedIn(message, replay));
+        next.observe(message, at, replay);
+        if (counted) next.mentioned();
+      }
       const read = this.readElsewhere(next, started);
       this.list = next;
       this.failures = 0;
       this.retryAt = 0;
       this.status = "ready";
+      this.refreshed = true;
       this.persist();
       return read;
     } catch (error) {
-      if (this.closed || epoch !== this.epoch) return [];
+      if (this.closed || epoch !== this.epoch) return undefined;
       this.failed(error);
       this.again = false;
-      return [];
+      return undefined;
     } finally {
       if (this.live === live) this.live = undefined;
     }
@@ -660,12 +836,16 @@ export class ActivityStore {
       this.again = false;
       if (this.status === "empty") this.status = "loading";
       this.emit();
-      const read = await this.readAndApply();
+      const reading = this.readAndApply();
+      this.installing = reading;
+      const read = await reading;
+      this.installing = undefined;
       this.emit();
-      if (read.length && !this.closed)
+      if (read?.length && !this.closed)
         for (const listener of [...this.readListeners]) listener(read);
-      // A read asked for while owed marks go out runs after them.
-      if (!this.again) await this.flushOwed();
+      // A read asked for while owed marks go out runs after them. After a
+      // failed read they wait for its backoff, as the read does.
+      if (read && !this.again) await this.flushOwed();
     } while (this.again && !this.closed);
   }
 
@@ -673,6 +853,7 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
+    this.resend();
     if (this.reading) {
       this.again = true;
       return this.reading;
@@ -688,12 +869,19 @@ export class ActivityStore {
    * their own unknowns. */
   private async post(intents: readonly ReadIntent[], mark: boolean) {
     const epoch = this.epoch;
+    const sentAt = this.list.marker;
+    const evictions = this.evictions;
     const { outcomes, rows } = await this.write(intents);
+    // A read in flight installs first, and the next one may start from a
+    // copy made before this answer lands, so wait until none is.
+    while (this.installing) await this.installing;
     if (this.closed || epoch !== this.epoch) return outcomes;
     const answered = ++this.clock;
     for (const key of intents.flatMap(intentKeys))
       this.wrote.set(key, answered);
     for (const row of rows) this.list.put(row, true);
+    this.fence(this.list, evictions);
+    this.rewind(sentAt);
     const returned = new Set(rows.map(activityRowKey));
     intents.forEach((intent, index) => {
       this.settle(intent, outcomes[index], mark, returned);
@@ -712,6 +900,19 @@ export class ActivityStore {
       else this.confirmed.delete(key);
   }
 
+  /** A write's rows are the relay's as of its answer. A read that installed
+   * since it was sent may hold a newer change to one of them, such as another
+   * device's flag, under a marker past it, so the next `since` would skip it.
+   * Going back to the marker the write was sent at re-delivers it; rows are
+   * idempotent. With no marker then, nothing was listed to be newer. */
+  private rewind(marker: string | null) {
+    // No marker now is already the furthest back: page one comes next.
+    if (marker === null || this.list.marker === null) return;
+    if (this.list.marker === marker) return;
+    this.list.marker = marker;
+    void this.sync();
+  }
+
   private settle(
     intent: ReadIntent,
     outcome: IntentOutcome | undefined,
@@ -720,7 +921,8 @@ export class ActivityStore {
   ) {
     if (outcome === "applied" && this.replays(intent, returned))
       this.list.intend(intent);
-    if (outcome === "unknown" && mark) this.owed.push(intent);
+    if (outcome === "unknown" && mark && !this.gaveWay.has(intent))
+      this.owed.push(intent);
     else this.pending.settle([intent]);
   }
 
@@ -775,6 +977,14 @@ export class ActivityStore {
     return outcomes;
   }
 
+  /** Marks saved from an earlier run go out, once, on the first read asked
+   * for: the connection is up by then. */
+  private resend() {
+    if (!this.restored) return;
+    this.restored = false;
+    void this.dispatch();
+  }
+
   /** Inside a write job only. Unknown outcomes go again, once each, with the
    * same operands. A second unknown waits for the next read rather than
    * looping, no longer shown. */
@@ -783,14 +993,20 @@ export class ActivityStore {
     const retry = this.owed;
     const epoch = this.epoch;
     this.owed = [];
+    this.resending = retry;
     const outcomes = await this.postAll(retry, false);
     if (epoch !== this.epoch) return;
     const gone = replaced(retry, outcomes);
     this.owed.push(
       ...retry.filter(
-        (intent, index) => outcomes[index] === "unknown" && !gone.has(intent),
+        (intent, index) =>
+          outcomes[index] === "unknown" &&
+          !gone.has(intent) &&
+          !this.gaveWay.has(intent),
       ),
     );
+    this.resending = [];
+    this.saveIntents();
   }
 
   private flushOwed() {
@@ -811,18 +1027,26 @@ export class ActivityStore {
     if (this.closed || !intents.length) return;
     this.pending.add(intents, this.list, timeOf);
     this.emit();
+    await this.dispatch();
+  };
+
+  /** Sends the marks queued so far, once the carryover has settled. */
+  private async dispatch() {
     await this.pending.gate;
     const batch = this.pending.take();
     if (this.closed || !batch.length) return;
+    const epoch = this.epoch;
     const job = async () => {
       await this.retryOwed();
+      // A clear during the retry: these marks are from before it.
+      if (this.closed || epoch !== this.epoch) return;
       this.supersede(batch);
       const outcomes = await this.postAll(batch, true);
       this.giveWay(replaced(batch, outcomes));
     };
-    await this.serial(this.epoch, job, () => undefined);
+    await this.serial(epoch, job, () => undefined);
     void this.sync();
-  };
+  }
 
   /** A retry still unknown after its one resend gives way to a newer mark
    * that covers it rather than landing after it. */
@@ -839,6 +1063,7 @@ export class ActivityStore {
   /** These owed marks are no longer resent or shown. */
   private giveWay(gone: ReadonlySet<ReadIntent>) {
     if (!gone.size) return;
+    for (const intent of gone) this.gaveWay.add(intent);
     this.pending.settle([...gone]);
     this.owed = this.owed.filter((intent) => !gone.has(intent));
     // Subscribers may hold a snapshot that still shows them.
@@ -867,14 +1092,19 @@ export class ActivityStore {
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
-    this.live?.push({ message, at });
+    this.live?.push({ message, at, mention: false });
+    this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
   }
 
-  /** A newly arrived message that tags the viewer counts until the next
-   * read brings the relay's own count. */
-  mentioned() {
-    if (!this.closed && this.list.mentioned()) this.emit();
+  /** A newly arrived message, already observed, that tags the viewer counts
+   * until the next read brings the relay's own count. A read in flight may
+   * answer without it, so it counts again on what that read returns. */
+  mentioned(message: LiveActivityMessage) {
+    if (this.closed) return;
+    const seen = this.live?.find((entry) => entry.message.id === message.id);
+    if (seen) seen.mention = true;
+    if (this.list.mentioned()) this.emit();
   }
 
   /** The carryover has a known outcome for every scope; held intents go. */
@@ -893,6 +1123,49 @@ export class ActivityStore {
     this.emit();
   }
 
+  /** Rows an answer returned for channels dropped since it was asked for
+   * are not kept: it may predate the access change. Nor is its marker, as
+   * in `retain`. */
+  private fence(list: ActivityList, since: number) {
+    if (since === this.evictions) return;
+    const gone = new Set<string>();
+    for (const [id, at] of this.evicted) if (at > since) gone.add(id);
+    list.dropChannels(gone);
+    list.marker = null;
+  }
+
+  /** Access to some channels was lost: drops the rows and threads of every
+   * channel `canRead` refuses, and the marks owed for them, from memory and
+   * from the saved list, and reads page one. */
+  retain(canRead: (channelId: string) => boolean) {
+    if (this.closed) return;
+    const gone = new Set<string>();
+    const refused = (channelId: string) => {
+      if (!canRead(channelId)) gone.add(channelId);
+    };
+    for (const row of this.list.rows.values()) refused(row.channelId);
+    for (const intent of this.outstandingIntents())
+      refused(intent.target.channelId);
+    if (!gone.size) return;
+    this.evictions++;
+    for (const id of gone) this.evicted.set(id, this.evictions);
+    this.list.dropChannels(gone);
+    // A `since` read never sends a dropped row again, so a channel granted
+    // back needs page one: without a marker, the next read and a restart
+    // before it both read page one.
+    this.list.marker = null;
+    this.giveWay(
+      new Set(
+        this.outstandingIntents().filter((intent) =>
+          gone.has(intent.target.channelId),
+        ),
+      ),
+    );
+    this.persist();
+    this.emit();
+    void this.sync();
+  }
+
   /** Access changed: forget the list. Reads and writes in flight are dropped
    * when they land, and the next read starts from page one. Whether the
    * carryover and mute move ran is kept, and stays saved in its own key: they
@@ -902,10 +1175,16 @@ export class ActivityStore {
     this.epoch++;
     this.list = new ActivityList();
     this.status = "empty";
+    this.refreshed = false;
     this.pending.clear();
     this.owed = [];
     this.confirmed = new Set();
     this.wrote.clear();
+    this.resending = [];
+    this.restored = false;
+    this.savedIntents = NO_INTENTS;
+    this.savedList = false;
+    this.evicted.clear();
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;

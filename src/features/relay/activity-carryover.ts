@@ -76,17 +76,24 @@ type Listed = Readonly<{
   id: string;
   dm: boolean;
   row: ActivityRow;
+  /** The threads the relay lists in this channel. */
+  threads: readonly ActivityRow[];
   snapshot: UnreadSnapshot;
 }>;
 
-/** The channels the relay lists, each with its row and NIP-RS's evidence. */
+/** The channels the relay lists, each with its row, listed threads and
+ * NIP-RS's evidence. */
 function listedEvidence(source: CarryoverSource, store: ActivityStore) {
   const rows = store.snapshot().rows;
+  const threads = new Map<string, ActivityRow[]>();
+  for (const row of rows.values())
+    if (row.kind === "thread")
+      threads.set(row.channelId, [...(threads.get(row.channelId) ?? []), row]);
   return source.channels().flatMap(({ id, dm }): Listed[] => {
     const row = conversationRow(rows, id);
     if (!row) return [];
     const snapshot = source.base.snapshot({ kind: "channel", channelId: id });
-    return [{ id, dm, row, snapshot }];
+    return [{ id, dm, row, threads: threads.get(id) ?? [], snapshot }];
   });
 }
 
@@ -104,13 +111,36 @@ const evidenceDecides = (
   !source.base.cutOff?.(id) &&
   (snapshot.sampled || (sampled && snapshot.coverage === "unknown"));
 
+/** The newest of the read positions that are known, if any. */
+const newest = (...times: (number | undefined)[]) => {
+  const known = times.filter((time) => time !== undefined);
+  return known.length ? Math.max(...known) : undefined;
+};
+
+/** Whether a row's preview, its newest message, is unread under NIP-RS: it is
+ * someone else's and newer than every read position `readThrough` finds for
+ * it. Undefined for a row with no preview: the relay lists a conversation it
+ * has not rebuilt with none (block/buzz `docs/buzz-v1-activity.md`
+ * "preview"), so it says nothing of what the conversation holds. */
+function previewUnread(
+  source: CarryoverSource,
+  { preview }: ActivityRow,
+  readThrough: (messageId: string) => number | undefined,
+) {
+  if (!preview) return undefined;
+  if (preview.pubkey === source.viewer) return false;
+  const through = readThrough(preview.id);
+  return through === undefined || preview.createdAt > through;
+}
+
 /** The relay row decides a channel the evidence cannot: its preview is the
  * conversation's newest timeline message (block/buzz `docs/buzz-v1-activity.md`
  * "preview"), so the timeline is unread exactly when that message is someone
- * else's and newer than NIP-RS's read position. Thread replies never make a
- * timeline unread, and a muted channel's timeline is never unread, but a Mark
- * as unread NIP-RS still holds counts even when muted, as in `rowUnread`. */
-function previewUnread(
+ * else's and newer than NIP-RS's read position, its own mark included. Thread
+ * replies never make a timeline unread, and a muted channel's timeline is
+ * never unread, but a Mark as unread NIP-RS still holds counts even when
+ * muted, as in `rowUnread`. Undefined when the row has no preview. */
+function timelineUnread(
   source: CarryoverSource,
   state: ReadState,
   { id, row }: Listed,
@@ -118,28 +148,85 @@ function previewUnread(
 ) {
   const frontier = ownValue(state.frontiers, id);
   if (overrideActive(ownValue(state.overrides, id), frontier)) return true;
-  const preview = row.preview;
-  if (!preview || muted.has(id)) return false;
-  if (preview.pubkey === source.viewer) return false;
-  return frontier === undefined || preview.createdAt > frontier;
+  if (muted.has(id)) return false;
+  return previewUnread(source, row, (messageId) =>
+    newest(
+      effectiveFrontier(state, `msg:${messageId}`, id),
+      ownValue(state.frontiers, `activity:${id}`),
+    ),
+  );
+}
+
+/** A listed thread's newest reply against NIP-RS, as `timelineUnread` does
+ * for a timeline. */
+const threadUnread = (
+  source: CarryoverSource,
+  state: ReadState,
+  row: ActivityRow,
+) =>
+  previewUnread(source, row, (messageId) =>
+    newest(
+      effectiveFrontier(state, `msg:${messageId}`, row.channelId, row.id),
+      ownValue(state.frontiers, `thread-activity:${row.id}`),
+    ),
+  );
+
+/** The channel's timeline when evidence cannot decide it: what NIP-RS shows,
+ * else what the relay's row shows. Undefined when neither decides. */
+function timelineVerdict(
+  source: CarryoverSource,
+  state: ReadState,
+  channel: Listed,
+  muted: ReadonlySet<string>,
+) {
+  if (!channelStored(state, channel.id)) return false;
+  const { id, dm, snapshot } = channel;
+  return rowUnread(snapshot, dm, muted.has(id))
+    ? true
+    : timelineUnread(source, state, channel, muted);
+}
+
+/** The listed threads NIP-RS holds state for and shows no unread reply in,
+ * when evidence cannot decide them: a full batch may have left out an unread
+ * reply, so each is decided by its relay row, undefined when that shows
+ * nothing to decide by. */
+function threadVerdicts(
+  source: CarryoverSource,
+  state: ReadState,
+  { id, threads }: Listed,
+) {
+  const unread = new Set(
+    unreadThreads(source.base, id).map((item) => item.rootId),
+  );
+  return threads
+    .filter((row) => !unread.has(row.id) && threadStored(state, id, row.id))
+    .map((row) => ({ row, unread: threadUnread(source, state, row) }));
 }
 
 /** Every channel the relay lists can be decided: none is stale, and a
  * repair has sampled each since evidence was last emptied. A channel with no
  * evidence at all is decided once the repair has sampled others: it found
- * nothing there. A channel a full batch cut off is decided by its relay row
- * (`previewUnread`). Missing evidence reads as read, and a settled carryover
- * is final, so until then nothing is carried. */
+ * nothing there. A channel a full batch cut off is decided by its relay rows
+ * (`timelineVerdict`, `threadVerdicts`), unless one shows nothing to decide by: an unrebuilt
+ * conversation lists no preview, and a later read may list one. Missing
+ * evidence reads as read, and a settled carryover is final, so until then
+ * nothing is carried. */
 export function evidenceReady(source: CarryoverSource, store: ActivityStore) {
-  if (!storesAny(source.readState())) return true;
+  const state = source.readState();
+  if (!storesAny(state)) return true;
   const channels = listedEvidence(source, store);
   if (channels.some(({ snapshot }) => snapshot.freshness === "stale"))
     return false;
   const sampled = channels.some(({ snapshot }) => snapshot.sampled);
+  const muted = source.muted() ?? new Set<string>();
   return channels.every(
     (channel) =>
-      source.base.cutOff?.(channel.id) ||
-      evidenceDecides(source, channel, sampled),
+      evidenceDecides(source, channel, sampled) ||
+      (!!source.base.cutOff?.(channel.id) &&
+        timelineVerdict(source, state, channel, muted) !== undefined &&
+        threadVerdicts(source, state, channel).every(
+          ({ unread }) => unread !== undefined,
+        )),
   );
 }
 
@@ -156,8 +243,8 @@ function channelStored(state: ReadState, channelId: string) {
 /** The `carry_unread` intents for what NIP-RS shows as unread now: listed
  * channels, and listed threads, that have stored state. A channel the
  * evidence cannot decide (cut off, or still unsampled or stale when the wait
- * ran out) is carried when its relay row shows a newer message than NIP-RS
- * read (`previewUnread`), since reading it as read would be final. */
+ * ran out) is carried scope by scope when its relay rows show a newer message
+ * than NIP-RS read (`timelineVerdict`, `threadVerdicts`), since reading it as read would be final. */
 export function carryIntents(
   source: CarryoverSource,
   store: ActivityStore,
@@ -167,15 +254,25 @@ export function carryIntents(
   const channels = listedEvidence(source, store);
   const sampled = channels.some(({ snapshot }) => snapshot.sampled);
   return channels.flatMap((channel) => {
-    const { id: channelId, dm, snapshot } = channel;
-    const shown =
-      rowUnread(snapshot, dm, muted.has(channelId)) ||
-      (!evidenceDecides(source, channel, sampled) &&
-        previewUnread(source, state, channel, muted));
-    const carried = channelStored(state, channelId) && shown;
+    const { id: channelId } = channel;
+    const decided = evidenceDecides(source, channel, sampled);
+    const timeline = decided
+      ? channelStored(state, channelId) &&
+        rowUnread(channel.snapshot, channel.dm, muted.has(channelId))
+      : timelineVerdict(source, state, channel, muted);
+    const rowThreads = decided
+      ? []
+      : threadVerdicts(source, state, channel)
+          .filter(({ unread }) => unread)
+          .map(({ row }) => row.id);
     return [
-      ...(carried ? [carryUnread({ channelId })] : []),
-      ...threadCarries(source.base, state, channelId),
+      ...(timeline ? [carryUnread({ channelId })] : []),
+      ...[
+        ...unreadThreads(source.base, channelId)
+          .map(({ rootId }) => rootId)
+          .filter((rootId) => threadStored(state, channelId, rootId)),
+        ...rowThreads,
+      ].map((rootId) => carryUnread({ channelId, rootId })),
     ];
   });
 }
@@ -185,23 +282,13 @@ const carryUnread = (target: ActivityTarget): ReadIntent => ({
   target,
 });
 
-/** A channel's listed threads with unread replies and stored state. The
- * relay may have no row for one yet (a followed thread never posted in): the
- * carry gives it one. */
-function threadCarries(
-  base: UnreadCapability,
-  state: ReadState,
-  channelId: string,
-) {
-  return (base.activity(channelId).items ?? [])
-    .filter(
-      (item) =>
-        item.unreadCount > 0 &&
-        effectiveFrontier(state, `thread:${item.rootId}`, channelId) !==
-          undefined,
-    )
-    .map((item) => carryUnread({ channelId, rootId: item.rootId }));
-}
+/** A channel's listed threads with unread replies. The relay may have no row
+ * for one yet (a followed thread never posted in): the carry gives it one. */
+const unreadThreads = (base: UnreadCapability, channelId: string) =>
+  (base.activity(channelId).items ?? []).filter((item) => item.unreadCount > 0);
+
+const threadStored = (state: ReadState, channelId: string, rootId: string) =>
+  effectiveFrontier(state, `thread:${rootId}`, channelId) !== undefined;
 
 /** `set_state muted` for each conversation muted in preferences that the
  * relay lists and does not yet show muted. */
@@ -231,10 +318,13 @@ async function settle(store: ActivityStore, intents: readonly ReadIntent[]) {
   return !left.length;
 }
 
-/** The sidebar mutes, once the move can run: the relay list has loaded,
- * NIP-RS has settled and the mutes are known. Undefined until then. */
+/** The sidebar mutes, once the move can run: a read of the relay list has
+ * succeeded this session (the saved list shows, but is not what the relay
+ * lists now), NIP-RS has settled and the mutes are known. Undefined until
+ * then. */
 function readyMutes(source: CarryoverSource, store: ActivityStore) {
-  if (store.snapshot().status !== "ready") return;
+  const { status, refreshed } = store.snapshot();
+  if (status !== "ready" || !refreshed) return;
   if (!nipRsSettled(source.base.sync())) return;
   return source.muted();
 }
