@@ -1148,6 +1148,50 @@ describe("the disabled Attention runner prototype", () => {
     expect(await published(f.native, 9)).toEqual([]);
   });
 
+  it("stops a handed-over wake when the owner switches its harness, and sends nothing after", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const calling = runnerGate<AbortSignal>();
+    const answer = runnerGate();
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history, signal }) => {
+          if (history.length) return undefined;
+          calling.resolve(signal);
+          await answer.promise;
+          return {
+            id: "send",
+            name: "send",
+            arguments: { text: "Stale report", audience: "everyone" },
+          };
+        },
+    });
+    f.ctx
+      .extend({ pluginOwner: Object.freeze({ id: "other", revision: "one" }) })
+      .agents.register<{ prompt: string }>({
+        id: "relay",
+        title: "Relay",
+        defaults: () => ({ config: { prompt: "" } }),
+        run: async () => {},
+      });
+    prototypeReads(f.native, [bot, viewer]);
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    const modelSignal = await calling.promise;
+    await f.service.retype(bot, "other/relay");
+    expect(modelSignal.aborted).toBe(true);
+    answer.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await published(f.native, 9)).toEqual([]);
+  });
+
   it("keeps a wake in a Solo chat at its top level", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     let finished: readonly { result: { ok: boolean } }[] = [];
