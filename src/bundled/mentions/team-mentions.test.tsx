@@ -28,6 +28,7 @@ import { SyncedTeams, teamArtifact } from "../../features/agents/team-config";
 import type { RelayEvent } from "../../features/relay/events";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { EveryoneComposer } from "../../features/messages/everyone-composer";
 import { MentionCompletion } from "./MentionCompletion";
 import { MentionPicker } from "./MentionPicker";
 import { mentionQuery } from "./mention-query";
@@ -1584,3 +1585,160 @@ it("projects confirmed synced teams through the real service without colliding w
     await h.context.fiber.dispose();
   }
 });
+
+it.each(["completion", "picker"])(
+  "%s keeps everyone behind delayed people and blocks early keyboard selection",
+  async (mode) => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    const h = fixture();
+    let resolve!: (value: {
+      people: { pubkey: string; name: string }[];
+      hasMore: boolean;
+    }) => void;
+    const people = vi.fn(
+      () =>
+        new Promise<{
+          people: { pubkey: string; name: string }[];
+          hasMore: boolean;
+        }>((done) => {
+          resolve = done;
+        }),
+    );
+    const session = {
+      ...h.session,
+      directMessages: { ...h.session.directMessages, people },
+    };
+    const choose = vi.fn((_value: unknown) => true),
+      insert = vi.fn(() => true);
+    const everyone = {
+      token: { kind: "channel", id: "parent", label: "@everyone" } as const,
+      detail: "Alerts 2 people",
+      insert,
+    };
+    const provider: Contribution<ComposerCompletion> = {
+      id: "typeahead",
+      key: "buzz.mentions/typeahead",
+      pluginId: "buzz.mentions",
+      endKeys: MENTION_END_KEYS,
+      style: "mention",
+      revision: "1",
+      title: "Mention",
+      match: ({ text, start }) => mentionQuery(text, start),
+      component: MentionCompletion,
+    };
+    bundledContribution(provider);
+    const providers = [provider];
+    const input = document.createElement(
+      "div",
+    ) as unknown as ComposerInputElement;
+    document.body.append(input);
+    const editor = {
+      observation: { revision: 1, text: "@al", start: 3, end: 3 },
+      valid: () => true,
+      observe() {},
+      invalidate() {},
+      keys: { current: undefined },
+      composing: { current: false },
+    } as unknown as CompletionEditor;
+    const view = render(
+      <EveryoneComposer.Provider value={everyone}>
+        {mode === "completion" ? (
+          <ComposerCompletions
+            registry={{ snapshot: () => providers, subscribe: () => () => {} }}
+            editor={editor}
+            input={{ current: input }}
+            replace={choose}
+            resolved={{ text: "@al", recipients: [] }}
+            session={session}
+            scope="test"
+            channelId="parent"
+          />
+        ) : (
+          <MentionPicker
+            session={session}
+            scope="test"
+            channelId="parent"
+            disabled={false}
+            select={choose}
+          />
+        )}
+      </EveryoneComposer.Provider>,
+    );
+    const user = userEvent.setup();
+    const press = (key: string) =>
+      act(() =>
+        editor.keys.current?.({
+          key,
+          nativeEvent: {},
+          preventDefault() {},
+          stopPropagation() {},
+        } as Parameters<NonNullable<CompletionEditor["keys"]["current"]>>[0]),
+      );
+    try {
+      if (mode === "picker") {
+        await user.click(
+          screen.getByRole("button", { name: "Mention a member" }),
+        );
+        await user.type(screen.getByRole("searchbox"), "al");
+      }
+      await waitFor(() => expect(people).toHaveBeenCalled());
+      await screen.findByText("@everyone");
+      if (mode === "completion") {
+        press("Enter");
+        press("Tab");
+      } else await user.keyboard("{Enter}");
+      expect(choose).not.toHaveBeenCalled();
+      expect(insert).not.toHaveBeenCalled();
+      await act(async () =>
+        resolve({
+          people: [{ pubkey: "f".repeat(64), name: "Alice" }],
+          hasMore: false,
+        }),
+      );
+      if (mode === "completion") {
+        await waitFor(() =>
+          expect(
+            screen.getByRole("option", { selected: true }),
+          ).toHaveTextContent("Alice"),
+        );
+        expect(screen.getAllByRole("option").at(-1)).toHaveTextContent(
+          "@everyone",
+        );
+        press("Enter");
+        expect(choose.mock.lastCall?.[0]).toMatchObject({
+          mention: { name: "Alice" },
+        });
+      } else {
+        const search = screen.getByRole("searchbox");
+        await waitFor(() =>
+          expect(
+            document.getElementById(
+              search.getAttribute("aria-activedescendant") ?? "",
+            ),
+          ).toHaveTextContent("Alice"),
+        );
+        const alice = document.getElementById(
+            search.getAttribute("aria-activedescendant") ?? "",
+          ),
+          all = screen.getByText("@everyone");
+        if (!alice) throw new Error("Expected highlighted person");
+        expect(
+          alice.compareDocumentPosition(all) & Node.DOCUMENT_POSITION_FOLLOWING,
+        ).toBeTruthy();
+        await user.keyboard("{Enter}");
+        expect(choose.mock.lastCall?.[0]).toMatchObject({ name: "Alice" });
+      }
+      expect(insert).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      input.remove();
+      h.library.dispose();
+    }
+  },
+);

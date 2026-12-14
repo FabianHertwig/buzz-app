@@ -945,7 +945,7 @@ Linux have no permission prompt, and a browser asks only from Settings.
 
 Type `@every`, `@all`, `@channel` (or `@channels`), or `@here` in a channel
 message, then choose **@everyone**. It stays hidden when you type only `@`.
-Use an arrow key first when choosing with the keyboard. The line above your
+Press Enter or Tab to choose once names finish loading; press Enter again to send. The line above your
 draft estimates how many other people are in the channel. In a thread, it reaches
 the whole channel, including people outside the thread. It never includes
 agents. Pasting or typing the full name without choosing the row stays plain

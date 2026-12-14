@@ -418,8 +418,15 @@ export function MentionCompletion({
                 id: "channel:everyone",
                 label: "@everyone",
                 detail: everyone.disabled ?? everyone.detail,
-                disabled: everyone.disabled,
-                canSelect: (key: string) => !mentionTerminator(key),
+                disabled:
+                  everyone.disabled ??
+                  (model.pending || model.directory.loading
+                    ? "Loading recipients…"
+                    : undefined),
+                canSelect: (key: string) =>
+                  !model.pending &&
+                  !model.directory.loading &&
+                  !mentionTerminator(key),
                 preview: <EveryoneAvatar />,
                 edit: { token: everyone.token },
               },

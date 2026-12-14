@@ -781,6 +781,7 @@ test.describe("everyone composer", () => {
     await page.evaluate(() =>
       document.documentElement.classList.remove("dark"),
     );
+    await expect(row).toHaveAttribute("aria-disabled", "false");
     await page.keyboard.press("Enter");
     await expect(input).toHaveJSProperty("value", "@everyone ");
     expect(
@@ -870,6 +871,7 @@ test.describe("everyone composer", () => {
     const replyInput = page.getByRole("textbox", { name: "Reply to thread" });
     await replyInput.fill("@ever");
     await expect(row).toHaveAttribute("aria-selected", "true");
+    await expect(row).toHaveAttribute("aria-disabled", "false");
     await replyInput.press("Tab");
     await expect(replyInput).toHaveJSProperty("value", "@everyone ");
     expect(
@@ -940,4 +942,59 @@ test.describe("everyone composer", () => {
       ),
     ).toHaveLength(0);
   });
+});
+
+test.describe("everyone composer delayed names", () => {
+  for (const mode of ["completion", "picker"]) {
+    test(`${mode} keeps a late person above everyone and blocks early Enter`, async ({
+      page,
+    }) => {
+      await page.goto(
+        `${fixture}?stream&test-controls&delayed-profiles&person-name=Alice`,
+      );
+      const input = page.getByRole("textbox", { name: "Message #General" });
+      if (mode === "completion") {
+        await input.fill("@al");
+      } else {
+        await page.getByRole("button", { name: "Mention a member" }).click();
+        await page.getByRole("searchbox").fill("al");
+      }
+      await expect(page.getByText("@everyone", { exact: true })).toBeVisible();
+      await page.keyboard.press("Enter");
+      if (mode === "completion") await page.keyboard.press("Tab");
+      await expect(input.locator(".inline-chip")).toHaveCount(0);
+      expect(
+        await page.evaluate(() =>
+          window.mentionFixture.publications.filter(
+            (event) => event.kind === 9,
+          ),
+        ),
+      ).toHaveLength(0);
+      await page.evaluate(() => window.mentionFixture.releaseProfiles());
+      if (mode === "completion") {
+        const rows = page.getByRole("option");
+        await expect(rows.first()).toContainText("Alice");
+        await expect(rows.first()).toHaveAttribute("aria-selected", "true");
+        await expect(rows.last()).toContainText("@everyone");
+        await input.focus();
+      } else {
+        const search = page.getByRole("searchbox");
+        await expect
+          .poll(async () => {
+            const id = await search.getAttribute("aria-activedescendant");
+            return id ? page.locator(`[id="${id}"]`).textContent() : "";
+          })
+          .toContain("Alice");
+      }
+      await page.keyboard.press("Enter");
+      await expect(input.locator(".inline-chip")).toContainText("Alice");
+      expect(
+        await page.evaluate(() =>
+          window.mentionFixture.publications.filter(
+            (event) => event.kind === 9,
+          ),
+        ),
+      ).toHaveLength(0);
+    });
+  }
 });

@@ -209,7 +209,7 @@ export function MentionPicker({
       search,
     ),
   ];
-  if (everyoneShown) ranked.push({ everyone: true });
+
   // Shown rows never move for one search (README section 6): later rows,
   // such as teams that load after the choices, are added below them.
   // A search with no rows drops the kept order, so returning to an earlier
@@ -230,10 +230,15 @@ export function MentionPicker({
     setOrder({ session, key: orderKey, ids });
   const byRow = new Map(ranked.map((row) => [rowKey(row), row]));
   const rows = ids.flatMap((id) => byRow.get(id) ?? []);
+  // This channel-wide action never joins the pinned people/team order.
+  if (everyoneShown) rows.push({ everyone: true });
+  const everyonePending = model.pending || model.directory.loading;
   // Highlight follows the shown order, including addressed-first rows.
   // The highlight skips rows that cannot be chosen, as the arrow keys did.
   const highlight = useSearchHighlight({
     query: search,
+    followFirst: true,
+    passOver: (key) => key === "channel:everyone" && everyonePending,
     keys: disabled
       ? []
       : rows
@@ -245,7 +250,7 @@ export function MentionPicker({
           .map(rowKey),
     onChoose: (key) => {
       if (key === "channel:everyone") {
-        if (!everyone?.disabled && everyone?.insert()) {
+        if (!everyonePending && !everyone?.disabled && everyone?.insert()) {
           accepted.current = true;
           setOpen(false);
         }
@@ -518,20 +523,27 @@ export function MentionPicker({
                         highlight.rowProps("channel:everyone").onKeyDown(event);
                       }}
                       selected={highlight.active === "channel:everyone"}
-                      aria-disabled={!!everyone?.disabled}
+                      aria-disabled={everyonePending || !!everyone?.disabled}
                       multiline
                       aria-current={false}
                       label={
                         <span className="flex flex-col whitespace-normal">
                           <span>@everyone</span>
                           <small className="text-caption text-subtle">
-                            {everyone?.disabled ?? everyone?.detail}
+                            {everyone?.disabled ??
+                              (everyonePending
+                                ? "Loading recipients…"
+                                : everyone?.detail)}
                           </small>
                         </span>
                       }
                       icon={<EveryoneAvatar />}
                       onClick={() => {
-                        if (!everyone?.disabled && everyone?.insert()) {
+                        if (
+                          !everyonePending &&
+                          !everyone?.disabled &&
+                          everyone?.insert()
+                        ) {
                           accepted.current = true;
                           setOpen(false);
                         }
