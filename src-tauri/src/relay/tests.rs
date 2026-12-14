@@ -5396,6 +5396,74 @@ async fn finished_native_reads_release_their_cancel_slot() {
     }
 }
 
+#[tokio::test]
+async fn native_reads_beyond_the_upload_limit_run_together_and_cancel() {
+    // A disposed reader can cancel a whole burst before native registers it.
+    let overtaken: Vec<String> = (0..65)
+        .map(|read| format!("{read:08}-6666-4666-8666-666666666666"))
+        .collect();
+    for id in &overtaken {
+        relay_http_cancel(id.clone()).unwrap();
+    }
+    for id in &overtaken {
+        let response = cancellable(Some(id), "POST", "/query", async {
+            unreachable!("an already cancelled read must not be sent")
+        })
+        .await
+        .unwrap();
+        assert_eq!(response.status, CANCELLED_READ);
+    }
+
+    // The renderer no longer queues reads, so a burst exceeds the 64 upload slots.
+    let ids: Vec<String> = (0..65)
+        .map(|read| format!("{read:08}-5555-4555-8555-555555555555"))
+        .collect();
+    let reads: Vec<_> = ids
+        .iter()
+        .cloned()
+        .map(|id| {
+            tokio::spawn(async move {
+                cancellable(Some(&id), "POST", "/query", std::future::pending()).await
+            })
+        })
+        .collect();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !ids
+            .iter()
+            .all(|id| read_cancels().lock().active.contains_key(id))
+        {
+            assert!(
+                reads.iter().all(|read| !read.is_finished()),
+                "a read failed to register"
+            );
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("all reads registered");
+    for id in &ids {
+        relay_http_cancel(id.clone()).unwrap();
+    }
+    for read in reads {
+        assert_eq!(read.await.unwrap().unwrap().status, CANCELLED_READ);
+    }
+
+    // A read whose future is dropped, as on IPC teardown, releases its entry.
+    let dropped = "77777777-7777-4777-8777-777777777777";
+    let read = tokio::spawn(cancellable(
+        Some(dropped),
+        "POST",
+        "/query",
+        std::future::pending(),
+    ));
+    while !read_cancels().lock().active.contains_key(dropped) {
+        tokio::task::yield_now().await;
+    }
+    read.abort();
+    let _ = read.await;
+    assert!(!read_cancels().lock().active.contains_key(dropped));
+}
+
 #[test]
 fn reaction_author_address_is_accepted_by_packaged_signing() {
     let event = EventTemplate {

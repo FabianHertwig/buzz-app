@@ -713,9 +713,24 @@ fn cancellable_read(method: &str, path: &str) -> bool {
 }
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
+/// The renderer does not queue reads, so the limit sits far above any burst of
+/// reads or overtaking cancels; it only stops a misbehaving page growing the maps.
 fn read_cancels() -> &'static Uploads {
     static CANCELS: OnceLock<Uploads> = OnceLock::new();
-    CANCELS.get_or_init(Uploads::default)
+    CANCELS.get_or_init(|| Uploads::with_limit(4096))
+}
+
+/// Reads belong to the page that started them.
+pub(crate) fn cancel_reads() {
+    read_cancels().cancel_all();
+}
+
+/// Releases a registered read however it ends, including when its future is dropped.
+struct ReadEntry<'a>(&'a str);
+impl Drop for ReadEntry<'_> {
+    fn drop(&mut self) {
+        read_cancels().finish(self.0);
+    }
 }
 
 /// The relay narrows `kind` to `u16`, so 94472 would alias 28936 there:
@@ -811,14 +826,13 @@ async fn cancellable(
     else {
         return Ok(cancelled_read());
     };
+    let _entry = ReadEntry(id);
     // Dropping the request future closes its connection.
-    let result = tokio::select! {
+    tokio::select! {
         biased;
         _ = cancelled => Ok(cancelled_read()),
         result = request => result,
-    };
-    read_cancels().finish(id);
-    result
+    }
 }
 
 #[tauri::command]
@@ -1175,12 +1189,27 @@ struct UploadState {
     active: HashMap<String, oneshot::Sender<()>>,
     pending: HashMap<String, Instant>,
 }
-#[derive(Default)]
-pub(crate) struct Uploads(std::sync::Mutex<UploadState>);
+pub(crate) struct Uploads {
+    state: std::sync::Mutex<UploadState>,
+    limit: usize,
+}
+
+impl Default for Uploads {
+    fn default() -> Self {
+        Self::with_limit(64)
+    }
+}
 
 impl Uploads {
+    fn with_limit(limit: usize) -> Self {
+        Self {
+            state: Default::default(),
+            limit,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
-        self.0
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -1194,7 +1223,7 @@ impl Uploads {
         if uploads.active.contains_key(id) {
             return Err("Upload is already in progress".into());
         }
-        if uploads.active.len() >= 64 {
+        if uploads.active.len() >= self.limit {
             return Err("Uploads are busy".into());
         }
         let (sender, receiver) = oneshot::channel();
@@ -1216,7 +1245,7 @@ impl Uploads {
             uploads.pending.insert(id.into(), now);
             return;
         }
-        if uploads.pending.len() >= 64 {
+        if uploads.pending.len() >= self.limit {
             // With independent IPC calls we cannot distinguish an old cancel
             // from one that overtook its upload. Retire an arbitrary old pending
             // ID so a new cancellation still has a bounded chance to win.

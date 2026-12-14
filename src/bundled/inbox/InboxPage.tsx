@@ -1,6 +1,7 @@
 import { viewerMember } from "../../features/relay/membership";
 import {
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
@@ -27,6 +28,7 @@ import {
   hasUnread,
   InboxRowButton,
   ReactionRowButton,
+  type RowIdentity,
   rowIdentity,
   rowProfileIds,
 } from "./InboxRow";
@@ -283,6 +285,13 @@ type InboxViewProps = {
 };
 
 const never = () => false;
+
+/** A row's stable click, which runs the latest committed render's handler.
+ * Built outside the component so it holds only the ref and the id: a closure
+ * made in a render would keep that render's whole scope alive. */
+const latestClick =
+  (clicks: RefObject<Map<string, () => void>>, id: string) => () =>
+    clicks.current.get(id)?.();
 
 /** The conversation list is Inbox's first tab; conversations open beside it. */
 export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
@@ -864,6 +873,37 @@ function InboxList({
     selection.snapshot,
   );
   const name = useIdentityNames(session.names);
+  // Memoized rows skip while their item, names and channel hold.
+  const identityOf = useMemo(() => {
+    const identities = new WeakMap<InboxItem, RowIdentity>();
+    return (item: InboxItem) => {
+      let identity = identities.get(item);
+      if (!identity) {
+        const channel = channelById.get(item.channelId);
+        identity = rowIdentity(item, channel, profiles, name);
+        identities.set(item, identity);
+      }
+      return identity;
+    };
+  }, [channelById, profiles, name]);
+  // Each row keeps one click handler, which runs the latest committed render's.
+  const latestClicks = useRef(new Map<string, () => void>());
+  const rowClicks = useRef(new Map<string, () => void>());
+  const renderedClicks = new Map<string, () => void>();
+  useLayoutEffect(() => {
+    latestClicks.current = renderedClicks;
+    for (const id of rowClicks.current.keys())
+      if (!renderedClicks.has(id)) rowClicks.current.delete(id);
+  });
+  const rowClick = (id: string, run: () => void) => {
+    renderedClicks.set(id, run);
+    let click = rowClicks.current.get(id);
+    if (!click) {
+      click = latestClick(latestClicks, id);
+      rowClicks.current.set(id, click);
+    }
+    return click;
+  };
   const profileGeneration = useProfileGeneration(session.profiles);
   useEffect(() => {
     // A settled discovery revision can retire earlier optional profile reads.
@@ -1395,8 +1435,9 @@ function InboxList({
                           profiles={profiles}
                           name={name}
                           channel={channelById.get(item.channelId)}
+                          time={relativeTimestamp(item.createdAt)}
                           selected={selectedId === item.id}
-                          onClick={() => {
+                          onClick={rowClick(item.id, () => {
                             const target: PageTabTarget = {
                               ...tabTarget(
                                 {
@@ -1438,14 +1479,14 @@ function InboxList({
                                     : {}),
                                 });
                             });
-                          }}
+                          })}
                         />
                       </li>
                     );
                   }
                   const item = row.item;
                   const channel = channelById.get(item.channelId);
-                  const identity = rowIdentity(item, channel, profiles, name);
+                  const identity = identityOf(item);
                   const { sender, context } = identity;
                   const unread = hasUnread(item);
                   const readable = unread && canRead;
@@ -1471,7 +1512,7 @@ function InboxList({
                           previewId={`${previewId}-${item.id}`}
                           disabled={pending}
                           selected={selectedId === item.id}
-                          onClick={() => {
+                          onClick={rowClick(item.id, () => {
                             // A row is inert while its read state changes.
                             if (busy.current) return;
                             // Opening an unread row reads it, here or in the
@@ -1543,7 +1584,7 @@ function InboxList({
                                 if (!busy.current) read(true);
                               },
                             );
-                          }}
+                          })}
                         />
                         {readable && (
                           <span className={listRowStyles.unreadAction}>

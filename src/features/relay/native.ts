@@ -99,7 +99,6 @@ import {
   acceptReadStatePublish,
   admitSignedRequest,
   connectSignedTransport,
-  admittedSignedWorkflowRead,
   type ReadTransport,
   type Signer,
 } from "./transport";
@@ -637,8 +636,8 @@ export async function connectNativeTransport(
                     signal,
                   ),
                 signal,
-                "background",
                 activityFailure,
+                signed ? "request" : "read",
               );
             },
           },
@@ -646,15 +645,15 @@ export async function connectNativeTransport(
       : {}),
     ...(artifactSummaryCapability(info)
       ? {
-          artifactSummaries: createArtifactSummaryReader(
-            (filter, signal, priority) =>
-              admitSignedRequest(
-                origin,
-                transport.viewer,
-                () => nativeRelayRequest(origin, "/query", [filter], signal),
-                signal,
-                priority,
-              ),
+          artifactSummaries: createArtifactSummaryReader((filter, signal) =>
+            admitSignedRequest(
+              origin,
+              transport.viewer,
+              () => nativeRelayRequest(origin, "/query", [filter], signal),
+              signal,
+              undefined,
+              "read",
+            ),
           ),
         }
       : {}),
@@ -665,10 +664,10 @@ export async function connectNativeTransport(
               admitSignedRequest(
                 origin,
                 transport.viewer,
-                () => nativeRelayRequest(origin, "/query", [filter]),
+                () => nativeRelayRequest(origin, "/query", [filter], signal),
                 signal,
-                "background",
                 artifactIncrementalFailure,
+                "read",
               ),
           ),
         }
@@ -677,7 +676,7 @@ export async function connectNativeTransport(
       if (route !== "workflow-runs") throw new Error("Invalid workflow read");
       workflowRunsPath(body);
       signal.throwIfAborted();
-      const response = await admittedSignedWorkflowRead(
+      const response = await admitSignedRequest(
         origin,
         transport.viewer,
         async () => {
@@ -695,6 +694,8 @@ export async function connectNativeTransport(
           return nativeResponse(result);
         },
         signal,
+        undefined,
+        "read",
       );
       signal.throwIfAborted();
       return response;
@@ -1104,7 +1105,6 @@ export async function connectNativeTransport(
             return nativeResponse(result);
           },
           signal,
-          "foreground",
           readStateRefusal,
         );
         signal.throwIfAborted();
@@ -1147,7 +1147,6 @@ export async function connectNativeTransport(
             return nativeResponse(result);
           },
           signal,
-          "foreground",
           readStateRefusal,
         );
         signal.throwIfAborted();
@@ -1156,7 +1155,7 @@ export async function connectNativeTransport(
     },
     ...(readCommunity
       ? {
-          async readStateSnapshot(signal: AbortSignal, _requestId, priority) {
+          async readStateSnapshot(signal: AbortSignal) {
             const response = await admitSignedRequest(
               origin,
               transport.viewer,
@@ -1165,9 +1164,11 @@ export async function connectNativeTransport(
                   origin,
                   "/query",
                   readSnapshotFilter(transport.viewer),
+                  signal,
                 ),
               signal,
-              priority,
+              undefined,
+              "read",
             );
             signal.throwIfAborted();
             if (!response.ok)

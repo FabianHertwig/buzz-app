@@ -180,7 +180,6 @@ import {
 import {
   admittedApiRequest,
   ApiPaused,
-  ApiCapacity,
   apiFailure,
   presenceFilter,
   presenceText,
@@ -218,7 +217,6 @@ function validProfilePicture(value) {
 
 const MAX_FILTERS = 4,
   MAX_LIMIT = 500,
-  MAX_INFLIGHT = 10,
   MAX_VERIFY_CLAIMS = 4096,
   MAX_VERIFY_BYTES = 2 * 1024 * 1024,
   UPSTREAM_TIMEOUT_MS = 20000,
@@ -1009,7 +1007,6 @@ const NETWORK_FAILURES = new Set([
 ]);
 const isTransientAuthorityError = (error) =>
   error instanceof ApiPaused ||
-  error instanceof ApiCapacity ||
   error?.status === 429 ||
   error?.name === "TimeoutError" ||
   NETWORK_FAILURES.has(error?.code) ||
@@ -1055,11 +1052,6 @@ async function refusalOf(response) {
 }
 /** The browser response whose route is making a relay request. */
 const refusalTarget = new AsyncLocalStorage();
-/** `admittedApiRequest`, but a queued request keeps its own route's response:
- * the shared lane starts a waiting request from whichever one finished, so
- * left unbound it would mark that one's response with this one's refusal. */
-const admittedRelayRequest = (lane, request, ...rest) =>
-  admittedApiRequest(lane, AsyncLocalStorage.bind(request), ...rest);
 /** The broker's `/buzz/v1` routes and the one method each accepts. */
 const ACTIVITY_ROUTES = Object.freeze({
   __proto__: null,
@@ -1194,7 +1186,7 @@ export function relayBrokerPlugin({
           body === undefined
             ? []
             : [["payload", createHash("sha256").update(body).digest("hex")]];
-        const response = await admittedRelayRequest(
+        const response = await admittedApiRequest(
           admissions(relay, viewer).api,
           () => {
             cancel.signal.throwIfAborted();
@@ -1226,7 +1218,6 @@ export function relayBrokerPlugin({
             });
           },
           admitted,
-          "background",
           activityFailure,
         );
         let text;
@@ -1254,21 +1245,17 @@ export function relayBrokerPlugin({
         requestSignal?.throwIfAborted();
         let flight = authorityRefreshes.get(relay);
         if (!flight || flight.controller.signal.aborted) {
-          if ((inflight.get(relay) ?? 0) >= MAX_INFLIGHT)
-            return Promise.reject(new ApiCapacity());
           const controller = new AbortController();
           const flightSignal = AbortSignal.any([
             controller.signal,
             AbortSignal.timeout(10000),
           ]);
           const admittedFetch = (input, init) =>
-            admittedRelayRequest(
+            admittedApiRequest(
               admissions(relay, viewer).api,
               () => fetchUpstream(input, init),
               flightSignal,
-              "foreground",
             );
-          inflight.set(relay, (inflight.get(relay) ?? 0) + 1);
           const promise = Promise.resolve()
             .then(() => authority(admittedFetch, relay, flightSignal))
             .then((fresh) => {
@@ -1278,9 +1265,6 @@ export function relayBrokerPlugin({
             .finally(() => {
               if (authorityRefreshes.get(relay)?.promise === promise)
                 authorityRefreshes.delete(relay);
-              const left = (inflight.get(relay) ?? 1) - 1;
-              if (left > 0) inflight.set(relay, left);
-              else inflight.delete(relay);
             });
           // Avoid unhandled rejection if every waiter disconnects before settlement.
           promise.catch(() => {});
@@ -1353,9 +1337,6 @@ export function relayBrokerPlugin({
         return gifSearchPaths.get(relay);
       };
       const stats = { queries: 0, errors: 0, media: 0, connects: 0 };
-      // Queries in flight per community: one community's load must not refuse
-      // another's, as natively each has its own socket.
-      const inflight = new Map();
       let gitReads = 0;
       let presenceFlight = false;
       let sidebarUploads = 0;
@@ -1657,11 +1638,7 @@ export function relayBrokerPlugin({
                 limits: fresh.scheduledSends ?? null,
               });
             } catch (error) {
-              if (
-                cancel.signal.aborted ||
-                error instanceof ApiPaused ||
-                error instanceof ApiCapacity
-              )
+              if (cancel.signal.aborted || error instanceof ApiPaused)
                 throw error;
               return json(res, 502, {
                 error: "Send later discovery failed",
@@ -1961,7 +1938,7 @@ export function relayBrokerPlugin({
                   AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
                 ]);
                 const dispatch = (path, body) =>
-                  admittedRelayRequest(
+                  admittedApiRequest(
                     lane,
                     () => {
                       requestSignal.throwIfAborted();
@@ -3796,11 +3773,7 @@ export function relayBrokerPlugin({
               try {
                 currentAuthority = await refreshAuthority(relay, cancel.signal);
               } catch (error) {
-                if (
-                  cancel.signal.aborted ||
-                  error instanceof ApiPaused ||
-                  error instanceof ApiCapacity
-                )
+                if (cancel.signal.aborted || error instanceof ApiPaused)
                   throw error;
                 return json(res, 502, {
                   error: "Send later discovery failed",
@@ -3991,10 +3964,7 @@ export function relayBrokerPlugin({
             }
           }
           if (route === "/api/relay/query")
-            if (log.level >= 5)
-              log.debug(
-                `query ${req.headers["x-buzz-read-priority"] === "background" ? "background" : "foreground"} ${filterSummary(filters)}`,
-              );
+            if (log.level >= 5) log.debug(`query ${filterSummary(filters)}`);
           const gifSearchPath = gifs ? await getGifSearchPath(relay) : null;
           if (gifs && !gifSearchPath)
             return json(res, 404, { error: "GIF search is unavailable" });
@@ -4027,12 +3997,6 @@ export function relayBrokerPlugin({
             }
             presenceFlight = true;
           }
-          if (!presence && (inflight.get(relay) ?? 0) >= MAX_INFLIGHT)
-            return json(res, 429, {
-              error: "Query concurrency limit",
-              sent: false,
-            });
-          if (!presence) inflight.set(relay, (inflight.get(relay) ?? 0) + 1);
           try {
             const body =
               workflowPath || invitePath ? undefined : JSON.stringify(filters);
@@ -4098,17 +4062,7 @@ export function relayBrokerPlugin({
             };
             response = presence
               ? await request()
-              : await admittedRelayRequest(
-                  lane,
-                  request,
-                  requestSignal,
-                  channelActivity ||
-                    ((route === "/api/relay/query" || profileSearch) &&
-                      req.headers["x-buzz-read-priority"] === "background")
-                    ? "background"
-                    : "foreground",
-                  refusal,
-                );
+              : await admittedApiRequest(lane, request, requestSignal, refusal);
             const text = memory
               ? await memoryResponseText(response)
               : presence
@@ -4201,10 +4155,6 @@ export function relayBrokerPlugin({
             if (presence) {
               presenceFlight = false;
               releasePresence();
-            } else {
-              const left = inflight.get(relay) - 1;
-              if (left) inflight.set(relay, left);
-              else inflight.delete(relay);
             }
           }
         } catch (error) {
@@ -4216,11 +4166,6 @@ export function relayBrokerPlugin({
               sent: false,
               paused: true,
               retryAfterMs: error.retryAfterMs,
-            });
-          if (error instanceof ApiCapacity && !res.headersSent)
-            return json(res, 429, {
-              error: "Query concurrency limit",
-              sent: false,
             });
           log.error(
             `Request failed: ${req.method} ${httpLabel(url.pathname)}: ${failureSummary(error)}`,
