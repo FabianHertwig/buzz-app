@@ -1098,6 +1098,22 @@ function ThreadMessages({
     },
     [],
   );
+  // Keep the pressed reply stationary until release, including a context
+  // commit whose scroll is clamped before its composer finishes resizing.
+  const pressedAnchor = useRef<{ element: HTMLElement; top: number }>(
+    undefined,
+  );
+  useEffect(() => {
+    const release = () => {
+      pressedAnchor.current = undefined;
+    };
+    window.addEventListener("pointerup", release);
+    window.addEventListener("pointercancel", release);
+    return () => {
+      window.removeEventListener("pointerup", release);
+      window.removeEventListener("pointercancel", release);
+    };
+  }, []);
   const resizePosition = useRef<
     | {
         width: number;
@@ -1129,6 +1145,9 @@ function ThreadMessages({
           }
         : {}),
       ...(line ? { line: line.getBoundingClientRect().top - top } : {}),
+      ...(pressedAnchor.current?.element.isConnected
+        ? { anchor: pressedAnchor.current }
+        : {}),
     };
   }, [firstVisibleRow]);
   const jumpingToLatest = useRef(false);
@@ -2124,6 +2143,18 @@ function ThreadMessages({
         );
         lineTop.current = element.scrollTop;
       } else if (anchor) {
+        // A short opening leaves blank space below its replies. Once context
+        // fills the viewport, retain that space through a press so clamping at
+        // the new bottom cannot move the control out from under pointer-up.
+        const pressed = pressedAnchor.current;
+        const end = element.querySelector<HTMLElement>("[data-thread-end]");
+        if (pressed && end) {
+          const wanted = element.scrollTop + readingDrift(element, pressed);
+          const shortfall =
+            wanted - (element.scrollHeight - element.clientHeight);
+          if (shortfall > 0)
+            end.style.paddingBottom = `${(Number.parseFloat(end.style.paddingBottom) || 0) + Math.ceil(shortfall)}px`;
+        }
         correctScrollTop(element, readingDrift(element, shownAnchor(anchor)));
         if (lineTop.current !== undefined) lineTop.current = element.scrollTop;
       }
@@ -2401,9 +2432,16 @@ function ThreadMessages({
     selectedOffset,
     followEnd,
   ]);
+  const clearPressedSpace = () => {
+    pressedAnchor.current = undefined;
+    scroller.current
+      ?.querySelector<HTMLElement>("[data-thread-end]")
+      ?.style.removeProperty("padding-bottom");
+  };
   const jumpToLatest = () => {
     const element = scroller.current;
     if (!element) return;
+    clearPressedSpace();
     intent.current++;
     targetAnchor.current = undefined;
     positioned.current = true;
@@ -2424,7 +2462,13 @@ function ThreadMessages({
       captureResizePosition();
     }, 1000);
   };
-  const keepReadingPosition = () => {
+  const keepReadingPosition = (anchor?: HTMLElement | null) => {
+    // Only unfinished context needs a press anchor. Ordinary expansion owns
+    // its positioning and must be free to bring the newly opened text in view.
+    const preservePress =
+      snapshot.canLoadMore &&
+      (olderAnchor.current !== undefined || targetAnchor.current !== undefined);
+    if (!anchor) clearPressedSpace();
     intent.current++;
     jumpingToLatest.current = false;
     remounted.current = undefined;
@@ -2437,6 +2481,19 @@ function ThreadMessages({
     setInitialPositioned(true);
     // A new reader gesture supersedes any queued resize restoration.
     captureResizePosition();
+    // A control can be pressed while context is still arriving above its reply.
+    // Keep that reply under the pointer, not a root above the insertion point.
+    const element = scroller.current;
+    if (preservePress && anchor && element && resizePosition.current) {
+      olderAnchor.current = undefined;
+      pressedAnchor.current = {
+        element: anchor,
+        top:
+          anchor.getBoundingClientRect().top -
+          element.getBoundingClientRect().top,
+      };
+      resizePosition.current.anchor = pressedAnchor.current;
+    }
     if (positioned.current) return;
     positioned.current = true;
     follow.current = false;
@@ -3031,7 +3088,10 @@ function ThreadMessages({
             const bottom = nearBottom(element);
             if (jumpingToLatest.current) return;
             captureResizePosition();
-            if (element.scrollTop !== lineTop.current) {
+            if (
+              !pressedAnchor.current &&
+              element.scrollTop !== lineTop.current
+            ) {
               // A reader waiting on older replies they asked for is not at
               // the latest one, however short the loaded history leaves them
               // of it, until they scroll all the way back to it.
@@ -3060,7 +3120,13 @@ function ThreadMessages({
             keepReadingPosition();
             loadOlder();
           }}
-          onPointerDown={keepReadingPosition}
+          onPointerDown={(event) =>
+            keepReadingPosition(
+              (event.target as Element).closest<HTMLElement>(
+                "button, a, input, textarea, select, [role='button'], [data-message-id]",
+              ),
+            )
+          }
           onKeyDown={(event) => {
             // Every key is reader intent, including one message selection takes.
             intent.current++;
@@ -3386,6 +3452,7 @@ function ThreadMessages({
             canOpenLink={canOpenLink}
             onDraftSaved={onDraftSaved}
             onSend={(id) => {
+              clearPressedSpace();
               onSend?.(id);
               intent.current++;
               restSheet();

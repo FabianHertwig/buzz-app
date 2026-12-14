@@ -1091,6 +1091,54 @@ traversalTest(
   },
 );
 
+traversalTest(
+  "older context keeps a pressed spoiler under the pointer",
+  async ({ page, app }) => {
+    const parent = app.append(
+      "primary",
+      "alpha",
+      "||PERSISTENT SPOILER||",
+      false,
+      true,
+      app.exact.root.id,
+    );
+    const contextPage = Promise.withResolvers();
+    await page.route("**/api/relay/primary/query", async (route) => {
+      const filters = route.request().postDataJSON();
+      if (
+        filters?.some(
+          (filter) =>
+            filter.thread_window && filter.until && filter.limit === 50,
+        )
+      )
+        await contextPage.promise;
+      await route.continue();
+    });
+    await open(page, app);
+    expect(await openTarget(page, target(app, parent.id))).toEqual({
+      status: "opened",
+    });
+    const region = thread(page);
+    await expectThreadWindowLoaded(region);
+    const row = region.locator(`[data-message-id="${parent.id}"]`);
+    const spoiler = row.getByRole("button", { name: "Reveal spoiler" });
+    await spoiler.hover();
+    const before = await spoiler.boundingBox();
+    await page.mouse.down();
+    contextPage.resolve();
+    await expect(
+      region.locator(`[data-message-id="${app.exact.replies[40].id}"]`),
+    ).toBeAttached();
+    // Native mouse-up must hit the control that received mouse-down, even
+    // after context and the composer's final geometry have landed.
+    await expect
+      .poll(async () => Math.abs((await spoiler.boundingBox()).y - before.y))
+      .toBeLessThan(1);
+    await page.mouse.up();
+    await expect(row.locator('[data-revealed="true"]')).toHaveCount(1);
+  },
+);
+
 // Native focus and revealed markdown must survive live leaf/branch transitions.
 for (const movedFocus of [false, true])
   traversalTest(
