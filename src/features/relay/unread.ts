@@ -4230,11 +4230,9 @@ export function createUnread({
         )
           continue;
         const channel = channelOf(event);
-        if (
-          !channel ||
-          !channelMentionSupported(channelById(channel)?.channelType)
-        )
-          continue;
+        if (!channel) continue;
+        // Recipient proof can precede channel metadata. Retain it on the
+        // admitted event; activityChannelWide gates display by current type.
         channelRecipients.add(event);
         changed.add(channel);
       }
