@@ -481,7 +481,8 @@
   white-space: nowrap;
 }
 /* Collapsed headings stand in for their hidden rows: bold for backlog or for
-   anything that needs you. Muted destinations stay quiet. */
+   anything that needs you. Muted backlog stays quiet, while muted rows that
+   need you (followed threads and direct mentions) still highlight. */
 .channelSection:has(
     > .sectionContent
       :is([data-channel-unread], [data-channel-needs-you]):not(

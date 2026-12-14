@@ -397,7 +397,10 @@ if that desktop app is up and running.
 - **Activity** collects your mentions, DMs, chat replies and reactions.
   Each conversation shows its latest message and who sent its other unread
   messages.
-  **Mute** on a conversation silences everything but mentions.
+  **Mute** on a channel silences ordinary posts and reactions while keeping
+  direct mentions and replies in threads you follow (**Unfollow thread**
+  silences a specific thread). Muting a DM quiets its sidebar cue and alerts
+  while keeping its messages in Activity.
 - **Message alerts.** Clicking a mention, DM, thread reply or Solo chat alert
   opens the message with the cursor in its composer, or in the thread's reply
   box for a thread reply.

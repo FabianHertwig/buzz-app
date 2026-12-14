@@ -151,6 +151,21 @@ const MODIFIER_KEYS = new Set([
   "AltGraph",
 ]);
 
+/** Whether opening an unread Activity row resumes at the first unread message
+ * instead of jumping directly to the mention message. */
+function resumesAtUnread(
+  item: InboxItem,
+  activity: ActivityFilter,
+  muted: ReadonlySet<string>,
+) {
+  return (
+    activity !== "mentions" &&
+    (item.target.kind === "channel" ||
+      item.thread ||
+      !muted.has(item.channelId))
+  );
+}
+
 const tabTarget = (
   item: Pick<
     InboxItem,
@@ -1444,10 +1459,12 @@ function InboxList({
                                         item,
                                         channel,
                                         unread &&
-                                          activity !== "mentions" &&
-                                          (item.target.kind === "channel" ||
-                                            !muted.has(item.channelId)) &&
-                                          selectedId !== item.id,
+                                          selectedId !== item.id &&
+                                          resumesAtUnread(
+                                            item,
+                                            activity,
+                                            muted,
+                                          ),
                                       )
                                 )
                                   void navigator.open({

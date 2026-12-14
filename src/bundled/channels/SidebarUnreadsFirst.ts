@@ -1,5 +1,9 @@
 import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
-import { needsYouChannels } from "../../features/relay/inbox";
+import {
+  type InboxSnapshot,
+  mutedNeedsYouChannels,
+  needsYouChannels,
+} from "../../features/relay/inbox";
 import type { RelaySession } from "../../features/relay/session";
 import {
   readView,
@@ -78,22 +82,78 @@ export function unreadsFirst<T>(
     : [...first, ...rest];
 }
 
+type HeldState = {
+  open: string | undefined;
+  held: boolean;
+  muted: boolean;
+};
+
+function activeWaiting(
+  inbox: InboxSnapshot,
+  quiet: ReadonlySet<string> | undefined,
+): Set<string> {
+  const raw = needsYouChannels(inbox);
+  if (!quiet) return new Set(raw);
+  const loud = mutedNeedsYouChannels(inbox);
+  const next = new Set<string>();
+  for (const id of raw) if (!quiet.has(id) || loud.has(id)) next.add(id);
+  return next;
+}
+
+function nextHeldState(
+  held: HeldState,
+  open: string,
+  waiting: boolean,
+  openMuted: boolean,
+): HeldState {
+  return held.open === open ? held : { open, held: waiting, muted: openMuted };
+}
+
+function applyOpenHold(
+  next: Set<string>,
+  open: string,
+  held: HeldState,
+  openMuted: boolean,
+): HeldState {
+  const nextHeld = nextHeldState(held, open, next.has(open), openMuted);
+  const keepsPlace = !openMuted || nextHeld.muted || next.has(open);
+  if (nextHeld.held && keepsPlace) next.add(open);
+  else next.delete(open);
+  return nextHeld;
+}
+
+function resolveWaitingChannels(
+  inbox: InboxSnapshot,
+  muted: readonly string[] | undefined,
+  open: string | undefined,
+  held: HeldState,
+): { waiting: ReadonlySet<string>; held: HeldState } {
+  const quiet = muted?.length ? new Set(muted) : undefined;
+  const next = activeWaiting(inbox, quiet);
+  const nextHeld = open
+    ? applyOpenHold(next, open, held, quiet?.has(open) ?? false)
+    : { open: undefined, held: false, muted: false };
+  return { waiting: next.size ? next : EMPTY_SET, held: nextHeld };
+}
+
 /**
- * Unmuted conversations that need you (see `needsYou`). The one you open keeps
- * its place until you leave it: reading it doesn't pull it out from under you,
- * and a message arriving in it doesn't pull it to the top.
+ * Conversations that need you (see `needsYou`), including muted channels with
+ * unread followed threads or direct mentions. The one you open keeps its place
+ * until you leave it: reading it doesn't pull it out from under you, and a
+ * message arriving in it doesn't pull it to the top.
  */
 export function useWaitingChannels(
   unread: RelaySession["unread"],
   muted: readonly string[] | undefined,
   open: string | undefined,
 ) {
-  const held = useRef<{ open: string | undefined; held: boolean }>({
+  const held = useRef<HeldState>({
     open: undefined,
     held: false,
+    muted: false,
   });
   const cache = useRef<{
-    inbox: ReturnType<RelaySession["unread"]["inbox"]> | undefined;
+    inbox: InboxSnapshot | undefined;
     muted: readonly string[] | undefined;
     open: string | undefined;
     set: ReadonlySet<string>;
@@ -109,25 +169,11 @@ export function useWaitingChannels(
     if (prev.inbox === inbox && prev.muted === muted && prev.open === open) {
       return prev.set;
     }
-    const raw = needsYouChannels(inbox);
-    let waiting: Set<string> | ReadonlySet<string>;
-    if (
-      !raw.size &&
-      !(open && held.current.open === open && held.current.held)
-    ) {
-      if (held.current.open !== open) held.current = { open, held: false };
-      waiting = EMPTY_SET;
-    } else {
-      const quiet = muted?.length ? new Set(muted) : undefined;
-      const next = new Set<string>();
-      for (const id of raw) if (!quiet?.has(id)) next.add(id);
-      if (held.current.open !== open)
-        held.current = { open, held: !!open && next.has(open) };
-      if (open && held.current.held && !quiet?.has(open)) next.add(open);
-      else if (open) next.delete(open);
-      waiting = next.size ? next : EMPTY_SET;
-    }
-    const stable = sameSet(prev.set, waiting) ? prev.set : waiting;
+    const resolved = resolveWaitingChannels(inbox, muted, open, held.current);
+    held.current = resolved.held;
+    const stable = sameSet(prev.set, resolved.waiting)
+      ? prev.set
+      : resolved.waiting;
     cache.current = { inbox, muted, open, set: stable };
     return stable;
   }, [unread, muted, open]);

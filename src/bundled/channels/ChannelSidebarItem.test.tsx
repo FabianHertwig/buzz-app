@@ -711,7 +711,14 @@ it.each([
     // A DM's message reaches Activity; ordinary channel backlog does not.
     act(() => {
       state.unread(2);
-      if (channelType === "dm") state.inbox([{ unreadCount: 2 }]);
+      if (channelType === "dm")
+        state.inbox([
+          {
+            target: { kind: "channel", channelId: "alpha" },
+            thread: false,
+            unreadCount: 2,
+          },
+        ]);
     });
     expect(row()).toHaveAttribute("data-ordinary");
     expect(needsYou()).toHaveLength(mutedIndicators);
@@ -732,19 +739,60 @@ it.each([
     ).not.toBeInTheDocument();
     expect(needsYou()).toHaveLength(mutedIndicators);
     act(() => state.mute(true));
-    // A mention of you arrives while muted.
+    // A mention arrives while muted: stream channels show the dot, muted DMs stay quiet.
+    const mentionItem = {
+      channelId: "alpha",
+      target: { kind: "message" as const, channelId: "alpha", messageId: "m1" },
+      thread: false,
+      mentioned: true,
+      unreadCount: 1,
+    } as InboxItem;
     act(() => {
       state.unread(4, 1);
-      state.inbox([{ unreadCount: 1 }]);
+      state.inbox([
+        channelType === "dm"
+          ? {
+              target: { kind: "channel", channelId: "alpha" },
+              thread: true,
+              unreadCount: 1,
+            }
+          : {
+              ...mentionItem,
+              mention: mentionItem,
+            },
+      ]);
     });
     expect(row()).not.toHaveAttribute("data-ordinary");
-    expect(needsYou()).toHaveLength(0);
+    expect(needsYou()).toHaveLength(channelType === "dm" ? 0 : 1);
     expect(
-      screen.getByRole("img", { name: /4 observed unread messages/ }),
+      screen.getByRole("img", {
+        name: channelType === "dm" ? /4 observed unread messages/ : "1 unread",
+      }),
     ).toBeInTheDocument();
+    if (channelType === "stream") {
+      // A reply in a followed thread also surfaces through channel mute.
+      act(() => {
+        state.unread(5, 2);
+        state.inbox([
+          {
+            target: { kind: "thread", channelId: "alpha", rootId: "root" },
+            thread: true,
+            mentioned: false,
+            unreadCount: 2,
+          },
+        ]);
+      });
+      expect(row()).not.toHaveAttribute("data-ordinary");
+      expect(needsYou()).toHaveLength(1);
+      expect(screen.getByRole("img", { name: "2 unread" })).toBeInTheDocument();
+      expect(screen.getByRole("img", { name: "Muted" })).toBeInTheDocument();
+    }
     act(() => state.mute(false));
     expect(needsYou()).toHaveLength(1);
-    act(() => state.mute(true));
+    act(() => {
+      state.mute(true);
+      state.inbox([]);
+    });
     // A message marked unread shows through mute.
     act(() =>
       state.unread(3, 0, {

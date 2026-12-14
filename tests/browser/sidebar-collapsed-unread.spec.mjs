@@ -179,22 +179,20 @@ test.describe("thread activity", () => {
     const root = app.histories
       .get("primary/alpha")
       .find((event) => event.content === "Thread root 0");
-    app.relay.publish(
-      "primary",
-      finalizeEvent(
-        {
-          kind: 9,
-          created_at: Math.floor(Date.now() / 1000),
-          content: "Later broadcast reply",
-          tags: [
-            ["h", "alpha"],
-            ["e", root.id, "", "reply"],
-            ["broadcast", "1"],
-          ],
-        },
-        generateSecretKey(),
-      ),
+    const laterReply = finalizeEvent(
+      {
+        kind: 9,
+        created_at: Math.floor(Date.now() / 1000),
+        content: "Later broadcast reply",
+        tags: [
+          ["h", "alpha"],
+          ["e", root.id, "", "reply"],
+          ["broadcast", "1"],
+        ],
+      },
+      generateSecretKey(),
     );
+    app.relay.publish("primary", laterReply);
     await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     // The timeline's public read operation clears top-level backlog, preserving
     // replies until their own thread is read. This is real engine state.
@@ -221,7 +219,45 @@ test.describe("thread activity", () => {
     await expect(
       alpha.getByRole("img", { name: "Muted", exact: true }),
     ).toBeVisible();
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     await summary.click();
+    await expect(title).toHaveCSS("font-weight", "600");
+    // Reading the thread clears the muted channel's cue.
+    await page.evaluate(
+      async ({ rootId, replyId }) => {
+        await window.fixtureRelay
+          .snapshot()
+          .session.unread.markThrough(
+            { kind: "thread", channelId: "alpha", rootId },
+            replyId,
+          );
+      },
+      { rootId: root.id, replyId: laterReply.id },
+    );
+    await expect(title).toHaveCSS("font-weight", "500");
+    // A new non-mention reply in the followed thread re-highlights the collapsed
+    // heading through channel mute, and unfollowing clears it.
+    app.relay.publish(
+      "primary",
+      finalizeEvent(
+        {
+          kind: 9,
+          created_at: Math.floor(Date.now() / 1000) + 1,
+          content: "Follow-up in muted channel",
+          tags: [
+            ["h", "alpha"],
+            ["e", root.id, "", "reply"],
+          ],
+        },
+        generateSecretKey(),
+      ),
+    );
+    await expect(title).toHaveCSS("font-weight", "600");
+    await page.evaluate(async (rootId) => {
+      await window.fixtureRelay
+        .snapshot()
+        .session.unread.follow("alpha", rootId, false);
+    }, root.id);
     await expect(title).toHaveCSS("font-weight", "500");
   });
 

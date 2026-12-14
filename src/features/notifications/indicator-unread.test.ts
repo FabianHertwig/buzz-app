@@ -433,3 +433,38 @@ it("counts the conversations Activity counts, apart from ordinary unread", async
   h.connection("connected");
   expect(activity).toHaveBeenLastCalledWith(2);
 });
+
+it("counts followed-thread replies in a muted channel for both the Dock dot and activity count until unfollowed", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
+  const saved = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => saved.set(key, value),
+    removeItem: (key: string) => saved.delete(key),
+  });
+  cleanups.push(() => vi.unstubAllGlobals());
+  const h = mutedSetup();
+  h.grant();
+  await h.session.sidebarPreferences.ensure();
+  await h.session.sidebarPreferences.setMute("room", true);
+  const arrive = (events: readonly RelayEvent[]) => {
+    h.emit(events);
+    vi.runOnlyPendingTimers();
+  };
+  const activity = vi.fn();
+  h.bind(undefined, activity);
+
+  const root = message(h.viewer, "room", "my thread", 11);
+  const reply = message(h.peer, "room", "followed reply", 12, [
+    ["e", root.id, "", "reply"],
+  ]);
+  arrive([root, reply]);
+  expect(h.project).toHaveBeenLastCalledWith(true);
+  expect(activity).toHaveBeenLastCalledWith(1);
+
+  await h.session.unread.follow("room", root.id, false);
+  vi.runOnlyPendingTimers();
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  expect(activity).toHaveBeenLastCalledWith(0);
+});

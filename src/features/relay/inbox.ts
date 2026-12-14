@@ -63,15 +63,22 @@ export type InboxItem = Readonly<{
 export const hasUnread = (item: InboxItem) =>
   item.unreadCount > 0 || item.manual;
 
-/** DM rows target their channel. A muted non-DM row shows only its direct
- * mention projection. */
+/** Whether a conversation breaks through a muted channel: a followed thread or
+ * a direct mention. DM rows target their channel and stay quiet in the sidebar
+ * while remaining visible in Activity. */
+function mutedConversation(item: InboxItem): InboxItem | undefined {
+  return item.target?.kind !== "channel" && item.thread ? item : item.mention;
+}
+
+/** DM rows target their channel. A muted non-DM row keeps followed threads and
+ * direct mentions while quieting ordinary top-level rows. */
 export function activityConversation(
   item: InboxItem,
   muted: ReadonlySet<string>,
 ): InboxItem | undefined {
-  return item.target.kind === "channel" || !muted.has(item.channelId)
+  return !muted.has(item.channelId) || item.target?.kind === "channel"
     ? item
-    : item.mention;
+    : mutedConversation(item);
 }
 
 /** How many conversations Activity counts as unread, with `muted` applied. */
@@ -113,33 +120,61 @@ const needsYouCache = new WeakMap<
   InboxSnapshot,
   ReadonlyMap<string, NeedsYou>
 >();
+const mutedNeedsYouCache = new WeakMap<
+  InboxSnapshot,
+  ReadonlyMap<string, NeedsYou>
+>();
 
-/** Each conversation that needs you, keyed by channel. */
-function needsYouByChannel(inbox: InboxSnapshot) {
-  let channels = needsYouCache.get(inbox);
+/** Count unread conversations per channel using `select` to project each item. */
+function projectNeedsYou(
+  inbox: InboxSnapshot,
+  cache: WeakMap<InboxSnapshot, ReadonlyMap<string, NeedsYou>>,
+  select: (item: InboxItem) => InboxItem | undefined,
+) {
+  let channels = cache.get(inbox);
   if (!channels) {
     const counts = new Map<string, number>();
-    for (const item of inbox.items)
-      if (hasUnread(item))
+    for (const item of inbox.items) {
+      const visible = select(item);
+      if (visible && hasUnread(visible))
         counts.set(
           item.channelId,
           // Marked unread with nothing counted still counts the one marked.
-          (counts.get(item.channelId) ?? 0) + Math.max(item.unreadCount, 1),
+          (counts.get(item.channelId) ?? 0) + Math.max(visible.unreadCount, 1),
         );
+    }
     channels = new Map(
       [...counts].map(([channelId, count]) => [
         channelId,
         waitingNeedsYou(count),
       ]),
     );
-    needsYouCache.set(inbox, channels);
+    cache.set(inbox, channels);
   }
   return channels;
 }
 
+const allItems = (item: InboxItem) => item;
+
 /** Whether one conversation needs you, and its count. Don't recount. */
 export function needsYou(inbox: InboxSnapshot, channelId: string): NeedsYou {
-  return needsYouByChannel(inbox).get(channelId) ?? nothingNeedsYou;
+  return (
+    projectNeedsYou(inbox, needsYouCache, allItems).get(channelId) ??
+    nothingNeedsYou
+  );
+}
+
+/** Whether a muted conversation still needs you: followed threads and direct
+ * mentions break through channel mute; muted DMs and Solo timelines stay quiet. */
+export function mutedNeedsYou(
+  inbox: InboxSnapshot,
+  channelId: string,
+): NeedsYou {
+  return (
+    projectNeedsYou(inbox, mutedNeedsYouCache, mutedConversation).get(
+      channelId,
+    ) ?? nothingNeedsYou
+  );
 }
 
 const needsYouChannelCache = new WeakMap<InboxSnapshot, ReadonlySet<string>>();
@@ -147,8 +182,24 @@ const needsYouChannelCache = new WeakMap<InboxSnapshot, ReadonlySet<string>>();
 export function needsYouChannels(inbox: InboxSnapshot) {
   let channels = needsYouChannelCache.get(inbox);
   if (!channels) {
-    channels = new Set(needsYouByChannel(inbox).keys());
+    channels = new Set(projectNeedsYou(inbox, needsYouCache, allItems).keys());
     needsYouChannelCache.set(inbox, channels);
+  }
+  return channels;
+}
+
+const mutedNeedsYouChannelCache = new WeakMap<
+  InboxSnapshot,
+  ReadonlySet<string>
+>();
+/** Muted conversations that still need you (followed threads and mentions). */
+export function mutedNeedsYouChannels(inbox: InboxSnapshot) {
+  let channels = mutedNeedsYouChannelCache.get(inbox);
+  if (!channels) {
+    channels = new Set(
+      projectNeedsYou(inbox, mutedNeedsYouCache, mutedConversation).keys(),
+    );
+    mutedNeedsYouChannelCache.set(inbox, channels);
   }
   return channels;
 }
