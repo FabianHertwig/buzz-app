@@ -75,6 +75,14 @@ export function apply(ctx: Context) {
   }
   void independentWorkspaces;
   const relaySession = ctx.relay.snapshot().session;
+  const threadTitleAttachments: true =
+    relaySession.messages.threadTitleAttachments;
+  if (
+    typeof relaySession.messages.setThreadTitle === "function" &&
+    threadTitleAttachments === true
+  ) {
+    void relaySession.messages.setThreadTitle;
+  }
   if (relaySession.supportsMigrationWrites === true) {
     void relaySession.channelCreation.create({ name: "Imported", visibility: "private", migration: "example-import" });
     void relaySession.memberAdditions.add("channel", "person", { migration: "example-import" });

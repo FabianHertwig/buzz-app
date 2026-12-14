@@ -55,7 +55,7 @@ caret stays visible.
 Use `in-flow` to keep actions clear of the title and any accessory. Heading
 hover or keyboard focus reveals actions in place of passive metadata while
 the accessory stays mounted. Keep the Actions menu beside the title on touch.
-When there is no room for a separate New task button, keep New task in the
+When there is no room for a separate create button, keep its action in the
 menu.
 
 ## Inline panel sheets

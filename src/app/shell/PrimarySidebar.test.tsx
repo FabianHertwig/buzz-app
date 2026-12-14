@@ -884,7 +884,7 @@ it("shows a region channel group with its Team row", async () => {
           controls="source-tasks"
           disclosureLabel="Toggle Source tasks"
           onToggle={() => setExpanded(!expanded)}
-          onNewTask={create}
+          headerCreateAction={{ label: "Log call", onActivate: create }}
           headerLeading={{
             icon: <span>Summary</span>,
             label: "Open summary",
@@ -976,7 +976,7 @@ it("shows a region channel group with its Team row", async () => {
     expect(draft).not.toBeVisible();
     await user.click(disclosure);
     await user.click(
-      screen.getByRole("button", { name: "New task in Source" }),
+      screen.getByRole("button", { name: "Log call in Source" }),
     );
     expect(create).toHaveBeenCalledOnce();
 
@@ -998,7 +998,7 @@ it("shows a region channel group with its Team row", async () => {
     // Focus in the group's controls returns to the row when they leave it.
     const controls = [
       "Toggle Source tasks",
-      "New task in Source",
+      "Log call in Source",
       "Open status: Source",
     ];
     for (const name of controls) {
@@ -2040,10 +2040,22 @@ it("gives an independent source native workspace controls while preserving Solo,
         throw new Error("Independent source must not receive chat composition");
       return (
         <>
-          <Workspace id="work" onNewTask={() => newWorkspaceTask("work")}>
+          <Workspace
+            id="work"
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => newWorkspaceTask("work"),
+            }}
+          >
             <button type="button">Work item</button>
           </Workspace>
-          <Workspace id="mixed" onNewTask={() => newWorkspaceTask("mixed")}>
+          <Workspace
+            id="mixed"
+            headerCreateAction={{
+              label: "New doc",
+              onActivate: () => newWorkspaceTask("mixed"),
+            }}
+          >
             <button type="button">Mixed item</button>
           </Workspace>
           <ui.Conversation channelId="owned">
@@ -2158,7 +2170,7 @@ it("gives an independent source native workspace controls while preserving Solo,
     await user.click(within(items).getByRole("button", { name: "New item" }));
     expect(newItem).toHaveBeenCalledOnce();
     await user.click(
-      within(items).getByRole("button", { name: "New task in Mixed" }),
+      within(items).getByRole("button", { name: "New doc in Mixed" }),
     );
     expect(newWorkspaceTask).toHaveBeenCalledExactlyOnceWith("mixed");
   } finally {

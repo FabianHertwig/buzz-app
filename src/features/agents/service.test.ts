@@ -25580,7 +25580,7 @@ it.each(["before", "during"])(
   },
 );
 
-it("discovers only active source providers and forgets unloaded registrations", async () => {
+it("discovers only active source providers, says when they change and forgets unloaded registrations", async () => {
   let active = false;
   const listeners: (() => void)[] = [];
   const changed = () => {
@@ -25606,9 +25606,15 @@ it("discovers only active source providers and forgets unloaded registrations", 
   });
   await registration;
   expect(service.attentionProviders()).toEqual([]);
+  // Views that read the providers learn when the active set changes.
+  const heard = vi.fn();
+  const stop = service.subscribe(heard);
+  const before = service.snapshot();
   configExample.topic = "mutated";
   active = true;
   changed();
+  expect(heard).toHaveBeenCalled();
+  expect(service.snapshot()).not.toBe(before);
   const providers = service.attentionProviders();
   expect(providers).toEqual([
     {
@@ -25622,13 +25628,18 @@ it("discovers only active source providers and forgets unloaded registrations", 
   expect(service.attentionProviders()[0]?.configExample).toEqual({
     topic: "releases",
   });
+  heard.mockClear();
   active = false;
   changed();
   expect(service.attentionProviders()).toEqual([]);
+  expect(heard).toHaveBeenCalled();
   active = true;
   changed();
+  heard.mockClear();
   await registration.dispose();
   expect(service.attentionProviders()).toEqual([]);
+  expect(heard).toHaveBeenCalled();
+  stop();
 });
 
 it("rejects invalid source discovery metadata", async () => {

@@ -8,7 +8,9 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { npubEncode } from "nostr-tools/nip19";
 import { bytesToHex } from "nostr-tools/utils";
 import { expect, it, vi } from "vitest";
+import { isThreadTitleLine } from "../features/messages/thread-title-line";
 import { eventDto } from "../features/relay/events";
+import { foldMessages } from "../features/relay/fold";
 import { keypair, signed } from "../features/relay/testing";
 import type { BuzzClient, BuzzEvent, Filter, Memory, Template } from "./client";
 import { respond } from "./rpc";
@@ -567,7 +569,7 @@ it("refuses an everyone message over 128 words, or a brief over 50, on send but 
   expect(published).toHaveLength(3);
 });
 
-it("sends a thread title only as one top-level line, quiet for agents", async () => {
+it("sends a thread title only as one top-level line or attachments, quiet for agents", async () => {
   const { client, published } = fake(community);
   const context = { channel: "chan", root };
   const top = { channel: "chan", audience: "everyone", text: "Release notes" };
@@ -579,7 +581,24 @@ it("sends a thread title only as one top-level line, quiet for agents", async ()
     audience: "agents",
     title: true,
   });
-  expect(published.map((p) => p.tags)).toEqual([
+  await callTool(client, context, "send", {
+    ...top,
+    files: ["shot.png"],
+    title: true,
+  });
+  await callTool(client, context, "send", {
+    channel: "chan",
+    audience: "everyone",
+    files: ["shot.png"],
+    title: true,
+  });
+  await callTool(client, context, "send", {
+    ...top,
+    text: "<div>Release notes</div>",
+    files: ["shot.png"],
+    title: true,
+  });
+  expect(published.slice(0, 4).map((p) => p.tags)).toEqual([
     [
       ["h", "chan"],
       ["thread-title", "1"],
@@ -592,15 +611,130 @@ it("sends a thread title only as one top-level line, quiet for agents", async ()
       ["thread-title", "1"],
     ],
   ]);
+  for (const posted of published.slice(4)) {
+    expect(posted.tags).toContainEqual(["thread-title", "1"]);
+    expect(posted.tags.some(([name]) => name === "imeta")).toBe(true);
+    const [folded] = foldMessages("chan", "", [
+      {
+        id: "9".repeat(64),
+        pubkey: me,
+        kind: posted.kind,
+        content: posted.content,
+        tags: posted.tags.map((tag) => [...tag]),
+        created_at: 100,
+      },
+    ]);
+    expect(folded?.attachments).toHaveLength(1);
+    expect(folded && isThreadTitleLine(folded)).toBe(true);
+  }
+  const fileOnlyPosted = published[5];
+  expect(fileOnlyPosted).toBeDefined();
+  if (!fileOnlyPosted) throw new Error("expected file-only title event");
+  expect(fileOnlyPosted.content).toBe(
+    "![shot.png](<https://relay/media/x.png>)",
+  );
+  const htmlBlockPosted = published[6];
+  expect(htmlBlockPosted).toBeDefined();
+  if (!htmlBlockPosted) throw new Error("expected HTML-block title event");
+  const [foldedHtmlBlock] = foldMessages("chan", "", [
+    {
+      id: "8".repeat(64),
+      pubkey: me,
+      kind: htmlBlockPosted.kind,
+      content: htmlBlockPosted.content,
+      tags: htmlBlockPosted.tags.map((tag) => [...tag]),
+      created_at: 100,
+    },
+  ]);
+  expect(foldedHtmlBlock?.content).toBe("<div>Release notes</div>");
+  expect(foldedHtmlBlock?.attachments).toHaveLength(1);
+  expect(foldedHtmlBlock && isThreadTitleLine(foldedHtmlBlock)).toBe(true);
+  // Toggling a real file-only send preserves attachments and leaves edited unset.
+  const fileOnlyId = "a".repeat(64);
+  const fileOnlyEvent = event({
+    id: fileOnlyId,
+    pubkey: me,
+    created_at: 100,
+    content: fileOnlyPosted.content,
+    tags: fileOnlyPosted.tags.map((tag) => [...tag]),
+  });
+  const toggleFixture = fake([...community, fileOnlyEvent]);
+  await callTool(toggleFixture.client, context, "edit", {
+    id: fileOnlyId,
+    title: false,
+  });
+  const withdrawPublished = toggleFixture.published[0];
+  expect(withdrawPublished).toBeDefined();
+  if (!withdrawPublished) throw new Error("expected withdraw edit event");
+  const withdrawEvent = event({
+    id: "b".repeat(64),
+    pubkey: me,
+    kind: 40003,
+    created_at: 101,
+    content: withdrawPublished.content,
+    tags: withdrawPublished.tags.map((tag) => [...tag]),
+  });
+  const mutableEvent = (e: ReturnType<typeof event>) => ({
+    ...e,
+    tags: e.tags.map((tag) => [...tag]),
+  });
+  const [withdrawn] = foldMessages("chan", "", [
+    mutableEvent(fileOnlyEvent),
+    mutableEvent(withdrawEvent),
+  ]);
+  expect(withdrawn?.threadTitle).toBeFalsy();
+  expect(withdrawn?.edited).toBeUndefined();
+  expect(withdrawn?.attachments).toHaveLength(1);
+  const reclaimFixture = fake([...community, fileOnlyEvent, withdrawEvent]);
+  await callTool(reclaimFixture.client, context, "edit", {
+    id: fileOnlyId,
+    title: true,
+  });
+  const reclaimPublished = reclaimFixture.published[0];
+  expect(reclaimPublished).toBeDefined();
+  if (!reclaimPublished) throw new Error("expected reclaim edit event");
+  const reclaimEvent = event({
+    id: "c".repeat(64),
+    pubkey: me,
+    kind: 40003,
+    created_at: 102,
+    content: reclaimPublished.content,
+    tags: reclaimPublished.tags.map((tag) => [...tag]),
+  });
+  const [reclaimed] = foldMessages("chan", "", [
+    mutableEvent(fileOnlyEvent),
+    mutableEvent(withdrawEvent),
+    mutableEvent(reclaimEvent),
+  ]);
+  expect(reclaimed && isThreadTitleLine(reclaimed)).toBe(true);
+  expect(reclaimed?.edited).toBeUndefined();
+  expect(reclaimed?.attachments).toHaveLength(1);
   published.length = 0;
+  vi.mocked(client.upload).mockClear();
   for (const [name, args] of [
     // Without channel, send replies in the current thread.
     ["send", { audience: "everyone", text: "Release notes" }],
     ["send", { ...top, reply: root }],
     ["reply_in_subthread", { parent: root, audience: "everyone", text: "x" }],
     ["send", { ...top, text: "Release notes\nwith a second line" }],
-    ["send", { ...top, files: ["shot.png"] }],
+    [
+      "send",
+      {
+        ...top,
+        text: "Release notes\nwith a second line",
+        files: ["shot.png"],
+      },
+    ],
+    [
+      "send",
+      {
+        ...top,
+        text: "<!-- unclosed",
+        files: ["shot.png"],
+      },
+    ],
     ["send", { ...top, audience: "details" }],
+    ["send", { ...top, audience: "details", files: ["shot.png"] }],
   ] as const)
     await expect(
       callTool(client, context, name, { ...args, title: true }),
@@ -657,11 +791,20 @@ it("makes the agent's own top-level message a thread title, or full again, in an
   ]);
 });
 
-it("refuses a thread-title edit the timeline could not show", async () => {
+it("makes attachment-bearing and file-only messages thread titles in an edit, and refuses unsupported ones", async () => {
   const mine = "3".repeat(64);
   const reply = "4".repeat(64);
   const attached = "5".repeat(64);
+  const fileOnly = "7".repeat(64);
+  const details = "8".repeat(64);
   const data = "6".repeat(64);
+  const shot = ["imeta", "url https://relay/media/x.png", "m image/png"];
+  const doc = [
+    "imeta",
+    "url https://relay/media/plan.pdf",
+    "m application/pdf",
+  ];
+  const ship = ["emoji", "ship", "https://relay/media/ship.png"];
   const { client, published } = fake([
     ...community,
     event({ id: mine, pubkey: me, content: "Release notes" }),
@@ -677,30 +820,54 @@ it("refuses a thread-title edit the timeline could not show", async () => {
     event({
       id: attached,
       pubkey: me,
-      content: "Screenshot",
-      tags: [
-        ["h", "chan"],
-        ["imeta", "url https://relay/media/x.png", "m image/png"],
-      ],
+      content: "Screenshot :ship:",
+      tags: [["h", "chan"], shot, doc, ship],
+    }),
+    event({
+      id: fileOnly,
+      pubkey: me,
+      content: "![shot.png](<https://relay/media/x.png>)",
+      tags: [["h", "chan"], shot],
+    }),
+    event({
+      id: details,
+      pubkey: me,
+      content: "Long brief",
+      tags: [["h", "chan"], ["audience", "details"], shot],
     }),
     event({
       id: data,
       pubkey: me,
       content: "Poll",
-      tags: [
-        ["h", "chan"],
-        ["message-data", "{}"],
-      ],
+      tags: [["h", "chan"], ["message-data", "{}"], shot],
     }),
   ]);
   const context = { channel: "chan", root };
+  await callTool(client, context, "edit", { id: attached, title: true });
+  await callTool(client, context, "edit", { id: attached, title: false });
+  await callTool(client, context, "edit", { id: fileOnly, title: true });
+  expect(published.map(({ content, tags }) => [content, tags])).toEqual([
+    [
+      "Screenshot :ship:",
+      [["h", "chan"], ["e", attached], shot, doc, ship, ["thread-title", "1"]],
+    ],
+    [
+      "Screenshot :ship:",
+      [["h", "chan"], ["e", attached], shot, doc, ship, ["thread-title", "0"]],
+    ],
+    [
+      "![shot.png](<https://relay/media/x.png>)",
+      [["h", "chan"], ["e", fileOnly], shot, ["thread-title", "1"]],
+    ],
+  ]);
+  published.length = 0;
   for (const id of [root, reply])
     for (const title of [true, false])
       await expect(
         callTool(client, context, "edit", { id, title }),
       ).rejects.toThrow("Only your own top-level message");
   await expect(
-    callTool(client, context, "edit", { id: attached, title: true }),
+    callTool(client, context, "edit", { id: details, title: true }),
   ).rejects.toThrow("can't show as a thread title");
   for (const title of [true, false])
     await expect(
@@ -1670,7 +1837,7 @@ it("replies to a message inside a thread at the thread's root, and posts a file'
   expect(published[0]).toEqual({
     kind: 9,
     content:
-      "# notes.md\n![shot.png](<https://relay/media/x.png>)\n[plan.pdf](<https://relay/media/x.png>)",
+      "# notes.md\n\n![shot.png](<https://relay/media/x.png>)\n\n[plan.pdf](<https://relay/media/x.png>)",
     tags: [
       ["h", "chan"],
       ["e", root, "", "reply"],
@@ -1694,6 +1861,15 @@ it("replies to a message inside a thread at the thread's root, and posts a file'
       ],
     ],
   });
+  // Indented Markdown code blocks keep their leading spaces when files are attached.
+  await callTool(client, { channel: "chan", root }, "send", {
+    audience: "everyone",
+    text: "    *literal*\n    second line",
+    files: ["shot.png"],
+  });
+  expect(published[1]?.content).toBe(
+    "    *literal*\n    second line\n\n![shot.png](<https://relay/media/x.png>)",
+  );
 });
 
 it("posts at the channel's top level when given a channel", async () => {

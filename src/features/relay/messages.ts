@@ -875,6 +875,11 @@ export function createMessages(
     /** Supply the current folded attachmentSourceId, or the row ID for original media. */
     edit: (messageId: string, content: string, attachmentSourceId: string) =>
       edit(messageId, content, attachmentSourceId),
+    /** `setThreadTitle` accepts eligible top-level messages that carry
+     * attachments, keeping their `imeta` tags and full thread view intact.
+     * Absent on older hosts, which reject attachment claims and keep those
+     * messages expanded. */
+    threadTitleAttachments: true as const,
     /** Makes (`true`) or withdraws (`false`) the NIP-TT thread-title claim
      * on the viewer's own top-level message, in an edit that keeps the
      * content, attachments and custom emoji the message shows. It reads the

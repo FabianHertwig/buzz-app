@@ -756,7 +756,7 @@ appTest.describe("independent workspace controls", () => {
       });
       await expect(roadmapCard).toBeVisible();
       const roadmapId = await roadmapCard.getAttribute("data-solo-workspace");
-      // Native workspace header menu, Workspace settings, and New task work in both dark and light modes.
+      // Native workspace header menu, Workspace settings, and the create action work in both dark and light modes.
       for (const theme of ["dark", "light"]) {
         await page.emulateMedia({ colorScheme: theme });
         await expect(page.locator("html")).toHaveAttribute(
@@ -780,7 +780,7 @@ appTest.describe("independent workspace controls", () => {
         await expect(reloadedRoadmap).toBeFocused();
         await reloadedRoadmap.hover();
         await roadmapCard
-          .getByRole("button", { name: "New task in Roadmap", exact: true })
+          .getByRole("button", { name: "New doc in Roadmap", exact: true })
           .click();
         await expect
           .poll(() =>
@@ -989,7 +989,7 @@ appTest.describe("Solo header accessories", () => {
     historyCounts: { alpha: 0, beta: 0, gamma: 0 },
   });
 
-  const admitNewTask = async (page) => {
+  const admitChatStarts = async (page) => {
     await page.route("**/api/relay/*/session", async (route) => {
       const response = await route.fetch();
       const session = await response.json();
@@ -1012,7 +1012,7 @@ appTest.describe("Solo header accessories", () => {
     appTest(
       "show a channel menu panel's button on the selected row, after its controls",
       async ({ page, app }) => {
-        await admitNewTask(page);
+        await admitChatStarts(page);
         await page.goto(
           `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&channel-row-button`,
         );
@@ -1093,7 +1093,7 @@ appTest.describe("Solo header accessories", () => {
     appTest(
       "leave the button off a row its plugin rules out, keeping the menu item",
       async ({ page, app }) => {
-        await admitNewTask(page);
+        await admitChatStarts(page);
         await page.goto(
           `${app.origin}/?solo-region-fixture&channel-row-button&row-button-off=gamma`,
         );
@@ -1124,7 +1124,7 @@ appTest.describe("Solo header accessories", () => {
     appTest(
       "keep a selected Team row's button while its own actions hold the pointer",
       async ({ page, app }) => {
-        await admitNewTask(page);
+        await admitChatStarts(page);
         await page.goto(
           `${app.origin}/?solo-region-fixture&team-row-channel-group&channel-row-button`,
         );
@@ -1135,11 +1135,11 @@ appTest.describe("Solo header accessories", () => {
           exact: true,
         });
         const rowButton = team.getByRole("button", { name: "New sketch" });
-        const newTask = team.getByRole("button", {
-          name: "New task in design-review",
+        const createButton = team.getByRole("button", {
+          name: "Log call in design-review",
         });
         await review.click({ position: { x: 40, y: 8 } });
-        await newTask.hover();
+        await createButton.hover();
         await expect(team.locator("[data-row-button-slot]")).toHaveCSS(
           "opacity",
           "1",
@@ -1147,7 +1147,7 @@ appTest.describe("Solo header accessories", () => {
         expect(
           (await rowButton.boundingBox()).x +
             (await rowButton.boundingBox()).width,
-        ).toBeLessThanOrEqual((await newTask.boundingBox()).x);
+        ).toBeLessThanOrEqual((await createButton.boundingBox()).x);
         await rowButton.click();
         await expect(page.getByText("New sketch for alpha")).toBeVisible();
 
@@ -1158,7 +1158,7 @@ appTest.describe("Solo header accessories", () => {
         await openPage(page, "Messages");
         await review.click({ position: { x: 40, y: 8 } });
         await review.hover({ position: { x: 40, y: 8 } });
-        await expect(newTask).toHaveCSS("opacity", "1");
+        await expect(createButton).toHaveCSS("opacity", "1");
         await expect(rowButton).toHaveCount(0);
       },
     );
@@ -1173,7 +1173,7 @@ appTest.describe("Solo header accessories", () => {
     appTest(
       "keeps both actions clickable and clear of the title",
       async ({ page, app }) => {
-        await admitNewTask(page);
+        await admitChatStarts(page);
         await page.goto(
           `${app.origin}/?solo-region-fixture&team-row-channel-group`,
         );
@@ -1182,20 +1182,20 @@ appTest.describe("Solo header accessories", () => {
         const actions = group.getByRole("button", {
           name: `Actions for ${title}`,
         });
-        const newTask = group.getByRole("button", {
-          name: `New task in ${title}`,
+        const createButton = group.getByRole("button", {
+          name: `Log call in ${title}`,
         });
-        const draft = group.getByRole("textbox", { name: "New task title" });
+        const draft = group.getByRole("textbox", { name: "Call summary" });
         const channel = group.getByRole("button", { name: title, exact: true });
         await channel.hover();
         await expect(actions).toHaveCSS("opacity", "1");
-        await expect(newTask).toHaveCSS("opacity", "1");
+        await expect(createButton).toHaveCSS("opacity", "1");
         const actionsBox = await actions.boundingBox();
-        const newTaskBox = await newTask.boundingBox();
+        const createBox = await createButton.boundingBox();
         expect(actionsBox.x + actionsBox.width).toBeLessThanOrEqual(
-          newTaskBox.x,
+          createBox.x,
         );
-        await newTask.hover();
+        await createButton.hover();
         await actions.click();
         const menu = page.getByRole("menu", { name: `Actions for ${title}` });
         await expect(menu).toBeVisible();
@@ -1203,9 +1203,9 @@ appTest.describe("Solo header accessories", () => {
         await menu.getByRole("menuitem").first().focus();
         await page.keyboard.press("Escape");
         await expect(menu).toBeHidden();
-        await newTask.hover();
+        await createButton.hover();
         await expect(actions).toHaveCSS("opacity", "1");
-        await newTask.click();
+        await createButton.click();
         await expect(draft).toBeVisible();
       },
     );
@@ -1216,7 +1216,7 @@ appTest.describe("Solo header accessories", () => {
       appTest(
         "keeps the indicator hidden while the Actions menu holds the pointer",
         async ({ page, app }) => {
-          await admitNewTask(page);
+          await admitChatStarts(page);
           await page.goto(
             `${app.origin}/?solo-region-fixture&team-row-channel-group`,
           );
@@ -1259,7 +1259,7 @@ appTest.describe("Solo header accessories", () => {
     appTest(
       "shows row controls after the title, in order and clear of the row's actions",
       async ({ page, app }, testInfo) => {
-        await admitNewTask(page);
+        await admitChatStarts(page);
         const fixture = `${app.origin}/?solo-region-fixture&team-row-channel-group&team-row-controls&team-row-second-control`;
         await page.goto(fixture);
         await openPage(page, "Messages");
@@ -1269,14 +1269,14 @@ appTest.describe("Solo header accessories", () => {
         });
         const last = group.getByRole("button", { name: "Open notes: alpha" });
         const channel = group.getByRole("button", { name: title, exact: true });
-        const newTask = group.getByRole("button", {
-          name: `New task in ${title}`,
+        const createButton = group.getByRole("button", {
+          name: `Log call in ${title}`,
         });
         const actions = group.getByRole("button", {
           name: `Actions for ${title}`,
         });
         // A pointer that lands straight on the last resting control's trailing
-        // part, where the hidden New task and revealed actions sit, opens it.
+        // part, where the hidden create action and revealed actions sit, opens it.
         const pressRestingControl = async () => {
           await page.mouse.move(0, 0);
           await expect(actions).toHaveCSS("opacity", "0");
@@ -1347,7 +1347,7 @@ appTest.describe("Solo header accessories", () => {
           await shot(`rest-${mode}`);
           // The revealed row actions keep their own place beside the controls.
           await channel.hover({ position: { x: 60, y: 8 } });
-          await expect(newTask).toHaveCSS("opacity", "1");
+          await expect(createButton).toHaveCSS("opacity", "1");
           const hovered = await layout();
           expectInOrder(hovered);
           // Actions leads the revealed pair, so the last control ends before it.
@@ -1384,13 +1384,13 @@ appTest.describe("Solo header accessories", () => {
         );
         await shot("narrow-dark");
 
-        // Without New task, a truncated name still moves the controls clear
+        // Without a create action, a truncated name still moves the controls clear
         // of the revealed Actions button.
         await page.goto(`${fixture}&team-row-read-only`);
         await openPage(page, "Messages");
         await page.getByRole("button", { name: "Gamma", exact: true }).click();
         await page.mouse.move(0, 0);
-        await expect(newTask).toHaveCount(0);
+        await expect(createButton).toHaveCount(0);
         expect((await layout()).truncated).toBe(true);
         await pressRestingControl();
         await channel.hover({ position: { x: 60, y: 8 } });
@@ -1405,7 +1405,7 @@ appTest.describe("Solo header accessories", () => {
     );
 
     appTest("use the selected row's ink on its fill", async ({ page, app }) => {
-      await admitNewTask(page);
+      await admitChatStarts(page);
       await page.goto(
         `${app.origin}/?solo-region-fixture&team-row-channel-group`,
       );
@@ -1423,12 +1423,12 @@ appTest.describe("Solo header accessories", () => {
         return {
           actions: color("[data-channel-row-action]"),
           disclosure: color("[data-solo-disclosure]"),
-          newTask: color("[data-solo-channel-new-task]"),
+          createButton: color("[data-solo-channel-create-action]"),
         };
       });
       expect(colors.actions).not.toBeNull();
       expect(colors.disclosure).toBe(colors.actions);
-      expect(colors.newTask).toBe(colors.actions);
+      expect(colors.createButton).toBe(colors.actions);
     });
   });
 
@@ -1437,8 +1437,8 @@ appTest.describe("Solo header accessories", () => {
   appTest(
     "keeps optional controls usable in collapsed headings",
     async ({ page, app }) => {
-      // The layout must fit the New task button when the relay admits chat starts.
-      await admitNewTask(page);
+      // The layout must fit the create button when the relay admits chat starts.
+      await admitChatStarts(page);
       await page.goto(
         `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets&header-accessories`,
       );
@@ -1467,7 +1467,7 @@ appTest.describe("Solo header accessories", () => {
             name: "Actions for Other",
           });
           const pencil = group.getByRole("button", {
-            name: "New task in Other",
+            name: "New doc in Other",
           });
           expect((await actions.boundingBox())?.x).toBeLessThan(
             (await pencil.boundingBox())?.x,
@@ -1481,6 +1481,7 @@ appTest.describe("Solo header accessories", () => {
           accessory: "Mark Work workspace",
           activity: "3m",
           task: "Workspace task",
+          create: "New doc",
         },
         {
           group: sidebar.locator('[data-solo-channel-group="alpha"]'),
@@ -1488,6 +1489,7 @@ appTest.describe("Solo header accessories", () => {
           accessory: "Mark Alpha channel",
           activity: "1d",
           task: "Channel task",
+          create: "Log call",
         },
       ];
 
@@ -1501,7 +1503,14 @@ appTest.describe("Solo header accessories", () => {
           "data-color-mode",
           theme,
         );
-        for (const { group, title, accessory, activity, task } of headers) {
+        for (const {
+          group,
+          title,
+          accessory,
+          activity,
+          task,
+          create,
+        } of headers) {
           const disclosure = group.getByRole("button", { name: /tasks/i });
           const action = group.getByRole("button", { name: accessory });
           const heading = group.getByRole("button", {
@@ -1513,7 +1522,7 @@ appTest.describe("Solo header accessories", () => {
             exact: true,
           });
           const pencil = group.getByRole("button", {
-            name: `New task in ${title}`,
+            name: `${create} in ${title}`,
             exact: true,
           });
           const metadata = group.getByText(activity, { exact: true });
@@ -1658,15 +1667,15 @@ appTest.describe("Solo header accessories", () => {
       await workTitle.hover();
       await workActions.click();
       const workMenu = page.getByRole("menu", { name: "Actions for Work" });
-      const newTask = workMenu.getByRole("menuitem", { name: "New task" });
-      await expect(newTask).toBeVisible();
+      const newDoc = workMenu.getByRole("menuitem", { name: "New doc" });
+      await expect(newDoc).toBeVisible();
       await expect(
         workMenu.getByRole("menuitem", { name: "New chat" }),
       ).toBeVisible();
       // Start Escape inside the menu. A pointer click can leave focus outside it.
-      await newTask.focus();
-      await expect(newTask).toBeFocused();
-      await newTask.press("Escape");
+      await newDoc.focus();
+      await expect(newDoc).toBeFocused();
+      await newDoc.press("Escape");
       await expect(workMenu).toHaveCount(0);
       await expect(workTitle).toBeFocused();
       await sidebar.getByRole("button", { name: "Other", exact: true }).hover();
@@ -1682,7 +1691,7 @@ appTest.describe("Solo header accessories", () => {
         .getByRole("button", { name: "Actions for Alpha" })
         .press("Enter");
       await expect(
-        page.getByRole("menuitem", { name: "New task" }),
+        page.getByRole("menuitem", { name: "Log call" }),
       ).toBeVisible();
       await page.keyboard.press("Escape");
       const channelTitle = channelGroup.getByText("Alpha", { exact: true });
@@ -1694,9 +1703,9 @@ appTest.describe("Solo header accessories", () => {
         )
         .toBe(true);
       await resize.press("ArrowRight");
-      for (const { group, title, accessory, activity } of headers) {
+      for (const { group, title, accessory, activity, create } of headers) {
         const pencil = group.getByRole("button", {
-          name: `New task in ${title}`,
+          name: `${create} in ${title}`,
         });
         await page.evaluate(() => {
           document.documentElement.style.fontSize = "16px";
@@ -1790,7 +1799,7 @@ appTest.describe("Solo header accessories", () => {
   appTest(
     "keeps the Actions trigger visible after closing channel creation",
     async ({ page, app }) => {
-      await admitNewTask(page);
+      await admitChatStarts(page);
       await page.goto(
         `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets&header-accessories&leading-header`,
       );
@@ -1835,9 +1844,9 @@ appTest.describe("Solo header accessories", () => {
       if (hasTouch) {
         // A real tap detects an always-visible action stealing the accessory's hit target.
         appTest(
-          "keeps narrow touch headings on one line with New task in Actions",
+          "keeps narrow touch headings on one line with the create action in Actions",
           async ({ page, app }) => {
-            await admitNewTask(page);
+            await admitChatStarts(page);
             await page.goto(
               `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets&header-accessories`,
             );
@@ -1850,12 +1859,18 @@ appTest.describe("Solo header accessories", () => {
             await page.evaluate(() => {
               document.documentElement.style.fontSize = "20px";
             });
-            for (const [selector, title, accessory] of [
-              ['[data-solo-workspace="work"]', "Work", "Mark Work workspace"],
+            for (const [selector, title, accessory, create] of [
+              [
+                '[data-solo-workspace="work"]',
+                "Work",
+                "Mark Work workspace",
+                "New doc",
+              ],
               [
                 '[data-solo-channel-group="alpha"]',
                 "Alpha",
                 "Mark Alpha channel",
+                "Log call",
               ],
             ]) {
               const group = page.locator(selector);
@@ -1880,7 +1895,7 @@ appTest.describe("Solo header accessories", () => {
                 titleBox.y + titleBox.height,
               );
               await expect(
-                group.getByRole("button", { name: `New task in ${title}` }),
+                group.getByRole("button", { name: `${create} in ${title}` }),
               ).toBeHidden();
               await page.touchscreen.tap(
                 actionsBox.x + actionsBox.width / 2,
@@ -1888,7 +1903,7 @@ appTest.describe("Solo header accessories", () => {
               );
               await expect(actions).toHaveAttribute("aria-expanded", "true");
               await expect(
-                page.getByRole("menuitem", { name: "New task" }),
+                page.getByRole("menuitem", { name: create }),
               ).toBeVisible();
               await page.keyboard.press("Escape");
             }
@@ -1899,7 +1914,7 @@ appTest.describe("Solo header accessories", () => {
       appTest(
         "keeps actions and accessories clear of long titles",
         async ({ page, app }) => {
-          await admitNewTask(page);
+          await admitChatStarts(page);
           await page.goto(
             `${app.origin}/?solo-region-fixture&compose-workspaces&workspace-hit-targets&header-accessories&leading-header&channel-header-accessory`,
           );
@@ -1909,9 +1924,21 @@ appTest.describe("Solo header accessories", () => {
           });
           await resize.dblclick();
           await expect(resize).toHaveAttribute("aria-valuenow", "260");
-          for (const [selector, title, activity, fontSize] of [
-            ['[data-solo-workspace="other"]', workspaceTitle, "3m", "16px"],
-            ['[data-solo-channel-group="gamma"]', channelTitle, "1d", "19px"],
+          for (const [selector, title, activity, fontSize, create] of [
+            [
+              '[data-solo-workspace="other"]',
+              workspaceTitle,
+              "3m",
+              "16px",
+              "New doc",
+            ],
+            [
+              '[data-solo-channel-group="gamma"]',
+              channelTitle,
+              "1d",
+              "19px",
+              "Log call",
+            ],
           ]) {
             await page.evaluate((fontSize) => {
               document.documentElement.style.fontSize = fontSize;
@@ -1924,7 +1951,7 @@ appTest.describe("Solo header accessories", () => {
             const label = heading.getByText(title, { exact: true });
             const time = group.getByText(activity, { exact: true });
             const pencil = group.getByRole("button", {
-              name: `New task in ${title}`,
+              name: `${create} in ${title}`,
             });
             const actions = group.getByRole("button", {
               name: `Actions for ${title}`,

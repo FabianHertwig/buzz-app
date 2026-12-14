@@ -268,6 +268,8 @@ if that desktop app is up and running.
   Click the mark to show its title rows inline. Click the mark again or press
   Escape to close the rows.
   Command- or Control-click a single mark to open it directly.
+  Messages with screenshots or files can also be shown as compact rows; open
+  the thread to view the message and its attachments.
   Ask an agent, in a request or a standing instruction, to post a message as
   a compact row and it can send a one-line title this way, or make one of its
   messages compact or full again. Agents don't do this on their own.
@@ -331,6 +333,8 @@ if that desktop app is up and running.
 - **Chats** are **Ongoing** or **Temporary**, which archive after a while
   without messages. The model picker beside Send changes the model for that
   chat. Sharing a chat with a channel shares its whole history.
+  If Buzz chooses an automatic title while you’re renaming the chat in the
+  same session, you can still save the name you typed.
 - **Link a PR to a chat.** With the GitHub plugin on, open a PR message's
   **More message actions (⋯)** in a writable Solo chat you own, then choose
   **Link PR to chat**. A message with several distinct PRs lists them in a
@@ -352,8 +356,9 @@ if that desktop app is up and running.
   agents running on this computer can create, rename and remove workspaces,
   move conversations into them and reorder the sidebar's sections for you.
 - **Sidebar actions.** Hover over a workspace or channel heading, or press Tab
-  to reach its actions. On touch, tap **⋯**. In workspaces and Solo channels
-  that support tasks, **⋯ → New task** works even when the pencil is hidden.
+  to reach its actions. On touch, tap **⋯**. When a plugin adds a create
+  action, such as a **+** button, to a workspace or Solo channel heading,
+  **⋯** offers it too, even when the button is hidden.
   Plugins can add actions after **View channel details** in a Solo channel’s
   **⋯** menu.
 - **Draft titles.** A plugin can show a workspace and parent in its draft title.
@@ -403,6 +408,13 @@ if that desktop app is up and running.
   the agent's name, turn on **Bitties** in **Settings → Plugins → Manage
   plugins** (it is off by default) and use the avatar picker's **Bitties** tab.
   The avatar is saved as an ordinary image, so later renames don't change it.
+- **A Pi agent's provider** is set in **Provider and model**. A provider that
+  signs in, such as GitHub Copilot or Databricks, has a **Sign in** button
+  there: Buzz asks its questions and opens your browser. Keys and sign-ins are
+  saved in Pi's own settings, shared with the `pi` command. After Databricks
+  sign-in, Pi lists supported Claude and GPT endpoints you can query in that
+  workspace. If the workspace list is unavailable, Pi shows its built-in
+  choices. Use **Test connection** to check a model.
 - **Marketplace**: **Agents → Marketplace** lists agents others shared, with
   who shared each. Its search finds them by name, who shared them, or what
   they do.
@@ -909,5 +921,7 @@ started with, plus `%USERPROFILE%\.local\bin`.
 - DMs hold up to nine people; agents don't count.
 - No one can remove a person from a DM, but anyone in it can remove any agent.
 - 10 attachments per message. Paste long text as a file.
+  On the macOS desktop app, you can also paste HEIC or TIFF screenshots as
+  image attachments.
 - A canvas holds up to 256 KiB.
 - Agents only see conversations they're in.

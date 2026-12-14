@@ -1259,7 +1259,15 @@ function ChannelWorkspace({
     const choose = () => {
       if (selected || navigation.signal.aborted) return;
       const window = queries.channels.window(currentId);
-      if (window.status === "idle" || window.status === "loading") return;
+      // A reply that names its root opens its thread at once rather than wait
+      // for the channel head; the thread reads its own root and reports the
+      // real one. A loaded head still places a top-level message in the
+      // timeline.
+      if (
+        (window.status === "idle" || window.status === "loading") &&
+        !requestedThread
+      )
+        return;
       selected = true;
       // Freeze the presentation for this attempt. An isolated lookup or later
       // live event must not move an already-opened thread into the timeline.

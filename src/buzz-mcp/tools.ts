@@ -140,7 +140,7 @@ const final = {
 const threadTitle = {
   type: "boolean",
   description:
-    "Show the message as a thread title: one compact line whose thread holds the content, what people call a compact or minimized row. Use it only when the person you work for explicitly asked for a compact row, in this request or in a standing instruction they gave you; never on your own judgment. A sent one must be one line of text at the channel's top level, with audience everyone or agents and no files; an agents title starts a quiet thread, such as one for delegated work, that never counts as unread. On edit, true makes your own top-level message a thread title and false shows it in full again; without text, the edit keeps the current text.",
+    "Show the message as a thread title: one compact line whose thread holds the content, what people call a compact or minimized row. Use it only when the person you work for explicitly asked for a compact row, in this request or in a standing instruction they gave you; never on your own judgment. A sent one must be one line of text (or attachments) at the channel's top level, with audience everyone or agents; an agents title starts a quiet thread, such as one for delegated work, that never counts as unread. On edit, true makes your own top-level message a thread title and false shows it in full again; without text, the edit keeps the current text and attachments.",
 } as const;
 /** The channel types a channel list can ask for, as NIP-CL names them. */
 const CHANNEL_TYPES = ["stream", "forum", "dm", "workflow", "system"];
@@ -1003,7 +1003,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
       );
       if (!row || !canClaimThreadTitle(row))
         throw new Error(
-          "This message can't show as a thread title: it needs text and no files, details audience or other content beside it. Nothing was edited.",
+          "This message can't show as a thread title: it needs visible text or attachments and cannot have details audience or other unsupported content beside it. Nothing was edited.",
         );
     }
     await waitUntil(after);
@@ -2318,6 +2318,15 @@ function ownConversation(
   );
 }
 
+function messageWithAttachmentLinks(
+  body: string,
+  links: readonly string[],
+): string {
+  if (!links.length) return body;
+  const parts = body.trim() ? [body, ...links] : links;
+  return parts.join("\n\n");
+}
+
 /** Publishes `args`' text, files and mentions as a message in `channel`,
  * with `thread`'s e-tags and any `extra` tags. In the thread `root`, or at
  * the top level when undefined: a message in the session's own conversation
@@ -2338,20 +2347,40 @@ async function post(
   // The claim, checked as the timeline would fold the message it sends.
   const claim = threadTitleOf(args) ? [["thread-title", "1"]] : [];
   if (claim.length) {
-    const tags = [["h", channel], ...thread, ...extra, ...claim];
+    const placeholders = paths.map((path, index) => {
+      const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
+      const url = `https://placeholder.invalid/${index}`;
+      return {
+        tag: ["imeta", `url ${url}`, `filename ${name}`],
+        link: attachmentMarkdown(name, {
+          url,
+          type: "application/octet-stream",
+        }),
+      };
+    });
+    const tags = [
+      ["h", channel],
+      ...thread,
+      ...extra,
+      ...claim,
+      ...placeholders.map((item) => item.tag),
+    ];
     const [row] = foldMessages(channel, "", [
       {
         id: "0".repeat(64),
         pubkey: tools.client.pubkey,
         kind: 9,
-        content: body,
+        content: messageWithAttachmentLinks(
+          body,
+          placeholders.map((item) => item.link),
+        ),
         tags,
         created_at: 0,
       },
     ]);
-    if (paths.length || !row || !isThreadTitleLine(row))
+    if (!row || !isThreadTitleLine(row))
       throw new Error(
-        "A thread title must be one line of text at the channel's top level (pass channel and omit reply), with audience everyone or agents and no files. Nothing was posted.",
+        "A thread title must be one line of text (or attachments) at the channel's top level (pass channel and omit reply), with audience everyone or agents. Nothing was posted.",
       );
   }
   // Uploads come after every refusal; their links name no one.
@@ -2376,7 +2405,7 @@ async function post(
     deadline,
   );
   const files = await tools.attach(paths);
-  const content = `${body}${files.links}`;
+  const content = messageWithAttachmentLinks(body, files.links);
   const template: Template = {
     kind: 9,
     content,
@@ -3670,7 +3699,7 @@ class Tools {
    * Any file the community accepts attaches; it decides the type. */
   async attach(paths: readonly string[]) {
     const tags: string[][] = [];
-    let links = "";
+    const links: string[] = [];
     // Bound bookkeeping, not ordinary attachment count. On overflow omit all hints.
     const candidates = new Map<string, ManagedAttachment | null>();
     let overflow = false;
@@ -3718,7 +3747,7 @@ class Tools {
       }
       const name = attachmentName(path.split(/[\\/]/).pop() ?? "");
       tags.push([...imeta(upload), `filename ${name}`]);
-      links += `\n${attachmentMarkdown(name, upload)}`;
+      links.push(attachmentMarkdown(name, upload));
     }
     return {
       tags,

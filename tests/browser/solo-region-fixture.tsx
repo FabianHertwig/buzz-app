@@ -167,9 +167,12 @@ export const soloRegionFixture: BundledPlugin = {
               id={workspace.id}
               selected={selected === workspace.id}
               onSelect={() => select(workspace.id)}
-              onNewTask={() => {
-                if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
-                else select(undefined);
+              headerCreateAction={{
+                label: "New doc",
+                onActivate: () => {
+                  if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
+                  else select(undefined);
+                },
               }}
               headerLeading={
                 leadingHeader && workspace.id === "work" ? summary : undefined
@@ -217,7 +220,7 @@ export const soloRegionFixture: BundledPlugin = {
         const [expanded, setExpanded] = useState(false);
         const [selected, select] = useState(false);
         const [openControl, setOpenControl] = useState<string>();
-        const [creatingTask, setCreatingTask] = useState(false);
+        const [loggingCall, setLoggingCall] = useState(false);
         const summary = useHeaderSummary("Alpha");
         if (!ui.ChannelGroup) return null;
         return (
@@ -278,12 +281,15 @@ export const soloRegionFixture: BundledPlugin = {
             {...(teamRowReadOnly
               ? {}
               : {
-                  onNewTask: () => {
-                    select(false);
-                    if (teamRowChannelGroup) {
-                      setExpanded(true);
-                      setCreatingTask(true);
-                    }
+                  headerCreateAction: {
+                    label: "Log call",
+                    onActivate: () => {
+                      select(false);
+                      if (teamRowChannelGroup) {
+                        setExpanded(true);
+                        setLoggingCall(true);
+                      }
+                    },
                   },
                 })}
             headerLeading={
@@ -320,7 +326,7 @@ export const soloRegionFixture: BundledPlugin = {
             }
           >
             <button type="button">Channel task</button>
-            {creatingTask && <input aria-label="New task title" />}
+            {loggingCall && <input aria-label="Call summary" />}
           </ui.ChannelGroup>
         );
       }

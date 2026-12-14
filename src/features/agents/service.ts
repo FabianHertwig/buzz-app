@@ -1871,6 +1871,12 @@ export class AgentsService extends Service implements Agents {
           for (const identity of this.identities)
             if (!identity.deleted) this.followRecommendedHarness(identity);
         }),
+        // A new state object, so views reading `attentionProviders()` or
+        // `presentWatch()` render again as sources come and go.
+        this.attentionSources.subscribe(() => {
+          this.state = Object.freeze({ ...this.state });
+          this.notify();
+        }),
         // A new state object, so views reading `addedTabs()` render again.
         this.tabContributions.subscribe(() => {
           this.state = Object.freeze({ ...this.state });

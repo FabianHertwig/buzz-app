@@ -890,6 +890,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         media_lift_subject,
         subject_lift::media_lift_subject_supported,
         clipboard::clipboard_write_text,
+        clipboard::clipboard_read_pasted_image,
         media_stream_base,
         get_os_idle_seconds,
         system_clock::system_hour_cycle,
