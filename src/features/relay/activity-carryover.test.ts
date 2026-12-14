@@ -614,6 +614,10 @@ const cutOffChannel = () =>
     },
   );
 
+/** A carryover for `cutOffChannel` whose backoff waits the full delay. */
+const cutOffCarryover = (store: ActivityStore) =>
+  createCarryover(source(cutOffChannel(), stored, new Set()), store, () => 1);
+
 test("a cut-off channel and thread the relay lists as read are carried by their rows", async () => {
   // The batch left out the unread messages, so there is no local item. The
   // relay lists both as read (they predate the account), but their newest
@@ -689,6 +693,106 @@ test("a cut-off scope the relay shows no preview for holds the carryover", async
   expect(evidenceReady(source(cutOffChannel(), stored, new Set()), store)).toBe(
     true,
   );
+});
+
+/** Starts `cutOffCarryover` over `listed` rows with no preview, answers
+ * later list reads with `later`, and checks the first run carries nothing. */
+async function waitingCarryover(
+  listed: unknown[],
+  later: Parameters<ReturnType<typeof scriptedRelay>["read"]>[0][],
+) {
+  vi.useFakeTimers();
+  const { relay, store } = await loadedStore(listed);
+  for (const read of later) relay.read(read);
+  relay.write(applied(listed.length));
+  const carryover = cutOffCarryover(store);
+  await carryover.run();
+  expect(relay.writes()).toEqual([]);
+  return { relay, store, carryover };
+}
+
+const unrebuilt = <Row extends object>(row: Row) => ({ ...row, preview: null });
+
+test("the evidence wait reads the relay list again, so a preview listed later decides the carry", async () => {
+  // The second read lists the rebuilt row: its newest message is unread.
+  const { relay, store, carryover } = await waitingCarryover(
+    [unrebuilt(conversationRow(CHANNEL, { unread: false }))],
+    [
+      {
+        rows: [conversationRow(CHANNEL, { unread: false })],
+        totals: null,
+        marker: "2.0",
+      },
+    ],
+  );
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
+  ]);
+  expect(store.snapshot().carried).toBe(true);
+  carryover.dispose();
+});
+
+test("a run the evidence wait's own read starts waits for that read, spending no attempt and arming no second timer", async () => {
+  const { relay, store, carryover } = await waitingCarryover(
+    [unrebuilt(conversationRow(CHANNEL, { unread: false }))],
+    [
+      {
+        rows: [conversationRow(CHANNEL, { unread: false })],
+        totals: null,
+        marker: "2.0",
+      },
+    ],
+  );
+  // As the binding does: every store change runs the carryover.
+  const stop = store.subscribe(() => void carryover.run());
+  const request = relay.host.request;
+  const held: (() => void)[] = [];
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined) await new Promise<void>((go) => held.push(go));
+    return request(path, body, signal);
+  };
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(held).toHaveLength(1);
+  for (const go of held.splice(0)) go();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
+  ]);
+  // A run on the old list would have armed a second wait, left pending.
+  expect(vi.getTimerCount()).toBe(0);
+  stop();
+  carryover.dispose();
+});
+
+test("a scope still showing no preview when the evidence wait runs out is carried, not dropped", async () => {
+  const { relay, store, carryover } = await waitingCarryover(
+    [
+      unrebuilt(conversationRow(CHANNEL, { unread: false })),
+      unrebuilt(threadRow(ROOT, CHANNEL, { unread: false })),
+    ],
+    Array.from({ length: 20 }, () => ({
+      rows: [],
+      totals: null,
+      marker: "1.0",
+    })),
+  );
+  await vi.advanceTimersByTimeAsync(9 * 60_000);
+  expect(relay.writes()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    {
+      intents: [
+        { type: "carry_unread", target: { channel_id: CHANNEL } },
+        {
+          type: "carry_unread",
+          target: { channel_id: CHANNEL, root_id: ROOT },
+        },
+      ],
+    },
+  ]);
+  expect(store.snapshot().carried).toBe(true);
+  carryover.dispose();
 });
 
 test("a cut-off channel with no preview is decided without one when muted or marked unread", async () => {

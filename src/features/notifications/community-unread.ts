@@ -89,9 +89,14 @@ function leftOutMentions(
     .find((key) => rows.has(key));
   const top =
     timeline && counted(timeline) ? (activity.mentions?.length ?? 0) : 0;
-  const replies = (activity.items ?? []).filter(
-    (item) => item.mention && counted(`thread:${item.rootId}`),
-  ).length;
+  // A thread keeps only its newest mention, but the relay counted each one.
+  const replies = (activity.items ?? []).reduce(
+    (sum, item) =>
+      item.mention && counted(`thread:${item.rootId}`)
+        ? sum + (item.mentionCount ?? 1)
+        : sum,
+    0,
+  );
   return top + replies;
 }
 

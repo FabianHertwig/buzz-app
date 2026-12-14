@@ -1878,6 +1878,28 @@ it("lists unread top-level mentions apart from thread activity, never for a DM o
   ]);
 });
 
+it("counts every unread mention in a thread, though the item keeps only the newest", () => {
+  const h = setup();
+  h.grant("room");
+  const tag = [["p", h.viewer.pubkey]];
+  const root = message(h.viewer, "room", "My thread", 20);
+  const reply = (body: string, at: number, extra: string[][] = []) =>
+    message(h.alice, "room", body, at, [["e", root.id, "", "reply"], ...extra]);
+  const first = reply("First ask", 21, tag);
+  const plain = reply("Plain reply", 22);
+  const second = reply("Second ask", 23, tag);
+  h.emit([root, first, plain, second]);
+
+  expect(h.session.unread.activity("room").items).toEqual([
+    expect.objectContaining({
+      rootId: root.id,
+      unreadCount: 3,
+      mention: expect.objectContaining({ messageId: second.id }),
+      mentionCount: 2,
+    }),
+  ]);
+});
+
 it("previews a details message by its brief in activity and the Inbox", () => {
   const h = setup();
   h.grant("room");

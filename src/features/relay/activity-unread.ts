@@ -234,6 +234,23 @@ function unknownRootRow(item: InboxItem, index: RowIndex, event: EventLookup) {
   return root ? index.thread.get(root) : undefined;
 }
 
+const locallyUnread = (item: InboxItem) =>
+  item.unreadCount > 0 || item.manual || !!item.moreUnread;
+
+/** A DM item shown unread once the relay lists one of its rows as unread, as
+ * when another device flagged it: local evidence alone has it read. Only a
+ * DM item targets its channel, and a mention projection is explicit mention
+ * evidence, which a relay row says nothing about. */
+function relayUnread(
+  item: InboxItem,
+  index: RowIndex,
+  event: EventLookup,
+): InboxItem {
+  if (item.target.kind !== "channel" || locallyUnread(item)) return item;
+  const flagged = itemRows(item, index, event).some((row) => row?.unread);
+  return flagged ? Object.freeze({ ...item, unreadCount: 1 }) : item;
+}
+
 /** An item, and its mention projection, shown read once the relay lists all
  * its rows as read. It stays in the Inbox, as the NIP-RS path keeps recent
  * read conversations: Activity's own filter decides whether a read one shows. */
@@ -244,8 +261,7 @@ function relayRead(
 ): InboxItem {
   const mention = item.mention && relayRead(item.mention, index, event);
   const read = itemRows(item, index, event).every(readOnRelay);
-  const unread = item.unreadCount > 0 || item.manual || !!item.moreUnread;
-  if (!read || !unread)
+  if (!read || !locallyUnread(item))
     return mention === item.mention
       ? item
       : Object.freeze({ ...item, mention });
@@ -438,7 +454,9 @@ function rowViews(
   const inboxView = memo((inbox: InboxSnapshot, index: RowIndex) =>
     Object.freeze({
       ...inbox,
-      items: inbox.items.map((item) => relayRead(item, index, event)),
+      items: inbox.items.map((item) =>
+        relayUnread(relayRead(item, index, event), index, event),
+      ),
     }),
   );
   const threadView = memo(threadSnapshot);

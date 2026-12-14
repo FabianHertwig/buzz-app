@@ -291,6 +291,56 @@ test("reading a selected DM keeps it in the Inbox, shown read, with Mark as unre
   expect(unreadIds(h.unread)).toEqual([]);
 });
 
+test("a DM the relay lists unread shows unread, and one it lists read shows read, whatever local evidence says", async () => {
+  const OTHER_DM = "5b2c3d4e-5f6a-4b7c-8d9e-0f1a2b3c4d5e";
+  const h = await setup(
+    [],
+    [
+      conversationRow(DM, { kind: "dm", unread: true }),
+      conversationRow(OTHER_DM, { kind: "dm", unread: false }),
+    ],
+  );
+  const dmItem = (channelId: string, unreadCount: number, manual = false) =>
+    ({ ...inboxItem(channelId), unreadCount, manual }) as InboxItem;
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    // Flagged on another device: this one has it read, and no mark.
+    items: [dmItem(DM, 0), dmItem(OTHER_DM, 2, true)],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([DM]);
+  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([DM, OTHER_DM]);
+});
+
+test("a DM item read locally shows unread when only a reply's thread row is unread on the relay", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(DM, { kind: "dm", unread: false }),
+      threadRow(ROOT_A, DM, { unread: true }),
+    ],
+  );
+  const reply = message(peer, DM, "reply", 5, [
+    ["e", ROOT_A, "", "root"],
+    ["e", ROOT_A, "", "reply"],
+  ]);
+  h.byId.set(reply.id, reply);
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      {
+        ...inboxItem(DM),
+        messageIds: [reply.id],
+        unreadCount: 0,
+      } as InboxItem,
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([DM]);
+});
+
 test("a DM with an unread reply stays unread when its timeline or another thread is read", async () => {
   const top = message(peer, DM, "top", 4);
   const replyA = message(peer, DM, "a", 5, [

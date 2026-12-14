@@ -930,6 +930,36 @@ it("on /buzz/v1, a left-out channel takes off only its unread mentions, once the
   expect(published()).toEqual({ unread: true, attention: 1 });
 });
 
+it("on /buzz/v1, a left-out channel's thread with two mentions leaves the community quiet", () => {
+  const fake = fakeSession();
+  const THREAD = "1".repeat(64);
+  const row = (fields: Partial<ActivityRow>) =>
+    [`${fields.kind}:${fields.id}`, fields as ActivityRow] as const;
+  const state: ActivityState = {
+    status: "ready",
+    // The relay counted the thread once and each of its two mentions.
+    totals: relayTotals({ thread: 1, mention: 2 }),
+    refreshed: true,
+    carried: true,
+    mutesMoved: true,
+    healed: false,
+    rows: new Map([
+      row({ kind: "thread", id: THREAD, channelId: "c", unread: true }),
+    ]),
+  };
+  Object.assign(fake.session, {
+    relayActivity: { snapshot: () => state, subscribe: () => () => {} },
+  });
+  const published = observe(fake, (id) => id === "a");
+  // Newest mention only; the thread holds both messages.
+  const mention = { channelId: "c", messageId: "m2", authorId: "p" };
+  fake.activity("c", {
+    items: [{ rootId: THREAD, mention, mentionCount: 2 } as never],
+  });
+  fake.join("a", "c");
+  expect(published()).toEqual({ unread: false, attention: 0 });
+});
+
 it("on /buzz/v1, a left-out solo chat's mentions come off too", () => {
   const state = relayState(relayTotals({ solo: 1, mention: 3 }), [
     { kind: "solo", channelId: "s", unread: true },
