@@ -404,7 +404,7 @@ function NewChatEditor({
             title={forkTitle}
             description={
               fork.occupied
-                ? "That DM already has a draft, so yours stays here. Or start a separate chat."
+                ? "The DM already has a draft, so this one stays here. Or start a separate chat."
                 : "Open it and your draft comes with you, unsent. Or start a separate chat."
             }
             pending={busy}
