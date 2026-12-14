@@ -6,6 +6,7 @@ import {
   detailsDraftErrors,
 } from "../relay/channel-details-protocol";
 import { startingChatTitle } from "./chat-title";
+import { splitPartition } from "../relay/partition";
 import { ChatNotStarted } from "../relay/channel-writes";
 import { DraftSettings } from "./DraftSettings";
 import {
@@ -454,7 +455,8 @@ function SoloDraftEditor({
       !!canonicalDetailsName(draftSettings.name);
     const name =
       typeof draftSettings.name === "string"
-        ? canonicalDetailsName(draftSettings.name) || startingChatTitle(draft)
+        ? canonicalDetailsName(draftSettings.name) ||
+          startingChatTitle(draft, splitPartition(scope)?.communityOrigin)
         : draftSettings.name;
     const ttlSeconds = draftLifetime(scope, draftSettings);
     const project = selectedProject;
