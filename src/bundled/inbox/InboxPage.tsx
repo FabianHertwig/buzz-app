@@ -1152,6 +1152,8 @@ function InboxList({
     activity !== "all" || senderFilter !== "everyone" || unreadOnly;
   // Nothing unread anywhere: say so, rather than suggest a filter hid it.
   // Only when the list is complete: both sources ready and nothing retained.
+  // Older mention pages can only add to the views that list mentions.
+  const continuation = !!feed.moreAvailable && activity !== "reactions";
   const caughtUp =
     unreadOnly &&
     activity === "all" &&
@@ -1240,7 +1242,7 @@ function InboxList({
             {!rows.length &&
               (inbox.status === "ready" || feed.status === "ready") &&
               !loading &&
-              !feed.moreAvailable &&
+              !continuation &&
               !failure && (
                 <div className={styles.empty} role="status">
                   <EmptyState
@@ -1286,7 +1288,7 @@ function InboxList({
                   />
                 </div>
               )}
-            {feed.moreAvailable && activity !== "reactions" && (
+            {continuation && (
               <EmptyState
                 icon={<BellIcon />}
                 title="More activity available"

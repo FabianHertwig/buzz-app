@@ -26,6 +26,7 @@ import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import {
   ArrowRightIcon,
+  BellIcon,
   ChecksIcon,
   EnvelopeOpenIcon,
 } from "../../shared/design-system/icons";
@@ -349,7 +350,9 @@ function InboxPreviewCard({
     ? "Checking recent activity…"
     : unread.length
       ? [`${unread.length} unread`, ...kinds].join(" · ")
-      : checked
+      : // Older mention pages may hold unread items, so only a complete
+        // check can say there is nothing unread.
+        checked && !feed.moreAvailable
         ? "Nothing unread"
         : undefined;
   const open = (row: (typeof rows)[number]) => {
@@ -467,7 +470,16 @@ function InboxPreviewCard({
         ))
       ) : failure || !checked ? null : (
         <div className={styles.empty} role="status">
-          {unreadOnly ? (
+          {feed.moreAvailable ? (
+            // Older mention pages may contain unread activity; don't claim caught up.
+            <EmptyState
+              frame="none"
+              level={4}
+              icon={<BellIcon />}
+              title="More activity available"
+              description="Open Activity to load older mentions."
+            />
+          ) : unreadOnly ? (
             <EmptyState
               frame="none"
               level={4}
