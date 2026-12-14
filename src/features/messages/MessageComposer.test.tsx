@@ -26,6 +26,7 @@ import { bindNames } from "../identity-names/service";
 import { createAgentDirectory } from "../identity-names/testing";
 import {
   afterEach,
+  assert,
   beforeEach,
   describe,
   expect,
@@ -80,7 +81,7 @@ import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
 import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
-import type { Outbox, OutgoingEvent } from "../relay/outbox";
+import { OUTBOX_FULL, type Outbox, type OutgoingEvent } from "../relay/outbox";
 import { createMessages } from "../relay/messages";
 import { ClaudeProcess } from "../../bundled/claude-code/claude";
 import { fakeSpawn } from "../../bundled/claude-code/claude-testing";
@@ -846,6 +847,20 @@ it("consumes a handled slash command without publishing it", async () => {
   h.submit();
   await waitFor(() => expect(h.messages.send).toHaveBeenCalledOnce());
   expect(h.messages.send).toHaveBeenCalledWith("channel", "/shrug", [], []);
+});
+
+it("keeps the draft and opens Unsent when another window fills the outbox", async () => {
+  const h = mount();
+  assert.exists(h.session.outbox);
+  h.session.outbox.admitDraft = async () => {
+    throw new Error(OUTBOX_FULL);
+  };
+  h.fill("keep this draft");
+  h.submit();
+  expect(await screen.findByRole("alert")).toHaveTextContent(OUTBOX_FULL);
+  expect(h.input()).toHaveValue("keep this draft");
+  fireEvent.click(screen.getByRole("button", { name: /Unsent/ }));
+  expect(await screen.findByRole("dialog", { name: "Unsent" })).toBeVisible();
 });
 
 it("keeps a slash command draft when its handler refuses", async () => {

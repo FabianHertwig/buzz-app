@@ -476,6 +476,8 @@ it("confirms an accepted send ahead of held author enrichment, but retries in ba
   expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
   expect(h.outbox.snapshot()[0]?.unconfirmed).toBe(true);
   expect(h.publish).toHaveBeenCalledTimes(1);
+  h.outbox.retry(id);
+  expect(h.outbox.snapshot()[0]?.unconfirmed).toBeUndefined();
 });
 it("optimistic edits fold against retained message events and a rejected edit rolls back", async () => {
   const h = setup();
@@ -1273,31 +1275,43 @@ it("rejects duplicate saved ids before exposing retry or discard", async () => {
   await expect(h.outbox.ready()).rejects.toThrow(/duplicate/i);
   expect(h.outbox.snapshot()).toHaveLength(0);
 });
-it("charges active background work and typed failures but frees failed and expired background slots", async () => {
+it("keeps failed and old background operations at the stable cap until discard", async () => {
   const storage = memoryStorage();
-  const now = Math.floor(Date.now() / 1000);
   const rows = Array.from({ length: 256 }, (_, i) => ({
     event: unsigned(viewer, {
-      kind: i === 0 ? 7 : i <= 2 ? 9000 : 9,
+      kind: 7,
       content: String(i),
       tags: [["h", "room"]],
-      created_at: i === 0 || i === 2 ? now : now - 901,
     }),
-    delivery: i === 1 || i === 2 ? ("unknown" as const) : ("failed" as const),
+    delivery: i % 2 ? ("failed" as const) : ("unknown" as const),
   }));
   await storage.save(rows);
   const h = setup(storage);
   await h.outbox.ready();
-  h.send("first");
-  h.send("second");
   expect(() => h.send("blocked")).toThrow(/Unsent/);
-  const failed = rows[0];
-  assert.exists(failed);
-  expect(() => h.outbox.retry(failed.event.id)).toThrow(/Unsent/);
-  const active = rows[2];
-  assert.exists(active);
-  await h.outbox.dismiss(active.event.id);
+  const first = rows[0];
+  assert.exists(first);
+  await h.outbox.dismiss(first.event.id);
   expect(h.send("after discard")).toBeTruthy();
+});
+
+it("restores a merged backlog over the message allowance and frees space by dismissal", async () => {
+  const storage = memoryStorage();
+  const rows = Array.from({ length: 40 }, (_, i) => {
+    const event = signed(viewer, {
+      kind: 9,
+      content: "x".repeat(32000),
+      tags: [["h", String(i)]],
+    });
+    return { event, signed: event, delivery: "failed" as const };
+  });
+  await storage.save(rows);
+  const h = setup(storage);
+  await h.outbox.ready();
+  expect(h.outbox.snapshot()).toHaveLength(40);
+  expect(() => h.send()).toThrow(/Unsent/);
+  for (const row of rows.slice(0, 10)) await h.outbox.dismiss(row.event.id);
+  expect(h.send()).toBeTruthy();
 });
 
 it("keeps unsent Canvas saves from using up ordinary message capacity", async () => {

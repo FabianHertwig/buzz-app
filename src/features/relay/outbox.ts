@@ -3,7 +3,6 @@ import {
   OUTBOX_FULL,
   OUTBOX_STORAGE_FULL,
   outsidePublishWindow,
-  inactive,
   pendingReceipt,
 } from "./outbox-limits";
 import { isWorkflowOperation } from "../workflows/protocol";
@@ -48,7 +47,7 @@ function recoveryValue(value: OutboxRecovery | undefined) {
 export type OutgoingEvent = Readonly<{
   event: EventData;
   /** Session-only. The relay acknowledged the send but read-back exhausted its attempts. */
-  unconfirmed?: true;
+  unconfirmed?: true | undefined;
   signed?: RelayEvent;
   recovery?: OutboxRecovery | undefined;
   /** Caller verified the operation’s domain outcome, not merely delivery. */
@@ -110,6 +109,9 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
+  /** A composer retains its draft until the initial journal write succeeds.
+   * On refusal it owns the draft again, so remove the optimistic copy. */
+  admitDraft?(id: string): Promise<void>;
   /** `send`, but each delivery attempt in this window calls `hold` with the
    * event's id after signing and publishes only once it resolves. Only this
    * event waits, and it uses no delivery slot meanwhile. The wait counts toward
@@ -347,11 +349,7 @@ export function createOutbox(
   };
   /** Refuse what an allowance cannot hold, before it joins the outbox. */
   const admit = (items: readonly OutgoingEvent[], kind: number) => {
-    if (
-      items.length > MAX_PENDING &&
-      items.filter((item) => !inactive(item)).length > MAX_PENDING
-    )
-      throw new Error(OUTBOX_FULL);
+    if (items.length > MAX_PENDING) throw new Error(OUTBOX_FULL);
     const charged = pendingSize(items);
     if (
       kind === 40100
@@ -376,6 +374,9 @@ export function createOutbox(
     held?: true;
   };
   const attempts = new Map<string, Attempt>();
+  // Keep each new intent out of unrelated saves until its own write commits.
+  // A refusal in a stale window must never block a dismissal.
+  const unsaved = new Set<string>();
   /** Each entry a pending replacement will retire, mapped to that replacement.
    * Other admissions count a replacement beside its predecessors, so neither
    * outcome of its write can exceed an allowance. */
@@ -467,14 +468,14 @@ export function createOutbox(
     for (const listener of localListeners) notifyListener(listener);
     for (const listener of listeners) notifyListener(listener);
   };
-  /** Remove an entry whose removal is durable. */
-  const drop = (id: string) => {
+  const drop = (id: string, notifyDismissal = true) => {
+    unsaved.delete(id);
     const dismissed = snapshot.find((item) => item.event.id === id);
     deliveryWork.delete(id);
     completed.delete(id);
     snapshot = freezeArray(snapshot.filter((item) => item.event.id !== id));
     notify();
-    if (dismissed)
+    if (notifyDismissal && dismissed)
       for (const listener of dismissListeners)
         notifyListener(() => listener(dismissed));
   };
@@ -492,7 +493,7 @@ export function createOutbox(
   };
   const persist = (
     id: string,
-    action?: "acknowledge" | "dismiss" | "recover",
+    action?: "acknowledge" | "dismiss" | "recover" | "admit",
     addition?: OutgoingEvent,
     retired?: ReadonlySet<string>,
   ) => {
@@ -525,7 +526,13 @@ export function createOutbox(
                 )
               : visible),
           ...(addition ? [addition] : []),
-        ].filter(({ event }) => !retired?.has(event.id));
+        ].filter(
+          ({ event }) =>
+            !retired?.has(event.id) &&
+            (!unsaved.has(event.id) ||
+              ((action === "admit" || action === "recover") &&
+                event.id === id)),
+        );
         return profiling.measureAsync("outbox.persist", id, async () => {
           try {
             if (action === "recover")
@@ -537,6 +544,7 @@ export function createOutbox(
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
           }
+          if (action === "admit" || action === "recover") unsaved.delete(id);
           // The replacement joins visible intent only with durable retirement.
           // Other queued saves must never observe two unresolved recovery keys.
           if (addition) snapshot = freezeArray([...snapshot, addition]);
@@ -658,19 +666,9 @@ export function createOutbox(
     );
     if (new Set(restored.map((item) => item.event.id)).size !== restored.length)
       throw new Error("Duplicate saved outbox event");
-    // Validate the actual stored size. Legacy records can fill their allowance
-    // without reserving the extra headroom charged on new admissions.
-    let messages = 2,
-      canvases = 2;
-    for (const item of pending) {
-      if (item.event.kind === 40100) canvases += byteSize(item) + 1;
-      else messages += byteSize(item) + 1;
-    }
-    if (
-      pending.length > MAX_SAVED_PENDING ||
-      messages > PENDING_MESSAGE_BYTES ||
-      canvases > PENDING_CANVAS_BYTES
-    )
+    // Concurrent windows can exceed a single admission allowance. Keep
+    // those rows available for discard within validateSaved's parse bounds.
+    if (pending.length > MAX_SAVED_PENDING)
       throw new Error("Saved pending outbox exceeds its budget");
     // Queued behind hydration; the save drops the retired records from disk.
     if (restored.some(storedAsExistingReaction))
@@ -784,7 +782,7 @@ export function createOutbox(
         attempt.intent ??
           ready.then(() => {
             if (storageError) throw new Error(storageError);
-            return persist(id);
+            return persist(id, "admit");
           }),
         aborted,
       ]);
@@ -1132,6 +1130,7 @@ export function createOutbox(
     for (const id of retired) swaps.set(id, operation);
     if (!deferred)
       profiling.measure("send.local", event.id, () => {
+        unsaved.add(event.id);
         snapshot = freezeArray([...snapshot, operation]);
         notify();
       });
@@ -1139,7 +1138,7 @@ export function createOutbox(
       if (storageError) throw new Error(storageError);
       return persist(
         replacing ?? event.id,
-        replacing ? "acknowledge" : undefined,
+        replacing ? "acknowledge" : "admit",
         deferred ? operation : undefined,
         retired,
       );
@@ -1425,6 +1424,24 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active).id,
+    async admitDraft(id: string) {
+      try {
+        await attempts.get(id)?.intent;
+      } catch (error) {
+        if (unsaved.has(id)) {
+          // A queued attempt has no running deliver() to release its timer.
+          const attempt = attempts.get(id);
+          if (attempt && !attempt.controller) {
+            clearTimeout(attempt.timer);
+            attempts.delete(id);
+            admissionGates.delete(id);
+            sendHolds.delete(id);
+          }
+          drop(id, false);
+        }
+        throw error;
+      }
+    },
     sendHeld: (
       input: OutboxInput,
       hold: (id: string) => Promise<void>,
@@ -1455,13 +1472,6 @@ export function createOutbox(
         !attempts.has(id) &&
         !dismissing.has(id)
       ) {
-        if (inactive(item) && snapshot.length > MAX_PENDING)
-          admit(
-            snapshot.map((row) =>
-              row === item ? { ...row, delivery: "sending" } : row,
-            ),
-            item.event.kind,
-          );
         restoredReceipts.delete(id);
         // A profile retry can reuse an older, unguarded saved invitation.
         // Promote that intent before scheduling so signing and publication honor
@@ -1474,6 +1484,7 @@ export function createOutbox(
           ...item,
           ...(active ? { guarded: true } : {}),
           delivery: "sending",
+          unconfirmed: undefined,
           error: undefined,
           refused: undefined,
         });

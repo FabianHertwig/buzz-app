@@ -320,6 +320,7 @@ export function createHuddleComposerOwner(
               references,
               picks,
             );
+        await session.outbox?.admitDraft?.(id);
         // Admission owns the persisted draft too: closing the child before its
         // acknowledgement must not restore a message already in the main
         // outbox. The stub is what the composer saves for every send; it

@@ -550,7 +550,7 @@ for (const order of ["replaced-first", "publishing-first"])
     );
   });
 
-test("concurrent sends preserve the stable reader limit and respect a stable purge", async ({
+test("stale windows can discard after the primary scope refuses multiple sends", async ({
   page,
   context,
   sourceOrigin,
@@ -561,7 +561,7 @@ test("concurrent sends preserve the stable reader limit and respect a stable pur
   await page.goto(`${sourceOrigin}/outbox-storage-test`);
   const { getEventHash, getPublicKey } = await import("nostr-tools");
   const viewer = getPublicKey(new Uint8Array(32).fill(7));
-  const rows = Array.from({ length: 256 }, (_, i) => {
+  const rows = Array.from({ length: 250 }, (_, i) => {
     const event = {
       pubkey: viewer,
       created_at: Math.floor(Date.now() / 1000),
@@ -585,101 +585,115 @@ test("concurrent sends preserve the stable reader limit and respect a stable pur
     const storage = browserOutboxStorage(scope);
     if (seed) {
       await storage.load();
-      // A recovery receipt has to remain visible to the old reader.
-      seed.sort((a, b) => a.event.id.localeCompare(b.event.id));
-      seed[0].recovery = { key: "protected", value: "1" };
       await storage.save(seed);
     }
-    const signing = Promise.withResolvers();
     const owner = createOutbox(
       viewer,
       {
-        sign() {
-          signing.resolve();
-          return new Promise(() => {});
+        async sign() {
+          throw new Error("offline");
         },
       },
       storage,
     );
-    await owner.outbox.ready();
-    window.sendOffline = async (content) => {
-      const id = owner.outbox.send({
-        kind: 9,
-        content,
-        tags: [["h", "another"]],
-      });
-      await signing.promise;
-      owner.dispose();
-      return id;
+    const { outbox } = owner;
+    await outbox.ready();
+    window.burst = async (prefix) =>
+      Promise.allSettled(
+        Array.from({ length: 4 }, (_, i) => {
+          const id = outbox.send({
+            kind: 9,
+            content: prefix + i,
+            tags: [["h", "another"]],
+          });
+          return outbox.admitDraft(id);
+        }),
+      ).then((results) =>
+        results.map((result) =>
+          result.status === "fulfilled" ? "saved" : result.reason.message,
+        ),
+      );
+    window.discard = async (id) => {
+      await outbox.dismiss(id);
+      const local = outbox
+        .snapshot()
+        .filter((item) => item.event.kind === 9)
+        .map((item) => item.event.content);
+      const disk = await storage.load({ readOnly: true });
+      return { local, count: disk.length };
     };
+    window.dispose = () => owner.dispose();
   };
   await page.evaluate(prepare, { scope, viewer, seed: rows });
   await peer.evaluate(prepare, { scope, viewer });
-  const ids = await Promise.all([
-    page.evaluate(() => window.sendOffline("one")),
-    peer.evaluate(() => window.sendOffline("two")),
-  ]);
-  const result = await page.evaluate(
-    async ({ scope, viewer, ids }) => {
-      const { browserOutboxStorage, purgeOutboxStorage } = await import(
-        "/src/features/relay/outbox-storage.ts"
-      );
-      const { createOutbox } = await import("/src/features/relay/outbox.ts");
-      const db = await new Promise((resolve) => {
-        const request = indexedDB.open("buzz-outbox-v2", 2);
-        request.onsuccess = () => resolve(request.result);
-      });
-      const read = (key) =>
-        new Promise((resolve) => {
-          const request = db
-            .transaction("events")
-            .objectStore("events")
-            .index("scope")
-            .getAll(key);
-          request.onsuccess = () => resolve(request.result);
-        });
-      const storage = browserOutboxStorage(scope);
-      const restored = createOutbox(viewer, {}, storage);
-      try {
-        await restored.outbox.ready();
-        const total = restored.outbox.snapshot().length;
-        const primary = await read(scope);
-        const extra = await read([scope]);
-        await restored.outbox.dismiss(extra[0].id);
-        const remaining = (await read([scope])).length;
-        // The stable build only knows the string scope and migration marker.
-        await new Promise((resolve) => {
-          const tx = db.transaction(["events", "partitions"], "readwrite");
-          for (const row of primary)
-            tx.objectStore("events").delete([scope, row.id]);
-          tx.objectStore("partitions").delete(scope);
-          tx.oncomplete = resolve;
-        });
-        const afterPurge = await storage.load();
-        return {
-          total,
-          primary: primary.length,
-          typed: ids.every((id) => primary.some((row) => row.id === id)),
-          receipt: primary.some((row) => row.operation.recovery),
-          remaining,
-          afterPurge: afterPurge.length,
-          orphans: (await read([scope])).length,
-        };
-      } finally {
-        db.close();
-        restored.dispose();
-        await purgeOutboxStorage(scope);
-      }
-    },
-    { scope, viewer, ids },
+  expect(await page.evaluate(() => window.burst("A"))).toEqual(
+    Array(4).fill("saved"),
   );
-  expect(result).toEqual({
-    total: 258,
-    primary: 256,
-    typed: true,
-    receipt: true,
-    remaining: 1,
-    afterPurge: 0,
-    orphans: 0,
+  expect(await peer.evaluate(() => window.burst("B"))).toEqual([
+    "saved",
+    "saved",
+    expect.stringMatching(/Unsent/),
+    expect.stringMatching(/Unsent/),
+  ]);
+  expect(
+    await peer.evaluate((id) => window.discard(id), rows[0].event.id),
+  ).toEqual({ local: ["B0", "B1"], count: 255 });
+  await page.evaluate(() => window.dispose());
+  await peer.evaluate(() => window.dispose());
+});
+
+test("reads future overflow and removes it during purge or after a legacy purge", async ({
+  page,
+  context,
+  sourceOrigin,
+}) => {
+  await context.route(`${sourceOrigin}/outbox-storage-test`, (route) =>
+    route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+  );
+  await page.goto(`${sourceOrigin}/outbox-storage-test`);
+  const counts = await page.evaluate(async () => {
+    const { browserOutboxStorage, purgeOutboxStorage } = await import(
+      "/src/features/relay/outbox-storage.ts"
+    );
+    const scope = crypto.randomUUID();
+    const storage = browserOutboxStorage(scope);
+    await storage.load();
+    const db = await new Promise((resolve) => {
+      const request = indexedDB.open("buzz-outbox-v2", 2);
+      request.onsuccess = () => resolve(request.result);
+    });
+    const seed = (marker) =>
+      new Promise((resolve) => {
+        const tx = db.transaction(["events", "partitions"], "readwrite");
+        if (marker) tx.objectStore("partitions").put(true, scope);
+        tx.objectStore("events").put({
+          scope: [scope],
+          id: "old",
+          operation: { event: { id: "old", kind: 7 }, delivery: "failed" },
+        });
+        tx.oncomplete = resolve;
+      });
+    const remaining = () =>
+      new Promise((resolve) => {
+        const count = db
+          .transaction("events")
+          .objectStore("events")
+          .index("scope")
+          .count([scope]);
+        count.onsuccess = () => resolve(count.result);
+      });
+    try {
+      await seed(true);
+      const restored = await storage.load();
+      await purgeOutboxStorage(scope);
+      const purged = await remaining();
+      await seed(false);
+      const ignored = await storage.load();
+      return [restored.length, purged, ignored.length, await remaining()];
+    } finally {
+      db.close();
+      storage.close();
+    }
   });
+  expect(counts).toEqual([1, 0, 0, 0]);
 });

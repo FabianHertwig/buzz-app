@@ -4579,6 +4579,7 @@ function Composer({
               answered(sent);
             }
             if (sent && live.current) onSend?.(sent);
+            if (sent) await host?.outbox?.admitDraft?.(sent);
           },
           (files, preparationError) => {
             // Only the original saved draft or the untouched follow-up can be
@@ -4676,8 +4677,13 @@ function Composer({
         const result = publish(uploaded, !waits);
         if (typeof result !== "string") setSending(true);
         id = typeof result === "string" ? result : await result;
-        if (id)
+        if (id) {
+          if (host?.outbox?.admitDraft) {
+            setSending(true);
+            await host.outbox.admitDraft(id);
+          }
           announceAdded(id, threadRootId ? (sourceRootId ?? threadRootId) : id);
+        }
       }
       // Nothing is saved for the remembered agents: this composer shows them
       // in memory, and any composer here, on any device, seeds them from the

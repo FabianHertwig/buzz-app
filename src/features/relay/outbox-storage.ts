@@ -1,10 +1,5 @@
 import type { OutboxStorage, OutgoingEvent } from "./outbox";
-import {
-  inactive,
-  MAX_PENDING,
-  OUTBOX_FULL,
-  pendingReceipt,
-} from "./outbox-limits";
+import { MAX_PENDING, OUTBOX_FULL, pendingReceipt } from "./outbox-limits";
 
 type Row = { id: string; operation: OutgoingEvent };
 
@@ -100,7 +95,10 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
 
       const records = await new Promise<readonly OutgoingEvent[]>(
         (resolve, reject) => {
-          const tx = db.transaction(["events", "partitions"], "readwrite");
+          const tx = db.transaction(
+            ["events", "partitions"],
+            options?.readOnly ? "readonly" : "readwrite",
+          );
           const entries = tx
             .objectStore("events")
             .index("scope")
@@ -127,7 +125,7 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
             }
             for (const row of extra.result as Row[]) {
               if (!migrated) {
-                events.delete([spill, row.id]);
+                if (!options?.readOnly) events.delete([spill, row.id]);
                 continue;
               }
               if (
@@ -137,8 +135,8 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
                 reject(new Error("Invalid outbox overflow row"));
                 return tx.abort();
               }
-              if (primary.has(row.id)) events.delete([spill, row.id]);
-              else values.push(row.operation);
+              if (!primary.has(row.id)) values.push(row.operation);
+              else if (!options?.readOnly) events.delete([spill, row.id]);
             }
           };
           tx.oncomplete = () => {
@@ -262,9 +260,9 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
         }
         for (const id of persisted.keys()) if (!next.has(id)) remove(id);
         for (const id of legacyIds) if (!next.has(id)) remove(id);
-        // All lookups above have queued their writes by this callback. The
-        // count and any moves run after those writes, before commit, so two
-        // windows cannot spend the same slot. Stable must see every receipt.
+        // All lookups above have queued their writes by this callback.
+        // Count after those writes, before commit, so two windows cannot
+        // spend the same slot. This build only writes the primary scope.
         partitions.put(true, scope).onsuccess = () => {
           if (!growing) return;
           const index = events.index("scope");
@@ -273,19 +271,14 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
             if (count.result <= MAX_PENDING) return;
             const rows = index.getAll(scope);
             rows.onsuccess = () => {
-              const pending = (rows.result as Row[]).filter((row) =>
-                pendingReceipt(row.operation),
-              );
-              let excess = pending.length - MAX_PENDING;
-              if (excess <= 0) return;
-              for (const row of pending) {
-                if (!inactive(row.operation)) continue;
-                events.delete([scope, row.id]);
-                events.put({ ...row, scope: spill });
-                if (--excess === 0) return;
+              let pending = 0;
+              for (const row of rows.result as Row[]) {
+                if (pendingReceipt(row.operation) && ++pending > MAX_PENDING) {
+                  refusal = OUTBOX_FULL;
+                  tx.abort();
+                  return;
+                }
               }
-              refusal = OUTBOX_FULL;
-              tx.abort();
             };
           };
         };
@@ -295,7 +288,6 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
           persisted = new Map(
             [...next].filter(([id]) => (forgotten.get(id) ?? 0) <= revision),
           );
-
           legacyIds.clear();
           resolve();
         };
