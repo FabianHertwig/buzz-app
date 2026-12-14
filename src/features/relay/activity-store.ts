@@ -8,6 +8,7 @@
 
 import {
   ACTIVITY_MAX_INTENTS,
+  ACTIVITY_PAGE_LIMIT,
   activityQuery,
   activityRowWire,
   intentWire,
@@ -44,7 +45,8 @@ export type ActivityState = Readonly<{
  * corrupt or forgotten list never loses them, and they only ever turn on. */
 export interface ActivityFlagStorage {
   load(): unknown;
-  save(value: unknown): void;
+  /** False when the value could not be saved, such as over quota. */
+  save(value: unknown): boolean;
 }
 
 /** The marks each running window still owes the relay, apart from the list,
@@ -55,16 +57,21 @@ export interface ActivityIntentStorage extends ActivityFlagStorage {
 
 export interface ActivityStorage {
   load(): unknown;
-  save(value: unknown): void;
+  /** False when the list could not be saved. */
+  save(value: unknown): boolean;
   /** Forgets the list only, never `flags` or `intents`. */
   clear(): void;
   flags: ActivityFlagStorage;
   intents: ActivityIntentStorage;
 }
 
-/** The first-page fill stops after this many pages; a list this long is
- * still useful, and `since` keeps what it holds current. */
-const FILL_PAGES = 20;
+/** The most rows the list holds, in memory and saved: about 2 MB saved, in
+ * the `localStorage` every community on the origin shares. Past it, read
+ * rows go first, oldest first. */
+const LIST_MAX_ROWS = 5_000;
+/** The first-page fill stops at the cap; a list this long is still useful,
+ * and `since` keeps what it holds current. */
+const FILL_PAGES = LIST_MAX_ROWS / ACTIVITY_PAGE_LIMIT;
 const BACKOFF_BASE_MS = 1_000;
 const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
@@ -101,11 +108,10 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
   try {
     const raw = storage.load() as Record<string, unknown> | undefined;
     if (raw?.v !== 1 || typeof raw.marker !== "string") return;
-    return parseActivityPage({
-      rows: raw.rows,
-      totals: raw.totals,
-      marker: raw.marker,
-    });
+    return parseActivityPage(
+      { rows: raw.rows, totals: raw.totals, marker: raw.marker },
+      LIST_MAX_ROWS,
+    );
   } catch {
     return;
   }
@@ -127,19 +133,25 @@ function loadWindows(storage: ActivityIntentStorage): SavedIntents {
   }
 }
 
+/** False when the marks could not be saved. */
 function saveWindows(storage: ActivityIntentStorage, windows: SavedIntents) {
-  if (Object.keys(windows).length) storage.save({ v: 1, windows });
-  else storage.clear();
+  if (Object.keys(windows).length) return storage.save({ v: 1, windows });
+  storage.clear();
+  return true;
 }
 
-/** Saves one window's outstanding marks, leaving every other window's. */
+/** Saves one window's outstanding marks, leaving every other window's.
+ * False when they could not be saved. */
 function saveWindowIntents(
   storage: ActivityIntentStorage,
   id: string,
   wires: readonly unknown[],
 ) {
   const { [id]: _, ...others } = loadWindows(storage);
-  saveWindows(storage, wires.length ? { ...others, [id]: wires } : others);
+  return saveWindows(
+    storage,
+    wires.length ? { ...others, [id]: wires } : others,
+  );
 }
 
 /** At start, the marks every window saved and never saw answered: they are
@@ -281,20 +293,37 @@ class ActivityList {
     this.totals = Object.freeze({ ...current, [row.kind]: Math.max(0, count) });
   }
 
-  /** A removed conversation takes its threads with it. */
-  private drop(entry: Readonly<{ kind: string; id: string }>) {
-    this.rows.delete(`${entry.kind}:${entry.id}`);
-    if (!CONVERSATIONS.has(entry.kind)) return;
+  /** Drops removed entries in one pass over the rows. A removed
+   * conversation takes its threads with it. */
+  private drop(removed: ActivityPage["removed"]) {
+    if (!removed.length) return;
+    const keys = new Set(removed.map(activityRowKey));
+    const left = new Set(
+      removed.filter((entry) => CONVERSATIONS.has(entry.kind)).map((e) => e.id),
+    );
     for (const [key, row] of this.rows)
-      if (row.kind === "thread" && row.channelId === entry.id)
+      if (keys.has(key) || (row.kind === "thread" && left.has(row.channelId)))
         this.rows.delete(key);
   }
 
   apply(page: ActivityPage) {
     for (const row of page.rows) this.put(row, false);
-    for (const entry of page.removed) this.drop(entry);
+    this.drop(page.removed);
+    this.trim();
     if (page.totals) this.totals = page.totals;
     if (page.marker) this.marker = page.marker;
+  }
+
+  /** Keeps the list within `LIST_MAX_ROWS`: rows that are read and not
+   * muted go first, oldest first. Totals stay the relay's. */
+  trim() {
+    const over = this.rows.size - LIST_MAX_ROWS;
+    if (over <= 0) return;
+    const kept = (row: ActivityRow) => Number(row.unread || row.muted);
+    const order = [...this.rows].sort(
+      ([, a], [, b]) => kept(a) - kept(b) || a.at - b.at,
+    );
+    for (const [key] of order.slice(0, over)) this.rows.delete(key);
   }
 
   /** Drops these channels' rows and threads, and what they counted. True
@@ -583,6 +612,8 @@ export class ActivityStore {
   private savedIntents = NO_INTENTS;
   /** The saved record holds a list, under a marker. */
   private savedList: boolean;
+  /** The flags turned on but could not be saved yet. */
+  private flagsOwed = false;
   /** This window's entry among the saved marks. */
   private readonly window = windowId();
   private refreshed = false;
@@ -688,15 +719,19 @@ export class ActivityStore {
   private persist() {
     if (this.closed) return;
     this.saveIntents();
+    if (this.flagsOwed) this.persistFlags();
     const { marker } = this.list;
     if (marker === null) return this.forgetList();
-    this.savedList = true;
-    this.storage.save({
+    const saved = this.storage.save({
       v: 1,
       marker,
       rows: this.list.wire(),
       totals: this.list.totals,
     });
+    // A list too big to save frees what the last one took: a restart reads
+    // page one rather than squeezing out other communities' saves.
+    this.savedList = true;
+    if (!saved) this.forgetList();
   }
 
   private forgetList() {
@@ -706,7 +741,8 @@ export class ActivityStore {
   }
 
   /** Saves this window's outstanding marks when they differ from what is
-   * saved; other windows' entries stay as they are. */
+   * saved; other windows' entries stay as they are. A save that fails is
+   * tried again on the next change. */
   private saveIntents() {
     const quiet = !this.owed.length && !this.resending.length;
     if (quiet && !this.pending.shown.length && this.savedIntents === NO_INTENTS)
@@ -714,15 +750,15 @@ export class ActivityStore {
     const intents = this.outstanding();
     const saved = JSON.stringify(intents);
     if (saved === this.savedIntents) return;
-    this.savedIntents = saved;
-    saveWindowIntents(this.storage.intents, this.window, intents);
+    if (saveWindowIntents(this.storage.intents, this.window, intents))
+      this.savedIntents = saved;
   }
 
   /** Saves the flags, keeping any another window saved on: an older window
    * still holding them off never turns them back off. */
   private persistFlags() {
     const saved = loadFlags(this.storage.flags);
-    this.storage.flags.save({
+    this.flagsOwed = !this.storage.flags.save({
       v: 1,
       carried: this.carried || saved.carried,
       mutesMoved: this.mutesMoved || saved.mutesMoved,
@@ -868,6 +904,7 @@ export class ActivityStore {
     while (this.installing) await this.installing;
     if (this.closed || epoch !== this.epoch) return outcomes;
     for (const row of rows) this.list.put(row, true);
+    this.list.trim();
     this.fence(this.list, evictions);
     this.rewind(sentAt);
     const returned = new Set(rows.map(activityRowKey));
@@ -1206,8 +1243,10 @@ function localStorageKey(key: string) {
     save(value: unknown) {
       try {
         localStorage.setItem(key, JSON.stringify(value));
+        return true;
       } catch {
-        // Over quota or unavailable: the next start reads page one.
+        // Over quota or unavailable: the caller decides what to keep.
+        return false;
       }
     },
     clear() {

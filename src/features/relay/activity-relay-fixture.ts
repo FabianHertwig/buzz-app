@@ -123,6 +123,7 @@ export function memoryStorage(
     load: () => flags.value,
     save: (value: unknown) => {
       flags.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
   };
   const intents = {
@@ -130,6 +131,7 @@ export function memoryStorage(
     load: () => intents.value,
     save: (value: unknown) => {
       intents.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
     clear: () => {
       intents.value = undefined;
@@ -140,6 +142,7 @@ export function memoryStorage(
     load: () => storage.value,
     save: (value: unknown) => {
       storage.value = JSON.parse(JSON.stringify(value));
+      return true;
     },
     clear: () => {
       storage.value = undefined;

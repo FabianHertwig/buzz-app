@@ -1457,3 +1457,138 @@ test("retain drops a held mark for a lost channel, so the carryover sends none",
   await sending;
   expect(relay.writes()).toEqual([]);
 });
+
+test("a relay page longer than the contract allows fails the read", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  const many = Array.from({ length: 1_001 }, (_, index) =>
+    threadRow(index.toString(16).padStart(64, "0"), CHANNEL),
+  );
+  relay.read({ rows: many, totals: totals(), marker: "101.0" });
+  await store.sync();
+  expect(store.snapshot().status).toBe("stale");
+  expect(store.snapshot().rows.size).toBe(2);
+});
+
+test("the list keeps at most 5,000 rows, dropping read rows first, oldest first", async () => {
+  const relay = scriptedRelay();
+  const thread = (index: number, unread: boolean) => ({
+    ...threadRow(index.toString(16).padStart(64, "0"), CHANNEL, { unread }),
+    at: 1_000 + index,
+  });
+  // Ten full pages fill the list to the cap.
+  for (let page = 0; page < 10; page++)
+    relay.read({
+      rows: Array.from({ length: 500 }, (_, offset) =>
+        thread(page * 500 + offset, false),
+      ),
+      totals: page ? null : totals(),
+      next: page < 9 ? `cursor${page}` : null,
+      marker: page ? null : "100.5",
+    });
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  await store.sync();
+  expect(store.snapshot().rows.size).toBe(5_000);
+  // A `since` read brings ten more unread threads: the ten oldest read go.
+  relay.read({
+    rows: Array.from({ length: 10 }, (_, index) => thread(9_000 + index, true)),
+    marker: "101.0",
+  });
+  await store.sync();
+  const { rows } = store.snapshot();
+  expect(rows.size).toBe(5_000);
+  expect(rows.has(`thread:${(0).toString(16).padStart(64, "0")}`)).toBe(false);
+  expect(rows.has(`thread:${(9).toString(16).padStart(64, "0")}`)).toBe(false);
+  expect(rows.has(`thread:${(10).toString(16).padStart(64, "0")}`)).toBe(true);
+  expect(
+    rows.get(`thread:${(9_000).toString(16).padStart(64, "0")}`)?.unread,
+  ).toBe(true);
+});
+
+test("a removed channel drops each of its threads in one pass, however many entries repeat it", async () => {
+  const relay = scriptedRelay();
+  const thread = (index: number) =>
+    threadRow(index.toString(16).padStart(64, "0"), CHANNEL);
+  for (let page = 0; page < 5; page++)
+    relay.read({
+      rows: Array.from({ length: 1_000 }, (_, offset) =>
+        thread(page * 1_000 + offset),
+      ),
+      totals: page ? null : totals(),
+      next: page < 4 ? `cursor${page}` : null,
+      marker: page ? null : "100.5",
+    });
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  await store.sync();
+  relay.read({
+    rows: [],
+    removed: Array.from({ length: 1_000 }, (_, index) => ({
+      kind: "channel",
+      id: `00000000-0000-4000-8000-${index.toString().padStart(12, "0")}`,
+    })),
+    marker: "101.0",
+  });
+  // Each scan of the rows is one Map iteration: one pass, not one per entry.
+  const iterate = Map.prototype[Symbol.iterator];
+  let scans = 0;
+  vi.spyOn(Map.prototype, Symbol.iterator).mockImplementation(function (
+    this: Map<unknown, unknown>,
+  ) {
+    if (this.size >= 5_000) scans++;
+    return iterate.call(this);
+  });
+  await store.sync();
+  vi.restoreAllMocks();
+  expect(store.snapshot().rows.size).toBe(5_000);
+  expect(scans).toBeLessThan(20);
+});
+
+test("marks that fail to save over quota are saved once storage has room", async () => {
+  const storage = memoryStorage();
+  let full = true;
+  const save = storage.intents.save;
+  storage.intents.save = (value) => (full ? false : save(value));
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({ host: relay.host, storage });
+  await store.sync();
+  store.settleCarryover();
+  // Offline: the write gets no answer, and the save fails.
+  await store.send([markUnread]);
+  expect(storage.intents.value).toBeUndefined();
+  full = false;
+  // The next change saves them.
+  store.observe({
+    channelId: CHANNEL,
+    id: hex("c"),
+    pubkey: OTHER,
+    createdAt: 1796742900,
+    broadcast: false,
+    agents: false,
+    own: false,
+  });
+  expect(Object.values(windowsOf(storage))).toEqual([
+    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  ]);
+});
+
+test("a list too big to save frees its key, so a restart reads page one", async () => {
+  const storage = memoryStorage({
+    v: 1,
+    marker: "1.0",
+    rows: [],
+    totals: null,
+  });
+  storage.save = () => false;
+  const relay = scriptedRelay();
+  relay.read({ rows: [], marker: "100.5" });
+  const store = createActivityStore({ host: relay.host, storage });
+  await store.sync();
+  expect(storage.value).toBeUndefined();
+});

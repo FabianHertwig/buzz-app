@@ -14,6 +14,11 @@ export const ACTIVITY_API_VERSION = 2;
 export const ACTIVITY_API_BASE = "/buzz/v1";
 export const ACTIVITY_PAGE_LIMIT = 500;
 export const ACTIVITY_MAX_INTENTS = 100;
+/** The most rows, or removed entries, one relay page carries: a list page
+ * asks for at most `ACTIVITY_PAGE_LIMIT` rows, and a `since` read that
+ * changed more than this resets instead. A longer answer is malformed, so a
+ * relay can't grow the list, or the work of applying it, without bound. */
+export const ACTIVITY_PAGE_MAX_CHANGES = 1_000;
 
 /** Host I/O for the API: NIP-98 signing stays with the host. A GET has no
  * body; the query is part of `path`. */
@@ -183,9 +188,12 @@ const malformed = () => new Error("Relay read state is malformed");
 function parseRows(
   raw: unknown,
   malformedRow: "fail" | "skip",
+  maxRows: number,
 ): readonly ActivityRow[] {
+  const values = list(raw);
+  if (values.length > maxRows && malformedRow === "fail") throw malformed();
   const rows: ActivityRow[] = [];
-  for (const value of list(raw)) {
+  for (const value of values.slice(0, maxRows)) {
     const row = parseActivityRow(value);
     if (row) rows.push(row);
     else if (malformedRow === "fail" && readable(value)) throw malformed();
@@ -228,7 +236,8 @@ function parseTotals(raw: unknown): ActivityTotals | null {
  * fails the read, and so does a known kind's malformed id, like a row. */
 function parseRemoved(raw: unknown): ActivityPage["removed"] {
   if (raw === undefined || raw === null) return freezeArray([]);
-  if (!Array.isArray(raw)) throw malformed();
+  if (!Array.isArray(raw) || raw.length > ACTIVITY_PAGE_MAX_CHANGES)
+    throw malformed();
   return freezeArray(raw.flatMap(removedEntry));
 }
 
@@ -243,10 +252,14 @@ function removedEntry(value: unknown): { kind: ActivityRowKind; id: string }[] {
   return [{ kind, id }];
 }
 
-export function parseActivityPage(raw: unknown): ActivityPage {
+/** A relay page, or a saved list read back as one with `maxRows` its cap. */
+export function parseActivityPage(
+  raw: unknown,
+  maxRows = ACTIVITY_PAGE_MAX_CHANGES,
+): ActivityPage {
   if (!record(raw) || !Array.isArray(raw.rows)) throw malformed();
   return Object.freeze({
-    rows: parseRows(raw.rows, "fail"),
+    rows: parseRows(raw.rows, "fail", maxRows),
     totals: parseTotals(raw.totals),
     removed: parseRemoved(raw.removed),
     next: token(raw.next, CURSOR),
@@ -374,7 +387,7 @@ export function parseIntentResponse(
     outcomes: Object.freeze(
       Array.from({ length: count }, (_, index) => outcomeOf(values[index])),
     ),
-    rows: parseRows(body.rows, "skip"),
+    rows: parseRows(body.rows, "skip", ACTIVITY_PAGE_MAX_CHANGES),
   });
 }
 
