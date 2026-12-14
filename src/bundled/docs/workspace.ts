@@ -311,16 +311,26 @@ export function createDocsWorkspace(session: RelaySession) {
       if (!session.outbox?.supports(9000))
         throw new Error("Sharing is unavailable on this connection.");
       // A reader is admitted directly as guest, never briefly as an editor.
-      const id = session.outbox.send({
-        kind: 9000,
-        content: "",
-        tags: [
-          ["h", address.channel],
-          ["p", key],
-          ["role", role],
-        ],
-      });
-      await session.channelWrites.delivered(id);
+      const active = signal(caller);
+      let granting = true;
+      const id = session.outbox.send(
+        {
+          kind: 9000,
+          content: "",
+          tags: [
+            ["h", address.channel],
+            ["p", key],
+            ["role", role],
+          ],
+        },
+        undefined,
+        () => granting && !active.aborted,
+      );
+      try {
+        await session.channelWrites.delivered(id);
+      } finally {
+        granting = false;
+      }
       await session.channels.refreshRoster?.(address.channel, {
         signal: signal(caller),
         consistency: "strong",

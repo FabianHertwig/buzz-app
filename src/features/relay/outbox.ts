@@ -1,3 +1,11 @@
+import {
+  MAX_PENDING,
+  OUTBOX_FULL,
+  OUTBOX_STORAGE_FULL,
+  outsidePublishWindow,
+  inactive,
+  pendingReceipt,
+} from "./outbox-limits";
 import { isWorkflowOperation } from "../workflows/protocol";
 import { yieldToHost } from "./yield";
 import { getEventHash, type EventTemplate } from "nostr-tools";
@@ -39,6 +47,8 @@ function recoveryValue(value: OutboxRecovery | undefined) {
 }
 export type OutgoingEvent = Readonly<{
   event: EventData;
+  /** Session-only. The relay acknowledged the send but read-back exhausted its attempts. */
+  unconfirmed?: true;
   signed?: RelayEvent;
   recovery?: OutboxRecovery | undefined;
   /** Caller verified the operation’s domain outcome, not merely delivery. */
@@ -163,7 +173,6 @@ export interface OutboxStorage {
     options?: {
       force?: string;
       retired?: readonly string[];
-      overflow?: ReadonlySet<string>;
     },
   ): void | Promise<void>;
 }
@@ -224,57 +233,11 @@ export const OLD_EVENT_NOT_FOUND =
 /** Why a held entry restored after reload cannot take a plain retry. */
 export const HELD_RETRY_REFUSED = "Retry this from the plugin that sent it.";
 const abortError = () => new DOMException("Relay session closed", "AbortError");
-const MAX_PENDING = 256;
-export const OUTBOX_FULL =
-  "Too many outstanding operations. Open Unsent in the sidebar to free space.";
-export const OUTBOX_STORAGE_FULL =
-  "Outbox storage is full. Open Unsent in the sidebar to free space.";
-
-export function outsidePublishWindow(createdAt: number) {
-  return createdAt < Math.floor(Date.now() / 1000) - 15 * 60;
-}
-
-// Keep typed content, edits and deletes charged. A reaction removal is
-// itself a delete, identified by the target kind.
-function background({ event }: OutgoingEvent) {
-  return (
-    !channelRowKind(event.kind) &&
-    event.kind !== 40003 &&
-    (event.kind !== 5 ||
-      event.tags.some(([key, value]) => key === "k" && value === "7"))
-  );
-}
-
-function inactive(item: OutgoingEvent) {
-  return (
-    background(item) &&
-    item.delivery !== "sending" &&
-    (item.delivery === "failed" || outsidePublishWindow(item.event.created_at))
-  );
-}
-
-function pendingReceipt(item: OutgoingEvent) {
-  return (
-    !!item.recovery ||
-    (item.delivery !== "seen" &&
-      !(item.event.kind === 9000 && item.acknowledged))
-  );
-}
-
-// Stable refuses more than 256 unresolved rows on startup. Keep surplus
-// background work separate, including during a retry that reactivates it.
-function overflow(records: readonly OutgoingEvent[]) {
-  const pending = records.filter(pendingReceipt);
-  const excess = pending.length - MAX_PENDING;
-  if (excess <= 0) return undefined;
-  const candidates = pending.filter(inactive);
-  if (candidates.length < excess)
-    candidates.push(
-      ...pending.filter((item) => background(item) && !inactive(item)),
-    );
-  return new Set(candidates.slice(0, excess).map((item) => item.event.id));
-}
-
+export {
+  OUTBOX_FULL,
+  OUTBOX_STORAGE_FULL,
+  outsidePublishWindow,
+} from "./outbox-limits";
 const MAX_CONFIRMED = 2048;
 /** Unresolved Canvas saves have their own allowance, so a few large canvases
  * never use up the room that ordinary messages need. */
@@ -565,15 +528,11 @@ export function createOutbox(
         ].filter(({ event }) => !retired?.has(event.id));
         return profiling.measureAsync("outbox.persist", id, async () => {
           try {
-            const surplus =
-              snapshot.length + Number(!!addition) > MAX_PENDING
-                ? overflow(records)
-                : undefined;
-            await storage.save(records, {
-              ...(action === "recover" ? { force: id } : {}),
-              ...(retired?.size ? { retired: [...retired] } : {}),
-              ...(surplus ? { overflow: surplus } : {}),
-            });
+            if (action === "recover")
+              await storage.save(records, { force: id });
+            else if (retired?.size)
+              await storage.save(records, { retired: [...retired] });
+            else await storage.save(records);
           } catch (error) {
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
@@ -650,7 +609,17 @@ export function createOutbox(
         ? signed
         : unsigned(signed)
       : item.event;
-    if (!event || event.pubkey !== viewer || getEventHash(event) !== event.id)
+    if (
+      !event ||
+      event.pubkey !== viewer ||
+      !Number.isSafeInteger(event.created_at) ||
+      event.created_at < 0 ||
+      !Number.isInteger(event.kind) ||
+      event.kind < 0 ||
+      event.kind > 65535 ||
+      event.id !== item.event?.id ||
+      getEventHash(event) !== event.id
+    )
       throw new Error("Saved outbox event is invalid");
     return Object.freeze({
       event: Object.freeze({
@@ -687,6 +656,22 @@ export function createOutbox(
     const pending = restored.filter(
       (item) => pendingReceipt(item) && !storedAsExistingReaction(item),
     );
+    if (new Set(restored.map((item) => item.event.id)).size !== restored.length)
+      throw new Error("Duplicate saved outbox event");
+    // Validate the actual stored size. Legacy records can fill their allowance
+    // without reserving the extra headroom charged on new admissions.
+    let messages = 2,
+      canvases = 2;
+    for (const item of pending) {
+      if (item.event.kind === 40100) canvases += byteSize(item) + 1;
+      else messages += byteSize(item) + 1;
+    }
+    if (
+      pending.length > MAX_SAVED_PENDING ||
+      messages > PENDING_MESSAGE_BYTES ||
+      canvases > PENDING_CANVAS_BYTES
+    )
+      throw new Error("Saved pending outbox exceeds its budget");
     // Queued behind hydration; the save drops the retired records from disk.
     if (restored.some(storedAsExistingReaction))
       void persist("existing-reactions").catch(() => {});
@@ -1470,6 +1455,13 @@ export function createOutbox(
         !attempts.has(id) &&
         !dismissing.has(id)
       ) {
+        if (inactive(item) && snapshot.length > MAX_PENDING)
+          admit(
+            snapshot.map((row) =>
+              row === item ? { ...row, delivery: "sending" } : row,
+            ),
+            item.event.kind,
+          );
         restoredReceipts.delete(id);
         // A profile retry can reuse an older, unguarded saved invitation.
         // Promote that intent before scheduling so signing and publication honor
@@ -1532,6 +1524,11 @@ export function createOutbox(
       subscribe: (listener: () => void) => subscribe(localListeners, listener),
     }),
     ready,
+    confirmationExhausted(id: string) {
+      const item = find(id);
+      if (item?.delivery === "accepted")
+        replace({ ...item, unconfirmed: true });
+    },
     /** Fetched/confirmed evidence is disposable; pending intent is not. A revoke
      * during async hydration fences that old confirmed cache, not its writes. */
     purgeConfirmed(keep: (event: EventData) => boolean) {

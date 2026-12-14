@@ -34,10 +34,11 @@ account’s pairing. Save a copy or confirm its backup before removing it.
 ## Unsent items
 
 Open **Unsent** in the community sidebar to see outstanding sends on this
-device, including items from other conversations. **Retry all** retries
-eligible items. **Discard all** asks before removing local copies. Check
-unconfirmed messages in the conversation first. Some items require confirmation
-in Members or New message. Discarding a local copy leaves sent messages intact.
+device, including items from other conversations. **Retry all messages** retries
+ordinary messages. Retry other operations individually. **Discard all** asks
+before removing local copies. Check unconfirmed messages in the conversation
+first. Some items require confirmation in Members or New message. Discarding
+a local copy leaves sent messages intact.
 
 ## Software updates
 

@@ -203,6 +203,18 @@ it("does not show private feedback body or generic retry in the channel outbox",
   expect(retry).not.toHaveBeenCalled();
 });
 
+it("requires fresh sharing checks for a saved explicit-role grant", () => {
+  show({
+    ...invitation,
+    event: {
+      ...invitation.event,
+      tags: [...invitation.event.tags, ["role", "admin"]],
+    },
+  });
+  expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(screen.getByText(/Doc sharing/)).toBeVisible();
+});
+
 it("routes an unadopted no-role invitation through member verification", async () => {
   const { retry, add } = show({
     ...invitation,
@@ -631,13 +643,16 @@ it.each(["agent", "team", "solo", "agent-share"] as const)(
 
 it("retries eligible items and discards only the confirmed selection across conversations", async () => {
   const viewer = keypair();
-  const rows = ["one", "two"].map((channel) => ({
+  const rows = [9, 9, 7, 9000, 9007, 5, 40003, 40100].map((kind, i) => ({
     event: signed(viewer, {
-      kind: 9,
-      content: channel,
-      tags: [["h", channel]],
+      kind,
+      content: String(i),
+      tags: [
+        ["h", String(i)],
+        ...(kind === 9000 ? [["p", viewer.pubkey]] : []),
+      ],
     }),
-    ...(channel === "two" ? { held: true as const } : {}),
+    ...(i === 1 ? { held: true as const } : {}),
     delivery: "failed" as const,
   }));
   const publish = vi.fn(async (_event: RelayEvent) => {});
@@ -653,12 +668,16 @@ it("retries eligible items and discards only the confirmed selection across conv
     assert.exists(outbox);
     await outbox.ready();
     render(<Unsent session={h.session} outbox={outbox} />);
-    fireEvent.click(screen.getByRole("button", { name: "Unsent (2)" }));
-    fireEvent.click(await screen.findByRole("button", { name: "Retry all" }));
+    fireEvent.click(screen.getByRole("button", { name: "Unsent (8)" }));
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Retry all messages" }),
+    );
     await waitFor(() =>
       expect(screen.getByRole("button", { name: "Discard all" })).toBeEnabled(),
     );
-    expect(publish.mock.calls.map(([event]) => event.content)).toEqual(["one"]);
+    await waitFor(() =>
+      expect(publish.mock.calls.map(([event]) => event.content)).toEqual(["0"]),
+    );
     fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
     const confirmation = await screen.findByRole("alertdialog");
     let id: string;

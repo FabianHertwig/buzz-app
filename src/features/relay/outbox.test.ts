@@ -456,6 +456,7 @@ it("confirms an accepted send ahead of held author enrichment, but retries in ba
   expect(first.filters).toEqual([{ ids: [id], limit: 1 }]);
   expect(h.query.mock.calls.at(-1)?.[3]).toBe("foreground");
   expect(names.signal?.aborted).toBe(false);
+  expect(h.outbox.snapshot()[0]?.unconfirmed).toBeUndefined();
   first.respond([]);
   await vi.advanceTimersByTimeAsync(501);
   expect(h.pending).toHaveLength(0); // Retry yields to the still-held background name read.
@@ -473,6 +474,7 @@ it("confirms an accepted send ahead of held author enrichment, but retries in ba
     h.query.mock.calls.filter(([filters]) => filters[0]?.ids?.includes(id)),
   ).toHaveLength(5);
   expect(h.outbox.snapshot()[0]?.delivery).toBe("accepted");
+  expect(h.outbox.snapshot()[0]?.unconfirmed).toBe(true);
   expect(h.publish).toHaveBeenCalledTimes(1);
 });
 it("optimistic edits fold against retained message events and a rejected edit rolls back", async () => {
@@ -1260,6 +1262,17 @@ it("does not replay a guarded addition through generic retry or after hydration"
   restored.outbox.retry(id, () => true); // Explicit renewed admission may reuse the exact event.
   await vi.waitFor(() => expect(restored.sign).toHaveBeenCalledOnce());
 });
+it("rejects duplicate saved ids before exposing retry or discard", async () => {
+  const storage = memoryStorage();
+  const row = {
+    event: unsigned(viewer, { kind: 9, content: "duplicate", tags: [] }),
+    delivery: "failed" as const,
+  };
+  await storage.save([row, row]);
+  const h = setup(storage);
+  await expect(h.outbox.ready()).rejects.toThrow(/duplicate/i);
+  expect(h.outbox.snapshot()).toHaveLength(0);
+});
 it("charges active background work and typed failures but frees failed and expired background slots", async () => {
   const storage = memoryStorage();
   const now = Math.floor(Date.now() / 1000);
@@ -1278,6 +1291,9 @@ it("charges active background work and typed failures but frees failed and expir
   h.send("first");
   h.send("second");
   expect(() => h.send("blocked")).toThrow(/Unsent/);
+  const failed = rows[0];
+  assert.exists(failed);
+  expect(() => h.outbox.retry(failed.event.id)).toThrow(/Unsent/);
   const active = rows[2];
   assert.exists(active);
   await h.outbox.dismiss(active.event.id);

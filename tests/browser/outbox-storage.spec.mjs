@@ -550,7 +550,7 @@ for (const order of ["replaced-first", "publishing-first"])
     );
   });
 
-test("surplus background work survives restart without exceeding the stable reader limit", async ({
+test("concurrent sends preserve the stable reader limit and respect a stable purge", async ({
   page,
   context,
   sourceOrigin,
@@ -574,68 +574,112 @@ test("surplus background work survives restart without exceeding the stable read
     };
     return { event: { ...event, id: getEventHash(event) }, delivery: "failed" };
   });
-  const result = await page.evaluate(
-    async ({ viewer, rows }) => {
-      const { browserOutboxStorage, purgeOutboxStorage } = await import(
-        "/src/features/relay/outbox-storage.ts"
-      );
-      const { createOutbox } = await import("/src/features/relay/outbox.ts");
-      const scope = crypto.randomUUID();
-      const storage = browserOutboxStorage(scope);
+  const scope = crypto.randomUUID();
+  const peer = await context.newPage();
+  await peer.goto(page.url());
+  const prepare = async ({ scope, viewer, seed }) => {
+    const { browserOutboxStorage } = await import(
+      "/src/features/relay/outbox-storage.ts"
+    );
+    const { createOutbox } = await import("/src/features/relay/outbox.ts");
+    const storage = browserOutboxStorage(scope);
+    if (seed) {
       await storage.load();
-      await storage.save(rows);
-      // Signing starts only after the intent is durable. Restart offline.
-      const signing = Promise.withResolvers();
-      const writer = {
+      // A recovery receipt has to remain visible to the old reader.
+      seed.sort((a, b) => a.event.id.localeCompare(b.event.id));
+      seed[0].recovery = { key: "protected", value: "1" };
+      await storage.save(seed);
+    }
+    const signing = Promise.withResolvers();
+    const owner = createOutbox(
+      viewer,
+      {
         sign() {
           signing.resolve();
           return new Promise(() => {});
         },
-      };
-      const first = createOutbox(viewer, writer, storage);
-      const next = browserOutboxStorage(scope);
-      try {
-        await first.outbox.ready();
-        const id = first.outbox.send({
-          kind: 9,
-          content: "still here",
-          tags: [["h", "another"]],
-        });
-        await signing.promise;
-        first.dispose();
-        const db = await new Promise((resolve) => {
-          const request = indexedDB.open("buzz-outbox-v2", 2);
-          request.onsuccess = () => resolve(request.result);
-        });
-        const stable = await new Promise((resolve) => {
+      },
+      storage,
+    );
+    await owner.outbox.ready();
+    window.sendOffline = async (content) => {
+      const id = owner.outbox.send({
+        kind: 9,
+        content,
+        tags: [["h", "another"]],
+      });
+      await signing.promise;
+      owner.dispose();
+      return id;
+    };
+  };
+  await page.evaluate(prepare, { scope, viewer, seed: rows });
+  await peer.evaluate(prepare, { scope, viewer });
+  const ids = await Promise.all([
+    page.evaluate(() => window.sendOffline("one")),
+    peer.evaluate(() => window.sendOffline("two")),
+  ]);
+  const result = await page.evaluate(
+    async ({ scope, viewer, ids }) => {
+      const { browserOutboxStorage, purgeOutboxStorage } = await import(
+        "/src/features/relay/outbox-storage.ts"
+      );
+      const { createOutbox } = await import("/src/features/relay/outbox.ts");
+      const db = await new Promise((resolve) => {
+        const request = indexedDB.open("buzz-outbox-v2", 2);
+        request.onsuccess = () => resolve(request.result);
+      });
+      const read = (key) =>
+        new Promise((resolve) => {
           const request = db
             .transaction("events")
             .objectStore("events")
             .index("scope")
-            .getAll(scope);
+            .getAll(key);
           request.onsuccess = () => resolve(request.result);
         });
-        db.close();
-        const restored = createOutbox(viewer, writer, next);
-        try {
-          await restored.outbox.ready();
-          const count = restored.outbox.snapshot().length;
-          await restored.outbox.dismiss(rows[0].event.id);
-          return [
-            stable.length,
-            stable.some((row) => row.id === id),
-            count,
-            (await next.load({ readOnly: true })).length,
-          ];
-        } finally {
-          restored.dispose();
-        }
+      const storage = browserOutboxStorage(scope);
+      const restored = createOutbox(viewer, {}, storage);
+      try {
+        await restored.outbox.ready();
+        const total = restored.outbox.snapshot().length;
+        const primary = await read(scope);
+        const extra = await read([scope]);
+        await restored.outbox.dismiss(extra[0].id);
+        const remaining = (await read([scope])).length;
+        // The stable build only knows the string scope and migration marker.
+        await new Promise((resolve) => {
+          const tx = db.transaction(["events", "partitions"], "readwrite");
+          for (const row of primary)
+            tx.objectStore("events").delete([scope, row.id]);
+          tx.objectStore("partitions").delete(scope);
+          tx.oncomplete = resolve;
+        });
+        const afterPurge = await storage.load();
+        return {
+          total,
+          primary: primary.length,
+          typed: ids.every((id) => primary.some((row) => row.id === id)),
+          receipt: primary.some((row) => row.operation.recovery),
+          remaining,
+          afterPurge: afterPurge.length,
+          orphans: (await read([scope])).length,
+        };
       } finally {
-        first.dispose();
+        db.close();
+        restored.dispose();
         await purgeOutboxStorage(scope);
       }
     },
-    { viewer, rows },
+    { scope, viewer, ids },
   );
-  expect(result).toEqual([256, true, 257, 256]);
+  expect(result).toEqual({
+    total: 258,
+    primary: 256,
+    typed: true,
+    receipt: true,
+    remaining: 1,
+    afterPurge: 0,
+    orphans: 0,
+  });
 });

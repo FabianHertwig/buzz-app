@@ -33,10 +33,19 @@ function additionLabel(tags: readonly (readonly string[])[]) {
     : `Add member ${formatPublicKey(people[0]?.[1] ?? "") ?? ""}`;
 }
 
+function requiresSharingReview(item: OutgoingEvent) {
+  return (
+    item.event.kind === 9000 &&
+    !item.recovery?.key.startsWith("member-add:") &&
+    item.event.tags.some(([tag]) => tag === "role")
+  );
+}
+
 function retryable(item: OutgoingEvent) {
   return (
     item.event.kind !== PRODUCT_FEEDBACK_KIND &&
     !isWorkflowOperation(item.event) &&
+    !requiresSharingReview(item) &&
     !item.guarded &&
     !item.held &&
     !refusedPinCommand(item) &&
@@ -58,11 +67,9 @@ async function retry(
   item: OutgoingEvent,
   { outbox, memberAdditions }: OutboxActions,
 ) {
-  if (
-    item.event.kind === 9000 &&
-    (item.recovery?.key.startsWith("member-add:") ||
-      !item.event.tags.some(([tag]) => tag === "role"))
-  ) {
+  if (item.event.kind === 9000) {
+    if (requiresSharingReview(item))
+      throw new Error("Check access in Members or Doc sharing.");
     const channelId = item.event.tags.find(([tag]) => tag === "h")?.[1];
     const pubkeys = item.event.tags.flatMap(([tag, value]) =>
       tag === "p" && value ? [value] : [],
@@ -141,9 +148,13 @@ export function Unsent({
     outbox.snapshot,
     outbox.snapshot,
   );
-  const count = operations.length;
-  if (!open && !link && operations.every((item) => item.delivery === "sending"))
-    return null;
+  const count = operations.filter(
+    (item) =>
+      item.delivery === "failed" ||
+      item.delivery === "unknown" ||
+      (item.delivery === "accepted" && item.unconfirmed),
+  ).length;
+  if (!open && !link && !count) return null;
   return (
     <>
       <Button
@@ -192,7 +203,9 @@ export function OutboxItems({
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<readonly OutgoingEvent[]>();
-  const retryItems = operations.filter(retryable);
+  const retryItems = operations.filter(
+    (item) => item.event.kind === 9 && !item.recovery && retryable(item),
+  );
   const discardItems = operations.filter(removable);
   async function run(
     items: readonly OutgoingEvent[],
@@ -227,7 +240,7 @@ export function OutboxItems({
             disabled={busy || !retryItems.length}
             onClick={() => void run(retryItems, "retry")}
           >
-            Retry all
+            Retry all messages
           </Button>
           <Button
             disabled={busy || !discardItems.length}
@@ -273,7 +286,13 @@ export function OutboxItems({
                   Retry
                 </Button>
               )}{" "}
-              {item.guarded &&
+              {requiresSharingReview(item) && (
+                <span>
+                  Check access in Members or Doc sharing before trying again.
+                </span>
+              )}
+              {!requiresSharingReview(item) &&
+                item.guarded &&
                 (item.delivery === "failed" || item.delivery === "unknown") && (
                   <span>
                     Retry from the channel or agent profile after checking

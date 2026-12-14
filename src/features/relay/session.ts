@@ -1257,6 +1257,7 @@ export function createRelaySession(
           .find((item) => item.event.id === event.id);
         if (!operation || operation.delivery === "seen" || attempt >= 4) {
           pendingConfirmation.delete(event.id);
+          if (attempt >= 4) writes?.confirmationExhausted(event.id);
           return;
         }
         const timer = setTimeout(() => {
