@@ -1196,11 +1196,17 @@ fn open_nofollow(path: &Path, create: bool, write: bool) -> std::io::Result<File
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+        // Non-blocking, so a FIFO put at the path fails below, not hangs.
+        options
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .mode(0o600);
     }
     #[cfg(windows)]
-    if fs::symlink_metadata(path).is_ok_and(|meta| !meta.is_file()) {
-        return Err(std::io::Error::other("not a regular file"));
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Opens a link itself, never its target, so the check below sees it.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let file = options.open(path)?;
     if !file.metadata()?.is_file() {

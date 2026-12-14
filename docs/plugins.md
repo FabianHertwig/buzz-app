@@ -123,6 +123,12 @@ would exceed it is refused until you clear another credential.
   Open the newest Buzz you've used: an older build can't read a newer build's
   record. If it still won't start, the record is damaged or its folders can't
   be trusted. Leave it in place and ask for help in the Buzz community.
+- Buzz trusts a sign-out record only if it is a regular file, not a link,
+  that your OS account owns and no other account can write. It doesn't check
+  the folders above it, and on Windows it relies on the access your profile
+  folder inherits. Another account that can write to the app's data folder
+  can therefore block or cancel a sign-out's cleanup; it can't read a saved
+  credential that way.
 - Removing saved credentials is a sign-out's only optional step. If the
   credential store refuses, Buzz removes your key and local data as usual and
   warns you. It records what it couldn't delete beside the app's data, keeps
