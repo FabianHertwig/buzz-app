@@ -405,7 +405,13 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
       chatPresentation={shared.chatPresentation}
       // A new chat's pill says which agents answer; people are tagged inline.
       agentRoute={chat}
-      {...(replies.ask ? { repliesNotice: <RepliesNote {...replies} /> } : {})}
+      {...(replies.ask
+        ? {
+            repliesNotice: (focusComposer: () => void) => (
+              <RepliesNote {...replies} onChosen={focusComposer} />
+            ),
+          }
+        : {})}
       requireMention={shared.soloConversation}
       {...props}
     />

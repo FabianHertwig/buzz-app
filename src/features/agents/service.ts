@@ -8712,7 +8712,6 @@ export class AgentsService extends Service implements Agents {
       });
     for (const listener of this.listeners) listener();
   }
-  /** The event's channel as the agent's community knows it, if at all. */
   /** The channel as its community knows it now, for the turn's place. One
    * reconnecting, or still listing its channels, knows none: the harness
    * then waits and decides by the same rule. */
@@ -8730,6 +8729,7 @@ export class AgentsService extends Service implements Agents {
       channels.list().channels.find(({ id }) => id === channel)
     );
   }
+  /** The event's channel as the agent's community knows it, if at all. */
   private channelOf(agent: Agent, event: Pick<RelayEvent, "tags">) {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     const channels = this.bindingOf(agent)?.session.channels;

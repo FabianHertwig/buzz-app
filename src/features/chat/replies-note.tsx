@@ -45,9 +45,11 @@ export function useRepliesNote(
       setError(undefined);
       try {
         await chooseReplies(session, channelId, choice);
+        return true;
       } catch (reason) {
         if (mounted.current)
           setError(reason instanceof Error ? reason.message : String(reason));
+        return false;
       } finally {
         if (mounted.current) setBusy(false);
       }
@@ -63,13 +65,21 @@ export function useRepliesNote(
   };
 }
 
-/** Placeholder for Vogue's strip: asks once whether agents should switch to
- * threads now that others are in the chat. Doesn't hold back a send. */
+/** Asks once whether agents should switch to threads now that others are in
+ * the chat, in the composer's notice strip. Doesn't hold back a send. */
 export function RepliesNote({
   busy,
   error,
   choose,
-}: Pick<ReturnType<typeof useRepliesNote>, "busy" | "error" | "choose">) {
+  onChosen,
+}: Pick<ReturnType<typeof useRepliesNote>, "busy" | "error" | "choose"> & {
+  /** After a saved answer the note goes away; focus goes back to writing. */
+  onChosen?: () => void;
+}) {
+  const answer = (choice: "thread" | "keep") =>
+    void choose(choice).then((saved) => {
+      if (saved) onChosen?.();
+    });
   return (
     <div
       role="status"
@@ -87,7 +97,7 @@ export function RepliesNote({
             variant="quiet"
             size="sm"
             disabled={busy}
-            onClick={() => void choose("keep")}
+            onClick={() => answer("keep")}
           >
             Keep here
           </Button>
@@ -95,7 +105,7 @@ export function RepliesNote({
             variant="subtle"
             size="sm"
             disabled={busy}
-            onClick={() => void choose("thread")}
+            onClick={() => answer("thread")}
           >
             Use threads
           </Button>
