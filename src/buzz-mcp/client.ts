@@ -1,4 +1,5 @@
 import type { ArtifactSummaryReader } from "../features/relay/artifact-summaries";
+import type { VerifiedProfileAuthority } from "../features/relay/verified-profile";
 import type { ProtectionAction } from "../features/agent-protection/service";
 // What the Buzz tools need from whoever holds the agent's key: the app's native
 // custody in Buzz Desktop, or a key in the environment of a standalone server.
@@ -161,12 +162,23 @@ export interface BuzzClient {
   isTaskThread?(channel: string, root: string): boolean;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first
    * needs it for verified names, so no other tool waits for it. `undefined`
    * when the relay has no key; rejects when the key cannot be learned. */
   readonly relayAuthorLookup?: () => Promise<string | undefined>;
+  /** The community's verified-profile authority (NIP-FI), apart from
+   * `relayAuthor`: undefined while it advertises none, so no verified names
+   * are read. Absent when the host can't tell; verified names are then read
+   * as signed by the relay's key. */
+  readonly verifiedProfileAuthority?: () =>
+    | VerifiedProfileAuthority
+    | undefined
+    | Promise<VerifiedProfileAuthority | undefined>;
   /** The relay's NIP-11 self key as the app host knows it: `null` when the
    * relay advertises none; absent when the host can't tell. */
   readonly signingAuthority?: string | null;

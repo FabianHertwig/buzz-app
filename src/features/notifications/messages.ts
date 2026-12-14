@@ -214,7 +214,18 @@ export function bindMessageNotifications(
               scope: { viewer, communityOrigin: origin },
               channelId: message.channelId,
               messageId: message.messageId,
-              ...(attention.rootId ? { threadRootId: attention.rootId } : {}),
+              // A reply opens its thread, which a page may claim as it may a
+              // link to it; one whose root is still unknown is placed when it
+              // opens. A top-level message opens in the timeline, even before
+              // the conversation's rows are fresh.
+              ...(attention.rootId
+                ? {
+                    threadRootId: attention.rootId,
+                    messageLink: "thread" as const,
+                  }
+                : attention.reply
+                  ? {}
+                  : { context: "channel" as const }),
             },
           },
           valid,

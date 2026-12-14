@@ -267,7 +267,7 @@ export function SidebarCardResize({
     const rows = list.current;
     (
       handle.current ??
-      [...(rows?.querySelectorAll<HTMLElement>("[data-card-row]") ?? [])]
+      (rows ? cardRows(rows) : [])
         .filter((row) => !row.inert && row.getClientRects().length)
         .at(-1)
         ?.querySelector<HTMLElement>("button") ??
@@ -278,18 +278,26 @@ export function SidebarCardResize({
   }, [action]);
   const apply = useCallback(
     (rows: HTMLElement, size: number | undefined, glide = false) => {
+      // A hidden window (on another Space, or minimized) draws nothing and
+      // holds its transitions until it shows again, so a change made while
+      // it was away would glide in front of the person as it comes back.
+      // It lands at once instead.
+      const unseen = document.visibilityState === "hidden";
+      if (unseen) rows.style.transition = "none";
       // A glide that leaves the open conversation past the edge pins it once
       // the edge lands, then settles again.
-      const next = clip(rows, size, glide, () => {
+      const next = clip(rows, size, glide && !unseen, () => {
         if (rows.isConnected && !stop.current) apply(rows, saved.current);
       });
+      if (unseen) {
+        void rows.offsetHeight;
+        rows.style.removeProperty("transition");
+      }
       // What the default would hide, after tiles round up to fill a line.
       const ends = stops(rows);
       setTrims(ends.length - shownAt(ends, DEFAULT_SIZE));
       // Unclipped, as before the card is laid out, every row shows.
-      committed.current = rows.style.maxHeight
-        ? next
-        : rows.querySelectorAll("[data-card-row]").length;
+      committed.current = rows.style.maxHeight ? next : cardRows(rows).length;
       setShown(next);
       const past = waitingPastEdge(rows);
       setWaiting((previous) =>
@@ -360,9 +368,9 @@ export function SidebarCardResize({
     };
     const update = () => {
       if (isAway.current) return;
-      const current = rows.querySelectorAll("[data-card-row]");
-      track(current);
-      setCount(current.length);
+      // A hidden row is still watched, so showing it again re-measures.
+      track(rows.querySelectorAll("[data-card-row]"));
+      setCount(cardRows(rows).length);
       if (!stop.current) apply(rows, saved.current);
     };
     // Observers settle at most once a frame: resizing the sidebar reports a
@@ -370,6 +378,10 @@ export function SidebarCardResize({
     let frame: number | undefined;
     let pending = false;
     const schedule = () => {
+      // A hidden window draws no frames until it shows again, so what changed
+      // while it was away (unread read elsewhere, rows sorting) would only
+      // land, and glide, as it comes back. Settle now instead.
+      if (document.visibilityState === "hidden") return settleNow();
       if (pending) return;
       pending = true;
       frame = requestAnimationFrame(() => {
@@ -377,6 +389,17 @@ export function SidebarCardResize({
         update();
       });
     };
+    const settleNow = () => {
+      if (pending && frame !== undefined) cancelAnimationFrame(frame);
+      pending = false;
+      update();
+    };
+    // A frame still waiting as the window hides would only draw once it
+    // shows again.
+    const hiding = () => {
+      if (pending && document.visibilityState === "hidden") settleNow();
+    };
+    document.addEventListener("visibilitychange", hiding);
     // A row, or a row's needs-you marker, arriving or leaving.
     const matters = (node: Node) =>
       node instanceof Element &&
@@ -409,6 +432,7 @@ export function SidebarCardResize({
     update();
     return () => {
       if (pending && frame !== undefined) cancelAnimationFrame(frame);
+      document.removeEventListener("visibilitychange", hiding);
       added.disconnect();
       sized?.disconnect();
     };
@@ -445,11 +469,7 @@ export function SidebarCardResize({
                   if (!rows) return;
                   // Open just far enough to show the lowest one.
                   const next = waiting.lowest + 1;
-                  onResize(
-                    next >= rows.querySelectorAll("[data-card-row]").length
-                      ? ALL
-                      : next,
-                  );
+                  onResize(next >= cardRows(rows).length ? ALL : next);
                   // From the keyboard, keep focus on the card as the row goes.
                   if (event.detail === 0) handle.current?.focus();
                 }}
@@ -720,7 +740,7 @@ function clip(
   landed?: () => void,
 ): number {
   unpin(list);
-  const rows = [...list.querySelectorAll<HTMLElement>("[data-card-row]")];
+  const rows = cardRows(list);
   const total = rows.length;
   const wanted = Math.min(size ?? DEFAULT_SIZE, total);
   let shown: number;
@@ -816,12 +836,14 @@ function clip(
   let room = 0;
   if (outside) {
     const top = listTop ?? list.getBoundingClientRect().top - list.scrollTop;
-    const outsideRect = outside.getBoundingClientRect();
+    // Where it lands, not where a slide has it now (a reorder's slide holds
+    // still while the window is hidden, and the card settles then).
+    const outsideTop =
+      outside.getBoundingClientRect().top - top - slideOffset(outside);
     let openEnd: number;
     if (ends) {
       openEnd = ends[open] ?? 0;
     } else {
-      const outsideTop = outsideRect.top - top - slideOffset(outside);
       let nextLine = list.scrollHeight;
       for (let i = open + 1; i < rows.length; i++) {
         const afterRow = rows[i];
@@ -835,7 +857,7 @@ function clip(
       }
       openEnd = Math.round(nextLine);
     }
-    room = openEnd - (outsideRect.top - top);
+    room = openEnd - outsideTop;
   }
   if (pinned) {
     // Writes only what changed: style and attribute writes wake the unread cue.
@@ -964,6 +986,16 @@ function setMaxHeight(list: HTMLElement, value: string) {
 }
 
 const watched = "[data-card-row], [data-channel-needs-you]";
+/**
+ * The rows a card counts and measures. In icons, a row a contribution hides
+ * keeps its wrapper empty and takes no cell (ChannelSidebarRows.module.css),
+ * so it has no geometry and takes no slot. A list keeps every row.
+ */
+const COUNTED =
+  '[data-card-row]:not([data-card-display="icons"] [data-card-row]:empty)';
+function cardRows(list: HTMLElement) {
+  return [...list.querySelectorAll<HTMLElement>(COUNTED)];
+}
 /** A conversation the sidebar holds in view past the card's edge. */
 const HELD = "[data-card-held]";
 
@@ -977,22 +1009,20 @@ const none: Waiting = { count: 0, lowest: -1 };
 function waitingPastEdge(list: HTMLElement): Waiting {
   const seen = new Set<string>();
   let lowest = -1;
-  list
-    .querySelectorAll<HTMLElement>("[data-card-row]")
-    .forEach((row, index) => {
-      // A conversation on its way out no longer waits on you.
-      if (
-        !row.hasAttribute("data-card-clipped") ||
-        row.hasAttribute("data-card-leaving")
-      )
-        return;
-      const button = row.querySelector<HTMLElement>(
-        "button[data-channel-id], button[data-solo-channel-id]",
-      );
-      if (!button || !needsYou(button)) return;
-      seen.add(button.dataset.channelId ?? button.dataset.soloChannelId ?? "");
-      lowest = index;
-    });
+  cardRows(list).forEach((row, index) => {
+    // A conversation on its way out no longer waits on you.
+    if (
+      !row.hasAttribute("data-card-clipped") ||
+      row.hasAttribute("data-card-leaving")
+    )
+      return;
+    const button = row.querySelector<HTMLElement>(
+      "button[data-channel-id], button[data-solo-channel-id]",
+    );
+    if (!button || !needsYou(button)) return;
+    seen.add(button.dataset.channelId ?? button.dataset.soloChannelId ?? "");
+    lowest = index;
+  });
   return seen.size ? { count: seen.size, lowest } : none;
 }
 
@@ -1004,7 +1034,7 @@ function stops(list: HTMLElement) {
   const top = list.getBoundingClientRect().top - list.scrollTop;
   // A row sliding to a new place counts where it lands, not where the slide
   // has it now, so a live reorder never changes how many rows show.
-  const tops = [...list.querySelectorAll<HTMLElement>("[data-card-row]")].map(
+  const tops = cardRows(list).map(
     (row) => row.getBoundingClientRect().top - top - slideOffset(row),
   );
   const scrollHeight = list.scrollHeight;

@@ -71,6 +71,8 @@ import { createHostAdmission } from "./host-admission";
 import { communityDestination, relayOrigin } from "../communities/destination";
 import {
   admittedApiRequest,
+  type ApiWork,
+  type FailureReason,
   ApiPaused,
   ApiNotSent,
   readApiFailure,
@@ -94,6 +96,7 @@ import { httpReadError, ReadError } from "./errors";
 import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import type { EventTemplate, VerifiedEvent } from "nostr-tools";
 import { directMessageRefusal } from "./direct-message-policy";
+import type { ActivityApiHost } from "./activity-api";
 import {
   createEventVerifier,
   eventDto,
@@ -193,6 +196,8 @@ export interface ReadTransport {
   readonly writeSidebarSort?: SidebarSortMutator;
   readonly writeSidebarFilter?: SidebarFilterMutator;
   readonly readState?: ReadStateHost;
+  /** The relay serves `/buzz/v1` read state (NIP-11 `buzz_v1` version 2). */
+  readonly activityApi?: ActivityApiHost;
   /** Purpose-bound NIP-ER codec; never a general NIP-44 or signing primitive. */
   readonly reminders?: ReminderHost;
   /** NIP-SL send-later capability, present only when NIP-11 advertises a
@@ -306,19 +311,33 @@ export interface ReadTransport {
     priority: "foreground" | "background",
   ): Promise<RelayEvent[]>;
   /** Display URL for a media URL, or undefined when this transport cannot
-   * fetch it. A channel scopes the native cache, and null bypasses it. */
+   * fetch it. A size asks a relay image for a variant. A channel scopes the
+   * native cache, and null bypasses it. */
   media(
     url: string,
-    size?: "small",
+    size?: MediaSize,
     channel?: string | null,
   ): string | undefined;
 }
+/** The relay's smaller copies of an image, named for how a client draws it:
+ * `small` is the 320px thumbnail (always a still), `emoji` 128px, `medium`
+ * 1280px and `large` 2560px. A variant may carry the original's bytes, and the
+ * host media proxies load the original where a relay has no such variant. */
+export type MediaSize = "small" | "emoji" | "medium" | "large";
+const VARIANTS: Readonly<Record<MediaSize, string>> = {
+  small: "thumb.webp",
+  emoji: "emoji.webp",
+  medium: "medium.webp",
+  large: "large.webp",
+};
 /** Third-party https images load directly; relay-hosted media needs a signed read. */
 export function mediaUrl(
   url: string,
-  relayProxy: ((url: string, channel?: string | null) => string) | undefined,
+  relayProxy:
+    | ((url: string, channel?: string | null, original?: string) => string)
+    | undefined,
   relayOrigin: string | undefined,
-  size?: "small",
+  size?: MediaSize,
   channel?: string | null,
 ): string | undefined {
   if (url.startsWith("data:")) return avatarSource(url);
@@ -326,14 +345,16 @@ export function mediaUrl(
     // Desktop appends `#buzz-anim=<url>` to animated avatars. A fragment never
     // reaches the relay, and both media proxies reject it, so load the still.
     const still = url.split("#", 1)[0] ?? url;
-    const media =
-      size === "small"
-        ? still.replace(
-            /\/([0-9a-f]{64})(?:\.[a-z0-9]{1,8})?$/,
-            "/$1.thumb.webp",
-          )
-        : still;
-    return relayProxy?.(media, channel);
+    const media = size
+      ? still.replace(
+          /\/([0-9a-f]{64})(?:\.[a-z0-9]{1,8})?$/,
+          `/$1.${VARIANTS[size]}`,
+        )
+      : still;
+    // Older builds loaded these sizes from the original URL and saved them
+    // under it; thumbnails were always the thumbnail.
+    const original = size && size !== "small" ? still : undefined;
+    return relayProxy?.(media, channel, original);
   }
   return /^https:\/\//.test(url) ? url : undefined;
 }
@@ -345,8 +366,9 @@ export interface Signer {
   /** Native hosts sign and send `PUT /upload` for these exact bytes. */
   upload?(file: File, signal: AbortSignal): Promise<Response>;
   /** Native hosts serve relay `/media/` URLs through an authenticated proxy,
-   * and save images by channel when given one. Null bypasses the cache. */
-  media?(url: string, channel?: string | null): string;
+   * and save images by channel when given one. Null bypasses the cache. A
+   * variant read names its `original`, which older builds saved. */
+  media?(url: string, channel?: string | null, original?: string): string;
   /** Hosts check incoming BIP-340 signatures off the main thread. */
   verifySignatures: SignatureVerifier;
 }
@@ -701,6 +723,7 @@ export async function connectBrokerTransport(
     agentActivity?: boolean;
     readState?: boolean;
     readStateCommunity?: string;
+    activityApi?: boolean;
     liveLag?: unknown;
     scheduledSends?: unknown;
   };
@@ -1113,18 +1136,16 @@ export async function connectBrokerTransport(
     ...(session.artifactSync === true ? { artifactSync: true as const } : {}),
     ...(session.artifactSummaries === true
       ? {
-          artifactSummaries: createArtifactSummaryReader(
-            (filter, signal, priority) =>
-              fetch(`${endpoint}/query`, {
-                method: "POST",
-                credentials: "same-origin",
-                headers: {
-                  "Content-Type": "application/json",
-                  "X-Buzz-Read-Priority": priority,
-                },
-                body: JSON.stringify([filter]),
-                signal,
-              }),
+          artifactSummaries: createArtifactSummaryReader((filter, signal) =>
+            fetch(`${endpoint}/query`, {
+              method: "POST",
+              credentials: "same-origin",
+              headers: {
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify([filter]),
+              signal,
+            }),
           ),
         }
       : {}),
@@ -1163,6 +1184,20 @@ export async function connectBrokerTransport(
                 throw new Error(`Recipe decode failed (${response.status})`);
               return response.json();
             },
+          },
+        }
+      : {}),
+    ...(session.activityApi === true
+      ? {
+          activityApi: {
+            request: async (path: string, body: unknown, signal: AbortSignal) =>
+              fetch(brokerActivityPath(endpoint, path), {
+                method: body === undefined ? "GET" : "POST",
+                credentials: "same-origin",
+                headers: { "Content-Type": "application/json" },
+                ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+                signal,
+              }),
           },
         }
       : {}),
@@ -1276,7 +1311,6 @@ export async function connectBrokerTransport(
                 credentials: "same-origin",
                 headers: {
                   "Content-Type": "application/json",
-                  "X-Buzz-Read-Priority": priority,
                 },
                 body: JSON.stringify(
                   readSnapshotFilter(session.viewer as string),
@@ -1601,7 +1635,6 @@ export async function connectBrokerTransport(
                 credentials: "same-origin",
                 headers: {
                   "Content-Type": "application/json",
-                  "X-Buzz-Read-Priority": "background",
                 },
                 body: JSON.stringify(
                   channelIds.map((channelId) => ({
@@ -1629,7 +1662,6 @@ export async function connectBrokerTransport(
           credentials: "same-origin",
           headers: {
             "Content-Type": "application/json",
-            "X-Buzz-Read-Priority": priority,
           },
           body: JSON.stringify({ query, limit, page }),
           signal,
@@ -1656,7 +1688,6 @@ export async function connectBrokerTransport(
           credentials: "same-origin",
           headers: {
             "Content-Type": "application/json",
-            "X-Buzz-Read-Priority": priority,
           },
           body: JSON.stringify(filters),
           signal: signal ?? null,
@@ -1675,34 +1706,30 @@ export async function connectBrokerTransport(
 }
 
 const signedAdmissions = createHostAdmission();
-/** A native purpose-bound read shares signed HTTP capacity and server cooldowns. */
-export function admittedSignedWorkflowRead(
-  origin: string,
-  viewer: string,
-  request: () => Promise<Response>,
-  signal: AbortSignal,
-): Promise<Response> {
-  const lane = signedAdmissions(relayOrigin(origin), viewer).api;
-  return lane.prepare(() =>
-    admitSignedRequest(origin, viewer, request, signal),
-  );
-}
 
-export const admitSignedRequest = (
+/** The broker's single-segment routes for `/buzz/v1`: the list read keeps
+ * its query; the write has none. */
+function brokerActivityPath(endpoint: string, path: string) {
+  if (path === "/me/read-state") return `${endpoint}/read-state-intents`;
+  const query = path.startsWith("/me/activity?") ? path.slice(12) : undefined;
+  if (query === undefined) throw new Error("Invalid relay read state path");
+  return `${endpoint}/activity${query}`;
+}
+/** A native signed request shares the principal's signing bound and cooldowns. */
+export function admitSignedRequest(
   origin: string,
   viewer: string,
   request: () => Promise<Response>,
   signal?: AbortSignal,
-  priority: "foreground" | "background" = "foreground",
-  reason?: Parameters<typeof admittedApiRequest>[4],
-) =>
-  admittedApiRequest(
-    signedAdmissions(relayOrigin(origin), viewer).api,
-    request,
-    signal,
-    priority,
-    reason,
+  reason?: FailureReason,
+  kind: ApiWork = "request",
+) {
+  const lane = signedAdmissions(relayOrigin(origin), viewer).api;
+  return lane.prepare(
+    () => admittedApiRequest(lane, request, signal, reason),
+    kind,
   );
+}
 /** NIP-98 signed reads and writes through a host that owns the signer and authenticates each HTTP request. Reads and writes use the same identity and relay scope. */
 export async function connectSignedTransport(
   signer: Signer,
@@ -1741,7 +1768,7 @@ export async function connectSignedTransport(
           profiling,
           "presence",
           lane,
-          "background",
+          "request",
           true,
         );
         if (!response.ok) {
@@ -1822,7 +1849,7 @@ export async function connectSignedTransport(
             profiling,
             event.id,
             principal().api,
-            event.kind === ARTIFACT_KIND ? "artifact" : "foreground",
+            event.kind === ARTIFACT_KIND ? "artifact" : "request",
             false,
             refusalText,
             (event.kind === 9000 || event.kind === 9007) &&
@@ -1846,7 +1873,7 @@ export async function connectSignedTransport(
           profiling,
           "profile-search",
           principal().api,
-          priority,
+          "read",
         );
         if (!result.ok) throw await readResponseError(result);
         return parseEvents(
@@ -1865,7 +1892,7 @@ export async function connectSignedTransport(
           profiling,
           requestId,
           principal().api,
-          priority,
+          "read",
         );
         if (!result.ok) throw await relayReadError(result);
         recordServerTiming(result, profiling, requestId);
@@ -1888,7 +1915,7 @@ async function signedPost(
   profiling: RelayProfiler,
   id: string,
   admission: Parameters<typeof admittedApiRequest>[0],
-  priority: Parameters<typeof admittedApiRequest>[3] = "foreground",
+  kind: ApiWork = "request",
   optionalPresence = false,
   reason?: (body: unknown, status: number) => string | undefined,
   migrationWrite = false,
@@ -1896,14 +1923,7 @@ async function signedPost(
   const dispatch = (request: () => Promise<Response>) =>
     optionalPresence
       ? admission.prepare(request)
-      : admittedApiRequest(
-          admission,
-          request,
-          signal,
-          priority,
-          reason,
-          migrationWrite,
-        );
+      : admittedApiRequest(admission, request, signal, reason, migrationWrite);
   signal?.throwIfAborted();
   return admission.prepare(async () => {
     const body = JSON.stringify(value);
@@ -1913,7 +1933,7 @@ async function signedPost(
         signer.request(url, body, signal),
       );
     });
-  }, priority);
+  }, kind);
 }
 export async function acceptReadStatePublish(response: Response, id: string) {
   if (!response.ok) {

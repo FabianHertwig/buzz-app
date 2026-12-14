@@ -1,7 +1,10 @@
 import {
+  type FocusEvent,
+  type KeyboardEvent,
   type MouseEvent,
   type PointerEvent,
   type SyntheticEvent,
+  type WheelEvent,
   useRef,
 } from "react";
 
@@ -84,9 +87,41 @@ function settle(row: HTMLElement, speed: number) {
   glides.set(row, requestAnimationFrame(step));
 }
 
+/** Snapping starts with the first input that could scroll the row. */
+function startSnapping(row: HTMLElement) {
+  row.dataset.moved = "";
+}
+
+/** Focus from the keyboard, which may scroll the row to the tile. A mouse
+ * press focuses the tile under it, which must stay put. */
+function keyboardFocus(event: FocusEvent<HTMLElement>) {
+  return (
+    event.target !== event.currentTarget &&
+    event.target.matches(":focus-visible")
+  );
+}
+
+/** Settles the row on a snap position once it stops scrolling. A passive
+ * wheel can scroll the row before its snapping applies, and Chromium doesn't
+ * snap a row whose scroll has already ended. */
+function settleWhenStill(row: HTMLElement) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const wait = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      row.removeEventListener("scroll", wait);
+      if (row.dataset.dragging === undefined && !glides.has(row))
+        settle(row, 0);
+    }, 150);
+  };
+  row.addEventListener("scroll", wait, { passive: true });
+  wait();
+}
+
 /** Handlers for a `ScrollRow` so a mouse can drag it sideways, as touch
- * and trackpads scroll it natively. A press that barely moves stays a click;
- * one that drags never opens or selects the tile under it. */
+ * and trackpads scroll it natively, and keyboard focus brings each tile into
+ * view. A press that barely moves stays a click; one that drags never opens
+ * or selects the tile under it. */
 export function useDragScroll() {
   const press = useRef<Press | undefined>(undefined);
   const dragged = useRef(false);
@@ -118,6 +153,8 @@ export function useDragScroll() {
     onPointerDown(event: PointerEvent<HTMLElement>) {
       dragged.current = false;
       const row = event.currentTarget;
+      // Touch scrolls the row natively; a mouse moves it only once it drags.
+      if (event.pointerType !== "mouse") startSnapping(row);
       if (event.pointerType !== "mouse" || event.button !== 0) return;
       if (row.scrollWidth <= row.clientWidth) return;
       if (
@@ -145,12 +182,38 @@ export function useDragScroll() {
         row.setPointerCapture(event.pointerId);
         // Snapping would pull the row back to a tile on every step.
         row.dataset.dragging = "";
+        startSnapping(row);
         stopGlide(row);
         row.ownerDocument.getSelection()?.removeAllRanges();
       }
       row.scrollLeft = current.left - moved;
       current.samples.push({ at: event.timeStamp, x: event.clientX });
       if (current.samples.length > 8) current.samples.shift();
+    },
+    // A vertical wheel over the row scrolls the page, not the row.
+    onWheel(event: WheelEvent<HTMLElement>) {
+      const row = event.currentTarget;
+      if (!event.deltaX && !event.shiftKey) return;
+      if (row.dataset.moved !== undefined) return;
+      startSnapping(row);
+      settleWhenStill(row);
+    },
+    onKeyDown(event: KeyboardEvent<HTMLElement>) {
+      startSnapping(event.currentTarget);
+    },
+    onFocus(event: FocusEvent<HTMLElement>) {
+      if (!keyboardFocus(event)) return;
+      const row = event.currentTarget;
+      startSnapping(row);
+      // Browsers leave a focused tile that is partly in view cut off at the
+      // edge. Aligned to its start, it rests where the row snaps.
+      const tile = [...row.children].find((child) =>
+        child.contains(event.target),
+      );
+      const box = tile?.getBoundingClientRect();
+      const bounds = row.getBoundingClientRect();
+      if (box && (box.left < bounds.left || box.right > bounds.right))
+        tile?.scrollIntoView({ block: "nearest", inline: "start" });
     },
     onPointerUp: release,
     onPointerCancel: release,

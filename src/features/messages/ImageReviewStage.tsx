@@ -1,4 +1,5 @@
 import { useImageGalleryMotion } from "./use-image-gallery-motion";
+import { useGalleryReadAhead } from "./use-gallery-read-ahead";
 import { MIN_ZOOM, useImageViewport } from "./use-image-viewport";
 import { useMediaControls } from "./use-media-controls";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -131,6 +132,12 @@ export function ImageReviewStage({
     clearCopyNoticeTimer();
     setCopyNotice(undefined);
   }, [clearCopyNoticeTimer]);
+  const previousItem = attachments[selectedIndex - 1];
+  const nextItem = attachments[selectedIndex + 1];
+  useGalleryReadAhead(image, source, [
+    nextItem && media(nextItem.url),
+    previousItem && media(previousItem.url),
+  ]);
   const showCopyNotice = useCallback(
     (notice: "success" | "error") => {
       clearCopyNoticeTimer();

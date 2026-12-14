@@ -404,6 +404,7 @@ it("removes owned emoji without an uploader, preserves other sets and stays remo
   const remove = await screen.findByRole("button", { name: "Remove :mine:" });
   await user.click(remove);
   expect(await screen.findByText("Removed :mine:")).toBeVisible();
+  expect(screen.getByRole("group", { name: "My emojis" })).toHaveFocus();
   expect(screen.getByRole("heading", { name: "No emojis yet" })).toBeVisible();
   expect(screen.queryByRole("button", { name: "Remove :mine:" })).toBeNull();
   expect(store.stored).toContainEqual(other);
@@ -489,4 +490,95 @@ it("searches the read-only community collection, clears the query and handles no
   expect(search).toHaveFocus();
   expect(screen.getAllByRole("listitem")).toHaveLength(2);
   expect(store.stored).toHaveLength(2);
+});
+
+it("lists a large community a page at a time, preserves focus on the last page, and keeps the observer across keystrokes", async () => {
+  let observers = 0;
+  let onIntersect:
+    | ((entries: Array<{ isIntersecting: boolean }>) => void)
+    | undefined;
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      constructor(
+        callback: (entries: Array<{ isIntersecting: boolean }>) => void,
+      ) {
+        observers += 1;
+        onIntersect = callback;
+      }
+      observe() {}
+      disconnect() {}
+    },
+  );
+  try {
+    const user = userEvent.setup();
+    const store = relayStore();
+    const names = Array.from(
+      { length: 520 },
+      (_, i) => `${i % 2 ? "blob" : "cat"}_${String(i).padStart(3, "0")}`,
+    );
+    store.stored.push(emojiSet(keypair(), names));
+    store.connect(null);
+    await user.click(
+      await screen.findByRole("tab", { name: "Community emoji (520)" }),
+    );
+    expect(screen.getAllByRole("listitem")).toHaveLength(256);
+    expect(observers).toBe(1);
+    const search = screen.getByRole("searchbox", { name: "Search" });
+    await user.type(search, "cat");
+    expect(screen.getAllByRole("listitem")).toHaveLength(256);
+    expect(screen.getByRole("img", { name: ":cat_000:" })).toBeVisible();
+    // Typing in search keeps the same observer mounted instead of rebuilding it on every keystroke.
+    expect(observers).toBe(1);
+    const more = screen.getByRole("button", { name: "Show more emoji" });
+    await user.click(more);
+    expect(screen.getAllByRole("listitem")).toHaveLength(260);
+    expect(
+      screen.queryByRole("button", { name: "Show more emoji" }),
+    ).toBeNull();
+    // Loading the last page moves focus to the first newly revealed row instead of dropping to body.
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toHaveTextContent(":cat_512:");
+    await user.click(screen.getByRole("button", { name: "Clear search" }));
+    expect(screen.getAllByRole("listitem")).toHaveLength(256);
+    await user.click(screen.getByRole("button", { name: "Show more emoji" }));
+    expect(screen.getAllByRole("listitem")).toHaveLength(512);
+    // Tabbing to Show more can trigger the observer directly; keep focus on the first new row.
+    const lastMore = screen.getByRole("button", { name: "Show more emoji" });
+    lastMore.focus();
+    expect(lastMore).toHaveFocus();
+    act(() => {
+      onIntersect?.([{ isIntersecting: true }]);
+    });
+    expect(screen.getAllByRole("listitem")).toHaveLength(520);
+    expect(
+      screen.queryByRole("button", { name: "Show more emoji" }),
+    ).toBeNull();
+    expect(document.activeElement).toHaveTextContent(":cat_504:");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("keeps My emojis paging independent of Community search", async () => {
+  const user = userEvent.setup();
+  const store = relayStore();
+  const mine = Array.from(
+    { length: 270 },
+    (_, i) => `own_${String(i).padStart(3, "0")}`,
+  );
+  store.stored.push(emojiSet(viewer, mine), emojiSet(keypair(), ["cat_001"]));
+  store.connect(null);
+  const mineGroup = () => screen.getByRole("group", { name: "My emojis" });
+  expect(
+    (await screen.findByRole("group", { name: "My emojis" })).querySelectorAll(
+      "li",
+    ),
+  ).toHaveLength(256);
+  await user.click(screen.getByRole("button", { name: "Show more emoji" }));
+  expect(mineGroup().querySelectorAll("li")).toHaveLength(270);
+  await user.click(screen.getByRole("tab", { name: "Community emoji (1)" }));
+  await user.type(screen.getByRole("searchbox", { name: "Search" }), "cat");
+  await user.click(screen.getByRole("tab", { name: "My emojis (270)" }));
+  expect(mineGroup().querySelectorAll("li")).toHaveLength(270);
 });

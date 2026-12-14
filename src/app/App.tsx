@@ -516,6 +516,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
           services.communities.reload();
         },
         services.shortcutBindings,
+        services.commands,
       ),
     [services, launcher.panelRef],
   );
@@ -1015,6 +1016,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
               navigator={services.navigation}
               agents={services.agents}
               membership={services.adminAccess.membership}
+              commands={services.commands}
             />
           )}
           workspaceRef={setWorkspaceElement}
@@ -1239,6 +1241,7 @@ function ConnectedAppContent({ services }: { services: AppServices }) {
                       shortcutBindings={services.shortcutBindings}
                       notifications={services.notifications}
                       updates={services.updates}
+                      installSchedule={services.installSchedule}
                       navigation={request}
                       installRequests={services.pluginInstallRequests}
                       navigationPane

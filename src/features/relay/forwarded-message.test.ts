@@ -183,6 +183,30 @@ it("falls back to ordinary content for mismatched, unsupported or malformed meta
     expect(readForward(changed)).toBeUndefined();
 });
 
+it("drops verification a forwarded copy claims for its labels", () => {
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 100,
+    content: "@Kai Rivers",
+    mentionLabels: [{ id: "c".repeat(64), names: ["Kai Rivers"] }],
+    emoji: [],
+  };
+  const claimed = {
+    ...snapshot,
+    mentionLabels: [{ ...snapshot.mentionLabels[0], verified: ["kai"] }],
+  };
+  expect(
+    readForward({
+      ...eventDto(message(author, "copy", "", 100)),
+      tags: [["buzz:forward", "1", JSON.stringify(claimed)]],
+      content: forwardBody(snapshot, ""),
+    })?.snapshot.mentionLabels,
+  ).toEqual(snapshot.mentionLabels);
+});
+
 it("preserves extensionless Markdown-only media as destination attachment references", async () => {
   const file = "image?id=123";
   const source = eventDto(
@@ -355,17 +379,35 @@ it("keeps a forwarded verified handle ahead of a namesake through a second forwa
   ).toEqual(frozen.mentionLabels);
 });
 
-it("preflights inaccessible local emoji without publishing", () => {
-  const source = eventDto(
-    message(author, "private-source", ":wave:", 100, [
-      ["emoji", "wave", `https://relay.example/media/${"a".repeat(64)}.png`],
-    ]),
-  );
-  const { messages, row, outbox } = setup([source]);
-  expect(messages.forwardProblem("destination", row, "Author", "")).toMatch(
-    /attachment/,
-  );
-  expect(outbox.snapshot()).toEqual([]);
+it("forwards relay-hosted custom emoji as emoji, while the same hash as a Markdown image still needs its upload record", async () => {
+  const url = `https://relay.example/media/${"a".repeat(64)}.gif`;
+  const emoji = setup([
+    eventDto(
+      message(author, "private-source", "Cheers :party:", 100, [
+        ["emoji", "party", url],
+      ]),
+    ),
+  ]);
+  expect(
+    emoji.messages.forwardProblem("destination", emoji.row, "Author", ""),
+  ).toBe(undefined);
+  await emoji.outbox.ready();
+  emoji.messages.forward("destination", emoji.row, "Author", "");
+  await vi.waitFor(() => expect(emoji.writer.publish).toHaveBeenCalledOnce());
+  const event = eventDto(emoji.writer.publish.mock.calls[0]?.[0]);
+  expect(event.tags).toContainEqual(["emoji", "party", url]);
+  // Emoji never become upload records on the forward.
+  expect(event.tags.some(([name]) => name === "imeta")).toBe(false);
+  const image = setup([
+    eventDto(
+      message(author, "private-source", `![x](${url}) :party:`, 100, [
+        ["emoji", "party", url],
+      ]),
+    ),
+  ]);
+  expect(
+    image.messages.forwardProblem("destination", image.row, "Author", ""),
+  ).toMatch(/attachment that can’t be forwarded/);
 });
 
 it("omits automatic recipients and unused profile aliases from destination metadata", async () => {
