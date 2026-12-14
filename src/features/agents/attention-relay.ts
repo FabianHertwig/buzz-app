@@ -6,10 +6,13 @@
 // finds the channel, decides which agents use it and keeps the device record
 // as their mirror.
 import {
+  nextOccurrence,
   OBJECT_LIMIT,
   validateObject,
+  zoneProblem,
   type AttentionObject,
   type AttentionValue,
+  type TimerWatch,
 } from "./attention";
 import {
   ARTIFACT_KIND,
@@ -32,6 +35,8 @@ import type {
 
 export const ATTENTION_TYPE = "buzz.agent-attention";
 export const ATTENTION_SCHEMA = "agent-attention/v1";
+/** v1 plus calendar timers (a timer's `schedule`). Read, not yet written. */
+export const ATTENTION_SCHEMA_V2 = "agent-attention/v2";
 /** The largest record content (`validateObject`'s storage bound). */
 const CONTENT_BYTES = 65_535;
 /** Heads of the type a writer lets the channel hold, valid or not: the
@@ -115,20 +120,48 @@ const checked = (check: () => string | undefined) => {
   }
 };
 
-/** Why `value` has no `agent-attention/v1` form, or undefined: v1 defines
- * interval timers only, so a calendar timer needs a later schema. */
-const unstorable = (value: unknown) =>
-  value &&
+const calendar = (value: unknown) =>
+  !!value &&
   typeof value === "object" &&
   (value as { type?: unknown }).type === "timer" &&
-  "schedule" in value
+  (value as { schedule?: unknown }).schedule !== undefined;
+
+/** Why `value` has no `agent-attention/v1` form, or undefined: v1 defines
+ * interval timers only. Calendar timers are `agent-attention/v2`, which this
+ * build reads but does not write yet, so builds without a v2 reader never
+ * meet one. */
+const unstorable = (value: unknown) =>
+  calendar(value)
     ? `Calendar timers are not part of ${ATTENTION_SCHEMA}`
     : undefined;
 
-/** Throws when `value` can't be written as an `agent-attention/v1` record. */
-const assertStorable = (slug: string, value: AttentionValue) => {
-  const problem = unstorable(value);
-  if (problem) throw new AttentionError("invalid", `${slug}: ${problem}`);
+/** Why a valid calendar timer can't run here, or undefined. NIP-AP lets
+ * `armed_at` reach the last second a `Date` holds, and a first occurrence
+ * past that has no date, so the record is skipped (and stays removable)
+ * rather than throwing where the whole set applies. */
+const unschedulable = (value: unknown) => {
+  if (!calendar(value)) return undefined;
+  try {
+    nextOccurrence(value as TimerWatch, (value as TimerWatch).armed_at);
+    return undefined;
+  } catch {
+    return "The timer's first scheduled time is past the last date this build can hold";
+  }
+};
+
+/** Throws when `value` can't be written as an `agent-attention/v1` record.
+ * `existing` says whether the record it replaces is a calendar timer, which
+ * this build can remove or change to an interval timer, but not save. */
+const assertStorable = (
+  slug: string,
+  value: AttentionValue,
+  existing = false,
+) => {
+  if (unstorable(value))
+    throw new AttentionError(
+      "invalid",
+      `${slug}: This build can't save calendar timers in a community yet.${existing ? " Remove it, or change it from a newer build." : ""}`,
+    );
 };
 
 const group = (value: AttentionValue) =>
@@ -178,7 +211,8 @@ export async function attentionSet(
           ? "Record content is not a JSON object"
           : !slug
             ? "Record identity does not match its slug"
-            : fields.schema !== ATTENTION_SCHEMA
+            : fields.schema !== ATTENTION_SCHEMA &&
+                fields.schema !== ATTENTION_SCHEMA_V2
               ? // Untrusted JSON: never coerced, as an object can throw.
                 typeof fields.schema === "string"
                 ? `Unknown schema ${fields.schema}`
@@ -188,7 +222,10 @@ export async function attentionSet(
                 : encoder.encode(event.content).length > CONTENT_BYTES
                   ? "Record content is too large"
                   : (validateObject(slug, fields.value) ??
-                    unstorable(fields.value)),
+                    (fields.schema === ATTENTION_SCHEMA
+                      ? unstorable(fields.value)
+                      : (zoneProblem(fields.value) ??
+                        unschedulable(fields.value)))),
     );
     const key = slug ?? `invalid/${d}`;
     if (key in heads) continue;
@@ -348,7 +385,9 @@ export async function publishChanges(
     { prior: string | undefined; head: string | undefined }
   >();
   // Every change is checked first, so a refused one leaves none published.
-  for (const { slug, value } of changes) if (value) assertStorable(slug, value);
+  for (const { slug, value } of changes)
+    if (value)
+      assertStorable(slug, value, calendar(set.attention[slug]?.value));
   let current = set;
   for (const change of changes) {
     const prior = current.heads[change.slug];

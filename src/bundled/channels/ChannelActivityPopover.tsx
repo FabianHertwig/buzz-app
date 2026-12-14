@@ -35,6 +35,7 @@ import styles from "./Channels.module.css";
 import activityStyles from "../../features/agents/ActivityRows.module.css";
 import { AgentActivityRow } from "../../features/agents/AgentActivityRow";
 import { workingAgentDetails } from "./working-agents";
+import { isSteppingConversation } from "./conversation-rows";
 import { avatarMedia } from "../../shared/avatar-source";
 import { incompletePreview } from "../inbox/InboxRow";
 import { shortRelativeTimestamp } from "../../shared/relative-timestamp";
@@ -262,7 +263,7 @@ export function ChannelActivityPopover({
             details.event instanceof MouseEvent &&
             details.event.detail > 0;
           triggerPointerType.current = null;
-          if (mousePress) {
+          if (mousePress || isSteppingConversation(details.trigger)) {
             details.cancel();
             return;
           }

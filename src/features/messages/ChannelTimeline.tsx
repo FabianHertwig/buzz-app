@@ -61,6 +61,7 @@ import {
 } from "./message-grouping";
 import { calendarDay } from "../../shared/datetime";
 import { renderedOncePerRender } from "./rendered-once-per-render";
+import { threadExcerpt } from "../markdown/plain-text";
 import type {
   Attachment,
   ChannelMessage,
@@ -3031,6 +3032,10 @@ function Timeline({
               inside = false,
               onOpenTitle?: () => void,
             ) => {
+              const broadcastRoot = row.channelBroadcast
+                ? row.threadRootId
+                : undefined;
+              const root = broadcastRoot ? rowById(broadcastRoot) : undefined;
               return (
                 <MessageRow
                   representedAgents={stableActivity.agents(
@@ -3077,6 +3082,12 @@ function Timeline({
                   session={queries}
                   scope={scope}
                   row={row}
+                  broadcastRoot={broadcastRoot}
+                  broadcastExcerpt={
+                    root && !root.audience && !root.threadRootId
+                      ? threadExcerpt(root.content)
+                      : undefined
+                  }
                   threadOpen={row.id === openThreadRootId}
                   unread={queries.unread}
                   extensions={extensions}

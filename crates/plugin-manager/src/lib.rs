@@ -647,6 +647,12 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v1/buzz/nostr-identities/delete",
     "v1/buzz/nostr-identities/challenge",
     "v1/buzz/nostr-identities/verify",
+    "v1/buzz/nostr-identities/unpair",
+    "v1/buzz/nostr-identities/repair-eligibility",
+    "v1/buzz/nostr-identities/actions/start",
+    "v1/buzz/nostr-identities/actions/status",
+    "v1/buzz/nostr-identities/retire",
+    "v1/buzz/nostr-identities/agent-consents",
     "v1/buzz/nsec-backups/status",
     "v1/buzz/communities/list",
     "v1/buzz/communities/availability",
@@ -661,7 +667,11 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "delete-oauth-extension",
 ];
 /// The routes the bundled Webhooks plugin forwards with the native session.
-const WEBHOOKS_FI_ROUTES: &[&str] = &["v3/beekeeper/register-agent", "v3/beekeeper/attest-agent"];
+const WEBHOOKS_FI_ROUTES: &[&str] = &[
+    "v3/beekeeper/register-agent",
+    "v3/beekeeper/attest-agent",
+    "v3/actions",
+];
 /// A grant for `routes` on this build's sign-in server: `None` in a build
 /// that has none.
 fn federated_identity_grant(routes: &[&str]) -> Option<FederatedIdentityGrant> {
@@ -785,7 +795,8 @@ fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
         serde_json::from_str(include_str!("../../../src/bundled/webhooks/manifest.json"))
             .expect("webhooks manifest");
     // Creating an integration registers its source agent with the sign-in
-    // server, so Webhooks is granted those two routes and nothing else there.
+    // server, and a card's action button runs there as the person who chose
+    // it, so Webhooks is granted those routes and nothing else there.
     if let Some(grant) = federated_identity_grant(WEBHOOKS_FI_ROUTES) {
         webhooks
             .host
@@ -3840,6 +3851,7 @@ mod tests {
                 [
                     format!("POST {base}v3/beekeeper/register-agent"),
                     format!("POST {base}v3/beekeeper/attest-agent"),
+                    format!("POST {base}v3/actions"),
                 ]
             );
         }

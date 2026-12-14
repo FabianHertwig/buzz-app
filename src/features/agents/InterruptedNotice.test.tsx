@@ -21,6 +21,7 @@ function fake(
   names: readonly string[],
   turns: Readonly<Record<string, readonly InterruptedTurn[]>> = {},
   read: Agents["readInterrupted"] = async () => [],
+  switched: readonly string[] = [],
   resumed: readonly string[] = [],
 ) {
   let state: AgentsSnapshot = {
@@ -55,6 +56,7 @@ function fake(
       for (const listener of listeners) listener();
     }),
     interruptedTurns: (agent: Agent) => turns[agent.key] ?? [],
+    interruptedBySwitch: (agent: Agent) => switched.includes(agent.key),
     readInterrupted: vi.fn(read),
   };
   render(
@@ -64,6 +66,14 @@ function fake(
   );
   return agents;
 }
+
+it("says when a change of harness stopped the agent", async () => {
+  fake(["Echo"], {}, async () => [], ["Echo"]);
+  await screen.findByRole("dialog", { name: "Resume interrupted agent?" });
+  expect(
+    screen.getByText("Echo was stopped when its harness changed."),
+  ).toBeVisible();
+});
 
 it("asks before resuming the agents the app stopped, and goes once answered", async () => {
   const agents = fake(["Echo", "Claude"]);
@@ -195,6 +205,50 @@ it("keeps one read per agent across unrelated snapshot updates", async () => {
   expect(screen.getByText("In channel · “Ship it”")).toBeVisible();
 });
 
+it("loads details for a new interruption on the same agent", async () => {
+  const turns = { Echo: [{ id: id(5), channelId: "c1" }] };
+  const agents = fake(["Echo"], turns, async () =>
+    turns.Echo.length === 1
+      ? [mention(5, "First switch")]
+      : [mention(5, "First switch"), mention(6, "Second switch")],
+  );
+  const trigger = await screen.findByRole("button", { name: "1 mention" });
+  act(() => fireEvent.click(trigger));
+  expect(await screen.findByText("In channel · “First switch”")).toBeVisible();
+
+  turns.Echo.push({ id: id(6), channelId: "c1" });
+  act(() => agents.rebuild());
+  expect(await screen.findByText("In channel · “Second switch”")).toBeVisible();
+  expect(screen.getByText("In channel · “First switch”")).toBeVisible();
+});
+
+it("keeps cached details when a larger read finishes after its mention was removed", async () => {
+  const turns = { Echo: [{ id: id(5), channelId: "c1" }] };
+  const first = mention(5, "First switch");
+  let finish!: (events: RelayEvent[]) => void;
+  const agents = fake(["Echo"], turns, async () =>
+    turns.Echo.length === 1
+      ? [first]
+      : new Promise((resolve) => {
+          finish = resolve;
+        }),
+  );
+  const trigger = await screen.findByRole("button", { name: "1 mention" });
+  act(() => fireEvent.click(trigger));
+  expect(await screen.findByText("In channel · “First switch”")).toBeVisible();
+
+  turns.Echo.push({ id: id(6), channelId: "c1" });
+  act(() => agents.rebuild());
+  await screen.findAllByText("Checking…");
+  await waitFor(() => expect(finish).toBeDefined());
+  turns.Echo.pop();
+  act(() => agents.rebuild());
+  expect(screen.getByText("In channel · “First switch”")).toBeVisible();
+  await act(async () => finish([first, mention(6, "Second switch")]));
+  expect(screen.getByText("In channel · “First switch”")).toBeVisible();
+  expect(screen.queryByText("Checking…")).not.toBeInTheDocument();
+});
+
 it("reads a failed preview again when reopened, keeping one that worked", async () => {
   let fail = true;
   const agents = fake(
@@ -250,7 +304,7 @@ it("stops its reads when the notice goes", async () => {
 });
 
 it("says which agents resumed without asking, and still asks about the rest", async () => {
-  const agents = fake(["Claude"], {}, async () => [], ["Echo"]);
+  const agents = fake(["Claude"], {}, async () => [], [], ["Echo"]);
   await screen.findByRole("dialog", { name: "Resume interrupted agent?" });
   expect(
     screen.getByText("Claude was working when Buzz closed or reloaded."),

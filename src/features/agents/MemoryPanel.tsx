@@ -52,6 +52,7 @@ import { MessageLink } from "../conversation/MessageLink";
 import type { ConversationExtensions } from "../conversation/contracts";
 import { labelText } from "../messages/label-text";
 import { parseBuzzLink } from "../navigation/buzz-links";
+import { splitPartition } from "../relay/partition";
 import { remarkMemoryLinks } from "./memory-markdown";
 import { fitsDocumentRenderBudget } from "../markdown/document-profile";
 import {
@@ -102,7 +103,10 @@ const MARKDOWN: Components = {
   // Keep link instances mounted while parent views update their link services.
   a: ({ href, children }) => {
     const links = useContext(MemoryLinksContext);
-    if (!href || !parseBuzzLink(href))
+    const communityOrigin = links?.session.scope
+      ? splitPartition(links.session.scope)?.communityOrigin
+      : undefined;
+    if (!href || !parseBuzzLink(href, communityOrigin))
       return href ? (
         <a href={href} target="_blank" rel="noreferrer">
           {children}

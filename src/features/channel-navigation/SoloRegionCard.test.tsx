@@ -228,6 +228,7 @@ function BoardBody({
             label: "New doc",
             onActivate: () => onNewWorkspaceTask?.("ws-1"),
           }}
+          contentLabel="docs"
         >
           {rows}
         </Workspace>
@@ -441,13 +442,13 @@ it("keeps Solo-region cards visible in Focus mode while hiding ordinary plugin c
 
   // Legacy workspace collapse state also carried over.
   const workspaceToggle = within(boardCard).getByRole("button", {
-    name: "Show tasks in Roadmap",
+    name: "Show docs in Roadmap",
   });
   expect(workspaceToggle.getAttribute("aria-expanded")).toBe("false");
   fireEvent.click(workspaceToggle);
   expect(
     within(boardCard)
-      .getByRole("button", { name: "Hide tasks in Roadmap" })
+      .getByRole("button", { name: "Hide docs in Roadmap" })
       .getAttribute("aria-expanded"),
   ).toBe("true");
 

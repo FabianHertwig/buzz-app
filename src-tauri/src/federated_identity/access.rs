@@ -61,9 +61,10 @@ pub(crate) struct Upload {
 /// calls may name a community's sign-in server. Its id is reserved, so no
 /// installed plugin can claim it.
 const APPS_PLUGIN: (&str, &str) = ("block.builderlab", "bundled");
-/// The bundled Webhooks plugin, whose two granted routes may also name a
+/// The bundled Webhooks plugin, whose granted routes may also name a
 /// community's sign-in server: an integration's source agent belongs to the
-/// server of the community it posts in. Its id is reserved too.
+/// server of the community it posts in, and a card's action runs there. Its
+/// id is reserved too.
 const WEBHOOKS_PLUGIN: (&str, &str) = ("buzz.webhooks", "bundled");
 fn method() -> String {
     "GET".into()

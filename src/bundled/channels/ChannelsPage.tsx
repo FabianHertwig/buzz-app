@@ -1,4 +1,5 @@
 import { viewerMember } from "../../features/relay/membership";
+import { splitPartition } from "../../features/relay/partition";
 import { useChannelHistoryFocus } from "./useChannelHistoryFocus";
 import type { Conversation } from "../../features/conversation/service";
 import { StartLinkedChat, canStartLinkedChat } from "./StartLinkedChat";
@@ -595,12 +596,17 @@ function ChannelWorkspace({
   );
   const threadTrigger = useRef<HTMLElement | null>(null);
   const [sent, setSent] = useState<{ channelId: string; id: string }>();
+  const roster = useMemo(
+    () =>
+      list.channels.filter(
+        (channel) =>
+          // Wait for metadata so temporary rooms never flash as unnamed channels.
+          !channel.huddle && !channel.metadataPending,
+      ),
+    [list.channels],
+  );
   const { channels, joined, profiles } = useChannelLabels(
-    list.channels.filter(
-      (channel) =>
-        // Wait for metadata so temporary rooms never flash as unnamed channels.
-        !channel.huddle && !channel.metadataPending,
-    ),
+    roster,
     queries.profiles,
     queries.names,
   );
@@ -1368,23 +1374,6 @@ function ChannelWorkspace({
       detailReply,
     ],
   );
-  // A composer-focused opening focuses the conversation composer unless its
-  // message opens in a thread, inline or not, which then owns focus, or the connection can
-  // only read, leaving no box to focus. A live reader waits for the exact
-  // placement; a cached one uses what it has.
-  const composerOwnsOpening =
-    !requestedThread &&
-    !requestedInline &&
-    !routedThread &&
-    !readingOnly &&
-    (!requestedMessage || cached || !!current?.cached || !!exact);
-  // The conversation already shown keeps its composer mounted, so autofocus
-  // cannot take it; request it once per opening.
-  useOpeningFocus(
-    navigation,
-    !!currentId && currentId === requestedChannel && composerOwnsOpening,
-    () => setComposerFocus((value) => value + 1),
-  );
   // A visit in the channel's context shows its root in the timeline, reading
   // older pages to find it: the root alone, which the timeline reveals as any
   // exact message, or beside its thread, which keeps focus. Members covers
@@ -1414,6 +1403,27 @@ function ChannelWorkspace({
     currentId ?? "",
     contextRoot,
     contextVisit.current.request,
+  );
+  // A composer-focused opening focuses the conversation composer unless its
+  // message opens in a thread, inline or not, which then owns focus, or the connection can
+  // only read, leaving no box to focus. A live reader waits for the exact
+  // placement, or for a message in the channel's context until its seek
+  // decides; a cached one uses what it has.
+  const composerOwnsOpening =
+    !requestedThread &&
+    !requestedInline &&
+    !routedThread &&
+    !readingOnly &&
+    (!requestedMessage ||
+      cached ||
+      !!current?.cached ||
+      (contextRoot ? contextInTimeline !== undefined : !!exact));
+  // The conversation already shown keeps its composer mounted, so autofocus
+  // cannot take it; request it once per opening.
+  useOpeningFocus(
+    navigation,
+    !!currentId && currentId === requestedChannel && composerOwnsOpening,
+    () => setComposerFocus((value) => value + 1),
   );
   // A root its channel's history no longer holds has no place to show: the
   // visit becomes the channel alone, which opens where the reader left it.
@@ -2509,6 +2519,37 @@ function ChannelWorkspace({
     messageLinkOffer(navigation)
       ? navigation
       : undefined;
+  // The selection when the inline sheet began holding its visit for pages.
+  // Choosing another tab meanwhile ends the offer, as it does a held tab's:
+  // the conversation stays mounted beneath that tab, so a late claim would
+  // otherwise navigate away from it. The sheet then draws behind the choice.
+  const inlineHold = useRef<{
+    offer: NonNullable<ReturnType<typeof messageLinkOffer>>;
+    from: TabSelection;
+  }>(undefined);
+  // The inline visit a choice superseded: its sheet draws without focus.
+  // Keyed by its opening: a session rebinding the visit keeps it.
+  const [inlineBehind, setInlineBehind] = useState<string>();
+  const inlineBehindChoice =
+    !!navigation && inlineBehind === navigation.openingId;
+  useLayoutEffect(() => {
+    const offer = messageLinkOffer(inlineLinkNavigation);
+    if (!offer || !holdsMessageLinkOffer(inlineLinkNavigation)) {
+      inlineHold.current = undefined;
+      return;
+    }
+    const held = inlineHold.current;
+    if (held?.offer !== offer) {
+      inlineHold.current = { offer, from: tabState.getSelection() };
+      return;
+    }
+    if (!choseSince(held.from, tabState.selection)) return;
+    inlineHold.current = undefined;
+    chosenThread.current = undefined;
+    supersededThread.current = inlineLinkNavigation;
+    setInlineBehind(inlineLinkNavigation?.openingId);
+    spendMessageLinkOffer(inlineLinkNavigation);
+  }, [inlineLinkNavigation, tabState.selection, tabState.getSelection]);
   // The inline thread's and the layer's openings and closings, as
   // transforms of the visit on screen (inline-address.ts).
   const dismissInline = (
@@ -2891,7 +2932,8 @@ function ChannelWorkspace({
         navigation?.signal.aborted
       )
         return false;
-      const parsed = parseBuzzLink(url);
+      const communityOrigin = splitPartition(scope)?.communityOrigin;
+      const parsed = parseBuzzLink(url, communityOrigin);
       const linkedChat =
         parsed?.format === "legacy" &&
         !parsed.messageId &&
@@ -2946,10 +2988,16 @@ function ChannelWorkspace({
         parsed?.format === "plugin" &&
         linkedPanel?.pluginId === parsed.pluginId &&
         linkedPanel.addressable;
-      if (isBuzzLink(url) && navigator && viewer && !pluginPanel) {
+      if (
+        isBuzzLink(url, communityOrigin) &&
+        navigator &&
+        viewer &&
+        communityOrigin &&
+        !pluginPanel
+      ) {
         const target = buzzLinkTarget(url, {
           viewer,
-          communityOrigin: scope.slice(0, -(viewer.length + 1)),
+          communityOrigin,
         });
         // Internal panel targets also use buzz:. Only routable links belong
         // to the navigator; registered panels handle the remaining targets.
@@ -3745,8 +3793,12 @@ function ChannelWorkspace({
           rootId={inlineThread}
           messageId={addressed?.inlineMessage}
           linkNavigation={inlineLinkNavigation}
+          // Drawn behind the person's choice, it leaves focus where they put it.
+          revealsFocus={!inlineBehindChoice}
           composerOpening={
-            openingFocus === "composer" && inlineThread === requestedInline
+            openingFocus === "composer" &&
+            inlineThread === requestedInline &&
+            !inlineBehindChoice
               ? navigation
               : undefined
           }

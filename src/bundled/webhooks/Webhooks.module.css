@@ -7,8 +7,12 @@
   min-inline-size: 0;
   position: relative;
   box-sizing: border-box;
+  overflow: hidden;
   overflow-wrap: anywhere;
-  padding-inline-start: var(--space-3);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border-standard);
+  border-radius: var(--radius-chip);
+  background: var(--surface-panel);
   color: var(--text-standard);
   font-size: var(--text-body);
   line-height: var(--text-body--line-height);
@@ -19,7 +23,6 @@
   inset-block: 0;
   inset-inline-start: 0;
   inline-size: 0.25rem;
-  border-radius: var(--radius-pill);
   background: var(--webhooks-tone);
 }
 .card[data-tone="danger"] {
@@ -64,9 +67,6 @@
 }
 .reference {
   min-inline-size: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .status {
   display: flex;
@@ -108,6 +108,7 @@
   margin: 0;
   font-weight: var(--text-label--font-weight);
 }
+.actionStatus a:any-link,
 .details dd a:any-link,
 .toggle {
   color: var(--text-link);
@@ -132,6 +133,7 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2);
+  margin-block-start: var(--space-1);
 }
 .action {
   display: inline-block;
@@ -152,6 +154,21 @@
 }
 .action:hover {
   background: var(--affordance-subtle-hover);
+}
+.actionItem {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  max-inline-size: 100%;
+}
+.actionStatus {
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+}
+.actionStatus[data-error] {
+  color: var(--text-danger);
 }
 html[data-keyboard-navigation] .card :is(a, button):focus-visible {
   outline: 2px solid var(--border-focus);

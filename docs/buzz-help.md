@@ -5,6 +5,32 @@ implementation details. This is an overview, not a complete feature list. Use
 current app context and available tools to check anything it does not cover,
 and use only the options the app actually shows; don't invent a sequence.
 
+## Account identity on desktop
+
+When your sign-in provider supports it, **Settings → Identity** offers:
+
+- **Unpair identity** disconnects community access but keeps your private key
+  on this device. It revokes local-agent access; hosted-agent approvals are kept.
+- **Re-pair identity** reconnects this device’s previously unpaired key after
+  a waiting period and a fresh browser sign-in. Follow any cooldown or pending
+  disconnect message, then try again. Setup also offers Re-pair after a refused
+  link without discarding the saved key.
+- **Permanently retire identity** is separate and irreversible: that key can
+  never be paired again. Cancel the confirmation if you only meant to unpair.
+- After re-pairing, **Relink local agents** lists this account’s local agents
+  on this device, including idle agents that have not tried to reconnect yet.
+  Select only those you approve to reconnect. Nothing is selected automatically;
+  another fresh sign-in may be needed. **Check local agents** refreshes the list.
+  Agents on other devices must be approved
+  there. Hosted agents do not need this step.
+
+These self-service controls are unavailable for device-bound sign-ins or
+providers that do not offer them. Older providers keep the existing **Start
+over** and identity-switch actions, which permanently unlink the old key;
+read their permanent-unlink warning before confirming. Closing an unfinished action does not approve it; start again.
+**Remove from device** is different: it removes the local private key, not the
+account’s pairing. Save a copy or confirm its backup before removing it.
+
 ## Software updates
 
 On desktop, open **Settings → Software updates** to check for a release.
@@ -207,7 +233,11 @@ if that desktop app is up and running.
   never joins by itself; you join after signing in. **Use a different account**
   and **Back** after a sign-in that didn't work keep the invite. If a sign-in
   saved a key here before setup stopped, **Continue without signing in** opens
-  Buzz and the invite's join dialog.
+  Buzz and the invite's join dialog. If you quit before your identity is made,
+  Buzz names the community again when it next opens, for a day from when the
+  link first came in; reopening Buzz doesn't extend that. It keeps only
+  the community's address, not the invite code, so a community that needs one
+  asks for it when you join.
 - **While the browser is open.** Buzz shows **Continue in your browser** and
   carries on by itself when you finish there; **Let’s find your account** waits
   on its own page instead. **Open browser** opens the page again, and the back
@@ -261,6 +291,8 @@ if that desktop app is up and running.
   Previews that support drafts appear above the message box once you pause
   typing, in one row with the draft's attachments, links first; their × sends
   the link as `<…>`.
+- **Thread replies.** Select **Also send to channel** beside Send when writing a
+  direct reply to show it in the channel as well as in the thread.
 - **Thread titles.** In a channel’s **…** menu, choose **Compact rows** (the
   default) or **Gutter marks** for title-only thread roots. This choice is
   local to your device and channel. Hover a mark to preview its title rows.
@@ -278,6 +310,9 @@ if that desktop app is up and running.
   A plugin that asks for them can also open a thread you open from a
   message's replies, the channel activity card, Activity, a notification or
   search; Back returns to where you opened it.
+  **Copy link** on a message, channel, huddle, or repository copies an
+  `https://<community>/open/…` link that opens the destination in Buzz and
+  renders inline inside that community.
 - **Web links.** Right-click a link in a message to open or copy it. When a
   plugin offers a panel action, it appears below **Copy link**.
 - **Pins.** **Pin to channel** (**Pin to DM** in a DM) in a message's More
@@ -386,6 +421,12 @@ if that desktop app is up and running.
   (Shift+Ctrl+J) or the mic beside Search listens through your speech
   provider and opens the plugin page or conversation you name, listing the
   likeliest as you talk.
+- **Drafts & sent** is an optional plugin, enabled in **Settings → Plugins**.
+  Select a draft to edit and send in a conversation preview. After confirmed
+  delivery, its row leaves the list and the preview stays open on the
+  conversation; failed sends keep **Retry**. Sent previews let you reply in
+  place. A thread preview’s **In #channel** link opens it beside its original
+  message in that conversation.
 - **Charts.** With the Charts plugin on, a `buzz-chart` code block of JSON
   draws a chart, for example
   `{"version":1,"type":"bar","title":"…","x":"team","y":"issues","data":[…]}`.
@@ -424,6 +465,10 @@ if that desktop app is up and running.
 - **Claude Code** runs from Buzz's own copy, which Buzz downloads, checks and
   updates on macOS, Windows and Linux. Windows needs nothing installed beyond
   Buzz: no Git for Windows or bash.
+  If a turn says Claude's sign-in expired, follow the error's **Settings**
+  link on the computer that runs the agent: choose **Sign in again** there if
+  it's offered, otherwise restore the connection with the Claude CLI. Then
+  try again.
 - **A refused Builderlab identity link** means this device’s identity is linked
   to another Builderlab account or was previously unlinked. Creating an agent
   or finishing its setup then offers **Open Builderlab settings**, which keeps
@@ -433,6 +478,12 @@ if that desktop app is up and running.
   **Activity** (its past sessions) and plugin tabs such as **Attention**.
   Local Claude and Codex transcripts can open on recent activity. Choose
   **Load earlier activity** to see more history.
+- **Harness** in an agent's settings moves a local agent to another harness
+  when you save. Saving stops whatever it is working on, in every community,
+  and Buzz asks whether to resume the requests it stopped: **Resume** gives each
+  one to the new harness again in its conversation.
+  If settings change elsewhere while you’re reviewing a switch, choose
+  **Reload settings**, then pick the harness again to review the updated preview.
 - **Settings → Agent details → Environment variables** sets variables one local
   Claude Code, Codex, Goose or Pi agent starts with, such as API keys. They're
   kept in the OS credential store on this computer, never synced, and values
@@ -553,7 +604,10 @@ if that desktop app is up and running.
   one agent you can stop is working, hover or focus its dots to show **Stop**
   (always shown on touch screens), or click them to open its activity. When
   several work, hover the dots to stop each one. If it can't finish, it says
-  why and offers **Retry**.
+  why and offers **Retry**. When the failure is a model its provider doesn't
+  have, your Claude Code, Goose or Pi agent's reply offers a menu of the models
+  it can use; the pick is saved to that agent only, not the harness's shared
+  config.
 - **Stop from another device.** Stop also works for your agent running on
   another of your devices, while that device's desktop app is open. When only
   its typing dots reach this device, Stop shows in threads, not in Solo chats
@@ -566,7 +620,9 @@ if that desktop app is up and running.
   A Codex agent in a Huddle voice seat on that session leaves the Huddle; add
   it again to talk to it there.
 - **Your default agent** (your Bestie) answers new chats and `ask:` searches.
-  Set it with **Make my bestie** in an agent's menu.
+  Set it with **Make my bestie** in an agent's menu. Without a Bestie, new
+  chats and `ask:` searches use the agent you last started a new chat with;
+  make one your Bestie to keep it fixed.
 - **Your first hosted agent** starts with **Getting started** instructions,
   which you can edit or clear when you create it, and the name “My agent”. If
   its provider supports it, the agent's first message in your DM asks what to
@@ -753,7 +809,10 @@ Manage plugins**, then open **Saved** from the sidebar's **Plugins** card.
 Hover a message and choose the bookmark, or right-click it and choose
 **Save**, to keep it in **Saved**. Choose the bookmark again to remove it. **⋯ → Remind me** saves it with a due time, which notifies you when
 it arrives, and **⋯ → Save and mark unread** also leaves it unread. Saved lists items under **Due now** and **Later**, and filters them
-by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. While a
+by label (**To-do**, **Follow up** or **Keep**) or shows **Completed** ones. Saving a completed message again moves it back out of Completed with its label. In a
+private chat with just you and one of your agents running in this app, you can
+also ask the agent to save a note, or a message you can both read, with an
+optional due time and label. While a
 decisions provider can answer (Builderlab with decisions, the default when
 signed in, or one set up under **Settings → Buzz → Decisions API**), saving a
 message with the bookmark, **Save and mark unread** or **Remind me**, or saving
@@ -792,15 +851,27 @@ the decision; agents can read recent decisions with `smart_routing_log`.
 - **Settings → Security** and **Settings → External apps** list connections and
   revoke them.
 - **Webhooks** post another service's events, such as PagerDuty incidents,
-  into channels as cards. Where a community runs a webhook gateway, the
-  **Webhooks** page lists them, and its **Create a webhook** keyboard
-  shortcut creates one and shows its URL. Open a webhook you own to edit
-  its expressions, reset its signing secret or delete it. The **Webhooks**
+  into channels as cards. A card can carry action buttons, such as
+  **Acknowledge** and **Resolve** on a PagerDuty incident, which run as you
+  through the community's sign-in server. Where a community runs a webhook
+  gateway, the **Webhooks** page lists them, and its **Create a webhook**
+  keyboard shortcut creates one and shows its URL. Open a webhook you own to
+  edit its expressions, reset its signing secret or delete it. The **Webhooks**
   button in a channel's header chooses which integrations post there and
   filters them. Both need Buzz desktop, and creating a webhook needs the
   community to have a sign-in server.
 
 ## Troubleshooting
+
+### Inspect the Buzz window on macOS
+
+On macOS 13.3 or later, local development builds and tagged beta releases
+(`-beta.N`) can opt in to Safari Web Inspector. The **Beta** update channel
+serves preview builds (`-preview.N`), where the switch is unavailable.
+
+Open **Settings → Security** and turn on **Allow Safari Web Inspector**.
+Select the main Buzz window from Safari's **Develop** menu. Turn the switch
+off or quit Buzz to end access.
 
 ### Buzz asks for FFmpeg when I upload a file
 
