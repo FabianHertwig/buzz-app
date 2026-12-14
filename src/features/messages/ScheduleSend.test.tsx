@@ -17,6 +17,7 @@ import type {
   ScheduledSendsState,
 } from "../relay/scheduled-sends";
 import type { RelaySession } from "../relay/session";
+import { ComposerScopeProvider, useComposerDockRef } from "./composer-overlay";
 import {
   ComposerScheduledBar,
   requestScheduledEdit,
@@ -167,6 +168,40 @@ function atWednesday() {
   vi.setSystemTime(WEDNESDAY);
   return userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 }
+
+it("measures the composer only while the scheduled list is open", async () => {
+  const user = userEvent.setup();
+  const rects = vi.fn(() => [new DOMRect(0, 0, 100, 20)]);
+  let dock: HTMLElement | null = null;
+  function Dock() {
+    const attach = useComposerDockRef();
+    return (
+      <div
+        ref={(element) => {
+          if (element) element.getClientRects = rects as never;
+          dock = element;
+          return attach(element);
+        }}
+      >
+        <form data-message-composer="" />
+      </div>
+    );
+  }
+  const page = () => (
+    <ComposerScopeProvider>
+      <Schedule scheduled={scheduler([row({})])} />
+      <Dock />
+    </ComposerScopeProvider>
+  );
+  const view = render(page());
+  view.rerender(page());
+  expect(rects).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: /^1 scheduled/ }));
+  const sheet = await screen.findByRole("dialog", {
+    name: "Scheduled messages",
+  });
+  expect(dock).toContainElement(sheet);
+});
 
 it("schedules a day and time picked beside the button", async () => {
   const user = atWednesday();
