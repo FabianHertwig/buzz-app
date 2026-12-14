@@ -32,10 +32,7 @@ it("permits the runtime's agent CLI provider without credential or owner fallbac
     /Buzz CLI.*agent-specific BUZZ_CREDENTIAL_PROVIDER/,
   );
   expect(instructions).toMatch(
-    /Never .*Buzz CLI credentials.*Buzz private keys.*change the provider.*pair the CLI as your owner/,
-  );
-  expect(instructions).not.toMatch(
-    /(?:never|do not) (?:look for|seek) credentials/i,
+    /Never look for credentials, read private keys, change the provider, or pair the CLI as your owner/,
   );
 });
 

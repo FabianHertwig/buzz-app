@@ -38,7 +38,7 @@ export type Conversation = {
 export const rootOf = (event: EventData) =>
   threadReference(event)?.rootId ?? event.id;
 export const buzzCliRule =
-  "Use the Buzz CLI only with the agent-specific BUZZ_CREDENTIAL_PROVIDER. Never seek Buzz CLI credentials, read Buzz private keys, change the provider, or pair the CLI as your owner. If unavailable or denied, use Buzz tools or report the blocker.";
+  "Use the Buzz CLI only with the agent-specific BUZZ_CREDENTIAL_PROVIDER. Never look for credentials, read private keys, change the provider, or pair the CLI as your owner. If unavailable or denied, use Buzz tools or report the blocker.";
 
 export function developerInstructions(
   agent: Pick<AgentHandle, "name" | "pubkey">,
