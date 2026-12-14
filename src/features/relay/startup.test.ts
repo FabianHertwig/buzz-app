@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { createRelaySession } from "./session";
+import type { LiveCallbacks } from "./live";
 import { createSidebarPreferencesStore } from "./sidebar-preferences-store";
 import { byteSize } from "./budget";
 import { DiscoveryState } from "./discovery";
@@ -133,8 +134,10 @@ function setup(
   readIntent = false,
   maxDiscoveryBytes?: number,
   verifyStored?: ReadTransport["verifyStored"],
+  activityApi?: ReadTransport["activityApi"],
 ) {
   let journal: ReadJournal | undefined;
+  let live: LiveCallbacks | undefined;
   const membership = deferred<RelayEvent[]>();
   const query = vi.fn(
     async (filters: readonly import("./events").ReadFilter[]) => {
@@ -152,6 +155,16 @@ function setup(
       relayAuthor: relay.pubkey,
       scope: "https://relay.example",
       query,
+      ...(activityApi
+        ? {
+            activityApi,
+            channelMentionEvidence: true,
+            subscribe(callbacks: LiveCallbacks) {
+              live = callbacks;
+              return { update() {}, retry() {}, dispose() {} };
+            },
+          }
+        : {}),
       media: () => undefined,
       ...(verifyStored ? { verifyStored } : {}),
       ...(readIntent
@@ -189,6 +202,7 @@ function setup(
     owner,
     channels: owner.session.channels,
     membership,
+    receive: (events: readonly RelayEvent[]) => live?.receive(events),
     query,
     storage,
   };
@@ -1167,39 +1181,108 @@ describe("device-local startup", () => {
       exact.dispose();
     },
   );
-  it("automatically observes unopened-channel unread after a held cached roster becomes fresh", async () => {
-    const storage = disk();
-    const beta = [
-      roster(relay, "beta", [viewer.pubkey]),
-      metadata(relay, "beta", "Beta"),
-    ];
-    storage.seedRoster([...discovery, ...beta]);
-    const { owner, channels, query, membership } = setup(storage);
-    await owner.restore();
-    channels.ensureList();
-    await owner.session.unread.ensure();
-    await owner.session.unread.ensure();
-    const evidence = message(keypair(), "beta", "While closed", 30);
-    query.mockImplementation(async (filters) => {
-      if (filters.some((f) => f.kinds?.includes(39002)))
-        return membership.promise;
-      if (filters.some((f) => f.kinds?.includes(9))) return [evidence];
-      return [];
-    });
-    expect(
-      query.mock.calls
-        .flatMap(([filters]) => filters)
-        .filter((f) => f.kinds?.includes(9)),
-    ).toEqual([]);
-    membership.resolve([...discovery, ...beta]);
-    await vi.waitFor(() =>
+  it.each([false, true])(
+    "restores Activity requested before cached membership is confirmed (purge: %s)",
+    async (purge) => {
+      const storage = disk();
+      const beta = [
+        roster(relay, "beta", [viewer.pubkey]),
+        metadata(relay, "beta", "Beta", 1_700_000_000, [["t", "stream"]]),
+      ];
+      storage.seedRoster([...discovery, ...beta]);
+      const evidence = message(keypair(), "beta", "While closed", 30, [
+        ["mention-all", "people"],
+      ]);
+      const response = async () =>
+        Response.json({
+          rows: [
+            {
+              kind: "mention",
+              id: evidence.id,
+              channel_id: "beta",
+              mention_kind: "channel",
+              audience: "people",
+            },
+          ],
+          next: null,
+        });
+      const request = vi.fn(response);
+      const interrupted = deferred<void>();
+      const started = deferred<void>();
+      if (purge) {
+        request
+          .mockImplementationOnce(response)
+          .mockImplementationOnce(async () => {
+            started.resolve();
+            await interrupted.promise;
+            return response();
+          });
+      }
+      const { owner, channels, query, membership, receive } = setup(
+        storage,
+        false,
+        undefined,
+        false,
+        undefined,
+        undefined,
+        { request },
+      );
+      await owner.restore();
+      channels.ensureList();
+      await owner.session.unread.ensure();
+      await owner.session.unread.ensure();
+      query.mockImplementation(async (filters) => {
+        if (filters.some((f) => f.kinds?.includes(39002)))
+          return membership.promise;
+        if (filters.some((f) => f.kinds?.includes(9))) return [evidence];
+        return [];
+      });
       expect(
-        owner.session.unread.snapshot({ kind: "channel", channelId: "beta" })
-          .observedCount,
-      ).toBe(1),
-    );
-    expect(channels.window("beta").rows).toEqual([]);
-  });
+        query.mock.calls
+          .flatMap(([filters]) => filters)
+          .filter((f) => f.kinds?.includes(9)),
+      ).toEqual([]);
+      // Activity can demand its feed while the saved roster still reports ready.
+      await owner.session.inboxFeed.ensure();
+      await owner.session.inboxFeed.reactions.ensure();
+      expect(channels.get?.("beta")?.cached).toBe(true);
+      membership.resolve([...discovery, ...beta]);
+      if (purge) {
+        await started.promise;
+        // Losing another channel retires finite reads, including this startup walk.
+        receive([roster(relay, "alpha", [], 1_700_000_100)]);
+        interrupted.resolve();
+        expect(channels.get?.("alpha")).toBeUndefined();
+      }
+      await vi.waitFor(() =>
+        expect(
+          owner.session.unread.snapshot({ kind: "channel", channelId: "beta" })
+            .observedCount,
+        ).toBe(1),
+      );
+      await vi.waitFor(() =>
+        expect(owner.session.unread.mentionAddressed("beta", evidence.id)).toBe(
+          true,
+        ),
+      );
+      expect(
+        owner.session.unread
+          .inbox()
+          .items.some((item) => item.mention?.unreadCount === 1),
+      ).toBe(true);
+      expect(
+        owner.session.unread.attention("beta", evidence.id).category,
+      ).not.toBe("channel-wide");
+      expect(channels.window("beta").rows).toEqual([]);
+      expect(request).toHaveBeenCalledTimes(purge ? 3 : 2);
+      if (!purge)
+        await vi.waitFor(() =>
+          expect(owner.session.inboxFeed.reactions.snapshot().status).toBe(
+            "ready",
+          ),
+        );
+    },
+  );
   it.each(["confirm", "omit", "deny"])(
     "revalidates demanded cached membership omitted by byte-limited discovery: %s",
     async (outcome) => {

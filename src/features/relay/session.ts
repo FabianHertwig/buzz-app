@@ -5064,9 +5064,16 @@ export function createRelaySession(
   const stopMentionMute =
     sidebarPreferences.queries.subscribe(refreshMentionMute);
   refreshMentionMute();
-  let mentionHistoryStarted = false;
+  let mentionHistoryComplete = false;
+  let mentionHistoryPending = false;
   const startMentionHistory = () => {
-    if (closed || !channelMentionFeed || mentionHistoryStarted) return;
+    if (
+      closed ||
+      !channelMentionFeed ||
+      mentionHistoryComplete ||
+      mentionHistoryPending
+    )
+      return;
     const roster = channels.queries.list();
     if (
       roster.status !== "ready" ||
@@ -5076,8 +5083,18 @@ export function createRelaySession(
       return;
     // Highlights and the Activity badge share this bounded session-owned read.
     // A cached roster is display-only; wait for confirmed access first.
-    mentionHistoryStarted = true;
-    void inboxFeed.ensure();
+    // Activity may already have read against cached membership. Its cursor and
+    // ready state cannot establish a completed read with confirmed access.
+    mentionHistoryPending = true;
+    void inboxFeed.restart().finally(() => {
+      mentionHistoryPending = false;
+      if (closed) return;
+      const status = inboxFeed.snapshot().status;
+      mentionHistoryComplete = status === "ready" || status === "error";
+      // An unrelated access purge can retire this read after roster discovery.
+      // Retry that interruption, but leave endpoint failures for explicit retry.
+      if (!mentionHistoryComplete) startMentionHistory();
+    });
   };
   const stopMentionHistory =
     channels.queries.subscribeList(startMentionHistory);
@@ -5162,7 +5179,7 @@ export function createRelaySession(
         resumes.clear();
         unread.clear();
         inboxFeed.clear();
-        mentionHistoryStarted = false;
+        mentionHistoryComplete = false;
         requests.invalidate();
         retireBackoffs();
         repositories.clearHomes();
