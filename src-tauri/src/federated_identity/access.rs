@@ -476,7 +476,8 @@ mod tests {
     #[tokio::test]
     async fn native_grants_require_current_enabled_artifact_and_live_registration() {
         let temp = tempfile::tempdir().unwrap();
-        let manager = buzzodz_plugins::Manager::open_test(temp.path(), "test").unwrap();
+        let manager =
+            buzzodz_plugins::Manager::open(Some(temp.path().into()), "test", false).unwrap();
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
@@ -581,7 +582,8 @@ mod tests {
     async fn a_granted_401_asks_the_session_route_once_before_answering() {
         use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
         let temp = tempfile::tempdir().unwrap();
-        let manager = buzzodz_plugins::Manager::open_test(temp.path(), "test").unwrap();
+        let manager =
+            buzzodz_plugins::Manager::open(Some(temp.path().into()), "test", false).unwrap();
         let source = temp.path().join("source");
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();

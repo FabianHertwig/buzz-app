@@ -1420,55 +1420,11 @@ pub struct Manager {
     packaged_fetch: std::sync::Arc<std::sync::Mutex<managed::PackagedFetch>>,
     automatic: automatic::Session,
     policy_signer: Option<String>,
-    /// Where saved plugin credentials live, or why that folder can't be found.
-    /// Unfound is never empty: credentials may have been saved there, so
-    /// nothing that must purge them first can go ahead.
-    vault: secret_vault::Result<secret_vault::Root>,
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
     /// Only the current revision per plugin. Never used to authorize a request.
     catalog_slots: std::sync::Arc<std::sync::Mutex<CatalogSlots>>,
 }
-/// Exclusive credential management for one action in one profile.
-struct Credentials<'a> {
-    manage: secret_vault::Management<'a>,
-    namespace: String,
-}
-impl Credentials<'_> {
-    /// Remove `plugin`'s saved credentials, from every identity, except those
-    /// for the `(slot, policy)` pairs in `keep`; every plugin's when `None`.
-    fn purge(&self, plugin: Option<&str>, keep: &[(String, String)]) -> Result<()> {
-        self.manage
-            .purge(&self.namespace, plugin, keep)
-            .map_err(|error| format!("Couldn't remove saved credentials: {error}"))
-    }
-}
-/// The OS account's folder for this build, whatever the plugin home.
-#[cfg(not(any(test, feature = "test-support")))]
-fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
-    secret_vault::Domain::os(secret_vault::Build::current())?.home(home)
-}
-/// Unit tests never touch the OS account's folder.
-#[cfg(test)]
-fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
-    secret_vault::Domain::at(home.join("test-os-home"), secret_vault::Build::Debug).home(home)
-}
-/// Test builds of the library, CLI and fixtures never touch the OS account's
-/// folder either: only one named by [`TEST_VAULT_HOME`], else none at all, so
-/// anything that must purge saved credentials refuses.
-#[cfg(all(feature = "test-support", not(test)))]
-fn vault_root(home: &Path) -> secret_vault::Result<secret_vault::Root> {
-    std::env::var_os(TEST_VAULT_HOME)
-        .map(PathBuf::from)
-        .filter(|base| base.is_absolute())
-        .map(|base| secret_vault::Domain::at(base, secret_vault::Build::Debug))
-        .ok_or(secret_vault::Error::Unavailable)?
-        .home(home)
-}
-/// Where a `test-support` build keeps saved plugin credentials, standing in
-/// for the OS account's home.
-#[cfg(feature = "test-support")]
-pub const TEST_VAULT_HOME: &str = "BUZZODZ_TEST_VAULT_HOME";
 /// The `(slot, policy)` pairs a manifest's credential slots authorize.
 fn slot_policies(manifest: &Manifest) -> Vec<(String, String)> {
     manifest
@@ -1488,39 +1444,11 @@ impl Manager {
     }
 
     pub fn open(home: Option<PathBuf>, profile: &str, safe_mode: bool) -> Result<Self> {
+        valid_id(profile)?;
         let home = match home.or_else(|| std::env::var_os("BUZZODZ_HOME").map(PathBuf::from)) {
             Some(home) => home,
             None => default_home()?,
         };
-        let vault = vault_root(&home);
-        Self::open_with(home, profile, safe_mode, vault)
-    }
-    /// [`Self::open`], keeping saved plugin credentials in `vault` instead of
-    /// the OS account's folder; for tests.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn open_in(
-        home: PathBuf,
-        profile: &str,
-        safe_mode: bool,
-        vault: secret_vault::Domain,
-    ) -> Result<Self> {
-        let vault = vault.home(&home);
-        Self::open_with(home, profile, safe_mode, vault)
-    }
-    /// A manager for tests of other crates, its saved plugin credentials under `home`.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn open_test(home: impl Into<PathBuf>, profile: &str) -> Result<Self> {
-        let home = home.into();
-        let vault = secret_vault::Domain::at(home.join("test-os-home"), secret_vault::Build::Debug);
-        Self::open_in(home, profile, false, vault)
-    }
-    fn open_with(
-        home: PathBuf,
-        profile: &str,
-        safe_mode: bool,
-        vault: secret_vault::Result<secret_vault::Root>,
-    ) -> Result<Self> {
-        valid_id(profile)?;
         if !home.is_absolute() {
             return Err("Plugin home must be an absolute path".into());
         }
@@ -1529,6 +1457,7 @@ impl Manager {
         let existing_profile = root.try_exists().map_err(err)?;
         Ok(Self {
             root,
+            home,
             profile: profile.into(),
             safe_mode,
             existing_profile,
@@ -1537,8 +1466,6 @@ impl Manager {
             automatic: Default::default(),
             policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
                 .then(|| managed::PACKAGED_SIGNER.to_owned()),
-            vault,
-            home,
             buzz_version: None,
             catalog_slots: Default::default(),
         })
@@ -1647,43 +1574,11 @@ impl Manager {
     pub fn trust(&self) -> trust::Trust {
         trust::load(&self.home, std::env::var_os(trust::PATH_ENV))
     }
-    /// Exclusive credential management, taken before the registry lock and
-    /// held until the action commits; saved credentials are removed under
-    /// both, only once every check has passed. Busy while any credential is
-    /// in use.
-    fn credentials(&self) -> Result<Credentials<'_>> {
-        let vault = self
-            .vault
-            .as_ref()
-            .map_err(|error| format!("Couldn't check saved credentials: {error}"))?;
-        let manage = vault.manage().map_err(String::from)?;
-        let namespace = secret_vault::namespace(&self.home, &self.profile).map_err(String::from)?;
-        Ok(Credentials { manage, namespace })
-    }
-    /// [`Self::credentials`] for an action that gives a plugin more authority:
-    /// refused while this home's native location is signing out.
-    fn credentials_granting(&self) -> Result<Credentials<'_>> {
-        let credentials = self.credentials()?;
-        credentials.manage.admit().map_err(String::from)?;
-        Ok(credentials)
-    }
-    /// [`Self::credentials`] for disabling or removing, which go ahead when
-    /// the vault, its binding or its native location can't be checked,
-    /// reporting it (the inner error); contention still refuses.
-    fn credentials_revoking(&self) -> Result<std::result::Result<Credentials<'_>, String>> {
-        let unavailable =
-            |error: &secret_vault::Error| format!("Couldn't check saved credentials: {error}");
-        let vault = match &self.vault {
-            Ok(vault) => vault,
-            Err(error) => return Ok(Err(unavailable(error))),
-        };
-        let manage = match vault.manage() {
-            Ok(manage) => manage,
-            Err(error @ secret_vault::Error::Busy) => return Err(error.into()),
-            Err(error) => return Ok(Err(unavailable(&error))),
-        };
-        let namespace = secret_vault::namespace(&self.home, &self.profile).map_err(String::from)?;
-        Ok(Ok(Credentials { manage, namespace }))
+    /// This profile's saved credentials, which management forgets by changing
+    /// their incarnations under the registry lock, never touching the key store.
+    fn credentials(&self) -> Result<secret_vault::Profile> {
+        secret_vault::Profile::new(&self.home, &self.profile, &self.root)
+            .map_err(|error| format!("Couldn't check saved credentials: {error}"))
     }
     /// The saved identity's publisher, read now if trusting `publisher` needs
     /// it, before any lock is taken. Checks under the commit locks use the
@@ -1702,21 +1597,22 @@ impl Manager {
             })
         }
     }
-    /// Remove `id`'s saved credentials before it gains authority: all of them
-    /// unless it stays enabled, then those its new slots don't authorize.
+    /// Forget `id`'s saved credentials before it gains authority: all of them
+    /// unless it stays enabled, then those whose slot policy `next` changes.
     fn purge_before(
         &self,
-        credentials: &Credentials<'_>,
+        credentials: &secret_vault::Profile,
         id: &str,
         enabled: bool,
         next: &Manifest,
     ) -> Result<()> {
-        let keep = if enabled {
-            slot_policies(next)
-        } else {
-            Vec::new()
-        };
-        credentials.purge(Some(id), &keep)
+        let removing = |error| format!("Couldn't remove saved credentials: {error}");
+        if !enabled {
+            credentials.forget(Some(id)).map_err(removing)?;
+        }
+        credentials
+            .authorize(id, &slot_policies(next))
+            .map_err(removing)
     }
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.root).map_err(err)?;
@@ -2057,8 +1953,8 @@ impl Manager {
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         let revision = hash(bytes);
-        // Every check passes under the locks before any saved credential goes.
-        let credentials = self.credentials_granting()?;
+        let credentials = self.credentials()?;
+        // Every check passes under the lock before any saved credential goes.
         let _lock = self.lock()?;
         let mut registry = self.read()?;
         let Some(enable) = check(&registry)? else {
@@ -2143,27 +2039,22 @@ impl Manager {
                 .flatten()
         });
         let own = self.own_publisher_unlocked(publisher.as_deref());
-        let credentials = match action {
-            // Where saved credentials can't be found, disabling and removing
-            // still go ahead, reporting it; activation can't.
-            "disable" | "remove" => self.credentials_revoking()?.map(Some).map_err(Some),
-            "enable" | "rollback" => Ok(Some(self.credentials_granting()?)),
-            _ => Ok(None),
-        };
+        let credentials = self.credentials();
         // Disabling and removing go ahead even if this fails: every later
-        // activation purges first.
-        let revoke = || match &credentials {
-            Ok(Some(credentials)) => credentials.purge(Some(id), &[]).err(),
-            Ok(None) => None,
-            Err(unavailable) => unavailable.clone(),
+        // activation forgets first.
+        let revoke = || {
+            let credentials = credentials.as_ref().map_err(Clone::clone)?;
+            credentials
+                .forget(Some(id))
+                .map_err(|error| format!("Couldn't remove saved credentials: {error}"))
         };
-        let authorized = |enabled: bool, manifest: &Manifest| match &credentials {
-            Ok(Some(credentials)) => self.purge_before(credentials, id, enabled, manifest),
-            _ => Err("Couldn't check saved credentials".into()),
+        let authorized = |enabled: bool, manifest: &Manifest| {
+            let credentials = credentials.as_ref().map_err(Clone::clone)?;
+            self.purge_before(credentials, id, enabled, manifest)
         };
         let mut incomplete = None;
         {
-            // Every check passes under the locks before any saved credential goes.
+            // Every check passes under the lock before any saved credential goes.
             let _lock = self.lock()?;
             let mut registry = self.read()?;
             if is_bundled(id) {
@@ -2180,7 +2071,7 @@ impl Manager {
                         if id == "buzz.channels" {
                             return Err("Channels is required and cannot be disabled".into());
                         }
-                        incomplete = revoke();
+                        incomplete = revoke().err();
                         registry.bundled_overrides.insert(id.into(), false);
                     }
                     _ => return Err("Bundled pages can only be enabled or disabled".into()),
@@ -2202,7 +2093,7 @@ impl Manager {
                         p.enabled = true;
                     }
                     "disable" => {
-                        incomplete = revoke();
+                        incomplete = revoke().err();
                         p.enabled = false;
                     }
                     "enable-update-checks" | "disable-update-checks" => {
@@ -2219,7 +2110,7 @@ impl Manager {
                     "remove" => {
                         // A failed receipt must leave the installed plugin's credentials intact.
                         automatic::remember_removal(self, id)?;
-                        incomplete = revoke();
+                        incomplete = revoke().err();
                         registry.installed.remove(id);
                     }
                     "rollback" => {
@@ -2334,9 +2225,9 @@ impl Manager {
         }
         let revision = hash(&release.bytes);
         before_commit();
-        let credentials = self.credentials_granting()?;
+        let credentials = self.credentials()?;
         {
-            // Every check passes under the locks before any saved credential goes.
+            // Every check passes under the lock before any saved credential goes.
             let _lock = self.lock()?;
             let mut registry = self.read()?;
             let plugin = registry
@@ -2453,9 +2344,8 @@ impl Manager {
     }
     pub fn recover(&self) -> Result<Catalog> {
         {
-            // Recovered plugins start over without any saved credential; none
-            // can be saved again until the defaults are committed.
-            let credentials = self.credentials_granting()?;
+            // Recovered plugins start over without any saved credential.
+            let credentials = self.credentials()?;
             let _lock = self.lock()?;
             let path = self.root.join("registry.json");
             if path.exists() {
@@ -2468,7 +2358,9 @@ impl Manager {
                 backup.as_file().sync_all().map_err(err)?;
                 backup.keep().map_err(err)?;
             }
-            credentials.purge(None, &[])?;
+            credentials
+                .forget(None)
+                .map_err(|error| format!("Couldn't remove saved credentials: {error}"))?;
             self.save(&Registry::default())?;
             atomic_write(&self.root.join(CHOICES_ONLY), b"")?;
         }
@@ -2740,18 +2632,18 @@ mod tests {
     };
     use std::collections::BTreeMap;
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::sync::Arc;
 
     /// A credential vault for `manager`'s home, at a native location in it,
     /// with fake keys and the baseline read now.
     fn test_vault(manager: &Manager) -> secret_vault::Vault {
-        let root = manager.vault.clone().unwrap();
         let custodian =
-            secret_vault::Custodian::new(&manager.home, "buzz-test", root.build()).unwrap();
-        let custody = root.custody().unwrap();
+            secret_vault::Custodian::new(&manager.home, "buzz-test", secret_vault::Build::Debug)
+                .unwrap();
+        let custody = custodian.custody().unwrap();
         secret_vault::Vault::open(
-            root,
+            secret_vault::home_id(&manager.home).unwrap(),
             custodian,
             Arc::new(secret_vault::tests::FakeKeys::default()),
             custody,
@@ -3995,18 +3887,14 @@ mod tests {
             manifest.host.unwrap().secrets.remove(0)
         };
         let vault = test_vault(&manager);
-        let namespace = secret_vault::namespace(&manager.home, &manager.profile).unwrap();
+        let profile = manager.credentials().unwrap();
         let owner = "a".repeat(64);
         let save = |slot| {
             vault
-                .save(&owner, &namespace, "example.page", slot, b"sk-test-DUMMY")
+                .save(&owner, &profile, "example.page", slot, b"sk-test-DUMMY")
                 .unwrap()
         };
-        let read = |slot| {
-            vault
-                .read(&owner, &namespace, "example.page", slot)
-                .map(drop)
-        };
+        let read = |slot| vault.read(&owner, &profile, "example.page", slot).map(drop);
         let one = release("https://one.example", "API key");
         manager.change("enable", "example.page").unwrap();
         save(&one);
@@ -4040,23 +3928,32 @@ mod tests {
         save(&one);
         manager.recover().unwrap();
         assert!(matches!(read(&one), Err(Error::Missing)));
-        // Unfound saved credentials aren't none: activation and recovery
-        // refuse, and nothing is purged until they're found again.
+        // Where saved credentials can't be forgotten, activation and
+        // recovery refuse and nothing is forgotten.
         release("https://one.example", "API key");
         save(&one);
-        let unfound =
-            Manager::open_with(temp.path().into(), "test", false, Err(Error::Unavailable)).unwrap();
+        // A folder where the incarnation file belongs can't be read or replaced.
+        let incarnations = manager.root.join("credential-incarnations.json");
+        let aside = manager.root.join("aside.json");
+        let block = || {
+            fs::rename(&incarnations, &aside).unwrap();
+            fs::create_dir(&incarnations).unwrap();
+        };
+        let unblock = || {
+            fs::remove_dir(&incarnations).unwrap();
+            fs::rename(&aside, &incarnations).unwrap();
+        };
+        block();
         for refused in [
-            unfound.change("enable", "example.page").map(drop),
-            unfound.recover().map(drop),
+            manager.change("enable", "example.page").map(drop),
+            manager.recover().map(drop),
         ] {
             let refused = refused.err().unwrap();
             assert!(
-                refused.starts_with("Couldn't check saved credentials"),
+                refused.starts_with("Couldn't remove saved credentials"),
                 "{refused}"
             );
         }
-        assert!(read(&one).is_ok());
         let enabled = |manager: &Manager| {
             let catalog = manager.catalog().unwrap();
             catalog
@@ -4064,38 +3961,20 @@ mod tests {
                 .iter()
                 .any(|p| p.manifest.id == "example.page" && p.enabled)
         };
-        assert!(!enabled(&unfound));
+        assert!(!enabled(&manager));
+        unblock();
+        assert!(read(&one).is_ok());
         manager.change("enable", "example.page").unwrap();
         assert!(matches!(read(&one), Err(Error::Missing)));
         // Turning a plugin off still goes ahead, saying what it couldn't do.
-        let disabled = unfound.change("disable", "example.page").err().unwrap();
+        block();
+        let disabled = manager.change("disable", "example.page").err().unwrap();
         assert!(
-            disabled.starts_with("Plugin disabled, but couldn't check"),
+            disabled.starts_with("Plugin disabled, but couldn't remove"),
             "{disabled}"
         );
         assert!(!enabled(&manager));
-        // Another identity's invalid vault stays as it is, unusable, and
-        // doesn't block activation.
-        release("https://one.example", "API key");
-        let other = root_owner_file(&manager, &"b".repeat(64));
-        fs::create_dir_all(other.parent().unwrap()).unwrap();
-        fs::write(&other, "{}").unwrap();
-        manager.change("enable", "example.page").unwrap();
-        assert_eq!(fs::read(&other).unwrap(), b"{}");
-        // One that can't be read blocks activation, which stays off.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            manager.change("disable", "example.page").unwrap();
-            fs::set_permissions(&other, fs::Permissions::from_mode(0o000)).unwrap();
-            let blocked = manager.change("enable", "example.page").err().unwrap();
-            fs::set_permissions(&other, fs::Permissions::from_mode(0o600)).unwrap();
-            assert!(
-                blocked.starts_with("Couldn't remove saved credentials"),
-                "{blocked}"
-            );
-            assert!(!enabled(&manager));
-        }
+        unblock();
         // A change refused under the locks removes nothing.
         release("https://one.example", "Key");
         save(&one);
@@ -4134,16 +4013,6 @@ mod tests {
         );
         assert!(read(&one).is_ok());
         assert_eq!(current(), (revision, previous));
-        // While the home's native location signs out, nothing gains authority,
-        // but turning a plugin off still removes its rows.
-        let cleanup = secret_vault::Cleanup::new(&serde_json::json!({})).unwrap();
-        let intent = secret_vault::Intent::new(false, false, None, "app".into(), None, cleanup);
-        assert!(vault.custodian().commit(&intent).unwrap());
-        let refused = manager.change("enable", "example.page").err().unwrap();
-        assert!(refused.contains("signing out"), "{refused}");
-        manager.change("disable", "example.page").unwrap();
-        vault.custodian().retire().unwrap();
-        assert!(matches!(read(&one), Err(Error::Missing)));
     }
 
     #[test]
@@ -4173,10 +4042,6 @@ mod tests {
         policy(&[]);
         let refused = manager.trust().check(Some(publisher), &own).unwrap_err();
         assert!(refused.contains("Plugin trust changed"), "{refused}");
-    }
-    fn root_owner_file(manager: &Manager, owner: &str) -> PathBuf {
-        let root = manager.vault.as_ref().unwrap();
-        root.folder().join("owners").join(format!("{owner}.vault"))
     }
 
     #[test]
@@ -4673,14 +4538,14 @@ mod tests {
         );
         newer.change("enable", "example.page").unwrap();
         let vault = test_vault(&newer);
-        let namespace = secret_vault::namespace(&newer.home, &newer.profile).unwrap();
+        let profile = newer.credentials().unwrap();
         let owner = "a".repeat(64);
         vault
-            .save(&owner, &namespace, "example.page", &slot, b"sk-test-DUMMY")
+            .save(&owner, &profile, "example.page", &slot, b"sk-test-DUMMY")
             .unwrap();
         let read = || {
             vault
-                .read(&owner, &namespace, "example.page", &slot)
+                .read(&owner, &profile, "example.page", &slot)
                 .map(drop)
         };
         let older = open("1.4.0");

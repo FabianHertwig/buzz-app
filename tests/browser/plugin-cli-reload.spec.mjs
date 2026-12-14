@@ -47,9 +47,6 @@ test("signature enforcement applies signed CLI updates and withdraws an unsigned
     }`;
     await writeFile(join(source, "plugin.js"), code("Before reload"));
     await signPackage(source);
-    // Test builds keep saved plugin credentials where the bridge does, never
-    // in the OS account's folder.
-    process.env.BUZZODZ_TEST_VAULT_HOME = join(home, "test-os-home");
     const command = (...args) =>
       run(cli, ["--home", home, "--profile", "proof", "plugin", ...args]);
     command("install", source);
@@ -164,7 +161,6 @@ test("signature enforcement applies signed CLI updates and withdraws an unsigned
     if (previousPolicy === undefined)
       delete process.env.BUZZ_REQUIRE_PLUGIN_SIGNATURES;
     else process.env.BUZZ_REQUIRE_PLUGIN_SIGNATURES = previousPolicy;
-    delete process.env.BUZZODZ_TEST_VAULT_HOME;
     await rm(temp, { recursive: true, force: true });
   }
 });

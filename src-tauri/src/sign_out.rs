@@ -6,8 +6,8 @@
 //! An erase also waits for every agent's supervisor to let go of its ownership lock.
 //! Finishing first advances a record beside the marker that is never removed, so
 //! a running copy can tell a sign-out finished while it let go of its locks.
-//! The accompanying intent names the storage and plugin home, so a launch
-//! elsewhere can finish it. Only the native marker authorizes deletion. The
+//! The accompanying intent names the storage and plugin home, so any launch
+//! sharing its record can finish it. Only the native marker authorizes deletion. The
 //! marker is staged beside the intent and renamed into place. If it is still
 //! staged, a later sign-out's count cannot prove this erase ran.
 use buzzodz_plugins::secret_vault;
@@ -126,11 +126,9 @@ pub(crate) struct Paths {
     pub(crate) pairing: String,
     /// Federated sessions' index, beside app data.
     pub(crate) federated: PathBuf,
-    /// This build's saved plugin credentials for the OS account, by plugin home.
-    domain: Result<secret_vault::Domain, secret_vault::Error>,
-    /// The plugin home this launch's plugins use, or why its folder can't be
+    /// The ID of the plugin home this launch's plugins use, or why it can't be
     /// found. Its credentials are optional: damage there disables them only.
-    home: Result<secret_vault::Root, secret_vault::Error>,
+    home: Result<String, secret_vault::Error>,
     /// This data folder and key store's sign-out record, or why it can't be
     /// found. Unavailable is never absence: a sign-out may be pending there.
     custodian: Result<secret_vault::Custodian, secret_vault::Error>,
@@ -171,7 +169,6 @@ impl Paths {
         others.retain(|path| *path != app_data);
         others.dedup();
         let build = secret_vault::Build::current();
-        let domain = secret_vault::Domain::os(build);
         let home = buzzodz_plugins::env_home(Some(app_data.clone()))?;
         Some(Self {
             marker: data.join(marker_name(identifier, buzz_credential_store::HUMAN_STORE)),
@@ -189,8 +186,7 @@ impl Paths {
             seeds: legacy_identifier::seeds(identifier)?,
             identifier: identifier.to_owned(),
             service: buzz_credential_store::HUMAN_STORE.to_owned(),
-            home: domain.clone().and_then(|domain| domain.home(&home)),
-            domain,
+            home: secret_vault::home_id(&home),
             custodian: secret_vault::Custodian::new(
                 &data,
                 buzz_credential_store::HUMAN_STORE,
@@ -264,7 +260,7 @@ fn real_dir(path: &Path) -> std::io::Result<bool> {
 /// `started` admits one sign-out per instance: after it commits, Buzz restarts
 /// or exits, so it is never cleared. `seen` is the finished record at launch: a
 /// change means a sign-out finished while this instance let go of its locks.
-/// The plugin home and its custody count fence a concurrent sign-out there too.
+/// The native location's custody count fences a concurrent sign-out there too.
 pub(crate) struct Instance {
     locks: Mutex<Locks>,
     marker: PathBuf,
@@ -272,18 +268,12 @@ pub(crate) struct Instance {
     seen: u64,
     started: AtomicBool,
     custodian: secret_vault::Custodian,
-    home: Option<secret_vault::Root>,
     custody: Option<u64>,
     warning: Option<&'static str>,
 }
 struct Locks {
     key: File,
     all: File,
-}
-/// A plugin home's finished count, `None` where it can't be read: its saved
-/// credentials are then unavailable, but Buzz still runs.
-fn custody(home: Option<&secret_vault::Root>) -> Option<u64> {
-    home.and_then(|home| home.custody().ok())
 }
 // `File` locking is Rust 1.89; credential-store and plugin-manager already need it.
 #[allow(clippy::incompatible_msrv)]
@@ -349,7 +339,7 @@ impl Instance {
         let signed_out = self
             .custodian
             .pending()
-            .map(|pending| pending.is_some() || custody(self.home.as_ref()) != self.custody);
+            .map(|pending| pending.is_some() || self.custodian.custody().ok() != self.custody);
         match (changed, signed_out) {
             (Ok(false), Ok(false)) => {
                 self.started.store(false, Ordering::SeqCst);
@@ -457,15 +447,7 @@ impl Startup<'_> {
         data_folder(paths)?;
         let locks = Locks::open(paths)?;
         // Finish recorded storage before a migration can move or copy it.
-        self.replay(custodian, None)?;
-        if let Ok(home) = &paths.home {
-            if let Ok(Some(binding)) = home.binding() {
-                if binding.admits(custodian).is_err() {
-                    let slot = secret_vault::Custodian::recorded(&binding);
-                    self.replay(&slot, Some(home.home()))?;
-                }
-            }
-        }
+        self.replay(custodian)?;
         legacy_identifier::migrate(
             &paths.moves,
             &paths.seeds,
@@ -488,34 +470,30 @@ impl Startup<'_> {
             }
             locks.release(true)?;
             if recorded {
-                self.replay(custodian, None)?;
+                self.replay(custodian)?;
             } else if let Some(choices) = marker {
                 self.recover(paths, custodian, choices, None)?;
                 handoff();
             }
         }
         migrate_agents::migrate(paths, &locks.all)?;
-        let home = paths.home.as_ref().ok().cloned();
         Ok(Instance {
             marker: paths.marker.clone(),
             finished: paths.finished.clone(),
             seen: finished(&paths.finished).map_err(failed)?,
             started: AtomicBool::new(false),
             custodian: custodian.clone(),
-            custody: custody(home.as_ref()),
-            home,
+            // `None` where it can't be read: saved credentials are then
+            // unavailable, but Buzz still runs.
+            custody: custodian.custody().ok(),
             warning: self.warning,
             locks: Mutex::new(locks),
         })
     }
 
-    /// A different native location may only finish the sign-out naming the
-    /// plugin home bound there. It must not open over a failed native step.
-    fn replay(&mut self, slot: &secret_vault::Custodian, home: Option<&str>) -> Result<(), String> {
+    /// It must not open over a failed native step.
+    fn replay(&mut self, slot: &secret_vault::Custodian) -> Result<(), String> {
         while let Some(intent) = pending_intent(slot)? {
-            if home.is_some() && intent.home.as_deref() != home {
-                break;
-            }
             let (recorded, before) = recorded_owed(self.launch, slot, &intent)?;
             self.recover(&recorded, slot, intended(&intent), Some((&intent, before)))?;
             handoff();
@@ -523,8 +501,7 @@ impl Startup<'_> {
         Ok(())
     }
 
-    /// Both local and routed launches decide under the originating folder's
-    /// locks. A change while waiting restarts discovery with the right locks.
+    /// A launch decides under the recorded storage's locks. A change while waiting restarts discovery with the right locks.
     fn recover(
         &mut self,
         paths: &Paths,
@@ -712,24 +689,6 @@ fn intended(owed: &secret_vault::Intent) -> Choices {
         remove_agents: owed.remove_agents,
     }
 }
-/// The plugin home a sign-out names, held alone with its catalog; `None`
-/// when that home is bound to another data folder, so it has nothing saved
-/// from `slot`'s. Waits briefly for credentials in use.
-fn completing<'a>(
-    root: &'a secret_vault::Root,
-    slot: &secret_vault::Custodian,
-) -> Result<Option<secret_vault::Completion<'a>>, secret_vault::Error> {
-    let mut outcome = None;
-    wait_for(|| match root.complete_for(slot) {
-        Err(secret_vault::Error::Busy) => Err(()),
-        other => {
-            outcome = Some(other);
-            Ok(())
-        }
-    });
-    outcome.unwrap_or(Err(secret_vault::Error::Busy))
-}
-
 impl Startup<'_> {
     /// Retire the intent last. Only a completed cleanup with leftovers needs
     /// a warning. Required failures keep the intent for the next launch.
@@ -747,36 +706,19 @@ impl Startup<'_> {
                 left = true;
             }
         };
-        let root = owed
-            .home
-            .as_ref()
-            .map(|id| paths.domain.clone().and_then(|domain| domain.recorded(id)));
-        // Held until the record goes, so no credential is used meanwhile.
-        let completion = match &root {
-            Some(Ok(root)) => match completing(root, slot) {
-                Ok(completion) => completion,
-                Err(error) => {
-                    optional(Err(error));
-                    None
-                }
-            },
-            Some(Err(error)) => {
-                optional(Err(error.clone()));
-                None
+        // This native location's apps are held off by the locks taken, so
+        // no credential is used meanwhile.
+        match &owed.home {
+            Some(home) => {
+                let keys = paths.vault_keys.as_ref();
+                optional(match (&owed.owner, owed.wipe) {
+                    (_, true) => slot.remove_all(keys, home),
+                    (Some(owner), false) => slot.retire_owner(keys, home, owner),
+                    (None, false) => Ok(()),
+                });
             }
-            // Named none, perhaps because its plugin home couldn't be found then.
-            None => {
-                optional(paths.home.as_ref().map(drop).map_err(Clone::clone));
-                None
-            }
-        };
-        if let Some(completion) = &completion {
-            let keys = paths.vault_keys.as_ref();
-            optional(match (&owed.owner, owed.wipe) {
-                (_, true) => completion.remove_all(keys),
-                (Some(owner), false) => completion.retire_owner(keys, owner),
-                (None, false) => Ok(()),
-            });
+            // Named none, because its plugin home couldn't be found then.
+            None => optional(paths.home.as_ref().map(drop).map_err(Clone::clone)),
         }
         if let Some(choices) = native {
             finish(
@@ -790,9 +732,8 @@ impl Startup<'_> {
         // when this launch uses another folder, before allowing any new sign-in.
         let count = finished(&paths.finished).map_err(failed)?;
         reconcile_sign_outs(&paths.finished, count, || Ok(()), sync_folder)?;
-        if let Some(completion) = &completion {
-            optional(completion.advance_custody());
-        }
+        slot.advance_custody()
+            .map_err(|error| format!("record the finished sign-out: {error}"))?;
         slot.retire()
             .map_err(|error| format!("remove the sign-out record: {error}"))?;
         if left {
@@ -1137,12 +1078,10 @@ fn fenced() -> Failure {
 
 /// Revoke paired tools, commit intent, close signing, then run `shutdown`.
 /// Deleting is left to the next launch. The intent names `owner`, who is
-/// signed in now, where this launch keeps its storage and, once something
-/// was saved there, its plugin home; it is recorded beside app data, so
-/// every copy using it sees it. A home with nothing saved yet is left out,
-/// so a first save racing this sign-out is kept, never removed later. The
-/// launch that finishes it removes a named home's credentials only if that
-/// home is bound here then.
+/// signed in now, where this launch keeps its storage and its plugin home;
+/// it is recorded beside app data, so every copy using it sees it. The
+/// launch that finishes it removes that home's credentials at this native
+/// location.
 /// Its choices then go in the marker too, so an older Buzz opened next still
 /// does the local cleanup. Two files can't commit together: a failure between
 /// them leaves the intent and a prepared marker only a newer Buzz sees.
@@ -1195,20 +1134,9 @@ where
             return Err(refuse(NOT_PREPARED));
         }
     };
-    // Only a home checked to hold nothing is left out. A home bound elsewhere
-    // keeps its credentials, which this launch can't use; one whose binding
-    // can't be read, or is missing where something was saved, might be bound
-    // here, so the next launch tries and reports what it can't remove. One
-    // that can't be found is left out: its credentials are optional.
+    // A home that can't be found is left out: its credentials are optional.
     let home = match &paths.home {
-        Ok(home) => match home.binding() {
-            Ok(None) => None,
-            Ok(Some(_)) => Some(home.home().to_owned()),
-            Err(error) => {
-                eprintln!("buzz: saved plugin credentials may remain: {error}");
-                Some(home.home().to_owned())
-            }
-        },
+        Ok(home) => Some(home.clone()),
         Err(error) => {
             eprintln!("buzz: saved plugin credentials may remain: {error}");
             None

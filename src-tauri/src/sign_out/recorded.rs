@@ -170,21 +170,19 @@ impl Paths {
         if !buzzodz_plugins::secret_vault::valid_viewer(&cleanup.pairing) {
             return Err("sign-out paired tools");
         }
-        // No wiped folder may hold another, the locks and records beside app
-        // data, or any plugin home's saved credentials.
+        // No wiped folder may hold another, or the locks and records beside
+        // app data.
         let targets: Vec<&Path> = std::iter::once(app_data.as_path())
             .chain(others.iter().map(PathBuf::as_path))
             .chain([backups.as_path()])
             .collect();
-        let vault = self.domain.as_ref().ok().map(|domain| domain.folder());
         for (index, target) in targets.iter().enumerate() {
             let protected = targets
                 .iter()
                 .enumerate()
                 .filter(|(other, _)| *other != index)
                 .map(|(_, path)| *path)
-                .chain([data.as_path()])
-                .chain(vault.as_deref());
+                .chain([data.as_path()]);
             if protected.into_iter().any(|path| path.starts_with(target)) {
                 return Err("sign-out folders overlap");
             }
@@ -216,7 +214,6 @@ impl Paths {
                         custodian.build(),
                     )
                 }),
-            domain: self.domain.clone(),
             home: self.home.clone(),
             vault_keys: self.vault_keys.clone(),
             release: self.release.clone(),

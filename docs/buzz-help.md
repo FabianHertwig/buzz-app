@@ -867,9 +867,9 @@ computer running Buzz, then select **Retry upload**.
   Buzz won't try again. Saved plugin credentials stay unavailable until Buzz
   opens again; after that, restored storage or a later sign-in could make
   them usable.
-- **Sign out of Buzz didn't finish**. Buzz stops before opening the account,
-  even if you started it from a different data folder. Close other copies,
-  allow access to the OS credential store and open Buzz again to retry.
+- **Sign out of Buzz didn't finish**. Buzz stops before opening the account.
+  Close other copies, allow access to the OS credential store and open Buzz
+  again to retry.
 - If **another sign-out interrupted your erase**, Buzz left data in place
   to protect a newer sign-in. Reopen Buzz and choose **Sign out and erase**
   again if you still want to remove the local data.

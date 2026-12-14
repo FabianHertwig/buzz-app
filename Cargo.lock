@@ -1133,6 +1133,7 @@ dependencies = [
 name = "buzz-credential-store"
 version = "0.1.0"
 dependencies = [
+ "dbus-secret-service",
  "dirs 6.0.0",
  "hex",
  "keyring 3.6.3",
@@ -1140,6 +1141,7 @@ dependencies = [
  "security-framework",
  "sha2 0.11.3",
  "tempfile",
+ "windows-sys 0.60.2",
  "zeroize",
 ]
 
@@ -1248,10 +1250,8 @@ dependencies = [
  "base64 0.23.1",
  "bech32",
  "buzz-credential-store",
- "buzzodz-plugins",
  "cap-fs-ext",
  "cap-std",
- "chacha20poly1305 0.10.1",
  "crc32fast",
  "dirs 6.0.0",
  "dotenvy",

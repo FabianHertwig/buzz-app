@@ -85,58 +85,28 @@ but can't run a package that declares slots. After an update, use **Roll
 back** to restore a compatible version if available. Entering a credential
 isn't available yet.
 
-Saved values live outside every app data folder, profile and
-plugin home, under the OS account's home in
-`.buzz-plugin-vaults/<build>/<home ID>/`, one folder per plugin home. Copies of
-Buzz using the same plugin home share its saved credentials; a copy using
-another plugin home never sees or removes them. Plugin profiles in one home
-keep their values apart but share that home's keys and cleanup.
+Saved values live only in the OS credential store: one item per build, plugin
+home, app data location and signed-in identity, holding every value that
+identity saved there. Copies of Buzz using the same plugin home and data
+folder share them; any other copy never sees or removes them. Plugin profiles
+in one home keep their values apart in the same item. Items name plugins and
+slots only by hashes. On Windows an item holds at most 2,560 bytes, so a save
+that would exceed it is refused until you clear another credential.
 
-Buzz creates the vault folder on the first attempt to save a credential.
-Once the folder exists, reading or managing credentials can create lock
-files. Only saving can create a key. Buzz treats an absent vault folder as
-empty and refuses an unsafe, unreadable or partially written vault.
-
-`.buzz-plugin-vaults` may be a link to a folder of your choice, but the folders
-Buzz makes inside it can't be links. On macOS and Linux, that folder and the
-ones Buzz makes in it must be yours and writable by no other account, or saved
-credentials are refused. Buzz checks those folders, not the path to them, so
-choose a location whose path other accounts can't replace.
-
-The first save binds the plugin home, permanently, to the app data location
-that saved it. Only Buzz using that data folder can save, read, clear or reset
-the home's credentials; another copy, or the `buzzodz` CLI, can still manage
-plugins there. Neither Reset nor Sign out and erase removes that binding, even
-after a failed first save. So if you keep a custom plugin home (`--home` or
-`BUZZODZ_HOME`) but move or lose the app data folder that saved in it, that
-home can't save or use credentials again. Buzz doesn't move or take over
-another location's credentials.
-
-Each value is encrypted with a key from the OS credential store that belongs
-to that plugin home, build and signed-in identity, bound to its home, profile,
-plugin, slot and request policy. The plugin, slot, profile hash and identity
-stay readable so management can remove rows without any key; that metadata is
-only checked for shape until a row is decrypted.
-
-- A row whose key is missing, denied or wrong is unreadable, never treated as
-  absent. Only an explicit reset clears it. Reading never creates a key.
 - Changing a slot's request policy, disabling, uninstalling or recovering a
-  plugin removes its saved values before the change applies. Changing only a
-  label keeps them. While any credential is in use, plugin management may
-  briefly report it's busy, even for an unrelated plugin.
+  plugin forgets its saved values before the change applies, by changing
+  `credential-incarnations.json` beside the profile's registry. Changing only
+  a label keeps them. Returning to an earlier policy never brings a value
+  back. Plugin management never reads or writes the credential store; the
+  next save for that identity drops the forgotten values.
+- A malformed item is unreadable, never treated as absent. Only an explicit
+  reset clears it. Reading never creates an item.
 - Sign out is recorded beside the app's data, shared by every copy using that
-  data folder, and the next launch finishes it: it removes the departing
-  identity's key and saved values from the plugin home bound there, and Sign out
-  and erase removes every identity's. Credentials in a plugin home bound
-  elsewhere are left alone, and so is anything first saved in a plugin home
-  that held nothing when you signed out. Until the sign-out finishes, saved
-  credentials refuse every use, and enabling, installing, updating, rolling
-  back or recovering a plugin is refused too. Disabling and removing still
-  work, and report when they couldn't remove saved values.
-- If the copy whose data folder a plugin home is bound to signs out and
-  doesn't finish, any copy using that plugin home finishes the recorded cleanup
-  at launch, without taking over the credentials. If an older build started
-  a separate sign-out there, open that copy to finish its own request.
+  data folder, and the next launch there finishes it: it deletes the departing
+  identity's item for the plugin home, and Sign out and erase deletes every
+  identity's, found by name. Until the sign-out finishes, saved credentials
+  refuse every use. A copy that was running when another finished a sign-out
+  refuses them until it restarts.
 - Older builds can finish the native sign-out or erase using the same marker.
   Saved plugin credentials stay unavailable until a newer Buzz finishes their
   cleanup. It preserves keys and data created after the native sign-out.
@@ -146,32 +116,16 @@ only checked for shape until a row is decrypted.
   warns you to request the erase again so it can protect any newer data.
   Sign out and erase is unavailable while `.buzz-foundation` is a link.
 - If the human key or other required data couldn't be removed, Buzz stops
-  before opening the account, even when it started from another data folder.
-  The next launch retries the unfinished work.
+  before opening the account. The next launch retries the unfinished work.
 - If Buzz can't read a pending sign-out, it doesn't start and removes nothing.
   Open the newest Buzz you've used: an older build can't read a newer build's
   record. If it still won't start, the record is damaged or its folders can't
   be trusted. Leave it in place and ask for help in the Buzz community.
-  Deleting, renaming or changing the permissions of the record or vault folder
-  can leave keys you meant to erase.
-- If a plugin home's credentials folder can't be checked, or has lost a file
-  its first save made, Buzz still opens, but that home's saved credentials are
-  unavailable. Signing out still finishes: removing saved credentials is its
-  only optional step. If a credential is in use, the credential store refuses,
-  or the folder is damaged or missing, Buzz removes your key and local data as
-  usual, warns that some saved credentials may remain, and opens without using
-  any until it opens again. It won't try to remove them again, so restoring
-  their storage, or signing in again later, could make them usable. If the
-  plugin home itself can't be found when you sign out, its credentials are left,
-  and Buzz may not warn. Restoring an older copy of these folders isn't
-  detected: Buzz works from what it finds.
-- On macOS and Linux, files and folders are synced before a first key is
-  created, so an erase finds every key even after a crash or power loss. Windows
-  flushes files but can't flush folder entries: after a Windows crash or power
-  loss, a home's binding, a new owner's registration, a pending sign-out, its
-  finished record, a saved change or a removal may be lost. Buzz then works
-  from what the disk kept, so a key may outlive an erase, or a sign-out may need
-  repeating.
+- Removing saved credentials is a sign-out's only optional step. If the
+  credential store refuses, Buzz removes your key and local data as usual,
+  warns that some saved credentials may remain, and won't try again, so
+  signing in again later could make them usable. If the plugin home can't be
+  found when you sign out, its credentials are left.
 
 Being in the same process also means a React error boundary can't contain an
 infinite loop or undo a side effect. If a plugin freezes startup, launch with
