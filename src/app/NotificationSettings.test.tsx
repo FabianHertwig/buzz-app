@@ -574,6 +574,7 @@ it("selects and restores Silent for every category, stops previews, and can rest
   expect(service.snapshot().preferences.sounds).toEqual({
     direct: "silent",
     mention: "silent",
+    "channel-wide": "doo",
     thread: "silent",
     agent: "flutter",
   });
