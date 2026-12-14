@@ -1,6 +1,8 @@
 import { afterEach, expect, test, vi } from "vitest";
+import { intentWire } from "./activity-api";
 import { createActivityStore } from "./activity-store";
 import {
+  ADOPT_WAIT_MS,
   browserActivityStorage,
   purgeActivityStorage,
 } from "./activity-storage";
@@ -1648,7 +1650,49 @@ function sharedWindows() {
     removeItem: (key: string) => void values.delete(key),
   });
   const scope = relayPartition(`wss://${crypto.randomUUID()}.example`, ME);
-  return () => browserActivityStorage(scope);
+  return Object.assign(() => browserActivityStorage(scope), { scope });
+}
+
+/** Holds the partition's adoption lock, as a window stalled mid-adoption
+ * would, until `release`. */
+async function stallAdoption(scope: string) {
+  let release = () => {};
+  const held = new Promise<void>((granted) => {
+    void navigator.locks.request(
+      `buzz-activity-adopt:${scope}`,
+      () =>
+        new Promise<void>((done) => {
+          release = done;
+          granted();
+        }),
+    );
+  });
+  await held;
+  return () => release();
+}
+
+const unreadBody = {
+  intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+};
+
+/** A first window whose mark is in flight, unanswered, and a second window
+ * opened beside it. */
+async function twoWindows() {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage: open() });
+  await first.sync();
+  first.settleCarryover();
+  const writes = holdWrites(relay);
+  void first.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  const other = scriptedRelay();
+  other.read({ rows: [], marker: "101.0" });
+  const second = createActivityStore({ host: other.host, storage: open() });
+  await second.sync();
+  await adoption();
+  return { first, other, second };
 }
 
 /** Long enough for a start's adoption to run. */
@@ -1759,6 +1803,112 @@ test("a mark made while a start adopts a closed window's marks goes after them",
       ],
     },
   ]);
+});
+
+test("a window that closes while another runs hands its unanswered mark to the other's next read", async () => {
+  const { first, other, second } = await twoWindows();
+  expect(other.writes()).toEqual([]);
+  first.dispose();
+  await adoption();
+  other.write(applied(1));
+  other.read({ rows: [], marker: "102.0" });
+  await second.sync();
+  await vi.waitFor(() =>
+    expect(other.writes().map((request) => request.body)).toEqual([unreadBody]),
+  );
+});
+
+test("a closed window's mark gives way to one the running window made since for the same conversation", async () => {
+  const { first, other, second } = await twoWindows();
+  other.write(applied(1));
+  other.read({ rows: [], marker: "102.0" });
+  await second.send([markThrough]);
+  first.dispose();
+  await adoption();
+  other.read({ rows: [], marker: "103.0" });
+  await second.sync();
+  await adoption();
+  expect(other.writes().map((request) => request.body)).toEqual([
+    { intents: [intentWire(markThrough)] },
+  ]);
+});
+
+test("a window whose lock is refused still sends its marks", async () => {
+  vi.stubGlobal("navigator", {
+    locks: {
+      request: () => Promise.reject(new Error("SecurityError")),
+      query: async () => ({}),
+    },
+  });
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({ host: relay.host, storage: open() });
+  await store.sync();
+  store.settleCarryover();
+  relay.write(applied(1));
+  await store.send([markUnread]);
+  expect(relay.writes().map((request) => request.body)).toEqual([unreadBody]);
+});
+
+test("a start waits only so long for a stalled window's adoption", async () => {
+  const open = sharedWindows();
+  const release = await stallAdoption(open.scope);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const store = createActivityStore({ host: relay.host, storage: open() });
+  await store.sync();
+  store.settleCarryover();
+  relay.write(applied(1));
+  const sending = store.send([markUnread]);
+  await vi.advanceTimersByTimeAsync(ADOPT_WAIT_MS - 1);
+  expect(relay.writes()).toEqual([]);
+  await vi.advanceTimersByTimeAsync(1);
+  await sending;
+  expect(relay.writes().map((request) => request.body)).toEqual([unreadBody]);
+  release();
+});
+
+test("a window cleared while it waits to adopt takes no closed window's marks", async () => {
+  const open = sharedWindows();
+  const relay = scriptedRelay();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage: open() });
+  await first.sync();
+  first.settleCarryover();
+  const writes = holdWrites(relay);
+  void first.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  first.dispose();
+  const release = await stallAdoption(open.scope);
+  const other = scriptedRelay();
+  other.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const second = createActivityStore({ host: other.host, storage: open() });
+  second.clear();
+  release();
+  await second.sync();
+  await adoption();
+  expect(other.writes()).toEqual([]);
+});
+
+test("rows a read dropped for a channel the roster lacked come back once it has it", async () => {
+  let joined = false;
+  const { relay, store } = loaded([conversationRow(DM, { kind: "dm" })]);
+  await store.sync();
+  store.retain((id) => joined || id !== CHANNEL);
+  // Joined on another device: a `since` read brings the channel's row
+  // before this roster has it.
+  relay.read({ rows: [conversationRow(CHANNEL)], marker: "101.0" });
+  await store.sync();
+  expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
+  joined = true;
+  relay.read(
+    firstPage([conversationRow(DM, { kind: "dm" }), conversationRow(CHANNEL)]),
+  );
+  await store.sync();
+  expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500");
+  expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
 });
 
 test("marks close together share the read that brings their totals", async () => {
