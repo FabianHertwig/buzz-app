@@ -120,6 +120,7 @@ export function InlineThreadSheet({
   rootId,
   messageId,
   linkNavigation,
+  revealsFocus = true,
   composerOpening,
   tall,
   seen,
@@ -142,6 +143,10 @@ export function InlineThreadSheet({
   /** The reply a link named, which the thread opens at. */
   messageId?: string | undefined;
   linkNavigation?: PageNavigation | undefined;
+  /** False when the sheet draws behind something the person chose while it
+   * was held: neither its reply box nor a linked reply takes focus as it is
+   * revealed. */
+  revealsFocus?: boolean | undefined;
   composerOpening?: ThreadPanelProps["composerOpening"];
   /** A layer sits over it: it grows to fit that layer until it closes. */
   tall: boolean;
@@ -167,6 +172,8 @@ export function InlineThreadSheet({
   const [placeholder] = useState(() => guessPlaceholder(rootId));
   // The reply box takes focus once the thread is drawn, not while hidden.
   const [focusRequest, setFocusRequest] = useState(0);
+  const revealFocus = useRef(revealsFocus);
+  revealFocus.current = revealsFocus;
   // A visit a page may claim is offered before the sheet draws: the view
   // beneath stays as it is until no page takes it, so a claimed thread opens
   // straight to its page.
@@ -229,7 +236,12 @@ export function InlineThreadSheet({
         }
         containsComposer
         tall={tall}
-        quick={{ placeholder, onReveal: () => setFocusRequest(1) }}
+        quick={{
+          placeholder,
+          onReveal: () => {
+            if (revealFocus.current) setFocusRequest(1);
+          },
+        }}
         spotlight={intro}
         onSpotlightAnchor={setAnchor}
         onMoveToTab={() => {
@@ -251,6 +263,7 @@ export function InlineThreadSheet({
                   <ConversationThread
                     messageId={messageId ?? rootId}
                     revealSelected={messageId !== undefined}
+                    revealFocus={revealsFocus}
                     linkNavigation={linkNavigation}
                     composerOpening={composerOpening}
                     focusRequest={focusRequest}

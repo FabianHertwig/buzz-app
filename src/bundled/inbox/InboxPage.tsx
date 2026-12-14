@@ -1,6 +1,7 @@
 import { viewerMember } from "../../features/relay/membership";
 import {
   type ReactNode,
+  type RefObject,
   useCallback,
   useEffect,
   useId,
@@ -27,6 +28,7 @@ import {
   hasUnread,
   InboxRowButton,
   ReactionRowButton,
+  type RowIdentity,
   rowIdentity,
   rowProfileIds,
 } from "./InboxRow";
@@ -283,6 +285,13 @@ type InboxViewProps = {
 };
 
 const never = () => false;
+
+/** A row's stable click, which runs the latest committed render's handler.
+ * Built outside the component so it holds only the ref and the id: a closure
+ * made in a render would keep that render's whole scope alive. */
+const latestClick =
+  (clicks: RefObject<Map<string, () => void>>, id: string) => () =>
+    clicks.current.get(id)?.();
 
 /** The conversation list is Inbox's first tab; conversations open beside it. */
 export function InboxView({ tabs: Tabs, ...props }: InboxViewProps) {
@@ -592,6 +601,10 @@ function InboxList({
     unread: boolean;
     anchor?: HTMLElement;
   }>();
+  /** The menu that is closing, whose action stays while it animates out. */
+  const [closing, setClosing] = useState<typeof menu>();
+  /** The row a context gesture pressed, until Base UI decides to open. */
+  const pressed = useRef<{ id: string; unread: boolean }>(undefined);
   const active = useRef(false);
   const busy = useRef(false);
   const failedMutation = useRef<
@@ -860,6 +873,37 @@ function InboxList({
     selection.snapshot,
   );
   const name = useIdentityNames(session.names);
+  // Memoized rows skip while their item, names and channel hold.
+  const identityOf = useMemo(() => {
+    const identities = new WeakMap<InboxItem, RowIdentity>();
+    return (item: InboxItem) => {
+      let identity = identities.get(item);
+      if (!identity) {
+        const channel = channelById.get(item.channelId);
+        identity = rowIdentity(item, channel, profiles, name);
+        identities.set(item, identity);
+      }
+      return identity;
+    };
+  }, [channelById, profiles, name]);
+  // Each row keeps one click handler, which runs the latest committed render's.
+  const latestClicks = useRef(new Map<string, () => void>());
+  const rowClicks = useRef(new Map<string, () => void>());
+  const renderedClicks = new Map<string, () => void>();
+  useLayoutEffect(() => {
+    latestClicks.current = renderedClicks;
+    for (const id of rowClicks.current.keys())
+      if (!renderedClicks.has(id)) rowClicks.current.delete(id);
+  });
+  const rowClick = (id: string, run: () => void) => {
+    renderedClicks.set(id, run);
+    let click = rowClicks.current.get(id);
+    if (!click) {
+      click = latestClick(latestClicks, id);
+      rowClicks.current.set(id, click);
+    }
+    return click;
+  };
   const profileGeneration = useProfileGeneration(session.profiles);
   useEffect(() => {
     // A settled discovery revision can retire earlier optional profile reads.
@@ -1214,6 +1258,27 @@ function InboxList({
       />
     </header>
   );
+  // The message row under a press or key, with its read state then.
+  const menuTarget = (element: Element) => {
+    const id = element.closest<HTMLElement>("li[data-inbox-menu]")?.dataset
+      .inboxRow;
+    const item = id ? visible.find((entry) => entry.id === id) : undefined;
+    return item && { id: item.id, unread: hasUnread(item) };
+  };
+  const press = (element: Element) => {
+    pressed.current = menuTarget(element);
+    return pressed.current;
+  };
+  const shown = menu ?? closing;
+  const shownItem = shown && visible.find((item) => item.id === shown.id);
+  const shownIdentity =
+    shownItem &&
+    rowIdentity(
+      shownItem,
+      channelById.get(shownItem.channelId),
+      profiles,
+      name,
+    );
   return (
     <div data-buzz-ui="" className={styles.page}>
       <div ref={workspace} className={styles.workspace}>
@@ -1284,116 +1349,138 @@ function InboxList({
                   />
                 </div>
               )}
-            <ul
-              ref={listRef}
-              className={styles.list}
-              aria-label="Activity"
-              aria-busy={pending}
+            {/* One context menu for the list: a Base UI menu root on every row
+                made each list render measurably slower. A press or key over a
+                message row opens its menu; elsewhere keeps the native menu. */}
+            <ContextMenuRoot
+              // A row that leaves the list closes its menu, as when each row
+              // hosted its own.
+              open={!!menu && !!shownItem}
+              onOpenChange={(open) => {
+                if (open) {
+                  if (pressed.current) setMenu(pressed.current);
+                  return;
+                }
+                setClosing(menu);
+                setMenu(undefined);
+              }}
+              onOpenChangeComplete={(open) => {
+                if (!open) setClosing(undefined);
+              }}
             >
-              {rows.map((row) => {
-                if (row.kind === "reaction") {
+              <ContextMenuTrigger
+                render={
+                  <ul
+                    ref={listRef}
+                    className={styles.list}
+                    aria-label="Activity"
+                    aria-busy={pending}
+                  />
+                }
+                onContextMenu={(event) => {
+                  if (press(event.target as Element)) return;
+                  event.preventBaseUIHandler();
+                  // Base UI's document listener would cancel the native menu.
+                  event.stopPropagation();
+                }}
+                onTouchStart={(event) => {
+                  if (!press(event.target as Element))
+                    event.preventBaseUIHandler();
+                }}
+                onKeyDown={(event) => {
+                  if (
+                    event.key !== "ContextMenu" &&
+                    !(event.shiftKey && event.key === "F10")
+                  )
+                    return;
+                  const target = menuTarget(event.target as Element);
+                  if (!target) return;
+                  event.preventDefault();
+                  setMenu({ ...target, anchor: event.target as HTMLElement });
+                }}
+              >
+                {rows.map((row) => {
+                  if (row.kind === "reaction") {
+                    const item = row.item;
+                    return (
+                      <li
+                        key={item.id}
+                        className={styles.row}
+                        data-inbox-row={item.id}
+                      >
+                        <ReactionRowButton
+                          item={item}
+                          session={session}
+                          profiles={profiles}
+                          name={name}
+                          channel={channelById.get(item.channelId)}
+                          time={relativeTimestamp(item.createdAt)}
+                          selected={selectedId === item.id}
+                          onClick={rowClick(item.id, () => {
+                            const target: PageTabTarget = {
+                              ...tabTarget(
+                                {
+                                  channelId: item.channelId,
+                                  messageId: item.message.id,
+                                  ...(item.message.threadRootId && {
+                                    rootId: item.message.threadRootId,
+                                  }),
+                                  thread: !!item.message.threadRootId,
+                                },
+                                channelById.get(item.channelId),
+                              ),
+                              messageId: item.message.id,
+                            };
+                            offerThread(target, (offered) => {
+                              const shown = openTab(target);
+                              setOpened(shown ? target : undefined);
+                              cancelRetry();
+                              setSelectedTarget({
+                                channelId: item.channelId,
+                                messageId: item.message.id,
+                                reaction: item.id,
+                              });
+                              if (!shown)
+                                void navigator.open({
+                                  version: 1,
+                                  kind: "conversation",
+                                  scope,
+                                  channelId: item.channelId,
+                                  messageId: item.message.id,
+                                  ...(item.message.threadRootId
+                                    ? {
+                                        threadRootId: item.message.threadRootId,
+                                        // Pages already declined it.
+                                        ...(!offered && {
+                                          messageLink: "thread" as const,
+                                        }),
+                                      }
+                                    : {}),
+                                });
+                            });
+                          })}
+                        />
+                      </li>
+                    );
+                  }
                   const item = row.item;
+                  const channel = channelById.get(item.channelId);
+                  const identity = identityOf(item);
+                  const { sender, context } = identity;
+                  const unread = hasUnread(item);
+                  const readable = unread && canRead;
                   return (
                     <li
                       key={item.id}
-                      className={styles.row}
                       data-inbox-row={item.id}
+                      data-inbox-menu=""
+                      className={styles.row}
+                      data-unread={unread || undefined}
+                      data-action={readable || undefined}
+                      data-selected={selectedId === item.id || undefined}
                     >
-                      <ReactionRowButton
-                        item={item}
-                        session={session}
-                        profiles={profiles}
-                        name={name}
-                        channel={channelById.get(item.channelId)}
-                        selected={selectedId === item.id}
-                        onClick={() => {
-                          const target: PageTabTarget = {
-                            ...tabTarget(
-                              {
-                                channelId: item.channelId,
-                                messageId: item.message.id,
-                                ...(item.message.threadRootId && {
-                                  rootId: item.message.threadRootId,
-                                }),
-                                thread: !!item.message.threadRootId,
-                              },
-                              channelById.get(item.channelId),
-                            ),
-                            messageId: item.message.id,
-                          };
-                          offerThread(target, (offered) => {
-                            const shown = openTab(target);
-                            setOpened(shown ? target : undefined);
-                            cancelRetry();
-                            setSelectedTarget({
-                              channelId: item.channelId,
-                              messageId: item.message.id,
-                              reaction: item.id,
-                            });
-                            if (!shown)
-                              void navigator.open({
-                                version: 1,
-                                kind: "conversation",
-                                scope,
-                                channelId: item.channelId,
-                                messageId: item.message.id,
-                                ...(item.message.threadRootId
-                                  ? {
-                                      threadRootId: item.message.threadRootId,
-                                      // Pages already declined it.
-                                      ...(!offered && {
-                                        messageLink: "thread" as const,
-                                      }),
-                                    }
-                                  : {}),
-                              });
-                          });
-                        }}
-                      />
-                    </li>
-                  );
-                }
-                const item = row.item;
-                const channel = channelById.get(item.channelId);
-                const identity = rowIdentity(item, channel, profiles, name);
-                const { sender, context } = identity;
-                const unread = hasUnread(item);
-                const readable = unread && canRead;
-                const menuUnread = menu?.id === item.id ? menu.unread : unread;
-                return (
-                  <li
-                    key={item.id}
-                    data-inbox-row={item.id}
-                    className={styles.row}
-                    data-unread={unread || undefined}
-                    data-action={readable || undefined}
-                    data-selected={selectedId === item.id || undefined}
-                  >
-                    <ContextMenuRoot
-                      open={menu?.id === item.id}
-                      onOpenChange={(open) =>
-                        setMenu(open ? { id: item.id, unread } : undefined)
-                      }
-                    >
-                      <ContextMenuTrigger
-                        render={
-                          <div
-                            className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
-                          />
-                        }
-                        onKeyDown={(event) => {
-                          if (
-                            event.key === "ContextMenu" ||
-                            (event.shiftKey && event.key === "F10")
-                          ) {
-                            event.preventDefault();
-                            setMenu({
-                              id: item.id,
-                              unread,
-                              anchor: event.target as HTMLElement,
-                            });
-                          }
-                        }}
+                      <div
+                        className={`${styles.rowSurface} ${listRowStyles.unreadActionHost}`}
                       >
                         <InboxRowButton
                           item={item}
@@ -1404,7 +1491,7 @@ function InboxList({
                           previewId={`${previewId}-${item.id}`}
                           disabled={pending}
                           selected={selectedId === item.id}
-                          onClick={() => {
+                          onClick={rowClick(item.id, () => {
                             // A row is inert while its read state changes.
                             if (busy.current) return;
                             // Opening an unread row reads it, here or in the
@@ -1476,7 +1563,7 @@ function InboxList({
                                 if (!busy.current) read(true);
                               },
                             );
-                          }}
+                          })}
                         />
                         {readable && (
                           <span className={listRowStyles.unreadAction}>
@@ -1496,40 +1583,49 @@ function InboxList({
                             />
                           </span>
                         )}
-                      </ContextMenuTrigger>
-                      <MenuPopup
-                        size="compact"
-                        aria-label={`Actions for ${sender} in ${context}`}
-                        anchor={menu?.id === item.id ? menu.anchor : undefined}
-                      >
-                        {/* One action, for the row's read state when the menu
-                            opened. It stays, disabled, when it cannot run, so
-                            the menu is never empty. That includes the row's
-                            state changing under the open menu: the item keeps
-                            its label rather than reversing under the pointer. */}
-                        <MenuItem
-                          disabled={
-                            pending || !canRead || menuUnread !== unread
-                          }
-                          onClick={() =>
-                            menuUnread ? markRead(item) : mutate(item, true)
-                          }
-                        >
-                          <MenuIcon>
-                            {menuUnread ? (
-                              <EnvelopeOpenIcon size={14} />
-                            ) : (
-                              <EnvelopeIcon size={14} />
-                            )}
-                          </MenuIcon>
-                          {menuUnread ? "Mark as read" : "Mark as unread"}
-                        </MenuItem>
-                      </MenuPopup>
-                    </ContextMenuRoot>
-                  </li>
-                );
-              })}
-            </ul>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ContextMenuTrigger>
+              <MenuPopup
+                size="compact"
+                aria-label={
+                  shownIdentity &&
+                  `Actions for ${shownIdentity.sender} in ${shownIdentity.context}`
+                }
+                anchor={menu?.anchor}
+              >
+                {/* One action, for the row's read state when the menu
+                    opened. It stays, disabled, when it cannot run, so
+                    the menu is never empty. That includes the row's
+                    state changing under the open menu: the item keeps
+                    its label rather than reversing under the pointer. */}
+                {shown && shownItem && (
+                  <MenuItem
+                    disabled={
+                      pending ||
+                      !canRead ||
+                      shown.unread !== hasUnread(shownItem)
+                    }
+                    onClick={() =>
+                      shown.unread
+                        ? markRead(shownItem)
+                        : mutate(shownItem, true)
+                    }
+                  >
+                    <MenuIcon>
+                      {shown.unread ? (
+                        <EnvelopeOpenIcon size={14} />
+                      ) : (
+                        <EnvelopeIcon size={14} />
+                      )}
+                    </MenuIcon>
+                    {shown.unread ? "Mark as read" : "Mark as unread"}
+                  </MenuItem>
+                )}
+              </MenuPopup>
+            </ContextMenuRoot>
           </div>
         </div>
       </div>

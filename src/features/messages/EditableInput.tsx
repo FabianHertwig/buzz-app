@@ -602,16 +602,28 @@ export function EditableInput({
   } | null>(null);
 
   useLayoutEffect(() => {
-    const document = mount.current?.ownerDocument;
-    if (!document) return;
+    const root = mount.current;
+    const document = root?.ownerDocument;
+    if (!root || !document) return;
+    // A drag that sweeps a selection across chips keeps their artwork; a
+    // press on a chip's remove X is not a selection. Native, since a token's
+    // portal is not a React child of the editor and its presses skip the
+    // editor's React handlers.
+    const select = (event: PointerEvent) => {
+      if (!(event.target as Element | null)?.closest?.(".inline-chip-remove"))
+        root.setAttribute("data-pointer-selecting", "");
+    };
     const release = () => {
       pointing.current = false;
+      root.removeAttribute("data-pointer-selecting");
     };
+    root.addEventListener("pointerdown", select);
     document.addEventListener("pointerup", release);
     document.addEventListener("pointercancel", release);
     document.defaultView?.addEventListener("blur", release);
     return () => {
       release();
+      root.removeEventListener("pointerdown", select);
       document.removeEventListener("pointerup", release);
       document.removeEventListener("pointercancel", release);
       document.defaultView?.removeEventListener("blur", release);
@@ -1461,6 +1473,42 @@ export function EditableInput({
       editor.focus();
       return true;
     };
+    /** Deletes each mention of a matching recipient with one space after it,
+     * last first so earlier positions hold. */
+    const deleteMentions = (
+      tr: Transaction,
+      source: ReturnType<typeof projection>,
+      remove: (pubkey: string) => boolean,
+    ) => {
+      for (const person of [...source.draft.recipients].reverse()) {
+        if (!remove(person.pubkey)) continue;
+        const end =
+          person.end + (source.draft.text[person.end] === " " ? 1 : 0);
+        tr.delete(source.position(person.start), source.position(end, -1));
+      }
+    };
+    /** Applies a change to the draft's mentions, opened with closeHistory,
+     * as one undo step: the caret and stored marks carry over, and typing
+     * right after is a step of its own, as after a quote. */
+    const commitMentions = (tr: Transaction) => {
+      tr.setSelection(editor.state.selection.map(tr.doc, tr.mapping));
+      if (editor.state.storedMarks)
+        tr.setStoredMarks(
+          tr.selection.$from.parent.type.allowedMarks(editor.state.storedMarks),
+        );
+      const before = editor.state;
+      editor.dispatch(tr);
+      if (editor.state === before) return false;
+      separateHistory = true;
+      return true;
+    };
+    /** The chip's X: the mention leaves the draft, not just its tag. */
+    const removeRecipient = (pubkey: string) => {
+      if (!editable() || composing.current || editor.composing) return;
+      const tr = closeHistory(editor.state.tr);
+      deleteMentions(tr, projection(), (key) => key === pubkey);
+      if (tr.docChanged) commitMentions(tr);
+    };
     const replaceRecipients = (recipients: readonly MentionRecipient[]) => {
       if (!editable() || composing.current || editor.composing) return false;
       const source = projection();
@@ -1475,12 +1523,7 @@ export function EditableInput({
         return true;
       const added = recipients.filter((person) => !existing.has(person.pubkey));
       const tr = closeHistory(editor.state.tr);
-      for (const person of [...source.draft.recipients].reverse()) {
-        if (requested.has(person.pubkey)) continue;
-        const end =
-          person.end + (source.draft.text[person.end] === " " ? 1 : 0);
-        tr.delete(source.position(person.start), source.position(end, -1));
-      }
+      deleteMentions(tr, source, (pubkey) => !requested.has(pubkey));
       if (added.length) {
         const at = Selection.atStart(tr.doc).from;
         const code = tr.doc.resolve(at).parent.type.spec.code;
@@ -1508,14 +1551,7 @@ export function EditableInput({
         current.current.serializeDraft(next).length > current.current.maxLength
       )
         return false;
-      tr.setSelection(editor.state.selection.map(tr.doc, tr.mapping));
-      if (editor.state.storedMarks)
-        tr.setStoredMarks(
-          tr.selection.$from.parent.type.allowedMarks(editor.state.storedMarks),
-        );
-      const before = editor.state;
-      editor.dispatch(tr);
-      return editor.state !== before;
+      return commitMentions(tr);
     };
     /** The typed `@name` becomes one atom the host resolves later: one undo
      * step, like a selected mention, and the caret moves past the key that
@@ -3545,29 +3581,7 @@ export function EditableInput({
       },
       editLink: { configurable: true, value: editLink },
       insertQuote: { configurable: true, value: insertQuote },
-      removeRecipient: {
-        configurable: true,
-        value: (pubkey: string) => {
-          if (!editable()) return;
-          const tr = closeHistory(editor.state.tr);
-          editor.state.doc.descendants((node, pos) => {
-            if (
-              node.type.name === "token" &&
-              node.attrs.recipient?.pubkey === pubkey
-            )
-              tr.setNodeMarkup(pos, undefined, {
-                ...node.attrs,
-                recipient: null,
-              });
-            const mark = composerSchema.marks.recipient.isInSet(node.marks);
-            if (mark?.attrs.pubkey === pubkey)
-              tr.removeMark(pos, pos + node.nodeSize, mark);
-          });
-          if (editor.state.storedMarks)
-            tr.setStoredMarks(editor.state.storedMarks);
-          editor.dispatch(tr);
-        },
-      },
+      removeRecipient: { configurable: true, value: removeRecipient },
       undo: { configurable: true, value: historyCommand },
       checkpoint: {
         configurable: true,

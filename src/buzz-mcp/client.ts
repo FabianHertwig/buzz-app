@@ -122,8 +122,6 @@ export interface BuzzClient {
   /** The agent's membership key in this client's community: its pubkey in
    * its home community, which is the only one a standalone client has. */
   readonly key: string;
-  /** The canonical origin of the relay this client's queries are bound to. */
-  readonly communityOrigin?: string | undefined;
   /** Owner-reviewed creation requests, bound by the app to the caller's owner/community. */
   agentTypes?(): Promise<readonly Readonly<{ key: string; title: string }>[]>;
   createAgent?(
@@ -164,6 +162,9 @@ export interface BuzzClient {
   isTaskThread?(channel: string, root: string): boolean;
   /** The agent's owner, as its host records it. */
   readonly owner?: string | undefined;
+  /** The community's normalized HTTPS origin, when known, for parsing
+   * same-community HTTPS `/open/` links. */
+  readonly communityOrigin?: string | undefined;
   /** Trusted connection authorities, never inferred from query results. */
   readonly relayAuthor?: string | undefined;
   /** Without `relayAuthor`: learns the relay's key when a people search first

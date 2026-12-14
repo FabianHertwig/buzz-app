@@ -222,8 +222,16 @@ export type {
   Shortcuts,
   Shortcut,
   KeyBinding,
+  KeymapScopeHandler,
   RegisteredShortcut,
 } from "../features/shortcuts/service";
+
+export type { CommandId, Commands } from "../features/commands/service";
+export type {
+  ActivePane,
+  UiContext,
+  UiContextSnapshot,
+} from "../features/commands/ui-context";
 
 export type {
   UnreadCapability,

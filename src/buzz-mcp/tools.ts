@@ -1105,7 +1105,7 @@ const HANDLERS: Readonly<Record<string, Handler>> = {
         );
       const link =
         typeof args.message_url === "string"
-          ? parseBuzzLink(args.message_url)
+          ? parseBuzzLink(args.message_url, tools.client.communityOrigin)
           : null;
       if (
         (link?.format !== "legacy" && link?.format !== "message-at") ||
@@ -2634,7 +2634,7 @@ class Tools {
    * or a channel's ID or name (optionally #name). */
   async place(value: string) {
     const v = value.trim();
-    const link = parseBuzzLink(v);
+    const link = parseBuzzLink(v, this.client.communityOrigin);
     if (link?.format === "legacy") return this.placeOf(link.channelId);
     if (v.startsWith("@")) {
       const person = await this.author(v.slice(1));

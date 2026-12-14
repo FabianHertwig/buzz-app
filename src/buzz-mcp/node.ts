@@ -13,7 +13,6 @@ import { decrypt, encrypt, getConversationKey } from "nostr-tools/nip44";
 import { finalizeEvent, getPublicKey } from "nostr-tools/pure";
 import { hexToBytes } from "nostr-tools/utils";
 import { CANVAS_MAX_EVENT_BYTES } from "../features/channel-templates/canvas-limits.ts";
-import { knownRelayOrigin } from "../features/communities/destination";
 import {
   ARTIFACT_RELAY_CONTENT_BYTES,
   artifactFrameFits,
@@ -28,6 +27,7 @@ import {
   effectiveEditDto,
   effectiveEditFilter,
 } from "../features/relay/effective-edit";
+import { relayOrigin } from "../features/communities/destination";
 import type {
   BuzzClient,
   BuzzEvent,
@@ -429,11 +429,18 @@ export function nodeClient(
     return getConversationKey(secret, owner);
   };
 
+  const communityOrigin = (() => {
+    try {
+      return relayOrigin(options.relay);
+    } catch {
+      return undefined;
+    }
+  })();
   return {
     pubkey,
     key: pubkey,
     owner,
-    communityOrigin: knownRelayOrigin(options.relay),
+    ...(communityOrigin ? { communityOrigin } : {}),
     searchFromLookup: relaySearchFromLookup(options.relay),
     query: async (filters, { signal } = {}) =>
       eventsDto(await request("/query", JSON.stringify(filters), signal)),

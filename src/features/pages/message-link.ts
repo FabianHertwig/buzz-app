@@ -21,6 +21,11 @@ export const claimsMessageLinks = (pages: PagesReader) =>
 export const claimsThreadOpens = (pages: PagesReader) =>
   pages.snapshot().some((page) => claimsThreadOpen(page.route));
 
+/** The longest pages may take to claim a thread the viewer opens or a link
+ * they activate. The view waits, drawing nothing, until a page claims it or
+ * this ends, so a slow or broken page delays an open by at most this. */
+export const PAGE_CLAIM_LIMIT_MS = 250;
+
 export async function offerMessageLink(
   pages: PagesReader,
   target: ConversationTarget,
@@ -36,7 +41,7 @@ export async function offerMessageLink(
   if (!messageId) return;
   const link = Object.freeze({ channelId, messageId, scope, threadRootId });
   // A provider that does not answer must leave time for ordinary presentation.
-  const duration = Math.min(remaining, 1000);
+  const duration = Math.min(remaining, PAGE_CLAIM_LIMIT_MS);
   const deadline = performance.now() + duration;
   const budget = AbortSignal.any([
     signal,
@@ -139,7 +144,7 @@ export function threadClaims(
         threadRootId,
         live,
         signal,
-        1000,
+        PAGE_CLAIM_LIMIT_MS,
         (target) => {
           claimed = true;
           onClaim?.();

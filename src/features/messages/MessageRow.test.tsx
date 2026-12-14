@@ -59,7 +59,11 @@ import { AgentResponsePreview } from "./AgentResponsePreview";
 import { OpenPinnedMessagesContext } from "./use-pins";
 import { ReportMessageProvider } from "./ReportMessageDialog";
 import { MessageContextMenus } from "./MessageActionBar";
-import { selectMessage } from "./message-selection";
+import {
+  openSelectedMessageThread,
+  registerMessageList,
+  selectMessage,
+} from "./message-selection";
 import { ReplySummary } from "./ReplySummary";
 import { setClockPreference } from "../../shared/clock-preference";
 import {
@@ -683,6 +687,62 @@ it("renders the signed whole-thread total rather than only direct replies", () =
   );
   expect(html).toContain('aria-label="View thread: 3 replies"');
   expect(html).toContain("3 replies</span>");
+});
+it("draws the matching gutter mark's badge on a thread-title line", () => {
+  const title = {
+    ...row,
+    content: "Fix the login test",
+    threadTitle: true as const,
+  };
+  const none = [] as const;
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const TaskBadge = () => <svg data-testid="task-badge" />;
+  const marks = [
+    {
+      id: "task",
+      key: "example/task",
+      pluginId: "example",
+      revision: "one",
+      title: "Task",
+      matches: (message: { content: string }) =>
+        message.content === "Fix the login test",
+      badge: TaskBadge,
+    },
+  ];
+  const extensions = {
+    inline: empty,
+    tools: empty,
+    gutterMarks: { snapshot: () => marks, subscribe: () => () => {} },
+  };
+  const props = {
+    profile: { name: "Alex" },
+    media: () => undefined,
+    onOpenLink: () => false,
+    day: false,
+    retry: undefined,
+    onOpenThread: () => {},
+    extensions,
+  };
+  try {
+    const { rerender } = renderDom(<MessageRow row={title} {...props} />);
+    expect(screen.getByTestId("task-badge")).toBeInTheDocument();
+    // The line is named for the mark's kind.
+    expect(
+      screen.getByRole("button", {
+        name: /^Task by Alex: Fix the login test, /,
+      }),
+    ).toBeInTheDocument();
+    // A title no mark claims keeps the thread badge and name.
+    rerender(
+      <MessageRow row={{ ...title, content: "Another title" }} {...props} />,
+    );
+    expect(screen.queryByTestId("task-badge")).toBeNull();
+    expect(
+      screen.getByRole("button", { name: /^Thread by Alex: Another title, / }),
+    ).toBeInTheDocument();
+  } finally {
+    cleanup();
+  }
 });
 it("draws a thread-title root as one line that opens its thread, and in full in the thread", async () => {
   const open = vi.fn();
@@ -2581,6 +2641,50 @@ it.each(["sending", "failed"] as const)(
 );
 
 // These contracts belong to the rendered row, rather than a shallow ThreadPanel fixture.
+it("opens a selected message's thread before its action bar renders", () => {
+  const onOpenThread = vi.fn();
+  // A hover pointer defers the action bar until the row is touched.
+  vi.stubGlobal("matchMedia", () => ({
+    matches: true,
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  }));
+  // No replies, so no thread summary: only the action bar's Reply starts one.
+  const fresh = { ...row, replyCount: 0 };
+  const { container } = renderMessage({
+    row: fresh,
+    onOpenThread,
+    startsThreads: true,
+  });
+  const unregister = registerMessageList(container, {
+    row: (id) => (id === fresh.id ? fresh : undefined),
+    newest: () => row.id,
+    canEdit: () => false,
+    edit: () => {},
+    canDelete: () => false,
+    remove: () => {},
+    canMarkUnread: () => false,
+    markUnread: () => {},
+    composer: () => null,
+    canQuote: () => false,
+    quote: () => false,
+  });
+  try {
+    const rowElement = container.querySelector<HTMLElement>(
+      `[data-message-id="${row.id}"]`,
+    );
+    if (!rowElement) throw new Error("expected message row");
+    // Straight after selection, as message.focusLast then openThread runs.
+    selectMessage(rowElement);
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
+    expect(openSelectedMessageThread()).toBe(true);
+    expect(onOpenThread).toHaveBeenCalledWith(row.id, row.id, "reply");
+  } finally {
+    unregister();
+    cleanup();
+    vi.unstubAllGlobals();
+  }
+});
 function messageRow(
   patch: Partial<import("./MessageRow").MessageRowProps> = {},
 ) {

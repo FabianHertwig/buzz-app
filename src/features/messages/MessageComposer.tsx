@@ -98,7 +98,7 @@ import { useSendWithModEnterPreference } from "./send-key-preference";
 import { useEditWithUpArrowPreference } from "./edit-key-preference";
 import { matches } from "../shortcuts/bindings";
 import { isApplePlatform } from "../shortcuts/format";
-import { useChosenAgent } from "../solo/default-agent";
+import { firstAvailable, useStandingAgents } from "../solo/default-agent";
 import { soloAudience } from "../solo/recipients";
 import { agentUnavailable } from "../agents/choices";
 import { useAgentChoices } from "../agents/use-choices";
@@ -304,6 +304,9 @@ type AcceptedDraft = {
   revision: string | null | undefined;
   retirementCursor: number | undefined;
   retiredByOwner?: boolean;
+  /** The accepted message, once published. A background send clears its
+   * draft first, so its cleanup may run before the id is known. */
+  sent?: string;
 };
 // Failed post-acceptance cleanup survives composer remounts within this session.
 // This is recovery evidence only, not another persistent draft inventory.
@@ -437,8 +440,10 @@ export type MessageComposerProps = {
   onCommand?:
     | ((command: string, signal: AbortSignal) => boolean | Promise<boolean>)
     | undefined;
-  /** Inbox may retire only after saving the replacement or confirming no draft remains. */
-  onDraftSaved?: (() => void) | undefined;
+  /** Inbox may retire only after saving the replacement or confirming no
+   * draft remains. Receives the id of the send the cleanup followed, if it
+   * was published by then: a background send is cleaned up before it is. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** Before a focused form detaches, its host can hand focus to retained content. */
   onFocusedRemoval?: (() => void) | undefined;
   /** Threads supply their own retained rows; channels use the shared window. */
@@ -2508,7 +2513,7 @@ function Composer({
     }
     dirty.current = false;
     edited.current = false;
-    onDraftSaved?.();
+    onDraftSaved?.(pending.sent);
   }
   useEffect(() => {
     if (outbox?.supports(9)) void session.emoji.ensure();
@@ -3289,7 +3294,7 @@ function Composer({
     },
     [seekingAgents, session.channels, session.agentChoices, channelId],
   );
-  const chosenAgent = useChosenAgent(scope);
+  const standingAgents = useStandingAgents(session, scope);
   const lastAgents = useSyncExternalStore(subscribeAgents, () => {
     if (!seekingAgents || defaultMention) return undefined;
     const history = session.channels.window?.(channelId);
@@ -3312,11 +3317,8 @@ function Composer({
       channelId,
       replaced ? [] : (history?.rows ?? []),
       (key) => admitted(key) && !referenced(key),
-      session.agentChoices
-        .snapshot()
-        .selectable.some((choice) => choice.pubkey === chosenAgent)
-        ? chosenAgent
-        : undefined,
+      firstAvailable(standingAgents, session.agentChoices.snapshot())?.pubkey,
+      standingAgents.settled,
     ).join(",");
   });
   const seededAgents: readonly MentionRecipient[] = !routing
@@ -4199,7 +4201,11 @@ function Composer({
         ),
       );
       const tuned = Object.keys(sentPicks).length > 0;
-      const linkedChats = chatLinkIds(content, channels());
+      const linkedChats = chatLinkIds(
+        content,
+        channels(),
+        splitPartition(scope)?.communityOrigin,
+      );
       if (linkedChats.length) {
         setSending(true);
         setError(undefined);
@@ -4431,6 +4437,11 @@ function Composer({
               )
             : sender.messages.send(channelId, content, recipients, uploaded);
       }
+      const pending: AcceptedDraft = {
+        next: mentionDraft(""),
+        revision: savedRevision,
+        retirementCursor,
+      };
       const publish = (
         uploaded: readonly UploadedAttachment[],
         validated = false,
@@ -4516,6 +4527,9 @@ function Composer({
               return send.publish(recovery);
             },
             onSend: (id) => {
+              // A queued send publishes after its draft was cleared, so a
+              // retried cleanup must learn the id here.
+              pending.sent = id;
               answered(id);
               if (live.current) onSend?.(id);
             },
@@ -4559,7 +4573,10 @@ function Composer({
             // Report a synchronous publication before the new row can render.
             const result = publish(uploaded);
             const sent = typeof result === "string" ? result : await result;
-            if (sent) answered(sent);
+            if (sent) {
+              pending.sent = sent;
+              answered(sent);
+            }
             if (sent && live.current) onSend?.(sent);
           },
           (files, preparationError) => {
@@ -4665,12 +4682,8 @@ function Composer({
       // in memory, and any composer here, on any device, seeds them from the
       // sent message once it lands (see seedMentions).
       const followUp = next;
-      const pending = {
-        next: mentionDraft(""),
-        revision: savedRevision,
-        retirementCursor,
-        retiredByOwner,
-      };
+      pending.retiredByOwner = retiredByOwner;
+      if (id) pending.sent = id;
       recoveryFor(session).set(recoveryKey, pending);
       setAccepted(pending);
       // A send answers the details read over this composer, as ✕ closes them.
@@ -4816,15 +4829,21 @@ function Composer({
   const voiceCommands = useLatestCallbacks({ capture: voice.begin });
   const queuedCommands = useLatestCallbacks({ onEdit: startQueuedEdit });
   const leadingCommands = useLatestCallbacks({
-    removeAddressed: (pubkey: string) => {
-      const person = addressed.find((item) => item.pubkey === pubkey);
-      if (!person) return;
-      audience?.toggle(person);
+    /** Every remove X, a toolbar avatar's or a chip's own, removes one
+     * recipient the same way. In a routed Solo chat, an addressed agent with
+     * another agent left to address the draft, tagged or picked, is
+     * unchecked, which also drops its tag; anywhere else, or for a
+     * reference, the tag alone goes. */
+    removeMention: (pubkey: string) => {
+      const others = (person: MentionRecipient) => person.pubkey !== pubkey;
+      const person =
+        routing && (addressed.some(others) || routed.some(others))
+          ? addressed.find((item) => item.pubkey === pubkey)
+          : undefined;
+      if (person) audience?.toggle(person);
+      else input.current?.removeRecipient(pubkey);
       // The removed avatar took focus with it; typing resumes in the draft.
       input.current?.focus();
-    },
-    removeRecipient: (pubkey: string) => {
-      input.current?.removeRecipient(pubkey);
     },
     attach: (files: File[]) => {
       const ids = attachFiles(files);
@@ -4896,7 +4915,7 @@ function Composer({
               recipients={stableAddressed}
               mentions={stableNamedPubkeys}
               disabled={editingDisabled}
-              remove={leadingCommands.removeAddressed}
+              remove={leadingCommands.removeMention}
             />
           )}
           {tools}
@@ -4906,7 +4925,7 @@ function Composer({
               recipients={selectedRecipients}
               mentions
               disabled={editingDisabled}
-              remove={leadingCommands.removeRecipient}
+              remove={leadingCommands.removeMention}
             />
           )}
         </div>
@@ -5315,6 +5334,7 @@ function Composer({
                       current={() => valueRef.current.text}
                       registry={extensions.linkPreviews}
                       settings={extensions.settings}
+                      communityOrigin={splitPartition(scope)?.communityOrigin}
                       onOpenLink={(url) => onOpenLink?.(url) ?? false}
                       onDrawn={setLinksDrawn}
                       replace={({ start, end, text }) => {
@@ -5364,6 +5384,7 @@ function Composer({
               editor={input}
               className={styles.composerInput}
               panels={extensions?.linkPanels}
+              communityOrigin={splitPartition(scope)?.communityOrigin}
               canOpenLink={canOpenLink}
               onOpenLink={
                 onOpenLink && threadRootId
@@ -5400,6 +5421,7 @@ function Composer({
                       : outside.muted
                 }
                 mutedPlace={outsidePlace}
+                onRemoveMention={leadingCommands.removeMention}
                 onSemanticPaste={(data) => {
                   const reference = pastedForward(data);
                   if (reference) {

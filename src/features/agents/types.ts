@@ -980,6 +980,8 @@ export type Model = Readonly<{
   efforts: readonly Effort[];
   /** The effort a run on it uses without a pick, when known. */
   effort?: string;
+  /** The concrete provider model ID when `id` is an alias (e.g. `opus`). */
+  resolvedModel?: string;
 }>;
 /** The models an owner can pick from, and the id of the one used without a pick. */
 export type Models = Readonly<{
@@ -1942,6 +1944,9 @@ export type Agents = {
   /** Each mention an `interrupted` agent was working on, with its channel
    * when this device knows it. */
   interruptedTurns(agent: Agent): readonly InterruptedTurn[];
+  /** Whether a change of harness stopped some of an `interrupted` agent's
+   * turns, rather than Buzz closing or reloading. */
+  interruptedBySwitch(agent: Agent): boolean;
   /** Reads an `interrupted` agent's mentions from the relay, as Resume reads
    * them. Resume reads them again, so what it finds can differ. */
   readInterrupted(agent: Agent, signal: AbortSignal): Promise<RelayEvent[]>;
@@ -2045,12 +2050,16 @@ export type Agents = {
   /** Makes it an agent of `type` in every community it is in, keeping its
    * identity and attention. Its new config is the type's defaults with
    * whatever the old type carries and the new one adopts, or the reviewed
-   * destination draft; returns what of the old config stayed behind.
-   * Refused mid-turn. */
+   * destination draft, saved against the `base` its preview showed; returns
+   * what of the old config stayed behind. Once it can save, it stops any turn
+   * the agent is working on, in every community, leaving the mentions it
+   * stopped `interrupted` for the owner to resume. */
   retype(
     agent: AgentKey,
     type: string,
     change?: Readonly<{ config: unknown }>,
+    base?: ConfigBase,
+    onRevision?: (side: Side, revision: string) => void,
   ): Promise<readonly (keyof Carry)[]>;
   /** Stops it for good, leaves its channels and archives it in its
    * community, and only then deletes its record, key and settings. When that

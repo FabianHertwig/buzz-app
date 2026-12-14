@@ -41,6 +41,8 @@ import {
 } from "../features/notifications/messages";
 import { AccountActionsService } from "../features/account-actions/service";
 import { ShortcutsService } from "../features/shortcuts/service";
+import { CommandsService } from "../features/commands/service";
+import { UiContextService } from "../features/commands/ui-context";
 import { DecisionsService } from "../features/decisions/service";
 import { SpeechService } from "../features/speech/service";
 import { AgentsService } from "../features/agents/service";
@@ -128,6 +130,8 @@ export function createServices() {
   const navigation = navigationHost.navigation;
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
+  const commands = new CommandsService(ctx);
+  const uiContext = new UiContextService(ctx);
   const decisions = new DecisionsService(ctx);
   const speech = new SpeechService(ctx);
   const pages = new PagesService(ctx);
@@ -502,6 +506,8 @@ export function createServices() {
     navigation,
     navigationHost,
     shortcuts,
+    commands,
+    uiContext,
     decisions,
     speech,
     agents,

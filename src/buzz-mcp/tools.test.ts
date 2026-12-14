@@ -2247,6 +2247,36 @@ it.each([
   },
 );
 
+it("accepts same-community HTTPS /open/ links in read and search and rejects other origins", async () => {
+  const origin = "https://community.example";
+  const { client } = fake([
+    ...community,
+    event({
+      kind: 39000,
+      tags: [
+        ["d", "chan"],
+        ["name", "chan"],
+      ],
+    }),
+    event({ id: "9".repeat(64), content: "hello chan", tags: [["h", "chan"]] }),
+  ]);
+  const scoped = { ...client, communityOrigin: origin };
+  const byMessage = (await callTool(scoped, {}, "read", {
+    message_url: `${origin}/open/message?channel=chan&id=${nested}&thread=${root}`,
+  })) as string;
+  expect(byMessage).toContain(`thread ${root} in chan`);
+  const byChannel = (await callTool(scoped, {}, "search", {
+    in: `${origin}/open/channel/chan`,
+    query: "hello",
+  })) as string;
+  expect(byChannel).toContain("hello chan");
+  await expect(
+    callTool(scoped, {}, "read", {
+      message_url: `https://other.example/open/message?channel=chan&id=${nested}`,
+    }),
+  ).rejects.toThrow("message_url must be a Buzz message link.");
+});
+
 it("shows a message's meaningful tags in a read, but not its bookkeeping", async () => {
   const id = "4".repeat(64);
   const shown = [

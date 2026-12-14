@@ -139,11 +139,15 @@ export type SoloRegionProps = Readonly<{
     Workspace?: ComponentType<SoloWorkspaceProps>;
     /** A joined channel's native heading and actions around source-owned content. */
     ChannelGroup?: ComponentType<SoloChannelGroupProps>;
+    /** `ui.ChannelGroup` accepts `expandable: false` to omit its disclosure and body. */
+    channelGroupExpandable?: true;
     /** Workspace and ChannelGroup accept entries for their Solo overflow menus. */
     headerMenuActions?: true;
     /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts take
      * only the deprecated `onNewTask`. */
     headerCreateAction?: true;
+    /** Workspace accepts `contentLabel`. Older hosts call its content "tasks". */
+    workspaceContentLabel?: true;
     Chats?: ComponentType<Readonly<{ all?: boolean }>>;
     /** All ordinary chats without workspace chrome; keeps host rows and filing. */
     ChatList?: ComponentType;
@@ -192,6 +196,13 @@ export type SoloChannelGroupProps = Readonly<{
   channelId: string;
   selected?: boolean;
   onSelect(): void;
+  /** Whether the group can expand to reveal `children`; defaults to `true`.
+   * The plugin decides when a group has content to reveal. When `false`, the
+   * host omits the disclosure control, leaves the body unmounted even if
+   * `expanded` is `true`, does not call `onToggle`, and keeps header and row
+   * controls. Older hosts without `ui.channelGroupExpandable` ignore this prop
+   * and still render the disclosure control. */
+  expandable?: boolean | undefined;
   expanded: boolean;
   controls: string;
   disclosureLabel: string;
@@ -237,6 +248,12 @@ export type SoloWorkspaceProps = Readonly<{
    * true. Shown as a create action labelled "New task"; ignored when
    * `headerCreateAction` is set. */
   onNewTask?(): void;
+  /** What the disclosure calls this content: a short plural noun in lower
+   * case, such as "docs". The host names the disclosure "Show <label> in
+   * <workspace name>" or "Hide …", and "Show <label> and chats in …" when the
+   * workspace also lists its chats. Pass it where `ui.workspaceContentLabel`
+   * is true. Without it, the host uses the deprecated label "tasks". */
+  contentLabel?: string | undefined;
   headerLeading?: SoloHeaderLeading | undefined;
   headerMenuActions?: readonly SoloHeaderMenuAction[] | undefined;
   /** Independent header content that stays visible when collapsed. */

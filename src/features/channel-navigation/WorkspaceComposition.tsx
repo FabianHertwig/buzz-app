@@ -49,6 +49,7 @@ import { WorkspaceSettings } from "../solo/WorkspaceSettings";
 import { SoloDisclosure } from "./SoloDisclosure";
 import { RegionDestinationContext } from "./SoloDestination";
 import { headerCreateAction } from "./header-create-action";
+import { workspaceContentLabel } from "./workspace-content-label";
 import { soloNavigationFor } from "./solo-navigation";
 import type {
   SoloHeaderCreateAction,
@@ -275,7 +276,7 @@ export function RegionWorkspace(props: SoloWorkspaceProps) {
   const disclosure = (
     <SoloDisclosure
       leading={leading}
-      label={`${workspace.open ? "Hide" : "Show"} tasks and chats in ${title}`}
+      label={`${workspace.open ? "Hide" : "Show"} ${workspaceContentLabel(props)} and chats in ${title}`}
       summary={props.id ? "" : title}
       expanded={workspace.open}
       controls={`workspace-${workspace.id || "unfiled"}`}
@@ -740,7 +741,7 @@ function IndependentRegionWorkspace(props: SoloWorkspaceProps) {
   const disclosure = (
     <SoloDisclosure
       leading={leading}
-      label={`${open ? "Hide" : "Show"} tasks in ${title}`}
+      label={`${open ? "Hide" : "Show"} ${workspaceContentLabel(props)} in ${title}`}
       summary=""
       expanded={open}
       controls={panelId}

@@ -644,6 +644,11 @@ it("classifies p-tagged DM messages as direct, not mention", async () => {
   expect(h.show.mock.calls[0]?.[0].title).toBe(
     "Pinky sent you a direct message",
   );
+  // A top-level DM opens in the conversation's timeline, never as a thread.
+  h.click();
+  const target = h.navigation.navigation.snapshot().entry.target;
+  expect(target).toMatchObject({ channelId: "room", context: "channel" });
+  expect(target).not.toHaveProperty("threadRootId");
 });
 
 function deferred() {
@@ -1061,8 +1066,14 @@ it.each([true, false])(
       ).toBeUndefined(),
     );
     await flush();
-    if (own) await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
-    else expect(h.show).not.toHaveBeenCalled();
+    if (own) {
+      await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+      // Its root was unknown on arrival: the reply never opens in the timeline.
+      h.click();
+      expect(
+        h.navigation.navigation.snapshot().entry.target,
+      ).not.toHaveProperty("context");
+    } else expect(h.show).not.toHaveBeenCalled();
   },
 );
 
@@ -1096,6 +1107,10 @@ it("explicit thread choices decide reply alerts; mentions still alert", async ()
     h.emit([answer(mine, "muted")], "live");
     h.emit([answer(followed, "followed")], "live");
     await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+    h.click();
+    const target = h.navigation.navigation.snapshot().entry.target;
+    expect(target).toMatchObject({ threadRootId: followed.id });
+    expect(target).not.toHaveProperty("context");
     h.emit([answer(mine, "mention", [["p", h.viewer.pubkey]])], "live");
     await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(2));
     expect(h.show.mock.calls.map(([alert]) => alert.body)).toEqual([
