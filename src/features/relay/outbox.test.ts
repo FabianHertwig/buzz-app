@@ -1508,45 +1508,53 @@ it("never saves a replacement beside the entry it retires, even from a queued wr
   for (const ids of rows)
     expect(ids.includes(old.id) && ids.includes(id)).toBe(false);
 });
-it("includes migration receipts saved by another window in the admission budget", async () => {
-  const storage = memoryStorage();
-  const { outbox } = setup(storage);
-  await outbox.ready();
-  const source = "m".repeat(30 * 1024);
-  await storage.save(
-    Array.from({ length: 17 }, (_, index) => {
-      const event = signed(viewer, {
-        kind: 9000,
-        content: "",
-        tags: [
-          ["h", `room-${index}`],
-          ["migration", source],
-        ],
-      });
-      return {
-        event,
-        signed: event,
-        delivery: "failed" as const,
-        recovery: { key: `member-add:room-${index}`, value: "1" },
-      };
-    }),
-  );
-  await expect(
-    outbox.sendMigrationAddition?.(
-      {
-        kind: 9000,
-        content: "",
-        tags: [
-          ["h", "room"],
-          ["migration", "import"],
-        ],
-      },
-      { key: "member-add:room", value: "1" },
-      () => true,
-    ),
-  ).rejects.toThrow(/pending migration additions/);
-  expect(outbox.snapshot()).toEqual([]);
-});
+it.each([
+  { kind: 9000, count: 17, error: /pending migration additions/ },
+  { kind: 9, count: 256, error: /outstanding operations/ },
+])(
+  "counts another window's $kind receipts before admitting a migration",
+  async ({ kind, count, error }) => {
+    const storage = memoryStorage();
+    const { outbox } = setup(storage);
+    await outbox.ready();
+    const source = "m".repeat(30 * 1024);
+    await storage.save(
+      Array.from({ length: count }, (_, index) => {
+        const event = signed(viewer, {
+          kind,
+          content: kind === 9 ? "Pending Send" : "",
+          tags: [
+            ["h", `room-${index}`],
+            ...(kind === 9000 ? [["migration", source]] : []),
+          ],
+        });
+        return {
+          event,
+          signed: event,
+          delivery: "failed" as const,
+          ...(kind === 9000 && {
+            recovery: { key: `member-add:room-${index}`, value: "1" },
+          }),
+        };
+      }),
+    );
+    await expect(
+      outbox.sendMigrationAddition?.(
+        {
+          kind: 9000,
+          content: "",
+          tags: [
+            ["h", "room"],
+            ["migration", "import"],
+          ],
+        },
+        { key: "member-add:room", value: "1" },
+        () => true,
+      ),
+    ).rejects.toThrow(error);
+    expect(outbox.snapshot()).toEqual([]);
+  },
+);
 
 it("lets only one replacement claim a failed entry at the pending limit", async () => {
   const storage = memoryStorage();
