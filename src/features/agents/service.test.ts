@@ -753,6 +753,109 @@ describe("the disabled Attention runner prototype", () => {
     expect(f.run).not.toHaveBeenCalled();
   });
 
+  it("completes a timer whose send published while its Interest changed", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const publishing = runnerGate();
+    const release = runnerGate();
+    const complete = vi.fn<ReturnType<AttentionPrototypeRoute> & {}>(
+      async ({ history }) =>
+        history.length
+          ? undefined
+          : {
+              id: "send",
+              name: "send",
+              arguments: { text: "Published report", audience: "everyone" },
+            },
+    );
+    const f = await setup({ attentionPrototypeRoute: () => complete });
+    const publish = f.native.publish.getMockImplementation();
+    f.native.publish.mockImplementation(async (member, template) => {
+      if (template.kind === 9) {
+        publishing.resolve();
+        await release.promise;
+      }
+      return publish?.(member, template) as never;
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await publishing.promise;
+    try {
+      await f.service.save(bot, {
+        attention: {
+          "interest/default": { ...prototypeInterest, instructions: "Edited." },
+        },
+      });
+    } finally {
+      release.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(f.activity.reader.work()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            attentionTimerId: "watch/timer",
+            state: "done",
+          }),
+        ]),
+      ),
+    );
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Published report"]);
+    expect(complete).toHaveBeenCalledTimes(1);
+  });
+
+  it("runs a source wake in its own read/send session", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const complete = vi.fn<ReturnType<AttentionPrototypeRoute> & {}>(
+      async ({ history, instructions, tools }) => {
+        expect(tools.map(({ name }) => name).sort()).toEqual(["read", "send"]);
+        expect(instructions).toContain("release output");
+        return history.length
+          ? undefined
+          : {
+              id: "send",
+              name: "send",
+              arguments: { text: "Source report", audience: "everyone" },
+            };
+      },
+    );
+    const f = await setup({ attentionPrototypeRoute: () => complete });
+    f.plugin.agents.addAttentionSource({
+      id: "command",
+      run: async ({ emit }: Parameters<AttentionSource["run"]>[0]) => {
+        emit("release output");
+      },
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/source": {
+          type: "source",
+          provider: "example/command",
+          interest_id: "default",
+          enabled: true,
+          channel,
+          config: {},
+        },
+      },
+    });
+    await vi.waitFor(async () =>
+      expect(
+        (await published(f.native, 9)).map(({ content }) => content),
+      ).toEqual(["Source report"]),
+    );
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
   it("refuses an Attention wake when its configured model or account has no authorized route", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const authorize = vi.fn<AttentionPrototypeRoute>(() => undefined);

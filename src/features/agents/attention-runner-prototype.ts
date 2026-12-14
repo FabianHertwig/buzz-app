@@ -71,10 +71,17 @@ export async function runAttentionPrototype(
   const sessionId = crypto.randomUUID();
   const history: ToolExchange[] = [];
   const calls = new Map<string, { request: string; result: Promise<Reply> }>();
+  let published = false;
   const check = () => {
     signal.throwIfAborted();
     if (!current())
       throw new Error("This Attention wake is no longer current.");
+  };
+  /** False once the wake went stale after a confirmed send: it is done. */
+  const proceed = () => {
+    if (published && !signal.aborted && !current()) return false;
+    check();
+    return true;
   };
   const unavailable = async () => {
     throw new Error("Only Buzz messages are available in an Attention wake.");
@@ -86,8 +93,7 @@ export async function runAttentionPrototype(
       read: unavailable,
       memories: unavailable,
     });
-  while (true) {
-    check();
+  while (proceed()) {
     const call = await abortable(
       complete({
         sessionId,
@@ -98,8 +104,7 @@ export async function runAttentionPrototype(
       }),
       signal,
     );
-    if (!call) return;
-    check();
+    if (!call || !proceed()) return;
     try {
       if (call.name !== "read" && call.name !== "send")
         throw new Error("Only Buzz read and send are available in this wake.");
@@ -120,8 +125,8 @@ export async function runAttentionPrototype(
         callSessionTool(client, context, call.name, call.arguments);
       calls.set(call.id, { request, result });
       const value = await result;
-      check();
       history.push({ call, result: { ok: true, value } });
+      if (call.name === "send") published = true;
     } catch (error) {
       history.push({ call, result: { ok: false, error: errorText(error) } });
     }

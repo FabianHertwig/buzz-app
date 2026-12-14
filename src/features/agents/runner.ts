@@ -375,7 +375,9 @@ type SourceTrigger = Extract<Trigger, { type: "source" }>;
 /** Mentions and watch work queue and are rate limited apart; a plugin's wake
  * goes with mentions. */
 type Lane = "mention" | "watch";
-const addressed = (trigger: Trigger) =>
+const addressed = (
+  trigger: Trigger,
+): trigger is Extract<Trigger, { type: "mention" | "plugin" | "attention" }> =>
   trigger.type === "mention" ||
   trigger.type === "plugin" ||
   trigger.type === "attention";
@@ -4220,12 +4222,9 @@ export class AgentRunners {
       AbortSignal.timeout(type.timeoutMs ?? 60_000),
     ]);
     const trigger = job.trigger;
-    const prototype =
-      trigger.type === "timer" ||
-      trigger.type === "watch" ||
-      trigger.type === "catch-up"
-        ? this.host.attentionPrototypeRoute
-        : undefined;
+    const prototype = !addressed(trigger)
+      ? this.host.attentionPrototypeRoute
+      : undefined;
     const anchor = conversationWake(trigger, "");
     this.showWork(runner, job, anchor);
     const handle = this.handleFor(runner, agent, true, job.work);
@@ -4263,13 +4262,8 @@ export class AgentRunners {
     };
     const completion = Promise.resolve().then(async () => {
       this.assertProtected(agent, type, handle);
-      if (
-        prototype &&
-        (trigger.type === "timer" ||
-          trigger.type === "watch" ||
-          trigger.type === "catch-up")
-      ) {
-        const interestSlug = `interest/${trigger.type === "timer" ? trigger.timer.interest_id : trigger.watch.interest_id}`;
+      if (prototype && !addressed(trigger)) {
+        const interestSlug = `interest/${interestOf(trigger)}`;
         const interest = this.host.agent(agent.key)?.attention[interestSlug];
         const current = () =>
           !!interest &&
