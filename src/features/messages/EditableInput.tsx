@@ -1,3 +1,4 @@
+import { ChannelMentionChip } from "../../shared/design-system/ui/ChannelMentionChip";
 import {
   controlCharacterText,
   isPlainCommandArrow,
@@ -3980,7 +3981,12 @@ export function EditableInput({
         );
         return createPortal(
           // Host-owned artwork: restore never depends on the providing plugin.
-          host.semantic?.kind === "skill" ? (
+          host.semantic?.kind === "channel" ? (
+            <ChannelMentionChip
+              label="@everyone"
+              title="Alerts the people in this channel"
+            />
+          ) : host.semantic?.kind === "skill" ? (
             <ComposerSkillChip
               token={host.semantic}
               returnCaret={() => caretAfter(host.position)}

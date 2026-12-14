@@ -3710,6 +3710,12 @@ export function createRelaySession(
               return row && { row, events };
             }
           : undefined,
+        (id) => {
+          const type = channels.queries
+            .list()
+            .channels.find((channel) => channel.id === id)?.channelType;
+          return type === "stream" || type === "forum";
+        },
       ),
       /** UI eligibility only; signing/publication recheck the same role proof. */
       canRetry(event: Pick<EventData, "kind" | "tags">) {

@@ -35,7 +35,9 @@ export function messageTokenTags(tokens: readonly ComposerToken[]): string[][] {
   if (!tokens.length) return [];
   const known = checked(tokens);
   if (!known.length) return [];
-  const json = JSON.stringify(known);
+  const ordinary = known.filter((token) => token.kind !== "channel");
+  if (!ordinary.length) return [];
+  const json = JSON.stringify(ordinary);
   if (new TextEncoder().encode(json).length > MAX_BYTES)
     throw new Error("These chips are too large. Remove some before sending.");
   return [[MESSAGE_TOKENS_TAG, json]];
@@ -60,10 +62,24 @@ export function signMessageTokens<T>(
 }
 /** The tag for the chips `signMessageTokens` is publishing, if any. The first
  * caller takes them. */
-export function signedMessageTokenTags() {
+export function signedMessageTokenTags(
+  channelId?: string,
+  supportsEveryone = false,
+) {
   const tokens = signing;
   signing = [];
-  return messageTokenTags(tokens);
+  const everyone = tokens.filter((token) => token.kind === "channel");
+  if (
+    everyone.length &&
+    (!supportsEveryone || everyone.some((token) => token.id !== channelId))
+  )
+    throw new Error(
+      "Everyone can only be mentioned in its original channel. Remove the chip and choose it again.",
+    );
+  return [
+    ...messageTokenTags(tokens),
+    ...(everyone.length ? [["mention-all", "people"]] : []),
+  ];
 }
 
 /** Unknown versions are inert. Never recover chips from prose. */
@@ -81,7 +97,10 @@ export function readMessageTokens(
   )
     throw new Error("This message has invalid chips.");
   try {
-    return checked(JSON.parse(tag[1]));
+    // Channel addressing has its own marker; display metadata cannot grant it.
+    return checked(JSON.parse(tag[1])).filter(
+      (token) => token.kind !== "channel",
+    );
   } catch {
     throw new Error("This message has invalid chips.");
   }

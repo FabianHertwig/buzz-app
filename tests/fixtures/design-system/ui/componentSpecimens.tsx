@@ -1,3 +1,5 @@
+import { UsersIcon } from "../../../../src/shared/design-system/icons";
+import { ContextNotice } from "../../../../src/shared/design-system/ui/ContextNotice";
 import { ChannelMentionChip } from "../../../../src/shared/design-system/ui/ChannelMentionChip";
 import { SidebarNavigation } from "../../../../src/shared/design-system/ui/SidebarNavigation";
 import { LoadingRegion } from "../../../../src/shared/design-system/ui/LoadingRegion";
@@ -1823,6 +1825,42 @@ function InlineChipSpecimen() {
             title="Channel-wide mention"
             self
           />
+        </div>
+      </SpecimenGroup>
+      <SpecimenGroup
+        label="Channel-wide composer choice and consequence"
+        code={
+          "<ContextNotice icon={<UsersIcon />}>This alerts 47 people in #design</ContextNotice>"
+        }
+      >
+        <div className="component-specimen-stack">
+          <NavigationItem
+            variant="option"
+            multiline
+            label={
+              <span className="flex flex-col whitespace-normal">
+                <span>@everyone</span>
+                <small className="text-caption text-subtle">
+                  Alerts 47 people in
+                  #a-long-channel-name-for-planning-and-design
+                </small>
+              </span>
+            }
+            icon={
+              <Avatar
+                alt=""
+                fallback="Everyone"
+                size="default"
+                shape="circle"
+                fallbackContent={<UsersIcon />}
+              />
+            }
+          />
+          <ContextNotice icon={<UsersIcon size={16} />}>
+            This alerts 47 people in
+            #a-long-channel-name-for-planning-and-design, including people not
+            in this thread
+          </ContextNotice>
         </div>
       </SpecimenGroup>
       <SpecimenGroup
