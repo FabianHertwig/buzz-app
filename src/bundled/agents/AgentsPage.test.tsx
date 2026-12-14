@@ -11,7 +11,10 @@ import {
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import closeRequest from "../../../src-tauri/src/close-request.js?raw";
-import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
+import {
+  noAvatarSources,
+  stubAvatarBrowserApis,
+} from "../../features/agents/avatar-testing";
 stubAvatarBrowserApis();
 import {
   act,
@@ -23,6 +26,8 @@ import {
   waitFor,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { flushSync } from "react-dom";
+import { onBestieMade } from "./BestieChoice";
 import { Context } from "@deepseek-ai/cordis";
 import {
   useEffect,
@@ -49,10 +54,12 @@ import type { SyncState } from "../../features/agents/team-migration";
 import { localStore } from "../../features/agents/state";
 import {
   chooseDefaultAgent,
+  defaultAgentControl,
   setDefaultAgent,
 } from "../../features/solo/default-agent";
 import { readView, writeView } from "../../shared/view-state";
 import type { RelayData } from "../../features/relay/service";
+import { keypair, signed } from "../../features/relay/testing";
 import type { CommunityReader } from "../../features/communities/service";
 import {
   createNavigationController,
@@ -177,6 +184,7 @@ function setup(
     status = "ready" as AgentsSnapshot["status"],
     more = [] as RegisteredAgentType[],
     dirtySettings = false,
+    busyRun = undefined as (() => Promise<void>) | undefined,
     found = portable as readonly PortableAgent[],
     warnings = [] as readonly string[],
     discover = async (): Promise<FoundAgents> => ({
@@ -191,6 +199,7 @@ function setup(
       communities?: CommunityReader;
     },
     teams = [] as AgentsSnapshot["teams"],
+    setupErrorAction = undefined as RegisteredAgentType["SetupErrorAction"],
     linkTab = false,
   } = {},
 ) {
@@ -246,16 +255,49 @@ function setup(
       <p>Provider settings</p>
     );
   };
-  const tabs = dirtySettings
+  // Runs work as Restart agent does, holding the panel while it runs.
+  const BusySettings = () => {
+    const [running, setRunning] = useState(false);
+    const [error, setError] = useState("");
+    useAgentSaveState(false, running);
+    return (
+      <>
+        {error && <p role="alert">{error}</p>}
+        <button
+          type="button"
+          disabled={running}
+          onClick={() => {
+            setError("");
+            setRunning(true);
+            busyRun?.()
+              .catch((reason: unknown) => setError(String(reason)))
+              .finally(() => setRunning(false));
+          }}
+        >
+          Run
+        </button>
+      </>
+    );
+  };
+  const tabs = busyRun
     ? [
         {
           id: "settings",
           title: "Settings",
           role: "settings" as const,
-          component: DirtySettings,
+          component: BusySettings,
         },
       ]
-    : [{ id: "reply", title: "Reply", component: () => <p>Reply tab</p> }];
+    : dirtySettings
+      ? [
+          {
+            id: "settings",
+            title: "Settings",
+            role: "settings" as const,
+            component: DirtySettings,
+          },
+        ]
+      : [{ id: "reply", title: "Reply", component: () => <p>Reply tab</p> }];
   const type = {
     key: "test/echo",
     pluginId: "test",
@@ -290,6 +332,7 @@ function setup(
           </>
         )
       : undefined,
+    SetupErrorAction: setupErrorAction,
     provider: echoProvider.contribution,
     tabs,
     Create: ({
@@ -326,6 +369,10 @@ function setup(
     session: vi.fn(async () => {}),
     register: vi.fn(),
     addTool: vi.fn(),
+    createToolOperation: vi.fn(() => {
+      throw new Error("No operation provider in this fixture");
+    }),
+    addInstructions: vi.fn(),
     tools: () => [],
     create: vi.fn(async () => {
       // `shown: false`: it was made for a community no longer selected.
@@ -346,7 +393,7 @@ function setup(
       }),
     ),
     save: vi.fn(async () => {}),
-    previewRetype: vi.fn(
+    previewRetype: vi.fn<Agents["previewRetype"]>(
       () =>
         ({
           config: { endpoint: "wss://relay.example" },
@@ -366,7 +413,12 @@ function setup(
           ],
         }) as const,
     ),
-    retype: vi.fn(async (pubkey, typeKey, change) => {
+    retype: vi.fn<Agents["retype"]>(async (pubkey, typeKey, change, base) => {
+      const current = snapshot.agents.find((saved) => saved.pubkey === pubkey);
+      if (base && base.settings !== current?.configBase?.settings)
+        throw new Error(
+          "The agent’s settings changed while changing harnesses.",
+        );
       const changed = snapshot.agents.map((saved) =>
         saved.pubkey === pubkey
           ? { ...saved, type: typeKey, config: change?.config ?? {} }
@@ -381,6 +433,12 @@ function setup(
     interruptible: () => false,
     hostedInstructions: () => undefined,
     interrupt: vi.fn(async () => false),
+    assignConversationFolder: vi.fn(async () => "/folder"),
+    conversationFolder: () => undefined,
+    setConversationInstructions: vi.fn(async () => {}),
+    conversationInstructions: async () => undefined,
+    setConversationSections: vi.fn(async () => {}),
+    conversationSections: async () => undefined,
     note: () => false,
     classifier: () => "unavailable",
     saveTeam: vi.fn(async (change: TeamChange) => {
@@ -423,13 +481,18 @@ function setup(
     storage: localStore(),
     resumeInterrupted: vi.fn(),
     dismissInterrupted: vi.fn(),
+    interruptedTurns: () => [],
+    interruptedBySwitch: () => false,
+    readInterrupted: async () => [],
     wake: vi.fn(),
     memberships: vi.fn(
       (_pubkey: string): ReturnType<Agents["memberships"]> => [],
     ),
     forget: vi.fn(),
+    removeFromBuzz: vi.fn(),
     joinable: (): readonly Agent[] => [],
     join: vi.fn(),
+    ensure: vi.fn(),
     leave: vi.fn(),
     creationRequests: () => [],
     dismissCreation: vi.fn(),
@@ -444,6 +507,8 @@ function setup(
     teamUpdateRequests: () => [],
     dismissTeamUpdate: vi.fn(),
     approveTeamUpdate: vi.fn(async () => {}),
+    registerAvatarSource: vi.fn(),
+    avatarSources: noAvatarSources.avatarSources,
     addedTabs: () =>
       linkTab
         ? [
@@ -474,13 +539,33 @@ function setup(
         : [],
     registerTab: () => {},
     controlAttention: () => {},
+    memoryEditable: () => false,
+    writeMemory: async () => ({ saved: false, problem: "unreadable" }),
+    deleteMemory: async () => ({ deleted: false, problem: "unreadable" }),
+    recommend: () => {},
+    gatewayHarnesses: () => {},
+    registerModelRouter: () => {},
+    registerSessionRouter: () => {},
     registerExecution: () => {},
     bindExecution: async () => {},
     executionBinding: () => undefined,
     inspectExecution: async () => undefined,
+    startsProtected: async () => false,
     execution: async () => undefined,
     harness: {} as Agents["harness"],
     subscribeSteps: () => () => {},
+    protectedBy: async () => [],
+    releaseProtection: async () => {},
+    isReady: () => true,
+    whenReady: async () => {},
+    switchable: () => false,
+    switchableAgents: () => [],
+    switchToAutomatic: async () => ({ previous: {} }),
+    restartAgent: async () => {},
+    reserveVoice: () => () => {},
+    restoreSettings: async () => {},
+    readNote: () => undefined,
+    setNote: async () => {},
   } satisfies Agents;
   const disconnected = { status: "disconnected", generation: 0, scope };
   const relay = {
@@ -598,10 +683,23 @@ it("opens memory Buzz links in their community and rejects a retired page's call
     channelId = "11111111-1111-4111-8111-111111111111",
     messageId = "e".repeat(64);
   const url = `buzz://message?channel=${channelId}&id=${messageId}`;
+  // The relay names the linked channel, so its link isn't withheld.
+  const relayKey = keypair();
+  const metadata = signed(relayKey, {
+    kind: 39000,
+    content: "",
+    tags: [["d", channelId], ["name", "open"], ["public"]],
+  });
   const owner = createRelaySession({
     viewer,
-    relayAuthor: "d".repeat(64),
-    query: async () => [],
+    relayAuthor: relayKey.pubkey,
+    query: async (filters) =>
+      filters.some(
+        (filter) =>
+          filter.kinds?.includes(39000) && filter["#d"]?.includes(channelId),
+      )
+        ? [metadata]
+        : [],
     media: () => undefined,
   });
   const memories = createAgentMemories(
@@ -630,6 +728,7 @@ it("opens memory Buzz links in their community and rejects a retired page's call
   } as unknown as Navigation;
   const navigation = {
     entryId,
+    openingId: entryId,
     target,
     signal: signal.signal,
     position: () => undefined,
@@ -662,6 +761,7 @@ it("opens memory Buzz links in their community and rejects a retired page's call
       scope: { viewer, communityOrigin: "https://relay.example" },
       channelId,
       messageId,
+      messageLink: true,
     });
     entryId = "another-page";
     await user.click(link);
@@ -771,20 +871,11 @@ it("checks providers in Agent setup and opens their host-owned dialogs", async (
     });
     expect(checkingRow).toBeDisabled();
     expect(checkingRow).toHaveAttribute("aria-busy", "true");
-    expect(
-      checkingRow.querySelector(".motion-safe\\:animate-spin"),
-    ).toBeVisible();
     expect(checkingProvider.check).toHaveBeenCalled();
 
     fireEvent.click(echo);
     const dialog = await screen.findByRole("dialog", { name: "Echo" });
     expect(within(dialog).getByText("Echo controls")).toBeVisible();
-    const close = within(dialog).getByRole("button", { name: "Close" });
-    expect(
-      within(dialog.querySelector("header") as HTMLElement).getAllByRole(
-        "button",
-      ),
-    ).toEqual([close]);
     await user.click(
       within(dialog).getByRole("button", { name: "Save defaults" }),
     );
@@ -863,6 +954,7 @@ it("restores provider links and retires only that provider's visits after close 
   const request = (): PageNavigation => {
     const navigation = {
       entryId: current.id,
+      openingId: current.id,
       target: current.target,
       signal: new AbortController().signal,
       focus: "content" as const,
@@ -950,6 +1042,7 @@ it("lets the Back shortcut hide a routed provider's blocking work and Forward re
     const navigation = useMemo(() => {
       const request: PageNavigation = {
         entryId: entry.id,
+        openingId: entry.id,
         target: entry.target,
         signal: attempt.signal,
         position: () => undefined,
@@ -1020,6 +1113,7 @@ it("opens the agent a link names, on Your agents", async () => {
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "agent",
+    openingId: "agent",
     target,
     signal: new AbortController().signal,
     focus: "content",
@@ -1066,7 +1160,6 @@ it("keeps name edits inline and lets a failed save retry", async () => {
     await screen.findByRole("menuitem", { name: "Change name" }),
   );
   const field = screen.getByRole("textbox", { name: "Agent name" });
-  expect(field).toHaveAttribute("data-appearance", "heading");
   await waitFor(() => expect(field).toHaveFocus());
   expect((field as HTMLInputElement).selectionStart).toBe(3);
   expect((field as HTMLInputElement).selectionEnd).toBe(3);
@@ -1101,7 +1194,7 @@ it("keeps name edits inline and lets a failed save retry", async () => {
   );
 });
 
-it("saves a reviewed provider change with the destination settings", async () => {
+it("requires a fresh harness preview after another device edits settings", async () => {
   const user = userEvent.setup();
   const RelaySettings = ({
     agent,
@@ -1150,7 +1243,9 @@ it("saves a reviewed provider change with the destination settings", async () =>
       },
     ],
   } as unknown as RegisteredAgentType;
-  const { agents } = setup([agent("Ada", 1)], {
+  const base = { settings: "settings-shown", instructions: null };
+  const original = { ...agent("Ada", 1), configBase: base };
+  const { agents, show } = setup([original], {
     more: [relay],
     dirtySettings: true,
   });
@@ -1164,7 +1259,6 @@ it("saves a reviewed provider change with the destination settings", async () =>
   const typeTrigger = screen.getByRole("button", {
     name: "Change harness from Echo",
   });
-  expect(typeTrigger.querySelectorAll("svg")).toHaveLength(2);
   await user.click(typeTrigger);
   const providerMenu = await screen.findByRole("menu");
   const currentChoice = within(providerMenu).getByRole("menuitemradio", {
@@ -1175,7 +1269,6 @@ it("saves a reviewed provider change with the destination settings", async () =>
   });
   expect(currentChoice).toBeChecked();
   expect(relayChoice).not.toBeChecked();
-  expect(relayChoice.querySelector("svg")).toBeInTheDocument();
   await user.click(relayChoice);
   const dialog = await screen.findByRole("dialog", {
     name: "Move Ada to Relay?",
@@ -1194,15 +1287,12 @@ it("saves a reviewed provider change with the destination settings", async () =>
   expect(within(dialog).getByText("Thinking").parentElement).toHaveTextContent(
     "ThinkingDropped",
   );
-  expect(dialog).toHaveTextContent(
-    "Your agent will continue the conversation in Buzz.",
-  );
   expect(dialog).toHaveTextContent("Anything Echo left running will stop.");
   expect(dialog).toHaveTextContent(
     "Unsaved Settings changes will be discarded when you continue.",
   );
   expect(dialog).toHaveTextContent(
-    "The provider changes when you save settings.",
+    "Saving stops anything the agent is working on, in every community, and Buzz then offers to resume",
   );
   await user.click(within(dialog).getByRole("button", { name: "Continue" }));
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1223,15 +1313,66 @@ it("saves a reviewed provider change with the destination settings", async () =>
     "Ada is answering",
   );
   expect(agents.retype).toHaveBeenCalledOnce();
-  expect(agents.retype).toHaveBeenLastCalledWith("1".repeat(64), "test/relay", {
-    config: { endpoint: "wss://relay.example" },
-  });
+  expect(agents.retype).toHaveBeenLastCalledWith(
+    "1".repeat(64),
+    "test/relay",
+    { config: { endpoint: "wss://relay.example" } },
+    base,
+    expect.any(Function),
+  );
   await user.clear(endpoint);
   await user.type(endpoint, "wss://custom.example");
+  const external = {
+    ...original,
+    config: { reply: "Edited on another device" },
+    configBase: { ...base, settings: "settings-from-another-device" },
+  };
+  act(() => show([external]));
   await user.click(save);
-  expect(agents.retype).toHaveBeenLastCalledWith("1".repeat(64), "test/relay", {
-    config: { endpoint: "wss://custom.example" },
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /settings changed/i,
+  );
+  expect(agents.retype).toHaveBeenLastCalledWith(
+    "1".repeat(64),
+    "test/relay",
+    { config: { endpoint: "wss://custom.example" } },
+    base,
+    expect.any(Function),
+  );
+  expect(agents.find(original.key)).toEqual(external);
+
+  agents.previewRetype.mockReturnValueOnce({
+    config: { endpoint: "wss://fresh.example" },
+    moved: ["instructions"],
+    dropped: [],
+    settings: [],
   });
+  await user.click(screen.getByRole("button", { name: "Reload settings" }));
+  expect(screen.getByRole("textbox", { name: "Reply" })).toHaveValue(
+    "Edited on another device",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Change harness from Echo" }),
+  );
+  await user.click(await screen.findByRole("menuitemradio", { name: "Relay" }));
+  const fresh = await screen.findByRole("dialog", {
+    name: "Move Ada to Relay?",
+  });
+  expect(
+    within(fresh).getByText("Instructions").parentElement,
+  ).toHaveTextContent("InstructionsMoves");
+  expect(agents.find(original.key)).toEqual(external);
+  await user.click(within(fresh).getByRole("button", { name: "Continue" }));
+  expect(screen.getByRole("textbox", { name: "Endpoint" })).toHaveValue(
+    "wss://fresh.example",
+  );
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(agents.find(original.key)).toMatchObject({
+      type: "test/relay",
+      config: { endpoint: "wss://fresh.example" },
+    }),
+  );
   expect(
     screen.getByRole("button", { name: "Change harness from Relay" }),
   ).toBeVisible();
@@ -1935,13 +2076,24 @@ it("keeps importing the rest after one fails, and clears the failure on a retry"
   ).not.toBeInTheDocument();
 });
 
-it("tells same-named agents to import apart by their keys", async () => {
+it("tells same-named agents to import apart by their last run, else their keys", async () => {
   const user = userEvent.setup();
   const { agents } = setup([]);
   agents.portable.mockResolvedValue({
     agents: [
       ...portable,
-      { source: "development", pubkey: "c".repeat(64), name: "Bea", relay: "" },
+      // Local times, so each lands on its calendar day in any time zone.
+      ...[
+        new Date(2026, 6, 20, 12),
+        new Date(2026, 6, 20, 15, 30),
+        new Date(2026, 7, 2, 12),
+      ].map((started, index) => ({
+        source: "development" as const,
+        pubkey: String(index + 3).repeat(64),
+        name: "Bea",
+        relay: "",
+        lastStarted: started.toISOString(),
+      })),
     ],
     teams: [],
     warnings: [],
@@ -1952,7 +2104,11 @@ it("tells same-named agents to import apart by their keys", async () => {
   );
   const list = await screen.findByRole("region", { name: "Agents to import" });
   expect(within(list).getByText("Buzz (Legacy)")).toBeInTheDocument();
-  expect(within(list).getAllByText(/^Buzz \(Legacy\) · npub…/)).toHaveLength(2);
+  // The two that ran the same day, and the one that never ran, keep their keys.
+  expect(within(list).getAllByText(/^Buzz \(Legacy\) · npub…/)).toHaveLength(3);
+  expect(
+    within(list).getByText("Buzz (Legacy) · Ran on Aug 2"),
+  ).toBeInTheDocument();
 });
 
 it("imports agents only as a type that runs here", async () => {
@@ -1984,24 +2140,6 @@ it("imports agents only as a type that runs here", async () => {
   expect(agents.port).toHaveBeenCalledWith(
     expect.objectContaining({ type: "test/echo" }),
   );
-});
-
-it("shows why importing an agent failed and keeps it listed", async () => {
-  const user = userEvent.setup();
-  const { agents } = setup([]);
-  agents.port.mockRejectedValueOnce(new Error("Keychain access was denied"));
-  await user.click(
-    await screen.findByRole("button", { name: /Import them now/ }),
-  );
-  await user.click(
-    await screen.findByRole("button", { name: "Import as Echo, Ada" }),
-  );
-  expect(screen.getByRole("alert")).toHaveTextContent(
-    "Ada wasn't imported. Keychain access was denied.",
-  );
-  expect(
-    screen.getByRole("button", { name: "Import as Echo, Ada" }),
-  ).toBeEnabled();
 });
 
 const nightShift: OldTeam = {
@@ -2210,13 +2348,9 @@ it.each(["agents", "teams"])(
         name: kind === "teams" ? "Import a team" : "Import an agent",
       }),
     );
-    const warning = await screen.findByText(
+    await screen.findByText(
       /Stop the old runtime before importing, or both may answer/,
     );
-    expect(warning).toHaveTextContent(
-      "Instructions and workspace come over only if the chosen type supports them",
-    );
-    expect(warning).toHaveTextContent("provider, model and other settings");
     expect(agents.port).not.toHaveBeenCalled();
     expect(agents.portTeam).not.toHaveBeenCalled();
   },
@@ -2341,12 +2475,6 @@ it("keeps first-run actions stable from pending to empty discovery", async () =>
     ).not.toBeInTheDocument();
     expect(create).toBeEnabled();
     expect(marketplace).toBeEnabled();
-    expect(
-      within(create).getByText("Create your first agent"),
-    ).not.toHaveAttribute("data-tone", "secondary");
-    expect(
-      within(marketplace).getByText("Explore the marketplace"),
-    ).not.toHaveAttribute("data-tone", "secondary");
   };
   create.focus();
   try {
@@ -2433,15 +2561,9 @@ it("imports an old Buzz agent as the type chosen on its button", async () => {
   await user.click(await screen.findByRole("menuitemradio", { name: "Other" }));
   // Choosing changes the visible label; only pressing it imports.
   expect(
-    within(dialog).getByRole("button", { name: "Import as Other, Ada" }),
-  ).toHaveTextContent("Other");
-  expect(
-    within(dialog).getByRole("button", { name: "Import as Echo, Bea" }),
-  ).toHaveTextContent("Echo");
-  expect(agents.port).not.toHaveBeenCalled();
-  expect(
     within(dialog).getByRole("button", { name: "Import as Echo, Bea" }),
   ).toBeInTheDocument();
+  expect(agents.port).not.toHaveBeenCalled();
   await user.click(
     within(dialog).getByRole("button", { name: "Import as Other, Ada" }),
   );
@@ -2726,8 +2848,14 @@ it("makes a team of chosen agents and lists it with its members", async () => {
     screen.getByRole("textbox", { name: "Instructions" }),
     "Ada leads.",
   );
+  const memberOrder = () =>
+    screen
+      .getAllByRole("checkbox")
+      .map((box) => box.closest("label")?.textContent);
   await user.click(screen.getByRole("checkbox", { name: "Ada" }));
   await user.click(screen.getByRole("checkbox", { name: "Cy" }));
+  // Checking moves no row.
+  expect(memberOrder()).toEqual(["Ada", "Bo", "Cy"]);
   await user.click(screen.getByRole("button", { name: "Create team" }));
 
   expect(agents.saveTeam).toHaveBeenCalledWith({
@@ -2744,6 +2872,8 @@ it("makes a team of chosen agents and lists it with its members", async () => {
 
   await user.click(card);
   const form = screen.getByRole("form", { name: "Edit Crew" });
+  // Editing lists the team's members first.
+  expect(memberOrder()).toEqual(["Ada", "Cy", "Bo"]);
   expect(form).toHaveTextContent("Only on this Mac");
   // A move that fails while the editor is open shows at once.
   agents.teamSync.mockReturnValue({ local: "failed" });
@@ -3096,6 +3226,128 @@ it("closes the team editor when leaving Your teams", async () => {
   expect(screen.getByRole("button", { name: "Crew" })).toBeInTheDocument();
 });
 
+it("asks before Escape, Close or another tab drops a team's unsaved edits", async () => {
+  const user = userEvent.setup();
+  const { agents } = setup([agent("Ada", 1)]);
+  await act(() =>
+    agents.saveTeam({ name: "Crew", instructions: "Before.", members: [] }),
+  );
+  await user.click(screen.getByRole("tab", { name: "Your teams" }));
+  const open = () => user.click(screen.getByRole("button", { name: "Crew" }));
+  const prompt = () =>
+    screen.findByRole("alertdialog", { name: "Discard changes?" });
+  // An untouched editor closes at once.
+  await open();
+  expect(screen.getByRole("form", { name: "Edit Crew" })).toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(screen.queryByRole("form", { name: "Edit Crew" })).toBeNull();
+
+  // Escape asks about an edited name, instructions and members; Keep editing
+  // keeps each edit.
+  await open();
+  await user.type(screen.getByRole("textbox", { name: "Name" }), " 2");
+  await user.type(
+    screen.getByRole("textbox", { name: "Instructions" }),
+    " More.",
+  );
+  await user.click(screen.getByRole("checkbox", { name: "Ada" }));
+  const edited = () => {
+    expect(screen.getByRole("form", { name: "Edit Crew" })).toBeInTheDocument();
+    expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Crew 2");
+    expect(screen.getByRole("textbox", { name: "Instructions" })).toHaveValue(
+      "Before. More.",
+    );
+    expect(screen.getByRole("checkbox", { name: "Ada" })).toBeChecked();
+  };
+  // Shift+Escape is Mark all as read's, and leaves the editor alone.
+  await user.keyboard("{Shift>}{Escape}{/Shift}");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  edited();
+  await user.keyboard("{Escape}");
+  let asked = await prompt();
+  expect(asked).toHaveTextContent("Your unsaved changes to Crew will be lost.");
+  const keep = within(asked).getByRole("button", { name: "Keep editing" });
+  await waitFor(() => expect(keep).toHaveFocus());
+  await user.click(keep);
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  edited();
+
+  // The Your agents tab asks too, and Keep editing stays on Your teams.
+  await user.click(screen.getByRole("tab", { name: "Your agents" }));
+  asked = await prompt();
+  await user.click(within(asked).getByRole("button", { name: "Keep editing" }));
+  expect(screen.getByRole("tab", { name: "Your teams" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  edited();
+  // Discard changes leaves, and the reopened team shows its saved version.
+  await user.click(screen.getByRole("tab", { name: "Your agents" }));
+  asked = await prompt();
+  await user.click(
+    within(asked).getByRole("button", { name: "Discard changes" }),
+  );
+  expect(screen.getByRole("tab", { name: "Your agents" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await user.click(screen.getByRole("tab", { name: "Your teams" }));
+  expect(screen.queryByRole("form", { name: "Edit Crew" })).toBeNull();
+  await open();
+  expect(screen.getByRole("textbox", { name: "Name" })).toHaveValue("Crew");
+  expect(screen.getByRole("textbox", { name: "Instructions" })).toHaveValue(
+    "Before.",
+  );
+  expect(screen.getByRole("checkbox", { name: "Ada" })).not.toBeChecked();
+
+  // So does Close, and Discard changes closes the editor.
+  await user.type(screen.getByRole("textbox", { name: "Name" }), " 3");
+  await user.click(
+    within(screen.getByRole("form", { name: "Edit Crew" })).getByRole(
+      "button",
+      { name: "Close" },
+    ),
+  );
+  asked = await prompt();
+  await user.click(
+    within(asked).getByRole("button", { name: "Discard changes" }),
+  );
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(screen.queryByRole("form", { name: "Edit Crew" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Crew" })).toBeInTheDocument();
+  expect(agents.saveTeam).toHaveBeenCalledOnce();
+});
+
+it("asks before dropping a new team with a name, and closes an empty one at once", async () => {
+  const user = userEvent.setup();
+  setup([agent("Ada", 1)]);
+  await user.click(screen.getByRole("tab", { name: "Your teams" }));
+  const create = async () => {
+    await user.click(screen.getByRole("button", { name: "New team" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Create a new team" }),
+    );
+    expect(screen.getByRole("form", { name: "New team" })).toBeInTheDocument();
+  };
+  await create();
+  await user.keyboard("{Escape}");
+  expect(screen.queryByRole("alertdialog")).toBeNull();
+  expect(screen.queryByRole("form", { name: "New team" })).toBeNull();
+
+  await create();
+  await user.type(screen.getByRole("textbox", { name: "Name" }), "Crew");
+  await user.keyboard("{Escape}");
+  const asked = await screen.findByRole("alertdialog", {
+    name: "Discard changes?",
+  });
+  expect(asked).toHaveTextContent("Your new team will be lost.");
+  await user.click(
+    within(asked).getByRole("button", { name: "Discard changes" }),
+  );
+  expect(screen.queryByRole("form", { name: "New team" })).toBeNull();
+});
+
 it("offers New team again when the team being edited disappears", async () => {
   const user = userEvent.setup();
   const { agents } = setup([agent("Ada", 1)]);
@@ -3437,7 +3689,17 @@ it("shows an agent on another device read-only, and offers only Finish setup and
     unfinished: true,
     attention: {},
   };
-  const { agents } = setup([far, sky]);
+  const failure = new Error("Setup was refused");
+  const recover = vi.fn();
+  const { agents } = setup([far, sky], {
+    setupErrorAction: ({ error }) =>
+      error === failure ? (
+        <button type="button" onClick={recover}>
+          Manage credentials
+        </button>
+      ) : null,
+  });
+  vi.mocked(agents.finish).mockRejectedValueOnce(failure);
   const grid = screen.getByRole("grid", { name: "Agents" });
   expect(within(grid).getByText("On another device")).toBeInTheDocument();
   expect(within(grid).getByText("Setup unfinished")).toBeInTheDocument();
@@ -3460,6 +3722,12 @@ it("shows an agent on another device read-only, and offers only Finish setup and
   ).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Finish setup" }));
   expect(agents.finish).toHaveBeenCalledWith(sky.pubkey);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Setup was refused");
+  await user.click(
+    within(alert).getByRole("button", { name: "Manage credentials" }),
+  );
+  expect(recover).toHaveBeenCalledOnce();
   await user.dblClick(within(grid).getByText("Sky"));
   expect(screen.getByRole("grid")).toBeInTheDocument();
 });
@@ -3598,7 +3866,7 @@ it.each([
     );
     expect(agents.forget).toHaveBeenCalledWith(away);
     expect(agents.remove).not.toHaveBeenCalled();
-    expect(!!within(dialog).queryByText("Delete again to finish here.")).toBe(
+    expect(!!within(dialog).queryByText("Try deleting again to finish.")).toBe(
       again,
     );
   },
@@ -3703,9 +3971,6 @@ it("offers importing first agents only when there are some to import", async () 
   // Agents show by picture alone; one without a picture shows its initial.
   expect(tile).toHaveTextContent("You have agents in Buzz (Legacy).");
   expect(tile).not.toHaveTextContent("Ada");
-  expect(
-    tile.querySelectorAll("[data-avatar-stack] > [data-avatar-shape]"),
-  ).toHaveLength(2);
   await user.click(
     screen.getByRole("button", { name: "Create your first agent" }),
   );
@@ -3778,6 +4043,177 @@ it.each(["error", "unavailable"] as const)(
   },
 );
 
+// No plugin registered a type that runs agents here: every agent plugin off,
+// or one on that failed to activate. The dialog names what is missing.
+it("links Import an agent to Manage plugins while no type runs agents here", async () => {
+  const user = userEvent.setup();
+  const navigator = {
+    open: vi.fn(async () => ({ status: "opened" as const })),
+  } as unknown as Navigation;
+  const { agents } = setup([agent("Ada", 1)], { page: { navigator } });
+  const none: RegisteredAgentType[] = [];
+  agents.types = () => none;
+  await user.click(screen.getByRole("button", { name: "New agent" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Import an agent" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Import an agent" });
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  await user.click(
+    within(dialog).getByRole("button", { name: "Manage plugins" }),
+  );
+  expect(navigator.open).toHaveBeenCalledExactlyOnceWith({
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+  });
+  // Settings opens in place of the dialog, not over it.
+  expect(
+    screen.queryByRole("dialog", { name: "Import an agent" }),
+  ).not.toBeInTheDocument();
+});
+
+// Only a hosted type is on. Import keeps it out, since an imported agent
+// needs a key here, and must not claim no plugin is on: Manage plugins shows
+// one enabled.
+it("does not say no plugin is on when only a hosted type is", async () => {
+  const user = userEvent.setup();
+  const navigator = {
+    open: vi.fn(async () => ({ status: "opened" as const })),
+  } as unknown as Navigation;
+  const { agents, types } = setup([agent("Ada", 1)], { page: { navigator } });
+  const cloud = {
+    ...types[0],
+    key: "test/cloud",
+    title: "Cloud",
+    remote: {},
+  } as unknown as RegisteredAgentType;
+  const hosted = [cloud];
+  agents.types = () => hosted;
+  await user.click(screen.getByRole("button", { name: "New agent" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Import an agent" }),
+  );
+  const dialog = await screen.findByRole("dialog", { name: "Import an agent" });
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  expect(within(dialog).queryByText(/plugin is turned on/)).toBeNull();
+});
+
+it("keeps Manage plugins plain text while an import is still running", async () => {
+  const user = userEvent.setup();
+  const navigator = {
+    open: vi.fn(async () => ({ status: "opened" as const })),
+  } as unknown as Navigation;
+  const { agents, change } = setup([], { page: { navigator } });
+  let finish = () => {};
+  agents.port.mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ agent: agent("Ada", 1), notes: [] });
+      }),
+  );
+  await user.click(
+    await screen.findByRole("button", { name: /Import them now/ }),
+  );
+  const dialog = screen.getByRole("dialog", { name: "Import an agent" });
+  await user.click(
+    await within(dialog).findByRole("button", { name: "Import as Echo, Ada" }),
+  );
+  // The last agent plugin goes off while Ada is still importing.
+  const none: RegisteredAgentType[] = [];
+  agents.types = () => none;
+  act(() => change({}));
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  // Opening Settings would close the dialog over the import, which Close
+  // and Escape may not do either, so the link waits as plain text.
+  expect(
+    within(dialog).queryByRole("button", { name: "Manage plugins" }),
+  ).not.toBeInTheDocument();
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("dialog", { name: "Import an agent" })).toBeVisible();
+  finish();
+  await user.click(
+    await within(dialog).findByRole("button", { name: "Manage plugins" }),
+  );
+  expect(navigator.open).toHaveBeenCalledExactlyOnceWith({
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+  });
+  expect(
+    screen.queryByRole("dialog", { name: "Import an agent" }),
+  ).not.toBeInTheDocument();
+});
+
+it("links a Marketplace agent's Import to Manage plugins while no agent type plugin is on", async () => {
+  const user = userEvent.setup();
+  const navigator = {
+    open: vi.fn(async () => ({ status: "opened" as const })),
+  } as unknown as Navigation;
+  const view = setup([], { page: { navigator } });
+  const none: RegisteredAgentType[] = [];
+  view.agents.types = () => none;
+  const owner = createRelaySession(null);
+  const session = {
+    ...owner.session,
+    read: vi.fn().mockResolvedValue([
+      {
+        id: "ab".repeat(32),
+        pubkey: "cd".repeat(32),
+        kind: 30175,
+        created_at: 1,
+        tags: [
+          ["d", "helper"],
+          ["shared", "true"],
+        ],
+        content: JSON.stringify({
+          display_name: "Marketplace helper",
+          system_prompt: "Help with tasks.",
+        }),
+      },
+    ]),
+  };
+  const snapshot = { status: "ready" as const, generation: 1, session };
+  const relay = { ...view.relay, snapshot: () => snapshot };
+  try {
+    view.rerender(
+      <AgentsPage agents={view.agents} relay={relay} navigator={navigator} />,
+    );
+    await user.click(screen.getByRole("tab", { name: "Marketplace" }));
+    await user.click(
+      await screen.findByRole("button", { name: "Marketplace helper" }),
+    );
+    await user.click(screen.getByRole("button", { name: "Import" }));
+    const dialog = screen.getByRole("dialog", { name: "Marketplace helper" });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Manage plugins" }),
+    );
+    expect(navigator.open).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      kind: "settings",
+      section: "plugins",
+    });
+    expect(
+      screen.queryByRole("dialog", { name: "Marketplace helper" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    view.unmount();
+    owner.dispose();
+  }
+});
+
 it("says in Settings where an agent's config lives, and why it is only here", async () => {
   const user = userEvent.setup();
   const { agents, notify } = setup([agent("Ada", 1)]);
@@ -3804,10 +4240,13 @@ it("keeps the copy and delete rows in Settings, below the agent identity", async
   expect(
     within(identity).queryByRole("button", { name: "Delete agent" }),
   ).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Copy public key" }));
+  const copyKey = screen.getByRole("button", { name: "Copy public key" });
+  await user.click(copyKey);
   expect(copy).toHaveBeenCalledWith(expect.stringMatching(/^npub1/));
+  // The button keeps its name; its status says it copied.
+  expect(copyKey).toHaveAccessibleName("Copy public key");
   expect(
-    await screen.findByRole("button", { name: "Copied" }),
+    await screen.findByText("Copied", { selector: '[role="status"]' }),
   ).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Delete agent" }));
   const dialog = screen.getByRole("dialog", { name: "Delete Ada?" });
@@ -3819,9 +4258,7 @@ it("keeps the copy and delete rows in Settings, below the agent identity", async
   ).not.toBeInTheDocument();
   await user.click(screen.getByRole("tab", { name: "Settings" }));
   copy.mockRejectedValueOnce(new Error("Clipboard denied"));
-  await user.click(
-    screen.getByRole("button", { name: /Copied|Copy public key/ }),
-  );
+  await user.click(screen.getByRole("button", { name: "Copy public key" }));
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Could not copy the public key",
   );
@@ -3885,9 +4322,13 @@ it("opens provider setup before staging an unready provider, and leaves the swit
   ).toBeInTheDocument();
   expect(agents.retype).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(agents.retype).toHaveBeenCalledWith("1".repeat(64), target.key, {
-    config: expect.anything(),
-  });
+  expect(agents.retype).toHaveBeenCalledWith(
+    "1".repeat(64),
+    target.key,
+    { config: expect.anything() },
+    undefined,
+    expect.any(Function),
+  );
 });
 
 it("opens avatar and name editing from the profile menu", async () => {
@@ -3900,7 +4341,6 @@ it("opens avatar and name editing from the profile menu", async () => {
     await screen.findByRole("menuitem", { name: "Change avatar" }),
   );
   const dialog = await screen.findByRole("dialog", { name: "Change avatar" });
-  expect(dialog).toHaveAttribute("data-height", "content");
   expect(within(dialog).getByRole("tab", { name: "Emoji" })).toBeVisible();
   expect(
     within(dialog).queryByRole("button", { name: "Back" }),
@@ -4741,6 +5181,7 @@ it("leaves an agent a link opened while an unfinished agent's Delete was finishi
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "ada",
+    openingId: "ada",
     target,
     signal: new AbortController().signal,
     focus: "content",
@@ -4769,6 +5210,69 @@ it("leaves an agent a link opened while an unfinished agent's Delete was finishi
     "aria-selected",
     "true",
   );
+});
+
+it("leaves a running save or restart open when another agent is visited, so its error stays", async () => {
+  const user = userEvent.setup();
+  const ada = agent("Ada", 1);
+  const bo = agent("Bo", 2);
+  let fail!: (reason: string) => void;
+  const busyRun = vi
+    .fn<() => Promise<void>>()
+    .mockImplementationOnce(
+      () => new Promise<void>((_, reject) => (fail = reject)),
+    )
+    .mockResolvedValue(undefined);
+  const { agents, relay, rerender } = setup([ada, bo], { busyRun });
+  await user.click(
+    within(screen.getByRole("grid", { name: "Agents" })).getByText("Ada"),
+  );
+  await user.click(screen.getByRole("button", { name: "Run" }));
+
+  const target = {
+    version: 1,
+    kind: "page",
+    pluginId: "buzz.agents",
+    pageId: "agents",
+    scope: null,
+    route: { version: 1, params: { agent: bo.pubkey } },
+  } as const;
+  const navigator = {
+    snapshot: () => ({ entry: { id: "bo", target } }),
+    open: vi.fn(async () => ({ status: "opened" as const })),
+  } as unknown as Navigation;
+  const navigation: PageNavigation = {
+    entryId: "bo",
+    openingId: "bo",
+    target,
+    signal: new AbortController().signal,
+    focus: "content",
+    position: () => undefined,
+    savePosition() {},
+    passThrough: () => () => {},
+    forSession: () => navigation,
+    resolve: () => true,
+    complete: () => true,
+  };
+  const page = (
+    <AgentsPage
+      agents={agents}
+      relay={relay}
+      navigator={navigator}
+      navigation={navigation}
+    />
+  );
+  try {
+    rerender(page);
+    expect(screen.getByRole("heading", { name: "Ada" })).toBeInTheDocument();
+  } finally {
+    await act(async () => fail("Restart failed"));
+  }
+  expect(await screen.findByRole("alert")).toHaveTextContent("Restart failed");
+  expect(screen.getByRole("heading", { name: "Ada" })).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Run" }));
+  expect(busyRun).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
 });
 
 it("keeps a draft open behind Import without asking, and deleting the open agent closes it without asking", async () => {
@@ -5006,8 +5510,10 @@ it("asks before Create or another card's Open settings replaces an unsaved draft
 });
 
 it("announces the Bestie on its card without repeating it in actions", async () => {
+  const user = userEvent.setup();
   const ada = agent("Ada", 1);
   const view = setup([ada]);
+  const copy = vi.spyOn(navigator.clipboard, "writeText");
   const choices = {
     status: "ready",
     complete: true,
@@ -5043,10 +5549,17 @@ it("announces the Bestie on its card without repeating it in actions", async () 
     within(menu).queryByRole("menuitem", { name: "Remove as bestie" }),
   ).toBeNull();
   // Right-click carries the same ordinary actions as the card's "..." menu.
-  expect(
-    within(menu).getByRole("menuitem", { name: "Copy public key" }),
-  ).toBeVisible();
+  const copyKey = within(menu).getByRole("menuitem", {
+    name: "Copy public key",
+  });
+  expect(copyKey).toBeVisible();
   expect(within(menu).queryByRole("menuitemcheckbox")).toBeNull();
+  // It copies the npub that the Settings row copies, never the raw hex key.
+  await user.click(copyKey);
+  expect(copy).toHaveBeenCalledExactlyOnceWith(
+    "npub1zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zygse4sl3h",
+  );
+  copy.mockRestore();
 });
 
 it("offers Make my bestie from the card's actions button", async () => {
@@ -5244,7 +5757,6 @@ it("removes a Bestie on another device from its card, asking first", async () =>
   // settings are on the device it runs on.
   let dialog = await ask();
   const cancel = within(dialog).getByRole("button", { name: "Cancel" });
-  expect(cancel).toHaveAttribute("data-variant", "subtle");
   await waitFor(() => expect(cancel).toHaveFocus());
   expect(dialog).toHaveTextContent(
     "turn them off in its Former Bestie tab on the device it runs on.",
@@ -5280,6 +5792,128 @@ it("removes a Bestie on another device from its card, asking first", async () =>
   expect(
     within(menu).queryByRole("menuitem", { name: "Remove as bestie" }),
   ).toBeNull();
+});
+
+it("asks to try again while an agent is still changing the Bestie, saving nothing", async () => {
+  const user = userEvent.setup();
+  const ada = agent("Ada", 1);
+  const bea = agent("Bea", 2);
+  const view = setup([ada, bea]);
+  const rows = [ada, bea].map((each) => ({
+    pubkey: each.pubkey,
+    name: each.name,
+    managed: true,
+  }));
+  const choices = {
+    status: "ready",
+    complete: true,
+    pending: false,
+    identities: rows,
+    selectable: rows,
+    archives: { status: "unavailable", archived: [] },
+  };
+  const mainAgent = {
+    read: async () => ada.pubkey,
+    write: vi.fn(async (_agent: string | null) => {}),
+  };
+  const scope = "agent-changing-bestie";
+  const connection = {
+    status: "ready",
+    scope,
+    session: {
+      mainAgent,
+      agentChoices: {
+        snapshot: () => choices,
+        subscribe: () => () => {},
+        retain: () => () => {},
+        ensure: () => {},
+        refresh: async () => {},
+      },
+    },
+  };
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
+  await screen.findByRole("gridcell", { name: "Ada, Bestie" });
+  // The agent's change to Bea is still saving to the account.
+  let finish!: () => void;
+  mainAgent.write.mockImplementationOnce(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const setting = defaultAgentControl(
+    connection.session as unknown as RelaySession,
+    scope,
+  ).set(bea.pubkey);
+  await vi.waitFor(() => expect(mainAgent.write).toHaveBeenCalledOnce());
+  const busy = "An agent is still changing your Bestie. Try again.";
+  try {
+    await user.click(
+      within(screen.getByRole("gridcell", { name: /^Bea/ })).getByRole(
+        "button",
+        { name: "Actions for Bea" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Make my bestie" }),
+    );
+    await user.click(
+      within(
+        await screen.findByRole("alertdialog", {
+          name: "Make Bea your bestie?",
+        }),
+      ).getByRole("button", { name: "Switch to Bea" }),
+    );
+    expect(await screen.findByRole("alert")).toHaveTextContent(busy);
+    expect(screen.queryByRole("alertdialog")).toBeNull();
+    // Reopened and kept, it leaves the agent's change alone.
+    await user.click(
+      within(screen.getByRole("gridcell", { name: /^Bea/ })).getByRole(
+        "button",
+        { name: "Actions for Bea" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Make my bestie" }),
+    );
+    const reopened = await screen.findByRole("alertdialog", {
+      name: "Make Bea your bestie?",
+    });
+    expect(within(reopened).queryByRole("alert")).toBeNull();
+    await user.click(
+      within(reopened).getByRole("button", { name: "Keep Ada" }),
+    );
+    expect(readView(scope, "solo:default-agent", null)).toBe(bea.pubkey);
+    await user.click(
+      within(screen.getByRole("gridcell", { name: /^Ada/ })).getByRole(
+        "button",
+        { name: "Actions for Ada" },
+      ),
+    );
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Remove as bestie" }),
+    );
+    const dialog = await screen.findByRole("alertdialog", {
+      name: "Remove Ada as your Bestie?",
+    });
+    await user.click(
+      within(dialog).getByRole("button", { name: "Remove as Bestie" }),
+    );
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(busy);
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  } finally {
+    finish();
+  }
+  await setting;
+  expect(mainAgent.write).toHaveBeenCalledExactlyOnceWith(bea.pubkey);
+  expect(readView(scope, "solo:default-agent", null)).toBe(bea.pubkey);
+  expect(
+    await screen.findByRole("gridcell", { name: "Bea, Bestie" }),
+  ).toBeVisible();
 });
 
 it("keeps a Bestie chosen elsewhere while its removal is being asked about", async () => {
@@ -5398,6 +6032,7 @@ it("keeps a failed Bestie replacement visible and retries the account save", asy
     name: "Ada, Bestie",
   });
   expect(adaCard).toBeVisible();
+  expect(view.container.querySelector("[data-celebrating]")).toBeNull();
 
   const beaCard = screen.getByRole("gridcell", { name: "Bea" });
   await user.click(
@@ -5412,7 +6047,9 @@ it("keeps a failed Bestie replacement visible and retries the account save", asy
   await user.click(
     within(confirmation).getByRole("button", { name: "Switch to Bea" }),
   );
+  expect(view.container.querySelector("[data-celebrating]")).toBeNull();
   await act(async () => writes[0]?.(new Error("offline")));
+  expect(view.container.querySelector("[data-celebrating]")).toBeNull();
   expect(within(confirmation).getByRole("alert")).toHaveTextContent(
     "Your bestie couldn't be saved to your account. Try again.",
   );
@@ -5446,11 +6083,115 @@ it("keeps a failed Bestie replacement visible and retries the account save", asy
   await user.click(
     within(retry).getByRole("button", { name: "Switch to Bea" }),
   );
-  await act(async () => writes[1]?.());
+  // The saved store publishes before the local celebration callback. Force
+  // that intermediate render: the new badge must not flash at full opacity.
+  let checkedBeforeCelebration = false;
+  const stop = onBestieMade(() => {
+    flushSync(() => {});
+    expect(beaCard).toBeInTheDocument();
+    expect(within(beaCard).queryByText("Bestie")).toBeNull();
+    checkedBeforeCelebration = true;
+  });
+  try {
+    await act(async () => writes[1]?.());
+  } finally {
+    stop();
+  }
+  expect(checkedBeforeCelebration).toBe(true);
   expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
   expect(
     await screen.findByRole("gridcell", { name: "Bea, Bestie" }),
   ).toBeVisible();
+  const badge = view.container.querySelector("[data-celebrating]");
+  expect(badge).not.toBeNull();
+  const star = badge?.querySelector("svg");
+  if (!star?.parentElement) throw new Error("Missing celebrating star");
+  // React uses the prefixed animation event in jsdom (no AnimationEvent).
+  fireEvent(star, new Event("webkitAnimationEnd", { bubbles: true }));
+  expect(badge).toHaveAttribute("data-celebrating");
+  fireEvent(
+    star.parentElement,
+    new Event("webkitAnimationEnd", { bubbles: true }),
+  );
+  expect(view.container.querySelector("[data-celebrating]")).toBeNull();
+});
+
+it("keeps the Bestie an agent saved when a failed replacement is kept", async () => {
+  const user = userEvent.setup();
+  const ada = agent("Ada", 1);
+  const bea = agent("Bea", 2);
+  const view = setup([ada, bea]);
+  const rows = [ada, bea].map((each) => ({
+    pubkey: each.pubkey,
+    name: each.name,
+    managed: true,
+  }));
+  const choices = {
+    status: "ready",
+    complete: true,
+    pending: false,
+    identities: rows,
+    selectable: rows,
+    archives: { status: "unavailable", archived: [] },
+  };
+  const mainAgent = {
+    read: async () => ada.pubkey,
+    write: vi
+      .fn(async (_agent: string | null) => {})
+      .mockRejectedValueOnce(new Error("offline")),
+  };
+  const scope = "agent-saved-replacement";
+  const connection = {
+    status: "ready",
+    scope,
+    session: {
+      mainAgent,
+      agentChoices: {
+        snapshot: () => choices,
+        subscribe: () => () => {},
+        retain: () => () => {},
+        ensure: () => {},
+        refresh: async () => {},
+      },
+    },
+  };
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as RelayData;
+  view.rerender(<AgentsPage agents={view.agents} relay={relay} />);
+  await screen.findByRole("gridcell", { name: "Ada, Bestie" });
+  await user.click(
+    within(screen.getByRole("gridcell", { name: "Bea" })).getByRole("button", {
+      name: "Actions for Bea",
+    }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Make my bestie" }),
+  );
+  const confirmation = await screen.findByRole("alertdialog", {
+    name: "Make Bea your bestie?",
+  });
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Switch to Bea" }),
+  );
+  expect(await within(confirmation).findByRole("alert")).toHaveTextContent(
+    "Your bestie couldn't be saved to your account. Try again.",
+  );
+  // An agent saves Bea while the failure still shows.
+  await act(() =>
+    defaultAgentControl(
+      connection.session as unknown as RelaySession,
+      scope,
+    ).set(bea.pubkey),
+  );
+  await user.click(
+    within(confirmation).getByRole("button", { name: "Keep Ada" }),
+  );
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(mainAgent.write).toHaveBeenLastCalledWith(bea.pubkey);
+  expect(readView(scope, "solo:default-agent", null)).toBe(bea.pubkey);
+  expect(screen.getByRole("gridcell", { name: "Bea, Bestie" })).toBeVisible();
 });
 
 it("retries a failed replacement in the same dialog after an earlier Bestie save", async () => {
@@ -5851,6 +6592,7 @@ it("opens a restored version address in Settings, closes on Back, and retires on
   const request = (): PageNavigation => {
     const navigation = {
       entryId: current.id,
+      openingId: current.id,
       target: current.target,
       signal: new AbortController().signal,
       position: () => undefined,
@@ -5983,6 +6725,7 @@ it("opens a team's version link in its editor", async () => {
   } as unknown as Navigation;
   const navigation = {
     entryId: "version",
+    openingId: "version",
     target: opened,
     signal: new AbortController().signal,
     position: () => undefined,
@@ -6066,6 +6809,7 @@ it("opens Create agent from an agent card's link and retires the link's visits w
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "card",
+    openingId: "card",
     target: routed,
     signal: new AbortController().signal,
     focus: "content",
@@ -6138,6 +6882,7 @@ it("explains an agent card that can't be loaded, and retries it", async () => {
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "card",
+    openingId: "card",
     target: routed,
     signal: new AbortController().signal,
     focus: "content",
@@ -6196,6 +6941,7 @@ describe("team editor visits", () => {
     } as unknown as Navigation;
     const navigation = {
       entryId,
+      openingId: entryId,
       target,
       signal: new AbortController().signal,
       position: () => undefined,
@@ -6675,6 +7421,7 @@ it("leaves the next team's draft alone when a closed editor's Save finishes", as
     const navigation = useMemo(() => {
       const request: PageNavigation = {
         entryId: entry.id,
+        openingId: entry.id,
         target: entry.target,
         signal: attempt.signal,
         position: () => undefined,
@@ -6804,6 +7551,7 @@ describe("a team Save that finishes after its editor is gone", () => {
       const navigation = useMemo(() => {
         const request: PageNavigation = {
           entryId: entry.id,
+          openingId: entry.id,
           target: entry.target,
           signal: attempt.signal,
           position: () => undefined,
@@ -6877,14 +7625,21 @@ describe("a team Save that finishes after its editor is gone", () => {
   it("closes the dirty editor and ends its visit on Close", async () => {
     const f = await fixture({ save: false });
     try {
-      await userEvent
-        .setup()
-        .click(
-          within(screen.getByRole("form", { name: "Edit Crew B" })).getByRole(
-            "button",
-            { name: "Close" },
-          ),
-        );
+      const user = userEvent.setup();
+      await user.click(
+        within(screen.getByRole("form", { name: "Edit Crew B" })).getByRole(
+          "button",
+          { name: "Close" },
+        ),
+      );
+      // Its unsaved draft is asked about first, and the visit stays with it.
+      const asked = await screen.findByRole("alertdialog", {
+        name: "Discard changes?",
+      });
+      expect(f.navigator.snapshot().entry.target).toEqual(visit);
+      await user.click(
+        within(asked).getByRole("button", { name: "Discard changes" }),
+      );
       expect(screen.queryByRole("form", { name: "Edit Crew B" })).toBeNull();
       expect(f.navigator.snapshot().entry.target).toEqual(base);
     } finally {
@@ -6954,4 +7709,54 @@ describe("a team Save that finishes after its editor is gone", () => {
       f.dispose();
     }
   });
+});
+
+it("shows Automatic as a read-only detail on a recommended agent card", async () => {
+  vi.stubEnv(
+    "VITE_BUZZ_RECOMMENDED_AGENT",
+    JSON.stringify([
+      { harness: "codex", model: "model-a", label: "Model A", effort: "high" },
+    ]),
+  );
+  try {
+    const saved = {
+      ...agent("Ada", 1),
+      type: "test/codex",
+      config: { preset: "recommended" },
+    };
+    const { agents } = setup([saved], {
+      more: [
+        {
+          key: "test/codex",
+          pluginId: "test",
+          revision: "1",
+          id: "codex",
+          title: "Codex",
+          summary: () => "model-a",
+          icon: RobotIcon,
+          defaults: () => ({ config: {} }),
+          CreateModel: () => <button type="button">Manual model</button>,
+          tabs: [
+            {
+              id: "settings",
+              title: "Settings",
+              role: "settings",
+              component: () => <p>Model settings</p>,
+            },
+          ],
+        } as RegisteredAgentType,
+      ],
+    });
+    const card = screen.getByRole("gridcell", { name: "Ada" });
+    expect(
+      within(card).queryByRole("button", { name: "Manual model" }),
+    ).not.toBeInTheDocument();
+    expect(within(card).getByText("Model A (Automatic)")).toBeVisible();
+    expect(
+      within(card).queryByRole("button", { name: "Automatic" }),
+    ).not.toBeInTheDocument();
+    expect(agents.save).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+  }
 });

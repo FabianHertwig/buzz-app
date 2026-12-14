@@ -12,12 +12,18 @@ export type LocalAgent = Readonly<{
   execution?: "remote" | "local";
   /** Hosted runtime identity for display; it grants no local control. */
   runtime?: string;
+  /** Its agent type on this machine, for host features a harness keys. */
+  type?: string;
+  /** Its Delete started and has not finished: never a forward choice. */
+  deleting?: true;
 }>;
 export type LocalAgentsSnapshot = Readonly<{
   status: "unavailable" | "loading" | "ready" | "error";
   agents: readonly LocalAgent[];
   /** Completed owned hosted agents shown in the selected community. No local custody. */
   hosted?: readonly LocalAgent[];
+  /** Agents teams, which channel templates name. */
+  teams?: readonly Readonly<{ id: string; members: readonly string[] }>[];
   error?: string;
 }>;
 export type LocalAgents = {

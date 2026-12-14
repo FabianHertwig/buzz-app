@@ -2,6 +2,7 @@ import {
   type ReactNode,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -25,6 +26,7 @@ import {
   signInServers,
   type FederatedIdentity,
   type SessionSnapshot,
+  type SignInEnding,
 } from "../features/federated-identity/service";
 import type { Membership } from "../features/communities/service";
 import {
@@ -47,6 +49,7 @@ import {
 import type { RelaySession } from "../features/relay/session";
 import { ToastNotice } from "../shared/design-system/ui/Toast";
 import styles from "./IdentitySettings.module.css";
+import { useLanding } from "./landing";
 import { writeClipboardText } from "../shared/clipboard";
 import { IdentityBadge } from "./IdentityBadge";
 import { IdentityReflection } from "./IdentityReflection";
@@ -72,6 +75,70 @@ type BackedUp = { scope: object; attempt: number } & (
   | { key: string | null }
   | { failed: true }
 );
+
+/**
+ * Whether the saved backup choice for `viewer` is "no", read while backup
+ * waits on a Builderlab sign-in, so the page asks only a key whose owner
+ * hasn't declined. `undefined` until the read answers, or when it fails.
+ */
+function useDeclinedBackup(
+  identity: Identity | undefined,
+  viewer: string | undefined,
+  waitingForSignIn: boolean,
+) {
+  const [declined, setDeclined] = useState<{ viewer: string; no: boolean }>();
+  useEffect(() => {
+    // Each wait reads the choice again: an answer given while signed in, or a
+    // failed read, must not leave an earlier wait's answer in place.
+    setDeclined(undefined);
+    if (!identity || !viewer || !waitingForSignIn) return;
+    let current = true;
+    identity.getBackupChoice().then(
+      (choice) => {
+        if (current && choice.pubkey === viewer)
+          setDeclined({ viewer, no: choice.automatic === false });
+      },
+      () => {},
+    );
+    return () => {
+      current = false;
+    };
+  }, [identity, viewer, waitingForSignIn]);
+  return declined && declined.viewer === viewer ? declined.no : undefined;
+}
+
+/**
+ * Native's backup status, with a launch signed out of Builderlab read as a wait
+ * for its sign-in. Native says `no_session` only when a session ends during a
+ * pass; a launch with none stays `idle`, though no pass runs until a sign-in.
+ */
+function useBackupStatus(
+  identity: Identity | undefined,
+  builderlab: FederatedIdentity | undefined,
+) {
+  const native = useSyncExternalStore(
+    identity?.backup.subscribe ?? emptySubscribe,
+    identity?.backup.snapshot ?? emptySnapshot,
+  );
+  const session = useSyncExternalStore(
+    builderlab?.subscribe ?? emptySubscribe,
+    builderlab?.snapshot ?? emptySnapshot,
+  );
+  // Restoring or signing in is not signed out: a pass may be about to run.
+  const signedOut =
+    session?.status === "signed-out" ||
+    session?.status === "reauthentication-required";
+  return useMemo(
+    (): BackupStatus | undefined =>
+      signedOut &&
+      native?.status === "idle" &&
+      native.builderlab &&
+      native.management
+        ? { ...native, status: "waiting", reason: "no_session" }
+        : native,
+    [native, signedOut],
+  );
+}
 
 /** Account lookup is independent of native backup health, but shares its recovery UI. */
 function useBackedUpKey(
@@ -137,6 +204,7 @@ export function IdentitySettings({
   profileSession,
   community,
   memberships = [],
+  landing,
 }: {
   viewer?: string | undefined;
   identity?: Identity | undefined;
@@ -154,7 +222,11 @@ export function IdentitySettings({
   profileSession?: RelaySession | undefined;
   community?: Membership | undefined;
   memberships?: readonly Membership[];
+  /** The visit that opened Identity at Community sign-ins. */
+  landing?: string | undefined;
 }) {
+  const land = useLanding(landing, "#community-sign-ins-title");
+  const reauthenticator = federatedIdentity ?? builderlabIdentity;
   const [signingOut, setSigningOut] = useState(false);
   const [offered, setOffered] = useState(false);
   useEffect(() => {
@@ -162,17 +234,28 @@ export function IdentitySettings({
   }, [identity]);
   const keyScope = useRef(viewer);
   const [policyError, setPolicyError] = useState(false);
-  const status = useSyncExternalStore(
-    identity?.backup.subscribe ?? emptySubscribe,
-    identity?.backup.snapshot ?? emptySnapshot,
-  );
+  const status = useBackupStatus(identity, builderlabIdentity);
   const candidate = status?.management;
   const management = candidate?.pubkey === viewer ? candidate : undefined;
   const checking = !!identity && !management;
   const managed = management?.policy === "organization-managed";
-  const backupConfirmed =
-    !!management &&
-    (management.initialBackupConfirmed || status?.status === "complete");
+  const waitingForSignIn =
+    status?.status === "waiting" && status.reason === "no_session";
+  // Managed builds back up every key and ignore a saved choice.
+  const saidNo = useDeclinedBackup(
+    identity,
+    viewer,
+    waitingForSignIn && !managed,
+  );
+  const declined = managed ? false : saidNo;
+  // A key that isn't backed up, whose owner hasn't said no, is asked to sign
+  // in where this build's Builderlab sign-in opens from Settings.
+  // The card's back shows the line only for an offered or managed backup.
+  const signInToBackUp =
+    (offered || managed) &&
+    waitingForSignIn &&
+    declined === false &&
+    !!openBuilderlab;
   const accountBackup = useBackedUpKey(
     viewer,
     identity,
@@ -180,6 +263,12 @@ export function IdentitySettings({
     offered,
     status?.status === "complete",
   );
+  // A receipt or finished pass confirms this key's backup unless the account
+  // read succeeded and showed another key linked and backed up there.
+  const backupConfirmed =
+    !!management &&
+    (management.initialBackupConfirmed || status?.status === "complete") &&
+    (!accountBackup.key || accountBackup.key === viewer);
   const provider = useSyncExternalStore(
     federatedIdentity?.subscribe ?? emptySubscribe,
     federatedIdentity?.snapshot ?? emptySnapshot,
@@ -187,6 +276,11 @@ export function IdentitySettings({
   const backupLocation = provider?.authority
     ? serverName(provider.authority)
     : "Builderlab";
+  // The receipt counts for any account: only a finished pass for this account,
+  // or this account's read of this key, makes the backup this account's.
+  const backupAccount = `${
+    status?.status === "complete" || accountBackup.key === viewer ? "your" : "a"
+  } ${backupLocation} account`;
   useEffect(() => {
     if (keyScope.current !== viewer) setSigningOut(false);
     keyScope.current = viewer;
@@ -239,25 +333,19 @@ export function IdentitySettings({
     "small",
     selectedProfileSession?.media,
   );
-  const [copyStatus, setCopyStatus] = useState<{
-    message: string;
-    failed: boolean;
-  } | null>(null);
+  // The badge's Copy button shows a copy that works. A refusal raises a
+  // notice that stays, and prints the full ID to select.
+  const [copyFailed, setCopyFailed] = useState(false);
   const copyAttempt = useRef(0);
   const npub = viewer ? npubEncode(viewer) : "";
-  async function copyIdentity(value: string, label: string) {
+  async function copyBuzzId() {
     const attempt = ++copyAttempt.current;
-    setCopyStatus(null);
+    setCopyFailed(false);
     try {
-      await writeClipboardText(value);
-      if (attempt === copyAttempt.current)
-        setCopyStatus({ message: `${label} copied.`, failed: false });
-    } catch {
-      if (attempt === copyAttempt.current)
-        setCopyStatus({
-          message: `Couldn’t copy ${label.toLowerCase()}. Select it and copy manually.`,
-          failed: true,
-        });
+      await writeClipboardText(npub);
+    } catch (error) {
+      if (attempt === copyAttempt.current) setCopyFailed(true);
+      throw error;
     }
   }
   return (
@@ -293,16 +381,41 @@ export function IdentitySettings({
                     ? "pending"
                     : status.status === "running"
                       ? "running"
-                      : status.status === "failed" || accountBackup.failed
-                        ? "attention"
-                        : backupConfirmed
-                          ? "confirmed"
+                      : // A confirmed backup stays confirmed through a
+                        // re-check or account read that did not finish.
+                        backupConfirmed
+                        ? "confirmed"
+                        : status.status === "failed" || accountBackup.failed
+                          ? "attention"
                           : managed
                             ? "attention"
-                            : "pending"
+                            : // Only a finished check says it isn't backed
+                              // up; one still to run, an account read still
+                              // under way, or an account that holds this
+                              // key's backup says nothing. With no account
+                              // signed in, a backup made from another device
+                              // can't be ruled out.
+                              accountBackup.pending ||
+                                accountBackup.key === viewer
+                              ? "pending"
+                              : status.status === "waiting" &&
+                                  status.reason === "no_session"
+                                ? "unconfirmed"
+                                : status.status === "waiting" ||
+                                    status.status === "complete"
+                                  ? "missing"
+                                  : "pending"
               }
-              backupLocation={backupLocation}
-              onCopy={() => void copyIdentity(npub, "Buzz ID")}
+              backupAccount={backupAccount}
+              backupAction={
+                (offered &&
+                  status?.status === "waiting" &&
+                  status.reason === "no_consent") ||
+                signInToBackUp
+                  ? "Back up"
+                  : "Save a copy"
+              }
+              onCopy={copyBuzzId}
             >
               {(active, badgeAction) => (
                 <>
@@ -323,15 +436,9 @@ export function IdentitySettings({
                             <p className="text-label-sm">Your private key</p>
                             <p className="text-body-sm text-secondary">
                               This key is stored securely on this device.
-                              {status?.builderlab &&
-                                backupConfirmed &&
-                                !accountBackup.failed && (
-                                  <>
-                                    {" "}
-                                    A backup is saved with your {backupLocation}{" "}
-                                    account.
-                                  </>
-                                )}
+                              {status?.builderlab && backupConfirmed && (
+                                <> A backup is saved with {backupAccount}.</>
+                              )}
                             </p>
                             <p className="text-body-sm text-secondary">
                               Save a copy from the private key menu to use this
@@ -373,10 +480,16 @@ export function IdentitySettings({
                           statusError={checking && policyError}
                           identity={identity}
                           offered={offered}
+                          confirmed={backupConfirmed}
                           openBuilderlab={openBuilderlab}
+                          declined={waitingForSignIn ? declined : undefined}
                           accountError={accountBackup.failed}
                           accountPending={accountBackup.pending}
                           onStatusError={setPolicyError}
+                          signIn={
+                            reauthenticator &&
+                            (() => reauthenticator.signIn({ forceLogin: true }))
+                          }
                           finalFocus={() => badgeAction.current}
                           onRetry={() => {
                             badgeAction.current?.focus({ preventScroll: true });
@@ -396,8 +509,13 @@ export function IdentitySettings({
               )}
             </IdentityBadge>
             {federatedIdentity && (
-              <div className={styles.accounts}>
+              <section
+                ref={land}
+                className={styles.accounts}
+                aria-labelledby="community-sign-ins-title"
+              >
                 <Header
+                  id="community-sign-ins-title"
                   level={3}
                   title="Community sign-ins"
                   subtitle="Accounts you use to verify who you are and access your communities."
@@ -408,10 +526,10 @@ export function IdentitySettings({
                   accountRows={accountRows}
                   memberships={memberships}
                 />
-              </div>
+              </section>
             )}
           </div>
-          {copyStatus?.failed && (
+          {copyFailed && (
             <p className="text-body-sm">
               Full Buzz ID:{" "}
               <code className={`text-mono ${styles.identityValue}`}>
@@ -436,24 +554,19 @@ export function IdentitySettings({
               {signingOut && (
                 <SignOutDialog
                   identity={identity}
+                  viewer={viewer}
                   onClose={() => setSigningOut(false)}
                 />
               )}
             </>
           )}
-          {copyStatus && (
+          {copyFailed && (
             <ToastNotice
-              title={
-                copyStatus.failed
-                  ? "Identity wasn’t copied"
-                  : copyStatus.message
-              }
-              {...(copyStatus.failed
-                ? { description: copyStatus.message }
-                : {})}
-              tone={copyStatus.failed ? "error" : "success"}
-              timeout={copyStatus.failed ? 0 : 5000}
-              onDismiss={() => setCopyStatus(null)}
+              title="Identity wasn’t copied"
+              description="Couldn’t copy buzz id. Select it and copy manually."
+              tone="error"
+              timeout={0}
+              onDismiss={() => setCopyFailed(false)}
             />
           )}
         </>
@@ -554,15 +667,13 @@ function OrganizationSignIns({
         failure: state.failure ?? "",
       });
   });
-  const problems = [...unfinished].map(([session, { authority, failure }]) => (
-    <div key={authority.id}>
-      <p role="alert" className="text-body-sm text-danger">
-        {`Couldn’t sign out of ${serverName(authority)}. ${recoveryMessage(failure)}`}
-      </p>
-      <Button type="button" onClick={() => signOut(session)}>
-        Try again
-      </Button>
-    </div>
+  const problems = [...unfinished].map(([session, problem]) => (
+    <UnfinishedSignOut
+      key={problem.authority.id}
+      problem={problem}
+      state={states[sessions.indexOf(session)]}
+      onRetry={() => signOut(session)}
+    />
   ));
   // The first server's own row would repeat its failure without naming it.
   const first = identity.snapshot().authority?.id;
@@ -640,6 +751,166 @@ function needsRenewal(state: SessionSnapshot) {
     state.status === "signed-in" &&
     !!state.expiresAt &&
     new Date(state.expiresAt).getTime() <= Date.now() + 7 * 86_400_000
+  );
+}
+
+const ENDING_REASONS: Record<SignInEnding["reason"], string> = {
+  expired: "Sign-in expired",
+  "ended-by-server": "The server ended this sign-in",
+  "signed-out": "Signed out on this device",
+  // Found marked for removal: by a sign-out, an expiry or the server, in
+  // another Buzz window or before a restart. Only the outcome is known, and
+  // its time is when Buzz logged it.
+  "already-ended": "Sign-in ended",
+  "not-confirmed": "Sign-in check couldn’t finish",
+  // A saved sign-in this device can't use stays saved until a new sign-in
+  // replaces it; native doesn't list it again while its entry is kept.
+  unusable: "Saved sign-in couldn’t be used",
+};
+
+/** What held up a check that left a sign-in unconfirmed (`unconfirmed()` in
+ * mod.rs). Settings words its codes rather than showing them. */
+const UNCONFIRMED_DETAILS: Readonly<Record<string, string>> = {
+  "network-unavailable":
+    "Buzz couldn’t complete the check with the sign-in server.",
+  "network-timeout": "The sign-in check took too long.",
+  "clock-unavailable": "Buzz couldn’t read this device’s clock.",
+  "storage-unavailable": "Buzz couldn’t access secure storage.",
+  "storage-busy": "Secure storage was busy.",
+};
+
+/** Why a saved sign-in couldn't be used here (`unusable_saved_record` in
+ * mod.rs). */
+const UNUSABLE_DETAILS: Readonly<Record<string, string>> = {
+  "device-key-unavailable":
+    "This computer’s secure key for it was missing or couldn’t be used.",
+  "credential-mode-changed":
+    "It was saved for another way of signing in than the server uses now.",
+  "dpop-refused": "The server didn’t accept this computer’s secure key.",
+};
+
+/** The detail lines for each reason whose failure code Settings words. */
+const ENDING_DETAILS: Partial<
+  Record<SignInEnding["reason"], Readonly<Record<string, string>>>
+> = {
+  "not-confirmed": UNCONFIRMED_DETAILS,
+  unusable: UNUSABLE_DETAILS,
+};
+
+/** What lets the next check pass, for each `UNCONFIRMED_DETAILS` code. */
+const UNCONFIRMED_ADVICE: Readonly<Record<string, string>> = {
+  "network-unavailable": "Check your connection, then choose Check again.",
+  "network-timeout": "Check your connection, then choose Check again.",
+  "clock-unavailable":
+    "Check your device’s date and time settings, then choose Check again.",
+  "storage-unavailable":
+    "Check your system’s credential permissions, then choose Check again.",
+  "storage-busy": "Close another Buzz instance, then choose Check again.",
+};
+
+/** Network and clock checks run only once a saved sign-in was read. A
+ * storage failure can come before Buzz knows whether one is saved. */
+const READ_SAVED_SIGN_IN = new Set([
+  "network-unavailable",
+  "network-timeout",
+  "clock-unavailable",
+]);
+
+/** A failed check's live error: what it knows of the saved sign-in, what
+ * held it up and what lets Check again pass. */
+function uncheckedSignIn(failure: string) {
+  const detail = UNCONFIRMED_DETAILS[failure];
+  const saved = READ_SAVED_SIGN_IN.has(failure)
+    ? "Your sign-in is still saved on this device."
+    : "Buzz couldn’t check for a saved sign-in on this device.";
+  return detail && `${saved} ${detail} ${UNCONFIRMED_ADVICE[failure]}`;
+}
+
+/** What held up a check that couldn't finish, or why a saved sign-in
+ * couldn't be used, when Buzz knows. */
+function endingDetail({ reason, failure }: SignInEnding) {
+  return failure ? ENDING_DETAILS[reason]?.[failure] : undefined;
+}
+
+/** A sign-out native couldn't finish, with Try again. Its server's card
+ *  isn't shown meanwhile, so the card's recent sign-in events are listed
+ *  here; a session still signed in keeps its card, and them. */
+function UnfinishedSignOut({
+  problem: { authority, failure },
+  state,
+  onRetry,
+}: {
+  problem: SignOutFailure;
+  state: SessionSnapshot | undefined;
+  onRetry: () => void;
+}) {
+  return (
+    <div>
+      <p role="alert" className="text-body-sm text-danger">
+        {`Couldn’t sign out of ${serverName(authority)}. ${recoveryMessage(failure)}`}
+      </p>
+      <Button type="button" onClick={onRetry}>
+        Try again
+      </Button>
+      {state?.status !== "signed-in" && (
+        <SignInEndings endings={state?.endings} />
+      )}
+    </div>
+  );
+}
+/** Why this host's latest sign-ins ended, newest first, so a sign-in
+ * prompt has a visible cause. */
+function SignInEndings({
+  endings = [],
+}: {
+  endings?: readonly SignInEnding[] | undefined;
+}) {
+  if (endings.length === 0) return null;
+  // Two endings can share a second and a reason: each repeat keys by how
+  // many came before it.
+  const repeats = new Map<string, number>();
+  const keyed = endings.map((ending) => {
+    const same = `${ending.at} ${ending.reason} ${ending.failure ?? ""}`;
+    const count = repeats.get(same) ?? 0;
+    repeats.set(same, count + 1);
+    return { ending, key: `${same} ${count}` };
+  });
+  // Closed at first, below the account's status and actions; opening it
+  // grows the page in place. Every time is when Buzz logged the event.
+  return (
+    <details
+      aria-label="Recent sign-in events"
+      className={`text-caption ${styles.signInEvents}`}
+    >
+      <summary className="text-secondary">Recent sign-in events</summary>
+      {/* biome-ignore lint/a11y/noRedundantRoles: WebKit drops the implicit list role under list-style: none, so VoiceOver in the desktop app loses the count. */}
+      <ul role="list" className={styles.signInEventList}>
+        {keyed.reverse().map(({ ending, key }) => {
+          const detail = endingDetail(ending);
+          return (
+            <li key={key} className={styles.signInEvent}>
+              <span className="text-standard">
+                {ENDING_REASONS[ending.reason] ?? ending.reason}
+              </span>
+              <span className="text-subtle">
+                Recorded{" "}
+                <time dateTime={ending.at}>
+                  {new Date(ending.at).toLocaleString(undefined, {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}
+                </time>
+              </span>
+              {detail && (
+                <span className={`text-secondary ${styles.signInEventDetail}`}>
+                  {detail}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }
 
@@ -793,6 +1064,7 @@ function AccountCard({
         {endnote && <div>{endnote}</div>}
         <div className={styles.accountActions}>{children}</div>
       </div>
+      <SignInEndings endings={state.endings} />
     </article>
   );
 }
@@ -826,17 +1098,64 @@ function OrganizationSignIn({
   const trigger = useRef<HTMLButtonElement>(null);
   const [errorOpen, setErrorOpen] = useState(false);
   const [confirmRevision, setConfirmRevision] = useState<string | null>(null);
+  // The session a browser renewal started from, while that renewal runs.
+  // Native's `renewing` says so too, after this page was left and reopened.
+  const [renewal, setRenewal] = useState<string | null>(null);
+  // Renew and Cancel replace each other, on a click or when a renewal fails,
+  // times out or finishes. The one that had focus hands it to its
+  // replacement, unless the person has moved focus elsewhere.
+  const handoff = useRef<Element | null>(null);
+  const actions = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    const from = handoff.current;
+    if (!from || from.isConnected) return;
+    handoff.current = null;
+    const active = document.activeElement;
+    if (!active || active === document.body || active.contains(actions.current))
+      trigger.current?.focus();
+  });
   useEffect(() => setErrorOpen(!!problem), [problem]);
+  // Cancel shows as soon as Renew is chosen, but native records the renewal
+  // only once it starts the browser step. A Cancel before then waits for it,
+  // so the click ends that step instead of finding nothing to cancel.
+  const [cancelPending, setCancelPending] = useState<string | null>(null);
+  useEffect(() => {
+    if (!cancelPending || !state.renewing) return;
+    setCancelPending(null);
+    if (cancelPending === state.revision)
+      void run(() => identity.cancelSignIn());
+  });
   if (!state.authority || state.status === "unconfigured") return null;
-  // Preserve unavailable-host feedback without offering an unusable sign-in.
+  // A failed restore keeps its stored session, which may still be valid: no
+  // sign-in or sign-out, only a check that retries the restore.
+  // A check that couldn't finish ran no browser step: say what kept it
+  // from finishing and what Check again does, not the generic sign-in advice.
+  const explanation =
+    problem &&
+    ((state.status === "unavailable" &&
+      identity.recheck &&
+      !state.cleanup &&
+      uncheckedSignIn(problem)) ||
+      recoveryMessage(problem));
+  const recheck = state.status === "unavailable" && identity.recheck && (
+    <Button
+      size="sm"
+      type="button"
+      onClick={() => run(() => identity.recheck?.())}
+    >
+      Check again
+    </Button>
+  );
   if (state.status === "unavailable" && !listed)
     return (
       <>
         {problem && (
           <p role="alert" className="mt-6 text-body-sm text-danger">
-            {recoveryMessage(problem)}
+            {explanation}
           </p>
         )}
+        {recheck && <div className={styles.accountActions}>{recheck}</div>}
+        <SignInEndings endings={state.endings} />
       </>
     );
   const organization =
@@ -848,10 +1167,10 @@ function OrganizationSignIn({
   const signOutLabel = listed
     ? `Sign out of ${new URL(state.authority.identityOrigin).host}`
     : "Sign out of organization";
-  function run(operation: () => Promise<unknown>) {
+  function run(operation: () => Promise<unknown> | undefined) {
     setFailure(null);
     setErrorOpen(false);
-    void Promise.resolve()
+    return Promise.resolve()
       .then(operation)
       .then(() => {
         // Native can return the same retained refusal on a retry.
@@ -866,14 +1185,22 @@ function OrganizationSignIn({
         setErrorOpen(true);
       });
   }
-  const renew = () =>
-    run(() => {
+  // The current session stays live while the browser step runs; Cancel ends
+  // only that step.
+  const renew = () => {
+    const revision = state.revision;
+    setRenewal(revision);
+    void run(() => {
       const current = identity.snapshot();
-      return current.status === "signed-in" &&
-        current.revision === state.revision
+      return current.status === "signed-in" && current.revision === revision
         ? identity.signIn()
         : Promise.resolve();
+    }).finally(() => {
+      setRenewal((pending) => (pending === revision ? null : pending));
+      // A renewal that ended before native recorded it has nothing to cancel.
+      setCancelPending((pending) => (pending === revision ? null : pending));
     });
+  };
   const content = (
     <>
       <PopoverRoot
@@ -883,13 +1210,43 @@ function OrganizationSignIn({
           if (details.reason !== "trigger-press") setErrorOpen(open);
         }}
       >
+        {/* biome-ignore lint/a11y/noStaticElementInteractions: observes focus within its buttons, so a swap can hand it on. */}
         <div
+          onFocus={(event) => {
+            handoff.current = event.target;
+          }}
+          onBlur={(event) => {
+            // Focus lost to removal has no next target; a move elsewhere has one.
+            if (
+              event.relatedTarget &&
+              !actions.current?.contains(event.relatedTarget)
+            )
+              handoff.current = null;
+          }}
           ref={(element) => {
+            actions.current = element;
             // The primary action owns return focus, including SplitButton’s first half.
             trigger.current = element?.querySelector("button") ?? null;
           }}
         >
-          {renewing ? (
+          {signedIn && (state.renewing || renewal === state.revision) ? (
+            <span className="flex items-center gap-3">
+              <span className="text-body-sm text-subtle" role="status">
+                Finish in your browser
+              </span>
+              <Button
+                variant="subtle"
+                size="sm"
+                type="button"
+                onClick={() => {
+                  if (state.renewing) void run(() => identity.cancelSignIn());
+                  else setCancelPending(state.revision);
+                }}
+              >
+                Cancel
+              </Button>
+            </span>
+          ) : renewing ? (
             <SplitButton
               variant="prominent"
               size="sm"
@@ -903,41 +1260,39 @@ function OrganizationSignIn({
             >
               Renew sign-in
             </SplitButton>
+          ) : state.status === "unavailable" ? (
+            recheck
           ) : (
-            state.status !== "unavailable" && (
-              <PopoverTrigger
-                render={
-                  <Button
-                    variant={signedIn || signingIn ? "subtle" : "prominent"}
-                    size="sm"
-                    type="button"
-                    disabled={state.status === "restoring"}
-                    aria-label={signedIn ? signOutLabel : undefined}
-                    onClick={() => {
-                      if (signedIn) setConfirmRevision(state.revision);
-                      else
-                        run(() =>
-                          signingIn
-                            ? identity.cancelSignIn()
-                            : identity.signIn(),
-                        );
-                    }}
-                  >
-                    {signedIn
-                      ? listed
-                        ? "Sign out"
-                        : "Sign out of organization"
-                      : signingIn
-                        ? "Cancel sign-in"
-                        : "Sign in"}
-                  </Button>
-                }
-              />
-            )
+            <PopoverTrigger
+              render={
+                <Button
+                  variant={signedIn || signingIn ? "subtle" : "prominent"}
+                  size="sm"
+                  type="button"
+                  disabled={state.status === "restoring"}
+                  aria-label={signedIn ? signOutLabel : undefined}
+                  onClick={() => {
+                    if (signedIn) setConfirmRevision(state.revision);
+                    else
+                      run(() =>
+                        signingIn ? identity.cancelSignIn() : identity.signIn(),
+                      );
+                  }}
+                >
+                  {signedIn
+                    ? listed
+                      ? "Sign out"
+                      : "Sign out of organization"
+                    : signingIn
+                      ? "Cancel sign-in"
+                      : "Sign in"}
+                </Button>
+              }
+            />
           )}
           {listed && problem && (
             <p role="alert" className="text-body-sm text-danger">
-              {recoveryMessage(problem)}
+              {explanation}
             </p>
           )}
         </div>
@@ -950,7 +1305,7 @@ function OrganizationSignIn({
           aria-label="Account sign-in error"
         >
           <p role="alert" className="m-0 text-body-sm">
-            {problem && recoveryMessage(problem)}
+            {explanation}
           </p>
         </PopoverPopup>
       </PopoverRoot>
@@ -1004,6 +1359,36 @@ function OrganizationSignIn({
   );
 }
 
+/** What a backup waiting on this device's sign-in or link asks for. */
+function waitingFeedback(
+  reason: Extract<BackupStatus, { status: "waiting" }>["reason"],
+  declined: boolean | undefined,
+) {
+  if (reason !== "no_session")
+    return BACKUP_FAILURES.not_linked.message.replace(/\.$/, "");
+  // A key whose owner hasn't said no is asked to sign in so it can be backed up.
+  return declined === false
+    ? "This device hasn’t backed up your key. Sign in to Builderlab to back it up."
+    : "Sign in to Builderlab to back up your key";
+}
+
+/** The line the card's back shows for the native backup state. */
+function backupFeedback(
+  status: BackupStatus | undefined,
+  page: { waiting: boolean; unknown: boolean; declined: boolean | undefined },
+) {
+  if (page.waiting) return "Back up this key to Builderlab";
+  if (page.unknown) return "Backup status unknown";
+  if (status?.status === "waiting")
+    return waitingFeedback(status.reason, page.declined);
+  if (status?.status !== "failed") return undefined;
+  const problem = BACKUP_FAILURES[status.kind];
+  return ("cause" in problem ? problem.cause : problem.message).replace(
+    /\.$/,
+    "",
+  );
+}
+
 function BackupRecovery({
   viewer,
   management,
@@ -1011,11 +1396,14 @@ function BackupRecovery({
   statusError,
   identity,
   offered,
+  confirmed,
   openBuilderlab,
+  declined,
   accountError,
   accountPending,
   onStatusError,
   onRetry,
+  signIn,
   finalFocus,
 }: {
   viewer: string;
@@ -1024,11 +1412,18 @@ function BackupRecovery({
   statusError: boolean;
   identity: Identity;
   offered: boolean;
+  /** The page's backup confirmation, as the badge shows it. */
+  confirmed: boolean;
   openBuilderlab: (() => void) | undefined;
+  /** While backup waits on a sign-in: whether this key's saved choice is "no". */
+  declined: boolean | undefined;
   accountError: boolean;
   accountPending: boolean;
   onStatusError(failed: boolean): void;
   onRetry(): void;
+  /** Signs in again, asking for credentials, where the session needs a fresh
+   * authentication; undefined when this build can't. */
+  signIn: (() => Promise<unknown>) | undefined;
   finalFocus(): HTMLButtonElement | null;
 }) {
   const { backup } = identity;
@@ -1042,6 +1437,10 @@ function BackupRecovery({
   const needsConsent =
     status?.status === "waiting" && status.reason === "no_consent";
   const waiting = offered && needsConsent;
+  const needsSignIn =
+    status?.status === "waiting" && status.reason === "no_session";
+  // A saved "no" is never asked again: with no sign-in, there's nothing to say.
+  const quiet = needsSignIn && declined === true;
   const settled =
     !!status &&
     status.status !== "running" &&
@@ -1057,33 +1456,47 @@ function BackupRecovery({
       current.current = false;
     };
   }, []);
-  const confirmed =
-    management?.initialBackupConfirmed || status?.status === "complete";
+  // A confirmed key's backup is not in question when the account read fails.
+  const accountProblem = accountError && !confirmed;
   const running = !!management && status?.status === "running";
   // A new native status retires a failed-start message from an earlier pass.
   const failure = failedAt !== undefined && failedAt === status?.seq;
-  const problem =
-    status?.status === "failed" ? BACKUP_FAILURES[status.kind] : undefined;
-  const feedback = waiting
-    ? "Back up this key to Builderlab"
-    : statusError || accountError
-      ? "Backup status unknown"
-      : status?.status === "waiting"
-        ? status.reason === "no_session"
-          ? "Sign in to Builderlab to back up your key"
-          : BACKUP_FAILURES.not_linked.message.replace(/\.$/, "")
-        : problem &&
-          ("cause" in problem ? problem.cause : problem.message).replace(
-            /\.$/,
-            "",
-          );
-  // These are the two waits whose next step is on Builderlab's Settings page.
+  const failed = status?.status === "failed";
+  const feedback = backupFeedback(status, {
+    waiting,
+    unknown: statusError || accountProblem,
+    declined,
+  });
+  // These waits' next step is on Builderlab's Settings page: its sign-in, for
+  // a key whose owner hasn't said no, or the fix for its link.
+  const fixOnBuilderlab =
+    (status?.status === "waiting" && status.reason === "not_linked") ||
+    (status?.status === "failed" && status.kind === "other_key_linked");
+  const onBuilderlab = (needsSignIn && declined === false) || fixOnBuilderlab;
   const at =
-    openBuilderlab &&
-    ((status?.status === "waiting" && status.reason === "not_linked") ||
-      (status?.status === "failed" && status.kind === "other_key_linked"))
+    openBuilderlab && onBuilderlab
       ? (feedback?.indexOf("Builderlab") ?? -1)
       : -1;
+  // The session is still live but the issuer wants a fresh sign-in, which
+  // retrying the same session can't give: signing in again here does, then retries.
+  const reauthenticates =
+    status?.status === "failed" &&
+    status.kind === "reauthentication_required" &&
+    !!signIn;
+  // Retry backup is offered only where another attempt can change the answer:
+  // after the fix on Builderlab's page, or for a failure that may clear. With
+  // no session, a sign-in on this page hands native one, which starts its own
+  // pass; a refusal answers the same way again. An ended sign-in keeps Retry:
+  // its session can still be live here, with no sign-in control to offer.
+  const retryable =
+    statusError ||
+    accountProblem ||
+    fixOnBuilderlab ||
+    (status?.status === "failed" && status.kind === "signed_out") ||
+    !(
+      (status?.status === "waiting" && status.reason === "no_session") ||
+      (status?.status === "failed" && !BACKUP_FAILURES[status.kind].retryable)
+    );
   async function retry() {
     if (pending.current || running) return;
     pending.current = true;
@@ -1111,18 +1524,37 @@ function BackupRecovery({
       if (current.current) setStarting(false);
     }
   }
+  async function signInAgain() {
+    if (!signIn || pending.current || running) return;
+    pending.current = true;
+    setStarting(true);
+    let signedIn = false;
+    try {
+      await signIn();
+      signedIn = true;
+    } catch {
+      // A sign-in that didn't finish leaves this failure, and its button, showing.
+    } finally {
+      pending.current = false;
+      if (current.current) setStarting(false);
+    }
+    if (signedIn && current.current) await retry();
+  }
+  // A confirmed backup needs no recovery: a failed re-check leaves it backed up.
   const recovery =
     !!management &&
+    !confirmed &&
+    !quiet &&
     (offered || management.policy === "organization-managed") &&
     (status?.status === "failed" ||
       (status?.status === "waiting" && !needsConsent) ||
-      (management.policy === "organization-managed" && !confirmed));
-  const busy = starting || running || (accountError && accountPending);
+      management.policy === "organization-managed");
+  const busy = starting || running || (accountProblem && accountPending);
   if (
     !waiting &&
     !asking &&
     !statusError &&
-    !accountError &&
+    !accountProblem &&
     !recovery &&
     !busy &&
     !failure
@@ -1132,11 +1564,11 @@ function BackupRecovery({
     <div className={styles.keyNotice}>
       {(waiting ||
         statusError ||
-        accountError ||
-        (!confirmed && problem) ||
-        status?.status === "waiting") && (
+        accountProblem ||
+        (!confirmed && failed) ||
+        (!confirmed && status?.status === "waiting")) && (
         <p
-          role={statusError || accountError ? "status" : undefined}
+          role={statusError || accountProblem ? "status" : undefined}
           className="m-0 text-center text-caption text-subtle"
         >
           {feedback && at >= 0 ? (
@@ -1168,15 +1600,26 @@ function BackupRecovery({
         >
           Back up key
         </Button>
-      ) : (
+      ) : reauthenticates ? (
         <Button
           loading={busy}
           loadingAppearance="disabled"
           disabled={busy}
-          onClick={() => void retry()}
+          onClick={() => void signInAgain()}
         >
-          Retry backup
+          Sign in again
         </Button>
+      ) : (
+        (busy || retryable) && (
+          <Button
+            loading={busy}
+            loadingAppearance="disabled"
+            disabled={busy}
+            onClick={() => void retry()}
+          >
+            Retry backup
+          </Button>
+        )
       )}
       {asking && (
         <BackupPrompt

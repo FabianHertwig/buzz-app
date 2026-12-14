@@ -1,7 +1,14 @@
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import type { PageNavigation } from "../features/navigation/service";
-import type { Agents } from "../features/agents/service";
+import type { Agents, RegisteredAgentType } from "../features/agents/service";
+import {
+  ContributionBoundary,
+  contributionKey,
+} from "../features/conversation/ContributionBoundary";
 import { AgentDefaults } from "../bundled/agents/AgentDefaults";
+import { AgentEnvironment } from "../bundled/agents/AgentEnvironment";
+import { BaseInstructions } from "../features/agents/BaseInstructions";
+import { AutoResumePreference } from "../features/agents/AutoResumePreference";
 import { Header, InlineHeader } from "../shared/design-system/ui/Header";
 
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
@@ -34,21 +41,47 @@ const delayLabel = (minutes: number) =>
   minutes < 60
     ? `${minutes} minutes`
     : `${minutes / 60} hour${minutes === 60 ? "" : "s"}`;
+const noSubscribe = () => () => {};
+const noTypes: readonly RegisteredAgentType[] = [];
+const emptyTypes = () => noTypes;
 
 export function AgentSettings({
   agents,
   active = true,
   navigation,
   onProvider,
+  sectionPlugins,
   keepAwakeAvailable = isTauri() && isApplePlatform(navigator.platform),
 }: {
   agents?: Agents | undefined;
   active?: boolean;
   navigation?: PageNavigation | undefined;
   onProvider?: ((provider?: string) => void) | undefined;
+  /** The names of the plugins that can replace a base instruction section. */
+  sectionPlugins?: ((section: string) => readonly string[]) | undefined;
   /** Only the macOS app can keep the computer awake. */
   keepAwakeAvailable?: boolean;
 }) {
+  const activeAgents = active ? agents : undefined;
+  const mayRestart = useSyncExternalStore(
+    activeAgents?.subscribe ?? noSubscribe,
+    () => {
+      if (!activeAgents) return false;
+      const types = activeAgents.types();
+      return activeAgents
+        .snapshot()
+        .running.some((agent) =>
+          types
+            .find((type) => type.key === agent.type)
+            ?.mayRestartForBaseInstructions?.(agent),
+        );
+    },
+  );
+  const types = useSyncExternalStore(
+    agents?.subscribe ?? noSubscribe,
+    agents ? agents.types : emptyTypes,
+    agents ? agents.types : emptyTypes,
+  );
   const rememberAgents = useRememberAgentsPreference();
   const keepAwake = useKeepAwakePreference();
   const keepAwakeApplyError = useKeepAwakeApplyError();
@@ -68,6 +101,9 @@ export function AgentSettings({
           onProvider={onProvider}
         />
       )}
+      {/* Mounted while the section is hidden, so a save that settles after
+          leaving it keeps its error and value. */}
+      {agents && <AgentEnvironment />}
       <div className="mt-section-gap">
         <InlineHeader title="Agent behavior" />
         <SettingsGroup>
@@ -77,6 +113,18 @@ export function AgentSettings({
             checked={rememberAgents}
             onCheckedChange={changeRememberAgents}
           />
+          {agents && (
+            <AutoResumePreference store={agents.storage} active={active} />
+          )}
+          {types.map((type) => {
+            const Behavior = type.Behavior;
+            if (!Behavior) return null;
+            return (
+              <ContributionBoundary key={contributionKey(type)} fallback={null}>
+                <Behavior active={active} />
+              </ContributionBoundary>
+            );
+          })}
           {keepAwakeAvailable && (
             <PreferenceRow
               title="Keep this Mac awake"
@@ -120,6 +168,13 @@ export function AgentSettings({
           )}
         </SettingsGroup>
       </div>
+      {agents && (
+        <BaseInstructions
+          store={agents.storage}
+          replacedBy={sectionPlugins}
+          mayRestart={mayRestart}
+        />
+      )}
       {active && mentionError && (
         <ToastNotice
           title="Agent preference wasn’t saved"

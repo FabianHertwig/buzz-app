@@ -1,0 +1,70 @@
+@reference "../../shared/styles/globals.css";
+
+/* Global navigation and filters sit above the shared sidebar scrollport. */
+.sidebarControls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-block-end: var(--space-3);
+  margin-inline: var(--space-1);
+}
+.sidebarScope {
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+/* The app-wide New menu floats over the sidebar's bottom-left corner;
+   SidebarFrame pads the list so its last rows can scroll clear of it. */
+.sidebarCreation {
+  @apply interaction-floating;
+  position: absolute;
+  inset-block-end: var(--space-2);
+  inset-inline-start: var(--sidebar-padding-inline);
+  z-index: 2;
+  display: flex;
+}
+/* Paint the menu surface inside the button's existing footprint. */
+.sidebarCreation::before {
+  @apply floating-surface;
+  --floating-radius: var(--radius-pill);
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+}
+/* Without a community, its status sits in a card under the Plugins card. */
+.statusCard {
+  height: auto;
+  flex-shrink: 0;
+}
+/* What on this device holds up a connected community's saved sign-in. */
+.recoveryCause {
+  @apply text-caption;
+  margin: 0;
+  padding: var(--space-2) var(--space-4);
+  color: var(--text-subtle);
+}
+.connectionStatus {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-8) var(--space-4);
+  color: var(--text-subtle);
+  font-size: var(--text-body-sm);
+  line-height: var(--text-body-sm--line-height);
+  letter-spacing: var(--text-body-sm--letter-spacing);
+}
+/* The plus turns into a close mark while its menu is open. */
+.sidebarCreation svg {
+  transition: transform var(--duration-settle) var(--ease-settle);
+}
+.sidebarCreation [aria-expanded="true"] svg {
+  transform: rotate(45deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebarCreation svg {
+    transition: none;
+  }
+}

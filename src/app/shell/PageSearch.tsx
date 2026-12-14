@@ -1,5 +1,6 @@
 import { useSearchSettings } from "./SearchSettings";
 import { usePagePresentation } from "./BestieNavigation";
+import { isBestiePage, useBestieConversation } from "./bestie-context";
 import {
   useCallback,
   useEffect,
@@ -10,10 +11,17 @@ import {
 } from "react";
 import { MagnifyingGlassIcon } from "../../shared/design-system/icons/index";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
+import { activeModal } from "../../shared/design-system/overlayLayer";
 import { Button } from "../../shared/design-system/ui/Button";
-import type { RegisteredPage } from "../../features/pages/service";
+import type {
+  RegisteredPage,
+  RegisteredSearchSupplement,
+} from "../../features/pages/service";
 import { communityDestination } from "../../features/communities/destination";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import type { ChannelQueries } from "../../features/relay/contracts";
 import type { KeyBinding } from "../../features/shortcuts/bindings";
 import {
@@ -28,17 +36,32 @@ import { conversationFocusTarget } from "../focus-navigation";
 import { orderPages, shellPresentation } from "./presentation";
 import { matchName } from "../../features/search/match";
 import {
+  DEFAULT_SEARCH_STEPS,
   SearchChoices,
+  SearchStepsContext,
   type SearchInputProps,
   type SearchDestination,
   type SearchPlace,
 } from "./SearchChoices";
 import { SearchResults } from "./SearchResults";
-import { ChannelDirectoryResults } from "./ChannelDirectoryResults";
-import { Tabs } from "../../shared/design-system/ui/Tabs";
-import { soloDraftTarget } from "../../features/channel-navigation/routes";
+import {
+  newMessageTarget,
+  soloDraftTarget,
+} from "../../features/channel-navigation/routes";
+import { readView, writeView } from "../../shared/view-state";
+import {
+  hasDraftContent,
+  mentionDraft,
+} from "../../features/messages/mention-draft";
+import { attachmentDraftCount } from "../../features/messages/attachment-draft";
+import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { usageScope } from "../../features/search/usage";
+import type { PageTarget } from "./useSearchSupplements";
 import { unreadFirstPreference } from "../../features/search/unread-first-preference";
+import {
+  type DeviceIndex,
+  useDeviceIndex,
+} from "../../features/search/device-index";
 
 export type SearchServices = Pick<
   AppServices,
@@ -52,6 +75,8 @@ export type SearchServices = Pick<
       | "plugins"
       | "adminAccess"
       | "settingsCards"
+      | "decisions"
+      | "pages"
     >
   >;
 const SEARCH_ID = "global-search";
@@ -60,16 +85,15 @@ const SEARCH_BINDING: KeyBinding = { key: "k", mod: true };
 const SEARCH_BINDINGS = [SEARCH_BINDING, { key: "t", mod: true }];
 const CONVERSATION_SEARCH_ID = "conversation-search";
 const CONVERSATION_SEARCH_BINDING: KeyBinding = { key: "f", mod: true };
+const PREVIOUS_RESULT_ID = "search-previous-result";
+const NEXT_RESULT_ID = "search-next-result";
 const NO_OVERRIDES: ShortcutBindingsSnapshot = { overrides: {}, error: null };
 const noSubscribe = () => () => {};
+const NO_SUPPLEMENTS: readonly RegisteredSearchSupplement[] = [];
+const noSupplements = () => NO_SUPPLEMENTS;
 const noOverrides = () => NO_OVERRIDES;
-type SearchView = "all" | "channels";
 /** How long a closed search keeps its place for the next opening. */
 const SEARCH_MEMORY = 5 * 60_000;
-const SEARCH_VIEWS = [
-  { value: "all", label: "All", panelId: "search-view-all" },
-  { value: "channels", label: "Channels", panelId: "search-view-channels" },
-] as const;
 
 export function PageSearch({
   pages,
@@ -81,10 +105,11 @@ export function PageSearch({
   services?: SearchServices | undefined;
 }) {
   const pagePresentation = usePagePresentation();
+  // The index fills while search is closed, from what the app receives.
+  const deviceIndex = useDeviceIndex(services?.communities?.relay);
   const [open, setOpen] = useState(false);
   const [contentPresent, setContentPresent] = useState(false);
   const [query, setQuery] = useState("");
-  const [tab, setTab] = useState<SearchView>("all");
   const [scopedChannelId, setScopedChannelId] = useState<string>();
   // Search reopens where it was left, so someone checking channels one by
   // one returns to the same list. Escape, or a while away, starts fresh, as
@@ -94,18 +119,29 @@ export function PageSearch({
   const escaped = useRef(false);
   const remembered = useRef<{
     query: string;
-    tab: SearchView;
     place: SearchPlace;
     at: number;
   }>(undefined);
   // Kept text opens selected, so typing something new replaces it.
   const selectKept = useRef(false);
-  const latest = useRef({ query, tab, scopedChannelId });
-  latest.current = { query, tab, scopedChannelId };
+  const latest = useRef({ query, scopedChannelId });
+  latest.current = { query, scopedChannelId };
   const currentTarget = useSyncExternalStore(
     services?.navigation?.subscribe ?? noSubscribe,
     () => services?.navigation?.snapshot().entry.target ?? null,
   );
+  const relaySession = useSyncExternalStore(
+    services?.communities?.relay.subscribe ?? noSubscribe,
+    () => services?.communities?.relay.snapshot().session,
+  );
+  const bestieChannelId = useBestieConversation(relaySession);
+  // The Bestie page presents its promoted DM, so it searches like that DM.
+  const currentChannelId =
+    currentTarget?.kind === "conversation"
+      ? currentTarget.channelId
+      : isBestiePage(currentTarget)
+        ? bestieChannelId
+        : undefined;
   const input = useRef<HTMLElement>(null);
   const returnFocus = useRef<HTMLElement>(null);
   const composerChannel = useRef<string | undefined>(undefined);
@@ -113,20 +149,16 @@ export function PageSearch({
   const openRef = useRef(false);
   const setSearchOpen = useCallback((next: boolean) => {
     if (!next && openRef.current) {
-      const { query, tab, scopedChannelId } = latest.current;
+      const { query, scopedChannelId } = latest.current;
       remembered.current =
         escaped.current || scopedChannelId
           ? undefined
-          : { query, tab, place: { ...place.current }, at: Date.now() };
+          : { query, place: { ...place.current }, at: Date.now() };
       escaped.current = false;
     }
     openRef.current = next;
     if (next) setContentPresent(true);
     setOpen(next);
-  }, []);
-  const changeTab = useCallback((next: SearchView) => {
-    place.current = { top: 0, key: "" };
-    setTab(next);
   }, []);
   const begin = useCallback(() => {
     composerChannel.current = undefined;
@@ -138,10 +170,9 @@ export function PageSearch({
     const kept =
       memory &&
       Date.now() - memory.at < SEARCH_MEMORY &&
-      (memory.query.trim() || memory.tab !== "all" || !unreadFirstPreference());
+      (memory.query.trim() || !unreadFirstPreference());
     setQuery(kept ? memory.query : "");
     selectKept.current = !!kept && !!memory.query;
-    setTab(kept ? memory.tab : "all");
     place.current = kept ? { ...memory.place } : { top: 0, key: "" };
     setScopedChannelId(undefined);
     setSearchOpen(true);
@@ -163,18 +194,23 @@ export function PageSearch({
     return () => document.removeEventListener("focusin", focused);
   }, [open]);
   const beginScoped = useCallback(() => {
-    if (currentTarget?.kind !== "conversation") return;
+    if (!currentChannelId) return;
+    // From an open search it narrows what is typed, where it is.
+    if (openRef.current) {
+      setScopedChannelId(currentChannelId);
+      input.current?.focus();
+      return;
+    }
     composerChannel.current = undefined;
     returnFocus.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : trigger.current;
     setQuery("");
-    setTab("all");
     place.current = { top: 0, key: "" };
-    setScopedChannelId(currentTarget.channelId);
+    setScopedChannelId(currentChannelId);
     setSearchOpen(true);
-  }, [currentTarget, setSearchOpen]);
+  }, [currentChannelId, setSearchOpen]);
   useEffect(
     () =>
       services?.shortcuts.registerHost({
@@ -195,17 +231,56 @@ export function PageSearch({
         binding: CONVERSATION_SEARCH_BINDING,
         order: HOST_SHORTCUT_ORDER.search + 1,
         allowInEditable: true,
-        when: () => currentTarget?.kind === "conversation",
+        // Search's own dialog, but no other.
+        allowInModal: true,
+        when: () =>
+          !!currentChannelId && (openRef.current || !activeModal(document)),
         run: beginScoped,
       }),
-    [services, currentTarget, beginScoped],
+    [services, currentChannelId, beginScoped],
   );
+  // The search field matches these itself: Base UI dialogs stop Up and Down
+  // before they reach the window dispatcher. Registering them lists them in
+  // Settings and saves rebinds; as local rows they never reserve or run.
+  useEffect(() => {
+    if (!services) return;
+    const remove = (
+      [
+        [
+          PREVIOUS_RESULT_ID,
+          "Previous search result",
+          DEFAULT_SEARCH_STEPS.previous,
+        ],
+        [NEXT_RESULT_ID, "Next search result", DEFAULT_SEARCH_STEPS.next],
+      ] as const
+    ).map(([id, title, binding], index) =>
+      services.shortcuts.registerHost(
+        {
+          id,
+          title,
+          binding,
+          order: HOST_SHORTCUT_ORDER.search + 3 + index,
+          run: () => {},
+        },
+        { local: true },
+      ),
+    );
+    return () => {
+      for (const dispose of remove) dispose();
+    };
+  }, [services]);
   // The hint follows the person's rebind, derived from the same binding object.
   const { overrides } = useSyncExternalStore(
     services?.shortcutBindings.subscribe ?? noSubscribe,
     services?.shortcutBindings.snapshot ?? noOverrides,
   );
   const binding = overrides[SEARCH_ID] ?? SEARCH_BINDING;
+  const previous =
+    overrides[PREVIOUS_RESULT_ID] ?? DEFAULT_SEARCH_STEPS.previous;
+  const next = overrides[NEXT_RESULT_ID] ?? DEFAULT_SEARCH_STEPS.next;
+  const steps = useMemo(() => ({ previous, next }), [previous, next]);
+  const conversationBinding =
+    overrides[CONVERSATION_SEARCH_ID] ?? CONVERSATION_SEARCH_BINDING;
   const apple = isApplePlatform(navigator.platform);
   // Every search surface reads pages from here, so rank and underline them
   // here too: the disconnected and personal-space views show this list as is.
@@ -256,7 +331,7 @@ export function PageSearch({
       },
     }));
   return (
-    <>
+    <SearchStepsContext.Provider value={steps}>
       <Button
         ref={trigger}
         variant="inverted"
@@ -289,6 +364,9 @@ export function PageSearch({
         motion="default"
         dismissOnOutsideClick
         presentation="search"
+        size="wide"
+        height="stable-tall"
+        bodyLayout="flex"
         initialFocus={input}
         finalFocus={() =>
           returnFocus.current?.id === "main-content"
@@ -322,11 +400,15 @@ export function PageSearch({
         {contentPresent &&
           (services ? (
             <CommunitySearch
-              tab={tab}
-              onTabChange={changeTab}
               place={place.current}
               services={services}
               pages={destinations}
+              pagePresentation={(target) => {
+                const page = pages.find(
+                  (page) => page.key === `${target.pluginId}/${target.pageId}`,
+                );
+                return page && pagePresentation(page);
+              }}
               query={query}
               onQueryChange={setQuery}
               input={input}
@@ -334,17 +416,15 @@ export function PageSearch({
                 (page) => page.key === "buzz.channels/channels",
               )}
               scopedChannelId={scopedChannelId}
-              currentChannelId={
-                currentTarget?.kind === "conversation"
-                  ? currentTarget.channelId
-                  : undefined
-              }
+              currentChannelId={currentChannelId}
+              conversationBinding={conversationBinding}
               onScopeChange={(channelId) => {
                 setScopedChannelId(channelId);
                 input.current?.focus();
               }}
               open={open}
               isOpen={() => openRef.current}
+              deviceIndex={deviceIndex}
               close={(channelId) => {
                 composerChannel.current = channelId;
                 returnFocus.current = document.getElementById("main-content");
@@ -365,13 +445,14 @@ export function PageSearch({
             />
           ))}
       </Dialog>
-    </>
+    </SearchStepsContext.Provider>
   );
 }
 
+/** New chat's own draft, outside any workspace (SoloDraft's `solo` key). */
+const NEW_CHAT_DRAFT = "solo:new-draft";
+
 function CommunitySearch({
-  tab,
-  onTabChange,
   place,
   services,
   pages,
@@ -382,26 +463,34 @@ function CommunitySearch({
   enabled,
   scopedChannelId,
   currentChannelId,
+  conversationBinding,
   onScopeChange,
   isOpen,
   close,
   openSection,
+  deviceIndex,
+  pagePresentation,
 }: {
-  tab: SearchView;
-  onTabChange: (tab: SearchView) => void;
   /** Where the results were, kept for the next opening. */
   place: SearchPlace;
   services: SearchServices;
   pages: readonly SearchDestination[];
+  /** How search shows a registered page, or undefined when it isn't one. */
+  pagePresentation: (
+    target: PageTarget,
+  ) => Pick<SearchDestination, "icon" | "image"> | undefined;
   enabled: boolean;
   scopedChannelId?: string | undefined;
   currentChannelId?: string | undefined;
+  /** The chord that searches the current conversation, as rebound. */
+  conversationBinding?: KeyBinding | undefined;
   onScopeChange: (channelId?: string) => void;
   /** Whether the palette is still open. A choice that resolves after it
    * closed, such as a DM still opening, must not navigate. */
   isOpen: () => boolean;
   close: (channelId?: string) => void;
   openSection: (section: string) => void;
+  deviceIndex?: DeviceIndex | undefined;
 } & SearchInputProps) {
   const inlineSettings = useSearchSettings({
     query: scopedChannelId ? "" : query,
@@ -419,61 +508,13 @@ function CommunitySearch({
     services.communities.subscribe,
     services.communities.snapshot,
   );
-  const connection = useRelayConnection(services.communities.relay);
-  // A conversation scope has only All.
-  const view = scopedChannelId ? "all" : tab;
-  // Switching views remounts the results and their tab row. A switch made on
-  // the row keeps focus there; any other switch returns it to the field.
-  const pointer = useRef(false);
-  const focusTab = useRef(false);
-  // Keystrokes re-render the palette; the tab row depends only on the view.
-  const tabs = useMemo(
-    () => (
-      // A pointer switch returns to the field: typing usually follows.
-      <div
-        onPointerDown={() => {
-          pointer.current = true;
-        }}
-      >
-        <Tabs
-          variant="panel"
-          label="Search in"
-          value={view}
-          items={SEARCH_VIEWS}
-          onValueChange={(next) => {
-            focusTab.current =
-              !pointer.current &&
-              document.activeElement?.getAttribute("role") === "tab";
-            pointer.current = false;
-            onTabChange(next);
-          }}
-          onReselect={() => {
-            pointer.current = false;
-            input.current?.focus();
-          }}
-        />
-      </div>
-    ),
-    [view, onTabChange, input],
+  const supplementReader = services.pages?.searchSupplements;
+  const supplements = useSyncExternalStore(
+    supplementReader?.subscribe ?? noSubscribe,
+    supplementReader?.snapshot ?? noSupplements,
   );
-  const switchView = (delta: 1 | -1) => {
-    focusTab.current = false;
-    const index = SEARCH_VIEWS.findIndex(({ value }) => value === view);
-    onTabChange(
-      SEARCH_VIEWS[(index + delta + SEARCH_VIEWS.length) % SEARCH_VIEWS.length]
-        ?.value ?? "all",
-    );
-  };
-  // biome-ignore lint/correctness/useExhaustiveDependencies: Runs after each switch's remount.
-  useEffect(() => {
-    if (!focusTab.current) return;
-    focusTab.current = false;
-    document
-      .querySelector<HTMLElement>(
-        '[data-search-palette] [role="tab"][aria-selected="true"]',
-      )
-      ?.focus();
-  }, [view]);
+  const connection = useRelayConnection(services.communities.relay);
+  const notify = useToastNotification();
   // Saved conversations stay searchable while the community connects or is
   // unreachable; message, people and open-channel search wait for the relay.
   const saved = !!connection.cached && !scopedChannelId;
@@ -499,7 +540,7 @@ function CommunitySearch({
             // Retrying removes this focused button; the field owns keyboard
             // navigation, so focus returns there before the retry starts.
             input.current?.focus();
-            services.communities.relay.retry();
+            services.communities.relay.tryAgain();
           }}
         >
           Retry connection
@@ -522,7 +563,11 @@ function CommunitySearch({
         label={scopedChannelId ? "Search this conversation" : "Search Buzz"}
         scope={
           scopedChannelId
-            ? { label: "This conversation", onRemove: () => onScopeChange() }
+            ? {
+                id: scopedChannelId,
+                label: "This conversation",
+                onRemove: () => onScopeChange(),
+              }
             : undefined
         }
         groups={
@@ -544,7 +589,7 @@ function CommunitySearch({
                 ]
               : [
                   {
-                    label: "Recent activity",
+                    label: "Recents",
                     destinations: [],
                     empty: !enabled
                       ? "Enable Messages to see conversations."
@@ -562,15 +607,15 @@ function CommunitySearch({
     viewer: client.viewer,
     communityOrigin: communityDestination(client.selected).url,
   };
-  const current = () => {
+  const inScope = () => {
     const now = services.communities.snapshot();
     return (
-      isOpen() &&
       now.viewer === scope.viewer &&
       now.selected === client.selected &&
       services.communities.relay.snapshot().session === connection.session
     );
   };
+  const current = () => isOpen() && inScope();
   const openConversation = (
     channelId: string,
     messageId?: string,
@@ -584,43 +629,19 @@ function CommunitySearch({
       scope,
       channelId,
       ...(messageId ? { messageId } : {}),
-      ...(threadRootId ? { threadRootId } : {}),
+      // A page may claim the thread, as it may a link to it.
+      ...(messageId && threadRootId
+        ? { threadRootId, messageLink: "thread" as const }
+        : {}),
     });
   };
   const views =
     !scopedChannelId && !saved && connection.session.channels.readDirectory
       ? {
-          resultsLabel: view === "channels" ? "Channels" : "Search results",
-          panelId: `search-view-${view}`,
-          onSwitch: switchView,
+          resultsLabel: "Search results",
           place,
-          tabs,
         }
       : undefined;
-  if (views && view === "channels")
-    return (
-      <ChannelDirectoryResults
-        key={`${client.selected}:${connection.scope}:${connection.generation}`}
-        session={connection.session}
-        query={query}
-        onQueryChange={onQueryChange}
-        input={input}
-        open={open}
-        views={views}
-        openConversation={openConversation}
-        openPreview={(channelId) => {
-          // Not a joined channel yet: its preview resolves it.
-          if (!current()) return;
-          close();
-          void services.navigation.open({
-            version: 1,
-            kind: "conversation",
-            scope,
-            channelId,
-          });
-        }}
-      />
-    );
   return (
     <>
       {views && <PreloadDirectory channels={connection.session.channels} />}
@@ -635,12 +656,97 @@ function CommunitySearch({
         pages={pages}
         scopedChannelId={scopedChannelId}
         currentChannelId={currentChannelId}
+        conversationBinding={conversationBinding}
         onScopeChange={onScopeChange}
         usageScope={usageScope(scope)}
         sidebarScope={connection.scope}
+        decisions={services.decisions}
+        deviceIndex={deviceIndex}
+        community={scope.communityOrigin}
         views={views}
         offline={saved ? offline : undefined}
         openConversation={openConversation}
+        supplements={
+          supplements.length
+            ? {
+                entries: supplements,
+                scope,
+                pagePresentation,
+                open: (entry, target) => {
+                  // A disabled or replaced plugin's rows never open.
+                  if (
+                    !current() ||
+                    !supplementReader?.snapshot().includes(entry) ||
+                    !pagePresentation(target)
+                  )
+                    return;
+                  close();
+                  void services.navigation.open(target);
+                },
+              }
+            : undefined
+        }
+        openNewMessage={(pubkey) => {
+          if (!current()) return;
+          close();
+          void services.navigation.open(newMessageTarget(scope, pubkey));
+        }}
+        openAsk={(question, agent) => {
+          const current = services.communities.snapshot();
+          const relay = services.communities.relay.snapshot();
+          if (
+            !isOpen() ||
+            current.viewer !== scope.viewer ||
+            current.selected !== client.selected ||
+            relay.session !== connection.session ||
+            !relay.scope
+          )
+            return;
+          // New chat opens with the question addressed to the agent; Enter
+          // sends it. An unsent draft there is kept unless the person asks to
+          // replace it. New chat's composer reads its draft as it opens, so
+          // the question is written before New chat opens, never after.
+          const scopeKey = relay.scope;
+          const tag = `@${agent.name}`;
+          const ask = () => {
+            writeView(scopeKey, NEW_CHAT_DRAFT, {
+              text: `${tag} Search Buzz to answer: ${question}`,
+              recipients: [
+                {
+                  pubkey: agent.pubkey,
+                  name: agent.name,
+                  start: 0,
+                  end: tag.length,
+                },
+              ],
+            });
+            void services.navigation.open(
+              soloDraftTarget(scopeKey, { agent: agent.pubkey }),
+            );
+          };
+          const kept = hasDraftContent(
+            mentionDraft(readView<unknown>(scopeKey, NEW_CHAT_DRAFT, "")),
+            attachmentDraftCount(
+              connection.session,
+              `${scopeKey}:${NEW_CHAT_DRAFT}`,
+            ),
+          );
+          close();
+          if (!kept) ask();
+          else
+            notify("New chat already has an unsent draft", "info", {
+              label: "Replace it",
+              // The notice outlives search: after a community or session
+              // switch it does nothing rather than overwrite the old draft.
+              onClick: () => {
+                if (
+                  inScope() &&
+                  services.communities.relay.snapshot().scope === scopeKey
+                )
+                  ask();
+              },
+            });
+        }}
         openAgentSession={(pubkey) => {
           const current = services.communities.snapshot();
           const relay = services.communities.relay.snapshot();
@@ -666,7 +772,7 @@ function CommunitySearch({
  * tab usually has it by the time it's chosen. The store shares one read, and
  * leaving search lets it finish for next time. */
 function PreloadDirectory({ channels }: { channels: ChannelQueries }) {
-  const ready = useChannelList(channels).status === "ready";
+  const ready = useChannelRoster(channels).status === "ready";
   useEffect(() => {
     if (ready) channels.readDirectory?.().catch(() => {});
   }, [ready, channels]);

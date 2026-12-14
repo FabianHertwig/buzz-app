@@ -1,10 +1,13 @@
 import { expect } from "@playwright/test";
+import { isSidebarPreferencesBatch } from "../../src/features/relay/sidebar-preferences.ts";
 import { verifyEvent } from "nostr-tools";
 import { createHash } from "node:crypto";
 
 /** Model the relay boundaries that matter to this journey, not a replacement
  * session: AUTH, explicit channel fan-out, EOSE, CLOSED and HTTP quota reasons.
  * The production broker owns all pacing, signing, SSE and retry controls. */
+const REQUEST_PART = Symbol("request part");
+
 export function policyRelay({
   viewer,
   relayAuthor,
@@ -14,8 +17,12 @@ export function policyRelay({
   pending,
   discovery,
   acceptPublication,
+  newChatCreation = false,
   latencyMs = 0,
   holdOlder = true,
+  holdThreadPages = false,
+  // Release each held older page after this delay instead of on demand.
+  olderPageDelayMs = null,
 }) {
   const sockets = [];
   // A page can close between sending a publication and its acceptance. The
@@ -97,9 +104,12 @@ export function policyRelay({
           ? "observer"
           : undefined);
   report.wireFrames = [];
+  // Subscription ids are per socket: pair a frame with its socket to match it.
+  report.socketFrames = [];
   report.startupFrames = [];
   let emptyRoster = false;
   let heldContent = false;
+  const contentWaiters = [];
   const communityOf = (url) =>
     String(url).includes("secondary") ? "secondary" : "primary";
   const fault = (error) => {
@@ -108,6 +118,7 @@ export function policyRelay({
   };
   function emit(socket, frame) {
     report.wireFrames.push(frame);
+    report.socketFrames.push({ socket: sockets.indexOf(socket), frame });
     if (wsLimit)
       report.startupFrames.push({
         socket: sockets.indexOf(socket),
@@ -117,7 +128,7 @@ export function policyRelay({
     if (socket.readyState === 1)
       socket.onmessage?.({ data: JSON.stringify(frame) });
   }
-  return {
+  const api = {
     startupQuota(limit, setupLatencyMs = 40) {
       wsLimit = limit;
       eoseMs = setupLatencyMs;
@@ -131,6 +142,10 @@ export function policyRelay({
     },
     holdContent() {
       heldContent = true;
+    },
+    releaseContent() {
+      heldContent = false;
+      for (const release of contentWaiters.splice(0)) release();
     },
     holdProfiles(authors) {
       heldAuthors = new Set(authors);
@@ -183,22 +198,42 @@ export function policyRelay({
     emptyRoster() {
       emptyRoster = true;
     },
+    // Quotas refuse primary's next matching read: every joined community
+    // reads its own roster and heads at startup.
     quotaNextRoster(seconds = 1) {
-      quotas.set("roster", seconds);
+      quotas.set("primary/roster", seconds);
     },
     quotaNextHead(channel, seconds = 1) {
-      quotas.set(channel, seconds);
+      quotas.set(`primary/${channel}`, seconds);
     },
     quotaNextOlder(channel, seconds = 1) {
-      quotas.set(`older:${channel}`, seconds);
+      quotas.set(`primary/older:${channel}`, seconds);
     },
     /** With `only`, just the signed requests to those paths. */
     refuseSigned(status, body, only) {
       refusal = status ? { status, body, only } : undefined;
     },
     async fetch(url, init) {
+      const holdProfile = (result) =>
+        new Promise((resolve, reject) => {
+          const held = { pending: true, aborted: false };
+          profileHolds.push(held);
+          const abort = () => {
+            held.pending = false;
+            held.aborted = true;
+            reject(init.signal.reason);
+          };
+          init.signal.addEventListener("abort", abort, { once: true });
+          pendingProfiles.push(() => {
+            held.pending = false;
+            init.signal.removeEventListener("abort", abort);
+            resolve(Response.json(result));
+          });
+        });
+      // One filter of a request already checked and delayed as a whole.
+      const part = init?.[REQUEST_PART] === true;
       try {
-        if (latencyMs)
+        if (latencyMs && !part)
           await new Promise((resolve) => setTimeout(resolve, latencyMs));
         // NIP-11 is a public GET with no signed query body. The rail now reads
         // it for saved communities, including inactive ones.
@@ -219,17 +254,22 @@ export function policyRelay({
           "/profiles/search",
           ...(acceptPublication ? ["/events"] : []),
         ]).toContain(new URL(url).pathname);
-        const auth = JSON.parse(
-          Buffer.from(init.headers.Authorization.slice(6), "base64").toString(),
-        );
-        expect(verifyEvent(auth)).toBe(true);
-        expect(auth.pubkey).toBe(viewer);
-        expect(auth.kind).toBe(27235);
-        expect(auth.tags).toContainEqual(["u", String(url)]);
-        expect(auth.tags).toContainEqual([
-          "payload",
-          createHash("sha256").update(init.body).digest("hex"),
-        ]);
+        if (!part) {
+          const auth = JSON.parse(
+            Buffer.from(
+              init.headers.Authorization.slice(6),
+              "base64",
+            ).toString(),
+          );
+          expect(verifyEvent(auth)).toBe(true);
+          expect(auth.pubkey).toBe(viewer);
+          expect(auth.kind).toBe(27235);
+          expect(auth.tags).toContainEqual(["u", String(url)]);
+          expect(auth.tags).toContainEqual([
+            "payload",
+            createHash("sha256").update(init.body).digest("hex"),
+          ]);
+        }
         const filters = JSON.parse(init.body);
         if (new URL(url).pathname === "/profiles/search")
           return Response.json(searchProfiles(communityOf(url), filters));
@@ -237,25 +277,35 @@ export function policyRelay({
           acceptPublication(communityOf(url), filters);
           return Response.json({ accepted: true, event_id: filters.id });
         }
-        if (filters.length === 2 && filters[1].depth_limit) {
-          const [root, replies] = filters;
-          expect(root).toEqual({
-            ids: replies["#e"],
-            "#h": replies["#h"],
-            limit: 1,
+        // A channel head read carries the channel's newest membership notices
+        // second; each filter is answered as its own read would be.
+        if (
+          filters.length === 2 &&
+          filters[0].top_level === true &&
+          filters[0].until === undefined &&
+          filters[1].kinds?.length === 1 &&
+          filters[1].kinds[0] === 40099
+        ) {
+          expect(filters[1]["#h"]).toEqual(filters[0]["#h"]);
+          // Returned, not awaited: a part held and then cancelled by the app
+          // is consumer cancellation, not a fault (see the presence hold).
+          return Promise.all(
+            filters.map((filter) =>
+              api.fetch(url, {
+                ...init,
+                body: JSON.stringify([filter]),
+                [REQUEST_PART]: true,
+              }),
+            ),
+          ).then(async (parts) => {
+            const failed = parts.find((response) => !response.ok);
+            if (failed) return failed;
+            return Response.json(
+              (
+                await Promise.all(parts.map((response) => response.json()))
+              ).flat(),
+            );
           });
-          expect(replies.kinds.toSorted((a, b) => a - b)).toEqual([
-            9, 40002, 40008,
-          ]);
-          for (const filter of filters)
-            report.queries.push({
-              community: communityOf(url),
-              filter,
-              at: performance.now(),
-            });
-          return Response.json(
-            filters.flatMap((filter) => answer(communityOf(url), filter)),
-          );
         }
         if (filters.length === 2 && filters[1].kinds?.includes(13534)) {
           // Identity archive consent: the target's profile plus the relay roster.
@@ -274,27 +324,45 @@ export function policyRelay({
           );
         }
         if (filters.length === 2 && filters[0].kinds?.includes(39000)) {
-          // Exact channel authority lookup, distinct from sidebar preferences.
+          // Exact authority lookup or fresh write preflight, not sidebar preferences.
           const ids = filters[0]["#d"];
           expect(Array.isArray(ids)).toBe(true);
           expect(ids.length).toBeGreaterThan(0);
           expect(ids.length).toBeLessThanOrEqual(128);
           expect(new Set(ids).size).toBe(ids.length);
-          expect(filters).toEqual([
-            {
-              kinds: [39000],
-              authors: [relayAuthor],
-              "#d": ids,
-              limit: ids.length + 1,
-            },
-            {
-              kinds: [39002],
-              authors: [relayAuthor],
-              "#d": ids,
-              "#p": [viewer],
-              limit: ids.length + 1,
-            },
-          ]);
+          if (filters[0].consistency === "strong" && !filters[1]["#p"])
+            expect(filters).toEqual(
+              [39000, 39002].map((kind) => ({
+                kinds: [kind],
+                authors: [relayAuthor],
+                "#d": ids,
+                limit: 1,
+                consistency: "strong",
+              })),
+            );
+          else {
+            const consistency =
+              newChatCreation && filters[0].consistency === "strong"
+                ? { consistency: "strong" }
+                : {};
+            expect(filters).toEqual([
+              {
+                kinds: [39000],
+                authors: [relayAuthor],
+                "#d": ids,
+                limit: ids.length + 1,
+                ...consistency,
+              },
+              {
+                kinds: [39002],
+                authors: [relayAuthor],
+                "#d": ids,
+                "#p": [viewer],
+                limit: ids.length + 1,
+                ...consistency,
+              },
+            ]);
+          }
           const community = communityOf(url);
           for (const filter of filters)
             report.queries.push({ community, filter, at: performance.now() });
@@ -423,15 +491,15 @@ export function policyRelay({
           );
         }
         if (filters.length !== 1) {
-          // Sidebar preferences read only these five exact own-author coordinates.
-          expect(filters).toHaveLength(5);
-          expect(filters.map((filter) => filter["#d"]?.[0]).sort()).toEqual([
-            "channel-filter",
-            "channel-mutes",
-            "channel-sections",
-            "channel-sort",
-            "channel-stars",
-          ]);
+          const legacySortAndFilter =
+            filters.length === 2 &&
+            filters
+              .map((filter) => filter["#d"]?.[0])
+              .sort()
+              .join() === "channel-filter,channel-sort";
+          expect(
+            legacySortAndFilter || isSidebarPreferencesBatch(filters),
+          ).toBe(true);
           for (const filter of filters) {
             expect(filter.kinds).toEqual([30078]);
             expect(filter.authors).toEqual([viewer]);
@@ -448,6 +516,12 @@ export function policyRelay({
         }
         const filter = filters[0],
           community = communityOf(url);
+        if (
+          newChatCreation &&
+          filter.artifact === "current" &&
+          filter.kinds?.includes(45010)
+        )
+          return Response.json([]);
         report.queries.push({ community, filter, at: performance.now() });
         if (filter.kinds?.includes(20001)) {
           expect(Object.keys(filter).sort()).toEqual([
@@ -486,28 +560,31 @@ export function policyRelay({
             });
           return Response.json(answer(community, filter));
         }
+        // Return the pending fetch (see the presence hold); a release
+        // answers it as a fresh read.
         if (heldContent && filter.kinds?.includes(9))
-          return new Promise((_resolve, reject) => {
-            if (init.signal.aborted) reject(init.signal.reason);
-            else
-              init.signal.addEventListener(
-                "abort",
-                () => reject(init.signal.reason),
-                { once: true },
-              );
+          return new Promise((resolve, reject) => {
+            const abort = () => reject(init.signal.reason);
+            if (init.signal.aborted) return abort();
+            init.signal.addEventListener("abort", abort, { once: true });
+            contentWaiters.push(() => {
+              init.signal.removeEventListener("abort", abort);
+              if (!init.signal.aborted) resolve(api.fetch(url, init));
+            });
           });
         const channel = filter["#h"]?.[0];
         // Head catch-up is an exact top-level channel window, not a batched
         // sidebar preview that happens to contain that channel.
-        const quota = filter.kinds?.includes(39002)
+        const scope = filter.kinds?.includes(39002)
           ? "roster"
-          : filter.kinds?.includes(9)
-            ? filter.until === undefined
-              ? filter["#h"]?.length === 1 && filter.top_level === true
+          : filter.kinds?.includes(9) && filter.top_level === true
+            ? filter.until !== undefined
+              ? `older:${channel}`
+              : filter["#h"]?.length === 1
                 ? channel
                 : undefined
-              : `older:${channel}`
             : undefined;
+        const quota = scope && `${community}/${scope}`;
         if (quotas.has(quota)) {
           const seconds = quotas.get(quota);
           quotas.delete(quota);
@@ -528,12 +605,15 @@ export function policyRelay({
           heldUnread &&
           filter.kinds?.includes(9) &&
           filter["#h"]?.length &&
+          // Unread repair asks for edits too; a search preview's plain
+          // channel read does not.
+          filter.include_aux &&
           filter.top_level === undefined &&
           filter.depth_limit === undefined &&
           filter.until === undefined
         )
           return new Promise((resolve, reject) => {
-            const held = { pending: true, aborted: false };
+            const held = { community, pending: true, aborted: false };
             unreadHolds.push(held);
             const abort = () => {
               held.pending = false;
@@ -552,39 +632,41 @@ export function policyRelay({
           filter.kinds?.includes(0) &&
           filter.authors?.some((id) => heldAuthors.has(id))
         )
-          return new Promise((resolve, reject) => {
-            const held = { pending: true, aborted: false };
-            profileHolds.push(held);
-            const abort = () => {
-              held.pending = false;
-              held.aborted = true;
-              reject(init.signal.reason);
-            };
-            init.signal.addEventListener("abort", abort, { once: true });
-            pendingProfiles.push(() => {
-              held.pending = false;
-              init.signal.removeEventListener("abort", abort);
-              resolve(Response.json(result));
-            });
-          });
+          return holdProfile(result);
+        // An older page's aux closure, read apart from its rows, is not held.
+        // A thread window page carries aux too, but it is the page itself.
         if (
           filter.search === undefined &&
           filter.until !== undefined &&
-          holdOlder
+          (filter.thread_window
+            ? holdThreadPages || olderPageDelayMs !== null
+            : holdOlder && (!filter.include_aux || filter.include_summaries))
         )
           return new Promise((resolve, reject) => {
-            const abort = () => reject(init.signal.reason);
+            const abort = () => {
+              // A read the app cancels is no longer pending.
+              const index = pending.indexOf(receipt);
+              if (index >= 0) pending.splice(index, 1);
+              reject(init.signal.reason);
+            };
             init.signal.addEventListener("abort", abort, { once: true });
-            pending.push({
+            const receipt = {
               community,
               channel,
               filter,
               events: result.filter((event) => event.kind === 9),
+              // The app abandoned the read, such as a cancelled read-ahead.
+              get closed() {
+                return init.signal.aborted;
+              },
               release() {
                 init.signal.removeEventListener("abort", abort);
                 resolve(Response.json(result));
               },
-            });
+            };
+            pending.push(receipt);
+            if (olderPageDelayMs !== null)
+              setTimeout(() => receipt.release(), olderPageDelayMs);
           });
         return Response.json(result);
       } catch (error) {
@@ -713,8 +795,10 @@ export function policyRelay({
                 expect(filter["#p"]).toEqual([viewer]);
                 expect(filter["#h"]).toBeUndefined();
                 expect(filter.limit).toBeUndefined();
+                // Live only, allowing for an agent's clock running behind
+                // (`OBSERVER_SKEW_SECS` in live.ts, which plain Node can't load).
                 expect(filter.since).toBeGreaterThanOrEqual(
-                  Math.floor(Date.now() / 1000) - 1,
+                  Math.floor(Date.now() / 1000) - 300 - 1,
                 );
               }
             }
@@ -874,4 +958,5 @@ export function policyRelay({
           socket.close();
     },
   };
+  return api;
 }

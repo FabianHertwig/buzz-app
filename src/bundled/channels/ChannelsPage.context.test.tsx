@@ -1,6 +1,7 @@
+import { cachedRoster } from "../../features/relay/testing";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import type { ComponentProps, ReactElement } from "react";
 import { afterEach, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
@@ -134,10 +135,14 @@ function page(filter: ReadFilter, history: readonly RelayEvent[]) {
 }
 
 /** Channels with alpha's thread root beyond its head page, or, with
- * `root: false`, absent from its history. Alpha's older pages wait for
- * `release()`. A `cached` session has only alpha's saved head until
- * `connect()`. */
-async function channelsPage({ root = true, cached = false } = {}) {
+ * `root: false`, absent from its history. Alpha's older pages, and with
+ * `holdHead` its head too, wait for `release()`. A `cached` session has only
+ * alpha's saved head until `connect()`. */
+async function channelsPage({
+  root = true,
+  cached = false,
+  holdHead = false,
+} = {}) {
   const { viewer, authority, reply, newer, channels } = fixture;
   const alpha = [...(root ? [fixture.root] : []), reply, ...newer];
   const held: ((error?: Error) => void)[] = [];
@@ -152,7 +157,11 @@ async function channelsPage({ root = true, cached = false } = {}) {
           filters.some((filter) => matchesEvent(event, filter)),
         );
       const channelId = window["#h"]?.[0];
-      if (channelId === "alpha" && window.until !== undefined)
+      // An older page's background aux read is served without waiting.
+      if (
+        channelId === "alpha" &&
+        (window.until === undefined ? holdHead : !window.include_aux)
+      )
         await new Promise<void>((resolve, reject) =>
           held.push((error) => (error ? reject(error) : resolve())),
         );
@@ -166,13 +175,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
       prepared: true,
       cachedOnly: true,
       persistence: {
-        readStartup: async () => ({
-          discovery: {
-            savedAt: Date.now(),
-            relayAuthor: authority.pubkey,
-            events: channels,
-          },
-        }),
+        roster: cachedRoster(authority.pubkey, channels),
         read: async () => [
           {
             channelId: "alpha",
@@ -212,11 +215,13 @@ async function channelsPage({ root = true, cached = false } = {}) {
       return () => listeners.delete(listener);
     },
     retry() {},
+    tryAgain() {},
     disconnect() {},
     clearCache: async () => {},
   };
   const none: ReturnType<Panels["snapshot"]> = [];
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => none,
     subscribe: () => () => {},
     resolve: () => undefined,
@@ -247,6 +252,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
     const lifetime = new AbortController();
     const navigation: PageNavigation = {
       entryId,
+      openingId: entryId,
       target: to,
       signal: lifetime.signal,
       ...(traversal && { traversal: true as const }),
@@ -254,7 +260,7 @@ async function channelsPage({ root = true, cached = false } = {}) {
       savePosition() {},
       forSession: () => navigation,
       passThrough: () => () => {},
-      resolve: () => true,
+      resolve: vi.fn(() => true),
       complete: () => true,
     };
     attempts.set(navigation, lifetime);
@@ -275,7 +281,10 @@ async function channelsPage({ root = true, cached = false } = {}) {
   return {
     session: owner.session,
     held,
-    /** Open in channel from the thread's tab. */
+    /** A thread's channel link: its root in the channel, the thread closed. */
+    rootInChannel: () =>
+      target("alpha", { messageId: fixture.root.id, context: "channel" }),
+    /** A thread opened beside its root in the channel. */
     inChannel: (extra: Parameters<typeof target>[1] = {}) =>
       target("alpha", {
         messageId: reply.id,
@@ -351,6 +360,64 @@ it("holds the list from the visit's start, then reveals the root beside the thre
         focus: false,
       },
     }),
+  );
+});
+
+it("opens a reply's thread from its hint without waiting for the channel's head", async () => {
+  const h = await channelsPage({ holdHead: true });
+  h.go(
+    h.visit(
+      h.target("alpha", {
+        messageId: fixture.reply.id,
+        threadRootId: fixture.root.id,
+      }),
+      "visit",
+    ),
+  );
+  await vi.waitFor(() => expect(h.held).toHaveLength(1));
+  try {
+    expect(await screen.findByText("Thread reply")).toBeInTheDocument();
+    expect(h.session.channels.window("alpha").status).toBe("loading");
+  } finally {
+    await h.release();
+  }
+});
+
+it("shows a thread's root in its channel with the thread closed, from the thread's channel link", async () => {
+  const h = await channelsPage();
+  const first = h.visit(h.rootInChannel(), "visit");
+  h.go(first);
+  await vi.waitFor(() => expect(h.held).toHaveLength(1));
+  try {
+    expect(renders("alpha").every((body) => body.holding)).toBe(true);
+    expect(timeline("alpha")).toBeNull();
+  } finally {
+    await h.release();
+  }
+  // The timeline reveals the root as it does any exact message: the visit is
+  // its own to settle, with no thread reader beside it.
+  await vi.waitFor(() =>
+    expect(latest("alpha")).toMatchObject({
+      holding: false,
+      navigation: first,
+    }),
+  );
+  expect(latest("alpha")?.inlineTarget).toBeUndefined();
+  expect(timeline("alpha")).not.toBeNull();
+  // The root has a reply, and still no thread opens: not inline, where the
+  // visit would be renamed, and not in a tab.
+  expect(first.resolve).not.toHaveBeenCalled();
+  expect(screen.queryByRole("tab")).not.toBeInTheDocument();
+});
+
+it("opens the channel alone when the root its link named is not in its history", async () => {
+  const h = await channelsPage({ root: false });
+  const first = h.visit(h.rootInChannel(), "visit");
+  h.go(first);
+  await vi.waitFor(() => expect(h.held).toHaveLength(1));
+  await h.release();
+  await vi.waitFor(() =>
+    expect(first.resolve).toHaveBeenLastCalledWith(h.target("alpha")),
   );
 });
 

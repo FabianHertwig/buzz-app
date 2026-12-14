@@ -200,8 +200,10 @@ appTest(
       });
     await expect(separator(page)).toHaveCount(0);
 
-    // Cold entry has no proven membership. Re-enter loaded history while
-    // read sync stays unavailable, so recovery can exercise divider insertion.
+    // A visit that began before the window loaded counts as incomplete
+    // history, which cannot place the line above the first row. Re-enter the
+    // loaded history while read sync stays unavailable, so recovery can
+    // exercise divider insertion.
     await page.getByRole("button", { name: /^Beta/ }).click();
     await expect(
       page.getByRole("textbox", { name: "Message #Beta", exact: true }),
@@ -378,7 +380,7 @@ appTest(
           return (
             attention.status !== "unknown" &&
             !attention.pending &&
-            (attention.forced || attention.unread)
+            attention.unread
           );
         });
       },
@@ -578,6 +580,508 @@ appTest.describe("pending entry membership", () => {
           late.id,
         ),
       ).toBe(true);
+    },
+  );
+});
+
+// Crosses the window page size against the real store's history read: the
+// restore tests model which rows that read leaves the unread store knowing.
+appTest.describe("history longer than one page", () => {
+  appTest.use({ historyCounts: { alpha: 25, beta: 1 } });
+  appTest(
+    "marks messages that arrive after reading to the bottom of a channel with unloaded history",
+    async ({ page, app }) => {
+      const seeded = app.histories.get("primary/alpha");
+      const entryWindow = () =>
+        page.evaluate(() => {
+          const history = window.fixtureRelay
+            .snapshot()
+            .session.channels.window("alpha");
+          return {
+            status: history.status,
+            freshness: history.freshness,
+            hasMore: history.hasMore,
+          };
+        });
+      // Reading ahead would load the rest; it stays pending.
+      await open(page, app, { hold: true });
+      await expect.poll(entryWindow).toEqual({
+        status: "ready",
+        freshness: "verified",
+        hasMore: true,
+      });
+      // Read to the bottom: the channel catch-up read covers every seeded row.
+      await reachEdge(page, 1);
+      await composer(page).focus();
+      await readThrough(page, app, "alpha");
+
+      await page.getByRole("button", { name: /^Beta/ }).click();
+      await expect(
+        page.getByRole("textbox", { name: "Message #Beta", exact: true }),
+      ).toBeVisible();
+      const arrivals = [1, 2, 3].map((index) =>
+        app.append("primary", "alpha", `Later message ${index}`, true, false),
+      );
+      await expect
+        .poll(() =>
+          page.evaluate(
+            (ids) =>
+              ids.every(
+                (id) =>
+                  window.fixtureRelay
+                    .snapshot()
+                    .session.unread.attention("alpha", id).unread,
+              ),
+            arrivals.map((event) => event.id),
+          ),
+        )
+        .toBe(true);
+
+      await page.getByRole("button", { name: /^Alpha/ }).click();
+      await expect(composer(page)).toBeVisible();
+      await expect.poll(entryWindow).toEqual({
+        status: "ready",
+        freshness: "verified",
+        hasMore: true,
+      });
+      await expect(separator(page)).toHaveCount(1);
+      expect(await messageAfter(separator(page))).toBe(arrivals[0].id);
+      await expect(
+        history(page).locator(`[data-message-id="${seeded.at(-1).id}"]`),
+      ).toBeVisible();
+    },
+  );
+
+  appTest(
+    "marks messages that arrive while the window is away from an open channel",
+    async ({ page, app }) => {
+      await open(page, app);
+      await reachEdge(page, 1);
+      await composer(page).focus();
+      await readThrough(page, app, "alpha");
+      await expect(separator(page)).toHaveCount(0);
+
+      // The app stays on Alpha while another app has the window's focus.
+      const away = (active) =>
+        page.evaluate((active) => {
+          document.hasFocus = () => active;
+          window.dispatchEvent(new FocusEvent(active ? "focus" : "blur"));
+        }, active);
+      await away(false);
+      const arrivals = [1, 2].map((index) =>
+        app.append("primary", "alpha", `Away message ${index}`, true, false),
+      );
+      const unread = () =>
+        page.evaluate(
+          (ids) =>
+            ids.map(
+              (id) =>
+                window.fixtureRelay
+                  .snapshot()
+                  .session.unread.attention("alpha", id).unread,
+            ),
+          arrivals.map((event) => event.id),
+        );
+      await expect(
+        history(page).locator(`[data-message-id="${arrivals[1].id}"]`),
+      ).toBeVisible();
+      await expect.poll(unread).toEqual([true, true]);
+      await expect(separator(page)).toHaveCount(0);
+
+      await away(true);
+      await expect(separator(page)).toHaveCount(1);
+      expect(await messageAfter(separator(page))).toBe(arrivals[0].id);
+      // Reading resumes once the line is placed, and the line stays.
+      await composer(page).focus();
+      await expect.poll(unread).toEqual([false, false]);
+      expect(await messageAfter(separator(page))).toBe(arrivals[0].id);
+    },
+  );
+});
+
+const fiveChannels = {
+  channelIds: ["alpha", "beta", "gamma", "delta", "epsilon"],
+  channelNames: { gamma: "Gamma", delta: "Delta", epsilon: "Epsilon" },
+  historyCounts: { alpha: 15, beta: 15, gamma: 5, delta: 5, epsilon: 5 },
+};
+// Wait until the channel's catch-up read frontier covers its newest row.
+const readThrough = async (page, app, channel) => {
+  await expect
+    .poll(async () => (await readJournal(page))?.state.frontiers[channel] ?? 0)
+    .toBeGreaterThanOrEqual(
+      app.histories.get(`primary/${channel}`).at(-1).created_at,
+    );
+};
+const go = async (page, name) => {
+  await page.getByRole("button", { name: new RegExp(`^${name}`) }).click();
+  await expect(
+    page.getByRole("textbox", { name: `Message #${name}`, exact: true }),
+  ).toBeVisible();
+};
+// Read to the bottom: the channel catch-up read covers every seeded row.
+const read = async (page, app, name) => {
+  const channel = name.toLowerCase();
+  await reachEdge(page, 1);
+  await page
+    .getByRole("textbox", { name: `Message #${name}`, exact: true })
+    .focus();
+  await readThrough(page, app, channel);
+};
+// Back to Alpha, and wait for Alpha's own catch-up read only. That read lands
+// after Alpha's dwell, and a visit settles with no line when any read intent
+// is saved after it begins. So a read still in flight when Beta is opened, or
+// one replayed after a reload, would settle Beta's visit early. Beta would
+// then be read before the boundary these tests wait for. This guards nothing
+// else: a later step that reads another channel needs its own wait.
+const returnToAlpha = async (page, app) => {
+  await go(page, "Alpha");
+  await settle(page);
+  await readThrough(page, app, "alpha");
+};
+const arrive = (app, channel, deliver) =>
+  [1, 2, 3].map((index) =>
+    app.append("primary", channel, `Later message ${index}`, deliver, false),
+  );
+const unreadIn = (page, channel, arrivals) =>
+  page.evaluate(
+    ([channel, ids]) => {
+      const { unread, channels } = window.fixtureRelay.snapshot().session;
+      const history = channels.window(channel);
+      return {
+        unread: ids.every((id) => unread.attention(channel, id).unread),
+        status: history.status,
+        rows: history.rows.length,
+      };
+    },
+    [channel, arrivals.map((event) => event.id)],
+  );
+// Three unread arrivals in Beta, whose window holds no rows to show them.
+const arriveUnloaded = async (page, app) => {
+  const arrivals = arrive(app, "beta", true);
+  await expect
+    .poll(() => unreadIn(page, "beta", arrivals))
+    .toEqual({ unread: true, status: "idle", rows: 0 });
+  return arrivals;
+};
+const expectBoundaryAt = async (page, arrivals) => {
+  await settle(page);
+  await expect(separator(page)).toHaveCount(1);
+  expect(await messageAfter(separator(page))).toBe(arrivals[0].id);
+};
+
+// Only the real store starts a visit without a verified page: a channel not
+// opened since the app loaded has no window, opening three others evicts one,
+// and the channel selected at launch shows rows saved before the reload.
+// Component tests are handed their windows, so they cannot show which of
+// those a visit really begins on.
+appTest.describe("a visit that begins before its first verified page", () => {
+  appTest.use(fiveChannels);
+  appTest(
+    "marks new messages in a channel first opened this session",
+    async ({ page, app }) => {
+      await open(page, app);
+      await go(page, "Beta");
+      await read(page, app, "Beta");
+      await returnToAlpha(page, app);
+      // A full reload is a new app session: no window is loaded yet.
+      await open(page, app);
+      const arrivals = await arriveUnloaded(page, app);
+
+      await go(page, "Beta");
+      await expectBoundaryAt(page, arrivals);
+    },
+  );
+
+  appTest(
+    "marks new messages after three other channels were opened",
+    async ({ page, app }) => {
+      await open(page, app);
+      await go(page, "Beta");
+      await read(page, app, "Beta");
+      for (const name of ["Gamma", "Delta", "Epsilon"]) {
+        await go(page, name);
+        await settle(page);
+      }
+      const arrivals = await arriveUnloaded(page, app);
+
+      await go(page, "Beta");
+      await expectBoundaryAt(page, arrivals);
+    },
+  );
+
+  appTest(
+    "marks messages that arrived while the app was closed in the channel selected at launch",
+    async ({ page, app }) => {
+      await open(page, app);
+      await read(page, app, "Alpha");
+      await settle(page);
+      // Undelivered: the relay keeps them, but this session never sees them.
+      const arrivals = arrive(app, "alpha", false);
+
+      await open(page, app);
+      await expect
+        .poll(() => unreadIn(page, "alpha", arrivals))
+        .toEqual({ unread: true, status: "ready", rows: 18 });
+      await expectBoundaryAt(page, arrivals);
+    },
+  );
+});
+
+// Records the rows as painted in every frame: a task posted from the frame
+// callback runs after that frame's rendering, so a row moved by a later
+// measurement is seen where the reader saw it. Playwright's page clock fakes
+// the page's own requestAnimationFrame, so the journey keeps the native one.
+const startPaintLog = (page, channel) =>
+  page.evaluate((channelId) => {
+    const log = { stop: false, frames: [] };
+    const frame = () => {
+      const channel = new MessageChannel();
+      channel.port1.onmessage = () => {
+        channel.port1.close();
+        const scroller = document.querySelector(
+          `section[data-channel-timeline="${channelId}"]`,
+        );
+        if (!scroller) return;
+        const bounds = scroller.getBoundingClientRect();
+        log.frames.push({
+          line: !!scroller.querySelector("[data-new-messages-boundary]"),
+          rows: Array.from(scroller.querySelectorAll("[data-message-id]"))
+            .map((row) => [row.dataset.messageId, row.getBoundingClientRect()])
+            .filter(
+              ([, rect]) =>
+                rect.bottom > bounds.top && rect.top < bounds.bottom,
+            )
+            .map(([id, rect]) => [id, rect.top]),
+        });
+      };
+      channel.port2.postMessage(null);
+      if (!log.stop) window.nativeFrame(frame);
+    };
+    window.nativeFrame(frame);
+    window.paintLog = log;
+  }, channel);
+const stopPaintLog = (page) =>
+  page.evaluate(() => {
+    window.paintLog.stop = true;
+    return window.paintLog.frames;
+  });
+
+// Hold the channel's head read until released: an explicit gate, so a read
+// slower than the reading dwell needs no timed delay.
+// `afterFrame` lands the response just after a painted frame, so the render it
+// causes is the next frame's: where in a frame it arrives otherwise decides
+// whether a row that moves while measuring is painted.
+async function holdHead(page, channel, { afterFrame = false } = {}) {
+  let release;
+  let started;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  const reading = new Promise((resolve) => {
+    started = resolve;
+  });
+  await page.route("**/query", async (route) => {
+    if (
+      route
+        .request()
+        .postDataJSON()
+        .some(
+          (filter) =>
+            filter.top_level === true &&
+            filter.until === undefined &&
+            filter["#h"]?.includes(channel),
+        )
+    ) {
+      started();
+      await held;
+      if (afterFrame)
+        await page.evaluate(
+          () =>
+            new Promise((resolve) =>
+              window.nativeFrame(() => window.nativeFrame(resolve)),
+            ),
+        );
+    }
+    await route.continue().catch(() => {});
+  });
+  return { reading, release };
+}
+const pageOf = (page, channel) =>
+  page.evaluate((channel) => {
+    const history = window.fixtureRelay
+      .snapshot()
+      .session.channels.window(channel);
+    return {
+      status: history.status,
+      freshness: history.freshness,
+      refreshing: history.refreshing === true,
+      rows: history.rows.length,
+    };
+  }, channel);
+
+// The channel reads itself 300 ms after it is shown, and the divider waits
+// for the head read that verifies the rows on screen. Only the real store and
+// reader run both against one relay read, so the read is held here while the
+// page clock runs the dwell out.
+appTest.describe("a head read that outlasts the reading dwell", () => {
+  appTest.use(fiveChannels);
+  // Runs every timer the dwell could have set, then shows that nothing was
+  // read and no boundary settled while the head read is still held.
+  const expectHeld = async (page, arrivals, waiting) => {
+    // Polled: a hover prefetch can start a head read before the visit's own.
+    await expect.poll(() => pageOf(page, "beta")).toEqual(waiting);
+    await page.clock.runFor(1_000);
+    expect(await unreadIn(page, "beta", arrivals)).toMatchObject({
+      unread: true,
+    });
+    await expect(separator(page)).toHaveCount(0);
+  };
+  // The hold ends with the read: the channel then reads itself as usual.
+  const expectRead = async (page, app) => {
+    // Include any tail message delivered by the head read.
+    await readThrough(page, app, "beta");
+    await expect(separator(page)).toHaveCount(1);
+  };
+
+  // Revisits Beta after new messages arrived, holding the head read until the
+  // rows are showing, so the line arrives after them. A `tail` message reaches
+  // the window only through that read, landing with the line.
+  const revisitWithSlowHead = async (page, app, { tail = false } = {}) => {
+    await page.addInitScript(() => {
+      window.nativeFrame = window.requestAnimationFrame.bind(window);
+    });
+    // Installed before the app loads, so every timer is the page clock's.
+    await page.clock.install();
+    await open(page, app);
+    await go(page, "Beta");
+    await read(page, app, "Beta");
+    await returnToAlpha(page, app);
+    const arrivals = arrive(app, "beta", true);
+    await expect
+      .poll(() => unreadIn(page, "beta", arrivals))
+      .toEqual({ unread: true, status: "ready", rows: 18 });
+    if (tail) app.append("primary", "beta", "Undelivered tail", false, false);
+
+    const head = await holdHead(page, "beta", { afterFrame: true });
+    try {
+      // Past the head's 60-second freshness lease. Only the wall clock
+      // moves, and it returns before anything is signed with it.
+      await page.clock.setSystemTime(Date.now() + 61_000);
+      await startPaintLog(page, "beta");
+      await go(page, "Beta");
+      await head.reading;
+      await page.clock.setSystemTime(Date.now());
+      await expectHeld(page, arrivals, {
+        status: "ready",
+        freshness: "verified",
+        refreshing: true,
+        rows: 18,
+      });
+    } finally {
+      head.release();
+    }
+    await expectBoundaryAt(page, arrivals);
+    await expectRead(page, app);
+    return arrivals;
+  };
+  const fromEnd = (page) =>
+    page.evaluate(() => {
+      const scroller = document.querySelector(
+        '[aria-label="Channel message history"]',
+      );
+      return scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight;
+    });
+
+  appTest(
+    "marks new messages when the revisit head read is slow",
+    async ({ page, app }) => {
+      const arrivals = await revisitWithSlowHead(page, app);
+
+      // The rows were already showing when the line arrived, and the reader
+      // is at the end: the newest message stays where it is in every frame.
+      const frames = await stopPaintLog(page);
+      const arrival = frames.findIndex((frame) => frame.line);
+      expect(arrival, "the line is painted after the rows").toBeGreaterThan(0);
+      const newest = arrivals.at(-1).id;
+      const tops = frames
+        .slice(arrival - 1)
+        .map((frame) => frame.rows.find(([id]) => id === newest)?.[1]);
+      expect(tops.every((top) => top !== undefined)).toBe(true);
+      expect(Math.max(...tops) - Math.min(...tops)).toBeLessThan(1);
+
+      // A reader who then leaves the end stays where they are when a row
+      // above them grows. Some engines animate the wheel, so the reader's
+      // place is taken once the scroll has come to rest.
+      await page.locator('[aria-label="Channel message history"]').hover();
+      await page.mouse.wheel(0, -400);
+      let away = 0;
+      await expect
+        .poll(async () => {
+          const previous = away;
+          away = await fromEnd(page);
+          return away > 300 && away === previous;
+        })
+        .toBe(true);
+      await page.evaluate(
+        () =>
+          new Promise((resolve) => {
+            const row = document.querySelector(
+              '[aria-label="Channel message history"] [data-message-id]',
+            );
+            row.append(
+              Object.assign(document.createElement("div"), {
+                style: "height: 150px",
+              }),
+            );
+            window.nativeFrame(() => window.nativeFrame(resolve));
+          }),
+      );
+      expect(Math.abs((await fromEnd(page)) - away)).toBeLessThan(1);
+    },
+  );
+
+  appTest(
+    "keeps a reader at the end when the slow head read brings a message with the line",
+    async ({ page, app }) => {
+      await revisitWithSlowHead(page, app, { tail: true });
+      await stopPaintLog(page);
+      await expect(
+        page.getByText("Undelivered tail", { exact: true }),
+      ).toBeVisible();
+      await expect.poll(() => fromEnd(page)).toBeLessThan(1);
+    },
+  );
+
+  // An evicted channel is not this case: live messages keep its saved head
+  // current, so it opens verified with no read to wait for.
+  appTest(
+    "marks new messages when the head read of a channel first opened this session is slow",
+    async ({ page, app }) => {
+      await page.clock.install();
+      await open(page, app);
+      await go(page, "Beta");
+      await read(page, app, "Beta");
+      await returnToAlpha(page, app);
+      // A full reload is a new app session: no window is loaded yet.
+      await open(page, app);
+      const arrivals = await arriveUnloaded(page, app);
+
+      const head = await holdHead(page, "beta");
+      try {
+        await go(page, "Beta");
+        await head.reading;
+        // Saved rows, shown while the catch-up read that verifies them waits.
+        await expectHeld(page, arrivals, {
+          status: "ready",
+          freshness: "cached",
+          refreshing: false,
+          rows: 18,
+        });
+      } finally {
+        head.release();
+      }
+      await expectBoundaryAt(page, arrivals);
+      await expectRead(page, app);
     },
   );
 });

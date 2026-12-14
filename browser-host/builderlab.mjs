@@ -77,10 +77,6 @@ const ROUTES = {
   create: ["/v1/buzz/communities", ["name"]],
   archive: ["/v1/buzz/communities/archive", ["community_id"]],
   unarchive: ["/v1/buzz/communities/unarchive", ["community_id"]],
-  delete: [
-    "/v1/buzz/communities/delete",
-    ["community_id", "host", "request_id", "acknowledgement_version"],
-  ],
   // Builderlab's transfer endpoint takes camelCase keys.
   transfer: [
     "/v1/buzz/communities/transfer",
@@ -232,8 +228,8 @@ const capabilityFlags = (capabilities) => ({
   can_use_remote_agents: capabilities?.can_use_remote_agents === true,
   can_use_builderlab_decisions:
     capabilities?.can_use_builderlab_decisions === true,
-  can_delete_buzz_communities:
-    capabilities?.can_delete_buzz_communities === true,
+  can_use_hosted_transcription:
+    capabilities?.can_use_hosted_transcription === true,
 });
 
 export function createBuilderlab({
@@ -542,10 +538,11 @@ export function createBuilderlab({
             [
               "/v3/builderlab/decisions",
               "/v1/auth/hosted-site/native-session",
+              "/v3/builderlab/transcription/calls",
             ].includes(path)
           : apps
             ? /^\/v1\/agent\//.test(path)
-            : /^\/(?:v3\/beekeeper\/|v1\/buzz\/known-communities\/(?:list|add|remove)$)/.test(
+            : /^\/(?:v3\/beekeeper\/|v1\/buzz\/known-communities\/(?:list|add|remove)$|list-oauth-extensions$|delete-oauth-extension$)/.test(
                 path,
               ))
       )
@@ -557,6 +554,12 @@ export function createBuilderlab({
         )
       )
         throw new Error("Unsupported Builderlab method");
+      // These RPC routes take only a JSON POST, as the native grant allows.
+      if (
+        ["/list-oauth-extensions", "/delete-oauth-extension"].includes(path) &&
+        (method !== "POST" || url.search)
+      )
+        throw new Error("Unsupported Builderlab request");
       const headers = {
         Accept: "application/json",
         ...(apps
@@ -566,7 +569,11 @@ export function createBuilderlab({
             }
           : { "X-BB-Session-Credential": secret, Origin: new URL(api).origin }),
       };
-      if (path === "/v3/builderlab/decisions") {
+      // Decisions and speech bill the community they name.
+      if (
+        path === "/v3/builderlab/decisions" ||
+        path === "/v3/builderlab/transcription/calls"
+      ) {
         if (
           typeof input.community !== "string" ||
           !/^[a-z0-9.-]+(?::[0-9]+)?$/i.test(input.community) ||
@@ -674,11 +681,6 @@ export function createBuilderlab({
       const body = {};
       for (const field of fields) {
         const value = input?.[field];
-        if (field === "acknowledgement_version") {
-          if (!Number.isInteger(value)) throw new Error(`Missing ${field}`);
-          body[field] = value;
-          continue;
-        }
         if (typeof value !== "string" || !value || value.length > 253)
           throw new Error(`Missing ${field}`);
         body[field] = value;

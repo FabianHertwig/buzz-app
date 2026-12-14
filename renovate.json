@@ -1,24 +1,64 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "helpers:pinGitHubActionDigests"],
+  "minimumReleaseAge": "3 days",
+  "minimumReleaseAgeBehaviour": "timestamp-optional",
+  "rebaseWhen": "conflicted",
+  "postUpdateOptions": ["pnpmDedupe"],
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/bower_components/**",
+    "**/vendor/**",
+    "**/examples/**",
+    "**/__tests__/**",
+    "**/test/**",
+    "tests/**",
+    "**/__fixtures__/**"
+  ],
   "packageRules": [
     {
-      "description": "Tauri 2 requires the GTK 0.18 native-link and type family.",
+      "description": "Huddle audio passes WebSocket streams to buzz-audio-client, so tokio-tungstenite must match the version it uses.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["gtk"],
-      "allowedVersions": "<0.19"
+      "matchPackageNames": ["tokio-tungstenite"],
+      "allowedVersions": "<0.30"
     },
     {
-      "description": "sha2 0.11 removes the LowerHex implementation used for artifact revisions.",
+      "description": "The Windows browser host passes webview2-com's COM interfaces to windows-core, so it must stay on the 0.62 that webview2-com 0.39 uses.",
       "matchManagers": ["cargo"],
-      "matchPackageNames": ["sha2"],
-      "allowedVersions": "<0.11"
+      "matchPackageNames": ["windows-core"],
+      "allowedVersions": "<0.63"
     },
     {
-      "description": "Upgrade virtua only with a reviewed port of its WebKit scroll patch.",
+      "description": "Pairing passes nostr's keys to secp256k1 directly, so it stays on the 0.30 that nostr 0.45 links.",
+      "matchManagers": ["cargo"],
+      "matchFileNames": ["crates/pairing/Cargo.toml"],
+      "matchPackageNames": ["secp256k1"],
+      "allowedVersions": "<0.31"
+    },
+    {
+      "description": "mesh-llm's log store requires rusqlite 0.40, and only one libsqlite3-sys may link sqlite3.",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": ["rusqlite"],
+      "allowedVersions": "<0.41"
+    },
+    {
+      "description": "Upgrade cordis only with a port of its patch, which pnpm-workspace.yaml applies to 4.0.2 by exact version.",
       "matchManagers": ["npm"],
-      "matchPackageNames": ["virtua"],
-      "allowedVersions": "0.53.5"
+      "matchPackageNames": ["@deepseek-ai/cordis"],
+      "allowedVersions": "4.0.2"
+    },
+    {
+      "description": "Biome minor releases change formatting and lint results across the tree, so each gets its own PR.",
+      "matchManagers": ["npm"],
+      "matchPackageNames": ["@biomejs/biome"],
+      "groupName": "biome",
+      "groupSlug": "biome"
+    },
+    {
+      "description": "CI checks that the Playwright browser image matches @playwright/test, so the image moves in the Playwright monorepo PR.",
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["mcr.microsoft.com/playwright"],
+      "groupName": "playwright monorepo"
     },
     {
       "description": "Update packageManager together with the Hermit pnpm pin in bin/.",

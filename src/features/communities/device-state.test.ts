@@ -27,11 +27,22 @@ vi.mock("../relay/persistence", () => ({
     };
   },
 }));
+vi.mock("../relay/native", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../relay/native")>()),
+  clearNativeMedia: (origin: string) => record("saved images", origin),
+}));
 vi.mock("../relay/read-state-storage", () => ({
   purgeReadStateStorage: (scope: string) => record("read state", scope),
 }));
 vi.mock("../relay/outbox-storage", () => ({
   purgeOutboxStorage: (scope: string) => record("outbox", scope),
+}));
+
+vi.mock("../agents/session-usage", () => ({
+  purgeUsageCache: (scope: string) =>
+    typeof indexedDB === "undefined"
+      ? Promise.resolve()
+      : record("usage", scope),
 }));
 
 vi.mock("../messages/solo-model-picks-storage", () => ({
@@ -55,6 +66,8 @@ const kept = "https://kept.example";
 const receipt = (scope: string) => `buzz-channel-setup.v2:${scope}:general`;
 const reactions = (scope: string) => `buzz.quick-reactions.v1:${scope}`;
 const follows = (scope: string) => `buzz.thread-follows.v1:${scope}`;
+const timeZoneAnswer = (scope: string) =>
+  `buzz-time-zone-change-answered.v1:${scope}`;
 
 afterEach(() => {
   cleanup();
@@ -86,7 +99,13 @@ it("forgets every store partitioned to the left community and viewer, and nothin
   localStorage.setItem(receipt(`${kept}:${viewer}`), "1");
   localStorage.setItem(follows(scope), "[]");
   localStorage.setItem(follows(`${kept}:${viewer}`), "[]");
+  localStorage.setItem(timeZoneAnswer(scope), "Europe/Paris");
+  localStorage.setItem(timeZoneAnswer(`${kept}:${viewer}`), "Europe/Paris");
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([]);
+  expect(localStorage.getItem(timeZoneAnswer(scope))).toBeNull();
+  expect(localStorage.getItem(timeZoneAnswer(`${kept}:${viewer}`))).toBe(
+    "Europe/Paris",
+  );
   expect(
     localStorage.getItem(localCommunityNameKey(origin, viewer)),
   ).toBeNull();
@@ -146,6 +165,8 @@ it("purges the relay's heads, read state and outbox for the exact partition, in 
     ["heads", viewer, origin],
     ["heads.clear"],
     ["heads.close"],
+    ["saved images", origin],
+    ["usage", `${origin}:${viewer}`],
     ["read state", `${origin}:${viewer}`],
     ["outbox", `${origin}:${viewer}`],
     ["artifacts", viewer, origin],
@@ -156,6 +177,7 @@ it("purges the relay's heads, read state and outbox for the exact partition, in 
 it("skips the head cache without IndexedDB and still purges the other relay stores", async () => {
   expect(await purgeCommunityDeviceState(origin, viewer)).toEqual([]);
   expect(relay.calls).toEqual([
+    ["saved images", origin],
     ["read state", `${origin}:${viewer}`],
     ["outbox", `${origin}:${viewer}`],
   ]);
@@ -183,6 +205,8 @@ it("reports each failed relay store by name, closes heads and still clears the o
     "heads",
     "heads.clear",
     "heads.close",
+    "saved images",
+    "usage",
     "read state",
     "outbox",
     "artifacts",

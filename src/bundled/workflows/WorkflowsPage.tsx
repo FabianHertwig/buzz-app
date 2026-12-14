@@ -5,10 +5,14 @@ import {
   useState,
   type ReactNode,
 } from "react";
+import { useWorkflowAgentMentions } from "./useWorkflowAgentMentions";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import type { WorkflowDefinition } from "../../features/workflows/types";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import {
   ArrowsClockwiseIcon,
   LightningIcon,
@@ -56,7 +60,7 @@ export function WorkflowsPage({ relay }: { relay: RelayData }) {
         {connection.status === "error" && (
           <>
             <p role="alert">{connection.error}</p>
-            <Button onClick={() => relay.retry()}>Retry connection</Button>
+            <Button onClick={() => relay.tryAgain()}>Retry connection</Button>
           </>
         )}
       </div>
@@ -66,7 +70,7 @@ export function WorkflowsPage({ relay }: { relay: RelayData }) {
 
 function WorkflowsPanel({ children }: { children: ReactNode }) {
   return (
-    <Panel aria-label="Workflows">
+    <Panel flat aria-label="Workflows">
       <div className="workflows-page text-body">{children}</div>
     </Panel>
   );
@@ -79,7 +83,7 @@ export function WorkflowCommunity({
   viewer: string;
 }) {
   const capability = session.workflows;
-  const channels = useChannelList(session.channels);
+  const channels = useChannelRoster(session.channels);
   const eligible = channels.channels.filter(
     (item) => !item.huddle && !item.metadataPending,
   );
@@ -131,6 +135,7 @@ export function WorkflowCommunity({
   }, [open, detailTarget]);
   const channel = eligible.find((item) => item.id === selected);
   const mentionMembers = useWorkflowMentionMembers(session, channel);
+  const agentMentions = useWorkflowAgentMentions(session.scope);
   useEffect(() => {
     if (
       !selected ||
@@ -291,7 +296,7 @@ export function WorkflowCommunity({
         {detail && (
           <aside className="workflows-side">
             {split.handle}
-            <Panel aria-label="Workflow details">
+            <Panel flat aria-label="Workflow details">
               <PanelWorkspace
                 focusOnMount={false}
                 adoptSelection={detail.key}
@@ -340,6 +345,7 @@ export function WorkflowCommunity({
             onSaveReadback={setSaveReadback}
             onDelete={deleteWorkflow}
             viewer={viewer}
+            agentMentions={agentMentions}
             onClose={() => openChannel("")}
           />
         </WorkflowMentionMembers.Provider>
@@ -359,6 +365,8 @@ export function WorkflowCommunity({
           scope={
             <WorkflowChannelPicker
               channels={creatable}
+              profiles={session.profiles}
+              names={session.names}
               onSelect={(id) => {
                 setCreateOpen(false);
                 openChannel(id, "new");

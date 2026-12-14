@@ -51,6 +51,27 @@
   border-radius: var(--radius-row);
   background: var(--affordance-panel-hover);
 }
+/* A composed workspace header's primary target spans its blank space. A header
+   too narrow for both of its controls keeps only Actions, whose menu also
+   offers the create action. */
+.workspaceHeader {
+  position: relative;
+  container: solo-workspace-header / inline-size;
+}
+@media (hover: none) {
+  .workspaceHeader [data-solo-workspace-create-action] {
+    display: none;
+  }
+}
+@container solo-workspace-header (max-width: 12rem) {
+  .workspaceHeader [data-solo-workspace-create-action]:not(:focus) {
+    display: none;
+  }
+
+  .workspaceHeader [data-solo-workspace-accessory] > * {
+    min-inline-size: 0;
+  }
+}
 .organizedRow {
   display: flex;
   align-items: center;
@@ -64,8 +85,8 @@
   flex: 1;
   min-width: 0;
 }
-/* Show more and Show less are text actions sharing one row: Show more aligns
-   with the chat icons and titles; Show less ends on the row inset. */
+/* Show more and Show fewer are text actions sharing one row: Show more aligns
+   with the chat icons and titles; Show fewer ends on the row inset. */
 .showMore {
   display: flex;
   align-items: center;
@@ -95,13 +116,14 @@
 .sidebarContents {
   --project-icon-size: 0.9375rem;
   /* Rows and project headers share one height and one trailing slot. */
-  /* The compact sidebar row height (Channels' .sidebar rows), as in Berd. */
+  /* The compact sidebar row height (SidebarFrame’s .sidebar rows), as in Berd. */
   --session-action-size: calc(var(--space-6) + var(--space-1));
   /* Match the channel sidebar's leading and trailing content inset. */
   --session-row-inset: var(--space-2);
-  /* A 1rem glyph centered in the trailing slot lands on the row inset. */
+  /* A 1rem glyph centered in the trailing slot lands on the sidebar's trailing
+     inset (SidebarFrame), or the row inset outside the sidebar. */
   --session-trailing-offset: calc(
-    var(--session-row-inset) -
+    var(--sidebar-row-inset, var(--session-row-inset)) -
     (var(--session-action-size) - 1rem) /
     2
   );
@@ -113,7 +135,7 @@
 }
 [data-solo-row-action] {
   opacity: 0;
-  pointer-events: auto;
+  pointer-events: none;
 }
 .organizedRow [data-solo-row-action] {
   width: var(--session-action-size);
@@ -126,11 +148,11 @@
     :has(:focus-visible),
     :has([aria-expanded="true"][aria-haspopup="menu"])
   )
-  [data-solo-row-action] {
+  > [data-solo-row-action] {
   opacity: 1;
   pointer-events: auto;
 }
-@media (hover: none) {
+@media not all and (hover: hover) and (pointer: fine) {
   [data-solo-row-action] {
     opacity: 1;
     pointer-events: auto;
@@ -158,11 +180,20 @@
   [data-context-menu-present],
   :has(:focus-visible),
   :has([aria-expanded="true"][aria-haspopup="menu"])
-):not(:has([aria-current="page"]))::before {
+):not(:has([aria-current="page"], [data-spring-loaded="on"]))::before {
   background: var(--affordance-panel-hover);
 }
-.organizedRow:has([aria-current="page"])::before {
+/* A spring-loaded file drag selects the row until it opens or blinks off. */
+.organizedRow:has([aria-current="page"], [data-spring-loaded="on"])::before {
   background: var(--surface-sidebar-selected);
+}
+/* A composed chat has no row fill, so its button keeps the drag's fill. */
+.organizedRow:not(.composedChat *) [data-spring-loaded] {
+  background-color: transparent;
+}
+/* Composed workspace chats share the task card's complete interaction surface. */
+.composedChat .organizedRow::before {
+  display: none;
 }
 /* Bold is Solo's only unread cue, as on Team rows. */
 .organizedRow [data-channel-unread-title="true"] {
@@ -212,32 +243,6 @@
 .organizedRow {
   position: relative;
 }
-.organizedRow [data-channel-activity] {
-  position: absolute;
-  inset-inline-end: calc(
-    (var(--session-action-size) - 0.375rem) /
-    2 +
-    var(--session-trailing-end)
-  );
-  top: 50%;
-  transform: translateY(-50%);
-  margin: 0;
-  pointer-events: none;
-}
-.organizedRow:is(
-    :hover,
-    [data-context-menu-present],
-    :has(:focus-visible),
-    :has([aria-expanded="true"][aria-haspopup="menu"])
-  )
-  [data-channel-activity] {
-  opacity: 0;
-}
-@media (hover: none) {
-  .organizedRow [data-channel-activity] {
-    opacity: 0;
-  }
-}
 
 /* Working flows in the row, so the title reserves exactly the pill. */
 .organizedRow [class~="navigation-item-trailing"] {
@@ -263,12 +268,17 @@
   color: var(--text-row-selected-subtle);
 }
 
-/* Pointer rows show one trailing occupant at rest: working, then thread
-   activity, then Shared. On hover, focus or open, Shared stays in place as the
-   access control and the menu takes the slot before it. Nothing reserves
-   title width unless it is visible. Touch keeps status and the menu side by
-   side in the flow above. */
-@media (hover: hover) {
+/* The menu reuses Shared’s slot. A working pill stays visible beside it.
+   Touch keeps status and the menu in the flow above. */
+@media (hover: hover) and (pointer: fine) {
+  .organizedRow:not(
+      [data-context-menu-present],
+      :has(:focus-visible),
+      :has([aria-expanded="true"][aria-haspopup="menu"])
+    )
+    > [data-solo-row-action] {
+    transition: opacity var(--sidebar-action-hover-timing, 0s);
+  }
   .organizedRow :is([data-solo-row-action], [data-solo-shared]) {
     position: absolute;
     top: 50%;
@@ -276,41 +286,36 @@
     inset-inline-end: var(--session-trailing-end);
     margin: 0;
   }
-  /* Separate rules: the build wraps a list of :has() selectors in :is(), and
-     WebKit restyles the whole document for each change under a non-subject
-     :has() inside :is(). */
-  .organizedRow:has([data-channel-activity]) [data-solo-shared] {
-    opacity: 0;
-  }
-  .organizedRow:has([data-solo-working-indicator]:not(:empty))
-    :is([data-channel-activity], [data-solo-shared]) {
-    opacity: 0;
-  }
-  /* Hidden Shared takes no clicks or focus meant for what shows instead. */
-  .organizedRow:has(
-    [data-channel-activity],
-    [data-solo-working-indicator]:not(:empty)
-  ) [data-solo-shared] {
-    visibility: hidden;
-  }
-  /* Shared never moves under the pointer; the menu opens beside it. */
-  .organizedRow:is(
-    :hover,
-    [data-context-menu-present],
-    :has(:focus-visible),
-    :has([aria-expanded="true"][aria-haspopup="menu"])
-  ) [data-solo-shared] {
-    opacity: 1;
-    visibility: visible;
-  }
-  .organizedRow:has([data-solo-shared]) [data-solo-row-action] {
-    inset-inline-end: calc(
-      var(--session-trailing-end) +
-      var(--session-action-size)
-    );
+  .organizedRow [data-solo-shared] {
+    transition: visibility var(--sidebar-action-hover-duration, 0s) step-end;
   }
   .sidebarContents
-    .organizedRow:has([data-channel-activity], [data-solo-shared])
+    :where(.organizedRow:has(> [data-solo-row-action]))
+    > div
+    > [data-variant="row"] {
+    transition:
+      var(--navigation-item-transition),
+      padding-inline-end var(--sidebar-action-hover-duration, 0s) step-end;
+  }
+  /* Separate from the reveal rule below: working changes often, and WebKit
+     restyles the whole document for a :has() inside :is(). */
+  .organizedRow:has([data-solo-working-indicator]:not(:empty))
+  [data-solo-shared] {
+    visibility: hidden;
+    transition: none;
+  }
+  .organizedRow:is(
+      :hover,
+      [data-context-menu-present],
+      :has(:focus-visible),
+      :has([aria-expanded="true"][aria-haspopup="menu"])
+    )
+    [data-solo-shared] {
+    visibility: hidden;
+    transition: none;
+  }
+  .sidebarContents
+    .organizedRow:has([data-solo-shared])
     > div
     > [data-variant="row"] {
     padding-inline-end: calc(
@@ -320,16 +325,16 @@
   }
   /* The row button already sits inside the gutter fill, so its padding
      measures from the painted edge without adding the fill again. The pill
-     ends on the row inset, the overflow glyph's trailing edge.
-     Hover ties this rule's specificity, so it must stay after it. */
+     ends on the row inset at rest, and clears the full menu slot on reveal. */
   .sidebarContents
     .organizedRow
     > div
     > [data-variant="row"]:has([data-solo-working-indicator]:not(:empty)) {
-    padding-inline-end: var(--session-row-inset);
+    --working-row-inset: var(--sidebar-row-inset, var(--session-row-inset));
+    padding-inline-end: var(--working-row-inset);
   }
   .sidebarContents
-    .organizedRow:is(
+    .organizedRow:has(> [data-solo-row-action]):is(
       :hover,
       [data-context-menu-present],
       :has(:focus-visible),
@@ -339,31 +344,8 @@
     > [data-variant="row"] {
     padding-inline-end: calc(
       var(--session-action-size) +
-      var(--session-trailing-offset)
+      var(--working-row-inset, var(--session-trailing-offset))
     );
-  }
-  .sidebarContents
-    .organizedRow:has([data-solo-shared]):is(
-      :hover,
-      [data-context-menu-present],
-      :has(:focus-visible),
-      :has([aria-expanded="true"][aria-haspopup="menu"])
-    )
-    > div
-    > [data-variant="row"] {
-    padding-inline-end: calc(
-      var(--session-action-size) *
-      2 +
-      var(--session-trailing-offset)
-    );
-  }
-  .organizedRow:is(
-      :hover,
-      [data-context-menu-present],
-      :has(:focus-visible),
-      :has([aria-expanded="true"][aria-haspopup="menu"])
-    )
-    [data-solo-working-indicator] {
-    display: none;
+    transition: var(--navigation-item-transition);
   }
 }

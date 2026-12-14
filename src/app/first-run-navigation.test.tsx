@@ -148,7 +148,8 @@ function relayAnswer(args: unknown) {
 
 const notice = () => screen.queryByText("This destination couldn’t open");
 /** The first-run landing, which a build without Builderlab still shows. */
-const landing = () => screen.queryByRole("button", { name: "Other options" });
+const landing = () =>
+  screen.queryByRole("button", { name: "I’ve used Buzz before" });
 async function firstRun() {
   const current = createServices();
   services = current;

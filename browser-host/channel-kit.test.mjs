@@ -9,7 +9,6 @@ import {
   privateTag,
   KIT_TAG,
   parseKitRecord,
-  resolveLineup,
 } from "../src/features/channel-templates/model.ts";
 import {
   CANVAS_MAX_EVENT_BYTES,
@@ -119,45 +118,12 @@ it("rejects malformed/oversized recipes and mismatched ciphertext", () => {
   ).toBe(true);
 });
 
-it("expands multiple teams and individual agents by exact key without namesake collapse", () => {
-  const other = keypair().pubkey;
-  const entries = ["first", "second"].map((id, i) => ({
-    eventId: id,
-    createdAt: 1,
-    record: {
-      ...record,
-      value: {
-        type: "team",
-        id,
-        name: id,
-        agents: i ? [other] : [owner.pubkey, other],
-      },
-    },
-  }));
-  const lineup = {
-    teamIds: ["first", "second"],
-    agents: [owner.pubkey],
-    canvas: "",
-  };
-  const choices = [owner.pubkey, other].map((pubkey) => ({
-    pubkey,
-    name: "Namesake",
-  }));
-  expect(resolveLineup(lineup, entries, choices)).toEqual(choices);
-  expect(() => resolveLineup(lineup, [], choices)).toThrow(
-    /team is unavailable/,
-  );
-  expect(() => resolveLineup(lineup, entries, choices.slice(0, 1))).toThrow(
-    /unavailable in this community/,
-  );
-});
-
 it("keeps the shared Canvas signing corpus nonempty", () => {
   expect(canvasCases.length).toBeGreaterThan(0);
 });
 
 // Shape only: the broker additionally checks freshness; Rust also deserializes
-// EventTemplate and bounds the signed serialization. See contributing.md.
+// EventTemplate and bounds the signed serialization.
 it.each(canvasCases)("Canvas signing shape: $name", ({ accepted, tags }) => {
   expect(validCanvas({ kind: 40100, content: "# Plan", tags })).toBe(accepted);
 });

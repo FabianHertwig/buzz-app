@@ -27,6 +27,15 @@ pre-commit:
       glob: "*.rs"
       stage_fixed: true
       run: bin/rustfmt --edition 2021 -- {staged_files}
+# Appends the DCO Signed-off-by trailer the DCO Check requires.
+# `--if-exists doNothing` makes it idempotent and preserves an existing
+# sign-off. Git runs this hook only for `git commit` and `git merge`; use
+# `git rebase --signoff` and `git cherry-pick -s` for the others.
+commit-msg:
+  jobs:
+    - name: signoff
+      script: signoff.sh
+      runner: sh
 pre-push:
   # Lefthook shares one cached stdin reader between jobs; serialize so every
   # lane receives the complete ref list.

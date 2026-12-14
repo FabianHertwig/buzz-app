@@ -1,4 +1,5 @@
-import { expect, it, vi } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
+import { publishStable } from "../../shared/freeze-array";
 import type { LocalAgent, LocalAgentsSnapshot } from "../agents/local";
 import { bindNames, type NameSource } from "./service";
 import { npubEncode } from "nostr-tools/nip19";
@@ -11,6 +12,8 @@ import { createNameProvider } from "./directory";
 import { foldProfiles } from "../relay/profiles";
 import { createProfileDirectory } from "../relay/profile-directory";
 import { keypair, profile } from "../relay/testing";
+
+afterEach(() => vi.unstubAllEnvs());
 
 it("scopes local agent names to the session community and follows edits and disposal", () => {
   const key = "a".repeat(64);
@@ -425,6 +428,45 @@ it("reuses one policy run per candidate scope across mixed case, outside keys, a
   expect(resolve).toHaveBeenCalledTimes(34);
 });
 
+it("labels an outside key against the scope's named members only", () => {
+  const [a, outside] = ["a", "c"].map((key) => key.repeat(64));
+  if (!a || !outside) throw new Error("Missing fixture keys");
+  const unnamed = Array.from({ length: 1000 }, (_, i) =>
+    i.toString(16).padStart(64, "0"),
+  );
+  const profiles = new Map([
+    [a, { name: "Alex" }],
+    [outside, { name: "Alex" }],
+  ]);
+  const source: NameSource = {
+    profiles: {
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    agentLibrary: {
+      snapshot: () => ({ status: "ready", definitions: [], identities: [] }),
+      subscribe: () => () => {},
+      refresh: async () => {},
+      retain: () => () => {},
+    },
+  };
+  const resolve = vi.fn(defaultNamingPolicy.resolve);
+  const names = bindNames(source, {
+    snapshot: () => [createNameProvider({ id: "spy", resolve })],
+    subscribe: () => () => {},
+  });
+  const scoped = names.scope([a, ...unnamed]);
+  // Still compared with its named namesake in the scope.
+  expect(scoped(outside)?.name).toBe(`Alex · ${npubEncode(outside).slice(-4)}`);
+  expect(resolve.mock.calls.at(-1)?.[2]).toEqual([a, outside]);
+  // A member named only by a display fact is a namesake too.
+  const [shown] = unnamed;
+  if (!shown) throw new Error("Missing fixture key");
+  const facts = names.scope(unnamed, [{ pubkey: shown, name: "Alex" }]);
+  expect(facts(outside)?.name).toBe(`Alex · ${npubEncode(outside).slice(-4)}`);
+});
+
 it("keeps every DM scope of a sidebar pass for the next pass", () => {
   const profiles = new Map();
   const library = {
@@ -708,4 +750,44 @@ it("labels a scope from its own keys and their owners, not the whole profile cac
   expect(provider.scope(source)(crowd[0]?.[0] as string)?.name).not.toBe(
     "Honey",
   );
+});
+
+it("keeps a published member list's scope but rereads an unpublished one in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const [alice, bob, impostor] = ["a", "b", "c"].map((c) => c.repeat(64)) as [
+    string,
+    string,
+    string,
+  ];
+  const names = new Map([
+    [alice, { name: "Alice" }],
+    [bob, { name: "Bob" }],
+    [impostor, { name: "Alice" }],
+  ]);
+  const source: NameSource = {
+    profiles: {
+      snapshot: () => names,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    agentLibrary: {
+      snapshot: () => ({ status: "ready", definitions: [], identities: [] }),
+      subscribe: () => () => {},
+      refresh: async () => {},
+      retain: () => () => {},
+    },
+  };
+  const provider = createAgentDirectory();
+  const qualified = provider.scope(source, [alice, bob, impostor])(alice);
+  expect(qualified?.name).not.toBe("Alice");
+  for (const [members, stale] of [
+    [publishStable([alice, bob]), true],
+    [[alice, bob], false],
+  ] as const) {
+    expect(provider.scope(source, members)(alice)?.name).toBe("Alice");
+    (members as string[]).push(impostor);
+    expect(provider.scope(source, members)(alice)?.name).toBe(
+      stale ? "Alice" : qualified?.name,
+    );
+  }
 });

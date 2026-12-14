@@ -1,7 +1,45 @@
 @import "./composer.css" layer(components);
 @import "./tab-drag.css";
 
+@property --navigation-heading-actions-width {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+
 @layer components {
+  /* DropLine: one landing line for every list, card and tab drag. */
+  .buzz-drop-line {
+    position: absolute;
+    z-index: 1;
+    border-radius: var(--radius-pill);
+    background: var(--border-drop-line);
+    pointer-events: none;
+  }
+  .buzz-drop-line[data-orientation="horizontal"] {
+    inset-inline: var(--space-2);
+    height: var(--size-drop-line);
+  }
+  .buzz-drop-line[data-orientation="horizontal"][data-edge="before"] {
+    top: 0;
+    transform: translateY(-50%);
+  }
+  .buzz-drop-line[data-orientation="horizontal"][data-edge="after"] {
+    bottom: 0;
+    transform: translateY(50%);
+  }
+  .buzz-drop-line[data-orientation="vertical"] {
+    inset-block: var(--space-2);
+    width: var(--size-drop-line);
+  }
+  .buzz-drop-line[data-orientation="vertical"][data-edge="before"] {
+    inset-inline-start: 0;
+    transform: translateX(-50%);
+  }
+  .buzz-drop-line[data-orientation="vertical"][data-edge="after"] {
+    inset-inline-end: 0;
+    transform: translateX(50%);
+  }
   .buzz-loading-region {
     position: relative;
     min-width: 0;
@@ -94,6 +132,10 @@
   .buzz-button[data-size="xs"]:has(> .buzz-button-label > svg:first-child) {
     padding-inline-start: var(--space-1);
   }
+  /* A small leading dot needs less inset than a text-only capsule. */
+  .buzz-button[data-size="xs"][data-leading-dot] {
+    padding-inline-start: calc(var(--space-3) - var(--space-half));
+  }
   /* Text links align with adjacent body copy, with the shared focus treatment. */
   .buzz-button[data-size="text"] {
     @apply text-label-sm;
@@ -136,11 +178,14 @@
     height: var(--space-4);
   }
   /* Small identity buttons: leading avatars sit as close to the leading
-     edge as to the top and bottom, and a trailing icon tucks in to match. */
+     edge as to the top and bottom, and a trailing icon tucks in to match.
+     The inset keeps a small avatar within the small control height, so the
+     button lines up with icon buttons and avatar buttons in the same row. */
   .buzz-button[data-size="sm"]:has(
     > .buzz-button-label > [data-avatar-stack]:first-child
   ) {
-    padding-inline: var(--space-1h) var(--space-3);
+    padding-block: var(--space-1);
+    padding-inline: var(--space-1) var(--space-3);
   }
   .buzz-button[data-size="lg"] {
     min-height: var(--size-control-lg);
@@ -286,6 +331,9 @@
   .buzz-button[data-variant="outline"] {
     box-shadow: inset 0 0 0 1px var(--interaction-border);
   }
+  .buzz-button[data-outline-subtle] {
+    --interaction-border: var(--border-standard);
+  }
 
   /* Only the dashes travel around the overdue outline; its geometry stays still. */
   .buzz-button[data-variant="attention"] {
@@ -375,7 +423,8 @@
         [data-icon-variant="chrome"],
         [data-icon-variant="avatar"],
         [data-icon-variant="media"],
-        [data-icon-variant="bare"]
+        [data-icon-variant="bare"],
+        [data-icon-variant="glyph"]
       ) {
       background: var(--interaction-hover);
     }
@@ -408,7 +457,8 @@
     [data-icon-variant="chrome"],
     [data-icon-variant="avatar"],
     [data-icon-variant="media"],
-    [data-icon-variant="bare"]
+    [data-icon-variant="bare"],
+    [data-icon-variant="glyph"]
   ) {
     background: var(--interaction-pressed);
   }
@@ -531,6 +581,85 @@
   .buzz-split-button[data-variant="outline"] > .buzz-button:last-of-type {
     margin-inline-start: -1px;
   }
+  /* Ghost splits sit among icon buttons: same corners, one shared hover
+     fill so the two halves read as one control, and a narrow caret half. */
+  .buzz-split-button[data-variant="ghost"] {
+    gap: 0;
+  }
+  .buzz-split-button[data-variant="ghost"] > :where(.buzz-button) {
+    border-radius: var(--radius-icon-button);
+  }
+  /* Low specificity so the hovered or pressed half stays a step stronger. */
+  :where(
+    .buzz-split-button[data-variant="ghost"]:is(
+      :hover,
+      :has([aria-expanded="true"])
+    )
+  ) > .buzz-button:not([data-disabled]) {
+    background: var(--interaction-fill);
+  }
+  .buzz-split-button[data-variant="ghost"]
+    > .buzz-button[aria-haspopup="menu"] {
+    width: auto;
+    padding-inline: var(--space-half);
+  }
+  /* A joined split is one filled surface: no hairline, one shared hover
+     fill, and a trailing icon action (such as a dismiss) set inside the
+     capsule's end. */
+  .buzz-split-button[data-joined] {
+    gap: 0;
+  }
+  .buzz-split-button[data-joined] > .buzz-button:first-of-type {
+    padding-inline-end: var(--space-2);
+  }
+  .buzz-split-button[data-joined]
+    > .buzz-button[data-icon-variant]:last-of-type {
+    width: auto;
+    padding-inline: var(--space-1) var(--space-3);
+  }
+  /* With a pointer, a "reveal" join reserves no room for its trailing
+     action: the main half keeps its full padding, and the action shows over
+     the capsule's end only on hover or focus. The label beneath it gives up
+     the room (see ActionLabel in PluginUpdates). Touch keeps the action in
+     place and always visible. */
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-split-button[data-joined="reveal"] {
+      position: relative;
+    }
+    .buzz-split-button[data-joined="reveal"] > .buzz-button:first-of-type {
+      padding-inline-end: var(--space-4);
+      border-radius: var(--radius-capsule);
+    }
+    .buzz-split-button[data-joined="reveal"]
+      > .buzz-button[data-icon-variant]:last-of-type {
+      position: absolute;
+      inset-block: 0;
+      inset-inline-end: 0;
+      height: auto;
+      opacity: 0;
+    }
+    .buzz-split-button[data-joined="reveal"]:is(:hover, :focus-within)
+      > .buzz-button[data-icon-variant]:last-of-type {
+      opacity: 1;
+    }
+  }
+  /* Low specificity so a pressed half stays a step stronger. */
+  @media (hover: hover) and (pointer: fine) {
+    :where(
+        .buzz-split-button[data-joined][data-variant="prominent"]:hover:not(
+          :has([data-disabled])
+        )
+      )
+      > .buzz-button[data-variant="prominent"] {
+      background: var(--affordance-prominent-hover);
+    }
+  }
+  /* While a half's menu is open, the whole capsule takes the pressed fill. */
+  .buzz-split-button[data-joined][data-variant="prominent"]:has(
+    [aria-expanded="true"]
+  ) > .buzz-button[data-variant="prominent"]:not([data-disabled]) {
+    background: var(--affordance-prominent-pressed);
+  }
   /* The focused half's ring stays above its neighbour. */
   .buzz-split-button > .buzz-button:focus-visible,
   :where(.buzz-dialog) .buzz-split-button > .buzz-button:focus {
@@ -546,9 +675,33 @@
   .buzz-button[data-icon-shape="round"] {
     border-radius: var(--radius-pill);
   }
+  .buzz-icon-button-emoji {
+    display: block;
+    font-family: var(--font-emoji);
+    font-size: var(--size-emoji-inline);
+    line-height: 1;
+  }
 
   .buzz-button[data-color-swatch] .buzz-button-label {
     color: var(--text-on-accent);
+  }
+  /* A transparent swatch shows a checkerboard in every state, with ink that
+     reads on it. */
+  .buzz-button[data-color-swatch="transparent"],
+  .buzz-button[data-color-swatch="transparent"]:is(
+    :hover,
+    :active,
+    [aria-expanded="true"]
+  ):not([data-disabled]) {
+    background:
+      repeating-conic-gradient(
+        var(--border-primary) 0 25%,
+        var(--surface-panel) 0 50%
+      )
+      50% / 0.75rem 0.75rem;
+  }
+  .buzz-button[data-color-swatch="transparent"] .buzz-button-label {
+    color: var(--text-primary);
   }
 
   .buzz-button[data-color-swatch] .buzz-button-label > svg {
@@ -643,6 +796,26 @@
     > svg {
     width: var(--space-5);
     height: var(--space-5);
+  }
+
+  /* Glyph controls never fill: the icon carries the state, quiet at rest and
+     full strength on hover, press or keyboard focus. For actions inside a row
+     that has its own hover, so the two hovers don't stack. */
+  .buzz-button[data-icon-variant="glyph"] {
+    background: transparent;
+    color: var(--text-quiet-control);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-button[data-icon-variant="glyph"]:hover:not([data-disabled]) {
+      color: var(--text-standard);
+    }
+  }
+  .buzz-button[data-icon-variant="glyph"]:is(
+    :active,
+    :focus-visible,
+    [aria-expanded="true"]
+  ):not([data-disabled]) {
+    color: var(--text-standard);
   }
 
   /* Buzz's existing composer and workspace treatments remain explicit. */
@@ -769,6 +942,35 @@
     color: inherit;
   }
 
+  /* A card in content that opens one destination: the panel surface with a
+     hairline edge and no lift, so it reads as its own object without
+     competing with the messages around it. */
+  .buzz-content-card {
+    --content-card-inner-radius: calc(var(--radius-container) - var(--space-2));
+    display: block;
+    box-sizing: border-box;
+    width: 24rem;
+    max-width: 100%;
+    padding: var(--space-2);
+    border: 1px solid var(--border-standard);
+    border-radius: var(--radius-container);
+    background: var(--surface-panel);
+    color: var(--text-standard);
+    text-decoration: none;
+    cursor: pointer;
+  }
+
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-content-card:hover {
+      background: var(--affordance-subtle-hover);
+    }
+  }
+
+  html[data-keyboard-navigation] .buzz-content-card:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: 2px;
+  }
+
   .buzz-preview-card {
     display: grid;
     width: max-content;
@@ -777,6 +979,7 @@
     overflow-y: auto;
     gap: var(--space-1);
     @apply floating-surface;
+    box-shadow: var(--shadow-popover);
     padding: var(--space-4);
     pointer-events: none;
     transform-origin: var(--transform-origin);
@@ -788,6 +991,23 @@
   .buzz-preview-card[data-destination],
   .buzz-preview-card[data-interactive] {
     pointer-events: auto;
+  }
+
+  /* A tip about a control reads like a Tooltip, a step larger so a sentence
+     stays easy to read; its text and controls take the prominent fill's
+     foreground. */
+  .buzz-preview-card[data-tone="inverse"] {
+    @apply text-body-sm;
+    --text-standard: var(--text-on-prominent);
+    display: block;
+    max-width: min(24rem, calc(100vw - 2rem), var(--available-width, 100vw));
+    border: 0;
+    border-radius: calc((1lh + 2 * var(--space-1)) / 2);
+    padding: var(--space-1) var(--space-3);
+    backdrop-filter: none;
+    background: var(--affordance-prominent);
+    color: var(--text-on-prominent);
+    box-shadow: var(--shadow-sm);
   }
 
   .buzz-preview-card[data-destination] {
@@ -863,6 +1083,39 @@
     color: var(--text-standard);
   }
 
+  /* A quiet accent fill for an identity drawn as an icon, such as a Solo chat.
+     It shares the sidebar's pale accent hover, so it never reads gray on gray. */
+  .buzz-avatar[data-fallback-surface="accent"]:has([data-avatar-fallback]) {
+    background: var(--affordance-sidebar-hover);
+    color: var(--text-standard);
+  }
+
+  /* Each fill carries its own ink, so a selected row's ink never reaches it. */
+  .buzz-avatar[data-fallback-surface="categorical-purple"] {
+    background: var(--surface-categorical-purple);
+    color: var(--text-categorical-purple);
+  }
+  .buzz-avatar[data-fallback-surface="categorical-blue"] {
+    background: var(--surface-categorical-blue);
+    color: var(--text-categorical-blue);
+  }
+  .buzz-avatar[data-fallback-surface="categorical-green"] {
+    background: var(--surface-categorical-green);
+    color: var(--text-categorical-green);
+  }
+  .buzz-avatar[data-fallback-surface="categorical-amber"] {
+    background: var(--surface-categorical-amber);
+    color: var(--text-categorical-amber);
+  }
+
+  /* Cutout artwork may reveal its host surface; loading and error fallbacks
+     keep the normal avatar fill so initials remain legible. */
+  .buzz-avatar[data-artwork-surface="transparent"]:not(
+    :has([data-avatar-fallback])
+  ) {
+    background: transparent;
+  }
+
   /* Matches reply-stack artwork inside its 24px slot and 1.5px ring. */
   .buzz-avatar[data-size="compact"] {
     @apply text-caption;
@@ -885,6 +1138,11 @@
   .buzz-avatar[data-size="large"] {
     width: 2.5rem;
     height: 2.5rem;
+  }
+
+  .buzz-avatar[data-size="xlarge"] {
+    width: var(--size-control-lg);
+    height: var(--size-control-lg);
   }
 
   .buzz-avatar[data-size="fill"] {
@@ -972,7 +1230,8 @@
      `:where()` keeps the vendor selector at zero specificity, so a Panel
      variant can still override it without an escalation. */
   .panel,
-  :where(.bento-workspace .dv-groupview) {
+  :where(.bento-workspace .dv-groupview),
+  :where([data-sidebar-cards] [data-sidebar-card]) {
     @apply interaction-panel;
     width: 100%;
     height: 100%;
@@ -985,6 +1244,19 @@
     box-shadow: var(--shadow-panel);
   }
 
+  /* A sidebar card takes the panel surface, but its rows are sidebar
+     navigation: restore the sidebar's selection and hover the panel recipe
+     reset, so any row in any card, a plugin's included, selects, hovers and
+     inks as the channel cards' own rows do. Hover pairs with its ink. */
+  :where([data-sidebar-cards] [data-sidebar-card]) {
+    --interaction-selected: var(--surface-sidebar-selected);
+    --interaction-selected-text: var(--text-sidebar-selected);
+    --interaction-selected-metadata: var(--text-sidebar-selected);
+    --interaction-row-hover: var(--affordance-sidebar-hover);
+    --interaction-row-text: var(--text-sidebar-hover);
+    --interaction-row-metadata: var(--text-sidebar-hover);
+  }
+
   /* Shared with Builderlab/Auth0 standalone account setup cards. */
   .panel[data-shape="card"] {
     height: auto;
@@ -994,6 +1266,44 @@
 
   .panel[data-shape="capsule"] {
     border-radius: var(--radius-pill);
+  }
+
+  /* A flat panel has no edge; its fill separates it from the tint. Sidebar
+     cards are always flat; the regions of a layout that floats them apart
+     each pass `flat`. */
+  .panel[data-flat],
+  :where([data-sidebar-cards] [data-sidebar-card]) {
+    border-color: transparent;
+    box-shadow: none;
+  }
+
+  /* Heading actions that cover a sidebar card's title paint the card's fill. */
+  :where([data-sidebar-cards] [data-sidebar-card]) {
+    --surface-sidebar: var(--surface-panel);
+  }
+
+  /* A layout marked `data-panel-cards` draws each of its regions as its own
+     Panel, so a panel around it steps back to bare layout: no fill, edge,
+     shadow or clip, and the window's tint and backdrop show between the
+     cards. Hidden layouts, such as a retained page, don't count. */
+  .panel:has([data-panel-cards]:not([hidden], [hidden] *)) {
+    border-color: transparent;
+    background: transparent;
+    box-shadow: none;
+    overflow: visible;
+  }
+
+  /* Every split marked `data-panel-cards` (built-in `usePanelSplit` marks
+     its container) floats its regions the same way: while its side region
+     shows (`data-side`, or an open panel dock), the cards sit the sidebar's
+     small gap apart, with no divider. The split's grip centres itself in that
+     gap (Panels.module.css). Pages own only their column widths and
+     narrow-window behavior. */
+  [data-panel-cards]:is(
+    [data-side],
+    :has(> [data-panel-dock]:not([hidden], [data-closing]))
+  ) {
+    column-gap: var(--space-1);
   }
 
   /* A joined surface keeps one outer edge; nested panels retain opaque
@@ -1111,19 +1421,32 @@
 
   /* A scrolling strip fades out on each edge that has tabs past them, so a cut
      tab reads as "more this way" rather than as clipped. Only the panel and
-     navigation lists scroll; the others never hide a tab to fade. */
+     navigation lists and icon-only segments scroll; the others never hide a
+     tab to fade. */
   .buzz-tabs-list {
     --tabs-fade: var(--space-8);
   }
-  .buzz-tabs:is([data-variant="panel"], [data-variant="navigation"])
+  .buzz-tabs:is(
+      [data-variant="panel"],
+      [data-variant="navigation"],
+      [data-variant="segmented-icons"]
+    )
     .buzz-tabs-list[data-overflow-start] {
     mask-image: linear-gradient(to right, transparent, #000 var(--tabs-fade));
   }
-  .buzz-tabs:is([data-variant="panel"], [data-variant="navigation"])
+  .buzz-tabs:is(
+      [data-variant="panel"],
+      [data-variant="navigation"],
+      [data-variant="segmented-icons"]
+    )
     .buzz-tabs-list[data-overflow-end] {
     mask-image: linear-gradient(to left, transparent, #000 var(--tabs-fade));
   }
-  .buzz-tabs:is([data-variant="panel"], [data-variant="navigation"])
+  .buzz-tabs:is(
+      [data-variant="panel"],
+      [data-variant="navigation"],
+      [data-variant="segmented-icons"]
+    )
     .buzz-tabs-list[data-overflow-start][data-overflow-end] {
     mask-image: linear-gradient(
       to right,
@@ -1134,12 +1457,20 @@
     );
   }
   [dir="rtl"]
-    .buzz-tabs:is([data-variant="panel"], [data-variant="navigation"])
+    .buzz-tabs:is(
+      [data-variant="panel"],
+      [data-variant="navigation"],
+      [data-variant="segmented-icons"]
+    )
     .buzz-tabs-list[data-overflow-start]:not([data-overflow-end]) {
     mask-image: linear-gradient(to left, transparent, #000 var(--tabs-fade));
   }
   [dir="rtl"]
-    .buzz-tabs:is([data-variant="panel"], [data-variant="navigation"])
+    .buzz-tabs:is(
+      [data-variant="panel"],
+      [data-variant="navigation"],
+      [data-variant="segmented-icons"]
+    )
     .buzz-tabs-list[data-overflow-end]:not([data-overflow-start]) {
     mask-image: linear-gradient(to right, transparent, #000 var(--tabs-fade));
   }
@@ -1279,10 +1610,17 @@
     position: absolute;
     inset-block-start: 0;
     inset-inline-end: 0;
-    max-width: var(--space-8);
-    max-height: var(--space-4);
+    max-width: var(--size-control);
+    max-height: var(--size-control);
     pointer-events: none;
     overflow: hidden;
+  }
+
+  /* Count labels straddle the corner; other contributed marks keep their slot. */
+  .buzz-tabs[data-variant="dock"] .buzz-tabs-badge:has(.buzz-count-badge) {
+    inset-inline-end: calc(-1 * var(--space-1));
+    transform: translateY(-50%);
+    overflow: visible;
   }
 
   .buzz-tabs[data-variant="dock"]:where([data-orientation="vertical"])
@@ -1366,6 +1704,35 @@
     border-radius: var(--radius-pill);
     background: var(--surface-control-selected);
     box-shadow: var(--shadow-xs);
+  }
+  /* Icon segments keep their size and scroll within the track when a host
+     offers more choices than fit, as plugins' avatar sources can. */
+  .buzz-tabs[data-variant="segmented-icons"] {
+    min-width: 0;
+    max-width: 100%;
+  }
+  /* As with panel tabs, scrolling clips the block axis too; the list's own
+     inset gives the focus ring room and the negative margin keeps the track's
+     geometry. */
+  .buzz-tabs[data-variant="segmented-icons"] .buzz-tabs-list {
+    min-width: 0;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding: var(--space-1);
+    margin: calc(var(--space-1) * -1);
+    /* The negative margin widens the box; the inset stays outside the tabs,
+       so tabs that fit never scroll. */
+    width: calc(100% + var(--space-1) * 2);
+    scroll-padding-inline: var(--space-1);
+  }
+  /* The pill spans its tab, the hover shape, not the list's block inset. */
+  .buzz-tabs[data-variant="segmented-icons"] .buzz-tabs-indicator {
+    inset-block: var(--space-1);
+  }
+  /* They still share a wide track, as segmented tabs do, but never shrink
+     below their icon: past the track's width, the list scrolls. */
+  .buzz-tabs[data-variant="segmented-icons"] .buzz-tabs-tab {
+    flex: 1 0 auto;
   }
   /* Only a new selection travels; resizing the selected tab follows layout. */
   .buzz-tabs:is([data-variant="segmented"], [data-variant="segmented-icons"])
@@ -1574,10 +1941,14 @@
     margin-top: var(--space-section-gap);
   }
 
-  /* Auto layout: the label fills and truncates, the actions hug. Nothing is
-     positioned over the row or reserves width for something else. */
+  /* The label fills and truncates. Quiet actions overlay it on pointer
+     devices so hover does not change the disclosure target. Otherwise the
+     label keeps room for its title; actions that would cover it wrap to their
+     own row instead, as at narrow widths with enlarged text. Shown actions
+     wider than even their own row wrap among themselves. */
   .navigation-section-heading {
     display: flex;
+    flex-wrap: wrap;
     min-height: var(--size-row);
     align-items: center;
     gap: var(--space-row-gap);
@@ -1586,19 +1957,124 @@
 
   .navigation-section-heading-label {
     display: flex;
-    flex: 1 1 auto;
-    min-width: 0;
+    flex: 1 1 min(100%, var(--space-16));
+    min-width: min(100%, var(--space-16));
     align-items: center;
   }
 
-  .navigation-section-heading-actions {
+  .navigation-section-heading-actions,
+  .navigation-section-heading-trailing {
     display: flex;
     flex: none;
     align-items: center;
   }
 
-  .navigation-section-heading-actions:empty {
+  /* Plain actions wrap below a label they would cover; a trailing slot keeps
+     its own reserved layout. */
+  .navigation-section-heading > .navigation-section-heading-actions {
+    flex-wrap: wrap;
+    max-width: 100%;
+    justify-content: flex-end;
+    margin-inline-start: auto;
+  }
+
+  .navigation-section-heading-actions:not([data-has-metadata]):empty,
+  .navigation-section-heading-trailing:not([data-reserve-space]):has(
+    > .navigation-section-heading-actions
+      > .navigation-section-heading-buttons:empty
+  ) {
     display: none;
+  }
+
+  .navigation-section-heading > [data-reserve-space] {
+    margin-inline-start: auto;
+  }
+
+  .navigation-section-heading-trailing[data-has-metadata] {
+    gap: var(--space-1);
+  }
+
+  .navigation-section-heading-actions[data-has-metadata] {
+    --navigation-heading-action-size: 24px;
+    position: relative;
+    /* Keep the full action strip clear of the title and touch targets. */
+    display: grid;
+
+    > :is(
+        .navigation-section-heading-metadata,
+        .navigation-section-heading-buttons
+      ) {
+      grid-area: 1 / 1;
+      justify-self: end;
+    }
+  }
+
+  .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-actions[data-has-metadata] {
+    margin-inline-end: var(--session-row-inset, var(--space-2));
+    padding-inline-end: 0;
+  }
+
+  .navigation-section-heading[data-disclosure]:has(
+    > .navigation-section-heading-trailing[data-has-metadata]
+  ) {
+    column-gap: var(--space-1);
+  }
+
+  .navigation-section-heading-metadata {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-inline-size: var(--navigation-heading-action-size);
+    min-block-size: var(--navigation-heading-action-size);
+    pointer-events: none;
+  }
+
+  .navigation-section-heading-buttons {
+    display: flex;
+    justify-content: flex-end;
+  }
+
+  .navigation-section-heading-actions[data-has-metadata]
+    .navigation-section-heading-buttons {
+    z-index: 1;
+    background: var(--surface-sidebar, var(--surface-popover));
+    border-radius: var(--radius-control);
+  }
+
+  @media (hover: hover) {
+    .navigation-section-heading-trailing
+      > .navigation-section-heading-actions[data-has-metadata]:not(
+        :only-child
+      ):not(
+        :has(
+          > .navigation-section-heading-buttons[data-navigation-reveal="in-flow"]
+        )
+      ) {
+      display: flex;
+
+      > .navigation-section-heading-buttons {
+        position: absolute;
+        inset-inline-end: 0;
+        inset-block-start: 50%;
+        transform: translateY(-50%);
+      }
+    }
+  }
+
+  .navigation-section-heading-actions[data-has-metadata]
+    .navigation-section-heading-buttons
+    > [data-icon-variant] {
+    inline-size: var(--navigation-heading-action-size);
+    block-size: var(--navigation-heading-action-size);
+    flex-shrink: 0;
+  }
+
+  .navigation-section-heading:has(> [data-reserve-space])
+    > .navigation-section-heading-label {
+    flex-wrap: wrap;
+    /* Leave room for the disclosure, icon and a short title before the accessory. */
+    --navigation-heading-title-min: min(100%, 7rem);
   }
 
   /* A disclosure heading's trigger spans the label slot, so the inset is its
@@ -1657,6 +2133,20 @@
     user-select: none;
   }
 
+  /* A sidebar card's title names the card, so it reads at full contrast
+     rather than as quiet metadata. */
+  :where([data-sidebar-cards] [data-sidebar-card])
+    .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > button,
+  :where([data-sidebar-cards] [data-sidebar-card])
+    .navigation-section-heading[data-disclosure]
+    .navigation-section-heading-label
+    > details
+    > summary {
+    color: var(--text-standard);
+  }
+
   .navigation-section-heading[data-disclosure]
     .navigation-section-heading-label
     summary::-webkit-details-marker {
@@ -1674,40 +2164,229 @@
     outline-offset: -2px;
   }
 
-  /* Quiet parts are transparent while hidden. Quiet actions also give up
-     their content width, like a hidden auto layout child, so the label takes
-     that space until they appear. They stay focusable, and a focused quiet
-     part always shows, however focus got there: a dialog closed with the
-     mouse returns focus to its trigger without the keyboard flag. */
-  .navigation-section-heading [data-navigation-reveal] {
-    opacity: 0;
+  @media (hover: hover) and (prefers-reduced-motion: no-preference) {
+    .buzz-sidebar-navigation {
+      --sidebar-action-hover-duration: var(--duration-fast);
+      --sidebar-action-hover-timing: var(--sidebar-action-hover-duration)
+        var(--easing-state);
+    }
   }
 
-  .navigation-section-heading-actions[data-navigation-reveal] {
-    max-width: 0;
-    overflow: hidden;
-  }
+  @media (hover: hover) {
+    .navigation-section-heading {
+      position: relative;
+    }
 
-  :is(
-      .navigation-section-heading:hover,
-      html[data-keyboard-navigation] .navigation-section-heading:focus-within,
-      .navigation-section-heading:has([data-navigation-reveal]:focus-within),
-      .navigation-section-heading:has(
-        [aria-expanded="true"][aria-haspopup="menu"]
-      ),
-      [data-context-menu-present] > .navigation-section-heading
-    )
-    [data-navigation-reveal] {
-    opacity: 1;
-    max-width: none;
-    overflow: visible;
+    .navigation-section-heading [data-navigation-reveal] {
+      opacity: 0;
+    }
+
+    /* :focus-within shares its compound with the heading class: WebKit keys
+       focus invalidation by that compound, and a bare one restyles the whole
+       subtree of every ancestor on each focus change. */
+    .navigation-section-heading:where(
+        :not(
+          .navigation-section-heading:focus-within,
+          :has([aria-expanded="true"][aria-haspopup]),
+          [data-context-menu-present] > *
+        )
+      ) {
+      --navigation-heading-exit-hold: var(--sidebar-action-hover-duration, 0s);
+
+      & [data-navigation-reveal] {
+        --navigation-heading-hover-transition: opacity
+          var(--sidebar-action-hover-timing, 0s);
+        transition: var(--navigation-heading-hover-transition);
+      }
+    }
+
+    .navigation-section-heading-buttons[data-navigation-reveal],
+    .navigation-section-heading-actions[data-navigation-reveal] {
+      /* Clip the hidden strip's hit area without removing its keyboard targets. */
+      --navigation-heading-layout-hold: var(--navigation-heading-exit-hold, 0s);
+      --navigation-heading-clip-transition: clip-path 0s
+        var(--navigation-heading-layout-hold) allow-discrete;
+      clip-path: inset(50%);
+      pointer-events: none;
+      transition:
+        var(--navigation-heading-hover-transition, opacity 0s),
+        var(--navigation-heading-clip-transition);
+    }
+
+    .navigation-section-heading-actions[data-navigation-reveal] {
+      z-index: 1;
+    }
+
+    /* Hidden actions stay on one start-aligned line, so they take no height
+       and overflow away from the label. */
+    .navigation-section-heading-actions[data-navigation-reveal="true"] {
+      flex-wrap: nowrap;
+      justify-content: flex-start;
+      max-width: var(--navigation-heading-actions-width, 0%);
+      overflow: hidden;
+      /* Hold the action slot during fade-out. Measuring it changes max-width
+         directly, so those temporary measurements never start a transition. */
+      transition:
+        var(--navigation-heading-hover-transition, opacity 0s),
+        var(--navigation-heading-clip-transition),
+        --navigation-heading-actions-width var(--navigation-heading-layout-hold)
+        step-end;
+    }
+
+    /* Actions that can't fit beside the label keep their wrapped row while
+       hidden, so revealing them changes only their opacity, never the
+       height. */
+    .navigation-section-heading[data-actions-row]
+      > .navigation-section-heading-actions[data-navigation-reveal="true"] {
+      flex-basis: 100%;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+      max-width: 100%;
+    }
+
+    /* The revealed layout, applied for one synchronous measure before
+       paint. */
+    .navigation-section-heading[data-actions-measure]
+      > .navigation-section-heading-actions[data-navigation-reveal="true"] {
+      flex-basis: auto;
+      flex-wrap: wrap;
+      max-width: 100%;
+    }
+
+    .navigation-section-heading-actions[data-navigation-reveal="overlay"] {
+      position: absolute;
+      flex-wrap: nowrap;
+      inset-block: 0;
+      inset-inline-end: 0;
+      background: var(--surface-sidebar, var(--surface-popover));
+    }
+
+    /* The caret stays after the title on every card; at large text sizes
+       the overlay still leaves the start of the title showing. */
+    .navigation-section-heading[data-disclosure]
+      > .navigation-section-heading-actions[data-navigation-reveal="overlay"] {
+      max-inline-size: calc(
+        100% -
+        var(--space-2) -
+        var(--space-4) -
+        var(--space-1)
+      );
+
+      > :is([data-icon-variant], .buzz-split-button) {
+        flex-shrink: 1;
+        min-inline-size: 0;
+      }
+    }
+
+    .navigation-section-heading-metadata[data-navigation-reveal-rest] {
+      transition: visibility var(--navigation-heading-exit-hold, 0s) step-end;
+    }
+
+    /* In-flow actions replace metadata when their heading or card is hovered. */
+    :is(
+        :is(
+            .navigation-section-heading:hover,
+            :where(
+                [data-sidebar-card]:hover,
+                .buzz-sidebar-navigation
+                  .navigation-card:hover
+                  > .navigation-card-row
+              )
+              > :is(
+                .navigation-section-heading,
+                [data-solo-menu-id] > .navigation-section-heading
+              )
+          )
+          > .navigation-section-heading-trailing
+          > .navigation-section-heading-actions[data-has-metadata]:has(
+            > [data-navigation-reveal="in-flow"]
+          ),
+        .navigation-section-heading-actions[data-has-metadata]:hover,
+        html[data-keyboard-navigation]
+          .navigation-section-heading-actions[data-has-metadata]:focus-within,
+        .buzz-sidebar-navigation:not(:hover)
+          .navigation-section-heading-actions[data-has-metadata]:focus-within,
+        .navigation-section-heading-actions[data-has-metadata]:has(
+          [aria-expanded="true"][aria-haspopup="menu"]
+        ),
+        [data-context-menu-present]
+          > .navigation-section-heading
+          > .navigation-section-heading-trailing
+          > [data-has-metadata]
+      ) {
+      > [data-navigation-reveal] {
+        --navigation-heading-layout-hold: 0s;
+        clip-path: none;
+        opacity: 1;
+        pointer-events: auto;
+      }
+      > [data-navigation-reveal-rest] {
+        visibility: hidden;
+        transition: none;
+      }
+    }
+
+    /* Focus returned from a dialog stays visible when the pointer is outside
+       the sidebar. Within the sidebar, the hovered row owns its actions. */
+    :is(
+        .navigation-section-heading:hover,
+        :where(
+            [data-sidebar-card]:hover,
+            .buzz-sidebar-navigation
+              .navigation-card:hover
+              > .navigation-card-row
+          )
+          > :is(
+            .navigation-section-heading,
+            [data-solo-menu-id] > .navigation-section-heading
+          ),
+        html[data-keyboard-navigation] .navigation-section-heading:focus-within,
+        .navigation-section-heading:has(
+          > .navigation-section-heading-actions[data-navigation-reveal="true"]:focus-within
+        ),
+        .buzz-sidebar-navigation:not(:hover)
+          .navigation-section-heading:has(
+            [data-navigation-reveal]:focus-within
+          ),
+        .navigation-section-heading:has([aria-expanded="true"][aria-haspopup]),
+        [data-context-menu-present] > .navigation-section-heading
+      ) {
+      [data-navigation-reveal]:not(
+          [data-has-metadata] > .navigation-section-heading-buttons
+        ) {
+        opacity: 1;
+
+        &:is(
+            .navigation-section-heading-actions,
+            .navigation-section-heading-buttons
+          ) {
+          --navigation-heading-layout-hold: 0s;
+          clip-path: none;
+        }
+
+        &.navigation-section-heading-actions[data-navigation-reveal="true"] {
+          --navigation-heading-actions-width: 100%;
+          overflow: visible;
+        }
+
+        &.navigation-section-heading-actions
+          > :is(
+            button,
+            a,
+            .buzz-button,
+            .buzz-split-button,
+            .navigation-section-heading-buttons
+          ),
+        &.navigation-section-heading-buttons {
+          pointer-events: auto;
+        }
+      }
+    }
   }
 
   @media (hover: none) {
-    .navigation-section-heading [data-navigation-reveal] {
-      opacity: 1;
-      max-width: none;
-      overflow: visible;
+    .navigation-section-heading [data-navigation-reveal-rest] {
+      visibility: hidden;
     }
   }
 
@@ -1796,6 +2475,21 @@
   .navigation-card:has(> .navigation-card-row [aria-current="page"])
     > :is(.navigation-card-row, .navigation-card-footer) {
     --text-subtle: var(--text-row-selected-subtle);
+  }
+  /* The sidebar's selected fill brings its own ink, wherever the card sits.
+     Inside the sidebar its navigation recipe already supplies this ink; a card
+     elsewhere, like the All plugins popover or a plugin's own page, would
+     otherwise keep standard text on the fill. Its glyph controls (reorder,
+     pin) take the same ink, at rest and on hover. */
+  .navigation-card:not([data-tone="tonal"], [data-tone="inset"]):has(
+    > .navigation-card-row [aria-current="page"]
+  ) > :is(.navigation-card-row, .navigation-card-footer) {
+    --navigation-item-text: var(--text-sidebar-selected);
+    --text-subtle: var(--text-sidebar-selected);
+    --text-metadata: var(--text-sidebar-selected);
+    --text-quiet-control: var(--text-sidebar-selected);
+    --text-standard: var(--text-sidebar-selected);
+    color: var(--text-sidebar-selected);
   }
   /* Collection selection is neutral; route selection above keeps sidebar paint. */
   .navigation-card:not([data-tone="tonal"], [data-tone="inset"]):has(
@@ -1929,7 +2623,7 @@
   }
   /* Let pointer travel settle before restoring the selected task's surface. */
   @media (prefers-reduced-motion: no-preference) {
-    :where(html:not([data-keyboard-navigation]) .buzz-sidebar-navigation)
+    :where(.buzz-sidebar-navigation)
       .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
         :has(> .navigation-card-row [aria-current="page"])
       ) {
@@ -1949,6 +2643,13 @@
         :has(> .navigation-card-row [aria-current="page"])
       ) {
       transition-delay: 0ms;
+    }
+    html[data-keyboard-navigation]
+      .buzz-sidebar-navigation
+      .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
+        :has(> .navigation-card-row [aria-current="page"])
+      ) {
+      transition: none;
     }
     .buzz-sidebar-navigation
       .navigation-card:is([data-tone="tonal"], [data-tone="inset"]):where(
@@ -1973,6 +2674,16 @@
     align-items: flex-start;
     padding-block: var(--space-1);
   }
+  .navigation-item[data-variant="avatar"] {
+    width: var(--size-control-lg);
+    height: var(--size-control-lg);
+    min-height: var(--size-control-lg);
+    padding: var(--space-1);
+    gap: 0;
+    border-radius: var(--radius-pill);
+    flex: none;
+    overflow: visible;
+  }
   .navigation-item {
     display: inline-flex;
     width: 100%;
@@ -1992,9 +2703,14 @@
     /* Navigation labels are controls, not selectable document text. */
     -webkit-user-select: none;
     user-select: none;
-    transition:
+    --navigation-item-transition:
       color var(--duration-state) var(--easing-state),
       background-color var(--duration-state) var(--easing-state);
+    transition: var(--navigation-item-transition);
+  }
+
+  .navigation-item[data-spring-loaded] {
+    --navigation-item-transition: color 0s, background-color 0s;
   }
 
   /* Hover is the lightest acknowledgement; selection is a persistent, one-step
@@ -2025,6 +2741,15 @@
     --text-metadata: var(--interaction-selected-metadata);
     background: var(--interaction-selected);
     color: var(--navigation-item-text, var(--text-standard));
+  }
+  /* A selected avatar keeps the selection fill as a thin ring hugging its
+     artwork, half the tile's padding, rather than a band filling the padding. */
+  .navigation-item[data-variant="avatar"][data-selected] {
+    background: transparent;
+  }
+  .navigation-item[data-variant="avatar"][data-selected] > :first-child {
+    border-radius: var(--radius-pill);
+    box-shadow: 0 0 0 calc(var(--space-1) / 2) var(--interaction-selected);
   }
 
   /* Route navigation shares flat chrome, not Tabs' focus/tabpanel contract. */
@@ -2121,9 +2846,64 @@
   .navigation-item[data-multiline] .navigation-item-label {
     white-space: normal;
   }
+  .navigation-item[data-variant="avatar"] .navigation-item-label {
+    @apply sr-only;
+  }
   .navigation-item-trailing {
     flex: 0 0 auto;
     color: var(--text-metadata);
+  }
+
+  .buzz-badge {
+    @apply text-caption;
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    min-height: var(--space-5);
+    padding: var(--space-half) var(--space-1h);
+    border-radius: var(--radius-pill);
+    background: var(--affordance-subtle);
+    color: var(--text-subtle);
+    white-space: nowrap;
+  }
+  .buzz-badge[data-tone="success"] {
+    background: var(--surface-categorical-green);
+    color: var(--text-categorical-green);
+  }
+
+  .buzz-badge[data-tone="warning"] {
+    background: var(--affordance-warning);
+    color: var(--text-warning);
+  }
+  .buzz-badge[data-tone="danger"] {
+    background: var(--affordance-danger);
+    color: var(--text-danger);
+  }
+
+  .buzz-meter {
+    display: grid;
+    gap: var(--space-1);
+  }
+  .buzz-meter[data-compact] {
+    inline-size: var(--space-8);
+  }
+  .buzz-meter-value {
+    color: var(--text-standard);
+    font-variant-numeric: tabular-nums;
+  }
+  .buzz-meter-track {
+    height: var(--space-1h);
+    overflow: hidden;
+    border-radius: var(--radius-pill);
+    background: var(--affordance-subtle);
+  }
+  .buzz-meter[data-compact] .buzz-meter-track {
+    height: var(--space-1);
+  }
+  .buzz-meter-indicator {
+    display: block;
+    border-radius: inherit;
+    background: var(--icon-status-progress);
   }
 
   /* Quiet count: a circle for one digit, a pill for more. */
@@ -2139,6 +2919,18 @@
     background: var(--affordance-subtle);
     color: var(--text-subtle);
     font-variant-numeric: tabular-nums;
+  }
+  .buzz-tabs[data-variant="dock"] .buzz-count-badge {
+    background: var(--surface-dock-count);
+    color: var(--text-dock-count);
+    box-shadow: 0 0 0 1px var(--bg-app);
+  }
+  /* Corner counts on a tile in a panel: the strong accent fill, ringed in
+     the panel so it separates from the artwork beneath. */
+  .buzz-count-badge[data-placement="corner"] {
+    background: var(--surface-corner-count);
+    color: var(--text-corner-count);
+    box-shadow: 0 0 0 1px var(--surface-panel);
   }
   .navigation-item[data-selected] .buzz-count-badge {
     background: var(--surface-row-selected-detail);
@@ -2367,6 +3159,10 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
+    .navigation-item {
+      --navigation-item-transition: color 0s, background-color 0s;
+    }
+
     .buzz-button,
     .navigation-item,
     .buzz-tabs-indicator {
@@ -2397,6 +3193,7 @@
     max-height: var(--available-height);
     overflow-y: auto;
     @apply floating-surface;
+    box-shadow: var(--shadow-popover);
     color: var(--text-standard);
   }
   .buzz-menu-popup[data-size="wide"] {
@@ -2486,10 +3283,16 @@
     color: var(--text-metadata);
   }
   .buzz-menu-separator,
-  .buzz-select-separator {
+  .buzz-select-separator,
+  .buzz-menu-section:not(:empty) ~ .buzz-menu-section:not(:empty)::before {
     height: 1px;
     margin: var(--space-1) 0;
     background: var(--border-standard);
+  }
+  /* Between two sections that have items; an empty one takes no divider. */
+  .buzz-menu-section:not(:empty) ~ .buzz-menu-section:not(:empty)::before {
+    display: block;
+    content: "";
   }
   .buzz-menu-note {
     margin: 0;
@@ -2499,6 +3302,7 @@
   }
   .buzz-popover-popup {
     @apply floating-surface;
+    box-shadow: var(--shadow-popover);
     --floating-inset: var(--space-3);
     width: 20rem;
     max-width: min(var(--available-width), calc(100vw - var(--space-4)));
@@ -2506,6 +3310,9 @@
     overflow-y: auto;
     padding: var(--space-3);
     color: var(--text-standard);
+  }
+  .buzz-popover-popup[data-elevation="overlay"] {
+    box-shadow: var(--shadow-overlay);
   }
   .buzz-popover-popup[data-size="compact"] {
     width: 14rem;
@@ -2540,6 +3347,9 @@
   }
   .buzz-popover-popup[data-size="wide"] {
     width: 24rem;
+  }
+  .buzz-popover-popup[data-size="fit"] {
+    width: max-content;
   }
   .buzz-popover-popup[data-padding="list"] .navigation-item {
     border-radius: var(--floating-inner-radius);
@@ -2696,6 +3506,7 @@
     max-height: var(--available-height);
     overflow-y: auto;
     @apply floating-surface;
+    box-shadow: var(--shadow-popover);
     color: var(--text-standard);
     z-index: var(--layer-popover);
     opacity: 1;
@@ -2804,13 +3615,6 @@
     padding: var(--space-3) var(--space-4);
     gap: var(--space-4);
   }
-  .buzz-accordion[data-variant="settings"] .buzz-accordion-trigger > span {
-    flex: 1;
-    min-width: 0;
-  }
-  .buzz-accordion[data-variant="settings"] .buzz-accordion-trigger > svg {
-    flex-shrink: 0;
-  }
   .buzz-accordion-panel {
     padding: var(--space-2);
   }
@@ -2846,34 +3650,143 @@
     border-block-start: 1px solid var(--border-standard);
     padding: var(--space-4);
   }
-  .buzz-accordion[data-variant="settings"] .buzz-accordion-panel {
-    padding: 0;
-    height: var(--accordion-panel-height);
-    overflow: clip;
-    transition: height var(--duration-settle) var(--easing-settle);
-  }
-  .buzz-accordion[data-variant="settings"]
-    .buzz-accordion-panel:is([data-starting-style], [data-ending-style]) {
-    height: 0;
-  }
-  .buzz-accordion[data-variant="settings"] .buzz-accordion-trigger > svg {
-    transition: transform var(--duration-settle) var(--easing-settle);
-  }
-  html[data-keyboard-navigation]
-    .buzz-accordion[data-variant="settings"]
-    :is(.buzz-accordion-panel, .buzz-accordion-trigger > svg) {
-    transition: none;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .buzz-accordion[data-variant="settings"]
-      :is(.buzz-accordion-panel, .buzz-accordion-trigger > svg) {
-      transition: none;
+  .buzz-accordion:is([data-variant="settings"], [data-variant="popout"])
+    > :where(.buzz-accordion-item) {
+    > :where(.buzz-accordion-heading) > .buzz-accordion-trigger {
+      > span {
+        flex: 1;
+        min-width: 0;
+      }
+
+      > svg {
+        flex-shrink: 0;
+        transition: transform var(--duration-settle) var(--easing-settle);
+      }
+    }
+
+    > .buzz-accordion-panel {
+      padding: 0;
+      height: var(--accordion-panel-height);
+      overflow: clip;
+      transition: height var(--duration-settle) var(--easing-settle);
+    }
+
+    > .buzz-accordion-panel:is([data-starting-style], [data-ending-style]) {
+      height: 0;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      > .buzz-accordion-panel,
+      > :where(.buzz-accordion-heading) > .buzz-accordion-trigger > svg {
+        transition: none;
+      }
     }
   }
   .buzz-accordion[data-variant="settings"],
   .buzz-accordion[data-variant="form"],
   .buzz-accordion[data-variant="navigation"] {
     margin: 0;
+  }
+  .buzz-accordion[data-variant="popout"] {
+    --accordion-row-inset: var(--space-4);
+    overflow-wrap: anywhere;
+    margin: 0;
+    padding-inline: var(--space-4);
+    --accordion-row-gutter: min(var(--accordion-row-inset), var(--space-half));
+    --accordion-popout-outset: calc(
+      var(--accordion-row-gutter) +
+      var(--space-4)
+    );
+    --accordion-row-padding: calc(
+      var(--accordion-row-inset) -
+      var(--accordion-row-gutter)
+    );
+
+    > .buzz-accordion-item {
+      position: relative;
+      isolation: isolate;
+      margin-inline: var(--accordion-row-gutter);
+      padding-block: var(--accordion-row-gutter);
+    }
+
+    > .buzz-accordion-item + .buzz-accordion-item {
+      border-block-start: 1px solid transparent;
+
+      &::after {
+        content: "";
+        position: absolute;
+        inset-block-start: -1px;
+        inset-inline: var(--accordion-row-padding);
+        border-block-start: 1px solid var(--border-standard);
+        pointer-events: none;
+      }
+    }
+
+    /* A card supplies its own border along adjoining disclosure rows. */
+    > .buzz-accordion-item[data-open]::after,
+    > .buzz-accordion-item[data-open] + .buzz-accordion-item::after {
+      content: none;
+    }
+
+    > .buzz-accordion-item::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      inset: 0;
+      border: 1px solid var(--border-standard);
+      border-radius: var(--radius-container);
+      background: var(--affordance-subtle-hover);
+      box-shadow: var(--shadow-sm);
+      opacity: 0;
+      pointer-events: none;
+    }
+
+    > .buzz-accordion-item[data-open]::before {
+      inset-inline: calc(0px - var(--accordion-popout-outset));
+      opacity: 1;
+    }
+
+    > :where(.buzz-accordion-item) > :where(.buzz-accordion-panel) {
+      /* The body uses the card width, including during its height transition. */
+      margin-inline: calc(0px - var(--accordion-popout-outset));
+
+      > .buzz-accordion-content,
+      > div > .buzz-accordion-content {
+        padding-inline: max(var(--accordion-row-padding), var(--space-2));
+        padding-block-end: var(--space-4);
+      }
+    }
+
+    @media (prefers-reduced-motion: no-preference) {
+      :where(html:not([data-keyboard-input], [data-keyboard-navigation]))
+        &
+        > .buzz-accordion-item::before {
+        transition:
+          inset-inline var(--duration-settle) var(--easing-settle),
+          opacity var(--duration-settle) var(--easing-settle);
+      }
+    }
+  }
+  .buzz-accordion[data-variant="popout"]
+    > :where(.buzz-accordion-item)
+    > :where(.buzz-accordion-heading)
+    > .buzz-accordion-trigger {
+    padding: var(--space-3) var(--accordion-row-padding);
+    gap: var(--space-4);
+    border-radius: var(--radius-row);
+
+    &:focus-visible {
+      outline-color: var(--border-focus);
+      outline-offset: -2px;
+    }
+
+    :where(html:not([data-keyboard-navigation])) &:focus-visible {
+      outline: none;
+    }
+
+    &[aria-expanded="true"]:hover {
+      background: transparent;
+    }
   }
   .buzz-accordion[data-variant="navigation"] .buzz-accordion-trigger {
     padding: var(--space-1) var(--space-2);
@@ -2897,6 +3810,107 @@
   }
   .buzz-accordion[data-variant="section"] .buzz-accordion-panel {
     padding: var(--space-4) 0 0;
+  }
+  :is(
+      html[data-keyboard-navigation] .buzz-accordion[data-variant="settings"],
+      html[data-keyboard-input] .buzz-accordion[data-variant="popout"]
+    )
+    > :where(.buzz-accordion-item)
+    > .buzz-accordion-panel,
+  :is(
+      html[data-keyboard-navigation] .buzz-accordion[data-variant="settings"],
+      html[data-keyboard-input] .buzz-accordion[data-variant="popout"]
+    )
+    > :where(.buzz-accordion-item)
+    > :where(.buzz-accordion-heading)
+    > .buzz-accordion-trigger
+    > svg {
+    transition: none;
+  }
+}
+
+@layer components {
+  /* A few ordered steps: a short track with a mark per step, then the
+     current step's name. */
+  .buzz-slider {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--space-3);
+    color: var(--text-standard);
+  }
+  .buzz-slider-root {
+    inline-size: calc(6 * var(--space-4));
+  }
+  .buzz-slider-control {
+    display: flex;
+    align-items: center;
+    block-size: var(--space-6);
+    padding-inline: var(--space-2);
+    cursor: pointer;
+    touch-action: none;
+  }
+  .buzz-slider-track {
+    position: relative;
+    inline-size: 100%;
+    block-size: var(--space-1);
+    border: 1px solid var(--border-standard);
+    border-radius: var(--radius-pill);
+    background: var(--affordance-subtle-hover);
+  }
+  .buzz-slider-indicator {
+    block-size: 100%;
+    border-radius: var(--radius-pill);
+    background: var(--affordance-prominent);
+  }
+  .buzz-slider-step {
+    position: absolute;
+    inset-block-start: 50%;
+    inset-inline-start: calc(var(--slider-step) * 100%);
+    inline-size: var(--space-1h);
+    block-size: var(--space-1h);
+    border-radius: var(--radius-pill);
+    background: var(--affordance-subtle-pressed);
+    transform: translate(-50%, -50%);
+    pointer-events: none;
+  }
+  .buzz-slider-step[data-filled] {
+    background: var(--affordance-prominent);
+  }
+  .buzz-slider-thumb {
+    inline-size: var(--space-4);
+    block-size: var(--space-4);
+    border: 1px solid var(--border-standard);
+    border-radius: var(--radius-pill);
+    background: var(--surface-popover);
+    box-shadow: var(--shadow-xs);
+  }
+  .buzz-slider-root[data-disabled] .buzz-slider-control {
+    cursor: not-allowed;
+  }
+  .buzz-slider-root[data-disabled] .buzz-slider-indicator,
+  .buzz-slider-root[data-disabled] .buzz-slider-step[data-filled] {
+    background: var(--affordance-selected);
+  }
+  .buzz-slider-root[data-disabled] .buzz-slider-thumb {
+    background: var(--affordance-subtle-pressed);
+    box-shadow: none;
+  }
+  .buzz-slider:has(.buzz-slider-root[data-disabled]) {
+    color: var(--text-unavailable);
+  }
+  html[data-keyboard-navigation] .buzz-slider-thumb:has(:focus-visible) {
+    outline: 2px solid var(--text-standard);
+    outline-offset: 2px;
+  }
+  .buzz-slider-value {
+    display: grid;
+  }
+  .buzz-slider-value > span {
+    grid-area: 1 / 1;
+    visibility: hidden;
+  }
+  .buzz-slider-value > span[data-current] {
+    visibility: visible;
   }
 }
 
@@ -3049,6 +4063,55 @@
     ) {
     color: var(--text-unavailable);
     cursor: not-allowed;
+  }
+  .buzz-preference-row-feedback {
+    grid-column: 1 / -1;
+  }
+  .buzz-preference-row[data-has-icon] > .buzz-preference-row-feedback {
+    grid-column: 2 / -1;
+  }
+  .buzz-preference-row-action {
+    width: 100%;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    text-align: start;
+    cursor: pointer;
+    transition:
+      background-color var(--duration-state) var(--easing-state),
+      color var(--duration-state) var(--easing-state);
+  }
+  .buzz-preference-row-action
+    > .buzz-preference-row-content
+    > .buzz-preference-row-label {
+    font-weight: var(--type-weight-medium);
+  }
+  .buzz-preference-row[data-tone="danger"]
+    :is(.buzz-preference-row-label, .buzz-preference-row-icon) {
+    color: var(--text-danger);
+  }
+  @media (hover: hover) and (pointer: fine) {
+    .buzz-preference-row-action:hover:not([data-disabled]) {
+      background: var(--affordance-panel-hover);
+    }
+    .buzz-preference-row-action[data-tone="danger"]:hover:not([data-disabled]) {
+      background: var(--affordance-danger);
+    }
+  }
+  .buzz-preference-row-action:active:not([data-disabled]) {
+    background: var(--affordance-subtle-pressed);
+  }
+  .buzz-preference-row-action[data-tone="danger"]:active:not([data-disabled]) {
+    background: var(--affordance-danger-pressed);
+  }
+  .buzz-preference-row-action:focus-visible {
+    outline: none;
+  }
+  html[data-keyboard-navigation] .buzz-preference-row-action:focus-visible {
+    outline: 2px solid var(--border-focus);
+    outline-offset: -2px;
   }
 }
 

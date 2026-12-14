@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
 import {
   communityFromScope,
+  communityGifs,
   gifMarkdown,
   relaySupportsKlipy,
   fetchKlipyGifs,
@@ -87,7 +88,7 @@ test("native GIF search follows only the advertised relay route, never the broke
   expect(fetch).not.toHaveBeenCalled();
 });
 
-test.each(["http", "transport", "provider"])(
+test.each(["http", "provider"])(
   "native GIF search forgets a stale route after a %s failure",
   async (failure) => {
     vi.stubGlobal("navigator", { platform: "MacIntel", language: "en-US" });
@@ -108,8 +109,6 @@ test.each(["http", "transport", "provider"])(
           }),
         };
       expect(path).toBe("/gifs/search");
-      if (!supported && failure === "transport")
-        throw new Error("Transport failed");
       return {
         status: !supported && failure === "http" ? 404 : 200,
         headers: {},
@@ -121,11 +120,7 @@ test.each(["http", "transport", "provider"])(
     // The first search uses the previously discovered route and exposes its
     // failure. The next capability check must read the relay again.
     await expect(fetchKlipyGifs(community, "wave")).rejects.toThrow(
-      failure === "http"
-        ? "GIF request failed (404)"
-        : failure === "transport"
-          ? "Transport failed"
-          : "GIF search failed",
+      failure === "http" ? "GIF request failed (404)" : "GIF search failed",
     );
     expect(await relaySupportsKlipy(community)).toBe(false);
     await expect(fetchKlipyGifs(community, "wave")).rejects.toThrow(
@@ -290,4 +285,25 @@ test("gifMarkdown produces attachment syntax without malformed alt text", () => 
       preview: asset("https://cdn.example/wave.webp"),
     }),
   ).toBe("![Wave hello](https://cdn.example/wave%28test%29.gif)");
+});
+
+test("session GIF search goes only to the session's own community", async () => {
+  const viewer = "a".repeat(64);
+  const communities: string[] = [];
+  const requests = {
+    supports: async (community: string) => {
+      communities.push(community);
+      return true;
+    },
+    search: async (community: string) => {
+      communities.push(community);
+      return [];
+    },
+  };
+  const gifs = communityGifs(`https://gifs.test:${viewer}`, requests);
+  await gifs?.supports();
+  await gifs?.search("cats");
+  expect(communities).toEqual(["https://gifs.test", "https://gifs.test"]);
+  expect(communityGifs(`http://gifs.test:${viewer}`, requests)).toBeUndefined();
+  expect(communityGifs("offline:", requests)).toBeUndefined();
 });

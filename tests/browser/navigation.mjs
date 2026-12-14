@@ -1,5 +1,12 @@
 import { expect } from "@playwright/test";
 
+export async function clickSidebarHeadingAction(action) {
+  // The heading must reveal its actions before the pointer can enter them.
+  const section = action.locator("xpath=ancestor::*[@data-sidebar-section][1]");
+  await section.locator("summary").first().hover();
+  await action.click();
+}
+
 export async function pageChoices(page, query = "") {
   await page.getByRole("button", { name: "Search Buzz", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Search Buzz", exact: true });
@@ -11,11 +18,12 @@ export async function pageChoices(page, query = "") {
   );
 }
 
-// Activity is a row at the top of the Messages sidebar.
+// Activity is a row at the top of the Messages sidebar; its name ends with its
+// unread count while conversations are unread.
 export function activityRow(page) {
   return page
     .getByRole("navigation", { name: "Pages", exact: true })
-    .getByRole("button", { name: "Activity", exact: true });
+    .getByRole("button", { name: /^Activity(?: \d+ unread)?$/ });
 }
 
 export async function openPage(page, name, { connected = true } = {}) {
@@ -27,12 +35,17 @@ export async function openPage(page, name, { connected = true } = {}) {
   await selectPage(page, name, { connected });
 }
 
-// A Solo chat is not a page: New → New chat opens a Solo draft in Messages.
+// The sidebar's floating New button hosts the New options menu.
 export async function newChat(page) {
   // The community switcher appears after local startup has replaced the launch view.
   await expect(
     page.getByRole("button", { name: /^Community switcher:/ }),
   ).toBeVisible();
+  await openPage(page, "Messages");
+  // The narrow drawer retains its startup owner while hidden from the AX tree.
+  const sidebar = page.locator('aside[aria-label="Sidebar"]');
+  await expect(sidebar).not.toHaveAttribute("data-buzz-launch-pending");
+  await expect(sidebar).not.toHaveAttribute("aria-busy", "true");
   if (page.viewportSize().width <= 650) {
     await settleShellToggle(page);
     const show = page.getByRole("button", {
@@ -41,7 +54,12 @@ export async function newChat(page) {
     });
     if (await show.isVisible()) await show.click();
   }
-  await page.getByRole("button", { name: "New", exact: true }).click();
+  const options = page.getByRole("button", {
+    name: "New options",
+    exact: true,
+  });
+  await options.focus();
+  await options.press("Enter");
   await page.getByRole("menuitem", { name: "New chat", exact: true }).click();
 }
 
@@ -182,6 +200,9 @@ export async function chooseColorMode(page, name) {
 // Secondary panels enter with a transform and a parent grid transition.
 // Positions compared across separate reads must wait for both: each read sees
 // a different offset, so a fixed gap between controls can appear to overlap.
+// A covered tab skips rendering (content-visibility: hidden), so an animation
+// inside it, such as a loading mark's fade, does not advance until the tab is
+// shown again. It cannot move anything on screen, so it is not waited for.
 export async function settlePanelMotion(page) {
   await page
     .locator("[data-panel-dock]")
@@ -194,7 +215,10 @@ export async function settlePanelMotion(page) {
           ]
             .filter(
               (animation) =>
-                animation.effect?.getComputedTiming().endTime !== Infinity,
+                animation.effect?.getComputedTiming().endTime !== Infinity &&
+                !animation.effect?.target?.closest?.(
+                  "[data-covered]:not([data-leaving])",
+                ),
             )
             .map((animation) => animation.finished),
         ),
@@ -224,24 +248,104 @@ export async function openCommunityPicker(page) {
   return picker;
 }
 
+/** The switcher trigger for `name`, with or without the elsewhere-unread suffix. */
+export function communitySwitcher(page, name) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return page.getByRole("button", {
+    name: new RegExp(
+      `^Community switcher: ${escaped}(, unread in other communities)?$`,
+    ),
+  });
+}
+
 export async function selectCommunity(page, name) {
   const picker = await openCommunityPicker(page);
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  // A row's name carries its unread suffix once that community's unread is known.
   await picker
     .getByRole("button", {
-      name: name === "Personal space" ? name : `Switch to ${name}`,
+      name:
+        name === "Personal space"
+          ? name
+          : new RegExp(
+              `^Switch to ${escaped}(, unread|, \\d+ items? needs? you)?$`,
+            ),
       exact: true,
     })
     .click();
-  await expect(
-    page.getByRole("button", {
-      name: `Community switcher: ${name}`,
-      exact: true,
-    }),
-  ).toBeVisible();
+  await expect(communitySwitcher(page, name)).toBeVisible();
 }
 
 export function pageChoice(group, name) {
   return group
     .getByRole("option", { name, exact: true })
     .or(group.getByRole("row", { name, exact: true }));
+}
+
+/** A card's ••• button, which holds its structural actions and, under Filter,
+ * Sort and Layout, its view choices. */
+export function moreActionsButton(scope, title) {
+  return scope.getByRole("button", {
+    name: `More actions for ${title}`,
+    exact: true,
+  });
+}
+
+/** A menu by name, skipping one still closing. */
+export function openMenu(page, name) {
+  return page
+    .getByRole("menu", { name, exact: true })
+    .and(page.locator(":not([data-closed])"));
+}
+
+/** Opens a card's ••• menu, then its Sort submenu, which holds the sort
+ * choices and Unreads first. Choosing in it keeps the menus open. */
+export async function openSortMenu(page, title, scope = page) {
+  const name = "Sort";
+  await clickSidebarHeadingAction(moreActionsButton(scope, title));
+  await expect(openMenu(page, `More actions for ${title}`)).toBeVisible();
+  await page
+    .getByRole("menuitem", { name, exact: true })
+    .and(page.locator(":not([data-closed])"))
+    .click();
+  const menu = openMenu(page, `${name} ${title}`);
+  await expect(menu).toBeVisible();
+  return menu;
+}
+
+/** Escapes until no menu or submenu is open. Each Escape gets time to finish
+ * closing before the next, which could otherwise reach something else. */
+export async function closeMenus(page) {
+  const menus = page.getByRole("menu");
+  for (let i = 0; i < 3; i++) {
+    if ((await menus.count()) === 0) return;
+    await page.keyboard.press("Escape");
+    try {
+      await expect(menus).toHaveCount(0, { timeout: 1000 });
+      return;
+    } catch {}
+  }
+  await expect(menus).toHaveCount(0);
+}
+
+/** The Sort submenu's Unreads first checkbox. */
+export function unreadsFirst(menu) {
+  return menu.getByRole("menuitemcheckbox", {
+    name: "Unreads first",
+    exact: true,
+  });
+}
+
+/** Expects an open Sort menu to have `name` chosen. */
+export async function expectViewOption(menu, name) {
+  await expect(
+    menu.getByRole("menuitemradio", { name, exact: true }),
+  ).toBeChecked();
+}
+
+/** Picks one sort order, such as Recent or A–Z, then closes the menus. */
+export async function chooseViewOption(page, title, name, scope = page) {
+  const menu = await openSortMenu(page, title, scope);
+  await menu.getByRole("menuitemradio", { name, exact: true }).click();
+  await closeMenus(page);
 }

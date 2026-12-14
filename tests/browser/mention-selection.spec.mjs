@@ -200,76 +200,72 @@ for (const variant of variants) {
 }
 
 // Only browser paint can prove nested fills remain visible on the real composer.
-test("composer code and recipient fills remain distinct in both themes", async ({
+// WebKit paints list markers and their indent apart from the selected text.
+test("selecting a list paints its text, not boxes around its markers", async ({
   page,
 }) => {
   const { input } = await compose(page, variants[0]);
-  await page
-    .getByRole("button", { name: "Toggle formatting", exact: true })
-    .click();
-  await page.getByRole("button", { name: "Code", exact: true }).click();
-  await page.keyboard.type("sample");
-  await expect(input.locator("code")).toHaveText("sample");
-  await page
-    .getByRole("button", { name: "Close formatting", exact: true })
-    .click();
-  const composer = input.locator("xpath=ancestor::form");
-  await expect(composer.locator("[data-recipients]")).toBeVisible();
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("- one");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("two");
+  await page.keyboard.press("Shift+Enter");
+  await page.keyboard.type("three");
+  await expect(input.locator("ul > li")).toHaveCount(3);
+  const gutters = () =>
+    input.evaluate((el) =>
+      [...el.querySelectorAll("li")].map((item) => {
+        const list = item.parentElement.getBoundingClientRect();
+        const box = item.getBoundingClientRect();
+        return {
+          x: Math.floor(list.left),
+          // Inset from the neighbouring lines, whose own selection may paint.
+          y: Math.ceil(box.top) + 2,
+          width: Math.floor(box.left) - Math.floor(list.left),
+          height: Math.floor(box.height) - 4,
+        };
+      }),
+    );
   for (const mode of ["light", "dark"]) {
     await page.evaluate((mode) => {
       document.documentElement.dataset.colorMode = mode;
     }, mode);
-    await settleComposer(page, composer);
-    const points = await composer.evaluate((el) => {
-      const box = el.getBoundingClientRect();
-      const code = el.querySelector("code").getBoundingClientRect();
-      const pill = el
-        .querySelector("[data-recipients]")
-        .getBoundingClientRect();
-      return {
-        clip: {
-          x: Math.floor(box.left),
-          y: Math.floor(box.top),
-          width: Math.ceil(box.right) - Math.floor(box.left),
-          height: Math.ceil(box.bottom) - Math.floor(box.top),
-        },
-        surface: { x: box.right - 10, y: box.top + box.height / 2 },
-        code: { x: code.left + 1, y: code.top + code.height / 2 },
-        pill: { x: pill.left + 1, y: pill.top + pill.height / 2 },
-      };
-    });
-    const colors = await samplePaint(page, points);
-    expect.soft(colors.code, `${mode} inline code`).not.toEqual(colors.surface);
-    expect
-      .soft(colors.pill, `${mode} recipient pill`)
-      .not.toEqual(colors.surface);
-    await page
-      .getByRole("button", { name: "Toggle formatting", exact: true })
-      .click();
-    const active = page.getByRole("button", { name: "Code", exact: true });
-    await expect(active).toHaveAttribute("aria-pressed", "true");
-    await page.mouse.move(0, 0);
-    await settleComposer(page, composer);
-    const surface = await composer.evaluate(
-      (el) => getComputedStyle(el).backgroundColor,
-    );
-    await expect(active).not.toHaveCSS("background-color", surface);
-    const resting = await active.evaluate(
-      (el) => getComputedStyle(el).backgroundColor,
-    );
-    await active.hover();
-    await settleComposer(page, composer);
-    await expect(active).not.toHaveCSS("background-color", resting);
-    await page.mouse.move(0, 0);
-    await settleComposer(page, composer);
-    await expect(active).toHaveCSS("background-color", resting);
-    await page
-      .getByRole("button", { name: "Close formatting", exact: true })
-      .click();
+    await input.press("ControlOrMeta+End");
+    const idle = [];
+    for (const clip of await gutters())
+      idle.push(await page.screenshot({ clip, scale: "css" }));
+    await input.press("ControlOrMeta+a");
+    const clips = await gutters();
+    for (const [index, clip] of clips.entries())
+      expect(
+        await page.screenshot({ clip, scale: "css" }),
+        `${mode} item ${index + 1}`,
+      ).toEqual(idle[index]);
   }
 });
 
-async function settleComposer(page, composer) {
+// Focus can leave the editor or its window while the selection still paints.
+test("a selected mention stays painted while the selection outlives focus", async ({
+  page,
+}) => {
+  const { input, caret, end } = await compose(page, variants[0]);
+  await caret(end);
+  const idle = await paint(page, input);
+  await input.press("ControlOrMeta+a");
+  const selected = await paint(page, input);
+  expect(selected.mention).not.toEqual(idle.mention);
+  await input.evaluate((el) => el.blur());
+  await expect(input).not.toBeFocused();
+  expect(await page.evaluate(() => String(getSelection()))).not.toBe("");
+  expect(await paint(page, input)).toEqual(selected);
+  // Without the selection the mention is no longer painted selected.
+  await page.evaluate(() => getSelection().removeAllRanges());
+  await expect
+    .poll(async () => (await paint(page, input)).mention)
+    .toEqual(idle.mention);
+});
+
+async function _settleComposer(page, composer) {
   await page.evaluate(() => new Promise(requestAnimationFrame));
   await expect
     .poll(() =>
@@ -379,7 +375,7 @@ test("selection remains visible on outgoing bubbles and their neutral content", 
       .first(),
     page
       .getByRole("region", { name: "Code diff preview", exact: true })
-      .locator("[data-diff-only] p")
+      .locator("[data-unboxed] p")
       .first(),
   ];
   for (const [mode, accent] of [

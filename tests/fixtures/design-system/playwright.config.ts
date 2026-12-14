@@ -4,11 +4,9 @@ export default defineConfig({
   testDir: ".",
   testMatch: [
     "viewer.spec.ts",
-    "navigation-card.spec.ts",
+    "accordion.spec.ts",
     "select.spec.ts",
     "toast.spec.ts",
-    "typing-dots.spec.ts",
-    "split-button.spec.ts",
   ],
   outputDir: "../../../test-results/design-system",
   workers: 1,

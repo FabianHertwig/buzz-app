@@ -1,9 +1,17 @@
+import { LineBuffer } from "../../shared/line-buffer";
+import { writeJSON } from "../../features/agent-protection/json-stream";
 // The Pi host (host.mjs): one process for every Pi agent here, started when
 // something needs it, spoken to over stdio, one JSON message a line. Requests
 // go both ways: the plugin asks the host to run turns, and the host asks the
 // plugin to run the Buzz tools, so the process holds no Buzz key.
 import type { AgentProtection } from "../../features/agent-protection/service";
-import { protectionEnvironment } from "../../features/agent-protection/native-bridge";
+import type { GatewayProfile } from "../../features/agents/gateway/contract";
+import { pubkeyOf } from "../../features/agents/membership";
+import { hasOwnEnv } from "../agents/agent-env";
+import {
+  protectionChannel,
+  protectionEnvironment,
+} from "../../features/agent-protection/native-bridge";
 import type { Context } from "../../buzz-mcp/client";
 import type {
   HostProcess,
@@ -23,6 +31,9 @@ export type ToolCall = Readonly<{
   conversation: number;
   /** Where the tools default to for that conversation. */
   context: Context;
+  /** That conversation's context size when it called: the tokens of its
+   * latest model call; absent when unknown. */
+  contextTokens?: number;
   name: string;
   arguments: Record<string, unknown>;
 }>;
@@ -35,7 +46,7 @@ export type ToolResult = Readonly<{
 export type PiEvent = Readonly<
   { agent: string; conversation: number } & (
     | { type: "placed"; request: string; entry: number }
-    | { type: "step"; tool: string; target?: string }
+    | { type: "step"; tool: string; target?: string; origin?: "buzz" }
   )
 >;
 export type PiHookCall = Readonly<{
@@ -44,14 +55,85 @@ export type PiHookCall = Readonly<{
   event: "beforeTool" | "afterTool";
   input: unknown;
 }>;
+/** The host asks for a gateway mode run's binding and Buzz context before it
+ * submits the run, and whether the run's binding is still admitted before
+ * each of its model requests. */
+export type PiGatewayCall = Readonly<
+  | {
+      op: "bind";
+      agent: string;
+      event: "resume" | "reset" | "new_generation" | "standalone";
+      saved: unknown;
+      turn: unknown;
+    }
+  | { op: "admit"; agent: string; binding: unknown }
+  /** The gateway refused a request made at that eligibility revision. */
+  | { op: "deny"; agent: string; revision: unknown }
+>;
+export type PiGatewayAnswer =
+  | {
+      ok: true;
+      binding?: unknown;
+      bundle?: Record<string, string>;
+      persist?: boolean;
+      /** The eligibility revision an admission holds at. */
+      revision?: number;
+      /** Where an admitted request goes: the gateway's root for Pi, ahead
+       * of each protocol's path, and the build's header profile. */
+      root?: string;
+      /** The gateway's root for each pass-through provider, ahead of the
+       * provider's own paths. */
+      passThrough?: Readonly<Record<string, string>>;
+      profile?: GatewayProfile;
+      /** Whether a refusal dropped the route's current access. */
+      applied?: boolean;
+    }
+  | { ok: false; message: string };
 type Handlers = Readonly<{
   hook?(call: PiHookCall): Promise<unknown>;
+  gateway?(call: PiGatewayCall, signal: AbortSignal): Promise<PiGatewayAnswer>;
   tool(call: ToolCall, signal: AbortSignal): Promise<ToolResult>;
   event(event: PiEvent): void;
   prompt?(call: {
     agent: string;
     request: string;
-  }): Promise<{ text: string; steer: string } | undefined>;
+    steers?: boolean;
+  }): Promise<
+    { text: string; steer: string; instructions?: string } | undefined
+  >;
+}>;
+
+/** A question a provider's sign-in asks, as Pi's login does: `select`
+ * answers with an option's `id`. */
+export type SignInPrompt = Readonly<
+  | {
+      type: "text" | "secret" | "manual_code";
+      message: string;
+      placeholder?: string;
+    }
+  | {
+      type: "select";
+      message: string;
+      options: readonly { id: string; label: string; description?: string }[];
+    }
+>;
+/** A step a provider's sign-in shows, as Pi's login does. */
+export type SignInEvent = Readonly<
+  | {
+      type: "info";
+      message: string;
+      links?: readonly { url: string; label?: string }[];
+    }
+  | { type: "auth_url"; url: string; instructions?: string }
+  | { type: "device_code"; userCode: string; verificationUri: string }
+  | { type: "progress"; message: string }
+>;
+/** Who answers a sign-in: `prompt`'s signal ends a question the sign-in no
+ * longer waits for, and `signal` the whole sign-in. */
+export type SignIn = Readonly<{
+  signal: AbortSignal;
+  prompt(prompt: SignInPrompt, signal: AbortSignal): Promise<string>;
+  notify(event: SignInEvent): void;
 }>;
 
 /** The host stopped after it started; its runs continue in the next one. */
@@ -95,7 +177,7 @@ type ProtectedLaunch = {
 };
 type Connection = {
   lifetime: AbortController;
-  /** Security checks and tool calls the host can cancel, by request id. */
+  /** Tool calls the host can cancel, by request id. */
   checks: Map<number | string, AbortController>;
   process: HostProcess;
   calls: Map<
@@ -118,12 +200,23 @@ async function credentialed(connection: Connection, params: object) {
 
 export class Pi {
   private connection: Promise<Connection> | undefined;
+  /** Counts started hosts, so only the current one's exit clears it. */
+  private generation = 0;
   private requests = 0;
   private stopped = false;
+  /** Each agent's worker: `pi` is its own host (protected, or with its own
+   * environment variables), else it uses this one. `on` is the host start an
+   * unprotected route was chosen for: its exit lets the next request choose
+   * again, as does an own host's exit. */
   private hosts = new Map<
     string,
-    Promise<{ key: string; pi: Pi | undefined }>
+    Promise<{ key: string; pi: Pi | undefined; on?: Promise<Connection> }>
   >();
+  /** Counts each agent's retirements, so a start that waited across one
+   * starts nothing. */
+  private retirements = new Map<string, number>();
+  /** Sign-ins in progress, by the ID the host asks their questions with. */
+  private signIns = new Map<string, SignIn>();
 
   constructor(
     private readonly spawn: () => Spawn,
@@ -132,6 +225,8 @@ export class Pi {
       agent: string,
     ) => AgentProtection | undefined,
     private readonly protectedLaunch?: ProtectedLaunch,
+    /** The agent whose own environment variables this host starts with. */
+    private readonly envAgent?: string,
   ) {}
 
   /** Asks the host, starting it first if it is not running. */
@@ -142,19 +237,38 @@ export class Pi {
       const gate = this.protection(agent);
       gate?.assertAvailable();
       const prior = this.hosts.get(agent);
+      const retirement = this.retirements.get(agent) ?? 0;
       const next = (async () => {
         const previous = await prior?.catch(() => undefined);
-        if (previous?.key === (gate?.key ?? "")) return previous;
+        if (gate && previous?.key === (gate.key ?? "")) return previous;
+        // An unprotected route holds while the host it was chosen with runs.
+        if (
+          previous &&
+          !gate &&
+          (previous.key === "env"
+            ? !!previous.pi?.running()
+            : previous.key === "" && previous.on === this.connection)
+        )
+          return previous;
         if (previous?.pi) await previous.pi.dispose();
         else if (this.connection) await this.rawRequest("close", { agent });
+        // Unreadable is none; the next start reads again.
+        const own = !gate && (await hasOwnEnv(agent)) === true;
+        // An answer that outlived a retirement or dispose starts nothing.
+        if (this.stopped || (this.retirements.get(agent) ?? 0) !== retirement)
+          throw new Error("Pi has stopped");
         const pi = gate
           ? new Pi(this.spawn, this.handlers, undefined, {
               agent,
               gate,
               runtime: () => this.rawRequest<RuntimeInfo>("runtime"),
             })
-          : undefined;
-        return { key: gate?.key ?? "", pi };
+          : own
+            ? new Pi(this.spawn, this.handlers, undefined, undefined, agent)
+            : undefined;
+        const on = pi ? undefined : this.connect();
+        on?.catch(() => undefined);
+        return { key: gate?.key ?? (own ? "env" : ""), pi, ...(on && { on }) };
       })();
       this.hosts.set(agent, next);
       const child = (await next).pi;
@@ -162,9 +276,29 @@ export class Pi {
     }
     return this.rawRequest<T>(method, params);
   }
+  /** Signs in to `provider` with Pi's own sign-in, which `signIn` answers. */
+  async signIn(provider: string, signIn: SignIn) {
+    signIn.signal.throwIfAborted();
+    const id = crypto.randomUUID();
+    this.signIns.set(id, signIn);
+    const cancel = () =>
+      void this.request("cancel-sign-in", { id }).catch(() => undefined);
+    signIn.signal.addEventListener("abort", cancel, { once: true });
+    try {
+      await this.request("sign-in", { provider, id });
+    } finally {
+      signIn.signal.removeEventListener("abort", cancel);
+      this.signIns.delete(id);
+    }
+  }
+  /** Whether its host started and has not exited or failed to start. */
+  private running() {
+    return !!this.connection;
+  }
   /** Ends the old worker without resolving a possibly newer policy first. */
   async retire(agent: string) {
     const prior = this.hosts.get(agent);
+    this.retirements.set(agent, (this.retirements.get(agent) ?? 0) + 1);
     const retired = (async () => {
       const previous = await prior?.catch(() => undefined);
       if (previous?.pi) await previous.pi.dispose();
@@ -182,14 +316,14 @@ export class Pi {
     const answer = new Promise<unknown>((resolve, reject) =>
       connection.calls.set(id, { resolve, reject }),
     );
-    void connection.process
-      .write(`${JSON.stringify({ id, method, params })}\n`)
-      .catch((error: unknown) => {
+    void writeJSON(connection.process, { id, method, params }).catch(
+      (error: unknown) => {
         connection.calls
           .get(id)
           ?.reject(new Error(`Pi did not take that: ${error}`));
         connection.calls.delete(id);
-      });
+      },
+    );
     return answer as Promise<T>;
   }
 
@@ -215,7 +349,7 @@ export class Pi {
   private connect(): Promise<Connection> {
     if (this.stopped) return Promise.reject(new Error("Pi has stopped"));
     if (!this.connection) {
-      const connecting = this.start();
+      const connecting = this.start(++this.generation);
       this.connection = connecting;
       // One that failed to start is tried again by the next request.
       connecting.catch(() => {
@@ -225,7 +359,7 @@ export class Pi {
     return this.connection;
   }
 
-  private async start(): Promise<Connection> {
+  private async start(generation: number): Promise<Connection> {
     let ready!: () => void;
     let isReady = false;
     const started = new Promise<void>((resolve) => {
@@ -234,7 +368,7 @@ export class Pi {
         resolve();
       };
     });
-    let buffer = "";
+    const stdout = new LineBuffer();
     let stderr = "";
     const connection: Connection = {
       lifetime: new AbortController(),
@@ -242,18 +376,43 @@ export class Pi {
       calls: new Map(),
       process: undefined as unknown as HostProcess,
     };
+    const evidence =
+      this.protectedLaunch && protectionChannel(this.protectedLaunch.gate);
+    connection.lifetime.signal.addEventListener(
+      "abort",
+      () => evidence?.close(),
+      { once: true },
+    );
     const handle = (message: Message) => {
-      if (message.method === "security_cancel") {
+      if (message.method?.startsWith("buzz/security/evidence/")) {
+        if (!evidence) {
+          void connection.process.kill();
+          return;
+        }
+        void evidence
+          .handler(message)
+          .then(
+            (reply) => connection.process.write(JSON.stringify(reply) + "\n"),
+            () =>
+              connection.process.write(
+                JSON.stringify({
+                  id: message.id,
+                  error: "Security evidence transfer failed",
+                }) + "\n",
+              ),
+          )
+          .catch(() => connection.process.kill());
+      } else if (message.method === "security_cancel") {
         connection.checks.get((message.params as { id: string }).id)?.abort();
-      } else if (message.method === "security" && message.id !== undefined) {
-        void this.security(connection, message.id, message.params);
       } else if (message.method === "ready") ready();
       else if (message.method === "event")
         this.handlers.event(message.params as PiEvent);
       else if (
         (message.method === "tool" ||
           message.method === "prompt" ||
-          message.method === "hook") &&
+          message.method === "hook" ||
+          message.method === "gateway" ||
+          message.method === "sign-in") &&
         message.id !== undefined
       )
         void this.answer(
@@ -293,14 +452,20 @@ export class Pi {
       import {join} from 'node:path';
       import {pathToFileURL} from 'node:url';
       import {builtinModels} from '@earendil-works/pi-ai/providers/all';
-      const {AuthFile,serve}=await import(pathToFileURL(${JSON.stringify(runtime.file)}).href);
+      const {AuthFile,databricksProvider,serve}=await import(pathToFileURL(${JSON.stringify(runtime.file)}).href);
       const key=createHash('sha256').update(${JSON.stringify(protectedLaunch.gate.stateKey)}).digest('hex');
-      const {stop}=serve({data:join(${JSON.stringify(runtime.data)},'protected-v1',key),dir:${JSON.stringify(runtime.auth)},protectedAgent:${JSON.stringify(protectedLaunch.agent)},models:builtinModels({credentials:new AuthFile(join(${JSON.stringify(runtime.auth)},'auth.json'))})});
+      const models=builtinModels({credentials:new AuthFile(join(${JSON.stringify(runtime.auth)},'auth.json'))});
+      models.setProvider(databricksProvider());
+      const {stop}=serve({data:join(${JSON.stringify(runtime.data)},'protected-v1',key),dir:${JSON.stringify(runtime.auth)},protectedAgent:${JSON.stringify(protectedLaunch.agent)},models});
       process.on('SIGTERM',stop);
     `
         : undefined;
     const processId = boot ? "pi-protected-sh" : windows ? "node" : "pi-sh";
     const starting = this.spawn()(processId, {
+      ...(!boot && {
+        secrets: ["agent-env"],
+        ...(this.envAgent && { envAgent: pubkeyOf(this.envAgent) }),
+      }),
       args:
         boot && runtime
           ? [
@@ -338,12 +503,8 @@ export class Pi {
           }
         : {}),
       onStdout: (data) => {
-        buffer += data;
-        let newline = buffer.indexOf("\n");
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline).trim();
-          buffer = buffer.slice(newline + 1);
-          newline = buffer.indexOf("\n");
+        for (const raw of stdout.lines(data)) {
+          const line = raw.trim();
           if (!line) continue;
           try {
             handle(JSON.parse(line));
@@ -385,8 +546,8 @@ export class Pi {
       for (const call of connection.calls.values())
         call.reject(connection.gone);
       connection.calls.clear();
-      // The next request starts another.
-      this.connection = undefined;
+      // The next request starts another, unless one already has.
+      if (this.generation === generation) this.connection = undefined;
       ready();
     });
     await started;
@@ -394,68 +555,71 @@ export class Pi {
     return connection;
   }
 
-  private async security(
-    connection: Connection,
-    id: number | string,
-    raw: unknown,
+  /** Asks a sign-in's question, or shows it a step, for the host. */
+  private async answerSignIn(
+    {
+      id,
+      prompt,
+      event,
+    }: { id: string; prompt?: SignInPrompt; event?: SignInEvent },
+    signal: AbortSignal,
   ) {
-    const controller = new AbortController();
-    const signal = AbortSignal.any([
-      controller.signal,
-      connection.lifetime.signal,
-    ]);
-    if (connection.checks.has(id)) {
-      await connection.process.kill();
-      return;
-    }
-    connection.checks.set(id, controller);
-    let allowed = false;
-    try {
-      const request = raw as {
-        agent: string;
-        action: Parameters<AgentProtection["check"]>[0];
-      };
-      if (!this.protectedLaunch || request.agent !== this.protectedLaunch.agent)
-        throw new Error("No matching protected agent");
-      await this.protectedLaunch.gate.check(request.action, signal);
-      allowed = !signal.aborted;
-    } catch {
-      /* Native checks fail closed. */
-    } finally {
-      connection.checks.delete(id);
-    }
-    if (!connection.gone)
-      await connection.process
-        .write(`${JSON.stringify({ id, result: allowed })}\n`)
-        .catch(() => undefined);
+    const signIn = this.signIns.get(id);
+    if (!signIn) throw new Error("That sign-in has ended");
+    if (event) signIn.notify(event);
+    if (!prompt) return null;
+    return signIn.prompt(prompt, AbortSignal.any([signal, signIn.signal]));
   }
 
   /** Runs a Buzz tool the host called, and sends it the result. */
   private async answer(
     connection: Connection,
     id: number | string,
-    method: "tool" | "prompt" | "hook",
+    method: "tool" | "prompt" | "hook" | "gateway" | "sign-in",
     params: unknown,
   ) {
     let message: Message;
-    // A stopped run or a lost host cancels the Buzz tool it called.
+    // A stopped run or a lost host cancels the Buzz tool or gateway check it
+    // called.
     const controller = new AbortController();
     const signal = AbortSignal.any([
       controller.signal,
       connection.lifetime.signal,
     ]);
-    if (method === "tool") connection.checks.set(id, controller);
+    if (method === "tool" || method === "gateway" || method === "sign-in")
+      connection.checks.set(id, controller);
     try {
       message = {
         id,
         result:
           method === "hook"
             ? ((await this.handlers.hook?.(params as PiHookCall)) ?? null)
-            : method === "tool"
-              ? await this.handlers.tool(params as ToolCall, signal)
-              : ((await this.handlers.prompt?.(
-                  params as { agent: string; request: string },
-                )) ?? false),
+            : method === "gateway"
+              ? ((await this.handlers.gateway?.(
+                  params as PiGatewayCall,
+                  signal,
+                )) ?? {
+                  ok: false,
+                  message: "The model gateway is not available here",
+                })
+              : method === "tool"
+                ? await this.handlers.tool(params as ToolCall, signal)
+                : method === "sign-in"
+                  ? await this.answerSignIn(
+                      params as {
+                        id: string;
+                        prompt?: SignInPrompt;
+                        event?: SignInEvent;
+                      },
+                      signal,
+                    )
+                  : ((await this.handlers.prompt?.(
+                      params as {
+                        agent: string;
+                        request: string;
+                        steers?: boolean;
+                      },
+                    )) ?? false),
       };
     } catch (error) {
       message = {

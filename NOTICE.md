@@ -24,16 +24,19 @@ The shell palette and proportions are adapted from the supplied Buzz screenshots
 
 `public/bestie.png` is the snake portrait supplied by the user for the shell.
 
-`public/shell-gradient.png` is the background image supplied by Wes for the bento
-shell on 2026-09-09 (SHA-256
-`618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`).
-The repeating dots are drawn in CSS, not baked into the image.
+`tests/fixtures/attachment-media/portrait.png` (formerly `public/shell-gradient.png`,
+SHA-256 `618ce821eaea22dd30bddb0c2a933284f0a49f6b4f0cefff5ae0b51e2b3ea651`) was
+originally supplied by Wes on 2026-09-09 as a shell background and is now retained
+only as a portrait-aspect (`564×1002`) test fixture.
 
 The Emoji Mart picker configuration and search-input focus/correction behavior in
 `src/features/messages/emoji-mart.ts` are adapted from Block Buzz
 `desktop/src/features/custom-emoji/ui/EmojiPicker.tsx` at revision
 `b9392d9d78744df365f9276e1ffe8c1baa5ea903`. The adapter adds scoped custom IDs,
 explicit dictionary cleanup, and lazy loading for the session-owned catalog.
+
+The chart grammar, option sanitizer and data-row tables in `src/bundled/charts`
+are adapted from a Charts plugin by Alessandro Joabar (GitHub `sandro-sq`).
 
 OneDrive is a trademark of Microsoft.
 
@@ -85,14 +88,6 @@ brand kit (https://cdn.openai.com/brand/openai-logos.zip,
 `SVGs/OAI_OpenAI-Blossom_Black.svg`) to identify OpenAI's Codex harness. This
 app changes the fill to `currentColor` and crops the viewBox to the mark.
 OpenAI and the Blossom logo are trademarks of OpenAI.
-
-Hermes Agent: the bundled `icons/hermes.png` is reused unchanged from Block Buzz's
-`desktop/public/harness-logos/hermes.png`. Its upstream is
-[NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent), revision
-`6ad632b`, `website/static/img/logo.png`, MIT © 2025 Nous Research. Old Buzz
-cropped the border, padded it to square, resized to 64×64 and quantised it to
-16 colours. The MIT license terms above also apply to this artwork, with the
-Nous Research copyright notice.
 
 Builderlab: the Builderlab Event 2026 mark was supplied by Taylor Ho as native
 Figma SVG exports on October 29, 2026. Builderlab is a mark of Block, Inc.
@@ -258,3 +253,30 @@ INCLUDING ANY GENERAL, SPECIAL, INDIRECT, INCIDENTAL, OR CONSEQUENTIAL
 DAMAGES, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING
 FROM, OUT OF THE USE OR INABILITY TO USE THE FONT SOFTWARE OR FROM
 OTHER DEALINGS IN THE FONT SOFTWARE.
+
+The fuzzy matching and scoring in `src/features/search/fuzzy/match.ts` are ported from
+[fzf](https://github.com/junegunn/fzf)'s `src/algo/algo.go` (`FuzzyMatchV1` and
+`calculateScore`, including its scoring constants and character classes).
+fzf is used under the MIT License:
+
+> The MIT License (MIT)
+>
+> Copyright (c) 2013-2026 Junegunn Choi
+>
+> Permission is hereby granted, free of charge, to any person obtaining a copy
+> of this software and associated documentation files (the "Software"), to deal
+> in the Software without restriction, including without limitation the rights
+> to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+> copies of the Software, and to permit persons to whom the Software is
+> furnished to do so, subject to the following conditions:
+>
+> The above copyright notice and this permission notice shall be included in
+> all copies or substantial portions of the Software.
+>
+> THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+> IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+> FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+> AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+> LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+> OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+> THE SOFTWARE.

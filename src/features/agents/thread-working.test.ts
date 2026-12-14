@@ -8,7 +8,10 @@ const agent = "a".repeat(64),
   root = "b".repeat(64),
   request = "c".repeat(64),
   sibling = "d".repeat(64);
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 function fixture() {
   vi.useFakeTimers();
   vi.setSystemTime(1_800_000_000_000);
@@ -178,3 +181,25 @@ it("keeps the public indicator when the activity plugin is unavailable", () => {
     agent,
   ]);
 });
+it("indexes a published snapshot's turns and records once in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const f = fixture();
+  f.message();
+  f.send("turn_started");
+  const snapshot = f.snapshot();
+  const turns = snapshot.turns as Mutable<typeof snapshot.turns>;
+  const records = snapshot.records as Mutable<typeof snapshot.records>;
+  expect(f.thread([])).toEqual([agent]);
+  expect(requestWork(snapshot, "channel", request).map((w) => w.agent)).toEqual(
+    [agent],
+  );
+  turns[0] = { ...turns[0], requests: [] } as (typeof turns)[number];
+  expect(f.thread([])).toEqual([agent]);
+  const first = records[0] as (typeof records)[number];
+  records.push({ ...first, id: "e".repeat(64), agent: sibling });
+  expect(requestWork(snapshot, "channel", request).map((w) => w.agent)).toEqual(
+    [agent],
+  );
+  f.activity.dispose();
+});
+type Mutable<T> = { -readonly [K in keyof T]: T[K] };

@@ -4,14 +4,18 @@ import type { Agents } from "../../features/agents/service";
 import {
   templateAgents,
   useChannelTemplates,
+  type ChannelTemplate,
 } from "../../features/channel-templates/local";
+import {
+  channelDefaults,
+  projectDefault,
+  projectTemplateId,
+} from "../../features/solo/workspace";
 import { Select } from "../../shared/design-system/ui/Select";
 import { useTeams } from "../../features/agents/react";
 import { useAgentChoices } from "../../features/agents/use-choices";
-import {
-  templateAgentChoices,
-  type AgentChoicesSnapshot,
-} from "../../features/agents/choices";
+import { templateEvidence } from "../../features/channel-templates/useTemplateAgents";
+import { templateAgentChoices } from "../../features/agents/choices";
 import {
   useEffect,
   useId,
@@ -22,6 +26,7 @@ import {
   type RefObject,
 } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
+import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import { Dialog } from "../../shared/design-system/ui/Dialog";
 import {
   ChannelPrivacyConfirmation,
@@ -62,20 +67,6 @@ type Props = {
 export function CreateChannelDialog(props: Props) {
   // Each opening owns its callbacks. Closing/reopening cannot revive an old editor.
   return props.open ? <OpenCreateChannelDialog {...props} /> : null;
-}
-/** Templates add members only from ready inventory and archive evidence. */
-function templateEvidence(choices: AgentChoicesSnapshot) {
-  const ready =
-    choices.templates.status === "ready" && choices.archives.status === "ready";
-  return {
-    ready,
-    // Still being read, as opposed to failed or unavailable.
-    checking:
-      !ready &&
-      (choices.templates.pending ||
-        choices.archives.status === "idle" ||
-        choices.archives.status === "loading"),
-  };
 }
 function OpenCreateChannelDialog({
   open,
@@ -122,12 +113,68 @@ function OpenCreateChannelDialog({
   const [error, setError] = useState("");
   const [groupId, setGroupId] = useState("");
   const [starred, setStarred] = useState(false);
-  const templates = useChannelTemplates();
+  const loadDefaults = !!initialGroup && session.channelKit.available;
+  const channelTemplates = useChannelTemplates();
+  const [workspaceTemplate, setWorkspaceTemplate] = useState<ChannelTemplate>();
+  // Workspace instructions start a channel's Canvas unless unticked.
+  const [shareWorkspaceInstructions, setShareWorkspaceInstructions] =
+    useState(true);
+  const [loadingDefaults, setLoadingDefaults] = useState(loadDefaults);
+  const [defaultsError, setDefaultsError] = useState("");
+  const [defaultsAttempt, setDefaultsAttempt] = useState(0);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: Retry reloads the same workspace.
+  useEffect(() => {
+    if (!loadDefaults) return;
+    let active = true;
+    setLoadingDefaults(true);
+    setDefaultsError("");
+    void (async () => {
+      await session.channelKit.refresh();
+      const kit = session.channelKit.snapshot();
+      if (kit.status !== "ready")
+        throw new Error(kit.error ?? "Workspace defaults could not load.");
+      const preferred = projectDefault(
+        kit.entries,
+        await projectTemplateId(initialGroup),
+        session.sidebarPreferences.snapshot().data?.legacyTemplates?.[
+          initialGroup
+        ],
+        true,
+      );
+      if (!active || !preferred) return;
+      setWorkspaceTemplate({
+        ...channelDefaults(preferred, kit.entries),
+        name: "Workspace defaults",
+        teams: [],
+      });
+    })()
+      .catch((reason: unknown) => {
+        if (active)
+          setDefaultsError(
+            reason instanceof Error ? reason.message : String(reason),
+          );
+      })
+      .finally(() => {
+        if (active) setLoadingDefaults(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [defaultsAttempt, initialGroup, loadDefaults, session]);
+  const templates = workspaceTemplate
+    ? [
+        workspaceTemplate,
+        ...channelTemplates.filter(({ id }) => id !== workspaceTemplate.id),
+      ]
+    : channelTemplates;
   const teams = useTeams(agents);
-  const [chosenTemplate, setTemplateId] = useState("");
+  const [chosenTemplate, setTemplateId] = useState<string>();
   // A template deleted meanwhile, here or in another window, is no choice.
-  const template = templates.find((item) => item.id === chosenTemplate);
+  const template = templates.find(
+    (item) => item.id === (chosenTemplate ?? workspaceTemplate?.id),
+  );
   const templateId = template?.id ?? "";
+  const usesWorkspaceDefaults = !!template && template === workspaceTemplate;
   // A template names agents and teams' members; which are the owner's agents in
   // this community is the shared selection's call, under the policy session
   // setup applies.
@@ -177,7 +224,10 @@ function OpenCreateChannelDialog({
   };
   const templateSetup = template && {
     agents: templateAgents(template, teams, new Set(agentNames.keys())),
-    canvas: template.canvas,
+    canvas:
+      usesWorkspaceDefaults && !shareWorkspaceInstructions
+        ? ""
+        : template.canvas,
   };
   const templateNote =
     templateSetup &&
@@ -216,7 +266,8 @@ function OpenCreateChannelDialog({
     setError("");
     setGroupId(initialGroup);
     setStarred(initialStarred);
-    setTemplateId("");
+    setTemplateId(undefined);
+    setShareWorkspaceInstructions(true);
   }, [open, initialGroup, initialStarred]);
 
   const normalizedName = canonicalDetailsName(name);
@@ -225,14 +276,20 @@ function OpenCreateChannelDialog({
     description,
     visibility: privateChannel ? "private" : "public",
   });
-  const invalid = Object.values(errors).some(Boolean) || unresolved;
+  const invalid =
+    Object.values(errors).some(Boolean) ||
+    unresolved ||
+    (chosenTemplate === undefined && (loadingDefaults || !!defaultsError));
 
   const dirty =
     name !== "" ||
     description !== "" ||
     privateChannel ||
     lifetime !== "ongoing" ||
-    templateId !== "";
+    groupId !== initialGroup ||
+    !shareWorkspaceInstructions ||
+    (chosenTemplate !== undefined &&
+      chosenTemplate !== (workspaceTemplate?.id ?? ""));
   const requestClose = () => {
     if (busy) return;
     if (privacyChoice) setPrivacyChoice(undefined);
@@ -253,8 +310,8 @@ function OpenCreateChannelDialog({
       )
         throw new Error(
           groupsReady
-            ? "This group is no longer available. Close this dialog and create from another sidebar group or Channels."
-            : "Wait for saved sidebar groups to load, then try again.",
+            ? "This workspace is no longer available. Choose another workspace or Team."
+            : "Wait for saved workspaces to load, then try again.",
         );
       await onCreate({
         name: normalizedName,
@@ -302,7 +359,6 @@ function OpenCreateChannelDialog({
             ? { key: "privacy", scale: 0.95 }
             : { key: "details", scale: 1.05 }
       }
-      headerGap="compact"
       footerGap={privacyChoice ? "compact" : "default"}
       preventClose={busy}
       title={
@@ -332,7 +388,9 @@ function OpenCreateChannelDialog({
                     />{" "}
                   </>
                 ) : null}
-                {starred ? "Starred" : (destination?.name ?? "saved group")}
+                {starred
+                  ? "Favorites"
+                  : (destination?.name ?? "saved workspace")}
               </>
             )}
           </span>
@@ -461,16 +519,59 @@ function OpenCreateChannelDialog({
               setError("");
             }}
           />
-          {templates.length > 0 && (
+          {initialGroup && (
+            <Select
+              label="Destination workspace"
+              variant="field"
+              value={groupId}
+              groups={[
+                {
+                  label: "",
+                  options: [
+                    { value: "", label: "Team" },
+                    ...(groupId && !destination
+                      ? [{ value: groupId, label: "Saved workspace" }]
+                      : []),
+                    ...destinations.map(({ id, name }) => ({
+                      value: id,
+                      label: name,
+                    })),
+                  ],
+                },
+              ]}
+              onValueChange={(value) => {
+                if (!editing.current) return;
+                setGroupId(value);
+                setError("");
+              }}
+            />
+          )}
+          {defaultsError && chosenTemplate === undefined && (
+            <p role="alert">
+              {defaultsError}{" "}
+              <Button
+                size="xs"
+                onClick={() => setDefaultsAttempt(defaultsAttempt + 1)}
+              >
+                Retry
+              </Button>{" "}
+              <Button size="xs" onClick={() => setTemplateId("")}>
+                Use no template
+              </Button>
+            </p>
+          )}
+          {(templates.length > 0 || loadingDefaults) && (
             <div ref={templateField} style={{ display: "contents" }}>
               <Select
                 label="Template"
                 variant="field"
                 value={templateId}
                 description={
-                  checkingAgents
-                    ? "Checking which of its agents are in this community…"
-                    : templateNote
+                  loadingDefaults && chosenTemplate === undefined
+                    ? "Loading workspace defaults…"
+                    : checkingAgents
+                      ? "Checking which of its agents are in this community…"
+                      : templateNote
                 }
                 error={
                   (unresolved && !checkingAgents) ||
@@ -506,10 +607,18 @@ function OpenCreateChannelDialog({
                 onValueChange={(value) => {
                   if (!editing.current) return;
                   setTemplateId(value);
+                  setShareWorkspaceInstructions(true);
                   setError("");
                 }}
               />
             </div>
+          )}
+          {usesWorkspaceDefaults && template.canvas.trim() && (
+            <Checkbox
+              label="Copy workspace instructions to the shared Canvas"
+              checked={shareWorkspaceInstructions}
+              onCheckedChange={setShareWorkspaceInstructions}
+            />
           )}
           <ChannelDurationField
             temporary={lifetime === "temporary"}

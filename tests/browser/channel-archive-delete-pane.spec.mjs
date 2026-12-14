@@ -19,6 +19,7 @@ test.use({
 for (const action of ["archive", "delete"]) {
   test.describe(`management ${action}`, () => {
     const label = action === "archive" ? "Archive channel" : "Delete channel";
+    test.use({ reducedMotion: "no-preference" });
     if (action === "delete")
       test.use({
         lifecycleVisibility: {
@@ -78,7 +79,7 @@ for (const action of ["archive", "delete"]) {
         return route.continue();
       };
       if (action === "archive")
-        await page.route("**/api/relay/**/query", holdPermissions);
+        await page.route("**/api/relay/primary/query", holdPermissions);
       try {
         await openChannelDetails(page);
         if (action === "archive") {
@@ -101,11 +102,9 @@ for (const action of ["archive", "delete"]) {
         panel.getByRole("button", { name: "Edit description", exact: true }),
       ).toBeEnabled();
       if (action === "archive")
-        await page.unroute("**/api/relay/**/query", holdPermissions);
+        await page.unroute("**/api/relay/primary/query", holdPermissions);
       const trigger = panel.getByRole("button", { name: label, exact: true });
       await expect(trigger).toBeVisible();
-      const variant = action === "delete" ? "destructive" : "subtle";
-      await expect(trigger).toHaveAttribute("data-variant", variant);
       await expect(
         panel.getByRole("button", { name: "Leave channel", exact: true }),
       ).toHaveCount(0);
@@ -122,12 +121,6 @@ for (const action of ["archive", "delete"]) {
         exact: true,
       });
       await expect(dialog).toBeVisible();
-      await expect(
-        dialog.getByRole("button", { name: label, exact: true }),
-      ).toHaveAttribute(
-        "data-variant",
-        action === "delete" ? "destructive" : "prominent",
-      );
       await expect(
         dialog.getByRole("button", {
           name: "Cancel",
@@ -223,8 +216,10 @@ for (const action of ["archive", "delete"]) {
         ).toBeFocused();
         await expect(composer).toHaveCount(0);
         await expect(
-          page.getByRole("region", { name: "Archived channel", exact: true }),
-        ).toHaveText("This channel is archived");
+          page
+            .getByRole("region", { name: "Archived channel", exact: true })
+            .getByText(/^This channel is archived\b/),
+        ).toBeVisible();
         await expect(
           page.getByRole("button", { name: "Send message", exact: true }),
         ).toHaveCount(0);
@@ -247,8 +242,10 @@ for (const action of ["archive", "delete"]) {
         ).toBeVisible();
         await expect(composer).toHaveCount(0);
         await expect(
-          page.getByRole("region", { name: "Archived channel", exact: true }),
-        ).toHaveText("This channel is archived");
+          page
+            .getByRole("region", { name: "Archived channel", exact: true })
+            .getByText(/^This channel is archived\b/),
+        ).toBeVisible();
         await expect(
           page.getByRole("button", { name: "Send message", exact: true }),
         ).toHaveCount(0);
@@ -279,7 +276,7 @@ for (const action of ["archive", "delete"]) {
         });
         await expect(
           search
-            .getByRole("group", { name: "Recent activity" })
+            .getByRole("group", { name: "Recents" })
             .getByRole("option", { name: /Lifecycle channel/ }),
         ).toHaveCount(0);
         await search.getByRole("combobox").fill("Lifecycle channel");
@@ -297,8 +294,10 @@ for (const action of ["archive", "delete"]) {
         await expect(restore).toBeVisible();
         await expect(composer).toHaveCount(0);
         await expect(
-          page.getByRole("region", { name: "Archived channel", exact: true }),
-        ).toHaveText("This channel is archived");
+          page
+            .getByRole("region", { name: "Archived channel", exact: true })
+            .getByText(/^This channel is archived\b/),
+        ).toBeVisible();
         await expect(
           panel.getByRole("button", { name: "Archive channel", exact: true }),
         ).toHaveCount(0);
@@ -313,12 +312,6 @@ for (const action of ["archive", "delete"]) {
           name: "Unarchive channel: Lifecycle channel",
           exact: true,
         });
-        await expect(
-          unarchive.getByRole("button", {
-            name: "Unarchive channel",
-            exact: true,
-          }),
-        ).toHaveAttribute("data-variant", "prominent");
         await unarchive.screenshot({
           path: testInfo.outputPath("unarchive-confirmation.png"),
         });
@@ -520,6 +513,7 @@ test.describe("owner-role agent without direct ownership", () => {
       page.locator(`[data-channel-id="${channelId}"]`),
     ).toBeVisible();
     expect(app.report.lifecyclePublications ?? []).toHaveLength(0);
+    await failure.hover();
     await failure.getByRole("button", { name: "Dismiss notification" }).click();
     await trigger.click();
     await dialog

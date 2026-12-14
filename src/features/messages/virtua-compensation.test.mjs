@@ -9,7 +9,7 @@ const source = readFileSync(
   "utf8",
 );
 const start = source.indexOf("var a, u = [], {min:");
-const end = source.indexOf("}, G = (e, t, o) => {");
+const end = source.indexOf("}, D = (e, t, o) => {");
 if (start < 0 || end < 0)
   throw new Error("Review Virtua driver extraction after version change");
 const helperStart = source.indexOf("const isMacWebKit =");
@@ -35,7 +35,7 @@ function setup({
   } = new Function(
     "navigator",
     "getComputedStyle",
-    `${helper}${core};return {store:k,layout:M,driver:D};`,
+    `${helper}${core};return {store:b,layout:T,driver:G};`,
   )({ platform, vendor, maxTouchPoints: touch, userAgent: agent }, () => ({
     direction,
   }));
@@ -96,7 +96,7 @@ function setup({
   store.h(4, 500); // measured viewport
   store.h(1, offset); // observed native scrolling
   const driver = createDriver(store, sizes, horizontal);
-  driver.F({}, viewport);
+  driver.N({}, viewport);
   return {
     store,
     sizes,
@@ -111,7 +111,7 @@ function setup({
     prepend(length = 40, buffer = 1600) {
       store.h(5, length, true);
       store.$(buffer);
-      driver.U();
+      driver.te();
     },
   };
 }
@@ -131,7 +131,7 @@ it("interrupts the actual correction before its relative DOM write, even after i
   expect(c.viewport.scrollTop).toBe(3300);
   expect(c.store.t()).toBe(4000); // no deferred extent/store policy
   expect(c.store.i(39)).toBe(3900);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toHaveLength(1);
   vi.runAllTimers();
   expect(c.style.getPropertyValue(c.axis)).toBe("");
@@ -140,7 +140,7 @@ it("interrupts the actual correction before its relative DOM write, even after i
 
 it("does not defer while scrolling or interrupt without a correction", () => {
   const c = setup();
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toHaveLength(0);
   expect(vi.getTimerCount()).toBe(0);
   c.prepend();
@@ -176,11 +176,11 @@ it("buffers below a shift frozen upward without letting those rows move the read
     expect(c.store.$(200)).toEqual([23, 32]);
     c.calls.length = 0;
     c.store.h(3, [[row, size]]);
-    c.driver.U();
+    c.driver.te();
     expect(c.calls.map((call) => call.options.top ?? null)).toEqual(
       top === null ? [] : [top],
     );
-    c.driver.R();
+    c.driver.U();
   }
 });
 
@@ -204,12 +204,12 @@ it("preserves absolute edge correction and RTL axis normalization", () => {
         priority: "important",
       },
     ]);
-    c.driver.R();
+    c.driver.U();
   }
 });
 
 it.each(["MacIntel", "Linux x86_64"])(
-  "rounds fractional end corrections outward on %s, including RTL",
+  "passes fractional end corrections directly on %s, including RTL",
   (platform) => {
     for (const horizontal of [false, true]) {
       const c = setup({
@@ -219,20 +219,20 @@ it.each(["MacIntel", "Linux x86_64"])(
         offset: 1500,
       });
       c.store.h(3, [[0, 100.75]]);
-      c.driver.U();
+      c.driver.te();
       expect(c.calls.at(-1)).toMatchObject({
         method: "scrollTo",
         options: {
-          [horizontal ? "left" : "top"]: horizontal ? -1501 : 1501,
+          [horizontal ? "left" : "top"]: horizontal ? -1500.75 : 1500.75,
           behavior: "instant",
         },
       });
-      c.driver.R();
+      c.driver.U();
     }
   },
 );
 
-it("rounds imperative end targets without rounding interior reading positions", async () => {
+it("passes imperative interior and end targets directly without rounding", async () => {
   const c = setup({ platform: "Linux x86_64", offset: 0 });
   c.store.h(
     3,
@@ -240,16 +240,16 @@ it("rounds imperative end targets without rounding interior reading positions", 
   );
   for (const [target, expected] of [
     [900.25, 900.25],
-    [1500.75, 1501],
+    [1500.75, 1500.75],
   ]) {
-    await c.driver.N(() => target, false);
+    await c.driver.ee(null, { offset: target });
     await vi.advanceTimersByTimeAsync(0);
     expect(c.calls.at(-1).options).toEqual({
       top: expected,
       behavior: "instant",
     });
   }
-  c.driver.R();
+  c.driver.U();
 });
 
 it("restores exact value and priority after overlapping corrections without touching the other axis", () => {
@@ -270,14 +270,14 @@ it("restores immediately on dispose and permits a fresh lifecycle", () => {
   const c = setup();
   c.style.setProperty(c.axis, "auto");
   c.prepend();
-  c.driver.R();
+  c.driver.U();
   expect(c.style.getPropertyValue(c.axis)).toBe("auto");
   expect(c.style.getPropertyPriority(c.axis)).toBe("");
   expect(vi.getTimerCount()).toBe(0);
-  c.driver.F({}, c.viewport);
+  c.driver.N({}, c.viewport);
   c.prepend(60);
   expect(c.calls.at(-1).overflow).toBe("hidden");
-  c.driver.R();
+  c.driver.U();
   expect(c.style.getPropertyValue(c.axis)).toBe("auto");
 });
 
@@ -294,7 +294,7 @@ it("interrupts positive and negative resize compensation at the same production 
   for (const size of [50, 150]) {
     const c = setup();
     c.store.h(3, [[0, size]]);
-    c.driver.U();
+    c.driver.te();
     expect(c.calls).toEqual([
       {
         method: "scrollBy",
@@ -303,7 +303,7 @@ it("interrupts positive and negative resize compensation at the same production 
         priority: "important",
       },
     ]);
-    c.driver.R();
+    c.driver.U();
   }
 });
 
@@ -314,14 +314,14 @@ it("does not change the imperative scheduler's smooth or instant scrolling polic
       3,
       Array.from({ length: 20 }, (_, index) => [index, 100]),
     );
-    await c.driver.N(() => 900, smooth);
+    await c.driver.ee(null, { offset: 900, smooth });
     await vi.advanceTimersByTimeAsync(0);
     expect(c.calls.at(-1).overflow).toBe("");
     expect(c.calls.at(-1).options).toEqual({
       top: 900,
       behavior: smooth ? "smooth" : "instant",
     });
-    c.driver.R();
+    c.driver.U();
     vi.clearAllTimers();
   }
 });
@@ -331,27 +331,66 @@ it("takes the absolute path for an integer offset at a fractional end when rows 
   // The last row wraps to a fractional height: the end is 1500.17, and WebKit
   // reports the reader at that bottom as 1500. Nothing above moved yet.
   c.store.h(3, [[19, 100.17]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toHaveLength(0);
   // Two rows above the viewport shrink by 80 in total. The browser's integer
-  // range ends at 1420; Virtua's fractional end is 1420.17, and the stale
-  // 1500 minus 80 falls 0.17 short of it.
+  // range ends at 1420; Virtua's fractional end is 1420.17, and r (1500) >= i
+  // (1420.17) already takes the absolute path to 1420 without a double shrink.
   c.viewport.max = 1420;
   c.store.h(3, [
     [1, 60],
     [2, 60],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([
     {
       method: "scrollTo",
-      options: { top: 1421, behavior: "instant" },
+      options: { top: 1420, behavior: "instant" },
       overflow: "",
       priority: "",
     },
   ]);
   expect(c.viewport.scrollTop).toBe(1420); // not the clamp plus the shrink again
-  c.driver.R();
+  c.driver.U();
+});
+
+it("lands at exact top when total scroll range is 1px instead of overriding to the end", () => {
+  const c = setup({ platform: "Linux x86_64", offset: 40 });
+  // 20 * 100 - 1959 = 41px scroll range before the straddling top row shrinks.
+  c.store.h(4, 1959);
+  c.store.h(3, [[0, 60]]); // r = 40, t = -40 -> s = 0, i = 1
+  c.driver.te();
+  expect(c.calls).toEqual([
+    {
+      method: "scrollTo",
+      options: { top: 0, behavior: "instant" },
+      overflow: "",
+      priority: "",
+    },
+  ]);
+  expect(c.viewport.scrollTop).toBe(0);
+  c.driver.U();
+});
+
+it("keeps relative shrink compensation within 1px of the modeled end instead of snapping down", () => {
+  const c = setup({ platform: "Linux x86_64", offset: 1499.5 });
+  // Row 19 measures 100.4 so total height is 2000.4 (modeled end i = 1500.4).
+  c.store.h(3, [[19, 100.4]]);
+  c.driver.te();
+  expect(c.calls).toHaveLength(0);
+  // Row 0 above shrinks by 0.4: r = 1499.5, s = 1499.1, i = 1500 (s >= i - 1).
+  c.store.h(3, [[0, 99.6]]);
+  c.driver.te();
+  expect(c.calls).toHaveLength(1);
+  expect(c.calls[0]).toMatchObject({
+    method: "scrollBy",
+    overflow: "",
+    priority: "",
+    options: { behavior: "instant" },
+  });
+  expect(c.calls[0].options.top).toBeCloseTo(-0.4, 10);
+  expect(c.viewport.scrollTop).toBeCloseTo(1499.1, 10);
+  c.driver.U();
 });
 
 it.each([
@@ -366,7 +405,7 @@ it.each([
       [1, 60],
       [2, 60],
     ]);
-    c.driver.U();
+    c.driver.te();
     expect(c.calls).toEqual([
       {
         method,
@@ -376,7 +415,7 @@ it.each([
       },
     ]);
     expect(c.viewport.scrollTop).toBe(offset - 80);
-    c.driver.R();
+    c.driver.U();
   },
 );
 
@@ -388,7 +427,7 @@ function openHistory(c) {
     3,
     Array.from({ length: 20 }, (_, index) => [index, index ? 100 : 188]),
   );
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([]);
   return (index, header) => c.store.i(index) + header - c.viewport.scrollTop;
 }
@@ -416,7 +455,7 @@ it("a prepend whose rows measure after scroll-end still keeps the former first r
     ...Array.from({ length: 20 }, (_, index) => [index, 110]),
     [20, 100],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([
     {
       method: "scrollBy",
@@ -430,12 +469,62 @@ it("a prepend whose rows measure after scroll-end still keeps the former first r
   // loading) keeps the viewport start as before; a row above it is compensated.
   c.calls.length = 0;
   c.store.h(3, [[21, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([]);
   c.store.h(3, [[3, 120]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 10, behavior: "instant" });
-  c.driver.R();
+  c.driver.U();
+});
+
+// Sizes apply as each observer delivery arrives, so a second correction can
+// flush before the first jump's scroll event updates the store's offset.
+it("a correction before the previous jump's scroll event includes that jump", () => {
+  const c = setup({ platform: "Linux x86_64", offset: 0 });
+  openHistory(c);
+  c.prepend(40);
+  expect(c.viewport.scrollTop).toBe(2000);
+  c.calls.length = 0;
+  c.store.h(3, [[2, 90]]); // a prepended row above the viewport measures short
+  c.driver.te();
+  expect(c.calls.map((call) => call.options)).toEqual([
+    { top: -10, behavior: "instant" },
+  ]);
+  expect(c.viewport.scrollTop).toBe(1990);
+  c.driver.U();
+});
+
+it("a correction after a clamp and before the previous jump's scroll event lands once", () => {
+  const c = setup({ platform: "Linux x86_64", offset: 1500 });
+  c.prepend(40); // the shift reaches the end: absolute 3500
+  expect(c.viewport.scrollTop).toBe(3500);
+  c.calls.length = 0;
+  // A prepended row measures 50px short; layout clamps the offset to the new
+  // end before the correction runs.
+  c.viewport.max = 3450;
+  c.viewport.scrollTop = 3450;
+  c.store.h(3, [[5, 50]]);
+  c.driver.te();
+  expect(c.calls.map((call) => call.options)).toEqual([
+    { top: 3450, behavior: "instant" },
+  ]);
+  expect(c.viewport.scrollTop).toBe(3450);
+  c.driver.U();
+});
+
+it("fractional corrections on an integer scroll offset do not accumulate drift", () => {
+  const c = setup({ platform: "Linux x86_64", offset: 0 });
+  openHistory(c);
+  c.prepend(40);
+  c.viewport.dispatchEvent(new Event("scroll"));
+  c.viewport.max = 10000; // WebKit truncates each scroll write
+  for (const index of [2, 3, 4]) {
+    c.store.h(3, [[index, 100.75]]); // a row above the reader grows
+    c.driver.te();
+    c.viewport.dispatchEvent(new Event("scroll"));
+  }
+  expect(c.viewport.scrollTop).toBe(2002);
+  c.driver.U();
 });
 
 it("a deferred shift waits through unrelated and partial measurement batches", () => {
@@ -447,27 +536,27 @@ it("a deferred shift waits through unrelated and partial measurement batches", (
   c.calls.length = 0;
   // An unrelated visible row does not satisfy the prepended measurement debt.
   c.store.h(3, [[21, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 50, behavior: "instant" });
   // Only part of the mounted prepend measures; visible growth still shifts.
   c.store.h(3, [
     ...Array.from({ length: 19 }, (_, index) => [index, 110]),
     [21, 170],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 210, behavior: "instant" });
   // The completing batch must itself receive shift policy, then retire it.
   c.store.h(3, [
     [19, 110],
     [21, 190],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 30, behavior: "instant" });
   c.calls.length = 0;
   c.store.h(3, [[22, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("a prepend measured inside the scroll-end window keeps stock shift policy and then returns to native policy", () => {
@@ -480,19 +569,19 @@ it("a prepend measured inside the scroll-end window keeps stock shift policy and
     ...Array.from({ length: 20 }, (_, index) => [index, 110]),
     [20, 100],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 112, behavior: "instant" });
   expect(paragraph(20, 0)).toBe(88);
   // Still shifting until scroll-end: a visible row's growth is compensated.
   c.store.h(3, [[21, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 50, behavior: "instant" });
   vi.advanceTimersByTime(150);
   c.calls.length = 0;
   c.store.h(3, [[22, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("a prepend whose rows are not mounted ends its shift at scroll-end as before", () => {
@@ -501,7 +590,7 @@ it("a prepend whose rows are not mounted ends its shift at scroll-end as before"
     3,
     Array.from({ length: 20 }, (_, index) => [index, 100]),
   );
-  c.driver.U();
+  c.driver.te();
   // Virtua's default 200px buffer starts inside the old rows, so no prepended
   // row is mounted and nothing is awaited.
   c.prepend(40, 200);
@@ -510,13 +599,13 @@ it("a prepend whose rows are not mounted ends its shift at scroll-end as before"
   vi.advanceTimersByTime(150);
   c.calls.length = 0;
   c.store.h(3, [[35, 150]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toEqual([]);
   // Prepended rows measured later, above the viewport, follow native policy.
   c.store.h(3, [[19, 110]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.at(-1).options).toEqual({ top: 10, behavior: "instant" });
-  c.driver.R();
+  c.driver.U();
 });
 
 for (const [name, config, deferred] of [
@@ -532,55 +621,12 @@ for (const [name, config, deferred] of [
     expect(c.calls).toHaveLength(deferred ? 0 : 1);
     if (deferred) {
       c.store.h(2);
-      c.driver.U();
+      c.driver.te();
     }
     expect(c.calls.at(-1).overflow).toBe("");
     expect(c.store.t()).toBe(4000);
-    c.driver.R();
+    c.driver.U();
   });
-}
-
-function resizeHarness() {
-  let notify;
-  let nextFrame = 0;
-  const frames = new Map();
-  const view = {
-    ResizeObserver: class {
-      constructor(callback) {
-        notify = callback;
-      }
-      observe() {}
-      unobserve() {}
-      disconnect() {}
-    },
-    requestAnimationFrame(callback) {
-      const id = nextFrame++;
-      frames.set(id, callback);
-      return id;
-    },
-    cancelAnimationFrame(id) {
-      frames.delete(id);
-    },
-  };
-  const received = [];
-  const observer = new Function(`${core};return J;`)()((entries) =>
-    received.push(entries),
-  );
-  const node = () => ({ ownerDocument: { defaultView: view } });
-  return {
-    observer,
-    received,
-    frames,
-    node,
-    notify(entries) {
-      notify(entries);
-    },
-    flush() {
-      const pending = [...frames.values()];
-      frames.clear();
-      for (const callback of pending) callback();
-    },
-  };
 }
 
 // Paging history prepends a page, jumps once, and measures the prepended rows
@@ -598,29 +644,29 @@ it("applies one correction per shift jump and per measurement batch, none from s
   c.store.h(1, 300); // native upward scrolling, as when paging history
   c.prepend(40); // 20 older rows at the 100px estimate: one 2000px jump
   expect(corrections()).toEqual([["scrollBy", 2000, ""]]);
-  c.driver.U(); // another commit's layout effect
+  c.driver.te(); // another commit's layout effect
   c.store.h(1, 2300); // the jump's own scroll event, rendered through flushSync
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toHaveLength(1);
   // The prepended rows measure together: one correction for the whole batch.
   c.store.h(
     3,
     Array.from({ length: 20 }, (_, index) => [index, 110]),
   );
-  c.driver.U();
-  c.driver.U();
+  c.driver.te();
+  c.driver.te();
   expect(corrections()).toEqual([
     ["scrollBy", 2000, ""],
     ["scrollBy", 200, ""],
   ]);
   // Its scroll event and an unchanged measurement add nothing.
   c.store.h(1, 2500);
-  c.driver.U();
+  c.driver.te();
   c.store.h(3, [[0, 110]]);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls).toHaveLength(2);
   expect(vi.getTimerCount()).toBe(0); // no Chromium overflow toggle to restore
-  c.driver.R();
+  c.driver.U();
 });
 
 it("keeps the same rows mounted when a page lands before a flushed correction's scroll event", () => {
@@ -634,18 +680,18 @@ it("keeps the same rows mounted when a page lands before a flushed correction's 
     3,
     Array.from({ length: 20 }, (_, index) => [index, 110]),
   );
-  c.driver.U();
+  c.driver.te();
   expect(c.store.$(1600)).toEqual([7, 39]);
   // The next page lands first. Its 20 rows go in front of every held row, so
   // the held range must move with them: [7, 39] would mount the new rows and
   // unmount the rows just below the viewport, to be remounted one frame later.
   c.store.h(5, 60, true);
   expect(c.store.$(1600)).toEqual([27, 59]);
-  c.driver.U();
+  c.driver.te();
   c.store.h(1, c.viewport.scrollTop); // the scroll event: the range is live again
   // Inside the held range: the rows it kept mounted stay, nothing remounts.
   expect(c.store.$(1600)).toEqual([29, 59]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("holds the top rows when a removal past the held range lands before a flushed correction's scroll event", () => {
@@ -658,19 +704,19 @@ it("holds the top rows when a removal past the held range lands before a flushed
     3,
     Array.from({ length: 20 }, (_, index) => [index, 110]),
   );
-  c.driver.U(); // the measurement's correction is flushed: the range is held
+  c.driver.te(); // the measurement's correction is flushed: the range is held
   expect(c.store.$(1600)).toEqual([7, 44]);
   // A head removal past every held row lands first. Moved by its delta the
   // range would name rows above the list, an inverted range that renders no
   // row for a frame; the rows it keeps are the top ones the offset lands on.
   c.store.h(5, 30, true);
   expect(c.store.$(1600)).toEqual([0, 29]);
-  c.driver.U();
+  c.driver.te();
   // Its scroll event: nothing is left above the viewport, so layout clamps
   // the corrected offset to the top and the live range lies in the held one.
   c.store.h(1, 0);
   expect(c.store.$(1600)).toEqual([0, 21]);
-  c.driver.R();
+  c.driver.U();
 });
 
 // A flushed correction holds the mounted range until its own scroll event. A
@@ -687,16 +733,16 @@ it("releases a flushed correction's held range at scroll-end when another write 
     [2, 60],
   ]); // rows above shrink: one -80 correction
   c.store.$(200);
-  c.driver.U();
+  c.driver.te();
   expect(c.calls.map(({ options }) => options.top)).toEqual([-80]);
   // Another write restores the offset before the correction's scroll event,
   // so the only event reports the offset the store already holds.
   c.viewport.scrollTop = 900;
   c.viewport.dispatchEvent(new Event("scroll"));
   vi.advanceTimersByTime(150); // the driver's inferred scroll-end
-  expect(c.store.O()).toBe(false);
+  expect(c.store.T()).toBe(false);
   expect(c.store.$(200)).toEqual([7, 16]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("keeps a jump's held range when scroll-end fires before the jump's scroll event", () => {
@@ -709,9 +755,9 @@ it("keeps a jump's held range when scroll-end fires before the jump's scroll eve
   // Scroll-end fires before the jump's scroll event. Releasing the hold at the
   // pre-jump offset would mount rows 0–24 and leave most of the viewport blank.
   vi.advanceTimersByTime(10);
-  expect(c.store.O()).toBe(false);
+  expect(c.store.T()).toBe(false);
   expect(c.store.$(1600)).toEqual([7, 39]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("re-renders at scroll-end for a held range even when the direction is already idle", () => {
@@ -723,56 +769,12 @@ it("re-renders at scroll-end for a held range even when the direction is already
     [2, 60],
   ]);
   c.store.$(200);
-  c.driver.U();
+  c.driver.te();
   const renders = vi.fn();
-  c.store.L(1, renders);
+  c.store.M((flag) => flag & 1 && renders());
   c.store.h(2);
   expect(renders).toHaveBeenCalledTimes(1);
-  c.driver.R();
-});
-
-it("delivers the latest resize per target outside native observer delivery", () => {
-  const h = resizeHarness();
-  const first = h.node(),
-    second = h.node();
-  h.observer.V(first);
-  h.observer.V(second);
-  h.notify([{ target: first, contentRect: { height: 40 } }]);
-  const latest = { target: first, contentRect: { height: 60 } };
-  const other = { target: second, contentRect: { height: 80 } };
-  h.notify([latest, other]);
-  expect(h.received).toEqual([]);
-  expect(h.frames.size).toBe(1);
-  h.flush();
-  expect(h.received).toEqual([[latest, other]]);
-  expect(h.frames.size).toBe(0);
-});
-
-it("delivers a viewport resize during native delivery and still defers item resizes", () => {
-  const h = resizeHarness();
-  const viewport = h.node(),
-    item = h.node();
-  h.observer.V(viewport, true);
-  h.observer.V(item);
-  const size = { target: viewport, contentRect: { height: 500 } };
-  const row = { target: item, contentRect: { height: 40 } };
-  h.notify([size, row]);
-  // Item rendering stays outside native delivery; the viewport mounts only
-  // deeper rows, and deferring it would cost a frame before any row paints.
-  expect(h.received).toEqual([[size]]);
-  expect(h.frames.size).toBe(1);
-  h.flush();
-  expect(h.received).toEqual([[size], [row]]);
-  h.observer.X(viewport);
-  h.notify([size]);
-  h.flush();
-  expect(h.received).toEqual([[size], [row]]);
-  h.observer.J();
-  h.observer.V(viewport);
-  h.notify([size]);
-  expect(h.received).toEqual([[size], [row]]);
-  h.flush();
-  expect(h.received).toEqual([[size], [row], [size]]);
+  c.driver.U();
 });
 
 it.each([
@@ -789,41 +791,17 @@ it.each([
     c.resize([
       { target: c.viewport, contentRect: { height: 600, width: 600 } },
     ]);
-    expect(c.store.T()).toBe(1700);
+    expect(c.store.O()).toBe(1700);
     expect(c.store.o()).toBe(600);
     const [first, last] = c.store.$(0);
     expect(first).toBe(17);
     expect(last).toBeGreaterThanOrEqual(19);
     // The queued event then carries no new offset.
     c.viewport.dispatchEvent(new Event("scroll"));
-    expect(c.store.T()).toBe(1700);
-    c.driver.R();
+    expect(c.store.O()).toBe(1700);
+    c.driver.U();
   },
 );
-
-it("drops retired targets, cancels pending delivery on disposal, and can remount", () => {
-  const h = resizeHarness();
-  const first = h.node(),
-    second = h.node();
-  h.observer.V(first);
-  h.observer.V(second);
-  const retained = { target: second, contentRect: { height: 80 } };
-  h.notify([{ target: first }, retained]);
-  h.observer.X(first);
-  h.flush();
-  expect(h.received).toEqual([[retained]]);
-  h.notify([retained]);
-  h.observer.J();
-  expect(h.frames.size).toBe(0);
-  h.notify([retained]); // A native callback already queued at disposal is stale.
-  h.flush();
-  expect(h.received).toEqual([[retained]]);
-  h.observer.V(first);
-  const remounted = { target: first, contentRect: { height: 100 } };
-  h.notify([remounted]);
-  h.flush();
-  expect(h.received).toEqual([[retained], [remounted]]);
-});
 
 // The timer stays at zero: measurement delivery is explicitly inside the
 // retained command's 150ms lifetime, not after an input-settle helper expires it.
@@ -835,7 +813,7 @@ it.each(["wheel", "touchmove", "keydown", "pointerdown"])(
       3,
       Array.from({ length: 20 }, (_, index) => [index, 100]),
     );
-    await c.driver.N(() => c.store.i(19) + c.sizes.m(19) - c.store.o(), false);
+    await c.driver.ee(19, { align: "end" });
     expect(c.viewport.scrollTop).toBe(1500);
     c.viewport.dispatchEvent(Object.assign(new Event(type), { deltaY: -500 }));
     c.viewport.scrollTop = 1000;
@@ -847,11 +825,11 @@ it.each(["wheel", "touchmove", "keydown", "pointerdown"])(
     expect(c.viewport.scrollTop).toBe(1000);
     expect(c.calls).toEqual([]);
     // A fresh navigation still owns its target and corrects later measurements.
-    await c.driver.N(() => c.store.t() - c.store.o(), false);
+    await c.driver.ee(20, { align: "end" });
     c.store.h(3, [[20, 140]]);
     await vi.advanceTimersByTimeAsync(0);
     expect(c.viewport.scrollTop).toBe(1640);
-    c.driver.R();
+    c.driver.U();
   },
 );
 
@@ -859,31 +837,31 @@ it.each(["input", "dispose"])(
   "%s invalidates an already queued imperative measurement replay",
   async (cancel) => {
     const c = setup({ platform: "Linux x86_64", offset: 0 });
-    await c.driver.N(() => 1500, false);
+    await c.driver.ee(null, { offset: 1500 });
     c.calls.length = 0;
     c.store.h(3, [[19, 120]]); // queue the replay, but do not run it yet
     if (cancel === "input") c.viewport.dispatchEvent(new Event("wheel"));
-    else c.driver.R();
+    else c.driver.U();
     await vi.advanceTimersByTimeAsync(0);
     expect(c.calls).toEqual([]);
-    if (cancel === "input") c.driver.R();
+    if (cancel === "input") c.driver.U();
   },
 );
 
 it("removes cancellation listeners on disposal and reattaches on remount", async () => {
   const c = setup({ platform: "Linux x86_64", offset: 0 });
   const remove = vi.spyOn(c.viewport, "removeEventListener");
-  c.driver.R();
+  c.driver.U();
   for (const type of ["wheel", "touchmove", "keydown", "pointerdown"])
     expect(remove).toHaveBeenCalledWith(type, expect.any(Function), true);
-  c.driver.F({}, c.viewport);
-  await c.driver.N(() => 1500, false);
+  c.driver.N({}, c.viewport);
+  await c.driver.ee(null, { offset: 1500 });
   c.viewport.dispatchEvent(new Event("wheel"));
   c.calls.length = 0;
   c.store.h(3, [[19, 120]]);
   await vi.advanceTimersByTimeAsync(0);
   expect(c.calls).toEqual([]);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("reports actual correction writes separately from coalesced reader movement", () => {
@@ -898,9 +876,9 @@ it("reports actual correction writes separately from coalesced reader movement",
   c.viewport.scrollTop -= 40; // wheel after correction, same native event frame
   c.viewport.dispatchEvent(new Event("scroll"));
   expect(c.viewport.scrollTop).toBe(3210);
-  c.driver.U();
+  c.driver.te();
   expect(corrections).toHaveLength(1);
-  c.driver.R();
+  c.driver.U();
 });
 
 it("reports clamped fractional correction offsets, not requested deltas", () => {
@@ -914,8 +892,8 @@ it("reports clamped fractional correction offsets, not requested deltas", () => 
     [1, 60.25],
     [2, 60.25],
   ]);
-  c.driver.U();
+  c.driver.te();
   expect(corrections).toEqual([{ before: 1490, after: c.viewport.scrollTop }]);
   expect(c.viewport.scrollTop).toBe(1410);
-  c.driver.R();
+  c.driver.U();
 });

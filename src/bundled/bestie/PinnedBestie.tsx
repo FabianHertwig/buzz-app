@@ -7,7 +7,10 @@ import type { PageNavigation } from "../../features/navigation/service";
 import type { Agents } from "../../features/agents/service";
 import { messageViewKey } from "../../features/messages/view-key";
 import { useAgentChoices } from "../../features/agents/use-choices";
-import { useChannelList, useRelayConnection } from "../../features/relay/react";
+import {
+  useChannelRoster,
+  useRelayConnection,
+} from "../../features/relay/react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
@@ -25,8 +28,8 @@ import { bestieChat } from "./chat";
 import { BestieChooser } from "./BestieChooser";
 import { BestieConversation } from "./BestieConversation";
 
-/** Account-saved Besties use their canonical verified DM. No saved choice means
- * the caller keeps Riley's hosted setup page. */
+/** Account-saved Besties use their canonical verified DM. When no choice is
+ * saved, the caller renders the Bestie chooser instead. */
 export function PinnedBestie({
   relay,
   host,
@@ -55,7 +58,7 @@ export function PinnedBestie({
   const agent = active
     ? choices.selectable.find((choice) => choice.pubkey === saved)
     : undefined;
-  const channels = useChannelList(session.channels);
+  const channels = useChannelRoster(session.channels);
   // Match promotion: incomplete discovery cannot strand a verified existing DM.
   // Only a selectable agent below may open a conversation that is missing.
   const channel =
@@ -96,7 +99,7 @@ export function PinnedBestie({
         }
         action={
           connection.status === "error" ? (
-            <Button onClick={relay.retry}>Retry connection</Button>
+            <Button onClick={relay.tryAgain}>Retry connection</Button>
           ) : undefined
         }
       />
@@ -112,7 +115,8 @@ export function PinnedBestie({
         navigator={navigator}
         navigation={navigation}
         icon={icon}
-        agent={{ pubkey: saved, name }}
+        agent={{ pubkey: saved, name, picture: identity?.avatar }}
+        community={connection.origin}
         channel={channel}
       />
     );
@@ -198,7 +202,8 @@ export function PinnedBestie({
           navigator={navigator}
           navigation={navigation}
           icon={icon}
-          agent={{ pubkey: agent.pubkey, name }}
+          agent={{ pubkey: agent.pubkey, name, picture: agent.avatar }}
+          community={connection.origin}
           channel={undefined}
         />
       );
@@ -224,6 +229,7 @@ function DirectMessage({
   navigator,
   navigation,
   agent,
+  community,
   icon,
   channel,
 }: {
@@ -233,7 +239,8 @@ function DirectMessage({
   extensions: ConversationExtensions;
   navigator: Navigation;
   navigation?: PageNavigation | undefined;
-  agent: { pubkey: string; name: string };
+  agent: { pubkey: string; name: string; picture?: string | undefined };
+  community?: string | undefined;
   icon: React.ReactNode;
   channel: ChannelSummary | undefined;
 }) {
@@ -277,7 +284,8 @@ function DirectMessage({
         navigator={navigator}
         navigation={navigation}
         channel={channel}
-        bestie={agent.name}
+        agent={agent}
+        community={community}
         icon={icon}
       />
     );

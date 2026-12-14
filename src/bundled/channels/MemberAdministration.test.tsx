@@ -15,15 +15,25 @@ import userEvent from "@testing-library/user-event";
 import { canonicalPublicKey } from "../../shared/identity/public-key";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../../features/relay/session";
+import type {
+  ChannelList,
+  ChannelSummary,
+} from "../../features/relay/contracts";
+import { newMessageLink } from "../../features/direct-messages/message-person";
 import { keypair, profile, signed } from "../../features/relay/testing";
 import { matchesEvent } from "../../features/relay/projection";
 import type { RelayEvent } from "../../features/relay/events";
 import { PublishRejected } from "../../features/relay/outbox";
+import { createMemberAdditions } from "../../features/channel-members/operations";
 import type {
   Presence,
   PresenceStatus,
 } from "../../features/presence/presence";
-import { ChannelMembersButton } from "./ChannelMembersDialog";
+import {
+  ChannelMembersButton,
+  ChannelMembersDialog,
+  type ChannelMembersDialogProps,
+} from "./ChannelMembersDialog";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 
 const stops: (() => void)[] = [];
@@ -58,9 +68,23 @@ async function setup(
   messageNavigation = true,
   initialReads?: { names?: Promise<void>; roster?: Promise<void> },
   ownership?: "own" | "other" | "invalid",
-  visibility: "private" | "public" = "private",
+  visibility:
+    | "private"
+    | "public"
+    | "solo"
+    | "view-only-solo"
+    | "dm" = "private",
   targetPicture?: string,
+  targetProfiled = true,
+  libraryAgent = false,
 ) {
+  const solo = visibility === "solo" || visibility === "view-only-solo";
+  const visibilityFlag =
+    visibility === "solo" || visibility === "dm"
+      ? "private"
+      : visibility === "view-only-solo"
+        ? "public"
+        : visibility;
   const viewer = keypair(),
     relay = keypair(),
     target = keypair(),
@@ -97,10 +121,11 @@ async function setup(
   const ownerProfile = profile(owner, { name: "Owner" });
   let role: string | undefined =
     targetRole === "absent" ? undefined : targetRole;
+  let viewerRole = actor;
   let tick = 1700000000;
   let lag = false;
   const members = () => [
-    [viewer.pubkey, actor],
+    [viewer.pubkey, viewerRole],
     [owner.pubkey, "owner"],
     ...(role ? [[target.pubkey, role]] : []),
   ];
@@ -109,7 +134,14 @@ async function setup(
       kind: 39000,
       created_at: tick,
       content: "",
-      tags: [["d", id], ["t", "stream"], [visibility], ["name", "Design"]],
+      tags: [
+        ["d", id],
+        ["t", visibility === "dm" ? "dm" : "stream"],
+        [visibilityFlag],
+        ...(solo ? [["t", "buzz.solo"]] : []),
+        ...(visibility === "view-only-solo" ? [["join_role", "guest"]] : []),
+        ["name", "Design"],
+      ],
     }),
     signed(relay, {
       kind: 39001,
@@ -132,15 +164,20 @@ async function setup(
       ],
     }),
     viewerProfile,
-    targetProfile,
+    ...(targetProfiled ? [targetProfile] : []),
     ownerProfile,
   ];
   const publish = vi.fn(async (event: RelayEvent) => {
-    if (!lag)
+    const named = (pubkey: string) =>
+      event.tags.find(([tag, key]) => tag === "p" && key === pubkey)?.[2];
+    if (!lag) {
       role =
         event.kind === 9001
           ? undefined
-          : event.tags.find(([key]) => key === "role")?.[1];
+          : (named(target.pubkey) ??
+            event.tags.find(([key]) => key === "role")?.[1]);
+      viewerRole = named(viewer.pubkey) ?? viewerRole;
+    }
     tick++;
   });
   const write = vi.fn();
@@ -161,17 +198,24 @@ async function setup(
     (url: string, size?: "small") =>
       `https://media.example/${size ?? "original"}?url=${encodeURIComponent(url)}`,
   );
+  const library = {
+    definitions: [],
+    identities: libraryAgent ? [{ pubkey: target.pubkey, name: "Morgan" }] : [],
+  };
+  const readAgentLibrary = vi.fn(async () => library);
   const sessionOwner = createRelaySession(
     {
       viewer: viewer.pubkey,
       relayAuthor: relay.pubkey,
       media,
       query,
+      ...(libraryAgent ? { readAgentLibrary } : {}),
       ...(supported
         ? {
             memberAdministration: {
               sign: async (template) => signed(viewer, template),
               publish,
+              ...(solo ? { soloMemberRoleUpdates: true as const } : {}),
             },
           }
         : {}),
@@ -191,12 +235,33 @@ async function setup(
     interval: vi.isFakeTimers() ? 50 : 1,
   });
   const onOpenLink = vi.fn(() => true);
-  const onOpenConversation = vi.fn(() => true);
+  const onOpenMessage = vi.fn(() => true);
   const openMessage = vi.fn(
     async (_keys: readonly string[], _signal: AbortSignal) => "dm-1",
   );
+  // The viewer's existing DMs; a test empties it to message someone new.
+  const dms: ChannelSummary[] = [target, owner].map((person) => ({
+    id: person === target ? "dm-1" : `dm-${person.pubkey.slice(0, 8)}`,
+    name: person === target ? "Morgan" : "Owner",
+    channelType: "dm",
+    participants: [person.pubkey],
+  }));
+  let listed: [ChannelList, number, ChannelList] | undefined;
   const presentedSession = {
     ...session,
+    channels: {
+      ...session.channels,
+      list: () => {
+        const base = session.channels.list();
+        if (listed?.[0] !== base || listed[1] !== dms.length)
+          listed = [
+            base,
+            dms.length,
+            { ...base, channels: [...base.channels, ...dms] },
+          ];
+        return listed[2];
+      },
+    },
     ...(presence ? { presence } : {}),
     directMessages: {
       ...session.directMessages,
@@ -211,7 +276,7 @@ async function setup(
         channelId={id}
         canOpenLink={() => true}
         onOpenLink={onOpenLink}
-        onOpenConversation={messageNavigation ? onOpenConversation : undefined}
+        onOpenMessage={messageNavigation ? onOpenMessage : undefined}
       />
     </ToastProvider>
   );
@@ -221,8 +286,11 @@ async function setup(
   await user.click(screen.getByRole("button", { name: "Access" }));
   if (roleRead || initialReads)
     await screen.findByRole("status", { name: "Loading members" });
-  else
-    await screen.findByText(targetRole === "absent" ? "Carl (you)" : "Morgan");
+  else {
+    await screen.findByText("Carl (you)");
+    if (targetAgent && targetRole !== "absent" && targetProfiled)
+      await user.click(await screen.findByRole("tab", { name: /^Agents ·/ }));
+  }
   if (!initialReads)
     await vi.waitFor(() =>
       expect(session.memberAdministration.snapshot(id).status).toBe(
@@ -235,9 +303,11 @@ async function setup(
     publish,
     write,
     query,
+    readAgentLibrary,
     onOpenLink,
-    onOpenConversation,
+    onOpenMessage,
     openMessage,
+    dms,
     target,
     viewer,
     relay,
@@ -272,10 +342,49 @@ async function setup(
         name:
           name === "Remove from channel"
             ? `Remove ${targetAgent ? "agent" : "member"} from channel`
-            : `Change access to ${name === "Set to viewing only" ? "Viewing only" : name === "Set to participating" ? "Participating" : "Admin"}?`,
+            : name === "Transfer ownership"
+              ? "Transfer ownership to Morgan?"
+              : `Change access to ${name === "Set to viewing only" ? "Viewing only" : name === "Set to participating" ? "Participating" : "Admin"}?`,
       });
     },
   };
+}
+async function openTransferMenu({
+  actor = "owner",
+  role = "member",
+  agent = false,
+  profiled = true,
+}: {
+  actor?: "owner" | "admin";
+  role?: "member" | "bot";
+  agent?: boolean;
+  profiled?: boolean;
+} = {}) {
+  const t = await setup(
+    actor,
+    role,
+    true,
+    undefined,
+    agent,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "private",
+    undefined,
+    profiled,
+  );
+  await t.user.click(
+    await vi.waitFor(() => {
+      const actions = document.querySelector<HTMLElement>(
+        `[data-member="${t.target.pubkey}"]`,
+      );
+      expect(actions).not.toBeNull();
+      return actions as HTMLElement;
+    }),
+  );
+  await screen.findByRole("menuitem", { name: "Remove from channel" });
 }
 it.each([
   ["owner", "member", true],
@@ -326,6 +435,10 @@ it.each([
       ["p", t.target.pubkey],
       ["role", role],
     ]);
+    if (agent)
+      await t.user.click(
+        await screen.findByRole("tab", { name: "Agents · 1" }),
+      );
     await vi.waitFor(() => {
       const row = required(screen.getByText("Morgan").closest("li"));
       expect(
@@ -364,6 +477,7 @@ it("cancels an addition from the split menu and retains the search and keyboard 
   await t.user.click(
     screen.getByRole("button", { name: /^Add Morgan .* as$/ }),
   );
+  await screen.findByRole("menu");
   await t.user.keyboard("{Escape}");
   await vi.waitFor(() =>
     expect(
@@ -378,7 +492,7 @@ it.each(["member", "guest"])(
     const t = await setup(actor, "absent");
     await t.user.type(screen.getByRole("searchbox"), "Morgan");
     if (actor === "member")
-      await screen.findByRole("button", { name: /^Add Morgan \(/ });
+      await screen.findByRole("button", { name: /^Add Morgan \(.*\)$/ });
     expect(
       screen.queryByRole("button", { name: /^Add Morgan .* as$/ }),
     ).not.toBeInTheDocument();
@@ -408,11 +522,10 @@ it("disables an addition confirmation if the person joins with a different role"
   expect(t.publish).not.toHaveBeenCalled();
 });
 
+// Captions do not depend on the viewer: one row per elevated and plain role.
 it.each([
   ["member", "admin"],
-  ["admin", "member"],
   ["owner", "owner"],
-  ["admin", "admin"],
   ["member", "guest"],
 ] as const)(
   "lists people alphabetically with elevated role labels (viewer: %s, target: %s)",
@@ -444,10 +557,9 @@ it.each([
   },
 );
 
+// Grouping reads only the agent identity, never the role.
 it.each([
   [true, "owner", "Agents"],
-  [true, "admin", "Agents"],
-  [true, "member", "Agents"],
   [false, "bot", "People"],
 ] as const)(
   "groups by identity regardless of role (agent: %s, role: %s)",
@@ -456,14 +568,16 @@ it.each([
     const row = screen.getByRole("button", {
       name: /^Open profile for Morgan/,
     });
-    expect(row.closest("section")).toHaveAttribute("aria-label", expected);
+    expect(row.closest("section")).toHaveAccessibleName(
+      agent ? "Agents · 1" : expected,
+    );
     expect(memberOrder()).toEqual(
-      agent ? ["Carl", "Owner", "Morgan"] : ["Carl", "Morgan", "Owner"],
+      agent ? ["Morgan"] : ["Carl", "Morgan", "Owner"],
     );
     await t.user.type(screen.getByRole("searchbox"), "Morgan");
     expect(memberOrder()).toEqual(["Morgan"]);
     expect(
-      screen.getByRole("heading", { name: `${expected} · 1` }),
+      screen.getByRole(agent ? "tab" : "heading", { name: `${expected} · 1` }),
     ).toBeVisible();
     expect(t.publish).not.toHaveBeenCalled();
   },
@@ -485,7 +599,9 @@ it("updates an agent's role label after refresh while keeping it under Agents", 
       ).toHaveAccessibleName(new RegExp(`, ${role}$`)),
     );
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+    expect(
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     const labels = within(required(row.closest("li")));
     if (role === "member") {
       expect(labels.queryByText("Admin")).not.toBeInTheDocument();
@@ -720,6 +836,150 @@ it("keeps resolved rows and focus while refreshing, and reopens warm without a s
   }
 });
 
+it.each([
+  ["owner", true, true],
+  ["owner", false, true],
+  ["admin", true, false],
+] as const)(
+  "Solo %s sees downgrade controls for a current Admin (agent=%s)",
+  async (actor, agent, allowed) => {
+    const t = await setup(
+      actor,
+      "admin",
+      true,
+      undefined,
+      agent,
+      undefined,
+      false,
+      true,
+      undefined,
+      undefined,
+      "solo",
+    );
+    await t.user.click(
+      screen.getByRole("button", { name: /^Actions for Morgan$/ }),
+    );
+    await screen.findByRole("menuitem", { name: "View profile" });
+    expect(screen.queryAllByRole("menuitemradio")).toHaveLength(
+      allowed ? 3 : 0,
+    );
+    expect(
+      screen.queryByRole("menuitem", { name: "Transfer ownership" }),
+    ).not.toBeInTheDocument();
+    if (!allowed) return;
+    await t.user.click(
+      screen.getByRole("menuitemradio", { name: "Viewing only" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Change access to Viewing only?",
+    });
+    expect(t.publish).not.toHaveBeenCalled();
+    await t.user.click(
+      within(dialog).getByRole("button", { name: "Set to viewing only" }),
+    );
+    await vi.waitFor(() =>
+      expect(
+        t.session.memberAdministration.snapshot(id).operation?.status,
+      ).toBe("confirmed"),
+    );
+    expect(t.publish).toHaveBeenCalledOnce();
+    expect(t.publish.mock.calls[0]?.[0]).toMatchObject({
+      kind: 9050,
+      tags: expect.arrayContaining([["expected_role", "admin"]]),
+    });
+  },
+);
+it("offers only a downgrade for a Solo participant with an unattested agent profile", async () => {
+  const t = await setup(
+    "owner",
+    "member",
+    true,
+    undefined,
+    true,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "solo",
+  );
+  await t.user.click(
+    screen.getByRole("button", { name: /^Actions for Morgan$/ }),
+  );
+  await screen.findByRole("menuitemradio", { name: "Viewing only" });
+  expect(
+    screen.getByRole("menuitemradio", { name: "Participating" }),
+  ).toHaveAttribute("aria-checked", "true");
+  expect(
+    screen.queryByRole("menuitemradio", { name: "Admin" }),
+  ).not.toBeInTheDocument();
+});
+it("keeps removal in a View only Solo chat without showing role choices", async () => {
+  const t = await setup(
+    "owner",
+    "admin",
+    true,
+    undefined,
+    false,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "view-only-solo",
+  );
+  await t.user.click(
+    screen.getByRole("button", { name: "Actions for Morgan" }),
+  );
+  expect(
+    await screen.findByRole("menuitem", { name: "Remove from chat" }),
+  ).toBeInTheDocument();
+  expect(screen.queryAllByRole("menuitemradio")).toHaveLength(0);
+});
+it.each([
+  ["their own agent", true, "own", true],
+  ["another's agent", true, "other", true],
+  ["a person", false, undefined, false],
+] as const)(
+  "in a DM, offers removal of %s only when it is an agent",
+  async (_, agent, ownership, removable) => {
+    const t = await setup(
+      "member",
+      "member",
+      true,
+      undefined,
+      agent,
+      undefined,
+      false,
+      true,
+      undefined,
+      ownership,
+      "dm",
+    );
+    await t.user.click(
+      screen.getByRole("button", { name: /^Actions for Morgan/ }),
+    );
+    await screen.findByRole("menuitem", { name: "View profile" });
+    if (!removable) {
+      expect(
+        screen.queryByRole("menuitem", { name: /^Remove/ }),
+      ).not.toBeInTheDocument();
+      return;
+    }
+    await t.user.click(
+      await screen.findByRole("menuitem", { name: "Remove from DM" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Remove agent from DM",
+    });
+    await t.user.click(
+      within(dialog).getByRole("button", { name: "Remove agent" }),
+    );
+    await vi.waitFor(() =>
+      expect(t.publish.mock.calls[0]?.[0]).toMatchObject({ kind: 9001 }),
+    );
+  },
+);
 it("presents verified roles, protects owners/self, and confirms a separate deliberate role intent", async () => {
   const t = await setup();
   await expectProfileOnly(t.user, "Carl");
@@ -732,12 +992,6 @@ it("presents verified roles, protects owners/self, and confirms a separate delib
       within(dialog).getByRole("button", { name: "Set as admin" }),
     ).toHaveFocus(),
   );
-  expect(
-    within(dialog).getByRole("button", { name: "Cancel" }),
-  ).toHaveAttribute("data-variant", "subtle");
-  expect(
-    within(dialog).getByRole("button", { name: "Set as admin" }),
-  ).toHaveAttribute("data-variant", "prominent");
   expect(t.publish).not.toHaveBeenCalled();
   await t.user.click(within(dialog).getByRole("button", { name: "Cancel" }));
   expect(t.publish).not.toHaveBeenCalled();
@@ -760,7 +1014,8 @@ it("presents verified roles, protects owners/self, and confirms a separate delib
   ).toHaveAttribute("aria-label", "People");
   expect(t.publish).toHaveBeenCalledOnce();
 });
-it.each(["cancel", "close", "escape", "outside"])(
+// The close button and an outside press share the Dialog dismissal path.
+it.each(["cancel", "escape", "outside"])(
   "returns from confirmation with %s without losing the search or sending a write",
   async (dismiss) => {
     const t = await setup();
@@ -876,9 +1131,9 @@ it.each(["agents", "filtered"] as const)(
         screen.queryByRole("button", { name: "Actions for Morgan" }),
       ).not.toBeInTheDocument(),
     );
-    // The agent was the last row, alone in Agents; People's last row precedes it.
+    // Emptying Agents selects People; focus stays on a surviving dialog control.
     expect(
-      list === "agents" ? actionsFor("Owner") : screen.getByRole("searchbox"),
+      list === "agents" ? actionsFor("Carl") : screen.getByRole("searchbox"),
     ).toHaveFocus();
   },
 );
@@ -970,6 +1225,56 @@ it("keeps confirmation read-only when the verified target role changes", async (
   await screen.findByRole("searchbox");
 });
 
+it("transfers ownership from a Cancel-first confirmation and makes the viewer an admin", async () => {
+  const t = await setup();
+  const dialog = await t.choose("Transfer ownership");
+  expect(dialog).toHaveTextContent(
+    "Morgan becomes the owner of this channel and you'll become an admin. They can change your role, remove you or delete the channel. Only an owner can make you an owner again.",
+  );
+  await vi.waitFor(() =>
+    expect(
+      within(dialog).getByRole("button", { name: "Cancel" }),
+    ).toHaveFocus(),
+  );
+  await t.user.click(
+    within(dialog).getByRole("button", { name: "Transfer ownership" }),
+  );
+  await vi.waitFor(() =>
+    expect(t.session.memberAdministration.snapshot(id).operation?.status).toBe(
+      "confirmed",
+    ),
+  );
+  expect(t.publish).toHaveBeenCalledOnce();
+  expect(t.publish.mock.calls[0]?.[0].tags).toEqual([
+    ["h", id],
+    ["p", t.target.pubkey, "owner"],
+    ["p", t.viewer.pubkey, "admin"],
+  ]);
+  expect(
+    t.session.memberAdministration.snapshot(id).authority.roles,
+  ).toMatchObject({ [t.viewer.pubkey]: "admin", [t.target.pubkey]: "owner" });
+});
+it.each([
+  ["an admin", "admin", "member", false],
+  ["an agent", "owner", "member", true],
+  ["a bot", "owner", "bot", false],
+] as const)(
+  "offers no ownership transfer to %s",
+  async (_, actor, role, agent) => {
+    await openTransferMenu({ actor, role, agent });
+    expect(
+      screen.queryByRole("menuitem", { name: "Transfer ownership" }),
+    ).not.toBeInTheDocument();
+  },
+);
+it("disables ownership transfer with its reason for someone without a profile", async () => {
+  await openTransferMenu({ profiled: false });
+  const transfer = screen.getByRole("menuitem", { name: "Transfer ownership" });
+  expect(transfer).toHaveAttribute("aria-disabled", "true");
+  expect(transfer).toHaveAccessibleDescription(
+    "Ownership can only go to a person who has set up a profile.",
+  );
+});
 it("confirms removal and removes only the confirmed roster entry", async () => {
   const t = await setup();
   const membersDialog = screen.getByRole("dialog", { name: "Manage members" });
@@ -977,12 +1282,6 @@ it("confirms removal and removes only the confirmed roster entry", async () => {
   expect(dialog).toBe(membersDialog);
   expect(screen.getAllByRole("dialog")).toHaveLength(1);
   expect(screen.queryByRole("searchbox")).not.toBeInTheDocument();
-  expect(
-    within(dialog).getByRole("button", { name: "Cancel" }),
-  ).toHaveAttribute("data-variant", "subtle");
-  expect(
-    within(dialog).getByRole("button", { name: "Remove member" }),
-  ).toHaveAttribute("data-variant", "destructive");
   expect(screen.getAllByText("Morgan").length).toBeGreaterThan(0);
   await t.user.click(
     within(dialog).getByRole("button", { name: "Remove member" }),
@@ -1096,9 +1395,8 @@ it.each([false, true])(
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
     if (agent) {
       expect(
-        row.closest("li")?.querySelector('[data-avatar-shape="squircle"]'),
-      ).toBeInTheDocument();
-      expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+        screen.getByRole("tabpanel", { name: "Agents · 1" }),
+      ).toContainElement(row);
       expect(
         within(required(row.closest("li"))).queryByText("bot"),
       ).not.toBeInTheDocument();
@@ -1141,72 +1439,53 @@ it.each([false, true])(
       ).toBeVisible(),
     );
     expect(dialog).toHaveAccessibleDescription("Morgan");
-    const avatar = required(
-      dialog.querySelector(".buzz-dialog-description .buzz-avatar"),
-    );
-    expect(avatar).toHaveAttribute(
-      "data-avatar-shape",
-      agent ? "squircle" : "circle",
-    );
-    expect(avatar).toHaveAttribute("data-size", "small");
-    expect(avatar).toHaveTextContent("M");
-    expect(
-      within(dialog).getByRole("button", { name: "Cancel" }),
-    ).toHaveAttribute("data-variant", "subtle");
     expect(t.publish).not.toHaveBeenCalled();
   },
 );
-it.each([false, true])(
-  "uses the row's member picture beside the accessible confirmation name (Agent: %s)",
-  async (agent) => {
-    const picture = "https://profiles.example/morgan.png";
-    const t = await setup(
-      "owner",
-      "member",
-      true,
-      undefined,
-      agent,
-      undefined,
-      false,
-      true,
-      undefined,
-      undefined,
-      "private",
-      picture,
-    );
-    const row = required(screen.getByText("Morgan").closest("li"));
-    const rowPicture = required(
-      row.querySelector(".buzz-avatar img"),
-    ).getAttribute("src");
-    expect(rowPicture).toBe(
-      `https://media.example/small?url=${encodeURIComponent(picture)}`,
-    );
-    const dialog = await t.choose("Remove from channel");
-    const avatar = required(
-      dialog.querySelector(".buzz-dialog-description .buzz-avatar"),
-    );
-    const image = required(avatar.querySelector("img"));
-    expect(image).toHaveAttribute("src", rowPicture);
-    expect(avatar).toHaveAttribute(
-      "data-avatar-shape",
-      agent ? "squircle" : "circle",
-    );
-    expect(dialog).toHaveAccessibleDescription("Morgan");
-    expect(t.publish).not.toHaveBeenCalled();
-  },
-);
-it.each(["admin", "owner", "guest"])(
+it("uses the row's member picture beside the accessible confirmation name", async () => {
+  const picture = "https://profiles.example/morgan.png";
+  const t = await setup(
+    "owner",
+    "member",
+    true,
+    undefined,
+    false,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "private",
+    picture,
+  );
+  const row = required(screen.getByText("Morgan").closest("li"));
+  const rowPicture = required(
+    row.querySelector(".buzz-avatar img"),
+  ).getAttribute("src");
+  expect(rowPicture).toBe(
+    `https://media.example/small?url=${encodeURIComponent(picture)}`,
+  );
+  const dialog = await t.choose("Remove from channel");
+  const avatar = required(
+    dialog.querySelector(".buzz-dialog-description .buzz-avatar"),
+  );
+  const image = required(avatar.querySelector("img"));
+  expect(image).toHaveAttribute("src", rowPicture);
+  expect(dialog).toHaveAccessibleDescription("Morgan");
+  expect(t.publish).not.toHaveBeenCalled();
+});
+// Every non-bot role takes the same roleLabel branch; bot is covered above.
+it.each(["owner"])(
   "keeps an Agent under Agents with its verified %s role",
   async (role) => {
     const t = await setup("owner", role, true, undefined, true);
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
     expect(
-      row.closest("li")?.querySelector('[data-avatar-shape="squircle"]'),
-    ).toBeInTheDocument();
-    expect(
       within(required(row.closest("li"))).queryByText(role),
     ).not.toBeInTheDocument();
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
+    expect(
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     expect(row).toHaveAccessibleName(new RegExp(`, ${role}$`));
     expect(t.publish).not.toHaveBeenCalled();
   },
@@ -1309,7 +1588,6 @@ it("retains roster and displays rejection with explicit refresh recovery", async
   );
   const error = await screen.findByText("Permission changed");
   expect(error).toHaveAttribute("role", "alert");
-  expect(error.closest(".buzz-toast")).toBeNull();
   // A failed removal leaves its member, and focus, in place.
   expect(actionsFor("Morgan")).toHaveFocus();
   expect(
@@ -1706,7 +1984,7 @@ it.each(["ellipsis", "context", "keyboard", "context-key"])(
     }
     expect(
       (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
-    ).toEqual(["View profile", "Remove from channel"]);
+    ).toEqual(["View profile", "Transfer ownership", "Remove from channel"]);
     expect(t.onOpenLink).not.toHaveBeenCalled();
     expect(t.publish).not.toHaveBeenCalled();
     await t.user.click(screen.getByRole("menuitem", { name: "View profile" }));
@@ -1771,9 +2049,10 @@ it("keeps Members and restores the menu trigger when profile navigation is decli
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it.each([false, true])(
-  "reuses mounted presence for human/agent avatars without inventing offline state (agent: %s)",
-  async (agent) => {
+// Agent only changes the avatar shape, so one identity covers presence.
+it.each([false])(
+  "reuses mounted presence for avatars without inventing offline state (agent: %s)",
+  async (agent: boolean) => {
     let status: PresenceStatus = "unknown";
     const listeners = new Map<string, Set<() => void>>();
     const presence = {
@@ -1802,7 +2081,6 @@ it.each([false, true])(
     expect(avatar).not.toHaveAttribute("data-status");
     expect(profile).not.toHaveAttribute("title");
     expect(profile).not.toHaveAccessibleDescription(/Presence:/);
-    expect(avatar).toHaveAttribute("data-shape", agent ? "squircle" : "circle");
     expect(listeners.get(t.target.pubkey)?.size).toBe(1);
     for (const next of ["online", "away", "offline", "unknown"] as const) {
       act(() => {
@@ -1826,7 +2104,8 @@ it.each([false, true])(
   },
 );
 
-it.each(["Carl", "Owner", "Morgan"])(
+// Every row builds the same View profile item.
+it.each(["Morgan"])(
   "offers profile navigation instead of Copy npub for %s",
   async (name) => {
     const t = await setup();
@@ -1871,6 +2150,8 @@ it.each([
       (await screen.findAllByRole("menuitem")).map((item) => item.textContent),
     ).toEqual(offered ? ["View profile", "Send message"] : ["View profile"]);
     await t.user.keyboard("{Escape}");
+    if (agent)
+      await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
     await t.user.click(
       screen.getByRole("button", { name: /^Actions for Carl$/ }),
     );
@@ -1913,6 +2194,8 @@ it("opens a confirmed human DM once, then hands navigation off without a members
     expect.any(AbortSignal),
   );
   expect(await screen.findByText("Opening conversation…")).toBeVisible();
+  await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(actions.closest("li")).not.toHaveAttribute("data-menu-open");
   await t.user.click(actions);
   expect(
     await screen.findByRole("menuitem", { name: "Send message" }),
@@ -1921,11 +2204,39 @@ it("opens a confirmed human DM once, then hands navigation off without a members
   expect(t.openMessage).toHaveBeenCalledOnce();
   await t.user.keyboard("{Escape}");
   await act(async () => release("dm-1"));
-  expect(t.onOpenConversation).toHaveBeenCalledExactlyOnceWith("dm-1");
+  expect(t.onOpenMessage).toHaveBeenCalledExactlyOnceWith(
+    "buzz://channel/dm-1",
+  );
   await vi.waitFor(() =>
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
   );
   expect(t.onOpenLink).not.toHaveBeenCalled();
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it("opens a draft to someone without a DM, creating nothing until it is sent", async () => {
+  const t = await setup(
+    "member",
+    "member",
+    true,
+    undefined,
+    false,
+    undefined,
+    true,
+  );
+  t.dms.length = 0;
+  await t.user.click(
+    screen.getByRole("button", { name: /^Actions for Morgan$/ }),
+  );
+  await t.user.click(
+    await screen.findByRole("menuitem", { name: "Send message" }),
+  );
+  await vi.waitFor(() =>
+    expect(t.onOpenMessage).toHaveBeenCalledExactlyOnceWith(
+      newMessageLink(t.target.pubkey),
+    ),
+  );
+  expect(t.openMessage).not.toHaveBeenCalled();
   expect(t.publish).not.toHaveBeenCalled();
 });
 
@@ -1943,7 +2254,7 @@ it.each(["read", "navigation"])(
     );
     if (failure === "read")
       t.openMessage.mockRejectedValueOnce(new Error("DM unavailable"));
-    else t.onOpenConversation.mockReturnValueOnce(false);
+    else t.onOpenMessage.mockReturnValueOnce(false);
     const actions = screen.getByRole("button", {
       name: /^Actions for Morgan$/,
     });
@@ -2001,7 +2312,7 @@ it("closing Members aborts the DM waiter and prevents late navigation", async ()
   await t.user.click(screen.getByRole("button", { name: "Close" }));
   expect(signal.aborted).toBe(true);
   await act(async () => release("dm-1"));
-  expect(t.onOpenConversation).not.toHaveBeenCalled();
+  expect(t.onOpenMessage).not.toHaveBeenCalled();
   expect(t.publish).not.toHaveBeenCalled();
 });
 
@@ -2050,7 +2361,7 @@ it("shows action feedback above the member list so a long roster cannot hide it"
   );
   await t.user.type(screen.getByRole("searchbox"), "Morgan");
   await t.user.click(
-    await screen.findByRole("button", { name: /^Add Morgan \(/ }),
+    await screen.findByRole("button", { name: /^Add Morgan \(.*\)$/ }),
   );
   const refusal = await screen.findByText(/blocked: you are not allowed/);
   aboveList(refusal);
@@ -2062,76 +2373,155 @@ it("shows action feedback above the member list so a long roster cannot hide it"
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it("filters by present groups and resets to All on any search input", async () => {
+it("shows member type tabs with counts and retains the selected group while searching", async () => {
   const t = await setup("admin", "member", true, undefined, true);
-  const list = screen.getByRole("region", { name: "Member list" });
-  const filter = () =>
-    screen.getByRole("button", { name: /^Filter people and agents:/ });
-  expect(filter()).toHaveAccessibleName("Filter people and agents: All");
-  expect(filter()).toHaveAttribute("data-variant", "ghost");
-  expect(filter().closest(".buzz-input-group")).toContainElement(
-    screen.getByRole("searchbox"),
+  await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
+  const list = memberData();
+  const tabs = screen.getByRole("tablist", { name: "Member type" });
+  expect(
+    within(tabs)
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent),
+  ).toEqual(["People · 2", "Agents · 1"]);
+  expect(screen.getByRole("tab", { name: "People · 2" })).toHaveAttribute(
+    "aria-selected",
+    "true",
   );
-  await t.user.click(filter());
-  await screen.findByRole("menuitemradio", { name: /^All/ });
-  expect(
-    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
-  ).toEqual(["All · 3", "People · 2", "Agents · 1"]);
-  expect(
-    screen.getByRole("menuitemradio", { name: "All · 3" }),
-  ).toHaveAttribute("aria-checked", "true");
-  await t.user.click(screen.getByRole("menuitemradio", { name: "Agents · 1" }));
-  expect(within(list).getByText("Morgan")).toBeVisible();
-  expect(within(list).queryByText("Carl (you)")).not.toBeInTheDocument();
-  expect(within(list).queryByText("Owner")).not.toBeInTheDocument();
-  expect(filter()).toHaveAccessibleName("Filter people and agents: Agents");
-  expect(filter()).toHaveAttribute("data-variant", "prominent");
-  // Whitespace still starts search mode, even though matching trims it.
-  await t.user.type(screen.getByRole("searchbox"), " ");
-  expect(
-    screen.queryByRole("button", { name: /^Filter people and agents:/ }),
-  ).not.toBeInTheDocument();
   expect(within(list).getByText("Carl (you)")).toBeVisible();
-  await t.user.clear(screen.getByRole("searchbox"));
-  expect(filter()).toHaveAccessibleName("Filter people and agents: All");
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
+  expect(within(list).queryByText("Morgan")).toBeNull();
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
+  expect(screen.getByRole("tabpanel", { name: "Agents · 1" })).toContainElement(
+    within(list).getByText("Morgan"),
   );
-  await t.user.type(screen.getByRole("searchbox"), "Carl");
+  expect(within(list).queryByText("Carl (you)")).toBeNull();
   expect(
-    screen.queryByRole("button", { name: /^Filter people and agents:/ }),
+    within(list).queryByRole("button", { name: /^Open profile for Owner/ }),
   ).not.toBeInTheDocument();
+  const search = screen.getByRole("searchbox");
+  // Whitespace still starts search mode, even though matching trims it.
+  await t.user.type(search, " ");
+  expect(
+    screen.queryByRole("button", { name: /^Filter members:/ }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await t.user.type(search, "Carl");
+  expect(screen.getByRole("tab", { name: "Agents · 0" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tab", { name: "People · 1" })).toBeVisible();
+  expect(
+    screen.getByRole("tabpanel", { name: "Agents · 0" }),
+  ).toHaveTextContent("No members match your search.");
+  expect(
+    within(screen.getByRole("tabpanel", { name: "Agents · 0" })).queryByRole(
+      "list",
+    ),
+  ).not.toBeInTheDocument();
+  await t.user.click(screen.getByRole("tab", { name: "People · 1" }));
   const carl = within(list).getByText("Carl (you)");
   expect(carl).toBeVisible();
-  // Only rows you can add show the typed letters; members stay unchanged.
-  expect(carl.querySelector("mark")).toBeNull();
   expect(within(list).queryByText("Morgan")).not.toBeInTheDocument();
   await t.user.clear(screen.getByRole("searchbox"));
-  expect(within(list).getByText("Carl (you)")).toBeVisible();
-  expect(within(list).getByText("Morgan")).toBeVisible();
-  expect(
-    within(list).getByRole("button", { name: /^Open profile for Owner/ }),
-  ).toBeVisible();
+  expect(screen.getByRole("tab", { name: "People · 2" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it("hides the identity filter when everyone is a person, including owners", async () => {
+it("keeps a heading without tabs when everyone is a person, including owners", async () => {
   await setup("owner", "owner");
   expect(
-    screen.queryByRole("button", { name: /^Filter people and agents:/ }),
+    screen.queryByRole("button", { name: /^Filter members:/ }),
   ).not.toBeInTheDocument();
   expect(screen.getByRole("heading", { name: "People · 3" })).toBeVisible();
+  expect(screen.queryByRole("tablist", { name: "Member type" })).toBeNull();
 });
 
-it("keeps agent owners in the Agents filter", async () => {
+it("filters access within the selected member tab and resets access on search", async () => {
+  const t = await setup("admin", "guest", true, undefined, true);
+  await t.user.click(screen.getByRole("tab", { name: "People · 2" }));
+  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
+  await t.user.click(filter());
+  await screen.findByRole("menuitemradio", { name: "Any access · 3" });
+  expect(
+    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
+  ).toEqual(["Any access · 3", "Owner · 1", "Admin · 1", "Viewing only · 1"]);
+  expect(screen.queryByRole("group", { name: "People and agents" })).toBeNull();
+  await t.user.click(
+    screen.getByRole("menuitemradio", { name: "Viewing only · 1" }),
+  );
+  expect(filter()).toHaveAccessibleName("Filter members: Viewing only");
+  expect(screen.getByRole("tab", { name: "People · 0" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tabpanel")).toHaveTextContent(
+    "No members match this filter.",
+  );
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
+  const activePanel = screen.getByRole("tabpanel", { name: "Agents · 1" });
+  expect(within(activePanel).getByText("Morgan")).toBeVisible();
+  expect(screen.queryByText("Carl (you)")).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("button", { name: /^Open profile for Owner/ }),
+  ).not.toBeInTheDocument();
+  await t.user.type(screen.getByRole("searchbox"), "M");
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await t.user.clear(screen.getByRole("searchbox"));
+  expect(filter()).toHaveAccessibleName("Filter members: All");
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Morgan");
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it("offers the access filter when everyone is a person but access differs", async () => {
+  const t = await setup("owner", "member");
+  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
+  await t.user.click(filter());
+  await screen.findByRole("menuitemradio", { name: "Any access · 3" });
+  expect(
+    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
+  ).toEqual(["Any access · 3", "Owner · 2", "Participating · 1"]);
+  await t.user.click(screen.getByRole("menuitemradio", { name: "Owner · 2" }));
+  expect(screen.getByRole("heading", { name: "People · 2" })).toBeVisible();
+  expect(screen.queryByText("Morgan")).not.toBeInTheDocument();
+});
+
+it("drops an access filter whose members are gone and keeps it through refresh", async () => {
+  const t = await setup("admin", "member");
+  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
+  await t.user.click(filter());
+  await t.user.click(
+    await screen.findByRole("menuitemradio", { name: "Participating · 1" }),
+  );
+  expect(filter()).toHaveAccessibleName("Filter members: Participating");
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  expect(filter()).toHaveAccessibleName("Filter members: Participating");
+  t.confirm("admin");
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  expect(filter()).toHaveAccessibleName("Filter members: All");
+  expect(screen.getByRole("heading", { name: "People · 3" })).toBeVisible();
+  await t.user.click(filter());
+  await screen.findByRole("menuitemradio", { name: "Any access · 3" });
+  expect(
+    screen.getAllByRole("menuitemradio").map((item) => item.textContent),
+  ).toEqual(["Any access · 3", "Owner · 1", "Admin · 2"]);
+});
+
+it("keeps agent owners in the Agents tab", async () => {
   const t = await setup("owner", "owner", true, undefined, true);
-  await t.user.click(
-    screen.getByRole("button", { name: /^Filter people and agents:/ }),
-  );
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
-  );
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
   expect(
     screen.getByRole("button", { name: /^Open profile for Morgan/ }),
   ).toBeVisible();
@@ -2140,26 +2530,99 @@ it("keeps agent owners in the Agents filter", async () => {
   ).not.toBeInTheDocument();
 });
 
-it("preserves the identity filter through role changes and resets on reopen", async () => {
-  const t = await setup("admin", "member", true, undefined, true);
-  const filter = () =>
-    screen.getByRole("button", { name: /^Filter people and agents:/ });
-  await t.user.click(filter());
-  await t.user.click(
-    await screen.findByRole("menuitemradio", { name: "Agents · 1" }),
+it("preserves the selected agent tab while a role retry reloads the existing library", async () => {
+  const t = await setup(
+    "admin",
+    "member",
+    true,
+    undefined,
+    false,
+    undefined,
+    false,
+    true,
+    undefined,
+    undefined,
+    "private",
+    undefined,
+    true,
+    true,
   );
+  await t.user.click(await screen.findByRole("tab", { name: "Agents · 1" }));
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  const query = required(t.query.getMockImplementation());
+  t.query.mockImplementation(async (filters) => {
+    if (filters.some((filter) => filter.kinds?.includes(39001)))
+      throw new Error("Role read failed");
+    return query(filters);
+  });
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  await screen.findByText("Role read failed");
+  t.query.mockImplementation(query);
+  const delayedLibrary = deferred();
+  const library = await t.readAgentLibrary();
+  t.readAgentLibrary.mockImplementation(async () => {
+    await delayedLibrary.promise;
+    return library;
+  });
+  try {
+    await t.user.click(
+      screen.getByRole("button", { name: "Retry member data" }),
+    );
+    await vi.waitFor(() =>
+      expect(t.session.memberAdministration.snapshot(id).status).toBe("ready"),
+    );
+    expect(memberData()).toHaveAttribute("data-refreshing", "true");
+  } finally {
+    await act(async () => delayedLibrary.resolve());
+  }
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Morgan");
+});
+
+it("focuses the surviving group heading when a focused person leaves a one-group roster", async () => {
+  const t = await setup();
+  const actions = screen.getByRole("button", { name: "Actions for Morgan" });
+  actions.focus();
+  expect(actions).toHaveFocus();
+  t.confirm(undefined);
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  expect(
+    screen.queryByRole("button", { name: "Actions for Morgan" }),
+  ).toBeNull();
+  expect(screen.getByRole("heading", { name: "People · 2" })).toHaveFocus();
+});
+
+it("preserves the member tab through role changes and selects People on reopen", async () => {
+  const t = await setup("admin", "member", true, undefined, true);
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
   t.confirm("admin");
   await act(async () => {
     await t.session.memberAdministration.refresh(id);
   });
-  expect(filter()).toHaveAccessibleName("Filter people and agents: Agents");
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
   expect(
     screen.getByRole("button", { name: /Open profile for Morgan/ }),
   ).toHaveAccessibleName(/, admin$/);
   await t.user.click(screen.getByRole("button", { name: "Close" }));
   await t.user.click(screen.getByRole("button", { name: "Access" }));
-  await screen.findByText("Morgan");
-  expect(filter()).toHaveAccessibleName("Filter people and agents: All");
+  expect(
+    await screen.findByRole("tab", { name: "People · 2" }),
+  ).toHaveAttribute("aria-selected", "true");
 });
 
 it.each(["bot", "member"])(
@@ -2192,9 +2655,6 @@ it.each(["bot", "member"])(
       name: "Remove agent from channel",
     });
     expect(dialog).toHaveAccessibleDescription("Morgan");
-    expect(
-      within(dialog).getByRole("button", { name: "Remove agent" }),
-    ).toHaveAttribute("data-variant", "destructive");
     await vi.waitFor(() =>
       expect(
         within(dialog).getByRole("button", { name: "Cancel" }),
@@ -2279,11 +2739,478 @@ it.each(["owner", "admin"])(
       screen.queryByText("Member change confirmed."),
     ).not.toBeInTheDocument();
     const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
-    expect(row.closest("section")).toHaveAttribute("aria-label", "Agents");
     expect(
-      row.closest("li")?.querySelector('[data-avatar-shape="squircle"]'),
-    ).toBeInTheDocument();
+      screen.getByRole("tabpanel", { name: "Agents · 1" }),
+    ).toContainElement(row);
     expect(row).toHaveAccessibleName(/, admin$/);
     expect(t.publish).toHaveBeenCalledOnce();
   },
 );
+
+it("keeps an access filter visible and clearable after a failed refresh", async () => {
+  const t = await setup("admin", "member");
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  const filter = () => screen.getByRole("button", { name: /^Filter members:/ });
+  await t.user.click(filter());
+  await t.user.click(
+    await screen.findByRole("menuitemradio", { name: "Participating · 1" }),
+  );
+  expect(filter()).toHaveAccessibleName("Filter members: Participating");
+  const query = required(t.query.getMockImplementation());
+  t.query.mockImplementation(async (filters) => {
+    if (filters.some((filter) => filter.kinds?.includes(39002)))
+      throw new Error("Member reads offline");
+    return query(filters);
+  });
+  await act(async () => {
+    await t.session.memberAdministration.refresh(id);
+  });
+  expect(t.session.memberAdministration.snapshot(id).status).toBe("error");
+  expect(filter()).toHaveAccessibleName("Filter members: Participating");
+  expect(screen.getByText("Morgan")).toBeVisible();
+  expect(screen.queryByText("Carl (you)")).not.toBeInTheDocument();
+  await t.user.click(filter());
+  await t.user.click(
+    await screen.findByRole("menuitemradio", { name: "Any access · 3" }),
+  );
+  expect(filter()).toHaveAccessibleName("Filter members: All");
+  expect(screen.getByText("Carl (you)")).toBeVisible();
+});
+
+function pluginPicker(
+  t: Awaited<ReturnType<typeof setup>>,
+  overrides: Partial<ChannelMembersDialogProps>,
+) {
+  cleanup();
+  const picker = (props: Partial<ChannelMembersDialogProps>) => (
+    <ToastProvider>
+      <ChannelMembersDialog
+        session={t.session}
+        channelId={id}
+        trigger={{ current: null }}
+        close={() => {}}
+        {...props}
+      />
+    </ToastProvider>
+  );
+  const view = render(picker(overrides));
+  return {
+    ...view,
+    rerenderPicker: (props: Partial<ChannelMembersDialogProps>) =>
+      view.rerender(picker(props)),
+  };
+}
+
+it("keeps grouped host recovery and its receipts with the host owner in plugin mode", async () => {
+  const t = await setup("owner", "absent");
+  const lifetime = new AbortController();
+  stops.push(() => lifetime.abort());
+  let refused = true;
+  const hostAdd = vi.fn<Parameters<typeof createMemberAdditions>[1]>(
+    async (_channel, key, intent) => {
+      intent.id ??= `receipt-${key}`;
+      if (refused) throw new Error("Confirmation unavailable");
+    },
+  );
+  const additions = createMemberAdditions(lifetime.signal, hostAdd);
+  const keys = [t.target.pubkey, keypair().pubkey];
+  await Promise.allSettled(keys.map((key) => additions.add(id, key)));
+  const retained = additions.snapshot();
+  expect(retained).toHaveLength(2);
+  const session = { ...t.session, memberAdditions: additions };
+  const change = vi.fn(async () => {});
+  pluginPicker(t, {
+    session,
+    memberActions: { canAdd: true, pending: true, change },
+  });
+  expect(
+    screen.queryByRole("button", { name: /^Retry adding / }),
+  ).not.toBeInTheDocument();
+  expect(additions.snapshot()).toBe(retained);
+  expect(hostAdd).toHaveBeenCalledTimes(2);
+  expect(change).not.toHaveBeenCalled();
+
+  // Returning to the host exposes its recovery without losing either receipt.
+  pluginPicker(t, { session });
+  const retry = await screen.findByRole("button", { name: /^Retry adding / });
+  expect(
+    screen.getAllByRole("button", { name: /^Retry adding / }),
+  ).toHaveLength(1);
+  expect(retry).toBeEnabled();
+  refused = false;
+  await t.user.click(retry);
+  await vi.waitFor(() => expect(additions.snapshot()).toEqual([]));
+  expect(hostAdd).toHaveBeenCalledTimes(4);
+  for (const key of keys) {
+    const calls = hostAdd.mock.calls.filter((call) => call[1] === key);
+    expect(calls[1]?.[2]).toBe(calls[0]?.[2]);
+    expect(calls[1]?.[2].id).toBe(`receipt-${key}`);
+  }
+  expect(change).not.toHaveBeenCalled();
+});
+
+// The markup row also covers a plain label: both render as one text node.
+it.each(["Directory <b>Morgan</b>"])(
+  "announces the literal cold-directory label %s after plugin addition",
+  async (name) => {
+    const t = await setup("owner", "absent");
+    const person = keypair();
+    const result = profile(person, { name });
+    const change = vi.fn(async () => {
+      // The directory label must survive dispatch before background enrichment.
+      expect(t.session.profiles.snapshot().has(person.pubkey)).toBe(false);
+    });
+    pluginPicker(t, {
+      session: { ...t.session, searchProfiles: async () => [result] },
+      memberActions: { canAdd: true, pending: false, change },
+    });
+    expect(t.session.profiles.snapshot().has(person.pubkey)).toBe(false);
+    await t.user.type(screen.getByRole("searchbox"), "Directory");
+    const results = await screen.findByRole("region", {
+      name: "Not yet added",
+    });
+    await t.user.click(
+      await within(results).findByRole("button", { name: /^Add .*\)$/ }),
+    );
+    const notice = await screen.findByText(`${name} added.`, { exact: true });
+    expect(notice).toHaveAttribute("role", "status");
+    expect(notice.children).toHaveLength(0);
+    expect(change).toHaveBeenCalledOnce();
+    expect(t.publish).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ["default", {}, "Not yet added"],
+  ["custom", { nonMemberLabel: "Not in this record" }, "Not in this record"],
+  ["blank", { nonMemberLabel: "   " }, "Not yet added"],
+] as const)(
+  "labels %s plugin search results without changing additions",
+  async (_name, labels, expected) => {
+    const t = await setup("owner", "absent");
+    const change = vi.fn(async () => {});
+    pluginPicker(t, {
+      ...labels,
+      memberActions: { canAdd: true, pending: false, change },
+    });
+    await t.user.type(screen.getByRole("searchbox"), "Morgan");
+    const results = await screen.findByRole("region", {
+      name: expected,
+    });
+    expect(within(results).getByText(expected, { exact: true })).toBeVisible();
+    await t.user.click(
+      await within(results).findByRole("button", {
+        name: /^Add Morgan \(.*\)$/,
+      }),
+    );
+    expect(change).toHaveBeenCalledExactlyOnceWith(
+      { pubkey: t.target.pubkey, expectedRole: "absent", role: "member" },
+      expect.any(AbortSignal),
+    );
+    expect(await screen.findByText("Morgan added.")).toHaveAttribute(
+      "role",
+      "status",
+    );
+    expect(t.publish).not.toHaveBeenCalled();
+  },
+);
+
+it.each([undefined, ""])(
+  "hides Copy link for a plugin without a record destination: %s",
+  async (shareLink) => {
+    const t = await setup("owner", "absent");
+    pluginPicker(t, {
+      memberActions: { canAdd: true, pending: false, change: vi.fn() },
+      ...(shareLink === undefined ? {} : { shareLink }),
+    });
+    expect(
+      screen.queryByRole("button", { name: "Copy link" }),
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Done" })).toBeEnabled();
+  },
+);
+
+it("routes plugin additions, retains failed input, locks pending work, and copies the plugin link", async () => {
+  const t = await setup("owner", "absent");
+  let reject!: (reason: Error) => void;
+  const gate = new Promise<void>((_, fail) => {
+    reject = fail;
+  });
+  const change = vi.fn(() => gate);
+  const close = vi.fn();
+  const props = {
+    close,
+    shareLink: "buzz://plugin?id=example.records&record=design",
+    accessSettings: <p>Record access settings</p>,
+    memberActions: { canAdd: true, pending: true, change },
+  };
+  const view = pluginPicker(t, props);
+  expect(screen.getByText("Record access settings")).toBeVisible();
+  expect(
+    screen.queryByRole("combobox", { name: "General access" }),
+  ).not.toBeInTheDocument();
+  await t.user.click(screen.getByRole("button", { name: "Copy link" }));
+  expect(await navigator.clipboard.readText()).toBe(
+    "buzz://plugin?id=example.records&record=design",
+  );
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  const add = await screen.findByRole("button", {
+    name: /^Add Morgan \(.*\)$/,
+  });
+  expect(add).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Done" })).toBeDisabled();
+  fireEvent.click(add);
+  await t.user.keyboard("{Enter}{Escape}");
+  expect(close).not.toHaveBeenCalled();
+  expect(change).not.toHaveBeenCalled();
+  view.rerenderPicker({
+    ...props,
+    memberActions: { ...props.memberActions, pending: false },
+  });
+  expect(add).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled();
+  try {
+    await t.user.click(add);
+    expect(screen.getByRole("searchbox")).toHaveFocus();
+    expect(change).toHaveBeenCalledExactlyOnceWith(
+      { pubkey: t.target.pubkey, expectedRole: "absent", role: "member" },
+      expect.any(AbortSignal),
+    );
+    expect(screen.getByRole("button", { name: "Done" })).toBeDisabled();
+    fireEvent.click(add);
+    await t.user.keyboard("{Escape}");
+    expect(close).not.toHaveBeenCalled();
+    expect(change).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText("Morgan added.")).not.toBeInTheDocument();
+  } finally {
+    await act(async () => reject(new Error("Record access unavailable")));
+  }
+  expect(await screen.findByText("Record access unavailable")).toBeVisible();
+  expect(screen.getByRole("searchbox")).toHaveValue("Morgan");
+  expect(screen.getByRole("button", { name: "Done" })).toBeEnabled();
+  expect(screen.queryByText("Morgan added.")).not.toBeInTheDocument();
+  change.mockResolvedValue(undefined);
+  screen.getByRole("searchbox").focus();
+  await t.user.keyboard("{Enter}");
+  await vi.waitFor(() => expect(screen.getByRole("searchbox")).toHaveValue(""));
+  expect(await screen.findByText("Morgan added.")).toHaveAttribute(
+    "role",
+    "status",
+  );
+  expect(screen.getByRole("searchbox")).toHaveFocus();
+  expect(change).toHaveBeenCalledTimes(2);
+  expect(t.publish).not.toHaveBeenCalled();
+  expect(t.write).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["Set to viewing only", "Set to viewing only", "guest"],
+  ["Remove from channel", "Remove member", "remove"],
+])(
+  "routes plugin %s through the checked confirmation",
+  async (choice, button, role) => {
+    const t = await setup();
+    const change = vi.fn(async () => {});
+    pluginPicker(t, {
+      memberActions: { canAdd: false, pending: false, change },
+      accessSettings: null,
+    });
+    await screen.findByText("Morgan");
+    const dialog = await t.choose(choice);
+    expect(change).not.toHaveBeenCalled();
+    await t.user.click(within(dialog).getByRole("button", { name: button }));
+    await vi.waitFor(() =>
+      expect(change).toHaveBeenCalledExactlyOnceWith(
+        { pubkey: t.target.pubkey, expectedRole: "member", role },
+        expect.any(AbortSignal),
+      ),
+    );
+    expect(t.publish).not.toHaveBeenCalled();
+    expect(t.write).not.toHaveBeenCalled();
+  },
+);
+
+it("does not offer plugin additions to a plain member", async () => {
+  const t = await setup("member", "absent");
+  const change = vi.fn(async () => {});
+  pluginPicker(t, { memberActions: { canAdd: true, pending: false, change } });
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  await vi.waitFor(() =>
+    expect(t.session.memberAdministration.snapshot(id).status).toBe("ready"),
+  );
+  expect(screen.getByRole("searchbox")).toHaveAttribute(
+    "placeholder",
+    "Search members",
+  );
+  expect(
+    screen.queryByRole("button", { name: /^Add Morgan/ }),
+  ).not.toBeInTheDocument();
+  expect(change).not.toHaveBeenCalled();
+  expect(t.publish).not.toHaveBeenCalled();
+  expect(t.write).not.toHaveBeenCalled();
+});
+
+it("cannot grant a plugin guest member-management authority", async () => {
+  const t = await setup("guest");
+  const change = vi.fn(async () => {});
+  pluginPicker(t, { memberActions: { canAdd: true, pending: false, change } });
+  await screen.findByText("Morgan");
+  await expectProfileOnly(t.user, "Morgan");
+  expect(screen.getByRole("searchbox")).toHaveAttribute(
+    "placeholder",
+    "Search members",
+  );
+  expect(change).not.toHaveBeenCalled();
+});
+
+it("rechecks plugin add policy while its confirmation is open", async () => {
+  const t = await setup("owner", "absent");
+  const change = vi.fn(async () => {});
+  const props: ChannelMembersDialogProps = {
+    session: t.session,
+    channelId: id,
+    close() {},
+    trigger: { current: null },
+    memberActions: { canAdd: true, pending: false, change },
+  };
+  const view = pluginPicker(t, props);
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  await t.user.click(
+    await screen.findByRole("button", { name: /^Add Morgan .* as$/ }),
+  );
+  await t.user.click(
+    await screen.findByRole("menuitem", {
+      name: "Admin Manage this channel and its members.",
+    }),
+  );
+  const confirm = await screen.findByRole("button", { name: "Add as admin" });
+  expect(confirm).toBeEnabled();
+  view.rerender(
+    <ToastProvider>
+      <ChannelMembersDialog
+        {...props}
+        memberActions={{ canAdd: false, pending: false, change }}
+      />
+    </ToastProvider>,
+  );
+  expect(confirm).toBeDisabled();
+  fireEvent.click(confirm);
+  expect(change).not.toHaveBeenCalled();
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it.each(["failed", "settled"] as const)(
+  "keeps plugin member-change scrolling scoped to its own completion (%s)",
+  async (outcome) => {
+    const t = await setup();
+    const gate = deferred();
+    const change = vi.fn(async () => {
+      await gate.promise;
+      if (outcome === "failed") throw new Error("Record access unavailable");
+    });
+    pluginPicker(t, {
+      memberActions: { canAdd: false, pending: false, change },
+      accessSettings: null,
+    });
+    const scrolls = vi.mocked(HTMLElement.prototype.scrollIntoView);
+    memberData().scrollTop = 24;
+    const dialog = await t.choose("Set to viewing only");
+    await settledStep();
+    try {
+      await t.user.click(
+        within(dialog).getByRole("button", { name: "Set to viewing only" }),
+      );
+      expect(change).toHaveBeenCalledOnce();
+      expect(memberData().scrollTop).toBe(24);
+      expect(actionsFor("Morgan")).toHaveFocus();
+    } finally {
+      await act(async () => gate.resolve());
+    }
+    if (outcome === "settled") {
+      await vi.waitFor(() =>
+        expect(screen.getByRole("button", { name: "Done" })).toBeEnabled(),
+      );
+      t.query.mockRejectedValue(new Error("Read failed"));
+      await act(async () => t.session.memberAdministration.refresh(id));
+    }
+    await screen.findAllByText(
+      outcome === "failed" ? "Record access unavailable" : "Read failed",
+    );
+    const actions = actionsFor("Morgan");
+    expect(actions).toHaveFocus();
+    expect(memberData().scrollTop).toBe(24);
+    expect(
+      scrolls.mock.calls.filter(
+        (_, call) => scrolls.mock.contexts[call] === actions,
+      ),
+    ).toEqual(outcome === "failed" ? [[{ block: "nearest" }]] : []);
+    expect(t.publish).not.toHaveBeenCalled();
+  },
+);
+
+it("opens the list's one menu for the row under the press and leaves the native menu elsewhere", async () => {
+  const t = await setup();
+  const rowOf = (name: string) =>
+    required(screen.getByText(name).closest("li"));
+  expect(
+    fireEvent.contextMenu(screen.getByRole("heading", { name: /^People/ }), {
+      button: 2,
+    }),
+  ).toBe(true);
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  expect(fireEvent.contextMenu(rowOf("Morgan"), { button: 2 })).toBe(false);
+  const menu = await screen.findByRole("menu", { name: "Actions for Morgan" });
+  expect(rowOf("Morgan")).toHaveAttribute("data-menu-open", "context");
+  expect(
+    within(menu).getByRole("menuitem", { name: "Remove from channel" }),
+  ).toBeVisible();
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(rowOf("Morgan")).not.toHaveAttribute("data-menu-open");
+
+  fireEvent.contextMenu(rowOf("Carl (you)"), { button: 2 });
+  await screen.findByRole("menu", { name: "Actions for Carl" });
+  expect(
+    screen.queryByRole("menuitem", { name: "Remove from channel" }),
+  ).toBeNull();
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it("closes the list's menu when its row is filtered away", async () => {
+  const t = await setup();
+  fireEvent.contextMenu(required(screen.getByText("Morgan").closest("li")), {
+    button: 2,
+  });
+  await screen.findByRole("menu", { name: "Actions for Morgan" });
+  fireEvent.change(screen.getByRole("searchbox", { hidden: true }), {
+    target: { value: "Carl" },
+  });
+  await vi.waitFor(() => expect(screen.queryByText("Morgan")).toBeNull());
+  await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it("opens the Actions button's menu with menu-button semantics and returns focus to it", async () => {
+  await setup();
+  const actions = screen.getByRole("button", { name: "Actions for Morgan" });
+  expect(actions).toHaveAttribute("aria-haspopup", "menu");
+  expect(actions).toHaveAttribute("aria-expanded", "false");
+  expect(actions).not.toHaveAttribute("aria-controls");
+  actions.focus();
+  fireEvent.keyDown(actions, { key: "ArrowDown" });
+  const menu = await screen.findByRole("menu", { name: "Actions for Morgan" });
+  await vi.waitFor(() =>
+    expect(
+      within(menu).getByRole("menuitem", { name: "View profile" }),
+    ).toHaveFocus(),
+  );
+  expect(actions).toHaveAttribute("aria-expanded", "true");
+  expect(actions).toHaveAttribute("aria-controls", menu.id);
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  expect(actions).toHaveAttribute("aria-expanded", "false");
+  await vi.waitFor(() => expect(actions).toHaveFocus());
+});

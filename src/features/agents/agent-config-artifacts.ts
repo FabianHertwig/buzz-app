@@ -2,6 +2,8 @@
 // channel: identity, validation, the reads that decide state, and one save that
 // tells "accepted" apart from "current". The caller supplies a relay-only
 // snapshot reader and a narrow artifact writer.
+import { ARTIFACT_MAX_EVENT_BYTES } from "../relay/artifact-event-limits";
+import { notesOf, noteTags } from "./plugin-notes";
 import { PublishRejected } from "../relay/outbox";
 import type { RelayWriter } from "../relay/transport";
 import type { EventData, ReadFilter, RelayEvent } from "../relay/events";
@@ -14,10 +16,7 @@ export type ArtifactType =
 export const ARTIFACT_MAX_CONTENT_BYTES = 131_072;
 export const SETTINGS_MAX_CONTENT_BYTES = 65_535;
 const MAX_TAGS = 256;
-/** The largest complete signed event the relay takes: its default 512 KiB
- * WebSocket frame less the `["EVENT",…]` wrapper. Mirrors
- * `ARTIFACT_MAX_EVENT_BYTES` in `src-tauri/src/relay.rs`. */
-export const ARTIFACT_MAX_EVENT_BYTES = 512 * 1024 - 16;
+export { ARTIFACT_MAX_EVENT_BYTES };
 
 const encoder = new TextEncoder();
 const bytes = (value: string) => encoder.encode(value).length;
@@ -153,8 +152,35 @@ export const checkedHead = (event: RelayEvent, expected: Expected) => {
     : ({ kind: "head", event } as const);
 };
 
+/** The preset an agent settings snapshot names, such as "recommended", and
+ * its plugin notes' tags. */
+function settingsMarks(type: string, content: string) {
+  if (type !== "buzz.agent.settings") return { tags: [] };
+  try {
+    const body = JSON.parse(content) as { preset?: unknown };
+    const { preset } = body;
+    return {
+      preset: typeof preset === "string" && preset ? preset : undefined,
+      tags: noteTags(notesOf(body)),
+    };
+  } catch {
+    return { tags: [] };
+  }
+}
+
+/** Tags each event's own signer and transport add, which another signer's
+ * revision can't carry: an `auth` verifies only under its author's key. */
+const TRANSPORT_TAGS: ReadonlySet<string | undefined> = new Set([
+  "auth",
+  "ms",
+  "client-id",
+]);
+
 /** One revision to sign. `content` is the complete snapshot; `extra` carries
- * preserved client tags (e.g. `team`). */
+ * preserved client tags (e.g. `team`). Agent settings also get a `preset` tag
+ * matching their content, so who is on Automatic can be counted from tags
+ * without reading content, and a ["note", pluginId, tag] tag for each tagged
+ * plugin note (plugin-notes.ts); carried ones are never kept. */
 export function artifactTemplate(
   input: Expected & {
     op: "create" | "update" | "restore";
@@ -166,6 +192,7 @@ export function artifactTemplate(
 ) {
   if ((input.op === "create") !== (input.prev === undefined))
     throw new Error("Only a create has no previous revision");
+  const { preset, tags } = settingsMarks(input.type, input.content);
   return {
     kind: ARTIFACT_KIND,
     created_at: Math.floor(Date.now() / 1000),
@@ -178,7 +205,16 @@ export function artifactTemplate(
       ["title", input.title],
       ["op", input.op],
       ...(input.prev ? [["prev", input.prev]] : []),
-      ...(input.extra ?? []).map((t) => [...t]),
+      ...(preset ? [["preset", preset]] : []),
+      ...tags,
+      ...(input.extra ?? [])
+        .filter(
+          ([name]) =>
+            name !== "preset" &&
+            !TRANSPORT_TAGS.has(name) &&
+            (name !== "note" || input.type !== "buzz.agent.settings"),
+        )
+        .map((t) => [...t]),
     ],
   };
 }
@@ -194,7 +230,10 @@ export const signedEventBytes = (event: RelayEvent) =>
  * stand in for it. */
 export type SnapshotRead = (
   filters: readonly ReadFilter[],
-  options: { signal?: AbortSignal | undefined },
+  options: {
+    signal?: AbortSignal | undefined;
+    priority?: "foreground" | "background";
+  },
 ) => Promise<readonly RelayEvent[]>;
 
 /** The explicit current-heads query. The relay's artifact parser takes only

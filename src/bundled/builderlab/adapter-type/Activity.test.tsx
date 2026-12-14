@@ -79,17 +79,14 @@ function record(
 
 /** A turn whose prompt is the exact record of one Buzz message. */
 function promptRecord(sender: string) {
-  const body = eventBody(
-    {
-      id: root,
-      pubkey: sender,
-      kind: 9,
-      created_at: 1,
-      content: "go",
-      tags: [],
-    },
-    "go",
-  );
+  const body = eventBody({
+    id: root,
+    pubkey: sender,
+    kind: 9,
+    created_at: 1,
+    content: "go",
+    tags: [],
+  });
   const frame = record("t1", "Done");
   const batch = JSON.parse(frame.plaintext);
   batch.payload.events.splice(1, 0, {

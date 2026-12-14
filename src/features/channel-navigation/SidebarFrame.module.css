@@ -1,0 +1,339 @@
+/* Shared sidebar frame and scrollport. Callers own their rows; these rules
+   give every row inside the frame the sidebar's geometry and ink. */
+.sidebar {
+  position: relative;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  /* Figma specifies true Semibold for unread rows, rather than the legacy 500 alias. */
+  --type-weight-semibold: 600;
+  --sidebar-padding: var(--space-2);
+  --sidebar-padding-inline: var(--space-1h);
+  --sidebar-padding-end: var(--sidebar-padding-inline);
+  /* Blank space a resize holds at the list's end, so shrinking a card never
+     clamps the scroll position (see SidebarCardResize). */
+  --sidebar-hold-end: 0px;
+  --channel-row-radius: var(--radius-control);
+  --sidenav-emoji-size: 0.8125rem;
+  padding-inline: var(--sidebar-padding-inline) var(--sidebar-padding-end);
+}
+.sidebarFilter {
+  container-type: inline-size;
+  flex: 0 0 auto;
+  padding: var(--space-3) 0 0;
+  min-width: 0;
+}
+/* A header with nothing in it takes no room. */
+.sidebarFilter:empty {
+  display: none;
+}
+.sidebarBody {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+@media (hover: hover) and (pointer: fine) {
+  .sidebar
+    [data-icon-variant="ghost"]:hover:not(
+      [data-disabled],
+      [data-sidebar-floating-action] *
+    ) {
+    background: var(--affordance-panel-hover);
+  }
+}
+.sidebar
+  [data-icon-variant="ghost"]:is(:active, [aria-expanded="true"]):not(
+    [data-disabled],
+    [data-sidebar-floating-action] *
+  ) {
+  background: var(--affordance-panel-hover);
+}
+.channelListFrame {
+  position: relative;
+  /* Let the native scrollbar use the rail's trailing padding. */
+  width: calc(100% + var(--sidebar-padding-end));
+  container-type: inline-size;
+  min-width: 0;
+  min-height: calc(var(--space-6) + var(--space-5) + var(--space-1) + 1px);
+  flex: 1;
+  overflow: hidden;
+}
+.channelList {
+  width: 100%;
+  height: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+  overflow-y: auto;
+  /* Paint positioned rows with the scrolled contents; otherwise WebKit gives
+     each row a proxy layer that lags behind fast scrolls. */
+  isolation: isolate;
+  padding-block: var(--sidebar-padding)
+    calc(var(--sidebar-padding) + var(--sidebar-hold-end));
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
+  scrollbar-color: transparent transparent;
+}
+/* Global destinations share the channel list's row geometry. Everything at a
+   row's end measures from one inset inside its fill: counts, dots and typing
+   end on it, and trailing icon buttons centre where a 1rem glyph would end on
+   it, as leading icons centre in their slot. */
+.channelList,
+.sidebarFilter {
+  --channel-row-fill-start: var(--space-1);
+  --channel-row-fill-end: var(--space-1);
+  --sidebar-row-inset: var(--space-3);
+  --sidebar-row-action-size: calc(var(--space-6) + var(--space-1));
+  --sidebar-row-action-end: calc(
+    var(--channel-row-fill-end) +
+    var(--sidebar-row-inset) -
+    (var(--sidebar-row-action-size) - 1rem) /
+    2
+  );
+}
+/* Wrapped channel rows paint on the wrapper; direct destination and Solo chat
+   rows paint on the navigation item itself, so shorten them to the fill and
+   measure their padding from that painted edge. As in ChannelSidebarRow, icons
+   start 6px and trailing content ends 8px inside the pill. */
+.channelList [data-variant="row"],
+.sidebarFilter [data-variant="row"] {
+  width: calc(
+    100% -
+    var(--channel-row-fill-start) -
+    var(--channel-row-fill-end)
+  );
+  margin-inline: var(--channel-row-fill-start) var(--channel-row-fill-end);
+  padding-inline: calc(
+      var(--space-2) +
+      var(--space-half) -
+      var(--channel-row-fill-start)
+    )
+    var(--sidebar-row-inset);
+}
+/* Text-only rows keep their label clear of the pill's rounded
+   edge. */
+.channelList
+[data-variant="row"]:has(
+  > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+      .navigation-item-label
+    ):first-child
+),
+.sidebarFilter
+  [data-variant="row"]:has(
+    > /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid [class~=] with :has() in Chromium. */ :global(
+        .navigation-item-label
+      ):first-child
+  ) {
+  padding-inline-start: var(--space-3);
+}
+.channelList [data-variant="row"][data-inset],
+.sidebarFilter [data-variant="row"][data-inset] {
+  padding-inline-start: calc(
+    var(--space-2) +
+    var(--space-half) +
+    var(--space-6) -
+    var(--channel-row-fill-start)
+  );
+}
+.channelList:is(:hover, :focus-within) {
+  scrollbar-color: var(--scrollbar-thumb-quiet) transparent;
+}
+.channelList::-webkit-scrollbar {
+  width: 5px;
+}
+.channelList::-webkit-scrollbar-thumb {
+  border-block: 0;
+  border-inline: 2px 0;
+  border-style: solid;
+  border-color: transparent;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  background-clip: padding-box;
+  transition: background-color 90ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+.channelList:is(:hover, :focus-within)::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb-quiet);
+  background-clip: padding-box;
+}
+.channelListContent {
+  /* Keep the original content width with overlay scrollbars. A classic
+     scrollbar can use the trailing padding before it narrows the content. */
+  width: min(100%, calc(100cqi - var(--sidebar-padding-end)));
+  min-width: 0;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-half);
+  padding-block-end: var(--sidebar-padding);
+}
+/* A second page of the list (SidebarListPage) lies over the main list in the
+   same frame and takes the list's own scrollport geometry, so its spacing
+   always matches. Its content fills the page; what's inside scrolls itself. */
+.channelListPage {
+  --sidebar-page-inset: var(--sidebar-padding);
+  position: absolute;
+  inset: 0;
+  z-index: 4;
+  overflow: hidden;
+  padding-block: var(--sidebar-page-inset);
+}
+/* Keep the underlying scroll position and give the visible page its own fade.
+   Driven by a data attribute toggled on mount instead of :has(.channelListPage)
+   so background row mutations never trigger full-sidebar :has() invalidation. */
+.channelList[data-sidebar-page-open] {
+  overflow-y: hidden;
+  mask-image: none;
+}
+.channelList[data-sidebar-page-open] > .channelListContent[inert] {
+  visibility: hidden;
+}
+.channelListPageContent {
+  height: 100%;
+  padding-block-end: 0;
+}
+/* Inset Retry like a row, so its focus ring stays inside the scrollport. */
+.channelListContent > button {
+  align-self: flex-start;
+  margin-inline-start: var(--channel-row-fill-start);
+}
+@media (hover: none) {
+  .channelList {
+    scrollbar-color: var(--scrollbar-thumb-quiet) transparent;
+  }
+}
+/* Hovered and selected rows take the row's paired ink, so navigation text
+   follows the fill instead of staying gray on an accent row. Selection has
+   its own ink: in dark mode it carries the accent on a neutral fill.
+   A row owner (a channel row or Solo chat row with its attached actions)
+   holds exactly one row, so hovering its actions still inks that row.
+   Structural selectors such as `:hover > * > row` also match a hovered
+   list and would ink every row in it. */
+.sidebar [data-variant="row"]:hover,
+.sidebar
+  :is([data-channel-sidebar-row], [data-solo-menu-id]):hover
+  [data-variant="row"]:not([data-selected]) {
+  color: var(--text-row);
+}
+.sidebar [data-variant="row"][data-selected],
+.sidebar
+  :is([data-channel-sidebar-row], [data-solo-menu-id])[data-selected]
+  [data-variant="row"] {
+  color: var(--text-row-selected);
+}
+
+/* A selected destination carries its fill's ink. A current row control marks
+   only itself, so its row keeps its own ink. */
+.sidebar [data-selected],
+.sidebar
+  :is([data-channel-sidebar-row], [data-solo-menu-id]):has(
+    [aria-current="page"]:not([data-team-row-control])
+  ) {
+  --text-standard: var(--text-row-selected);
+}
+/* The New button and list share a leading edge. Reserve its size and a gap. */
+.sidebar[data-has-floating-action] {
+  --sidebar-scroll-tail: calc(
+    var(--sidebar-floating-action-clearance) +
+    var(--space-3)
+  );
+  --sidebar-floating-action-clearance: calc(
+    var(--size-control) +
+    var(--space-2)
+  );
+}
+/* Let the pinned header scroll when it would squeeze the floating row. */
+.sidebar[data-has-floating-action] .sidebarFilter {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 1;
+  min-block-size: 0;
+}
+.sidebar[data-has-floating-action] .sidebarBody {
+  min-block-size: var(--sidebar-floating-action-clearance);
+}
+.sidebar[data-stacked-cues] .sidebarBody {
+  --sidebar-stacked-cue-height: max(24px, var(--space-5));
+  min-block-size: calc(2 * var(--sidebar-stacked-cue-height) + var(--space-2));
+}
+.sidebar[data-has-floating-action] .channelListFrame {
+  min-height: 0;
+}
+/* Put the clearance on the rows so the scrollport can shrink in a short drawer. */
+.sidebar[data-has-floating-action]
+.channelListContent:not(.channelListPageContent) {
+  padding-block-end: var(--sidebar-scroll-tail);
+}
+/* Cards: the sidebar has no surface of its own. Its sections are Panels (see
+   `.panel` in components.css) on the window's tint, and the controls around
+   them use the tint's quiet fills, as the header's do. */
+.cards {
+  block-size: calc(
+    100% +
+    var(--sidebar-scroll-overhang, 0px) +
+    var(--sidebar-bottom-overhang, 0px)
+  );
+  min-height: 0;
+  --affordance-panel-hover: var(--affordance-backdrop-hover);
+  /* Every card, Favorites included, sits this gap from the next, tighter than
+     the panel gap at the app's edge. */
+  --sidebar-card-gap: var(--space-1);
+}
+/* Cards line up with the conversation: their tops meet, and they sit a panel
+   gap from the window's edge and from the conversation. */
+/* Nothing above the first card adds space, so its top always meets the
+   conversation's. */
+.cards .sidebar .sidebarFilter {
+  padding-block-start: 0;
+}
+/* Inside a sheet, the sheet pulls the cards up into its top gap and sets
+   `--sidebar-scroll-overhang` to that gap, so a scrolled list fades out at
+   the sheet's own edge. The first card keeps its place at rest. An empty
+   header still lays out when a floating action makes it flex, so only a
+   header with something in it takes the overhang. */
+.cards .sidebar .sidebarFilter:not(:empty) {
+  padding-block-start: var(--sidebar-scroll-overhang);
+}
+.cards .sidebar .sidebarFilter:not(:empty) + .sidebarBody {
+  --sidebar-scroll-overhang: 0px;
+}
+/* The list owns the space between cards, so a card spaces correctly however
+   it is wrapped. Slots are display: contents; a box that groups several cards
+   marks itself data-sidebar-card-group and passes the same gap on. */
+.cards .sidebar .channelListContent,
+.cards .sidebar [data-sidebar-card-group] {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sidebar-card-gap);
+}
+/* The shell already keeps a panel gap on both sides of the sidebar. */
+.cards .sidebar {
+  --sidebar-padding-inline: 0px;
+  --sidebar-padding-end: 0px;
+}
+/* In a card, row fills reach the card's padding, so a fill sits as far from
+   the card's sides as the last row's does from its bottom. Labels keep their
+   place, since row padding is measured from the fill. */
+.cards .sidebar :is(.channelList, .sidebarFilter) {
+  --channel-row-fill-start: 0px;
+  --channel-row-fill-end: 0px;
+}
+/* Cards scroll without a visible scrollbar. Once scrolled, the list's shared
+   scroll fade lets cards fade out into the panel's top edge. */
+.cards .sidebar .channelList {
+  scrollbar-gutter: auto;
+  scrollbar-width: none;
+}
+.cards .sidebar .channelList::-webkit-scrollbar {
+  display: none;
+}
+
+.cards .sidebar .channelList:not(.channelListPage) {
+  padding-block-start: var(--sidebar-scroll-overhang);
+}
+
+.cards .sidebar .channelListPage {
+  --sidebar-page-inset: var(--sidebar-scroll-overhang, 0px);
+}

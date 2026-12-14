@@ -25,6 +25,7 @@ const credential = (revision: string): Credential => ({
     email: "a@example.com",
     canUseRemoteAgents: true,
     canUseBuilderlabDecisions: true,
+    canUseHostedTranscription: false,
   },
 });
 const request = {
@@ -154,6 +155,7 @@ it("sends nothing to Builderlab unless the account may use decisions", async () 
       email: "a@example.com",
       canUseRemoteAgents: true,
       canUseBuilderlabDecisions: false,
+      canUseHostedTranscription: false,
     },
   }));
   await session.signIn();
@@ -165,6 +167,37 @@ it("sends nothing to Builderlab unless the account may use decisions", async () 
     reason: "unauthorized",
   });
   expect(decide).not.toHaveBeenCalled();
+});
+
+it("is unavailable with a device-bound sign-in, and says why", async () => {
+  const h = federatedFixture();
+  h.publish({ deviceBound: true });
+  h.request.mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      subject: "user",
+      email: "a@example.com",
+      capabilities: { can_use_builderlab_decisions: true },
+    }),
+  });
+  const session = createNativeSession(h.service);
+  await session.signIn();
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  const decide = vi.fn<BuilderlabDecide>();
+  const provider = builderlabProvider(session, true, decide);
+  expect(provider.status()).toBe("needs-setup");
+  await expect(provider.decide(request, { signal })).resolves.toEqual({
+    outcome: "failed",
+    reason: "unavailable",
+  });
+  expect(decide).not.toHaveBeenCalled();
+  const Settings = provider.Settings as NonNullable<typeof provider.Settings>;
+  render(<Settings active={() => true} />);
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Decisions are not available with device-bound sign-in.",
+  );
+  session.dispose();
 });
 
 it("offers Builderlab while signed in, ready only while the account may use decisions", async () => {
@@ -180,6 +213,7 @@ it("offers Builderlab while signed in, ready only while the account may use deci
     account: {
       ...credential("first").account,
       canUseBuilderlabDecisions: allowed,
+      canUseHostedTranscription: false,
     },
   }));
   const decide = vi.fn<BuilderlabDecide>();
@@ -314,9 +348,14 @@ it.each(["settings", "request", "settings-with-choice"] as const)(
         settings?.rerender(
           <DecisionsSettings decisions={decisions} active={() => true} />,
         );
-        expect(
-          await screen.findByRole("radio", { name: /Builderlab/ }),
-        ).toBeVisible();
+        if (entry === "settings")
+          expect(
+            await screen.findByRole("combobox", { name: "Decision provider" }),
+          ).toHaveTextContent("Builderlab");
+        else
+          expect(
+            await screen.findByRole("radio", { name: /Builderlab/ }),
+          ).toBeVisible();
         if (entry === "settings-with-choice") {
           // Another provider is chosen, so nothing reads Builderlab's
           // permissions until the user picks it.

@@ -13,6 +13,9 @@
   padding: var(--space-1h);
 }
 .list {
+  /* Contains rows' absolutely positioned sr-only text, which otherwise
+     overflows the fixed popup and gives it a second scrollbar. */
+  position: relative;
   max-height: 17.5rem;
   min-height: 0;
   flex: 1 1 auto;
@@ -63,6 +66,13 @@
   flex: 1;
   overflow: hidden;
   text-align: left;
+}
+.group {
+  padding: var(--space-1h) var(--space-2) var(--space-1);
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
 }
 .label small {
   display: block;
@@ -116,6 +126,16 @@
   width: 1em;
   height: 1em;
   margin-inline-start: var(--space-1);
+}
+.identityMarks {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: var(--space-1);
+}
+.identityMarks:empty {
+  display: none;
 }
 .name {
   display: block;

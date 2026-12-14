@@ -1,5 +1,5 @@
 import type { RelaySession } from "../relay/session";
-import type { OutboxRecovery } from "../relay/outbox";
+import type { OutboxRecovery, OutgoingEvent } from "../relay/outbox";
 import { followUpMessage } from "./follow-up-message";
 import {
   followUpStorage,
@@ -138,6 +138,9 @@ function createQueue(session: RelaySession) {
   const publishing = new Set<string>();
   const validating = new Set<string>();
   const requested = new Map<string, (() => void) | undefined>();
+  const holds = new Map<string, number>();
+  // Sends that had nothing to wait for; a hold keeps only what queued earlier.
+  const passing = new Set<string>();
   const acknowledging = new Set<string>();
   let activating = false;
   const emit = () => {
@@ -255,8 +258,33 @@ function createQueue(session: RelaySession) {
     emit();
     return true;
   }
+  /** Releases of the foreground holds on conversations with queued work. */
+  const foreground = new Map<string, () => void>();
+  /** A queued send leaves as soon as its agent finishes, so the conversations
+   * it waits on hear live evidence at once, as shown ones do. */
+  function holdForeground() {
+    const waiting = new Set(
+      stop
+        ? [
+            ...waits.keys(),
+            ...handoffs.keys(),
+            ...entries.map((entry) => entry.channelId),
+          ]
+        : [],
+    );
+    for (const [channelId, release] of foreground)
+      if (!waiting.has(channelId)) {
+        release();
+        foreground.delete(channelId);
+      }
+    for (const channelId of waiting)
+      if (!foreground.has(channelId)) {
+        const release = session.foreground?.(channelId);
+        if (release) foreground.set(channelId, release);
+      }
+  }
   function watch() {
-    if (stop) return;
+    if (stop) return holdForeground();
     activating = true;
     const unsubscribe = session.agentActivity.subscribe(pump);
     const deactivate = session.agentActivity.activate();
@@ -356,6 +384,7 @@ function createQueue(session: RelaySession) {
       deactivate();
     };
     activating = false;
+    holdForeground();
   }
   function waitForMessage(
     entry: Pick<Entry, "channelId" | "recipients">,
@@ -372,6 +401,22 @@ function createQueue(session: RelaySession) {
     const id = entry.publish(recovery);
     waitForMessage(entry, id);
     return id;
+  }
+  // A sent follow-up keeps its recovery after its queue record is removed. With
+  // the record gone, nothing here can resend it, so its send may be discarded.
+  function orphaned(item: OutgoingEvent | undefined) {
+    const recovery = item?.recovery;
+    if (
+      !storage ||
+      !recovery ||
+      recovery.key !== followUpRecovery(recovery.value).key
+    )
+      return false;
+    try {
+      return !storage.has(recovery.value);
+    } catch {
+      return false;
+    }
   }
   // Recovery metadata bridges the durable queue to the durable Outbox. Keep it
   // until the queue record is removed, then release accepted delivery receipts.
@@ -512,9 +557,14 @@ function createQueue(session: RelaySession) {
       if (!entries.includes(entry)) return;
       if (
         !requested.has(entry.id) &&
-        (entry.restored || blockers(entry.channelId))
-      )
+        (entry.restored ||
+          (holds.has(entry.channelId) && !passing.has(entry.id)) ||
+          blockers(entry.channelId))
+      ) {
+        // Once it waits like a queued message, a hold keeps it like one.
+        passing.delete(entry.id);
         return;
+      }
       if (storage && entry.message && !storage.has(entry.id)) return;
       if (entry.ready?.() === false) {
         awaitingChoices = true;
@@ -606,6 +656,8 @@ function createQueue(session: RelaySession) {
       validating.delete(entry.id);
       publishing.delete(entry.id);
       if (!awaitingChoices) requested.delete(entry.id);
+      if (!entries.some((item) => item.id === entry.id))
+        passing.delete(entry.id);
       emit();
       reconcileDelivery();
       queueMicrotask(pump);
@@ -685,6 +737,7 @@ function createQueue(session: RelaySession) {
       }
       if (blockers(channelId)) continue;
       const first = entries.find((entry) => entry.channelId === channelId);
+      if (holds.has(channelId) && !(first && passing.has(first.id))) continue;
       if (first && !first.error && !first.restored && first.ready?.() !== false)
         void release(first);
     }
@@ -703,6 +756,7 @@ function createQueue(session: RelaySession) {
       stop = undefined;
       dispose?.();
     }
+    holdForeground();
   }
   async function remove(id: string, locked = false) {
     const entry = entries.find((item) => item.id === id);
@@ -745,6 +799,7 @@ function createQueue(session: RelaySession) {
       }
       if (entry?.message) storage?.remove(id);
       requested.delete(id);
+      passing.delete(id);
       entries = entries.filter((item) => item.id !== id);
     } catch (error) {
       entries = entries.map((item) =>
@@ -852,12 +907,10 @@ function createQueue(session: RelaySession) {
           storageError ?? "Queued message storage is unavailable.",
         );
       watch();
-      if (
-        (validated || !entry.beforeRelease) &&
+      const clear =
         !blockers(entry.channelId) &&
-        !entries.some((item) => item.channelId === entry.channelId)
-      )
-        return sent(entry);
+        !entries.some((item) => item.channelId === entry.channelId);
+      if ((validated || !entry.beforeRelease) && clear) return sent(entry);
       if (entries.length >= 50)
         throw new Error(
           "The follow-up queue is full. Send or remove a queued message first.",
@@ -869,6 +922,8 @@ function createQueue(session: RelaySession) {
         storage.save({ ...entry.message, id, createdAt });
       }
       entries = [...entries, { ...entry, id, createdAt, admitted: true }];
+      // It only revalidates first, so a hold does not keep it.
+      if (clear) passing.add(id);
       watch();
       emit();
       pump();
@@ -1036,7 +1091,11 @@ function createQueue(session: RelaySession) {
         cancel,
         async save(text: string) {
           if (closed) throw new Error("This edit is no longer available.");
-          if (!text.trim() && !entry.message?.attachments.length)
+          if (
+            !text.trim() &&
+            !entry.message?.attachments.length &&
+            !entry.message?.forward
+          )
             throw new Error("Enter a message or keep an attachment.");
           await storage.lock(id, async () => {
             if (closed) throw new Error("This edit is no longer available.");
@@ -1059,6 +1118,22 @@ function createQueue(session: RelaySession) {
         },
       };
     },
+    /** Keeps a chat's queued messages from sending on their own until the
+     * returned release, for a page that has yet to confirm the chat. Explicit
+     * Send still releases one, and a send with nothing queued goes out, also
+     * one that revalidates its recipients first. */
+    hold(channelId: string) {
+      holds.set(channelId, (holds.get(channelId) ?? 0) + 1);
+      let held = true;
+      return () => {
+        if (!held) return;
+        held = false;
+        const count = (holds.get(channelId) ?? 1) - 1;
+        if (count) holds.set(channelId, count);
+        else holds.delete(channelId);
+        pump();
+      };
+    },
     sendNow(id: string, beforePublish?: () => void) {
       const entry = entries.find((item) => item.id === id);
       if (entry) {
@@ -1070,6 +1145,24 @@ function createQueue(session: RelaySession) {
       remove(id);
       reconcileDelivery();
       pump();
+    },
+    discardable: orphaned,
+    /** Discard an unconfirmed send whose queue record is gone. */
+    async discard(id: string) {
+      const outbox = session.outbox;
+      const current = () =>
+        outbox?.snapshot().find((item) => item.event.id === id);
+      const recovery = current()?.recovery;
+      const changed = () =>
+        new Error(
+          "This message’s delivery changed. Cancel to see its current status.",
+        );
+      if (!storage || !outbox || !recovery || !orphaned(current()))
+        throw changed();
+      await storage.lock(recovery.value, async () => {
+        if (!orphaned(current())) throw changed();
+        await outbox.dismiss(id, recovery);
+      });
     },
   };
 }

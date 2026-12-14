@@ -23,12 +23,20 @@ const deferred=()=>{let resolve;const promise=new Promise(r=>{resolve=r;});retur
 const until=async test=>{const end=Date.now()+5000;while(!await test()){if(Date.now()>end)throw new Error('Missing lifecycle boundary');await new Promise(r=>setTimeout(r,5));}};
 const exists=path=>stat(path).then(()=>true,()=>false);
 function start(check,protectedAgent=agent) {
- const input=new PassThrough(),output=new PassThrough(),pending=new Map(),checks=new Map(),actions=[],nativeHooks=[];let id=0;
+ const input=new PassThrough(),output=new PassThrough(),pending=new Map(),checks=new Map(),transfers=new Map(),actions=[],nativeHooks=[];let id=0;
  createInterface({input:output}).on('line',line=>{
   const m=JSON.parse(line);
-  if(m.method==='security') {
-   const stop=new AbortController();checks.set(m.id,stop);actions.push(m.params);
-   Promise.resolve().then(()=>check(m.params,stop.signal)).then(allowed=>input.write(JSON.stringify({id:m.id,result:allowed===true})+'\n'),()=>input.write(JSON.stringify({id:m.id,result:false})+'\n')).finally(()=>checks.delete(m.id));
+  if(m.method?.startsWith('buzz/security/evidence/')) {
+   const operation=m.method.split('/').at(-1),p=m.params;
+   const reply=result=>input.write(JSON.stringify({id:m.id,result})+'\n');
+   if(operation==='begin'){const id=p.id;transfers.set(id,{kind:p.kind,session:p.session,parts:[],bytes:0,sequence:0});reply({id,chunkBytes:65536});}
+   else if(operation==='chunk'){const transfer=transfers.get(p.id),data=Buffer.from(p.data,'base64');assert.equal(p.sequence,transfer.sequence++);assert.ok(data.length<=65536);transfer.bytes+=data.length;transfer.parts.push(data);reply({accepted:true});}
+   else if(operation==='finish') {
+    const transfer=transfers.get(p.id);assert.equal(p.sequence,transfer.sequence);assert.equal(p.bytes,transfer.bytes);transfers.delete(p.id);
+    const params={agent,action:{kind:transfer.kind,session:transfer.session,content:JSON.parse(Buffer.concat(transfer.parts))}};
+    const stop=new AbortController();checks.set(m.id,stop);actions.push(params);
+    Promise.resolve().then(()=>check(params,stop.signal)).then(allowed=>reply({allowed:allowed===true}),()=>reply({allowed:false})).finally(()=>checks.delete(m.id));
+   } else if(operation==='cancel'){transfers.delete(p.id);reply({allowed:false});}
   } else if(m.method==='hook'){nativeHooks.push(m.params);input.write(JSON.stringify({id:m.id,result:undefined})+'\n');}
   else if(m.method==='security_cancel')checks.get(m.params.id)?.abort();
   else if(m.method==='tool')input.write(JSON.stringify({id:m.id,result:{content:[{type:'text',text:'sent'}]}})+'\n');
@@ -103,7 +111,7 @@ try {
  pi=start((...args)=>inspect(...args));await pi.rpc('open',{agent,tools:[]});faux.setResponses([fauxAssistantMessage('safe summary')]);
  await pi.rpc('session',{agent,key:'compact/root',action:'compact'});assert.ok(compactChecks>0);assert.ok(faux.state.callCount>beforeCompact);result.compactionRecovery=true;
  assert.ok(pi.actions.every(row=>row.agent===agent&&/^\d+$/.test(row.action.session)));
- await assert.rejects(pi.rpc('test',{provider:'faux',model:'faux-1'}),/outside the protected/);result.closedSetupBypass=true;
+ await assert.rejects(pi.rpc('test',{provider:'faux',model:'faux-1'}),/outside the protected/);await assert.rejects(pi.rpc('login',{provider:'faux',key:'k'}),/outside the protected/);await assert.rejects(pi.rpc('sign-in',{provider:'faux',id:'s1'}),/outside the protected/);result.closedSetupBypass=true;
 } finally {await pi.stop();}
 // Protected workers accept their exact secondary membership, with the same
 // identity's home and other community memberships still rejected.
@@ -154,7 +162,7 @@ const reply=checked.completeSimple(model,input,{sessionId:'known'});await entere
 assert.equal(captured.context.messages[1].content,'reviewed');assert.ok(JSON.stringify(sources).includes('untrusted memory text'));assert.ok(!JSON.stringify(sources).includes('tool metadata '));assert.ok(sources.every(source=>Buffer.byteLength(JSON.stringify(source))<65536));assert.notEqual(captured.actual.id,'mutated');result.exactModel=true;
 const count=faux.state.callCount;await checked.completeSimple(faux.getModel(),input,{sessionId:'unknown'});assert.equal(faux.state.callCount,count);result.unknownSession=true;
 for(const method of ['streamDeferred','fetchDeferred','cancelDeferred'])assert.throws(()=>checked[method](faux.getModel(),{}),/does not support deferred/);
-assert.throws(()=>checked.streamSimple(faux.getModel(),input,{onPayload:()=>({})}),/payload override/);result.closedOverrides=true;
+const passed=protectModels({streamSimple:(_model,_input,options)=>options},async()=>{},()=>1);const body={};assert.equal(await passed.streamSimple(faux.getModel(),input,{onPayload:payload=>payload}).onPayload(body),undefined);await assert.rejects(passed.streamSimple(faux.getModel(),input,{onPayload:()=>({})}).onPayload(body),/payload override/);result.closedOverrides=true;
 console.log(JSON.stringify(result));
 `;
 it.skipIf(!deps)(

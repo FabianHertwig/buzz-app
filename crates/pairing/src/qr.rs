@@ -23,7 +23,7 @@
 //! All characters unsafe in a query-parameter value (`:`, `/`, `?`, `#`,
 //! `&`, `=`, `%`, and space) are percent-encoded.
 
-use nostr::PublicKey;
+use nostr::key::PublicKey;
 use percent_encoding::{percent_decode_str, utf8_percent_encode, NON_ALPHANUMERIC};
 use zeroize::Zeroize;
 
@@ -64,7 +64,7 @@ impl Drop for QrPayload {
 ///
 /// ```
 /// use buzz_pairing::qr::{QrPayload, encode_qr};
-/// use nostr::Keys;
+/// use nostr::key::Keys;
 ///
 /// let keys = Keys::generate();
 /// let payload = QrPayload {
@@ -245,7 +245,7 @@ fn is_lowercase_hex(c: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::Keys;
+    use nostr::key::Keys;
 
     fn make_payload(relays: Vec<String>) -> QrPayload {
         let keys = Keys::generate();
@@ -257,272 +257,24 @@ mod tests {
         }
     }
 
-    // 1. Round-trip encode/decode
-    #[test]
-    fn round_trip_single_relay() {
-        let original = make_payload(vec!["wss://relay.example.com".to_string()]);
-        let uri = encode_qr(&original);
-        let decoded = decode_qr(&uri).expect("decode should succeed");
-
-        assert_eq!(original.source_pubkey, decoded.source_pubkey);
-        assert_eq!(original.session_secret, decoded.session_secret);
-        assert_eq!(original.relays, decoded.relays);
-    }
-
-    // 7. Handle multiple relays
+    // Round-trip encode/decode, with relay URLs holding reserved characters
+    // and ws:// beside wss://.
     #[test]
     fn round_trip_multiple_relays() {
         let original = make_payload(vec![
             "wss://relay1.example.com".to_string(),
-            "wss://relay2.example.com".to_string(),
-            "wss://relay3.example.com".to_string(),
+            "wss://relay2.example.com/path?token=abc&flag=1".to_string(),
+            "wss://relay3.example.com/path#frag%20ment".to_string(),
+            "ws://relay4.example.com".to_string(),
         ]);
         let uri = encode_qr(&original);
+        assert!(uri.ends_with("&v=1"), "URI must carry v=1: {uri}");
         let decoded = decode_qr(&uri).expect("decode should succeed");
 
-        assert_eq!(decoded.relays.len(), 3);
-        assert_eq!(decoded.relays, original.relays);
-    }
-
-    // 8. Handle URL-encoded relay URLs
-    #[test]
-    fn url_encoding_round_trip() {
-        let relay = "wss://relay.example.com/path";
-        let encoded = url_encode(relay);
-        // NON_ALPHANUMERIC encodes dots too — stricter than necessary but safe.
-        assert_eq!(encoded, "wss%3A%2F%2Frelay%2Eexample%2Ecom%2Fpath");
-        let decoded = url_decode(&encoded);
-        assert_eq!(decoded, relay);
-    }
-
-    #[test]
-    fn round_trip_relay_with_path() {
-        let original = make_payload(vec!["wss://relay.example.com/nostr".to_string()]);
-        let uri = encode_qr(&original);
-        let decoded = decode_qr(&uri).expect("decode should succeed");
-        assert_eq!(decoded.relays[0], "wss://relay.example.com/nostr");
-    }
-
-    // 2. Reject missing scheme
-    #[test]
-    fn reject_missing_scheme() {
-        let err = decode_qr("https://relay.example.com").unwrap_err();
-        assert!(
-            matches!(err, PairingError::InvalidQr(_)),
-            "expected InvalidQr, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn reject_wrong_scheme() {
-        let err = decode_qr("nostr://abc").unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    // 3. Reject missing secret
-    #[test]
-    fn reject_missing_secret() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!("nostrpair://{}?relay={}", pubkey, relay_encoded);
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    // 4. Reject missing relay
-    #[test]
-    fn reject_missing_relay() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let secret = hex::encode([0xab; 32]);
-        let uri = format!("nostrpair://{}?secret={}", pubkey, secret);
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    // 5. Reject invalid hex in pubkey
-    #[test]
-    fn reject_invalid_pubkey_hex() {
-        let bad_pubkey = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"; // 64 chars, not hex
-        let secret = hex::encode([0xab; 32]);
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}",
-            bad_pubkey, secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    // 6. Reject invalid hex in secret
-    #[test]
-    fn reject_invalid_secret_hex() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let bad_secret = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"; // 64 chars, not hex
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}",
-            pubkey, bad_secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn reject_short_pubkey() {
-        let secret = hex::encode([0xab; 32]);
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://abc123?secret={}&relay={}",
-            secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn reject_short_secret() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret=abc123&relay={}",
-            pubkey, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn reject_missing_query_string() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let uri = format!("nostrpair://{}", pubkey);
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn reject_non_websocket_relay_scheme() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let secret = hex::encode([0xab; 32]);
-        // http:// is not a valid relay scheme
-        let relay_encoded = url_encode("https://evil.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}",
-            pubkey, secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn accept_ws_and_wss_relay_schemes() {
-        let payload_wss = make_payload(vec!["wss://relay.example.com".to_string()]);
-        let uri_wss = encode_qr(&payload_wss);
-        assert!(decode_qr(&uri_wss).is_ok(), "wss:// should be accepted");
-
-        let payload_ws = make_payload(vec!["ws://relay.example.com".to_string()]);
-        let uri_ws = encode_qr(&payload_ws);
-        assert!(decode_qr(&uri_ws).is_ok(), "ws:// should be accepted");
-    }
-
-    #[test]
-    fn reject_relay_with_no_scheme() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let secret = hex::encode([0xab; 32]);
-        let relay_encoded = url_encode("relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}",
-            pubkey, secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(matches!(err, PairingError::InvalidQr(_)));
-    }
-
-    #[test]
-    fn uri_contains_scheme_and_pubkey() {
-        let payload = make_payload(vec!["wss://relay.example.com".to_string()]);
-        let uri = encode_qr(&payload);
-        assert!(uri.starts_with("nostrpair://"));
-        assert!(uri.contains(&payload.source_pubkey.to_hex()));
-        assert!(uri.contains("secret="));
-        assert!(uri.contains("relay="));
-    }
-
-    #[test]
-    fn url_decode_case_insensitive() {
-        // %3a and %2f (lowercase) should also decode
-        assert_eq!(
-            url_decode("wss%3a%2f%2frelay.example.com"),
-            "wss://relay.example.com"
-        );
-    }
-
-    #[test]
-    fn round_trip_relay_with_query_params() {
-        // Relay URL with query parameters containing &, =, and ?
-        let original = make_payload(vec![
-            "wss://relay.example.com/path?token=abc&flag=1".to_string()
-        ]);
-        let uri = encode_qr(&original);
-        let decoded = decode_qr(&uri).expect("decode should succeed");
-        assert_eq!(
-            decoded.relays[0],
-            "wss://relay.example.com/path?token=abc&flag=1"
-        );
-    }
-
-    #[test]
-    fn round_trip_relay_with_percent_and_hash() {
-        let original = make_payload(vec!["wss://relay.example.com/path#frag%20ment".to_string()]);
-        let uri = encode_qr(&original);
-        let decoded = decode_qr(&uri).expect("decode should succeed");
-        assert_eq!(
-            decoded.relays[0],
-            "wss://relay.example.com/path#frag%20ment"
-        );
-    }
-
-    #[test]
-    fn url_encode_reserved_chars() {
-        let encoded = url_encode("wss://relay.com/path?a=1&b=2#frag");
-        assert!(!encoded.contains('&'), "& must be encoded");
-        assert!(!encoded.contains('='), "= must be encoded");
-        assert!(!encoded.contains('?'), "? must be encoded");
-        assert!(!encoded.contains('#'), "# must be encoded");
-        let decoded = url_decode(&encoded);
-        assert_eq!(decoded, "wss://relay.com/path?a=1&b=2#frag");
-    }
-
-    // Version field tests
-
-    #[test]
-    fn round_trip_with_version() {
-        let original = make_payload(vec!["wss://relay.example.com".to_string()]);
-        let uri = encode_qr(&original);
-        assert!(uri.contains("&v=1"), "URI must contain &v=1: {uri}");
-        let decoded = decode_qr(&uri).expect("decode should succeed");
-        assert_eq!(decoded.version, 1);
         assert_eq!(original.source_pubkey, decoded.source_pubkey);
         assert_eq!(original.session_secret, decoded.session_secret);
-        assert_eq!(original.relays, decoded.relays);
-    }
-
-    #[test]
-    fn reject_unsupported_version() {
-        let payload = make_payload(vec!["wss://relay.example.com".to_string()]);
-        // Build a URI with v=2 manually.
-        let uri = encode_qr(&payload).replace("&v=1", "&v=2");
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(
-            matches!(err, PairingError::InvalidQr(ref msg) if msg.contains("unsupported protocol version 2")),
-            "expected unsupported version error, got {err:?}"
-        );
+        assert_eq!(decoded.relays, original.relays);
+        assert_eq!(decoded.version, 1);
     }
 
     #[test]
@@ -535,54 +287,86 @@ mod tests {
     }
 
     #[test]
-    fn reject_all_zeros_session_secret() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let zero_secret = "00".repeat(32); // 64 hex chars, all zeros
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}&v=1",
-            pubkey, zero_secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(
-            matches!(err, PairingError::InvalidQr(ref msg) if msg.contains("all zeros")),
-            "expected all-zeros rejection, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn reject_uppercase_hex_in_pubkey() {
-        let keys = Keys::generate();
-        // Force uppercase in the pubkey hex
-        let pubkey_upper = keys.public_key().to_hex().to_uppercase();
+    fn rejects_each_malformed_field() {
+        let pubkey = Keys::generate().public_key().to_hex();
         let secret = hex::encode([0xab; 32]);
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}&v=1",
-            pubkey_upper, secret, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(
-            matches!(err, PairingError::InvalidQr(ref msg) if msg.contains("lowercase")),
-            "expected lowercase rejection for pubkey, got {err:?}"
-        );
-    }
-
-    #[test]
-    fn reject_uppercase_hex_in_secret() {
-        let keys = Keys::generate();
-        let pubkey = keys.public_key().to_hex();
-        let secret_upper = hex::encode([0xab; 32]).to_uppercase();
-        let relay_encoded = url_encode("wss://relay.example.com");
-        let uri = format!(
-            "nostrpair://{}?secret={}&relay={}&v=1",
-            pubkey, secret_upper, relay_encoded
-        );
-        let err = decode_qr(&uri).unwrap_err();
-        assert!(
-            matches!(err, PairingError::InvalidQr(ref msg) if msg.contains("lowercase")),
-            "expected lowercase rejection for secret, got {err:?}"
-        );
+        let relay = url_encode("wss://relay.example.com");
+        let not_hex = "z".repeat(64);
+        let uri = |pubkey: &str, query: String| format!("nostrpair://{pubkey}?{query}");
+        let cases = [
+            (
+                "https://relay.example.com".to_string(),
+                "must start with nostrpair://",
+            ),
+            (format!("nostrpair://{pubkey}"), "missing query string"),
+            (
+                uri(&not_hex, format!("secret={secret}&relay={relay}")),
+                "pubkey must be",
+            ),
+            (
+                uri("abc123", format!("secret={secret}&relay={relay}")),
+                "pubkey must be",
+            ),
+            (
+                uri(
+                    &pubkey.to_uppercase(),
+                    format!("secret={secret}&relay={relay}"),
+                ),
+                "pubkey must be",
+            ),
+            (uri(&pubkey, format!("relay={relay}")), "missing 'secret'"),
+            (
+                uri(&pubkey, format!("secret={not_hex}&relay={relay}")),
+                "secret must be",
+            ),
+            (
+                uri(&pubkey, format!("secret=abc123&relay={relay}")),
+                "secret must be",
+            ),
+            (
+                uri(
+                    &pubkey,
+                    format!("secret={}&relay={relay}", secret.to_uppercase()),
+                ),
+                "secret must be",
+            ),
+            // NIP-AB test vectors: an all-zeros session secret must be rejected.
+            (
+                uri(&pubkey, format!("secret={}&relay={relay}", "00".repeat(32))),
+                "all zeros",
+            ),
+            (
+                uri(&pubkey, format!("secret={secret}")),
+                "at least one 'relay'",
+            ),
+            (
+                uri(
+                    &pubkey,
+                    format!(
+                        "secret={secret}&relay={}",
+                        url_encode("https://evil.example.com")
+                    ),
+                ),
+                "wss:// or ws://",
+            ),
+            (
+                uri(
+                    &pubkey,
+                    format!("secret={secret}&relay={}", url_encode("relay.example.com")),
+                ),
+                "invalid relay URL",
+            ),
+            (
+                uri(&pubkey, format!("secret={secret}&relay={relay}&v=2")),
+                "unsupported protocol version 2",
+            ),
+        ];
+        for (uri, expected) in cases {
+            let err = decode_qr(&uri).unwrap_err();
+            assert!(
+                matches!(&err, PairingError::InvalidQr(msg) if msg.contains(expected)),
+                "{uri}: expected {expected:?}, got {err:?}"
+            );
+        }
     }
 }

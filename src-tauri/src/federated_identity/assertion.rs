@@ -1,7 +1,7 @@
 //! NIP-FA issuance and local JWT misuse checks; the relay verifies JWT signatures.
 use super::{
     config::canonical_relay,
-    protocol::{self, expiry, now, Failure},
+    protocol::{self, expiry, now, numeric_date, Failure, CLOCK_SKEW_SECS},
     FederatedIdentity, Status,
 };
 use crate::identity::{EventTemplate, IdentityHost};
@@ -27,7 +27,11 @@ const ACQUISITION_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::fro
 fn transient_acquisition_failure(code: &str) -> bool {
     matches!(
         code,
-        "clock-unavailable" | "identity-unavailable" | "network-unavailable" | "network-timeout"
+        "clock-unavailable"
+            | "device-key-signing-unavailable"
+            | "identity-unavailable"
+            | "network-unavailable"
+            | "network-timeout"
     )
 }
 
@@ -46,6 +50,27 @@ fn refresh_margin(lifetime: std::time::Duration) -> std::time::Duration {
     (lifetime / 2).min(std::time::Duration::from_secs(15))
 }
 
+/// The shared client lifetime rule: a fresh token's local deadline is the
+/// earlier of its issued lifetime (`exp − iat`) counted from `request_start`,
+/// sampled before the attempt that returned it was sent, and its remaining wall-clock
+/// life at receipt. Time in flight thus counts against the token whichever
+/// way this clock is off. Only a fresh mint sets a deadline; a cached token
+/// keeps the one it was minted with.
+pub(super) fn token_deadline(
+    request_start: Instant,
+    minted: u64,
+    expires_at: u64,
+    wall_now: std::time::SystemTime,
+    monotonic_now: Instant,
+) -> Option<(Instant, std::time::Duration)> {
+    let (received, _) = monotonic_expiry(expires_at, wall_now, monotonic_now)?;
+    let issued = request_start.checked_add(std::time::Duration::from_secs(
+        expires_at.checked_sub(minted)?,
+    ))?;
+    let deadline = received.min(issued);
+    Some((deadline, deadline.saturating_duration_since(monotonic_now)))
+}
+
 pub(super) fn monotonic_expiry(
     expires_at: u64,
     wall_now: std::time::SystemTime,
@@ -57,6 +82,32 @@ pub(super) fn monotonic_expiry(
     Some((monotonic_now.checked_add(remaining)?, remaining))
 }
 
+/// When a token arrived, on both clocks. It ages by the larger of their
+/// elapsed times: the monotonic clock stops while the device sleeps, and a
+/// wall clock set back counts as no time passing.
+#[derive(Clone, Copy)]
+pub(super) struct Received {
+    at: Instant,
+    wall: std::time::SystemTime,
+}
+impl Received {
+    #[cfg(test)]
+    pub(super) fn sample() -> Self {
+        Self::at(Instant::now(), protocol::wall_now())
+    }
+    pub(super) fn at(at: Instant, wall: std::time::SystemTime) -> Self {
+        Self { at, wall }
+    }
+    /// The monotonic instant this token has aged to, for comparing with its deadlines.
+    pub(super) fn now(&self) -> Instant {
+        let now = Instant::now();
+        let wall = protocol::wall_now()
+            .duration_since(self.wall)
+            .unwrap_or_default();
+        self.at.checked_add(wall).map_or(now, |aged| aged.max(now))
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Assertion {
     pub(crate) header: Zeroizing<String>,
@@ -65,12 +116,17 @@ pub(crate) struct Assertion {
     pub(crate) viewer: String,
     pub(crate) relay: String,
     refresh_at: Instant,
+    received: Received,
     /// The server that issued it; every later check asks that server.
     server: Weak<super::Inner>,
 }
 /// The sign-in reason a request carries when this device has no sign-in for a
 /// community that needs one; relay.rs reports it as that community's refusal.
 pub(crate) const SIGNED_OUT: &str = "Federated sign-in is required";
+/// A request's failure while this device holds a saved sign-in it could not
+/// check just now (`Snapshot::unconfirmed`). `errors.ts` retries it; the
+/// relay never sees the request, so it is not a community refusal.
+pub(crate) const UNCONFIRMED: &str = "Saved sign-in could not be confirmed";
 #[derive(Clone)]
 pub(crate) struct Authorization {
     pub(crate) assertion: Option<Assertion>,
@@ -132,6 +188,7 @@ pub(crate) async fn test_live_authorization(
             viewer: identity.viewer().await.unwrap(),
             relay: relay.into(),
             refresh_at: Instant::now(),
+            received: Received::sample(),
             server: Arc::downgrade(&host.0),
         }),
         unsigned: None,
@@ -141,6 +198,33 @@ pub(crate) async fn test_live_authorization(
         server: Arc::downgrade(&host.0),
     };
     (host, authorization)
+}
+/// Keeps `authorization`'s assertion as the one issued for its relay, as
+/// acquisition would; true while it is still kept.
+#[cfg(test)]
+pub(crate) async fn test_issued(
+    host: &FederatedIdentity,
+    authorization: &Authorization,
+    keep: bool,
+) -> bool {
+    let assertion = authorization.assertion.as_ref().unwrap();
+    let key = format!(
+        "{}:{}:{}",
+        assertion.revision, assertion.viewer, assertion.relay
+    );
+    let entry = host
+        .0
+        .assertions
+        .lock()
+        .unwrap()
+        .entry(key)
+        .or_default()
+        .clone();
+    let mut result = entry.result.lock().await;
+    if keep {
+        *result = Some(Ok(assertion.clone()));
+    }
+    matches!(&*result, Some(Ok(kept)) if kept.header == assertion.header)
 }
 impl Assertion {
     fn server(&self) -> Option<FederatedIdentity> {
@@ -157,12 +241,14 @@ impl Assertion {
             .cancellation_for(&self.revision)
     }
     pub(crate) fn remaining(&self) -> std::time::Duration {
-        self.expires_at.saturating_duration_since(Instant::now())
+        self.expires_at
+            .saturating_duration_since(self.received.now())
     }
     /// Time until a socket should renew: past this point a new connection
     /// mints a fresh assertion rather than reusing this one.
     pub(crate) fn renew_in(&self) -> std::time::Duration {
-        self.refresh_at.saturating_duration_since(Instant::now())
+        self.refresh_at
+            .saturating_duration_since(self.received.now())
     }
 }
 #[derive(Default)]
@@ -308,6 +394,24 @@ impl FederatedIdentity {
             generation.stop.cancel();
         }
     }
+    /// NIP-FA: a manual retry asks the issuer again. Forgets the refusals
+    /// cached for a canonical relay, under any session revision or viewer;
+    /// automatic retries keep them. An acquisition still in progress, and an
+    /// assertion already issued, stay.
+    pub(crate) fn forget_refusals(&self, relay: &str) {
+        let suffix = format!(":{relay}");
+        self.0
+            .assertions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|key, entry| {
+                !key.ends_with(&suffix)
+                    || !entry
+                        .result
+                        .try_lock()
+                        .is_ok_and(|result| matches!(&*result, Some(Err(f)) if refused(f)))
+            });
+    }
     /// Whether a canonical relay requires NIP-FI, from the discovery shared
     /// with people's requests. A failure is reported and not kept.
     pub(crate) async fn requires_federated_identity(&self, relay: &str) -> Result<bool, String> {
@@ -429,22 +533,36 @@ impl FederatedIdentity {
             authorization.unsigned = Some(UNCONFIGURED);
             return Ok(authorization);
         }
-        self.restore().await;
         let viewer = identity.viewer().await?;
-        let signed_in = {
-            let state = self.state();
-            state
-                .session
-                .clone()
-                .filter(|_| !state.closed && state.snapshot.status == Status::SignedIn)
-                .map(|session| {
-                    (
+        // Whether to send with the session, hold, or send without one is
+        // decided in one read, in the restore's own step: a restore another
+        // request starts meanwhile can't leave this one reading its
+        // `Restoring` and going unsigned.
+        let signed_in = self
+            .restore_then(|state| {
+                if state.closed {
+                    return Ok(None);
+                }
+                match &state.session {
+                    Some(session) if state.snapshot.status == Status::SignedIn => Ok(Some((
                         state.snapshot.revision.clone(),
-                        session,
+                        session.clone(),
                         state.cancellation.clone(),
-                    )
-                })
-        };
+                    ))),
+                    // A saved sign-in that this device could not check just
+                    // now is not a sign-out: sending without a token would
+                    // only earn the relay's sign-in refusal and blank the
+                    // community. Fail the request as retryable instead; the
+                    // next try checks again.
+                    _ if state.snapshot.status == Status::Restoring
+                        || state.snapshot.unconfirmed() =>
+                    {
+                        Err(UNCONFIRMED)
+                    }
+                    _ => Ok(None),
+                }
+            })
+            .await?;
         let Some((revision, session, cancel)) = signed_in else {
             authorization.unsigned = Some(SIGNED_OUT);
             return Ok(authorization);
@@ -468,6 +586,7 @@ impl FederatedIdentity {
         }
         if entry.completed.load(Ordering::Acquire) != observed {
             let result = cached.as_ref().ok_or("Federated acquisition unavailable")?;
+            self.note_clock_offset(result.as_ref().err().and_then(|f| f.clock_offset));
             let assertion = result.as_ref().map_err(|failure| failure.code.to_owned())?;
             authorization.assertion = Some(assertion.clone());
             self.admit_authorization(identity, &authorization).await?;
@@ -477,23 +596,28 @@ impl FederatedIdentity {
             .as_ref()
             .filter(|result| matches!(result, Err(f) if refused(f)))
         {
+            // A cached refusal brings back the hint measured with it.
+            self.note_clock_offset(failure.clock_offset);
             return Err(failure.code.into());
         }
         if let Some(assertion) = cached
             .as_ref()
             .and_then(|result| result.as_ref().ok())
-            .filter(|assertion| Instant::now() < assertion.refresh_at)
+            .filter(|assertion| assertion.received.now() < assertion.refresh_at)
         {
+            self.note_clock_offset(None);
             authorization.assertion = Some(assertion.clone());
             self.admit_authorization(identity, &authorization).await?;
             return Ok(authorization);
         }
         if let Some(Err(failure)) = cached.as_ref() {
             if !transient_acquisition_failure(failure.code) {
+                self.note_clock_offset(failure.clock_offset);
                 return Err(failure.code.into());
             }
             let mut retry_at = entry.retry_at.lock().await;
             if retry_at.is_some_and(|deadline| Instant::now() < deadline) {
+                self.note_clock_offset(failure.clock_offset);
                 return Err(failure.code.into());
             }
             *retry_at = None;
@@ -510,6 +634,7 @@ impl FederatedIdentity {
         {
             *entry.retry_at.lock().await = Some(Instant::now() + ACQUISITION_RETRY_COOLDOWN);
         }
+        self.note_clock_offset(result.as_ref().err().and_then(|f| f.clock_offset));
         match result {
             Ok(assertion) => {
                 authorization.assertion = Some(assertion);
@@ -522,12 +647,22 @@ impl FederatedIdentity {
                     if !state.closed && state.snapshot.revision == revision {
                         if failure.session_denied {
                             self.signal(super::SessionChange::Expired);
-                            self.retire_state(
+                            let reason = super::denial_reason(&session.record);
+                            let code = (reason == super::endings::Reason::EndedByServer)
+                                .then_some(failure.code);
+                            state.ending = Some(super::Ended::of(&session, reason, code));
+                            let retired = self.retire_state(
                                 &mut state,
                                 Status::ReauthenticationRequired,
                                 Some(failure.code),
-                            )
-                            .map(|session| (session, state.snapshot.revision.clone()))
+                            );
+                            // Retiring clears the last session's hint; this
+                            // refusal's own hint stays with it.
+                            if failure.clock_offset.is_some() {
+                                state.snapshot.clock_offset = failure.clock_offset;
+                                self.publish(&state);
+                            }
+                            retired.map(|session| (session, state.snapshot.revision.clone()))
                         } else {
                             state.snapshot.failure = Some(failure.code);
                             self.publish(&state);
@@ -730,43 +865,60 @@ impl FederatedIdentity {
             .ok_or("unconfigured")?
             .endpoint("/v1/identity/assertions");
         let client = protocol::client()?;
-        let timestamp = now()? as u64;
-        let proof = identity
-            .sign(EventTemplate {
-                kind: 27235,
-                created_at: timestamp,
-                content: String::new(),
-                tags: vec![
-                    vec!["u".into(), endpoint.to_string()],
-                    vec!["method".into(), "POST".into()],
-                    vec![
-                        "payload".into(),
-                        format!("{:x}", Sha256::digest(body.as_bytes())),
+        let payload = hex::encode(Sha256::digest(body.as_bytes()));
+        // Every transmitted attempt carries its own proof: the issuer accepts
+        // each proof once, so a retry resending one would be refused as a
+        // replay. The nonce keeps two attempts in one second distinct.
+        let (payload, endpoint, body, client) = (&payload, &endpoint, &body, &client);
+        let proof = move || async move {
+            let mut nonce = [0u8; 16];
+            getrandom::fill(&mut nonce).map_err(|_| "identity-unavailable")?;
+            let proof = identity
+                .sign(EventTemplate {
+                    kind: 27235,
+                    created_at: now()? as u64,
+                    content: String::new(),
+                    tags: vec![
+                        vec!["u".into(), endpoint.to_string()],
+                        vec!["method".into(), "POST".into()],
+                        vec!["payload".into(), payload.clone()],
+                        vec![
+                            "nonce".into(),
+                            nonce.iter().map(|b| format!("{b:02x}")).collect(),
+                        ],
                     ],
-                ],
-            })
-            .await
-            .map_err(|_| "identity-unavailable")?;
-        if proof.get("pubkey").and_then(|v| v.as_str()) != Some(viewer) {
-            return Err("invalid-viewer".into());
-        }
-        let proof = format!(
-            "Nostr {}",
-            STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| "invalid-proof")?)
-        );
+                })
+                .await
+                .map_err(|_| "identity-unavailable")?;
+            if proof.get("pubkey").and_then(|v| v.as_str()) != Some(viewer) {
+                return Err(Failure::from("invalid-viewer"));
+            }
+            Ok::<_, Failure>(format!(
+                "Nostr {}",
+                STANDARD.encode(serde_json::to_vec(&proof).map_err(|_| "invalid-proof")?)
+            ))
+        };
         #[derive(Deserialize)]
         struct Issued {
             assertion: String,
             nostr_pubkey: String,
             expires_at: u64,
         }
-        let issued: Issued = protocol::json(|| {
-            client
-                .post(endpoint.clone())
-                .bearer_auth(token)
-                .header("Nostr-Authorization", &proof)
+        let proof = &proof;
+        let (issued, request_start): (Issued, _) = protocol::json_with(move || async move {
+            let proof = proof().await?;
+            // The proof binds this session's token; a session replaced since
+            // the call started refuses instead of sending the new one.
+            let (auth, current) = self.authorization().ok_or("session-changed")?;
+            if current != revision || auth.token.as_str() != token {
+                return Err("session-changed".into());
+            }
+            Ok(auth
+                .authorize(client.post(endpoint.clone()), "POST", endpoint)
+                .await?
+                .header("Nostr-Authorization", proof)
                 .header("Content-Type", "application/json")
-                .body(body.clone())
+                .body(body.clone()))
         })
         .await?;
         let assertion = Zeroizing::new(issued.assertion);
@@ -774,12 +926,12 @@ impl FederatedIdentity {
         // conversion to a monotonic deadline. Sampling the monotonic clock first
         // keeps the derived deadline at or before the issuer's whole-second exp.
         let monotonic_now = Instant::now();
-        let wall_now = std::time::SystemTime::now();
+        let wall_now = protocol::wall_now();
         let now = wall_now
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "clock-unavailable")?
             .as_secs();
-        validate_jwt(
+        let minted = validate_jwt(
             &assertion,
             &issued.nostr_pubkey,
             issued.expires_at,
@@ -788,8 +940,14 @@ impl FederatedIdentity {
             session_expiry,
             now,
         )?;
-        let (expires_at, lifetime) = monotonic_expiry(issued.expires_at, wall_now, monotonic_now)
-            .ok_or("invalid-assertion")?;
+        let (expires_at, lifetime) = token_deadline(
+            request_start,
+            minted,
+            issued.expires_at,
+            wall_now,
+            monotonic_now,
+        )
+        .ok_or("invalid-assertion")?;
         Ok(Assertion {
             header: Zeroizing::new(format!("Bearer {}", assertion.as_str())),
             expires_at,
@@ -797,6 +955,7 @@ impl FederatedIdentity {
             viewer: viewer.into(),
             relay: relay.into(),
             refresh_at: expires_at - refresh_margin(lifetime),
+            received: Received::at(monotonic_now, wall_now),
             server: Arc::downgrade(&self.0),
         })
     }
@@ -806,18 +965,23 @@ impl FederatedIdentity {
 /// not retried automatically; the refusal stands for its session revision,
 /// viewer and relay until one of them changes or the app restarts. A 401
 /// `invalid_grant` decodes as `grant-refused`; on this route it is an
-/// undefined 401 code, so it is terminal too (NIP-FA).
+/// undefined 401 code, so it is terminal too (NIP-FA). A failure to sign
+/// here is not the issuer's answer and is retried (`transient_acquisition_failure`).
 fn refused(failure: &Failure) -> bool {
     matches!(
         failure.code,
         "adapter-refused"
             | "authorization-denied"
             | "binding-mismatch"
+            | "clock-skew"
+            | "fresh-authentication-required"
             | "grant-refused"
+            | "invalid-dpop-proof"
             | "invalid-proof"
             | "invalid-response"
             | "invalid-assertion"
             | "response-too-large"
+            | "sign-in-again"
     )
 }
 fn validate_jwt(
@@ -846,32 +1010,131 @@ fn validate_jwt(
     };
     let header = decode(parts[0])?;
     let claims = decode(parts[1])?;
-    let minted = claims
-        .get("iat")
-        .and_then(|v| v.as_u64())
+    let minted = numeric_date(&claims, "iat")
+        .map(|iat| iat.ceil() as u64)
         .ok_or("invalid-assertion")?;
-    let expiry = claims
-        .get("exp")
-        .and_then(|v| v.as_u64())
-        .ok_or("invalid-assertion")?;
+    // The raw `exp` must equal the returned expiry exactly, so a fractional
+    // `exp` past it is refused rather than rounded into agreement.
+    if numeric_date(&claims, "exp") != Some(returned_expiry as f64) {
+        return Err("invalid-assertion".into());
+    }
+    let expiry = returned_expiry;
     if header.get("typ").and_then(|v| v.as_str()) != Some("nip-fi+jwt")
         || claims.get("aud").and_then(|v| v.as_str())
             != Some(format!("https://{}", &relay[6..]).as_str())
         || claims.get("nostr_pubkey").and_then(|v| v.as_str()) != Some(viewer)
-        || expiry != returned_expiry
         || expiry <= now
         || expiry > session_expiry
-        || minted > now.saturating_add(5)
         || minted > expiry
     {
         return Err("invalid-assertion".into());
+    }
+    // Checked last: only a token sound in every other claim is refused
+    // definitively for this clock. `clock-skew` is the human sign-in's
+    // diagnosis, which CommunitySignIn explains; the agent path's same bound
+    // (`agent::validate`) keeps `invalid-assertion` on purpose, since agent
+    // failures have no such recovery copy.
+    if minted > now.saturating_add(CLOCK_SKEW_SECS) {
+        return Err("clock-skew".into());
     }
     Ok(minted)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::testing::{raw, scripted_issuer};
     use super::*;
+
+    #[test]
+    fn sign_in_accepts_iat_120_s_ahead_and_names_clock_skew_at_121() {
+        let (viewer, relay, now) = ("a".repeat(64), "wss://relay.example", 1_000_000);
+        let check = |minted| {
+            let token = jwt(&viewer, relay, minted, now + 600);
+            validate_jwt(&token, &viewer, now + 600, &viewer, relay, now + 3600, now)
+        };
+        assert_eq!(check(now + 120), Ok(now + 120));
+        assert_eq!(check(now + 121).unwrap_err().code, "clock-skew");
+        // A fractional NumericDate `iat` is valid; it rounds up, so the
+        // lifetime against the integer `exp` floors to whole seconds.
+        let token = jwt_claims(
+            &viewer,
+            relay,
+            serde_json::json!(now as f64 + 0.5),
+            now + 600,
+        );
+        let minted = validate_jwt(&token, &viewer, now + 600, &viewer, relay, now + 3600, now);
+        assert_eq!(minted, Ok(now + 1)); // lifetime 599 s, floor(599.5)
+
+        // A fractional `exp` past the returned expiry is not rounded to match.
+        let token = format!("{}.{}.eA", URL_SAFE_NO_PAD.encode(br#"{"typ":"nip-fi+jwt"}"#), URL_SAFE_NO_PAD.encode(serde_json::json!({"nostr_pubkey":viewer,"aud":"https://relay.example","iat":now,"exp":now as f64 + 600.5}).to_string()));
+        let late = validate_jwt(&token, &viewer, now + 600, &viewer, relay, now + 600, now);
+        assert_eq!(late.unwrap_err().code, "invalid-assertion");
+    }
+
+    #[test]
+    fn token_deadline_counts_time_in_flight_whichever_way_the_clock_is_off() {
+        let secs = std::time::Duration::from_secs;
+        let start = Instant::now();
+        let received = start + secs(20); // the issuer's reply took 20 s
+        let real = 1_000_000u64;
+        let (minted, exp) = (real + 10, real + 310); // 300 s issued
+        let at = |offset: i64| std::time::UNIX_EPOCH + secs((real as i64 + 20 + offset) as u64);
+        // Slow clock: bounded by request start + issued lifetime.
+        let slow = token_deadline(start, minted, exp, at(-120), received).unwrap();
+        assert_eq!(slow.0, start + secs(300));
+        // Fast clock: bounded by its own wall-clock remainder.
+        let fast = token_deadline(start, minted, exp, at(120), received).unwrap();
+        assert_eq!(fast, (received + secs(170), secs(170)));
+        // A short token spent in flight has no budget left.
+        let (_, spent) = token_deadline(start, real, real + 15, at(-120), received).unwrap();
+        assert!(spent.is_zero());
+    }
+
+    fn issued(viewer: &str, relay: &str, minted: u64, expires: u64) -> String {
+        serde_json::json!({"assertion": jwt(viewer, relay, minted, expires), "nostr_pubkey": viewer, "expires_at": expires}).to_string()
+    }
+
+    #[tokio::test]
+    async fn a_cached_token_handed_out_again_keeps_its_original_deadline() {
+        let relay = "wss://relay.example";
+        let url = Url::parse("https://relay.example").unwrap();
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        let (base, _, bodies) = super::super::testing::issuer(&viewer, relay).await;
+        let host = super::super::testing::signed_in(base, relay, true);
+        let first = host.assertion_for_relay(&identity, &url).await.unwrap();
+        let again = host.assertion_for_relay(&identity, &url).await.unwrap();
+        let (first, again) = (first.assertion.unwrap(), again.assertion.unwrap());
+        assert_eq!(first.expires_at, again.expires_at);
+        assert_eq!(first.header.as_str(), again.header.as_str());
+        // After an hour of sleep the monotonic clock hasn't moved, but the token is not reused.
+        let woke = protocol::wall_now() + std::time::Duration::from_secs(3600);
+        let slept = protocol::WALL_NOW.scope(woke, host.assertion_for_relay(&identity, &url));
+        assert!(slept.await.is_err());
+        drop(host);
+        assert_eq!(bodies.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_token_with_no_lifetime_left_is_reported_and_then_fetched_again() {
+        let relay = "wss://relay.example";
+        let url = Url::parse("https://relay.example").unwrap();
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        // A slow clock: the 1 s token still looks current here on arrival.
+        let minted = now().unwrap() as u64 + 60;
+        let reply = |life| raw("200 OK", "", &issued(&viewer, relay, minted, minted + life));
+        let (base, server) = scripted_issuer(vec![
+            (std::time::Duration::from_secs(2), reply(1)),
+            (std::time::Duration::ZERO, reply(60)),
+        ])
+        .await;
+        let host = super::super::testing::signed_in(base, relay, true);
+        assert!(host.assertion_for_relay(&identity, &url).await.is_err());
+        let next = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(next.assertion.unwrap().remaining() > std::time::Duration::from_secs(55));
+        assert_eq!(server.await.unwrap().len(), 2);
+    }
 
     #[test]
     fn refresh_margin_leaves_short_lifetimes_half_their_time() {
@@ -923,6 +1186,7 @@ mod tests {
                 viewer: identity.viewer().await.unwrap(),
                 relay: relay.into(),
                 refresh_at: Instant::now(),
+                received: Received::sample(),
                 server: Arc::downgrade(&host.0),
             }),
             relay: relay.into(),
@@ -951,6 +1215,7 @@ mod tests {
                 viewer: identity.viewer().await.unwrap(),
                 relay: relay.into(),
                 refresh_at: Instant::now(),
+                received: Received::sample(),
                 server: Arc::downgrade(&host.0),
             }),
             relay: relay.into(),
@@ -1182,6 +1447,7 @@ mod tests {
             Arc::new(Memory::default()),
             vec![peer.clone()],
             None,
+            None,
         );
         let identity = IdentityHost::fixture();
         peer.discovered("wss://peer.example", true);
@@ -1217,6 +1483,7 @@ mod tests {
             viewer: identity.viewer().await.unwrap(),
             relay: relay.into(),
             refresh_at: Instant::now(),
+            received: Received::sample(),
             server: Arc::downgrade(&host.0),
         };
         let authorization = Authorization {
@@ -1248,6 +1515,9 @@ mod tests {
         assert!(next.stop.is_cancelled());
     }
     fn jwt(viewer: &str, relay: &str, minted: u64, expires: u64) -> String {
+        jwt_claims(viewer, relay, minted.into(), expires)
+    }
+    fn jwt_claims(viewer: &str, relay: &str, minted: serde_json::Value, expires: u64) -> String {
         format!("{}.{}.eA", URL_SAFE_NO_PAD.encode(br#"{"typ":"nip-fi+jwt","alg":"ES256"}"#), URL_SAFE_NO_PAD.encode(serde_json::json!({"nostr_pubkey":viewer,"aud":format!("https://{}",&relay[6..]),"iat":minted,"exp":expires}).to_string()))
     }
     #[test]
@@ -1323,12 +1593,12 @@ mod tests {
                 98,
             ),
             (
-                jwt(&viewer, relay, 107, 200),
+                jwt(&viewer, relay, 222, 300),
                 viewer.clone(),
-                200,
+                300,
                 viewer.clone(),
                 relay,
-                250,
+                350,
                 101,
             ),
             (
@@ -1372,6 +1642,10 @@ mod tests {
                     body.len()
                 );
                 let _ = socket.write_all(reply.as_bytes()).await;
+                // Read the unread request body before closing: Windows resets a
+                // socket closed with data unread, losing the reply.
+                let _ = socket.shutdown().await;
+                let _ = socket.read_to_end(&mut Vec::new()).await;
             }
         });
         (base, requests)
@@ -1441,6 +1715,56 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
+    async fn human_issuance_retry_after_lost_response_signs_a_new_body_bound_proof() {
+        use super::super::tests::{adapter_with_status, at_adapter, Memory};
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        let relay = "wss://relay.example:8443";
+        let minted = now().unwrap() as u64;
+        let expires = minted + 86400;
+        let (base, server) = adapter_with_status(vec![
+            (0, serde_json::json!({})),
+            (200, serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})),
+        ]).await;
+        let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
+        host.issue(
+            &identity,
+            relay,
+            &viewer,
+            &host.snapshot().revision,
+            "fixture-session-token",
+            expires + 100,
+        )
+        .await
+        .unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, seen[1].body);
+        let events: Vec<nostr::event::Event> = seen
+            .iter()
+            .map(|wire| {
+                let header = &wire
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "nostr-authorization")
+                    .unwrap()
+                    .1;
+                serde_json::from_slice(
+                    &STANDARD
+                        .decode(header.strip_prefix("Nostr ").unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for event in &events {
+            event.verify().unwrap();
+        }
+        assert_ne!(events[0].id, events[1].id);
+    }
+
+    #[tokio::test]
     async fn issuance_wire_has_separate_session_and_body_bound_same_key_nostr_proof() {
         use super::super::tests::{adapter, at_adapter, Memory};
         let identity = IdentityHost::fixture();
@@ -1451,6 +1775,7 @@ mod tests {
         let (base,server)=adapter(vec![serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})]).await;
         let endpoint = format!("{base}/v1/identity/assertions");
         let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
         let assertion = host
             .issue(
                 &identity,
@@ -1496,17 +1821,20 @@ mod tests {
         let proof = serde_json::to_value(proof).unwrap();
         assert_eq!(proof["pubkey"], viewer);
         assert_eq!(proof["kind"], 27235);
+        let tags = proof["tags"].as_array().unwrap();
         assert_eq!(
-            proof["tags"],
+            tags[..3],
             serde_json::json!([
                 ["u", endpoint],
                 ["method", "POST"],
-                [
-                    "payload",
-                    format!("{:x}", Sha256::digest(expected.as_bytes()))
-                ]
+                ["payload", hex::encode(Sha256::digest(expected.as_bytes()))]
             ])
+            .as_array()
+            .unwrap()[..]
         );
+        assert_eq!(tags.len(), 4);
+        assert_eq!(tags[3][0], "nonce");
+        assert_eq!(tags[3][1].as_str().unwrap().len(), 32);
         assert!(
             assertion.remaining()
                 <= std::time::UNIX_EPOCH
@@ -1529,6 +1857,7 @@ mod tests {
             viewer: identity.viewer().await.unwrap(),
             relay: "wss://relay.example".into(),
             refresh_at: Instant::now(),
+            received: Received::sample(),
             server: Arc::downgrade(&host.0),
         };
         {
@@ -1762,6 +2091,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_manual_retry_asks_again_after_a_cached_refusal() {
+        use super::super::tests::{adapter_with_status, at_adapter, Memory};
+        for (status, error, code) in [
+            (403, "authorization_denied", "authorization-denied"),
+            (400, "invalid_grant", "sign-in-again"),
+            (401, "invalid_dpop_proof", "invalid-dpop-proof"),
+            (
+                401,
+                "fresh_authentication_required",
+                "fresh-authentication-required",
+            ),
+        ] {
+            let denied = serde_json::json!({ "error": error });
+            let (base, server) =
+                adapter_with_status(vec![(status, denied.clone()), (status, denied)]).await;
+            let host = at_adapter(Arc::new(Memory::default()), base);
+            signed_in(&host);
+            let identity = IdentityHost::fixture();
+            let relay = "wss://relay.example";
+            host.discovered(relay, true);
+            let url = Url::parse(relay).unwrap();
+            let ask = || async {
+                host.assertion_for_relay(&identity, &url)
+                    .await
+                    .err()
+                    .as_deref()
+                    .map(str::to_owned)
+            };
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // Another community's retry, or an automatic one, repeats the refusal.
+            host.forget_refusals("wss://other.example");
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // This community's manual retry asks the issuer again, once.
+            host.forget_refusals(relay);
+            assert_eq!(ask().await.as_deref(), Some(code));
+            assert_eq!(ask().await.as_deref(), Some(code));
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+                .await
+                .expect("the manual retry asks the issuer again");
+            assert_eq!(served.unwrap().len(), 2, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_local_signing_failure_is_retried_not_cached_as_a_refusal() {
+        let failure = Failure::from("device-key-signing-unavailable");
+        assert!(transient_acquisition_failure(failure.code));
+        assert!(!refused(&failure));
+    }
+
+    #[tokio::test]
+    async fn a_manual_retry_keeps_an_issued_assertion() {
+        use super::super::tests::{adapter, at_adapter, Memory};
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        let relay = "wss://relay.example";
+        let minted = now().unwrap() as u64;
+        let expires = minted + 60;
+        let (base, server) = adapter(vec![serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})]).await;
+        let host = at_adapter(Arc::new(Memory::default()), base);
+        signed_in(&host);
+        host.discovered(relay, true);
+        let url = Url::parse(relay).unwrap();
+        let first = host.assertion_for_relay(&identity, &url).await.unwrap();
+        host.forget_refusals(relay);
+        // Served from the cache: the adapter answers only once.
+        let again = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(first.header().is_some());
+        assert_eq!(again.header(), first.header());
+        assert_eq!(server.await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
     async fn terminal_status_with_an_unreadable_body_stays_terminal_across_acquisition_cooldown() {
         use super::super::tests::{at_adapter, Memory};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1795,7 +2197,10 @@ mod tests {
                         "held" => "Content-Length: 20\r\nConnection: close\r\n\r\n",
                         _ => "Content-Length: 20\r\nConnection: close\r\n\r\n{",
                     };
-                    let response = format!("HTTP/1.1 {status} Refused\r\n{body}");
+                    // A clock 130 s behind: every refusal keeps that hint,
+                    // including one whose body outlasts the deadline.
+                    let date = (chrono::Utc::now() + chrono::Duration::seconds(130)).to_rfc2822();
+                    let response = format!("HTTP/1.1 {status} Refused\r\nDate: {date}\r\n{body}");
                     socket.write_all(response.as_bytes()).await.unwrap();
                     if kind == "held" {
                         held_bodies.spawn(async move {
@@ -1847,6 +2252,12 @@ mod tests {
             );
             assert_eq!(first.as_deref(), Some("adapter-refused"));
             assert_eq!(second.as_deref(), Some("adapter-refused"));
+            assert!(
+                host.snapshot()
+                    .clock_offset
+                    .is_some_and(|offset| offset >= 129),
+                "{status}/{kind} lost its clock hint"
+            );
             assert!(
                 host.snapshot().status == Status::SignedIn,
                 "an unreadable 401 cannot establish session invalidation"
@@ -1913,6 +2324,7 @@ mod tests {
             viewer,
             relay: "wss://relay.example".into(),
             refresh_at: Instant::now(),
+            received: Received::sample(),
             server: Arc::downgrade(&host.0),
         };
         let (started, observed) = tokio::sync::oneshot::channel();
@@ -2039,5 +2451,758 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(dispatched.load(Ordering::SeqCst), 1);
+    }
+    /// A saved sign-in the issuer could not be asked about is not a
+    /// sign-out: the request fails as retryable, never goes without a token
+    /// (which the relay would refuse and the window would show as signed
+    /// out), and a later restore signs in without the browser.
+    #[tokio::test]
+    async fn a_saved_sign_in_that_could_not_be_checked_holds_the_request_then_recovers() {
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        let session = record();
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let mut replies = vec![(503, serde_json::json!({"error": "unavailable"})); 3];
+        replies.push((
+            200,
+            serde_json::json!({"expires_at": "2099-01-01T00:00:00Z", "email": null}),
+        ));
+        let (base, server) = adapter_with_status(replies).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let held = host.assertion_for_relay(&identity, &url).await;
+        assert_eq!(held.err().as_deref(), Some(UNCONFIRMED));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::Unavailable);
+        assert_eq!(snapshot.failure, Some("network-unavailable"));
+        // The saved session stays; nothing asked to sign in again.
+        assert_eq!(store.raw.lock().unwrap().as_deref(), Some(&*session.raw));
+        // Within the restore cooldown the next request is held as well.
+        assert_eq!(
+            host.assertion_for_relay(&identity, &url)
+                .await
+                .err()
+                .as_deref(),
+            Some(UNCONFIRMED)
+        );
+        host.state().restore_retry_at = None;
+        let restored = host.restore().await;
+        assert!(restored.status == Status::SignedIn);
+        assert_eq!(restored.revision, session.record.revision);
+        server.await.unwrap();
+    }
+    /// A session past its fixed lifetime still signs out: the request goes
+    /// unsigned, so the relay's refusal reads as sign-in required.
+    #[tokio::test]
+    async fn an_expired_session_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let host = host(store.clone());
+        {
+            let mut state = host.state();
+            state.session = Some(expired);
+            state.snapshot.status = Status::SignedIn;
+            state.restored = true;
+        }
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::ReauthenticationRequired);
+        assert_eq!(snapshot.endings.last().unwrap().reason, Reason::Expired);
+        assert!(store.raw.lock().unwrap().is_none());
+    }
+    /// The issuer ending the session still signs out, whatever this device
+    /// last saw, and the ending names the server.
+    #[tokio::test]
+    async fn a_session_the_server_ended_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let (base, server) =
+            adapter_with_status(vec![(401, serde_json::json!({"error": "session_expired"}))]).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::ReauthenticationRequired);
+        assert_eq!(snapshot.failure, Some("reauthentication-required"));
+        let ending = snapshot.endings.last().unwrap();
+        assert_eq!(ending.reason, Reason::EndedByServer);
+        assert_eq!(ending.failure.as_deref(), Some("reauthentication-required"));
+        assert!(store.raw.lock().unwrap().is_none());
+        server.await.unwrap();
+    }
+    /// A request that decides while another request's restore is checking
+    /// the saved sign-in waits for that check instead of reading its
+    /// `Restoring` as signed out and going without a token.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_never_goes_unsigned_while_another_restore_checks() {
+        use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let (base, server) =
+            adapter_with_status(vec![(503, serde_json::json!({"error": "unavailable"}))]).await;
+        let host = at_adapter(store.clone(), base);
+        host.discovered("wss://relay.example", true);
+        {
+            // An earlier check failed on the network; its cooldown runs.
+            let mut state = host.state();
+            state.snapshot.status = Status::Unavailable;
+            state.snapshot.failure = Some("network-unavailable");
+            state.restore_retry_at =
+                Some(tokio::time::Instant::now() + std::time::Duration::from_secs(60));
+        }
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        // The first request stops in its viewer lookup.
+        let release = identity.hold();
+        let (worker, held, target) = (host.clone(), identity.clone(), url.clone());
+        let before = identity.handles();
+        let first = tokio::spawn(async move { worker.assertion_for_relay(&held, &target).await });
+        while identity.handles() <= before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+        // Meanwhile the cooldown ends and a second restore starts checking.
+        host.state().restore_retry_at = None;
+        let (gate, reading) = std::sync::mpsc::channel();
+        let (resume, resumed) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((gate, resumed));
+        let second = host.clone();
+        let restoring = tokio::spawn(async move { second.restore().await });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        assert!(host.snapshot().status == Status::Restoring);
+        release.send(()).unwrap();
+        // The first request waits for that restore; then the check fails.
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!first.is_finished());
+        resume.send(()).unwrap();
+        assert!(restoring.await.unwrap().status == Status::Unavailable);
+        let decided = first.await.unwrap();
+        assert_eq!(decided.err().as_deref(), Some(UNCONFIRMED));
+        server.await.unwrap();
+    }
+    /// A session that has ended stays ended when secure storage can't remove
+    /// its record: requests go without a token, so the relay asks to sign in
+    /// again, instead of waiting for a check that can't change the answer.
+    #[tokio::test]
+    async fn an_ended_session_stays_ended_when_its_record_cannot_be_removed() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        store.busy.store(true, std::sync::atomic::Ordering::SeqCst);
+        let host = host(store.clone());
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
+        let snapshot = host.snapshot();
+        assert!(snapshot.status == Status::Unavailable);
+        assert_eq!(snapshot.failure, Some("storage-busy"));
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+        // The record stays marked as refused, so no later restore takes it.
+        assert!(store.raw.lock().unwrap().is_some());
+        assert!(host.restore().await.cleanup);
+        // A restore dropped while its read is pending (a cancelled relay
+        // request) doesn't forget the end either.
+        let (held, reading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let target = url.clone();
+        let restoring = tokio::spawn(async move {
+            let identity = IdentityHost::fixture();
+            let _ = worker.assertion_for_relay(&identity, &target).await;
+        });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        restoring.abort();
+        assert!(restoring.await.unwrap_err().is_cancelled());
+        release.send(()).unwrap();
+        // A later read that finds storage busy too leaves the end standing:
+        // requests go unsigned instead of waiting on a check.
+        store.load_busy.store(true, Ordering::SeqCst);
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        let snapshot = host.snapshot();
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+        // Once storage answers, the record is removed and the session ends.
+        store.load_busy.store(false, Ordering::SeqCst);
+        store.busy.store(false, Ordering::SeqCst);
+        let snapshot = host.restore().await;
+        assert!(snapshot.status == Status::SignedOut);
+        assert!(!snapshot.cleanup);
+        assert!(store.raw.lock().unwrap().is_none());
+    }
+    /// Signing out removes an ended session's record, and the end goes with
+    /// it: a record another Buzz copy saves next, read while storage is busy,
+    /// holds requests as unconfirmed instead of sending them unsigned.
+    #[tokio::test]
+    async fn a_sign_out_that_removes_an_ended_record_forgets_the_end() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let mut expired = record();
+        let session = Arc::get_mut(&mut expired).unwrap();
+        session.record.expires_at = "2000-01-01T00:00:00Z".into();
+        session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        store.busy.store(true, Ordering::SeqCst);
+        let host = host(store.clone());
+        host.discovered("wss://relay.example", true);
+        let identity = IdentityHost::fixture();
+        let url = Url::parse("https://relay.example/events").unwrap();
+        // The ended session's record can't be removed.
+        let unsigned = host.assertion_for_relay(&identity, &url).await.unwrap();
+        assert!(unsigned.assertion.is_none());
+        assert!(host.snapshot().cleanup);
+        // Signing out again removes it.
+        store.busy.store(false, Ordering::SeqCst);
+        let snapshot = host.sign_out(None).await;
+        assert!(snapshot.status == Status::SignedOut);
+        assert!(!snapshot.cleanup);
+        assert!(store.raw.lock().unwrap().is_none());
+        // Another copy signs in and saves its session; this copy then finds
+        // storage busy. Nothing is known to have ended now.
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        store.load_busy.store(true, Ordering::SeqCst);
+        let held = host.assertion_for_relay(&identity, &url).await;
+        assert_eq!(held.err().as_deref(), Some(UNCONFIRMED));
+        let snapshot = host.snapshot();
+        assert!(!snapshot.cleanup);
+        assert!(snapshot.unconfirmed());
+    }
+    /// A removal that fails while a restore of the same revision runs (a
+    /// session denied, then signing in again) keeps the end it reports: the
+    /// restore settling on a failed read doesn't drop it.
+    #[tokio::test]
+    async fn a_removal_that_fails_during_a_restore_keeps_the_end() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        let session = record();
+        *store.raw.lock().unwrap() = Some(session.raw.clone());
+        let host = host(store.clone());
+        {
+            let mut state = host.state();
+            host.install_session(&mut state, session);
+            state.restored = true;
+        }
+        // The session is denied and retired; its removal waits its turn.
+        let (retired, revision) = host.retire(Status::ReauthenticationRequired, None);
+        let retired = retired.unwrap();
+        host.state().restored = false;
+        // Signing in again restores first, and that restore's read is held.
+        let (held, loading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.load_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let restoring = tokio::spawn(async move { worker.restore().await });
+        tokio::task::spawn_blocking(move || loading.recv().unwrap())
+            .await
+            .unwrap();
+        // Meanwhile removing the denied session's record fails.
+        store.busy.store(true, Ordering::SeqCst);
+        host.remove_retired(retired, &revision).await;
+        assert!(host.snapshot().cleanup);
+        // Then the restore's read finds storage busy too.
+        store.load_busy.store(true, Ordering::SeqCst);
+        release.send(()).unwrap();
+        let snapshot = restoring.await.unwrap();
+        assert!(snapshot.cleanup);
+        assert!(host.state().ended);
+        assert!(!snapshot.unconfirmed());
+        // The next restore, storage still busy, still reports the end.
+        let snapshot = host.restore().await;
+        assert!(snapshot.cleanup);
+        assert!(!snapshot.unconfirmed());
+    }
+
+    /// Every way a restore can settle while a denied session's removal runs
+    /// outside `operation` (from `recheck` or a refused assertion), crossed
+    /// with when that removal finishes and how. Each cell checks the end,
+    /// the cleanup flag, the failure and the status the settle leaves, then
+    /// what the next sign-in finds once another copy has saved its session
+    /// and storage is busy, directly or after a sign-out. An end stands only
+    /// while the retired record may still be stored: a removal failed, and
+    /// nothing since found the record gone or replaced, or removed it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn every_restore_settle_keeps_an_end_only_while_its_record_may_remain() {
+        use ends::{Cell, Path, Removal, Settle, Then};
+        let mut wrong = Vec::new();
+        let mut cells = 0;
+        for path in [Path::Recheck, Path::Assertion] {
+            for removal in Removal::ALL {
+                for settle in Settle::ALL {
+                    for then in [Then::SignIn, Then::SignOut] {
+                        cells += 1;
+                        let cell = Cell {
+                            path,
+                            removal,
+                            settle,
+                            then,
+                        };
+                        let run = tokio::spawn(cell.run());
+                        let limit = std::time::Duration::from_secs(20);
+                        match tokio::time::timeout(limit, run).await {
+                            Ok(Ok(Ok(()))) => {}
+                            Ok(Ok(Err(why))) => wrong.push(format!("{cell:?}: {why}")),
+                            Ok(Err(panic)) => {
+                                wrong.push(format!("{cell:?}: panicked: {}", ends::message(panic)))
+                            }
+                            Err(_) => wrong.push(format!("{cell:?}: timed out")),
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(cells, 220);
+        assert!(
+            wrong.is_empty(),
+            "{} of {cells} cells wrong:\n{}",
+            wrong.len(),
+            wrong.join("\n")
+        );
+    }
+    /// A sign-out with no session removes whatever record is stored. One
+    /// replaced or removed since its read is not a failed removal: nothing
+    /// is reported as left to clean up, so requests aren't sent unsigned
+    /// and "Try again" can't delete the other copy's record.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_sign_out_that_finds_the_record_replaced_reports_no_cleanup() {
+        use super::super::tests::{host, record, Memory};
+        let store = Arc::new(Memory::default());
+        *store.raw.lock().unwrap() = Some(record().raw.clone());
+        let host = host(store.clone());
+        host.state().restored = true;
+        let (held, reading) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel();
+        *store.read_gate.lock().unwrap() = Some((held, released));
+        let worker = host.clone();
+        let signing_out = tokio::spawn(async move { worker.sign_out(None).await });
+        tokio::task::spawn_blocking(move || reading.recv().unwrap())
+            .await
+            .unwrap();
+        let newer = record();
+        *store.raw.lock().unwrap() = Some(newer.raw.clone());
+        release.send(()).unwrap();
+        let snapshot = signing_out.await.unwrap();
+        assert!(snapshot.status == Status::SignedOut);
+        assert_eq!(snapshot.failure, None);
+        assert!(!snapshot.cleanup);
+        assert!(!host.state().ended);
+        assert_eq!(store.raw.lock().unwrap().as_deref(), Some(&*newer.raw));
+    }
+    mod ends {
+        use super::super::super::tests::{adapter_with_status, at_adapter, record, Memory};
+        use super::super::super::{Session, Status};
+        use crate::identity::IdentityHost;
+        use std::sync::atomic::Ordering;
+        use std::sync::mpsc::{channel, Receiver, Sender};
+        use std::sync::Arc;
+        use url::Url;
+        type Slot = std::sync::Mutex<Option<super::super::super::agent::grant::tests::Gate>>;
+
+        /// What denied the session, then removed its record outside `operation`.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Path {
+            Recheck,
+            Assertion,
+        }
+        /// When the denied session's removal finishes, and how.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Removal {
+            /// Removed before the restore began.
+            Done,
+            /// Failed before the restore began: the end is known when it starts.
+            Before,
+            /// Removed while the restore's read was held.
+            Succeeds,
+            /// Failed while the restore's read was held.
+            Fails,
+            /// Failed after the restore settled, finding the item's lock held.
+            Late,
+        }
+        impl Removal {
+            pub(super) const ALL: [Self; 5] = [
+                Self::Done,
+                Self::Before,
+                Self::Succeeds,
+                Self::Fails,
+                Self::Late,
+            ];
+        }
+        /// What storage and the adapter answer the restore.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Settle {
+            /// The read finds storage busy.
+            Busy,
+            /// The item can't be read as a record.
+            Corrupt,
+            /// No record is stored.
+            Empty,
+            /// The retired record, marked refused; removing it succeeds.
+            RefusedRemoved,
+            /// The retired record, marked refused; removing it fails.
+            RefusedKept,
+            /// The retired record, marked refused, which another copy
+            /// replaces before the restore can remove it.
+            Replaced,
+            /// Another copy's session, which the adapter confirms.
+            Found,
+            /// An expired record, denied; removing it succeeds.
+            DeniedRemoved,
+            /// An expired record, denied; removing it fails.
+            DeniedKept,
+            /// Another copy's session; the adapter can't be reached.
+            Unreachable,
+            /// The restore is dropped while its read is held.
+            Cancelled,
+        }
+        impl Settle {
+            pub(super) const ALL: [Self; 11] = [
+                Self::Busy,
+                Self::Corrupt,
+                Self::Empty,
+                Self::RefusedRemoved,
+                Self::RefusedKept,
+                Self::Replaced,
+                Self::Found,
+                Self::DeniedRemoved,
+                Self::DeniedKept,
+                Self::Unreachable,
+                Self::Cancelled,
+            ];
+        }
+        /// What happens once the restore settles.
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        pub(super) enum Then {
+            /// Another copy signs in; this one's sign-in finds storage busy.
+            SignIn,
+            /// This copy signs out first, then the same.
+            SignOut,
+        }
+        #[derive(Clone, Copy, Debug)]
+        pub(super) struct Cell {
+            pub(super) path: Path,
+            pub(super) removal: Removal,
+            pub(super) settle: Settle,
+            pub(super) then: Then,
+        }
+        /// What a settled cell should hold.
+        #[derive(Debug, PartialEq)]
+        struct Expected {
+            cleanup: bool,
+            ended: bool,
+            failure: Option<&'static str>,
+            status: String,
+        }
+        fn status(status: Status) -> String {
+            serde_json::to_string(&status).unwrap()
+        }
+        pub(super) fn message(error: tokio::task::JoinError) -> String {
+            match error.try_into_panic() {
+                Ok(panic) => panic
+                    .downcast_ref::<String>()
+                    .cloned()
+                    .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+                    .unwrap_or_default(),
+                Err(error) => error.to_string(),
+            }
+        }
+        /// Holds the next use of `slot`: returns its signal and its release.
+        fn hold(slot: &Slot) -> (Receiver<()>, Sender<()>) {
+            let (held, reached) = channel();
+            let (release, released) = channel();
+            *slot.lock().unwrap() = Some((held, released));
+            (reached, release)
+        }
+        async fn reached(signal: Receiver<()>) {
+            tokio::task::spawn_blocking(move || signal.recv().unwrap())
+                .await
+                .unwrap();
+        }
+        fn expired() -> Arc<Session> {
+            let mut expired = record();
+            let session = Arc::get_mut(&mut expired).unwrap();
+            session.record.expires_at = "2000-01-01T00:00:00Z".into();
+            session.raw = zeroize::Zeroizing::new(serde_json::to_vec(&session.record).unwrap());
+            expired
+        }
+        impl Cell {
+            fn expected(self) -> Expected {
+                use Settle::*;
+                // A removal reported failed since the restore cleared the flag.
+                let reported = matches!(self.removal, Removal::Fails | Removal::Late);
+                let before = self.removal == Removal::Before;
+                let ended = match self.settle {
+                    RefusedKept | DeniedKept => true,
+                    Empty | RefusedRemoved | Replaced | DeniedRemoved | Found => false,
+                    // A read that doesn't answer keeps an end known before.
+                    Busy | Cancelled => reported || before,
+                    Corrupt | Unreachable => reported,
+                };
+                let cleanup = match self.settle {
+                    // Dropped after the restore cleared the flag.
+                    Cancelled => reported,
+                    _ => ended,
+                };
+                let late = self.removal == Removal::Late;
+                let failure = match self.settle {
+                    Found | Empty | RefusedRemoved => None,
+                    DeniedRemoved => Some("reauthentication-required"),
+                    Busy | RefusedKept | DeniedKept => Some("storage-busy"),
+                    Replaced => Some("session-changed"),
+                    Corrupt if late => Some("storage-busy"),
+                    Corrupt => Some("storage-corrupt"),
+                    Unreachable if late => Some("storage-busy"),
+                    Unreachable => Some("network-unavailable"),
+                    Cancelled => reported.then_some("storage-busy"),
+                };
+                let settled = match self.settle {
+                    _ if cleanup => Status::Unavailable,
+                    Found => Status::SignedIn,
+                    Empty | RefusedRemoved => Status::SignedOut,
+                    DeniedRemoved => Status::ReauthenticationRequired,
+                    Busy | Corrupt | Unreachable | Replaced => Status::Unavailable,
+                    Cancelled | RefusedKept | DeniedKept => Status::Restoring,
+                };
+                Expected {
+                    cleanup,
+                    ended,
+                    failure,
+                    status: status(settled),
+                }
+            }
+            pub(super) async fn run(self) -> Result<(), String> {
+                let store = Arc::new(Memory::default());
+                let retired = record();
+                *store.raw.lock().unwrap() = Some(retired.raw.clone());
+                let mut replies = vec![(401, serde_json::json!({"error": "session_expired"}))];
+                match self.settle {
+                    Settle::Found => replies.push((
+                        200,
+                        serde_json::json!({"expires_at": "2099-01-01T00:00:00Z", "email": null}),
+                    )),
+                    Settle::Unreachable => {
+                        replies.push((503, serde_json::json!({"error": "unavailable"})))
+                    }
+                    _ => {}
+                }
+                let (base, server) = adapter_with_status(replies).await;
+                let host = at_adapter(store.clone(), base);
+                host.discovered("wss://relay.example", true);
+                {
+                    let mut state = host.state();
+                    host.install_session(&mut state, retired.clone());
+                    state.restored = true;
+                }
+                let url = Url::parse("https://relay.example/events").unwrap();
+
+                // The session is denied and retired; its removal starts.
+                let pending = matches!(
+                    self.removal,
+                    Removal::Succeeds | Removal::Fails | Removal::Late
+                );
+                let removal = pending.then(|| hold(&store.remove_gate));
+                store
+                    .busy
+                    .store(self.removal == Removal::Before, Ordering::SeqCst);
+                let (worker, revision, path) =
+                    (host.clone(), retired.record.revision.clone(), self.path);
+                let target = url.clone();
+                let mut denial = Some(tokio::spawn(async move {
+                    match path {
+                        Path::Recheck => worker.recheck(&revision).await,
+                        Path::Assertion => {
+                            let identity = IdentityHost::fixture();
+                            let _ = worker.assertion_for_relay(&identity, &target).await;
+                        }
+                    }
+                }));
+                let release_removal = match removal {
+                    Some((removing, release)) => {
+                        reached(removing).await;
+                        Some(release)
+                    }
+                    None => {
+                        denial.take().unwrap().await.map_err(message)?;
+                        None
+                    }
+                };
+                store.busy.store(false, Ordering::SeqCst);
+                if host.current(&retired.record.revision) {
+                    return Err("the denial did not retire the session".into());
+                }
+
+                // Signing in again restores first; the restore's read is held.
+                host.state().restored = false;
+                let (loading, release_load) = hold(&store.load_gate);
+                let worker = host.clone();
+                let restoring = tokio::spawn(async move { worker.restore().await });
+                reached(loading).await;
+                if let Removal::Succeeds | Removal::Fails = self.removal {
+                    store
+                        .busy
+                        .store(self.removal == Removal::Fails, Ordering::SeqCst);
+                    release_removal.as_ref().unwrap().send(()).unwrap();
+                    denial.take().unwrap().await.map_err(message)?;
+                    store.busy.store(false, Ordering::SeqCst);
+                }
+
+                // Then storage and the adapter answer.
+                let kept = matches!(self.settle, Settle::RefusedKept | Settle::DeniedKept);
+                let stored = match self.settle {
+                    Settle::Busy | Settle::Cancelled => None,
+                    Settle::Corrupt => Some(Some(zeroize::Zeroizing::new(b"{}".to_vec()))),
+                    Settle::Empty => Some(None),
+                    Settle::RefusedRemoved | Settle::RefusedKept | Settle::Replaced => {
+                        Some(Some(retired.raw.clone()))
+                    }
+                    Settle::Found | Settle::Unreachable => Some(Some(record().raw.clone())),
+                    Settle::DeniedRemoved | Settle::DeniedKept => Some(Some(expired().raw.clone())),
+                };
+                if let Some(stored) = stored {
+                    *store.raw.lock().unwrap() = stored;
+                    *store.refusal.lock().unwrap() = matches!(
+                        self.settle,
+                        Settle::RefusedRemoved | Settle::RefusedKept | Settle::Replaced
+                    )
+                    .then(|| retired.record.revision.clone());
+                }
+                store
+                    .load_busy
+                    .store(self.settle == Settle::Busy, Ordering::SeqCst);
+                store.busy.store(kept, Ordering::SeqCst);
+                if self.settle == Settle::Cancelled {
+                    restoring.abort();
+                    if !restoring.await.is_err_and(|error| error.is_cancelled()) {
+                        return Err("the restore was not cancelled".into());
+                    }
+                    release_load.send(()).unwrap();
+                } else if self.settle == Settle::Replaced {
+                    // The restore reads the record; then another copy saves its own.
+                    let (reading, release_read) = hold(&store.read_gate);
+                    release_load.send(()).unwrap();
+                    reached(reading).await;
+                    *store.raw.lock().unwrap() = Some(record().raw.clone());
+                    release_read.send(()).unwrap();
+                    restoring.await.map_err(message)?;
+                } else {
+                    release_load.send(()).unwrap();
+                    restoring.await.map_err(message)?;
+                }
+                store.load_busy.store(false, Ordering::SeqCst);
+                store.busy.store(false, Ordering::SeqCst);
+                if self.removal == Removal::Late {
+                    store.contended.store(true, Ordering::SeqCst);
+                    release_removal.as_ref().unwrap().send(()).unwrap();
+                    denial.take().unwrap().await.map_err(message)?;
+                    store.contended.store(false, Ordering::SeqCst);
+                }
+                let got = {
+                    let state = host.state();
+                    Expected {
+                        cleanup: state.snapshot.cleanup,
+                        ended: state.ended,
+                        failure: state.snapshot.failure,
+                        status: status(state.snapshot.status),
+                    }
+                };
+                let want = self.expected();
+                // Go on to the next sign-in either way, to show what it finds.
+                let mut wrong = Vec::new();
+                if got != want {
+                    wrong.push(format!("settled as {got:?}, want {want:?}"));
+                }
+
+                // What the next sign-in finds.
+                let ends = match self.then {
+                    Then::SignIn if self.settle == Settle::Found => {
+                        server.await.map_err(message)?;
+                        return if wrong.is_empty() {
+                            Ok(())
+                        } else {
+                            Err(wrong.join("; "))
+                        };
+                    }
+                    Then::SignIn => want.ended,
+                    Then::SignOut => {
+                        let snapshot = host.sign_out(None).await;
+                        // Signing out with no session removes whatever is
+                        // stored; an unreadable item can't be removed.
+                        let corrupt = self.settle == Settle::Corrupt;
+                        let ended = host.state().ended;
+                        if snapshot.cleanup != corrupt || ended != corrupt {
+                            wrong.push(format!(
+                                "signed out with cleanup={} ended={ended}, want {corrupt}",
+                                snapshot.cleanup
+                            ));
+                        }
+                        corrupt
+                    }
+                };
+                *store.raw.lock().unwrap() = Some(record().raw.clone());
+                *store.refusal.lock().unwrap() = None;
+                {
+                    let mut state = host.state();
+                    // As `sign_in` does when another copy's record is stored.
+                    if state.restored && state.session.is_none() {
+                        state.restored = false;
+                    }
+                    state.restore_retry_at = None;
+                }
+                store.load_busy.store(true, Ordering::SeqCst);
+                let identity = IdentityHost::fixture();
+                let answer = host.assertion_for_relay(&identity, &url).await;
+                match (&answer, ends) {
+                    (Ok(unsigned), true) if unsigned.assertion.is_none() => {}
+                    (Err(held), false) if held == super::UNCONFIRMED => {}
+                    (Ok(sent), _) => wrong.push(format!(
+                        "the next sign-in went {}, want {}",
+                        if sent.assertion.is_none() {
+                            "unsigned"
+                        } else {
+                            "signed"
+                        },
+                        if ends { "unsigned" } else { "held" }
+                    )),
+                    (Err(held), _) => wrong.push(format!(
+                        "the next sign-in failed with {held:?}, want {}",
+                        if ends { "unsigned" } else { "held" }
+                    )),
+                }
+                server.await.map_err(message)?;
+                if wrong.is_empty() {
+                    Ok(())
+                } else {
+                    Err(wrong.join("; "))
+                }
+            }
+        }
     }
 }

@@ -9,6 +9,7 @@ import {
   createKey,
   createSetup,
   importKey,
+  importLegacyKey,
   keepBackup,
   type SetupStep,
 } from "./setup";
@@ -75,7 +76,7 @@ it.each(["pubkey_already_bound", "identity_already_bound"])(
   },
 );
 
-it("reports only an error that says so as retryable", async () => {
+it("reports an error as not retryable only when it says so", async () => {
   const setup = createSetup();
   await setup.start([flaky("Backing up", false).step]);
   expect(setup.snapshot()).toEqual({
@@ -85,11 +86,39 @@ it("reports only an error that says so as retryable", async () => {
     skipsLink: false,
     bound: false,
   });
+  // An error that does not say keeps Try again, which may help.
+  await setup.start([
+    {
+      label: "Plain",
+      run: () => Promise.reject<void>(new Error("Plain failed")),
+    },
+  ]);
+  expect(setup.snapshot()).toMatchObject({ retryable: true });
   await setup.start([
     { label: "Odd", run: () => Promise.reject<void>("text") },
   ]);
-  expect(setup.snapshot()).toMatchObject({ retryable: false });
+  expect(setup.snapshot()).toMatchObject({ retryable: true });
 });
+
+/** Setup run through `steps`, the one at `failing` rejecting. */
+async function failedAt(
+  failing: number,
+  steps: readonly Omit<SetupStep, "run">[],
+) {
+  const setup = createSetup();
+  await setup.start(
+    steps.map(
+      (step, index): SetupStep => ({
+        ...step,
+        run: () =>
+          index === failing
+            ? Promise.reject<void>(new Error("Failed"))
+            : Promise.resolve(),
+      }),
+    ),
+  );
+  return setup.snapshot();
+}
 
 it.each([
   ["the unlink before it", 0, true],
@@ -98,17 +127,39 @@ it.each([
 ])(
   "says Continue skips the link only while a linking step is left: %s failing",
   async (_label, failing, skipsLink) => {
-    const run = (index: number) => () =>
-      index === failing
-        ? Promise.reject(new Error("Failed"))
-        : Promise.resolve();
-    const setup = createSetup();
-    await setup.start([
-      { label: "Unlinking", run: run(0) },
-      { label: "Linking", run: run(1), links: true },
-      { label: "Backing up", run: run(2) },
+    const failed = await failedAt(failing, [
+      { label: "Unlinking" },
+      { label: "Linking", links: true },
+      { label: "Backing up" },
     ]);
-    expect(setup.snapshot()).toMatchObject({ status: "failed", skipsLink });
+    expect(failed).toMatchObject({ status: "failed", skipsLink });
+  },
+);
+
+it.each([
+  ["Replace's sign-out, which restarts", true],
+  ["a step that doesn't restart", false],
+])(
+  "says whether Try again restarts Buzz, running and failed alike: %s",
+  async (_label, restarts) => {
+    let fail!: (error: Error) => void;
+    const setup = createSetup();
+    const started = setup.start([
+      {
+        label: "Signing out",
+        run: () =>
+          new Promise<void>((_resolve, reject) => {
+            fail = reject;
+          }),
+        ...(restarts ? { restarts } : {}),
+      },
+    ]);
+    expect("restarts" in setup.snapshot()).toBe(restarts);
+    fail(new Error("Failed"));
+    await started;
+    const failed = setup.snapshot();
+    expect(failed.status).toBe("failed");
+    expect("restarts" in failed && failed.restarts === true).toBe(restarts);
   },
 );
 
@@ -227,9 +278,10 @@ it("reports the backed-up keys, and an unavailable or failed status as none list
   expect(await lookup(() => Promise.resolve("unavailable"))).toEqual([
     [undefined],
   ]);
+  // A failed lookup says so: a backup may still hold the key.
   expect(
     await lookup(() => Promise.reject(new BackupError("unreachable"))),
-  ).toEqual([[undefined]]);
+  ).toEqual([[undefined, true]]);
 });
 
 it("keeping a listed backup saves automatic backup only where this build backs up to Builderlab", async () => {
@@ -351,11 +403,15 @@ it("creating or importing a key refuses while another key is on this device, bef
     snapshot: () => ({ status: "ready", viewer: "ab".repeat(32) }),
     create,
     importKey: importNsec,
+    importLegacy: importNsec,
   } as unknown as Identity;
   await expect(createKey(identity).run()).rejects.toThrow(
     "already has a different Buzz key",
   );
   await expect(importKey(identity, "nsec1")).rejects.toThrow(
+    "already has a different Buzz key",
+  );
+  await expect(importLegacyKey(identity)).rejects.toThrow(
     "already has a different Buzz key",
   );
   expect(create).not.toHaveBeenCalled();

@@ -3,6 +3,7 @@ import type { RelayData } from "../../features/relay/service";
 import { useChannelList } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import { useAgentChoices } from "../../features/agents/use-choices";
+import { useReplyHold } from "../../features/messages/reply-hold";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Select } from "../../shared/design-system/ui/Select";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
@@ -28,7 +29,16 @@ export function ResolvePull({
   const state = useSyncExternalStore(relay.subscribe, relay.snapshot);
   return state.status === "ready" ? (
     <SessionResolve
-      key={`${state.generation}:${url}:${pull.head}:${action}`}
+      // A request belongs to the chat and thread it started in. A panel that
+      // moves to another drops it, as an unmounted panel does.
+      key={JSON.stringify([
+        state.generation,
+        url,
+        pull.head,
+        action,
+        channelId,
+        rootId,
+      ])}
       session={state.session}
       channelId={channelId}
       rootId={rootId}
@@ -67,6 +77,10 @@ function SessionResolve({
   const retryButton = useRef<HTMLButtonElement>(null);
   const running = useRef(false);
   const alive = useRef(true);
+  // A held workspace sends nothing until its page confirms the chat.
+  const held = useReplyHold().held;
+  const heldNow = useRef(held);
+  heldNow.current = held;
   const notify = useToastNotification();
   useEffect(() => {
     alive.current = true;
@@ -105,7 +119,7 @@ function SessionResolve({
   )
     return null;
   async function send() {
-    if (running.current || sent || !recipient) return;
+    if (running.current || sent || !recipient || heldNow.current) return;
     running.current = true;
     setBusy(true);
     try {
@@ -125,6 +139,8 @@ function SessionResolve({
         throw new Error(
           "The chat’s agents changed. Choose an agent and try again.",
         );
+      if (heldNow.current)
+        throw new Error("Send after the page confirms where replies go.");
       const content = `[Resolve ${action}](${url})`;
       if (rootId && fresh.channelType !== "solo")
         session.messages.reply(channelId, rootId, content, [recipient]);
@@ -194,7 +210,7 @@ function SessionResolve({
         size="sm"
         focusableWhenDisabled={busy || !!choices.error}
         loading={busy}
-        disabled={!recipient || sent}
+        disabled={!recipient || sent || held}
         title={
           !recipient
             ? choices.pending

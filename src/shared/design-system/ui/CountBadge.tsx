@@ -1,3 +1,5 @@
+import { num, oneOf, pluginProps, str } from "../plugin-props";
+import type { ComponentProps } from "react";
 /** Largest count shown in full; larger counts read as "99+". */
 const MAX_VISIBLE = 99;
 
@@ -9,16 +11,20 @@ const MAX_VISIBLE = 99;
 export function CountBadge({
   count,
   label,
+  placement = "row",
 }: {
   count: number;
   /** Spoken description, such as "5 drafts". */
   label: string;
+  /** `corner` overlays an identity tile's top-right corner in an accent capsule. */
+  placement?: "row" | "corner";
 }) {
   if (count <= 0) return null;
   return (
     <span
       data-buzz-ui=""
       className="buzz-count-badge"
+      data-placement={placement === "row" ? undefined : placement}
       role="img"
       aria-label={label}
     >
@@ -26,3 +32,9 @@ export function CountBadge({
     </span>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof CountBadge>>()({
+  count: num.or(0),
+  label: str.or(""),
+  placement: oneOf("row", "corner").or("row"),
+});

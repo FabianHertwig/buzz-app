@@ -1,7 +1,18 @@
 import { Accordion as BaseAccordion } from "@base-ui/react/accordion";
 import { CaretDownIcon } from "../icons/index";
-import type { ReactNode } from "react";
+import type { ReactNode, ComponentProps } from "react";
 import { motion, useReducedMotion } from "motion/react";
+import {
+  bool,
+  node,
+  oneOf,
+  pluginProps,
+  records,
+  str,
+  strings,
+  validator,
+  valueFn,
+} from "../plugin-props";
 
 /** Accessible disclosure groups. Base UI owns expansion and keyboard behavior. */
 export function Accordion({
@@ -17,6 +28,8 @@ export function Accordion({
   items: readonly {
     value: string;
     title: ReactNode;
+    triggerLabel?: string | undefined;
+    triggerDescription?: string | undefined;
     content: ReactNode;
   }[];
   defaultValue?: string[];
@@ -26,6 +39,7 @@ export function Accordion({
     | "default"
     | "form"
     | "settings"
+    | "popout"
     | "navigation"
     | "activity"
     | "section";
@@ -66,7 +80,11 @@ export function Accordion({
           >
             <BaseAccordion.Trigger
               className={`buzz-accordion-trigger ${variant === "section" ? "text-label-sm" : "text-body"}`}
-              aria-label={variant === "settings" ? item.value : undefined}
+              aria-label={
+                item.triggerLabel ??
+                (variant === "settings" ? item.value : undefined)
+              }
+              aria-description={item.triggerDescription}
             >
               <span>{item.title}</span>
               <CaretDownIcon size={14} aria-hidden="true" />
@@ -82,8 +100,10 @@ export function Accordion({
                     const instant =
                       reducedMotion ||
                       (typeof document !== "undefined" &&
-                        document.documentElement.hasAttribute(
-                          "data-keyboard-navigation",
+                        document.documentElement.matches(
+                          variant === "popout"
+                            ? "[data-keyboard-input], [data-keyboard-navigation]"
+                            : "[data-keyboard-navigation]",
                         ));
                     return (
                       <div {...props}>
@@ -103,7 +123,7 @@ export function Accordion({
                 : undefined
             }
           >
-            {variant === "settings" || animate ? (
+            {variant === "settings" || variant === "popout" || animate ? (
               <div className="buzz-accordion-content">{item.content}</div>
             ) : (
               item.content
@@ -114,3 +134,29 @@ export function Accordion({
     </BaseAccordion.Root>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof Accordion>>()({
+  items: validator((items) =>
+    records(items).flatMap((item) => {
+      const value = str(item.value);
+      if (value === undefined) return [];
+      const title = node(item.title);
+      return [
+        {
+          value,
+          title,
+          // Settings triggers otherwise take `value` as their name.
+          triggerLabel:
+            str(item.label) ?? (typeof title === "string" ? title : undefined),
+          content: node(item.content),
+        },
+      ];
+    }),
+  ),
+  value: strings,
+  defaultValue: strings,
+  onValueChange: valueFn,
+  variant: oneOf("default", "settings", "form", "section").or("default"),
+  headingLevel: oneOf(2, 3).or(3),
+  keepMounted: bool.or(false),
+});

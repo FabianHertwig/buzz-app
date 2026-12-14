@@ -9,8 +9,19 @@
   },
   "host": {
     "mcp": true,
-    "networkOrigins": ["https://releases.openai.com"],
+    "networkOrigins": [
+      "https://releases.openai.com",
+      "https://chatgpt.com",
+      "https://persistent.oaistatic.com"
+    ],
     "files": true,
+    "fileWrites": true,
+    "privateFolders": [
+      "codex-home",
+      "codex-login",
+      "codex-review-home",
+      "codex-review-state"
+    ],
     "processes": [
       {
         "id": "read-protected",
@@ -23,23 +34,14 @@
         ]
       },
       {
-        "id": "workspace",
-        "program": "pwd"
-      },
-      {
-        "id": "codex-sh",
-        "program": "bash",
-        "args": ["-c"]
-      },
-      {
-        "id": "platform",
-        "program": "uname",
-        "args": ["-sm"]
-      },
-      {
-        "id": "read",
-        "program": "base64",
-        "args": ["-i"]
+        "id": "codex",
+        "program": "codex",
+        "agentEnv": true,
+        "managed": {
+          "dir": "codex",
+          "entry": "bin/codex",
+          "envFolders": ["CODEX_HOME"]
+        }
       }
     ]
   }

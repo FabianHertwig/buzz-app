@@ -97,8 +97,9 @@ test.describe("owner", () => {
     page,
     app,
   }, info) => {
+    await page.emulateMedia({ reducedMotion: "no-preference" });
     await openChat(page, app, own);
-    const row = page.locator(`[data-solo-channel-id="${own}"]`);
+    const row = page.locator(`[data-solo-destination-id="${own}"]`);
     const { dialog, audience, openAccess, confirm } = accessControls(page);
     let saves = 0;
     for (const presentation of presentations) {
@@ -286,13 +287,13 @@ test.describe("owner", () => {
       await page.reload();
       await openAccess();
       await expect(audience).toBeEnabled();
-      await expect(audience).toHaveText("Public (existing)");
+      await expect(audience).toHaveText("Public");
       await audience.click();
       await page
         .getByRole("option", { name: "View only", exact: true })
         .click();
       await expect(confirm).toHaveAccessibleDescription(
-        "Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions. People already in the chat keep their access.",
+        "Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions. People already in the chat keep their access. You won’t be able to switch back to Public here.",
       );
       await expect(
         confirm.getByRole("button", { name: "Change access", exact: true }),
@@ -307,7 +308,7 @@ test.describe("owner", () => {
       await audience.click();
       await page.getByRole("option", { name: "Private", exact: true }).click();
       await expect(confirm).toHaveAccessibleDescription(
-        "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People.",
+        "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People. You won’t be able to switch back to Public here.",
       );
       await expect(
         confirm.getByRole("button", { name: "Change access", exact: true }),
@@ -377,7 +378,7 @@ test.describe("visitor", () => {
         page.getByRole("button", { name: "Join", exact: true }),
       ).toBeVisible();
       await expect(
-        page.locator(`[data-solo-channel-id="${shared}"]`),
+        page.locator(`[data-solo-destination-id="${shared}"]`),
       ).toHaveCount(0);
       await hoverMessage(message);
       await message
@@ -490,7 +491,7 @@ test.describe("visitor", () => {
       name: "Conversation",
       exact: true,
     });
-    const row = page.locator(`[data-solo-channel-id="${shared}"]`);
+    const row = page.locator(`[data-solo-destination-id="${shared}"]`);
     await expect(row).toHaveCount(0);
     const join = page.getByRole("button", { name: "Join", exact: true });
     await present(page, presentations[0]);

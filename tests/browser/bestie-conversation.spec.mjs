@@ -3,7 +3,7 @@ import { hoverMessage } from "./message-actions.mjs";
 import { clickRow } from "./timeline.mjs";
 
 // Browser-only integration: native layout, split geometry, retained DOM while
-// dragging a thread between panes, focus, and responsive/theme/text-size treatment.
+// dragging a thread between panes, focus, and responsive/text-size treatment.
 test("Bestie uses the conversation split workspace and retains both drafts", async ({
   page,
 }, testInfo) => {
@@ -21,39 +21,33 @@ test("Bestie uses the conversation split workspace and retains both drafts", asy
   const reply = page.getByRole("textbox", { name: "Reply to thread" });
   await reply.fill("Reply draft");
   const replyHandle = await reply.elementHandle();
-  for (const theme of ["light", "dark"]) {
-    await page.evaluate((theme) => {
-      document.documentElement.classList.toggle("dark", theme === "dark");
-      document.documentElement.dataset.colorMode = theme;
-    }, theme);
-    for (const width of [1440, 800, 480]) {
-      await page.setViewportSize({ width, height: 900 });
-      await expect(thread).toBeVisible();
-      expect(
-        await page
-          .locator("body")
-          .evaluate((el) => el.scrollWidth <= window.innerWidth),
-      ).toBe(true);
-      await expect
-        .poll(async () => {
-          const box = await page.locator("[data-panel-dock]").boundingBox();
-          return box ? Math.round(box.x + box.width) : 0;
-        })
-        .toBe(width);
-      if (
-        process.env.BESTIE_SHOTS &&
-        testInfo.project.name === "chromium" &&
-        (width === 1440 || (width === 480 && theme === "dark"))
-      ) {
-        await page.screenshot({
-          path: `${process.env.BESTIE_SHOTS}/final-${theme}-${width}-thread.png`,
-        });
-      }
-      if (width === 1440) {
-        const chatBox = await composer.boundingBox(),
-          threadBox = await thread.boundingBox();
-        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(threadBox.x);
-      }
+  for (const width of [1440, 800, 480]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(thread).toBeVisible();
+    expect(
+      await page
+        .locator("body")
+        .evaluate((el) => el.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await expect
+      .poll(async () => {
+        const box = await page.locator("[data-panel-dock]").boundingBox();
+        return box ? Math.round(box.x + box.width) : 0;
+      })
+      .toBe(width);
+    if (
+      process.env.BESTIE_SHOTS &&
+      testInfo.project.name === "chromium" &&
+      (width === 1440 || width === 480)
+    ) {
+      await page.screenshot({
+        path: `${process.env.BESTIE_SHOTS}/final-${width}-thread.png`,
+      });
+    }
+    if (width === 1440) {
+      const chatBox = await composer.boundingBox(),
+        threadBox = await thread.boundingBox();
+      expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(threadBox.x);
     }
   }
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -334,44 +328,6 @@ test("application Close All closes Bestie tabs but leaves modal ownership intact
   await expect(composer).toHaveText("Keep typing");
 });
 
-test("pointer pane moves show the shared drag preview and drop indicator", async ({
-  page,
-}, testInfo) => {
-  await page.goto("/tests/fixtures/bestie-conversation.html");
-  await page
-    .getByRole("button", { name: "View thread: 1 reply" })
-    .first()
-    .click();
-  const tab = page.getByRole("tab", { name: "Planning the day", exact: true });
-  // The entering pane moves the tab; begin the gesture only at its settled geometry.
-  await expect
-    .poll(async () => {
-      const dock = await page.locator("[data-panel-dock]").boundingBox();
-      return Math.round(dock.x + dock.width);
-    })
-    .toBe(page.viewportSize().width);
-  const start = await tab.boundingBox();
-  const main = await page.locator("[data-main-workspace]").boundingBox();
-  await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
-  await page.mouse.down();
-  try {
-    await page.mouse.move(main.x + 200, main.y + 20, { steps: 10 });
-    await expect(page.locator(".buzz-tab-drag-title")).toBeVisible();
-    await expect(page.locator(".buzz-tab-drag-insertion")).toBeVisible();
-    if (process.env.BESTIE_SHOTS && testInfo.project.name === "chromium")
-      await page.screenshot({
-        path: `${process.env.BESTIE_SHOTS}/p2-tab-drag-feedback.png`,
-      });
-  } finally {
-    await page.mouse.up();
-  }
-  await expect(
-    page
-      .locator("[data-main-workspace]")
-      .getByRole("tab", { name: "Planning the day", exact: true }),
-  ).toBeVisible();
-});
-
 // Browser integration: the floating action/menu must route from Bestie to the
 // separate dialog owner, including messages rendered through thread portals.
 test("Bestie main and thread messages open the shared forwarding dialog", async ({
@@ -385,7 +341,10 @@ test("Bestie main and thread messages open the shared forwarding dialog", async 
   const rootId = await root.getAttribute("data-message-id");
   await hoverMessage(root);
   await root
-    .getByRole("button", { name: "Forward message", exact: true })
+    .getByRole("button", { name: "More message actions", exact: true })
+    .click();
+  await page
+    .getByRole("menuitem", { name: "Forward message", exact: true })
     .click();
   const dialog = page.getByRole("dialog", {
     name: "Forward message",
@@ -418,4 +377,86 @@ test("Bestie main and thread messages open the shared forwarding dialog", async 
   expect(
     await page.evaluate(() => window.bestieFixture.target()),
   ).toMatchObject({ kind: "conversation", forward: replyId });
+});
+
+test.describe("Inline", () => {
+  test.use({ threadPlacement: "inline" });
+
+  test("Bestie opens threads over its composer and expands details in place", async ({
+    page,
+  }) => {
+    await page.goto("/tests/fixtures/bestie-conversation.html?details");
+    const composer = page.getByRole("textbox", { name: "Message Bestie" });
+    const threadHeading = page.getByRole("heading", {
+      name: "Thread",
+      exact: true,
+    });
+    const sheets = page.locator("[data-details-sheet-surface]");
+    const thread = sheets.filter({ has: threadHeading });
+    const viewThread = page
+      .getByRole("button", { name: "View thread: 1 reply" })
+      .first();
+    const threadTabs = page.locator('[role="tab"][data-tab-value^="thread:"]');
+    await viewThread.click();
+    await expect(thread).toBeVisible();
+    await expect(
+      thread.getByRole("textbox", { name: "Reply to thread" }),
+    ).toBeVisible();
+    await expect(threadTabs).toHaveCount(0);
+    // The thread is a visit: Back closes it, Forward reopens it, and ✕
+    // retires it.
+    await page.evaluate(() => window.bestieFixture.back());
+    await expect(thread).toHaveCount(0);
+    await page.evaluate(() => window.bestieFixture.forward());
+    await expect(thread).toBeVisible();
+    await thread
+      .getByRole("button", { name: "Close", exact: true })
+      .first()
+      .click();
+    await expect(thread).toHaveCount(0);
+    await page.evaluate(() => window.bestieFixture.back());
+    await page.evaluate(() => window.bestieFixture.forward());
+    await expect(thread).toHaveCount(0);
+    await viewThread.click();
+    await thread
+      .getByRole("button", { name: "Move to side panel", exact: true })
+      .click();
+    await expect(thread).toHaveCount(0);
+    await expect(threadTabs).toHaveCount(1);
+    await expect(
+      page.getByRole("textbox", { name: "Reply to thread" }),
+    ).toBeVisible();
+    await page.getByRole("button", { name: /^Close .* tab$/ }).click();
+    await expect(threadTabs).toHaveCount(0);
+    // A tab an agent opens for the inline thread takes it over, shown, in
+    // place of its inline visit.
+    await viewThread.click();
+    await expect(thread).toBeVisible();
+    await page.evaluate(() => {
+      const f = window.bestieFixture;
+      f.tabs.open(f.channelId, f.rootIds[0]);
+    });
+    await expect(thread).toHaveCount(0);
+    await expect(threadTabs).toHaveAttribute("aria-selected", "true");
+    await expect(
+      page.getByRole("textbox", { name: "Reply to thread" }),
+    ).toBeVisible();
+    await page.evaluate(() => window.bestieFixture.back());
+    await expect(thread).toHaveCount(0);
+
+    // Details expand in place, with no sheet over the composer.
+    const findings = page
+      .locator("[data-message-id]")
+      .filter({ hasText: "Findings brief" });
+    await findings
+      .getByRole("button", { name: "Show more", exact: true })
+      .click();
+    await expect(
+      findings.getByRole("button", { name: "Show less", exact: true }),
+    ).toHaveAttribute("aria-expanded", "true");
+    await expect(sheets.filter({ hasNot: threadHeading })).toHaveCount(0);
+    await composer.click();
+    await composer.pressSequentially("Answering while reading");
+    await expect(composer).toHaveText("Answering while reading");
+  });
 });

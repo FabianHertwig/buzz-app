@@ -1,0 +1,394 @@
+.group,
+.teamRow {
+  container: solo-channel-group / inline-size;
+}
+
+@container solo-channel-group (max-width: 9rem) {
+  .teamRow
+    [data-solo-channel-create-action]:not(
+      [data-has-metadata] *,
+      [data-reserve-space] *:focus
+    ) {
+    display: none;
+  }
+}
+
+@container solo-channel-group (max-width: 12rem) {
+  .group [data-solo-channel-create-action]:not(:focus) {
+    display: none;
+  }
+
+  .headerAccessory > * {
+    min-inline-size: 0;
+  }
+}
+
+@media (hover: none) {
+  .group [data-solo-channel-create-action] {
+    display: none;
+  }
+}
+
+.heading {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  min-width: var(--navigation-heading-title-min, 0);
+}
+
+.heading > [data-variant="row"] {
+  flex: 0 1 auto;
+  width: auto;
+  min-width: 0;
+  padding-inline-end: var(--space-half);
+}
+
+/* A Team row heads its group: the row, its disclosure and task action share a
+   line, with the group's content beneath. */
+.teamRow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: start;
+}
+
+.teamRowSlot {
+  display: contents;
+}
+
+.teamRowBody {
+  grid-column: 1 / -1;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* The row keeps the full width: its disclosure and task action sit on it. */
+  .teamRow {
+    position: relative;
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .teamRow:not(:has(> [data-action-menu-open], :focus-visible)) {
+    --team-row-accessory-hold: var(--sidebar-action-hover-duration, 0s);
+  }
+
+  .teamRowSlot > [data-solo-channel-create-action] {
+    position: absolute;
+    z-index: 2;
+    inset-block-start: calc(-1 * var(--space-half));
+    inset-inline-end: var(--space-2);
+    color: var(--text-subtle);
+    opacity: 0;
+
+    @media (prefers-reduced-motion: no-preference) {
+      transition:
+        background-color var(--duration-state) var(--easing-state),
+        color var(--duration-state) var(--easing-state),
+        opacity
+        var(--team-row-task-fade-duration, var(--team-row-accessory-hold, 0s))
+        var(--easing-state);
+    }
+  }
+
+  /* The create action follows Actions, as in group headings, so it keeps the
+     edge and Actions moves in beside it. Narrow rows hide it: Actions stays put. */
+  @container solo-channel-group (width > 9rem) {
+    :where(.teamRow:has(> :first-child > [data-channel-row-action]))
+      > .teamRowSlot
+      > [data-solo-channel-create-action] {
+      inset-inline-end: var(--channel-row-fill-end, 0%);
+    }
+
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-create-action])
+      > :first-child
+      > [data-channel-row-action] {
+      inset-inline-end: calc(
+        var(--channel-row-fill-end, 0%) +
+        var(--size-control-sm)
+      );
+    }
+  }
+
+  /* On the row's pill the action darkens instead of gaining its own fill. */
+  .teamRow
+    > .teamRowSlot
+    > [data-solo-channel-create-action]:is(:hover, :active):not(
+      [data-disabled]
+    ) {
+    background: transparent;
+    color: var(--text-navigation);
+  }
+
+  /* The portaled controls sit on the selected row's fill: use its ink, as the
+     row's own Actions button does. */
+  .teamRow:has(> [data-selected]) > .teamRowSlot > :not(.teamRowBody) {
+    --text-standard: var(--text-sidebar-selected);
+    --text-subtle: var(--text-sidebar-selected);
+    --text-navigation: var(--text-sidebar-selected);
+  }
+
+  /* The portaled controls are part of the same row's hover target. */
+  .teamRow:has(> .teamRowSlot > :not(.teamRowBody):hover) > :first-child {
+    &:not([data-selected])::before {
+      background: var(--affordance-panel-hover);
+    }
+
+    & > [data-channel-row-action] {
+      opacity: 1;
+      pointer-events: auto;
+    }
+  }
+
+  /* The disclosure takes the row icon's place while the row is pointed at
+     or holds keyboard focus. */
+  .teamRowSlot > [data-solo-disclosure] {
+    position: absolute;
+    z-index: 2;
+    inset-block-start: var(--space-half);
+    inset-inline-start: var(--space-2);
+    width: 1.25rem;
+    height: var(--space-6);
+    min-height: 0;
+    padding: 0;
+    opacity: 0;
+  }
+
+  /* An open Actions menu holds this state after the pointer moves into it,
+     so the badges stay hidden instead of returning under the moved button. */
+  .teamRow:has(
+    > :first-child:hover,
+    > [data-action-menu-open],
+    > .teamRowSlot > :not(.teamRowBody):hover,
+    :focus-visible
+  ) {
+    & > .teamRowSlot > [data-solo-channel-create-action] {
+      --team-row-task-fade-duration: 0s;
+      opacity: 1;
+    }
+
+    & > .teamRowSlot > [data-solo-disclosure] {
+      opacity: 1;
+    }
+  }
+
+  @container solo-channel-group (width > 9rem) {
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-create-action]) {
+      /* Let the plus and ellipsis fade before restoring the title and badges. */
+      & > :first-child [data-channel-id] {
+        transition:
+          var(--navigation-item-transition),
+          padding-inline-end var(--team-row-accessory-hold, 0s) step-end;
+
+        /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+        & :global(.navigation-item-trailing) {
+          transition:
+            visibility 0s var(--team-row-accessory-hold, 0s),
+            position 0s var(--team-row-accessory-hold, 0s) allow-discrete;
+        }
+      }
+
+      &:has(
+          > :first-child:hover,
+          > [data-action-menu-open],
+          > .teamRowSlot > :not(.teamRowBody):hover,
+          :focus-visible
+        )
+        > :first-child {
+        & [data-channel-id] {
+          padding-inline-end: calc(var(--size-control-sm) + var(--space-1));
+          transition: var(--navigation-item-transition);
+
+          /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoid an attribute selector in this :has() rule. */
+          & :global(.navigation-item-trailing) {
+            position: absolute;
+            visibility: hidden;
+            transition: none;
+          }
+        }
+
+        /* Clip immediately, even when only the portaled control is hovered. */
+        /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+        &:has(> [data-channel-row-action]) :global(.navigation-item-label) {
+          clip-path: inset(0 calc(var(--size-control-sm) + var(--space-1)) 0 0);
+          transition: none;
+        }
+      }
+    }
+  }
+
+  .teamRow:has(
+      > :first-child:hover,
+      > [data-action-menu-open],
+      > .teamRowSlot > :not(.teamRowBody):hover,
+      > :first-child :focus-visible,
+      > .teamRowSlot > :not(.teamRowBody):focus-visible
+    )
+    > :first-child
+    [data-channel-row-icon] {
+    visibility: hidden;
+  }
+}
+
+/* Row controls follow the channel name. The name's space and the controls
+   share this geometry, so the name truncates before them. */
+.controlSpace,
+[data-channel-sidebar-row] > .controlSlot {
+  gap: var(--space-1);
+}
+
+.controlSpace > .control,
+.controlSlot [data-team-row-control] {
+  padding-inline: var(--space-2);
+
+  &[data-icon] {
+    padding-inline-start: var(--space-1);
+  }
+
+  &[data-icon]:not([data-text]) {
+    padding-inline-end: var(--space-1);
+  }
+}
+
+.controlSpace {
+  display: inline-flex;
+  flex: none;
+  visibility: hidden;
+}
+
+.controlSpace > .control {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-row-gap);
+}
+
+.controlIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--space-4);
+  block-size: var(--space-4);
+}
+
+.controlIcon > * {
+  max-inline-size: 100%;
+  max-block-size: 100%;
+}
+
+/* The controls sit over their space, beside the row's button, not inside it.
+   They stack above the resting, invisible create action, which shares their place. */
+
+[data-channel-sidebar-row] > .controlSlot {
+  position: absolute;
+  z-index: 3;
+  display: flex;
+  translate: 0 -50%;
+}
+
+.controlWrap {
+  display: flex;
+}
+
+/* A translucent pill in the row's ink reads on its rest, hover and selected
+   fills alike. */
+.controlSlot [data-team-row-control] {
+  --control-ink: var(--text-standard);
+  --interaction-fill: color-mix(in srgb, var(--control-ink) 8%, transparent);
+  --interaction-hover: color-mix(in srgb, var(--control-ink) 14%, transparent);
+  --interaction-pressed: color-mix(
+    in srgb,
+    var(--control-ink) 20%,
+    transparent
+  );
+
+  /* The control's destination is open: it takes the selected fill. */
+  &[aria-current] {
+    --text-standard: var(--text-sidebar-selected);
+    --interaction-fill: var(--surface-sidebar-selected);
+    --interaction-hover: var(--affordance-accent-prominent-hover);
+    --interaction-pressed: var(--affordance-accent-prominent-pressed);
+  }
+}
+
+/* On the selected row's fill the controls stay pills in the fill's ink. */
+
+[data-channel-sidebar-row][data-selected]
+  > .controlSlot
+  [data-team-row-control] {
+  --control-ink: var(--text-sidebar-selected);
+  --text-standard: var(--text-sidebar-selected);
+  --interaction-fill: color-mix(in srgb, var(--control-ink) 16%, transparent);
+  --interaction-hover: color-mix(in srgb, var(--control-ink) 24%, transparent);
+  --interaction-pressed: color-mix(
+    in srgb,
+    var(--control-ink) 32%,
+    transparent
+  );
+}
+
+/* A narrow row keeps a control's icon and drops its text; the label still
+   names it. A control without an icon keeps its text. */
+@container solo-channel-group (max-width: 12rem) {
+  .controlSpace > .control[data-icon],
+  .controlSlot [data-team-row-control][data-icon] {
+    padding-inline-end: var(--space-1);
+
+    & .controlText {
+      display: none;
+    }
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* The row's revealed actions cover its trailing edge: keep the controls clear. */
+  .teamRow:has(
+    > :first-child:hover,
+    > :first-child[data-action-menu-open],
+    > .teamRowSlot > :not(.teamRowBody):hover,
+    :focus-visible
+  ) .controlSpace {
+    margin-inline-end: calc(var(--sidebar-row-action-size) + var(--space-1));
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* A selected Team row's revealed actions cover its trailing edge: keep its
+     panel buttons clear, as its controls are. */
+  .teamRow:has(
+    > :first-child:hover,
+    > :first-child[data-action-menu-open],
+    > .teamRowSlot > :not(.teamRowBody):hover,
+    :focus-visible
+  ) [data-row-button-space] {
+    margin-inline-end: calc(var(--sidebar-row-action-size) + var(--space-1));
+  }
+
+  /* Shown panel buttons follow the controls, and take over keeping clear. */
+  :where(html[data-keyboard-navigation])
+    .teamRow:has(> :first-child :focus-visible)
+    .controlSpace:has(+ [data-row-button-space]) {
+    margin-inline-end: 0;
+  }
+
+  .teamRow:has(
+      > :first-child:hover,
+      > :first-child[data-action-menu-open],
+      > .teamRowSlot > :not(.teamRowBody):hover
+    )
+    .controlSpace:has(+ [data-row-button-space]) {
+    margin-inline-end: 0;
+  }
+
+  /* They stay while its portaled controls hold the pointer, as the row's
+     other actions do. */
+  .teamRow:has(> .teamRowSlot > :not(.teamRowBody):hover)
+    > :first-child
+    [data-row-button-space] {
+    display: inline-flex;
+  }
+
+  .teamRow:has(> .teamRowSlot > :not(.teamRowBody):hover)
+    > :first-child
+    > [data-row-button-slot] {
+    opacity: 1;
+    pointer-events: auto;
+  }
+}

@@ -1,13 +1,13 @@
 //! Purpose-bound agent operations. Never return key material or unscoped plaintext.
 use super::{origin, send, Result};
 use crate::federated_identity::FederatedIdentity;
-use crate::identity::IdentityHost;
+use crate::identity::{EventTemplate, IdentityHost};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use buzz_agent_controller::AppAgents;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use nostr::key::{PublicKey as NostrPublicKey, SecretKey as NostrSecretKey};
 use nostr::nips::nip44::{self, v2::ConversationKey};
-use secp256k1::{schnorr::Signature, Keypair, Secp256k1, XOnlyPublicKey};
+use secp256k1::{schnorr, schnorr::Signature, Keypair, XOnlyPublicKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -18,14 +18,10 @@ fn key(value: &str) -> bool {
     value.len() == 64 && value.bytes().all(|b| HEX.as_bytes().contains(&b))
 }
 fn signature(secret: &[u8; 32], text: &str) -> Result<String> {
-    let secp = Secp256k1::signing_only();
     let pair = Keypair::from_secret_key(
-        &secp,
-        &secp256k1::SecretKey::from_byte_array(*secret).map_err(|_| "Invalid identity")?,
+        &secp256k1::SecretKey::from_secret_bytes(*secret).map_err(|_| "Invalid identity")?,
     );
-    Ok(secp
-        .sign_schnorr_no_aux_rand(&Sha256::digest(text), &pair)
-        .to_string())
+    Ok(schnorr::sign_no_aux_rand(&Sha256::digest(text), &pair).to_string())
 }
 fn relay(community: &str) -> Result<String> {
     let mut url = origin(community)?;
@@ -83,9 +79,9 @@ pub(crate) async fn relay_agent_log_proof(
             || target.pubkey == viewer
             || target.id
                 != format!(
-                    "{}-{:x}",
+                    "{}-{}",
                     target.pubkey,
-                    Sha256::digest(expected.as_bytes())
+                    hex::encode(Sha256::digest(expected.as_bytes()))
                 )
             || target.nonce.len() != 36
             || target.nonce.bytes().enumerate().any(|(i, b)| {
@@ -119,7 +115,7 @@ pub(crate) struct AgentEvent {
     pub(crate) tags: Vec<Vec<String>>,
     pub(crate) content: String,
 }
-fn verified(event: &AgentEvent) -> Result<()> {
+pub(crate) fn verified(event: &AgentEvent) -> Result<()> {
     if !key(&event.id)
         || !key(&event.pubkey)
         || event.sig.len() != 128
@@ -153,14 +149,13 @@ fn verified(event: &AgentEvent) -> Result<()> {
         .sig
         .parse::<Signature>()
         .map_err(|_| "Invalid agent envelope")?;
-    Secp256k1::verification_only()
-        .verify_schnorr(&sig, &digest, &pubkey)
+    sig.verify(&digest, &pubkey)
         .map_err(|_| "Invalid agent envelope".into())
 }
 fn hex_digest(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn exact(event: &AgentEvent, name: &str, value: &str) -> bool {
+pub(crate) fn exact(event: &AgentEvent, name: &str, value: &str) -> bool {
     let tags: Vec<_> = event
         .tags
         .iter()
@@ -191,6 +186,98 @@ pub(crate) async fn relay_agent_observer(
     origin(&community)?;
     host.with_key(move |secret, viewer| decode_observer_with_key(secret, viewer, &event))
         .await
+}
+/// The only control frames the owner may send: stop an agent's turn in one
+/// conversation. NIP-AO `cancel_turn` names no thread, for a whole
+/// conversation; `cancel_thread_turn` names one, which hosts too old to read
+/// it ignore. Unknown fields are refused.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(crate) struct CancelTurn {
+    #[serde(rename = "type")]
+    kind: String,
+    channel_id: String,
+    thread_root_id: Option<String>,
+    request_id: String,
+}
+/// Signs a NIP-AO control frame asking one of the owner's agents to stop its
+/// turn: encrypted to the agent with the owner's key, for the session to send
+/// on the owner's connection. Purpose-bound: never a general encrypt-as-owner
+/// or kind 24200 signer. The relay delivers it only to an agent the signer owns.
+#[tauri::command]
+pub(crate) async fn relay_agent_control(
+    host: tauri::State<'_, IdentityHost>,
+    community: String,
+    agent: String,
+    payload: CancelTurn,
+) -> Result<Value> {
+    origin(&community)?;
+    let created_at = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| "Invalid clock")?
+        .as_secs();
+    let (template, viewer) = host
+        .with_key(move |secret, viewer| {
+            Ok((
+                control_template(secret, viewer, &agent, &payload, created_at)?,
+                viewer.to_string(),
+            ))
+        })
+        .await?;
+    let signed = host.sign(template).await?;
+    if signed["pubkey"].as_str() != Some(viewer.as_str()) {
+        return Err("Set up your identity first".into());
+    }
+    Ok(signed)
+}
+fn control_template(
+    secret: &[u8; 32],
+    viewer: &str,
+    agent: &str,
+    payload: &CancelTurn,
+    created_at: u64,
+) -> Result<EventTemplate> {
+    let channel = &payload.channel_id;
+    let target = match (payload.kind.as_str(), payload.thread_root_id.as_deref()) {
+        ("cancel_turn", None) => true,
+        ("cancel_thread_turn", Some(root)) => key(root),
+        _ => false,
+    };
+    if !key(agent)
+        || agent == viewer
+        || !target
+        || channel.is_empty()
+        || channel.len() > 128
+        || !channel
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        || payload.request_id.len() != 36
+        || uuid::Uuid::parse_str(&payload.request_id).is_err()
+    {
+        return Err("Invalid agent control".into());
+    }
+    let mut body = json!({
+        "type": payload.kind,
+        "channelId": channel,
+        "requestId": payload.request_id,
+    });
+    if let Some(root) = &payload.thread_root_id {
+        body["threadRootId"] = json!(root);
+    }
+    let secret = NostrSecretKey::from_slice(secret).map_err(|_| "Invalid identity")?;
+    let recipient = NostrPublicKey::from_hex(agent).map_err(|_| "Invalid agent control")?;
+    let content = nip44::encrypt(&secret, &recipient, body.to_string(), nip44::Version::V2)
+        .map_err(|_| "Invalid agent control")?;
+    Ok(EventTemplate {
+        created_at,
+        kind: 24200,
+        tags: vec![
+            vec!["p".into(), agent.into()],
+            vec!["agent".into(), agent.into()],
+            vec!["frame".into(), "control".into()],
+        ],
+        content,
+    })
 }
 fn decode_observer_with_key(secret: &[u8; 32], viewer: &str, event: &AgentEvent) -> Result<Value> {
     if event.kind != 24200 {
@@ -411,12 +498,14 @@ pub(crate) async fn relay_agent_memories_read<R: tauri::Runtime>(
     community: String,
     agent: String,
     slug: Option<String>,
+    strong: Option<bool>,
     id: Option<String>,
     on_page: Option<tauri::ipc::JavaScriptChannelId>,
 ) -> Result<Value> {
+    let strong = strong.unwrap_or(false);
     let on_page = on_page.map(|channel| channel.channel_on(webview));
     let Some(id) = id else {
-        return read_agent_memories(&host, &fi, community, agent, slug, None).await;
+        return read_agent_memories(&host, &fi, community, agent, slug, strong, None).await;
     };
     let id = super::upload_id(Some(&id)).map_err(|_| "Invalid memory read")?;
     let Some(cancelled) = super::read_cancels()
@@ -430,7 +519,7 @@ pub(crate) async fn relay_agent_memories_read<R: tauri::Runtime>(
     let result = tokio::select! {
         biased;
         _ = cancelled => Err("Memory read cancelled".into()),
-        result = read_agent_memories(&host, &fi, community, agent, slug, on_page) => result,
+        result = read_agent_memories(&host, &fi, community, agent, slug, strong, on_page) => result,
     };
     super::read_cancels().finish(id);
     result
@@ -446,6 +535,7 @@ async fn read_agent_memories(
     community: String,
     agent: String,
     slug: Option<String>,
+    strong: bool,
     on_page: Option<tauri::ipc::Channel<Value>>,
 ) -> Result<Value> {
     let url = origin(&community)?
@@ -471,6 +561,11 @@ async fn read_agent_memories(
     }
     let mut filter =
         json!({"kinds":[30174], "authors":[agent], "#p":[viewer], "limit":MEMORY_PAGE});
+    // A check before or after a write reads from the writer, which a lagging
+    // replica cannot hide a newer write from.
+    if strong {
+        filter["consistency"] = json!("strong");
+    }
     if let Some(name) = slug.clone() {
         let target = agent.clone();
         let address = host.with_key(move |secret, _| {
@@ -966,28 +1061,45 @@ fn decode_memory_events(
 
 #[tauri::command]
 pub(crate) async fn relay_agent_library(
+    host: tauri::State<'_, IdentityHost>,
     state: tauri::State<'_, crate::app_agents::AppAgentHost>,
+    community: String,
 ) -> Result<Value> {
+    origin(&community)?;
+    let viewer = host.with_key(|_, viewer| Ok(viewer.to_owned())).await?;
     let agents = state
         .agents()
         .map_err(|_| "Current Buzz library unavailable")?;
-    tauri::async_runtime::spawn_blocking(move || read_agent_library(&agents))
+    tauri::async_runtime::spawn_blocking(move || read_agent_library(&agents, &community, &viewer))
         .await
         .map_err(|_| "Current Buzz library unavailable".to_owned())?
 }
 
 /// Public display metadata for the identities Agents saved, read through their
 /// owner so both share one schema.
-fn read_agent_library(agents: &AppAgents) -> Result<Value> {
+fn read_agent_library(agents: &AppAgents, community: &str, viewer: &str) -> Result<Value> {
+    // Match the saved canonical wss address, including DNS's trailing-dot alias.
+    let mut destination = origin(community)?;
+    let host = destination
+        .host_str()
+        .ok_or("Invalid community")?
+        .trim_end_matches('.')
+        .to_owned();
+    destination
+        .set_host(Some(&host))
+        .map_err(|_| "Invalid community")?;
+    destination
+        .set_scheme("wss")
+        .map_err(|_| "Invalid community")?;
+    let destination = destination.as_str().trim_end_matches('/');
     let rows = agents
         .list()
         .map_err(|_| "Current Buzz library unavailable")?;
     let mut identities = Vec::new();
     let mut keys = HashSet::new();
-    for agent in rows
-        .into_iter()
-        .filter(|agent| !agent.deleted && !agent.joining)
-    {
+    for agent in rows.into_iter().filter(|agent| {
+        !agent.deleted && !agent.joining && agent.owner == viewer && agent.relay == destination
+    }) {
         if !key(&agent.pubkey) || agent.name.encode_utf16().count() > 256 {
             return Err("Current Buzz library unavailable".into());
         }
@@ -1044,15 +1156,22 @@ mod tests {
         let path = dir.path().join("identities.json");
         let agents = AppAgents::open(path.clone());
         assert_eq!(
-            read_agent_library(&agents).unwrap(),
+            read_agent_library(&agents, "https://relay.example", &"d".repeat(64)).unwrap(),
             json!({"definitions": [], "identities": []})
         );
         for case in cases {
             let bytes = serde_json::to_vec(&case["rows"]).unwrap();
             std::fs::write(&path, &bytes).unwrap();
-            let result = read_agent_library(&agents);
-            if let Some(expected) = case.get("expected") {
+            let result = read_agent_library(&agents, "https://relay.example", &"d".repeat(64));
+            if let Some(expected) = case.get("scopedExpected").or_else(|| case.get("expected")) {
                 assert_eq!(&result.unwrap(), expected, "{}", case["name"]);
+                assert_eq!(
+                    &read_agent_library(&agents, "https://RELAY.example.:443/", &"d".repeat(64))
+                        .unwrap(),
+                    expected,
+                    "canonical {}",
+                    case["name"]
+                );
             } else {
                 assert!(result.is_err(), "{}", case["name"]);
             }
@@ -1086,11 +1205,8 @@ mod tests {
 
     fn fixture() -> ([u8; 32], String) {
         let secret = [1; 32];
-        let secp = Secp256k1::signing_only();
-        let pair = Keypair::from_secret_key(
-            &secp,
-            &secp256k1::SecretKey::from_byte_array(secret).unwrap(),
-        );
+        let pair =
+            Keypair::from_secret_key(&secp256k1::SecretKey::from_secret_bytes(secret).unwrap());
         (secret, pair.x_only_public_key().0.to_string())
     }
     fn signed_event(
@@ -1099,28 +1215,22 @@ mod tests {
         tags: Vec<Vec<String>>,
         content: String,
     ) -> AgentEvent {
-        let pair = Keypair::from_secret_key(
-            &Secp256k1::signing_only(),
-            &secp256k1::SecretKey::from_byte_array(*secret).unwrap(),
-        );
+        let pair =
+            Keypair::from_secret_key(&secp256k1::SecretKey::from_secret_bytes(*secret).unwrap());
         let pubkey = pair.x_only_public_key().0.to_string();
         let created_at = 1_700_000_000;
         let bytes =
             serde_json::to_vec(&json!([0, pubkey, created_at, kind, tags, content])).unwrap();
         let id = hex_digest(&Sha256::digest(bytes));
-        let pair = Keypair::from_secret_key(
-            &Secp256k1::signing_only(),
-            &secp256k1::SecretKey::from_byte_array(*secret).unwrap(),
-        );
-        let sig = Secp256k1::signing_only()
-            .sign_schnorr_no_aux_rand(
-                &Sha256::digest(
-                    serde_json::to_vec(&json!([0, pubkey, created_at, kind, tags, content]))
-                        .unwrap(),
-                ),
-                &pair,
-            )
-            .to_string();
+        let pair =
+            Keypair::from_secret_key(&secp256k1::SecretKey::from_secret_bytes(*secret).unwrap());
+        let sig = schnorr::sign_no_aux_rand(
+            &Sha256::digest(
+                serde_json::to_vec(&json!([0, pubkey, created_at, kind, tags, content])).unwrap(),
+            ),
+            &pair,
+        )
+        .to_string();
         AgentEvent {
             id,
             pubkey,
@@ -1214,6 +1324,94 @@ mod tests {
         let listing = read(&events);
         assert_eq!(listing["entries"][0]["body"], "again");
         assert!(listing.get("deleted").is_none());
+    }
+
+    #[test]
+    fn cancel_turn_control_frame() {
+        let (owner_secret, owner) = fixture();
+        let agent_secret = [2; 32];
+        let agent = signed_event(&agent_secret, 1, vec![], String::new()).pubkey;
+        let payload = |value: Value| serde_json::from_value::<CancelTurn>(value);
+        let request = "0f8fad5b-d9cb-469f-a165-70867728950e";
+        let root = "a".repeat(64);
+        let stop = payload(json!({"type": "cancel_thread_turn", "channelId": "c-1", "threadRootId": root, "requestId": request})).unwrap();
+        let frame = control_template(&owner_secret, &owner, &agent, &stop, 1_700_000_000).unwrap();
+        assert_eq!(frame.kind, 24200);
+        assert_eq!(
+            frame.tags,
+            vec![
+                vec!["p".to_string(), agent.clone()],
+                vec!["agent".to_string(), agent.clone()],
+                vec!["frame".to_string(), "control".to_string()],
+            ]
+        );
+        // Only the agent reads it, with the owner as the sender.
+        let text = nip44::decrypt(
+            &NostrSecretKey::from_slice(&agent_secret).unwrap(),
+            &NostrPublicKey::from_hex(&owner).unwrap(),
+            &frame.content,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"type": "cancel_thread_turn", "channelId": "c-1", "threadRootId": root, "requestId": request})
+        );
+        // A Solo chat or DM stops the whole conversation: no root.
+        let whole = payload(json!({"type": "cancel_turn", "channelId": "c-1", "threadRootId": null, "requestId": request})).unwrap();
+        let frame = control_template(&owner_secret, &owner, &agent, &whole, 1_700_000_000).unwrap();
+        let text = nip44::decrypt(
+            &NostrSecretKey::from_slice(&agent_secret).unwrap(),
+            &NostrPublicKey::from_hex(&owner).unwrap(),
+            &frame.content,
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&text).unwrap(),
+            json!({"type": "cancel_turn", "channelId": "c-1", "requestId": request})
+        );
+        // Any other control, extra field or malformed target is refused.
+        assert!(payload(
+            json!({"type": "cancel_turn", "channelId": "c-1", "requestId": request, "model": "x"})
+        )
+        .is_err());
+        for (target, value) in [
+            (
+                agent.as_str(),
+                json!({"type": "switch_model", "channelId": "c-1", "requestId": request}),
+            ),
+            (
+                agent.as_str(),
+                json!({"type": "cancel_turn", "channelId": "c 1", "requestId": request}),
+            ),
+            (
+                agent.as_str(),
+                json!({"type": "cancel_thread_turn", "channelId": "c-1", "threadRootId": "root", "requestId": request}),
+            ),
+            // A thread only with the type older hosts ignore, and always with it.
+            (
+                agent.as_str(),
+                json!({"type": "cancel_turn", "channelId": "c-1", "threadRootId": root, "requestId": request}),
+            ),
+            (
+                agent.as_str(),
+                json!({"type": "cancel_thread_turn", "channelId": "c-1", "requestId": request}),
+            ),
+            (
+                agent.as_str(),
+                json!({"type": "cancel_turn", "channelId": "c-1", "requestId": "1"}),
+            ),
+            (
+                owner.as_str(),
+                json!({"type": "cancel_turn", "channelId": "c-1", "requestId": request}),
+            ),
+            (
+                "agent",
+                json!({"type": "cancel_turn", "channelId": "c-1", "requestId": request}),
+            ),
+        ] {
+            let stop = payload(value).unwrap();
+            assert!(control_template(&owner_secret, &owner, target, &stop, 1_700_000_000).is_err());
+        }
     }
 
     #[test]
@@ -1462,61 +1660,6 @@ mod tests {
         resign(&mut observer, &agent_secret);
         assert!(decode_observer_with_key(&viewer_secret, &viewer, &observer).is_err());
         assert!(decode_archive(&viewer_secret, &viewer, &observer, true).is_err());
-    }
-
-    #[test]
-    #[ignore = "local performance measurement; run with --ignored --nocapture"]
-    fn measure_memory_batch_decode() {
-        let (secret, viewer) = fixture();
-        let agent_secret = [2; 32];
-        let agent = signed_event(&agent_secret, 1, vec![], String::new()).pubkey;
-        let conversation = ConversationKey::derive(
-            &NostrSecretKey::from_slice(&agent_secret).unwrap(),
-            &NostrPublicKey::from_hex(&viewer).unwrap(),
-        )
-        .unwrap();
-        let events: Vec<_> = (0..256)
-            .map(|index| {
-                let name = format!("mem/note-{index}");
-                let mut mac = Hmac::<Sha256>::new_from_slice(conversation.as_bytes()).unwrap();
-                mac.update(b"agent-memory/v1/d-tag\0");
-                mac.update(name.as_bytes());
-                let content = json!({"slug": name, "value": "x".repeat(1024)}).to_string();
-                let encrypted = STANDARD.encode(
-                    nip44::v2::encrypt_to_bytes_with_nonce(
-                        &conversation,
-                        content.as_bytes(),
-                        [7; 32],
-                    )
-                    .unwrap(),
-                );
-                Some(json!(signed_event(
-                    &agent_secret,
-                    30174,
-                    vec![
-                        vec!["d".into(), hex_digest(&mac.finalize().into_bytes())],
-                        vec!["p".into(), viewer.clone()],
-                    ],
-                    encrypted
-                )))
-            })
-            .collect();
-        for _ in 0..2 {
-            decode_memories_with_key(&secret, &viewer, &viewer, &agent, &events, || false).unwrap();
-        }
-        let started = std::time::Instant::now();
-        for _ in 0..20 {
-            let result =
-                decode_memories_with_key(&secret, &viewer, &viewer, &agent, &events, || false)
-                    .unwrap();
-            assert_eq!(result["entries"].as_array().unwrap().len(), 256);
-            assert_eq!(result["partial"], false);
-            std::hint::black_box(result);
-        }
-        eprintln!(
-            "memory batch: 256 x 1 KiB, 20 iterations: {:?}",
-            started.elapsed()
-        );
     }
 
     /// Pages `events` the way the relay answers `until`, `before_id` and
@@ -2099,13 +2242,9 @@ mod tests {
         .unwrap();
         let digest = Sha256::digest(bytes);
         event.id = hex_digest(&digest);
-        let pair = Keypair::from_secret_key(
-            &Secp256k1::signing_only(),
-            &secp256k1::SecretKey::from_byte_array(*secret).unwrap(),
-        );
-        event.sig = Secp256k1::signing_only()
-            .sign_schnorr_no_aux_rand(&digest, &pair)
-            .to_string();
+        let pair =
+            Keypair::from_secret_key(&secp256k1::SecretKey::from_secret_bytes(*secret).unwrap());
+        event.sig = schnorr::sign_no_aux_rand(&digest, &pair).to_string();
     }
 
     #[test]

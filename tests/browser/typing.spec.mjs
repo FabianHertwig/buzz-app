@@ -79,7 +79,8 @@ test("Messages receives scoped typing through authenticated live traffic and exp
   ).toContainText("is typing");
   await expect(indicator).toHaveCount(1);
   await expect(
-    composer
+    page
+      .locator("[data-composer-dock]", { has: composer })
       .locator("..")
       .getByRole("status", { name: "Conversation activity" }),
   ).toBeEmpty();
@@ -139,12 +140,16 @@ for (const scope of ["channel", "thread"]) {
         .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
         .getByRole("button", { name: /^View thread:/ })
         .click();
-      // One nested descendant is collapsed; the root plus 32 direct replies mount.
+      // Every reply is unread: the thread has opened once the reader is
+      // placed at the oldest of them.
+      const thread = page.getByRole("region", {
+        name: "Thread messages",
+        exact: true,
+      });
       await expect(
-        page
-          .getByRole("region", { name: "Thread messages", exact: true })
-          .locator("[data-message-id]"),
-      ).toHaveCount(33);
+        thread.getByText("Unread reply 0", { exact: true }),
+      ).toBeInViewport();
+      await expect(thread).toHaveAttribute("aria-busy", "false");
     } else {
       await end(page);
     }
@@ -156,7 +161,9 @@ for (const scope of ["channel", "thread"]) {
       name: scope === "thread" ? "Reply to thread" : "Send a message to Alpha",
       exact: true,
     });
-    const indicator = composer
+    // Activity floats beside the composer's dock, not inside it.
+    const indicator = page
+      .locator("[data-composer-dock]", { has: composer })
       .locator("..")
       .locator('[aria-hidden="true"]')
       .filter({ hasText: /is typing$/ });
@@ -305,7 +312,10 @@ for (const scope of ["channel", "thread"]) {
         .locator(`[data-channel-timeline] [data-message-id="${root.id}"]`)
         .getByRole("button", { name: /^View thread:/ })
         .click();
-      await expect(history.locator("[data-message-id]")).toHaveCount(33);
+      await expect(
+        history.getByText("Unread reply 0", { exact: true }),
+      ).toBeInViewport();
+      await expect(history).toHaveAttribute("aria-busy", "false");
     }
     await edge(page, 1, history);
     // Created after the app's observers, so it reports each resize as painted.

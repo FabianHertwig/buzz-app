@@ -1,6 +1,7 @@
 // A stand-in for `goose-acp`'s ACP over stdio, for tests.
 import {
   answerMcp,
+  type HostMcpOptions,
   type HostMcpServer,
   type HostProcess,
   type HostProcessOptions,
@@ -13,7 +14,7 @@ type Message = {
   method?: string;
   params?: Record<string, unknown>;
   result?: unknown;
-  error?: { code: number; message: string };
+  error?: { code: number; message: string; data?: string };
 };
 
 export type FakeTurn = {
@@ -39,10 +40,31 @@ export type FakeGoose = {
   /** Turns, in the order they began. */
   turns: FakeTurn[];
   closed: string[];
+  /** Each extension removed, as `sessionId key`. */
+  removed: string[];
+  /** Each extension added via `_goose/unstable/session/extensions/add`. */
+  addedExtensions: { sessionId: string; extension: unknown }[];
+  /** Sessions `session/load` resumed. */
+  loaded: string[];
+  /** Every `session/load` is answered with this error. */
+  loadError?: string;
+  /** Kill asks it to stop, and it never exits on its own. */
+  holdExit: boolean;
   cancelled: string[];
   deleted: string[];
   /** Each `session/set_config_option`, as `sessionId configId=value`. */
   configured: string[];
+  /** When set, the next system prompt set fails with it; a list fails one
+   * set with each in turn. */
+  promptError?: string | string[];
+  /** Rejects the next native turn before it begins, with this error if one. */
+  rejectPrompt?: boolean | { code: number; message: string; data?: string };
+  /** When set, system prompt sets wait for it. */
+  promptGate?: Promise<void>;
+  /** When set, voice's instruction sets and clears wait for it. */
+  voiceGate?: Promise<void>;
+  /** When set, a voice start answers once it settles. */
+  startGate?: Promise<void>;
   /** When set, `session/set_config_option` fails with it. */
   configError?: string;
   /** The environment it started with. */
@@ -53,6 +75,9 @@ export type FakeGoose = {
   endOnSteer: boolean;
   /** Requests it never answers, as a goose that hangs. */
   silent: Set<string>;
+  /** When set, a stopped voice interaction answers at once but keeps the
+   * session busy until this settles, as goose does while it saves. */
+  liveRelease?: Promise<void>;
   killed: boolean;
   /** Asks the client a request and resolves with its response. */
   ask(method: string, params: Record<string, unknown>): Promise<Message>;
@@ -74,6 +99,11 @@ export type FakeSession = Readonly<{
   cwd: string;
   updatedAt: string;
   conversation: readonly Record<string, unknown>[];
+  /** When its last message was, by which `session/list` orders; its
+   * `updatedAt` when not given. */
+  lastMessageAt?: string;
+  /** The tags it was opened with, which `session/list` filters by. */
+  tags?: Readonly<Record<string, string>>;
 }>;
 
 /** A loopback MCP server `serve` started, as the app's host would. */
@@ -81,6 +111,7 @@ export type FakeMcpServer = {
   url: string;
   token: string;
   handler: McpHandler;
+  sharedSession: boolean;
   closed: boolean;
   /** Stops it from the host's side, as when a second client initializes. */
   stop(): void;
@@ -91,8 +122,22 @@ export type FakeMcpServer = {
  * in-memory MCP servers those processes reach. */
 export function fakeSpawn(
   options: Readonly<{
+    /** Shared device config, including secrets (masked by config/read). */
+    config?: Map<string, unknown>;
+    configWrite?: (
+      method: string,
+      params: Record<string, unknown>,
+    ) => Promise<void>;
     /** Whether goose says it can reach HTTP MCP servers. */
     http?: boolean;
+    /** Extension keys goose's own config lists. */
+    extensions?: readonly string[];
+    /** Plugin MCP servers goose loads that its config doesn't list. */
+    plugins?: readonly string[];
+    /** Why each extension of this name fails as a session opens. */
+    extensionErrors?: Readonly<Record<string, string>>;
+    /** Whether goose says it can resume a saved session. */
+    load?: boolean;
     home?: string;
     hold?: boolean;
     /** What a turn writes before it ends. */
@@ -132,7 +177,10 @@ export function fakeSpawn(
     providerModels.set(defaults.providerId, defaults.modelId);
   const processes: FakeGoose[] = [];
   const servers: FakeMcpServer[] = [];
-  const serve = async (handler: McpHandler): Promise<HostMcpServer> => {
+  const serve = async (
+    handler: McpHandler,
+    options?: HostMcpOptions,
+  ): Promise<HostMcpServer> => {
     const index = servers.length + 1;
     let stopped!: () => void;
     const closed = new Promise<void>((resolve) => {
@@ -142,6 +190,7 @@ export function fakeSpawn(
       url: `http://127.0.0.1:${40_000 + index}/mcp`,
       token: `token-${index}`,
       handler,
+      sharedSession: options?.sharedSession === true,
       closed: false,
       stop: () => {
         server.closed = true;
@@ -198,6 +247,7 @@ export function fakeSpawn(
     const reply = (id: number | string | undefined, result: unknown) =>
       send({ jsonrpc: "2.0", ...(id !== undefined && { id }), result });
     const running = new Map<string, FakeTurn>();
+    const liveInteractions = new Set<string>();
     const fake: FakeGoose = {
       id,
       options: process,
@@ -206,6 +256,10 @@ export function fakeSpawn(
       prompts: new Map(),
       turns: [],
       closed: [],
+      removed: [],
+      addedExtensions: [],
+      loaded: [],
+      holdExit: false,
       cancelled: [],
       deleted: [],
       configured: [],
@@ -269,24 +323,118 @@ export function fakeSpawn(
             protocolVersion: 1,
             agentCapabilities: {
               mcpCapabilities: { http: options.http ?? true, sse: false },
+              ...(options.load && { loadSession: true }),
             },
           });
         case "session/new": {
           fake.opened.push(params);
+          const meta = params._meta as Record<string, unknown> | undefined;
+          // As goose does, a session that names no provider opens on its
+          // config's default provider and model, and fails without them.
+          if (
+            defaults &&
+            !meta?.provider &&
+            !(defaults.providerId && defaults.modelId)
+          )
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error: {
+                code: -32603,
+                message: `Internal error: Failed to resolve provider and model: Configuration value not found: ${defaults.providerId ? "GOOSE_MODEL" : "GOOSE_PROVIDER"}`,
+              },
+            });
           const sessionId = `session-${++sessions}`;
-          const extensions = ((params._meta as Record<string, unknown>)
-            ?.enabledExtensions ?? []) as { server?: { url?: string } }[];
-          const url = extensions.find((item) => item.server?.url)?.server?.url;
+          const extensions = (meta?.enabledExtensions ?? []) as {
+            server?: { url?: string };
+          }[];
+          // Without the allowlist, goose takes client servers from mcpServers.
+          const url =
+            extensions.find((item) => item.server?.url)?.server?.url ??
+            (
+              (params.mcpServers ?? []) as { name?: string; url?: string }[]
+            ).find((item) => item.name === "buzz")?.url;
           if (url) declared.set(sessionId, url);
           return reply(id, {
             sessionId,
             configOptions: configOptions(sessionId),
+            ...(options.extensionErrors && {
+              _meta: {
+                extensionResults: Object.entries(options.extensionErrors).map(
+                  ([name, error]) => ({ name, success: false, error }),
+                ),
+              },
+            }),
           });
         }
-        case "_goose/unstable/session/system-prompt/set":
-          fake.prompts.set(sessionId, String(params.text));
+        case "_goose/unstable/session/system-prompt/set": {
+          const failure = Array.isArray(fake.promptError)
+            ? fake.promptError.shift()
+            : fake.promptError;
+          if (!Array.isArray(fake.promptError) || !fake.promptError.length)
+            delete fake.promptError;
+          if (failure)
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error: { code: -32603, message: failure },
+            });
+          const set = () => {
+            fake.prompts.set(sessionId, String(params.text));
+            reply(id, {});
+          };
+          const gate =
+            (params.key === "buzz-voice" && fake.voiceGate) || fake.promptGate;
+          if (gate) return void gate.then(set);
+          return set();
+        }
+        case "_goose/unstable/session/live-voice/start": {
+          if (running.has(sessionId) || liveInteractions.has(sessionId))
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error: { code: -32603, message: "Goose is already working" },
+            });
+          liveInteractions.add(sessionId);
+          const started = () =>
+            reply(id, {
+              interactionId: `voice-${sessionId}`,
+              answerSdp: "answer",
+            });
+          if (fake.startGate) return void fake.startGate.then(started);
+          return started();
+        }
+        case "_goose/unstable/session/live-voice/stop": {
+          const release = () => liveInteractions.delete(sessionId);
+          if (fake.liveRelease) void fake.liveRelease.then(release);
+          else release();
           return reply(id, {});
+        }
         case "session/prompt": {
+          if (fake.rejectPrompt) {
+            const rejected = fake.rejectPrompt;
+            fake.rejectPrompt = false;
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error:
+                rejected === true
+                  ? { code: -32603, message: "Native prompt rejected" }
+                  : rejected,
+            });
+          }
+          // Mirrors ActiveRunRegistry::start_prompt_run: the reservation
+          // spans the entire interaction, including quiet delegation gaps.
+          if (liveInteractions.has(sessionId))
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error: {
+                code: -32602,
+                message: "Invalid params",
+                data: "session already has an active Live run",
+              },
+            });
           const runId = `run-${fake.turns.length + 1}`;
           const text = (params.prompt as { text: string }[])
             .map((block) => block.text)
@@ -375,8 +523,30 @@ export function fakeSpawn(
                   ? (options.namingDisabled ?? null)
                   : params.key === "DATABRICKS_MODEL_FILTER"
                     ? (options.modelFilter ?? null)
-                    : null,
+                    : options.config?.has(String(params.key))
+                      ? params.isSecret
+                        ? "********"
+                        : options.config.get(String(params.key))
+                      : null,
           });
+        case "_goose/unstable/config/upsert":
+        case "_goose/unstable/config/remove":
+          void (async () => {
+            try {
+              await options.configWrite?.(method, params);
+              if (method.endsWith("/remove"))
+                options.config?.delete(String(params.key));
+              else options.config?.set(String(params.key), params.value);
+              reply(id, {});
+            } catch {
+              send({
+                jsonrpc: "2.0",
+                ...(id !== undefined && { id }),
+                error: { code: -32603, message: "Config write failed" },
+              });
+            }
+          })();
+          return;
         case "_goose/unstable/defaults/read":
           return reply(id, defaults ?? {});
         case "_goose/unstable/defaults/save": {
@@ -410,27 +580,34 @@ export function fakeSpawn(
             providerId: params.providerId,
             models: options.supported ?? [],
           });
+        case "_goose/unstable/providers/inventory/refresh":
+          return reply(id, { refreshed: params.providerIds, skipped: [] });
         case "session/list": {
-          const query = String(
-            (params._meta as { query?: string } | undefined)?.query ?? "",
-          );
-          const mentions = (session: FakeSession) =>
-            JSON.stringify(session.conversation).includes(query);
-          const listed = (options.history ?? []).filter(
-            (session) =>
-              session.cwd === params.cwd && (!query || mentions(session)),
-          );
+          const tags = (params._meta as { tags?: Record<string, string> })
+            ?.tags;
+          // A session carries every tag asked for, as goose's index filters.
+          // Newest last message first, as goose orders its listing.
+          const last = (session: FakeSession) =>
+            session.lastMessageAt ?? session.updatedAt;
+          const listed = (options.history ?? [])
+            .filter(
+              (session) =>
+                session.cwd === params.cwd &&
+                Object.entries(tags ?? {}).every(
+                  ([key, value]) => session.tags?.[key] === value,
+                ),
+            )
+            .sort((a, b) => last(b).localeCompare(last(a)));
           const from = Number(params.cursor ?? 0);
           const to = from + (options.page ?? listed.length);
           return reply(id, {
-            sessions: listed
-              .slice(from, to)
-              .map(({ sessionId, title, cwd, updatedAt }) => ({
-                sessionId,
-                title,
-                cwd,
-                updatedAt,
-              })),
+            sessions: listed.slice(from, to).map((session) => ({
+              sessionId: session.sessionId,
+              title: session.title,
+              cwd: session.cwd,
+              updatedAt: session.updatedAt,
+              _meta: { lastMessageAt: last(session) },
+            })),
             nextCursor: to < listed.length ? String(to) : null,
           });
         }
@@ -454,6 +631,44 @@ export function fakeSpawn(
         case "session/close":
           fake.closed.push(sessionId);
           return reply(id, {});
+        case "_goose/unstable/config/extensions/list":
+          return reply(id, {
+            extensions: (options.extensions ?? []).map((configKey) => ({
+              extension: { type: "stdio", name: configKey },
+              configKey,
+              enabled: true,
+            })),
+          });
+        case "_goose/unstable/session/extensions/list":
+          return reply(id, {
+            extensions: [
+              ...(options.extensions ?? []),
+              ...(options.plugins ?? []),
+            ]
+              .filter((key) => !fake.removed.includes(`${sessionId} ${key}`))
+              .map((extensionKey) => ({
+                extension: { type: "stdio", name: extensionKey },
+                extensionKey,
+              })),
+          });
+        case "_goose/unstable/session/extensions/remove":
+          fake.removed.push(`${sessionId} ${params.extensionKey}`);
+          return reply(id, {});
+        case "_goose/unstable/session/extensions/add":
+          fake.addedExtensions.push({
+            sessionId,
+            extension: params.extension,
+          });
+          return reply(id, {});
+        case "session/load":
+          if (fake.loadError)
+            return send({
+              jsonrpc: "2.0",
+              ...(id !== undefined && { id }),
+              error: { code: -32603, message: fake.loadError },
+            });
+          fake.loaded.push(sessionId);
+          return reply(id, { configOptions: configOptions(sessionId) });
         default:
           return send({
             jsonrpc: "2.0",
@@ -478,7 +693,7 @@ export function fakeSpawn(
       end: async () => undefined,
       kill: async () => {
         fake.killed = true;
-        fake.exit(null);
+        if (!fake.holdExit) fake.exit(null);
       },
       ...(process.agentCredential && {
         actAs: async (agent: Readonly<{ pubkey: string; relay: string }>) => {
@@ -544,6 +759,8 @@ export function gated(
       },
     /** The sessions whose request is held. */
     waiting: () => held.map((request) => request.sessionId),
+    /** Lets the newest held request go. */
+    releaseNewest: () => held.pop()?.resume(),
     /** Lets the request of `sessionId` go, or every held one. */
     release: (sessionId?: string) => {
       for (const request of held.splice(0))

@@ -132,6 +132,7 @@ function setup() {
     snapshot: () => ({ status: "ready", running }),
     subscribe: a.subscribe,
     types: () => types,
+    reserveVoice: vi.fn(() => () => {}),
   } as unknown as Agents;
   const report = vi.fn();
   const listening = vi.fn();
@@ -153,6 +154,7 @@ function setup() {
     return dispose;
   };
   return {
+    agents_: agents,
     bridge,
     voice,
     connections,
@@ -175,8 +177,8 @@ function setup() {
       running = next;
       a.notify();
     },
-    types: () => {
-      types = [];
+    types: (next: RegisteredAgentType[] = []) => {
+      types = next;
       a.notify();
     },
     relay: (patch: Partial<RelaySnapshot>) => {
@@ -229,6 +231,26 @@ it.each([
     expect(f.voice).not.toHaveBeenCalled();
   },
 );
+it("opens no seat for an agent whose voice is not ready, and closes one that stops being", async () => {
+  const f = setup();
+  let ready = false;
+  f.types([
+    { key: "test/voice", voice: f.voice, voiceReady: () => ready },
+  ] as unknown as RegisteredAgentType[]);
+  f.start();
+  await Promise.resolve();
+  f.room({ members: ["owner", "a", "b"] });
+  await Promise.resolve();
+  expect(f.bridge.open).not.toHaveBeenCalled();
+  ready = true;
+  f.room({ members: ["owner", "a", "b"] });
+  await vi.waitFor(() => expect(f.connections.size).toBe(2));
+  ready = false;
+  f.room({ members: ["owner", "a", "b"] });
+  await vi.waitFor(() =>
+    expect(required(f.connections.get("a")).close).toHaveBeenCalledOnce(),
+  );
+});
 it("keeps its opening config across snapshots but closes on protection revision", async () => {
   const f = setup();
   f.start();
@@ -576,4 +598,26 @@ it("publishes a seat's thinking state until the agent leaves the room", async ()
   f.thinking.mockClear();
   seat.thinking?.(true);
   expect(f.thinking).not.toHaveBeenCalled();
+});
+
+it("reserves each seat before its bridge opens, and opens none it can't reserve", async () => {
+  const f = setup();
+  const order: string[] = [];
+  const reserve = vi.mocked(f.agents_.reserveVoice);
+  reserve.mockImplementation((key) => {
+    order.push(`reserve ${key}`);
+    if (key === "b")
+      throw new Error("This agent is restarting or changing provider");
+    return () => order.push(`end ${key}`);
+  });
+  f.bridge.open.mockImplementation(async (_id, _d, _r, _receive, key) => {
+    order.push(`open ${key}`);
+  });
+  const dispose = f.start();
+  await vi.waitFor(() => expect(f.report).toHaveBeenCalled());
+  expect(order.indexOf("reserve a")).toBeLessThan(order.indexOf("open a"));
+  expect(order).not.toContain("open b");
+  expect(f.report.mock.calls.at(-1)?.[1]).toContain("restarting");
+  dispose();
+  await vi.waitFor(() => expect(order).toContain("end a"));
 });

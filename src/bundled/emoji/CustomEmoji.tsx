@@ -1,50 +1,57 @@
-import { useEffect, useState } from "react";
+import type { ReactNode } from "react";
+import { useReadyImage } from "../../shared/design-system/useReadyImage";
 import type { CustomEmoji as Emoji } from "../../features/relay/emoji";
 import styles from "./Emoji.module.css";
 
-const RETRY_DELAYS_MS = [2_000, 10_000, 30_000];
-
-/** Event URLs never bypass the captured community's media policy. */
+/** Event URLs never bypass the captured community's media policy. Without
+ * usable artwork it shows `fallback`, by default its `:shortcode:` text. */
 export function CustomEmoji({
   emoji,
   media,
+  fallback = `:${emoji.shortcode}:`,
 }: {
   emoji: Emoji;
   media(url: string): string | undefined;
+  fallback?: ReactNode;
 }) {
   const src = media(emoji.url);
   const literal = `:${emoji.shortcode}:`;
-  return src ? <EmojiImage key={src} src={src} literal={literal} /> : literal;
+  return src ? (
+    <EmojiImage key={src} src={src} literal={literal} fallback={fallback} />
+  ) : (
+    fallback
+  );
 }
 
-function EmojiImage({ src, literal }: { src: string; literal: string }) {
-  const [failed, setFailed] = useState(false);
-  const [attempt, setAttempt] = useState(0);
-  // Transient media failures must recover while the message stays mounted.
-  // Bound requests for missing images and cancel recovery when the source leaves.
-  useEffect(() => {
-    const delay = RETRY_DELAYS_MS[attempt];
-    if (!failed || delay === undefined) return;
-    const timer = window.setTimeout(() => {
-      setAttempt(attempt + 1);
-      setFailed(false);
-    }, delay);
-    return () => window.clearTimeout(timer);
-  }, [failed, attempt]);
-  return !failed ? (
-    <img
-      className={styles.customEmoji}
-      data-copy-emoji={literal}
-      draggable={false}
-      src={src}
-      alt={literal}
-      title={literal}
-      width={22}
-      height={22}
-      loading="lazy"
-      onError={() => setFailed(true)}
-    />
-  ) : (
-    literal
+function EmojiImage({
+  src,
+  literal,
+  fallback,
+}: {
+  src: string;
+  literal: string;
+  fallback: ReactNode;
+}) {
+  const { status, failing, image } = useReadyImage(src);
+  // A source that failed keeps its text until a retry loads; the hidden retry
+  // loads eagerly and copies nothing, so the text is copied once.
+  const placeholder = failing && status !== "loaded";
+  if (status === "failed") return fallback;
+  return (
+    <>
+      {placeholder && fallback}
+      <img
+        {...image}
+        className={styles.customEmoji}
+        data-copy-emoji={placeholder ? undefined : literal}
+        draggable={false}
+        alt={placeholder ? "" : literal}
+        title={placeholder ? undefined : literal}
+        width={22}
+        height={22}
+        loading={placeholder ? "eager" : image.loading}
+        hidden={placeholder}
+      />
+    </>
   );
 }

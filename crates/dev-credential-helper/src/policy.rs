@@ -4,7 +4,7 @@
 /// Bumped when the request format or the set of served items changes.
 /// `just desktop me` installs one helper per protocol, so checkouts on
 /// different protocols each keep a helper that understands them.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 5;
 
 /// Largest value read or written, in either direction.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -96,6 +96,14 @@ fn hex64(account: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// An MCP slot id: 16 upper-case hex digits.
+fn mcp_slot(slot: &str) -> bool {
+    slot.len() == 16
+        && slot
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'A'..=b'F').contains(&byte))
+}
+
 /// Accounts the app derives itself: ASCII letters, digits and `.-_:`, bounded.
 fn plain(account: &str, prefix: &str) -> bool {
     account.len() > prefix.len()
@@ -107,7 +115,7 @@ fn plain(account: &str, prefix: &str) -> bool {
 }
 
 /// The exact debug-build items `just desktop me` reads and writes, and the
-/// release human key, which it may only read.
+/// release human key and sign-ins, which it may only read.
 pub fn allowed(operation: Operation, service: &str, account: &str) -> bool {
     use Operation::*;
     match service {
@@ -126,11 +134,25 @@ pub fn allowed(operation: Operation, service: &str, account: &str) -> bool {
         "xyz.block.buzz.desktop.agents" | "dev.local.buzz.foundation.agents" => {
             account == "agent-bundle-v1" || plain(account, "agent:")
         }
+        // The release build's sign-ins, for `me`: read only, like its key.
+        "xyz.block.buzz.desktop.federated-session" => operation == Read && hex64(account),
         "xyz.block.buzz.desktop.federated-session.debug" => hex64(account),
+        // `me`'s own sign-ins, apart from plain debug builds'.
+        "xyz.block.buzz.desktop.federated-session.debug-me" => hex64(account),
         "xyz.block.buzz.desktop.jev-key.debug" | "dev.local.buzz.foundation.jev-key.debug" => {
             account == "typesafe"
         }
         "xyz.block.buzz.desktop.claude-api-key.debug" => account == "anthropic",
+        // The device-wide environment variables for every local agent.
+        "xyz.block.buzz.desktop.agent-env.debug" => account == "default",
+        // Each local agent's own environment variables, by its pubkey.
+        "xyz.block.buzz.desktop.agent-env.agent.debug" => hex64(account),
+        // Each local agent's MCP slot index, by its pubkey, and each slot's
+        // values, by `<pubkey>:<slot>`.
+        "xyz.block.buzz.desktop.agent-env.mcp.debug" => match account.split_once(':') {
+            None => hex64(account),
+            Some((pubkey, slot)) => hex64(pubkey) && mcp_slot(slot),
+        },
         "xyz.block.buzz.desktop.external-app-pairing.v1" => hex64(account),
         _ => false,
     }
@@ -191,6 +213,7 @@ mod tests {
     fn serves_only_the_listed_items() {
         use Operation::*;
         let hex = "0123456789abcdef".repeat(4);
+        let mcp_slot = format!("{hex}:0123456789ABCDEF");
         for (operation, service, account) in [
             (Read, "xyz.block.buzz.desktop.identity", "human"),
             (Read, "dev.local.buzz.foundation.identity", "human"),
@@ -215,12 +238,54 @@ mod tests {
                 "xyz.block.buzz.desktop.federated-session.debug",
                 hex.as_str(),
             ),
+            (
+                Replace,
+                "xyz.block.buzz.desktop.federated-session.debug-me",
+                hex.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.federated-session",
+                hex.as_str(),
+            ),
             (Replace, "xyz.block.buzz.desktop.jev-key.debug", "typesafe"),
             (Read, "dev.local.buzz.foundation.jev-key.debug", "typesafe"),
             (
                 Replace,
                 "xyz.block.buzz.desktop.claude-api-key.debug",
                 "anthropic",
+            ),
+            (Replace, "xyz.block.buzz.desktop.agent-env.debug", "default"),
+            (Read, "xyz.block.buzz.desktop.agent-env.debug", "default"),
+            (
+                Replace,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                hex.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                hex.as_str(),
+            ),
+            (
+                Delete,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                hex.as_str(),
+            ),
+            (
+                Replace,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                hex.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &mcp_slot,
+            ),
+            (
+                Delete,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &mcp_slot,
             ),
             (
                 Replace,
@@ -262,9 +327,19 @@ mod tests {
             (Read, "xyz.block.buzz.desktop.agents", "agent:"),
             // Release-build sessions and keys belong to the release app.
             (
-                Read,
+                Replace,
                 "xyz.block.buzz.desktop.federated-session",
                 hex.as_str(),
+            ),
+            (
+                Delete,
+                "xyz.block.buzz.desktop.federated-session",
+                hex.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.federated-session",
+                upper.as_str(),
             ),
             (
                 Read,
@@ -276,13 +351,55 @@ mod tests {
                 "xyz.block.buzz.desktop.federated-session.debug",
                 "human",
             ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.federated-session.debug-me",
+                "human",
+            ),
             (Read, "xyz.block.buzz.desktop.jev-key", "typesafe"),
             (Read, "xyz.block.buzz.desktop.claude-api-key", "anthropic"),
+            (Read, "xyz.block.buzz.desktop.agent-env.agent", hex.as_str()),
+            (Read, "xyz.block.buzz.desktop.agent-env", "default"),
+            (Read, "xyz.block.buzz.desktop.agent-env.debug", "other"),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.agent.debug",
+                upper.as_str(),
+            ),
             (
                 Read,
                 "xyz.block.buzz.desktop.claude-api-key.debug",
                 "openai",
             ),
+            // MCP values: the release list, or accounts that are not an
+            // agent's index or one of its slots.
+            (Read, "xyz.block.buzz.desktop.agent-env.mcp", hex.as_str()),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                upper.as_str(),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &format!("{hex}:0123456789abcdef"),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &format!("{hex}:0123"),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &format!("{hex}:0123456789ABCDEF:x"),
+            ),
+            (
+                Read,
+                "xyz.block.buzz.desktop.agent-env.mcp.debug",
+                &format!("mcp:{hex}"),
+            ),
+            (Read, "xyz.block.buzz.desktop.agent-env.mcp.debug", ""),
             // Old Buzz and anything else.
             (Read, "buzz-desktop", "secrets"),
             (Read, "app.buzz.onedotzero", "identity"),

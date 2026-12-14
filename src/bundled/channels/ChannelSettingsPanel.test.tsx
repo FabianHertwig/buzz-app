@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createPortal } from "react-dom";
-import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ChannelSettingsPanel } from "./ChannelSettingsPanel";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import {
@@ -20,6 +20,7 @@ import {
 import { PublishNotSent, PublishRejected } from "../../features/relay/outbox";
 import type { Role } from "../../features/communities/roster";
 import type { CommunityMembership } from "../moderation/membership";
+import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
 
 afterEach(() => {
   cleanup();
@@ -150,6 +151,104 @@ it("does not invent unknown metadata and still exposes diagnostics without a cha
   expect(screen.getByText("Diagnostics content")).toBeVisible();
 });
 
+function detailsCapability(): ChannelDetailsCapability {
+  return {
+    available: true,
+    load: vi.fn(() => new Promise<never>(() => {})),
+    save: vi.fn(async () => {}),
+    check: vi.fn(async () => undefined),
+    snapshot: () => undefined,
+    subscribe: () => () => {},
+  };
+}
+
+it.each([
+  ["public", "member", "Public"],
+  ["public", "guest", "View only"],
+  ["private", "member", "Private"],
+] as const)(
+  "shows %s/%s access under Description without a way to change it",
+  (visibility, joinRole, label) => {
+    render(
+      <ChannelSettingsPanel
+        scope="community:viewer"
+        channel={{
+          id: "alpha",
+          name: "Alpha",
+          channelType: "stream",
+          visibility,
+          joinRole,
+        }}
+        details={detailsCapability()}
+        openMembers={() => {}}
+        close={() => {}}
+      >
+        Diagnostics
+      </ChannelSettingsPanel>,
+    );
+    expect(screen.getByText("Access", { exact: true })).toBeVisible();
+    expect(screen.getAllByText(label, { exact: true })).toHaveLength(2);
+    expect(
+      screen.queryByRole("button", { name: "Change access" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("opens Members to change access for someone who can edit the channel", async () => {
+  const openMembers = vi.fn();
+  const user = userEvent.setup();
+  const details = detailsCapability();
+  details.load = vi.fn(async () => ({
+    channelId: "alpha",
+    version: "v1",
+    name: "Alpha",
+    description: "",
+    visibility: "public" as const,
+    canEdit: true,
+  }));
+  render(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "public",
+      }}
+      details={details}
+      openMembers={openMembers}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  const access = await screen.findByRole("button", { name: "Change access" });
+  expect(access).toHaveAccessibleDescription("Public");
+  await user.click(access);
+  expect(openMembers).toHaveBeenCalledWith(access);
+});
+
+it("leaves access out of an archived channel", () => {
+  render(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "public",
+        archived: true,
+      }}
+      details={detailsCapability()}
+      openMembers={() => {}}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  expect(screen.queryByText("Access", { exact: true })).not.toBeInTheDocument();
+});
+
 it("opens even an empty members list without an Edit ingress", async () => {
   const openMembers = vi.fn();
   const user = userEvent.setup();
@@ -189,8 +288,13 @@ it("copies the exact channel ID with keyboard access and reports success", async
   const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
   render(idPanel());
   const copy = screen.getByRole("button", { name: "Copy channel id" });
+  const status = screen.getByRole("status");
+  expect(status).toBeEmptyDOMElement();
   expect(copy).toHaveAttribute("aria-haspopup", "false");
-  expect(copy).toHaveTextContent(/^Channel ID$/);
+  expect(copy).toHaveTextContent(
+    "Channel ID11111111-1111-4111-8111-111111111111",
+  );
+  const idleIcon = copy.querySelector("svg")?.innerHTML;
   expect(copy.querySelector("svg")?.parentElement).toHaveAttribute(
     "aria-hidden",
     "true",
@@ -204,42 +308,42 @@ it("copies the exact channel ID with keyboard access and reports success", async
   expect(write).toHaveBeenCalledExactlyOnceWith(
     "11111111-1111-4111-8111-111111111111",
   );
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(
-    "Channel ID copied",
-  );
-  expect(copy).toHaveFocus();
-  await user.keyboard("{Escape}");
-  await waitFor(() =>
-    expect(screen.queryByRole("tooltip")).not.toBeInTheDocument(),
-  );
-  await user.unhover(copy);
-  await user.hover(copy);
+  await waitFor(() => expect(status).toHaveTextContent("Copied"));
+  expect(screen.getByRole("status")).toBe(status);
+  expect(copy.querySelector("svg")?.innerHTML).not.toBe(idleIcon);
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
+  expect(copy).toHaveFocus();
 });
 
-it("keeps the ID visible after clipboard denial and supports retry", async () => {
+it("reveals the full selectable ID after clipboard denial and supports retry", async () => {
   const user = userEvent.setup();
   const write = vi
     .spyOn(navigator.clipboard, "writeText")
     .mockRejectedValueOnce(new Error("denied"))
     .mockResolvedValue();
-  render(idPanel("alpha"));
+  const id = "11111111-1111-4111-8111-111111111111";
+  render(idPanel(id));
   const copy = screen.getByRole("button", { name: "Copy channel id" });
+  const status = screen.getByRole("status");
+  expect(document.querySelector("code")).toBeNull();
   await user.click(copy);
   expect(await screen.findByRole("alert")).toHaveTextContent(
-    "Couldn’t copy channel ID. Try again.",
+    "Couldn’t copy channel ID. Copy it below or try again.",
   );
-  expect(screen.getByText("alpha")).toBeVisible();
+  const fallback = document.querySelector("code");
+  expect(fallback).toBeVisible();
+  expect(fallback).toHaveTextContent(id);
+  expect(copy.contains(fallback)).toBe(false);
+  expect(status).toBeEmptyDOMElement();
   expect(
     screen.queryByRole("button", { name: "Canvas" }),
   ).not.toBeInTheDocument();
   expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
   expect(copy).toBeEnabled();
   await user.click(copy);
-  expect(await screen.findByRole("tooltip")).toHaveTextContent(
-    "Channel ID copied",
-  );
+  await waitFor(() => expect(status).toHaveTextContent("Copied"));
   expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(document.querySelector("code")).toBeNull();
   expect(write).toHaveBeenCalledTimes(2);
 });
 
@@ -256,6 +360,9 @@ it("reports an unavailable clipboard without throwing", async () => {
     await user.click(screen.getByRole("button", { name: "Copy channel id" }));
     expect(await screen.findByRole("alert")).toHaveTextContent(
       "Couldn’t copy channel ID.",
+    );
+    expect(document.querySelector("code")).toHaveTextContent(
+      "11111111-1111-4111-8111-111111111111",
     );
   } finally {
     Object.defineProperty(navigator, "clipboard", descriptor);
@@ -279,9 +386,11 @@ it.each(["resolve", "reject"])(
     const { rerender } = render(idPanel("alpha"));
     await user.click(screen.getByRole("button", { name: "Copy channel id" }));
     try {
-      expect(
-        screen.getByRole("button", { name: "Copy channel id" }),
-      ).toHaveAttribute("aria-disabled", "true");
+      const pendingButton = screen.getByRole("button", {
+        name: "Copy channel id",
+      });
+      expect(pendingButton).toHaveAttribute("aria-disabled", "true");
+      expect(pendingButton).toHaveFocus();
       rerender(idPanel("beta"));
       expect(
         screen.getByRole("button", { name: "Copy channel id" }),
@@ -291,13 +400,14 @@ it.each(["resolve", "reject"])(
         outcome === "resolve" ? resolve() : reject(new Error("denied")),
       );
     }
-    expect(screen.queryByRole("status")).not.toBeInTheDocument();
+    const status = screen.getByRole("status");
+    expect(status).toBeEmptyDOMElement();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    expect(document.querySelector("code")).toBeNull();
     expect(screen.queryByRole("tooltip")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Copy channel id" }));
     expect(write).toHaveBeenLastCalledWith("beta");
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(
-      "Channel ID copied",
-    );
+    await waitFor(() => expect(status).toHaveTextContent("Copied"));
   },
 );
 
@@ -359,15 +469,6 @@ const noAutoJoinSwitch = () =>
   expect(
     screen.queryByRole("switch", { name: "Starter channel for new members" }),
   ).not.toBeInTheDocument();
-/** Every child of the details list is a `div` of terms then definitions. */
-const expectDefinitionRows = (node: Element) => {
-  const list = node.closest("dl");
-  assert(list);
-  for (const row of list.children)
-    expect(
-      `${row.tagName}:${[...row.children].map((child) => child.tagName).join(",")}`,
-    ).toMatch(/^DIV:DT(,DT)*(,DD)+$/);
-};
 
 // [case, channel, community role, switch shown, roster read held]
 it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
@@ -444,17 +545,13 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
         "New community members are added to this channel automatically.",
       );
       expect(control).not.toBeChecked();
-      // The label is the row's term; the switch belongs to its definition.
-      expect(control.closest("dd")?.previousElementSibling).toHaveTextContent(
-        "Starter channel for new members",
-      );
-      expectDefinitionRows(control);
-      expect(
-        screen.getByText("Description").compareDocumentPosition(control),
-      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
-      expect(control.compareDocumentPosition(screen.getByText("Members"))).toBe(
+      expect(screen.getByText("Starter channel")).toBeVisible();
+      expect(screen.getByText("Members").compareDocumentPosition(control)).toBe(
         Node.DOCUMENT_POSITION_FOLLOWING,
       );
+      expect(
+        screen.getByText("Duration").compareDocumentPosition(control),
+      ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     } else noAutoJoinSwitch();
     // The row and the channel ID detail are siblings; their keys must differ.
     expect(error).not.toHaveBeenCalledWith(
@@ -488,7 +585,7 @@ it("runs the matching command, stays pending until it settles, then follows the 
   );
   const { rerender } = render(autoJoinPanel(publicStream, "owner", capability));
   // The visible term labels the switch.
-  await user.click(screen.getByText("Starter channel for new members"));
+  await user.click(screen.getByText("Starter channel"));
   try {
     expect(capability.run).toHaveBeenCalledExactlyOnceWith(
       "auto-join-on",
@@ -553,7 +650,6 @@ it.each([
     await user.click(autoJoinSwitch());
     const alert = await screen.findByRole("alert");
     expect(alert.textContent).toBe(copy);
-    expectDefinitionRows(alert);
     expect(autoJoinSwitch()).toHaveAccessibleDescription(
       `New community members are added to this channel automatically. ${copy}`,
     );
@@ -607,4 +703,123 @@ it("drops an unconfirmed prompt once the signed flag shows the change landed", a
 it("disables the switch when channel actions are unavailable on this connection", () => {
   render(autoJoinPanel(publicStream, "owner", lifecycle(false)));
   expect(autoJoinSwitch()).toHaveAttribute("aria-disabled", "true");
+});
+
+it("shows duration for active group channels and omits it when archived, cached, or non-group", () => {
+  const { rerender } = render(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "public",
+        ttlSeconds: 604800,
+      }}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  expect(screen.getByText("Duration", { exact: true })).toBeVisible();
+  expect(screen.getByText("7 days", { exact: true })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Edit duration" }),
+  ).not.toBeInTheDocument();
+
+  rerender(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "public",
+      }}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  expect(screen.getByText("Duration", { exact: true })).toBeVisible();
+  expect(screen.getByText("Ongoing", { exact: true })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: "Edit duration" }),
+  ).not.toBeInTheDocument();
+
+  for (const hidden of [
+    { ...publicStream, archived: true as const },
+    { ...publicStream, cached: true as const },
+    { ...publicStream, metadataPending: true as const },
+    { id: "dm", name: "Someone", channelType: "dm" as const },
+    { id: "solo", name: "Solo", channelType: "solo" as const },
+  ]) {
+    rerender(
+      <ChannelSettingsPanel
+        scope="community:viewer"
+        channel={hidden}
+        close={() => {}}
+      >
+        Diagnostics
+      </ChannelSettingsPanel>,
+    );
+    expect(screen.queryByText("Duration", { exact: true })).toBeNull();
+  }
+});
+
+it("shows known access and creation date in the header subtitle without inventing missing metadata", () => {
+  const createdAt = Math.floor(Date.UTC(2025, 9, 12, 12, 0, 0) / 1000);
+  const { rerender } = render(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "public",
+        createdAt,
+      }}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  expect(screen.getByText(/^Public · Created /)).toBeVisible();
+
+  rerender(
+    <ChannelSettingsPanel
+      scope="community:viewer"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        channelType: "stream",
+        visibility: "private",
+        archived: true,
+      }}
+      close={() => {}}
+    >
+      Diagnostics
+    </ChannelSettingsPanel>,
+  );
+  expect(screen.getByText("Private · Archived")).toBeVisible();
+
+  for (const outOfRange of [8_640_000_000_001, 1_796_058_105_000_000, -1, 0]) {
+    rerender(
+      <ChannelSettingsPanel
+        scope="community:viewer"
+        channel={{
+          id: "alpha",
+          name: "Alpha",
+          channelType: "stream",
+          visibility: "public",
+          createdAt: outOfRange,
+        }}
+        close={() => {}}
+      >
+        Diagnostics
+      </ChannelSettingsPanel>,
+    );
+    expect(screen.getByRole("heading", { name: "Alpha" })).toBeVisible();
+    expect(screen.queryByText(/Created /)).not.toBeInTheDocument();
+  }
 });

@@ -1,7 +1,28 @@
-import { expect, it } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
+import { expect, it, vi } from "vitest";
+import { apply as applyChannels } from "../../bundled/channels";
+import { apply as applyEmoji } from "../../bundled/emoji";
+import { apply as applyMentions } from "../../bundled/mentions";
 import { completionResult, matchCompletion } from "./completion";
-import type { CompletionContext, ComposerCompletion } from "./contracts";
+import type {
+  CompletionContext,
+  CompletionEdit,
+  ComposerCompletion,
+} from "./contracts";
+import { chosenWorkspace, workspaceEdit } from "./workspace-completion";
 import type { Contribution } from "../../plugins/contributions";
+import type { PluginModule } from "../../plugins/api";
+import type { PluginInfo } from "../../plugins/types";
+import { bundledContribution } from "../../plugins/provenance";
+import { PluginRuntime } from "../../plugins/runtime";
+import { ConversationService } from "./service";
+// The channels plugin's panels are not part of what this file checks.
+vi.mock("../../bundled/channels/canvas-panel", () => ({
+  registerCanvas: () => {},
+}));
+vi.mock("../../bundled/channels/pins-panel", () => ({
+  registerPins: () => {},
+}));
 const observation = { revision: 1, text: "@hi", start: 3, end: 3 };
 const context = {} as CompletionContext;
 const provider = (
@@ -40,6 +61,22 @@ it("validates and deterministically arbitrates optional provider ranges", () => 
   expect(
     matchCompletion([provider("a", 0, 3)], { ...observation, end: 4 }, context),
   ).toBeUndefined();
+});
+it("keeps a supplement beside the winner only at the winner's start", () => {
+  const beside = (start: number, order = -20) => ({
+    ...provider(`beside-${start}`, start, 3, order),
+    supplement: true as const,
+  });
+  const match = matchCompletion(
+    [provider("people", 1, 3), beside(1), beside(0)],
+    observation,
+    context,
+  );
+  expect(match?.provider.id).toBe("people");
+  expect(match?.supplements.map(({ provider }) => provider.id)).toEqual([
+    "beside-1",
+  ]);
+  expect(matchCompletion([beside(1)], observation, context)).toBeUndefined();
 });
 it("snapshots valid edit primitives, rejects malformed/duplicate candidates and bounds output", () => {
   const recipient = { pubkey: "a".repeat(64), name: "Honey" };
@@ -113,9 +150,11 @@ it("a trigger that starts inside a resolved chip is not an open query; later tri
   ).toBe("mentions");
 });
 
-it("keeps the agent mark only when a provider sets it to true", () => {
+it("keeps the agent mark only when a bundled provider sets it to true", () => {
   const mention = { pubkey: "a".repeat(64), name: "Fizz" };
-  const result = completionResult({
+  const people = provider("people", 0, 3);
+  bundledContribution(people);
+  const published = {
     items: [
       { id: "agent", label: "Fizz", agent: true, edit: { mention } },
       { id: "person", label: "Fizz", edit: { mention } },
@@ -126,12 +165,16 @@ it("keeps the agent mark only when a provider sets it to true", () => {
         edit: { mention },
       },
     ],
-  });
-  expect(result.items.map((item) => item.agent)).toEqual([
-    true,
-    undefined,
-    undefined,
-  ]);
+  };
+  expect(
+    completionResult(published, people).items.map((item) => item.agent),
+  ).toEqual([true, undefined, undefined]);
+  // A plugin could otherwise badge anyone as an agent.
+  expect(
+    completionResult(published, provider("plugin", 0, 3)).items.map(
+      (item) => item.agent,
+    ),
+  ).toEqual([undefined, undefined, undefined]);
 });
 
 it("copies and freezes batch recipients without allowing malformed or oversized edits", () => {
@@ -161,4 +204,184 @@ it("copies and freezes batch recipients without allowing malformed or oversized 
       }).items,
     ).toEqual([]);
   }
+});
+it("keeps a host workspace edit and drops a provider's look-alike", () => {
+  const host = workspaceEdit("design");
+  const result = completionResult({
+    items: [
+      { id: "host", label: "Design", edit: host },
+      {
+        id: "plugin",
+        label: "Design",
+        edit: { workspace: "design" } as unknown as CompletionEdit,
+      },
+    ],
+  });
+  expect(result.items.map((item) => item.id)).toEqual(["host"]);
+  expect(result.items[0]?.edit).toBe(host);
+  expect(chosenWorkspace(host)).toBe("design");
+  expect(chosenWorkspace({ text: "#design" })).toBeUndefined();
+});
+
+it("keeps chip edits only from a provider a bundled plugin registered, for that registration's lifetime", async () => {
+  const folder = {
+    kind: "folder" as const,
+    id: "/notes",
+    label: "@notes",
+  };
+  const offered = {
+    items: [
+      { id: "notes", label: "notes", edit: { token: folder } },
+      { id: "text", label: "Text", edit: { text: "notes" } },
+    ],
+  };
+  // Everything a provider can say about itself looks like the bundled one.
+  const lookalike = (id: string) =>
+    ({
+      id,
+      title: "Mention",
+      order: -10,
+      pluginId: "buzz.mentions",
+      revision: "bundled",
+      bundled: true,
+      match: () => null,
+      component: () => null,
+    }) as ComposerCompletion;
+  const modules: Record<string, PluginModule> = {
+    "buzz.mentions": {
+      inject: ["conversation"],
+      apply(ctx) {
+        ctx.conversation.registerCompletion(lookalike("typeahead"));
+      },
+    },
+    "example.forger": {
+      inject: ["conversation"],
+      apply(ctx) {
+        ctx.conversation.registerCompletion(lookalike("typeahead"));
+        // A child scope can claim the bundled id and revision, not its owner.
+        const forged = ctx.extend({
+          pluginOwner: Object.freeze({
+            id: "buzz.mentions",
+            revision: "bundled",
+            agentHooks: Object.freeze([]),
+          }),
+        });
+        forged.conversation.registerCompletion(lookalike("forged"));
+      },
+    },
+  };
+  const info = (id: string, source: PluginInfo["source"]): PluginInfo => ({
+    manifest: { id, name: id, apiVersion: 1 },
+    enabled: true,
+    source,
+    revision: source === "bundled" ? "bundled" : "one",
+    previous: null,
+    reloadable: source !== "bundled",
+    error: null,
+  });
+  const bundled = info("buzz.mentions", "bundled");
+  const external = info("example.forger", "external");
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async (plugin) => {
+    const module = modules[plugin.manifest.id];
+    if (!module) throw new Error("missing module");
+    return module;
+  });
+  const service = new ConversationService(root);
+  const kept = () =>
+    Object.fromEntries(
+      service.completions
+        .snapshot()
+        .map((entry) => [
+          entry.key,
+          completionResult(offered, entry).items.map((item) => item.id),
+        ]),
+    );
+  try {
+    runtime.reconcile([bundled, external]);
+    await vi.waitFor(() =>
+      expect(service.completions.snapshot()).toHaveLength(3),
+    );
+    const first = service.completions
+      .snapshot()
+      .find((entry) => entry.key === "buzz.mentions/typeahead");
+    expect(kept()).toEqual({
+      "buzz.mentions/typeahead": ["notes", "text"],
+      "example.forger/typeahead": ["text"],
+      "buzz.mentions/forged": ["text"],
+    });
+    const token = first && completionResult(offered, first).items[0]?.edit;
+    expect(token && "token" in token && token.token).toEqual(folder);
+    expect(Object.isFrozen(token && "token" in token && token.token)).toBe(
+      true,
+    );
+    // Without a registered entry, a result never carries a chip.
+    expect(completionResult(offered).items.map((item) => item.id)).toEqual([
+      "text",
+    ]);
+
+    runtime.reconcile([external]);
+    await vi.waitFor(() =>
+      expect(service.completions.snapshot()).toHaveLength(1),
+    );
+    expect(kept()).toEqual({ "example.forger/typeahead": ["text"] });
+
+    runtime.reconcile([bundled, external]);
+    await vi.waitFor(() =>
+      expect(service.completions.snapshot()).toHaveLength(3),
+    );
+    const second = service.completions
+      .snapshot()
+      .find((entry) => entry.key === "buzz.mentions/typeahead");
+    expect(second).not.toBe(first);
+    expect(kept()).toEqual({
+      "buzz.mentions/typeahead": ["notes", "text"],
+      "example.forger/typeahead": ["text"],
+      "buzz.mentions/forged": ["text"],
+    });
+  } finally {
+    await runtime.dispose();
+    await root.fiber.dispose();
+  }
+});
+
+it("every bundled completion provider declares the style it is drawn in", () => {
+  // Any host call besides registerCompletion is accepted and ignored.
+  const inert = (): unknown =>
+    new Proxy(() => {}, { get: inert, apply: inert });
+  const styles: Record<string, ComposerCompletion["style"]> = {};
+  const registerCompletion = (
+    id: string,
+    completion: Pick<ComposerCompletion, "id" | "style">,
+  ) => {
+    styles[`${id}/${completion.id}`] = completion.style;
+  };
+  for (const [id, apply] of [
+    ["buzz.emoji", applyEmoji],
+    ["buzz.mentions", applyMentions],
+    ["buzz.channels", applyChannels],
+  ] as const) {
+    const conversation = new Proxy(
+      { registerCompletion: registerCompletion.bind(null, id) },
+      {
+        get: (target, name) =>
+          name in target ? target[name as keyof typeof target] : inert(),
+      },
+    );
+    const ctx = new Proxy(
+      { conversation },
+      {
+        get: (target, name) =>
+          name in target ? target[name as "conversation"] : inert(),
+      },
+    );
+    apply(ctx as unknown as Parameters<typeof apply>[0]);
+  }
+  expect(styles).toEqual({
+    "buzz.emoji/typeahead": "emoji",
+    "buzz.mentions/typeahead": "mention",
+    "buzz.mentions/folders": "mention",
+    "buzz.mentions/skills": "mention",
+    "buzz.channels/channel-typeahead": "channel",
+  });
 });

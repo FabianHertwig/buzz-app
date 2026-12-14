@@ -13,6 +13,8 @@
 @import "../design-system/styles/settings-controls.css";
 @import "../design-system/styles/overlays.css";
 @import "../design-system/styles/chips.css";
+@import "../design-system/styles/tour.css";
+@import "../design-system/styles/schematic.css";
 @import "./tokens.css";
 
 @source "../design-system/ui";
@@ -106,7 +108,11 @@
   * {
     box-sizing: border-box;
   }
-  html[data-sidebar-resizing] * {
+  html[data-sidebar-resizing="dragging"]::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
     cursor: ew-resize;
   }
   :where(strong, b) {
@@ -211,20 +217,6 @@
   .shell-backdrop {
     z-index: -1;
   }
-  .shell-side-dock {
-    display: flex;
-    flex: none;
-    flex-direction: column;
-    align-items: center;
-    padding: var(--space-2) var(--space-2) var(--space-panel-gap);
-    min-height: 0;
-  }
-  .shell-dock-pages {
-    min-height: 0;
-    flex: 1;
-    overflow-y: auto;
-    scrollbar-width: none;
-  }
   .shell-menu-search {
     width: 100%;
     max-width: 32rem;
@@ -268,18 +260,18 @@
   .shell-history > .navigation-item {
     flex-shrink: 1;
   }
+  /* Smaller text keeps the bar 44px tall so its controls stay centered on the
+     traffic lights; larger text still grows it. */
+  .shell-header.shell-header-mac {
+    min-height: max(44px, calc(var(--size-control-sm) + var(--space-3)));
+  }
+  /* The native traffic lights keep their size at every text scale, so the
+     history starts a fixed 88px from the window edge (80px past the header's
+     inline padding at 100%) instead of a rem width that shrinks under them. */
   .shell-header-mac .shell-history::before {
     content: "";
     flex: none;
-    width: calc(var(--space-16) + var(--space-4));
-  }
-  .shell-community-switcher {
-    display: flex;
-    flex: none;
-    flex-direction: column;
-    align-items: center;
-    gap: var(--space-2);
-    padding-top: var(--space-2);
+    width: calc(88px - var(--space-2));
   }
   .shell-actions-fixed {
     display: flex;
@@ -289,14 +281,28 @@
   }
   .shell-pages {
     @apply flex min-w-0 flex-col gap-1;
+    /* Match the sidebar frame's true Semibold unread weight even in plugin-owned sidebars. */
+    --type-weight-semibold: 600;
   }
-  /* Matches ChannelSidebarRow's icon box so page rows share its icon and label
-     columns. */
+  .shell-pages
+    .navigation-item[data-variant="row"]:has(
+      > .navigation-item-trailing [data-navigation-unread="true"]
+    )
+    > .navigation-item-label {
+    font-weight: var(--type-weight-semibold);
+  }
+  /* Page navigation can sit in a clipping sidebar. Keep its focus ring inside each row. */
+  html[data-keyboard-navigation] .shell-pages .navigation-item:focus-visible {
+    outline-offset: -2px;
+  }
+  /* Matches ChannelSidebarRow's icon box and centers larger avatars around the
+     same icon slot without moving the label column. */
   .shell-page-icon {
     display: inline-grid;
     width: 1.25rem;
     height: 1.25rem;
     flex: 0 0 1.25rem;
+    place-content: center;
     place-items: center;
   }
   .shell-navigation,
@@ -343,13 +349,57 @@
     padding-inline: var(--space-panel-gap);
     padding-bottom: var(--space-panel-gap);
   }
-  .shell-side-dock ~ .shell-body {
-    padding-inline-start: 0;
-  }
   /* Keep the modal portal outside the query container so its fixed backdrop
      still blocks the whole window, including the header. */
+  /* Beneath the titlebar, the workspace is one continuous sheet, edge to edge
+     and behind the sidebar. The conversation reads straight on it, and the
+     sidebar's cards sit on it in a quieter fill. */
   .shell-workspace {
     @apply relative flex min-h-0 min-w-0 flex-1;
+    --shell-sheet-radius: calc(var(--radius-container) + var(--space-1));
+    background: var(--surface-panel);
+    border-radius: var(--shell-sheet-radius) var(--shell-sheet-radius) 0 0;
+    padding-block-start: var(--space-panel-gap);
+  }
+  /* Under a plugin's backdrop the sheet turns to glass, so the backdrop
+     shows through it, softened, around the opaque cards and conversation. */
+  .shell-background:has(> .shell-backdrop) .shell-workspace {
+    @apply glass-primary;
+  }
+  /* Give the sidebar its own scroll area from edge to edge of the sheet.
+     The workspace's bottom padding still lifts the conversation and composer. */
+  .shell-workspace [data-sidebar-cards] {
+    --sidebar-scroll-overhang: var(--space-panel-gap);
+    --sidebar-bottom-overhang: var(--space-panel-gap);
+    margin-block-start: calc(-1 * var(--sidebar-scroll-overhang));
+  }
+  /* Sidebar cards on the sheet repaint `--surface-panel`, so their own fills,
+     title actions and nested controls take the card's fill too. */
+  .shell-workspace :where([data-sidebar-cards] [data-sidebar-card]) {
+    --surface-panel: var(--surface-sheet-card);
+  }
+  /* A docked side panel is a second pane on the same sheet, not a card: no gap,
+     corners or contour, just a hairline between it and the conversation.
+     Narrow windows keep the dock's floating overlay (Panels.module.css). */
+  @media (min-width: 62.5625rem) {
+    .shell-workspace
+      [data-panel-cards]:has(
+        > [data-panel-dock]:not([hidden], [data-closing])
+      ) {
+      column-gap: 0;
+    }
+    .shell-workspace [data-panel-cards] > [data-panel-dock] {
+      border-inline-start: 1px solid var(--border-standard);
+    }
+    .shell-workspace [data-panel-cards] > [data-panel-dock] .panel {
+      border-color: transparent;
+      border-radius: 0;
+      box-shadow: none;
+    }
+  }
+  /* The conversation sits on the sheet with no line beneath its header. */
+  .shell-workspace .panel-header {
+    border-block-end-color: transparent;
   }
   .shell-dialog-frame {
     position: absolute;
@@ -376,8 +426,9 @@
   .shell-sidebar,
   .shell-sidebar-default {
     @apply flex min-h-0 shrink-0;
-    /* Sidebar and conversation are regions of the same joined surface. */
-    margin-inline-end: 0;
+    /* The sidebar sits on the window's tint, a small gap from the
+       conversation's card, tighter than the panel gap at the app's edge. */
+    margin-inline-end: var(--space-1);
     /* Coupled to the sidebar's persisted pixel width and resize limits. */
     width: 260px;
     min-width: 220px;
@@ -484,6 +535,19 @@
     .shell-navigation[data-expanded="true"] {
       @apply absolute inset-y-0 left-0 z-20 flex;
       max-width: calc(100% - 1rem);
+      /* The open drawer covers the conversation with the window's tint. */
+      background-color: var(--bg-app);
+      box-shadow: var(--shadow-panel);
+    }
+    /* The drawer's backdrop covers the bottom gap along with its cards. */
+    .shell-workspace
+      .shell-navigation[data-expanded="true"]:has([data-sidebar-cards]) {
+      inset-block-end: calc(-1 * var(--space-panel-gap));
+    }
+    .shell-workspace
+      .shell-navigation[data-expanded="true"]
+      [data-sidebar-cards] {
+      --sidebar-bottom-overhang: 0px;
     }
     .shell-navigation .shell-sidebar,
     .shell-navigation .shell-sidebar-default {
@@ -542,12 +606,11 @@
   .danger {
     @apply text-danger;
   }
-  /* Header controls and the app dock keep the solid shell color beneath them
-     and their focus rings, so their ink and fills keep the pairing they were
-     designed for. Resize grips sit on the joined pane surface, which is
-     already opaque. */
-  .shell-background:has(> .shell-backdrop) .shell-header > *,
-  .shell-background:has(> .shell-backdrop) .shell-side-dock {
+  /* Header controls keep the solid shell color beneath them and their focus
+     rings, so their ink and fills keep the pairing they were designed for.
+     The sidebar's cards and the conversation's card are already opaque, so
+     the backdrop shows in the gaps between them. */
+  .shell-background > .shell-backdrop ~ .shell-header > * {
     border-radius: var(--radius-pill);
     background: var(--bg-app);
     box-shadow: 0 0 0 var(--space-2) var(--bg-app);
@@ -595,8 +658,20 @@
   }
 
   /* Text inputs may match :focus-visible after a pointer click too. Apply the
-     host modality rule to legacy controls as well as design-system controls. */
-  html:not([data-keyboard-navigation]) :focus-visible {
+     host modality rule to legacy controls as well as design-system controls.
+     Scope to focusable subjects so toggling data-keyboard-navigation does not
+     trigger whole-document style invalidation. */
+  html:not([data-keyboard-navigation])
+  :where(
+    a,
+    button,
+    input,
+    textarea,
+    select,
+    summary,
+    [tabindex],
+    [contenteditable]
+  ):focus-visible {
     outline: none;
   }
 }
@@ -621,20 +696,50 @@
   .shell-navigation[data-sidebar-collapsible] {
     position: relative;
   }
-  .shell-navigation[data-sidebar-collapsible]::after {
-    content: "";
-    position: absolute;
-    inset-block: 0;
-    inset-inline-end: 0;
-    width: 1px;
-    background: var(--border-standard);
-    opacity: 1;
-    pointer-events: none;
-  }
   /* Keep the retained navigation out of layout and keyboard traversal on apps
      without a sidebar, including after a narrow drawer was open. This must
      follow the collapsible and narrow-drawer display rules above. */
   .shell-navigation[hidden] {
     display: none;
   }
+}
+
+body:has(.shell-header-mac) .buzz-toast-viewport {
+  --buzz-toast-top-offset: calc(var(--space-3) - var(--space-2));
+}
+
+/* Keep window controls and the workspace header usable during recovery. */
+body:has(.shell-header:not(.shell-header-mac)) .buzz-toast-viewport {
+  --buzz-toast-top-offset: calc(
+    var(--buzz-toast-top-clearance, 0px) +
+    var(--size-panel-header) +
+    var(--space-2)
+  );
+}
+
+/* Integrated window chrome: align the card with the content divider. */
+body:has(.shell-header[data-integrated-window-controls]) .buzz-toast-viewport {
+  --buzz-toast-top-offset: calc(
+    var(--buzz-toast-top-clearance, 0px) +
+    var(--size-panel-header) -
+    var(--space-2)
+  );
+}
+
+/* A file drag resting on a navigation target gives it the sidebar's selected
+   fill and ink, as Finder selects a spring-loaded folder. spring-loaded-drag.ts
+   sets "on", and "off" in the gaps of the blink before the target opens; both
+   apply at once, with no fade. Unlayered so it beats the layered row and
+   button fills. A row whose fill is painted by an element around its button
+   paints that element instead and clears this fill, as the channel sidebar row
+   does. */
+[data-spring-loaded] {
+  transition: none;
+}
+[data-spring-loaded="on"] {
+  --navigation-item-text: var(--text-sidebar-selected);
+  --text-subtle: var(--text-sidebar-selected);
+  --text-metadata: var(--text-sidebar-selected);
+  background-color: var(--surface-sidebar-selected);
+  color: var(--text-sidebar-selected);
 }

@@ -17,6 +17,7 @@ import { VideoPlayer } from "./VideoPlayer";
 import { AudioAttachment } from "./AudioAttachment";
 import { VoiceNoteCard } from "../../bundled/voice-notes/VoiceNoteCard";
 import { AttachmentDownloadContext } from "./AttachmentDownloadContext";
+import { MessageRow } from "./MessageRow";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), isTauri: vi.fn() }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: vi.fn() }));
@@ -263,4 +264,83 @@ it("does not listen for menu downloads outside the desktop host", () => {
     </ToastProvider>,
   );
   expect(listen).not.toHaveBeenCalled();
+});
+
+it("downloads every image of a message once from its menu, leaving out plugin cards", async () => {
+  const image = (letter: string) =>
+    `https://relay.test/media/${letter.repeat(64)}.png`;
+  const native = (target: string) =>
+    `buzz-media://localhost/${encodeURIComponent(target)}`;
+  const card = {
+    id: "card",
+    title: "Card",
+    key: "test.plugin/card",
+    pluginId: "test.plugin",
+    revision: "one",
+    matches: (attachment: { name?: string }) =>
+      attachment.name === "Ada.agent.png",
+    component: () => <span>Agent card</span>,
+  };
+  const [cards, empty] = [[card], []];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  render(
+    <ToastProvider>
+      <MessageRow
+        row={{
+          id: "message",
+          channelId: "channel",
+          authorId: "author",
+          content: "Screenshots",
+          createdAt: 1,
+          mentions: [],
+          participants: [],
+          reactions: [],
+          replyCount: 0,
+          attachments: [
+            { url: image("b"), kind: "image", name: "one.png" },
+            { url: image("c"), kind: "image" },
+            { url: image("d"), kind: "image", name: "Ada.agent.png" },
+          ],
+        }}
+        profile={undefined}
+        media={native}
+        onOpenLink={() => false}
+        day={false}
+        retry={undefined}
+        extensions={{
+          tools: none,
+          inline: none,
+          attachments: { snapshot: () => cards, subscribe: () => () => {} },
+        }}
+      />
+    </ToastProvider>,
+  );
+  const downloadAll = async () => {
+    fireEvent.click(
+      screen.getByRole("button", { name: "More message actions" }),
+    );
+    fireEvent.click(
+      await screen.findByRole("menuitem", { name: "Download all images" }),
+    );
+  };
+  const saves = () =>
+    vi
+      .mocked(invoke)
+      .mock.calls.filter(([command]) => command === "media_download");
+  const first = held();
+  vi.mocked(invoke).mockReturnValueOnce(first.promise);
+  await downloadAll();
+  // A repeat while the batch saves starts no second batch.
+  await downloadAll();
+  await act(async () => first.resolve());
+  expect(await screen.findByText("Saved 2 images to Downloads")).toBeVisible();
+  expect(saves()).toEqual([
+    ["media_download", { source: native(image("b")), name: "one.png" }],
+    ["media_download", { source: native(image("c")), name: "" }],
+  ]);
+  vi.mocked(invoke).mockRejectedValueOnce("offline");
+  await downloadAll();
+  expect(
+    await screen.findByText("Couldn’t download 1 of 2 images"),
+  ).toBeVisible();
 });

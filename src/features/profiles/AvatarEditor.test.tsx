@@ -7,7 +7,6 @@ import {
   render,
   screen,
   waitFor,
-  within,
 } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
@@ -259,22 +258,8 @@ it("previews emoji colors without selecting a draft, and restores the image when
   fireEvent.click(
     screen.getByRole("button", { name: "Use #476CFF background" }),
   );
-  expect(
-    screen
-      .getByRole("slider", { name: "Emoji position" })
-      .querySelector("[data-avatar-shape]"),
-  ).toHaveStyle({
-    backgroundColor: "#476CFF",
-  });
   expect(screen.getByLabelText("Draft picture")).toHaveTextContent(original);
   fireEvent.click(screen.getByRole("tab", { name: "Emoji" }));
-  expect(
-    screen
-      .getByRole("slider", { name: "Emoji position" })
-      .querySelector("[data-avatar-shape]"),
-  ).toHaveStyle({
-    backgroundColor: "#476CFF",
-  });
   fireEvent.click(screen.getByRole("tab", { name: "Image" }));
   expect(screen.getByLabelText("Picture URL (optional)")).toHaveValue(original);
   close();
@@ -339,49 +324,44 @@ it("opens the shared image flow from a text trigger and applies its URL", async 
   expect(onChange).toHaveBeenCalledWith(next);
 });
 
-it("previews an inline agent emoji and its background with Done in the form footer", async () => {
-  const footer = document.createElement("div");
-  document.body.append(footer);
+it("keeps a Buzz mobile emoji avatar for a personal profile, never for an agent", async () => {
+  const emoji = `data:image/svg+xml,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512"><rect width="512" height="512" rx="256" fill="#FFB84D"/><text x="50%" y="56%" dominant-baseline="middle" text-anchor="middle" font-size="258">🛹</text></svg>',
+  )}`;
   const change = vi.fn();
-  const view = render(
+  // The agent editor: native saving takes HTTPS pictures only.
+  const agent = render(
     <AvatarEditor
-      triggerStyle="dotted-squircle"
-      inlinePicker
-      actionTarget={footer}
+      shape="squircle"
       value=""
       name="Agent"
       community={community}
       onChange={change}
     />,
   );
-  fireEvent.click(screen.getByRole("tab", { name: "Emoji" }));
-  const position = screen.getByRole("slider", { name: "Emoji position" });
-  expect(position).toBeVisible();
-  // Only the artwork inside takes the avatar mask, which would clip focus.
-  expect(position).not.toHaveAttribute("data-avatar-shape");
-  expect(position.querySelector("[data-avatar-shape]")).toHaveAttribute(
-    "data-avatar-shape",
-    "squircle",
-  );
-  fireEvent.click(screen.getByRole("tab", { name: "Background" }));
-  fireEvent.click(
-    screen.getByRole("button", { name: "Use #476CFF background" }),
-  );
-  expect(
-    screen
-      .getByRole("slider", { name: "Emoji position" })
-      .querySelector("[data-avatar-shape]"),
-  ).toHaveStyle({
-    backgroundColor: "#476CFF",
-  });
-  expect(footer).toContainElement(screen.getByRole("button", { name: "Done" }));
-  expect(
-    screen.queryByRole("button", { name: "Remove avatar" }),
-  ).not.toBeInTheDocument();
-  expect(uploadAvatar).not.toHaveBeenCalled();
+  await open();
+  const url = screen.getByLabelText("Picture URL (optional)");
+  fireEvent.change(url, { target: { value: emoji } });
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(url).toHaveAccessibleDescription(/Use an HTTPS image URL/);
   expect(change).not.toHaveBeenCalled();
-  view.unmount();
-  footer.remove();
+  agent.unmount();
+
+  render(
+    <AvatarEditor
+      personal
+      value={original}
+      name="Human"
+      community={community}
+      onChange={change}
+    />,
+  );
+  await open();
+  fireEvent.change(screen.getByLabelText("Picture URL (optional)"), {
+    target: { value: emoji },
+  });
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  expect(change).toHaveBeenCalledExactlyOnceWith(emoji);
 });
 
 it("sizes and moves the emoji in its preview and its uploaded avatar", async () => {
@@ -392,14 +372,14 @@ it("sizes and moves the emoji in its preview and its uploaded avatar", async () 
   const change = vi.fn();
   render(
     <AvatarEditor
-      triggerStyle="dotted-squircle"
-      inlinePicker
+      shape="squircle"
       value=""
       name="Agent"
       community={community}
       onChange={change}
     />,
   );
+  await open();
   fireEvent.click(screen.getByRole("tab", { name: "Emoji" }));
   const size = screen.getByRole("slider", { name: "Emoji size" });
   expect(size).toHaveValue("1");
@@ -410,13 +390,8 @@ it("sizes and moves the emoji in its preview and its uploaded avatar", async () 
     undefined,
     emojiAvatarScale * 1.5,
     0,
+    undefined,
   );
-  expect(
-    within(screen.getByRole("group", { name: "Avatar picker" })).queryByRole(
-      "slider",
-      { name: "Emoji size" },
-    ),
-  ).toBeNull();
   const position = screen.getByRole("slider", { name: "Emoji position" });
   for (let step = 0; step < 5; step++)
     fireEvent.keyDown(position, { key: "ArrowDown" });
@@ -427,6 +402,7 @@ it("sizes and moves the emoji in its preview and its uploaded avatar", async () 
     undefined,
     emojiAvatarScale * 1.5,
     0.1,
+    undefined,
   );
   fireEvent.click(screen.getByRole("button", { name: "Done" }));
   await waitFor(() => expect(change).toHaveBeenCalledWith(next));

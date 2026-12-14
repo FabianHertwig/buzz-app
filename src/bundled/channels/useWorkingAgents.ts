@@ -1,9 +1,14 @@
+import { useChannelActivitySubscription } from "../../features/agents/use-channel-agent-activity";
 import { breathing, localActivity } from "../../features/agents/local-activity";
 import { useMemo, useSyncExternalStore } from "react";
 import type { Profile } from "../../features/relay/contracts";
 import { selectProfiles } from "../../features/relay/profile-selection";
 import type { RelaySession } from "../../features/relay/session";
 import { workingAgents } from "./working-agents";
+import {
+  channelTyping,
+  useChannelTypingSubscription,
+} from "../../features/relay/use-channel-typing";
 
 const noSubscribe = () => () => {};
 const noAgents: readonly string[] = [];
@@ -16,33 +21,42 @@ export function useWorkingAgents(
   channelId: string,
   working: boolean,
 ) {
-  const local = useSyncExternalStore(session.agentActivity.subscribe, () =>
+  const subscribe = useChannelActivitySubscription(
+    session.agentActivity,
+    channelId,
+  );
+  const local = useSyncExternalStore(subscribe, () =>
     JSON.stringify(
       [
-        ...localActivity(session.agentActivity.snapshot(), channelId).values(),
+        ...localActivity(
+          session.agentActivity.snapshot(channelId),
+          channelId,
+        ).values(),
       ].map((row) => [row.agent, breathing(row) ? "waiting" : row.state]),
     ),
   );
   const localStates = new Map<string, string>(JSON.parse(local));
   const agentKeys = useSyncExternalStore(
-    working ? session.agentActivity.subscribe : noSubscribe,
+    working ? subscribe : noSubscribe,
     () =>
       working
-        ? workingAgents(session.agentActivity.snapshot(), channelId).join(",")
+        ? workingAgents(
+            session.agentActivity.snapshot(channelId),
+            channelId,
+          ).join(",")
         : "",
   );
   // App-managed agents publish no observer telemetry, so typing in this channel
   // or any of its threads is their working signal. Only the viewer's own agents
   // count: the library, not other people's self-declared profile hints.
-  const typingKeys = useSyncExternalStore(session.typing.subscribe, () =>
-    [
-      ...new Set(
-        session.typing
-          .snapshot()
-          .filter((entry) => entry.channelId === channelId)
-          .map((entry) => entry.pubkey),
-      ),
-    ].join(","),
+  const typingKeys = useSyncExternalStore(
+    useChannelTypingSubscription(session.typing, channelId),
+    () =>
+      [
+        ...new Set(
+          channelTyping(session.typing, channelId).map((entry) => entry.pubkey),
+        ),
+      ].join(","),
   );
   const observed = [
     ...new Set([

@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import type { EventData } from "../relay/events";
 import {
   addressedTo,
+  nextOccurrence,
   timerSpent,
   timerState,
   validateObject,
@@ -278,6 +279,80 @@ describe("matching", () => {
     );
     expect(timerSpent(timer, { ...state, used: 1 }, 0)).toBe(true);
     expect(timerSpent({ ...timer, expires_at: 50 }, state, 50)).toBe(true);
+  });
+  it("keeps a scheduled timer on Hobart's wall clock through daylight saving", () => {
+    const utc = (...parts: [number, number, number, number, number?]) =>
+      Date.UTC(parts[0], parts[1] - 1, parts[2], parts[3], parts[4] ?? 0) /
+      1000;
+    const timer = (days?: readonly ("sun" | "wed")[], time = "09:00") =>
+      ({
+        type: "timer",
+        interest_id: "default",
+        prompt: "tick",
+        enabled: true,
+        schedule: {
+          time,
+          time_zone: "Australia/Hobart",
+          ...(days ? { days } : {}),
+        },
+        armed_at: 0,
+        max_occurrences: null,
+        expires_at: null,
+      }) as const satisfies TimerWatch;
+    const hours = (from: number, to: number) => (to - from) / 3_600;
+    // 09:00 AEDT on 3 April 2027, then 09:00 AEST on 4 April, when clocks go back.
+    const april3 = utc(2027, 4, 2, 22);
+    expect(nextOccurrence(timer(), april3)).toBe(utc(2027, 4, 3, 23));
+    expect(hours(april3, nextOccurrence(timer(), april3))).toBe(25);
+    const october2 = utc(2027, 10, 1, 23);
+    expect(hours(october2, nextOccurrence(timer(), october2))).toBe(23);
+    const sunday = utc(2027, 3, 27, 22);
+    expect(hours(sunday, nextOccurrence(timer(["sun"]), sunday))).toBe(169);
+    const spring = utc(2027, 9, 25, 23);
+    expect(hours(spring, nextOccurrence(timer(["sun"]), spring))).toBe(167);
+    // 02:30 does not exist on 3 October: it runs at 03:30 AEDT.
+    expect(nextOccurrence(timer(undefined, "02:30"), october2)).toBe(
+      utc(2027, 10, 2, 16, 30),
+    );
+    // 02:30 happens twice on 4 April: it runs at the first, still AEDT.
+    expect(nextOccurrence(timer(undefined, "02:30"), april3)).toBe(
+      utc(2027, 4, 3, 15, 30),
+    );
+    // Nuuk skips from Saturday 22:59 to Sunday 00:00 on 28 March 2027, so a
+    // Saturday 23:30 runs at Sunday 00:30, still ahead of a Sunday 00:10 rearm.
+    const saturday = {
+      ...timer(),
+      schedule: { time: "23:30", days: ["sat"], time_zone: "America/Nuuk" },
+    } as const satisfies TimerWatch;
+    expect(nextOccurrence(saturday, utc(2027, 3, 28, 1, 10))).toBe(
+      utc(2027, 3, 28, 1, 30),
+    );
+    // Without saved state, the Wednesday and Sunday runs already due count as used.
+    const weekly = { ...timer(["sun", "wed"]), armed_at: utc(2027, 4, 6, 0) };
+    const resumed = timerState(weekly, undefined, utc(2027, 4, 14, 23));
+    expect(resumed).toEqual({
+      armedAt: weekly.armed_at,
+      nextDue: utc(2027, 4, 17, 23),
+      used: 3,
+    });
+    expect(
+      validateObject("watch/weekly", { ...weekly, interval_secs: 60 }),
+    ).toBe("A timer has interval_secs or schedule, not both");
+    expect(
+      validateObject("watch/weekly", {
+        ...weekly,
+        schedule: { time: "9:00", time_zone: "Australia/Hobart" },
+      }),
+    ).toBe("schedule.time must be HH:MM, 24-hour");
+    expect(
+      validateObject("watch/weekly", {
+        ...weekly,
+        schedule: { time: "09:00", time_zone: "Mars/Olympus" },
+      }),
+    ).toBe("schedule.time_zone must be an IANA time zone");
+    expect(
+      validateObject("watch/weekly", { ...weekly, armed_at: 2 ** 53 - 1 }),
+    ).toBe("armed_at must be a whole number from 0 to 8640000000000");
   });
 });
 

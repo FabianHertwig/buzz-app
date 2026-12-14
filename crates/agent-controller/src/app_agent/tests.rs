@@ -406,8 +406,8 @@ fn signs_only_bounded_kinds_with_the_saved_attestation() {
     let key = agent.read_key(&credentials).unwrap();
     let saved: Vec<String> = serde_json::from_str(&agent.auth).unwrap();
     for kind in [
-        5, 7, 9, 9000, 9001, 9002, 9007, 9008, 9021, 9022, 20002, 30023, 30617, 40003, 40100,
-        41010, 45010,
+        5, 7, 9, 9000, 9001, 9002, 9007, 9008, 9021, 9022, 20002, 30023, 30617, 40003, 40010,
+        40011, 40100, 41010, 45010,
     ] {
         let tags = vec![
             vec!["auth".to_owned(), "forged".to_owned()],
@@ -485,7 +485,7 @@ fn signs_only_bounded_kinds_with_the_saved_attestation() {
 }
 
 #[test]
-fn signs_live_canvas_up_to_its_content_and_complete_event_limits() {
+fn signs_canvas_and_artifacts_up_to_their_content_and_complete_event_limits() {
     let dir = tempfile::tempdir().unwrap();
     let credentials = Memory::default();
     let (_, agent) = created(dir.path(), &credentials);
@@ -503,6 +503,16 @@ fn signs_live_canvas_up_to_its_content_and_complete_event_limits() {
     assert!(agent
         .sign(&key, 40100, "\"".repeat(LIVE_CANVAS_BYTES), h())
         .is_err());
+    let artifact = agent
+        .sign(&key, 45010, "x".repeat(256 * 1024), h())
+        .unwrap();
+    assert_eq!(artifact["content"].as_str().unwrap().len(), 256 * 1024);
+    assert!(agent
+        .sign(&key, 45010, "\"".repeat(256 * 1024), h())
+        .is_err());
+    assert!(agent
+        .sign(&key, 45010, "x".repeat(256 * 1024 + 1), h())
+        .is_err());
     // Other kinds keep the ordinary bound.
     assert!(agent.sign(&key, 9, "x".repeat(64 * 1024 + 1), h()).is_err());
     // A caller-built event has the same bounds.
@@ -511,6 +521,11 @@ fn signs_live_canvas_up_to_its_content_and_complete_event_limits() {
     assert!(serde_json::to_vec(&event).unwrap().len() <= CANVAS_MAX_EVENT_BYTES);
     assert!(built("x".repeat(LIVE_CANVAS_BYTES + 1)).is_err());
     assert!(built("\"".repeat(LIVE_CANVAS_BYTES)).is_err());
+    let built_artifact =
+        |content: String| agent.sign_built(&key, 45010, content, h(), 1_800_000_000);
+    assert!(built_artifact("x".repeat(ARTIFACT_CONTENT_BYTES)).is_ok());
+    assert!(built_artifact("x".repeat(ARTIFACT_CONTENT_BYTES + 1)).is_err());
+    assert!(built_artifact("\"".repeat(ARTIFACT_CONTENT_BYTES)).is_err());
 }
 
 #[test]
@@ -614,7 +629,7 @@ fn signs_uploads_and_memory_for_its_own_community_and_owner() {
     let key = agent.read_key(&credentials).unwrap();
     use sha2::{Digest, Sha256};
     let bytes = b"media body";
-    let sha = format!("{:x}", Sha256::digest(bytes));
+    let sha = hex::encode(Sha256::digest(bytes));
     let auth = agent.upload_auth(&key, &sha).unwrap();
     assert_eq!(auth["kind"], 24242);
     let tags: Vec<Vec<String>> = serde_json::from_value(auth["tags"].clone()).unwrap();
@@ -1844,4 +1859,62 @@ fn protected_clock_rejects_missing_invalid_or_exhausted_state_without_partial_wr
         agents.read().unwrap().1.protection_clock,
         MAX_PROTECTION_REVISION
     );
+}
+
+#[test]
+fn a_forced_profile_republishes_a_current_one_with_its_saved_owner_proof() {
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = Memory::default();
+    let (agents, agent) = created(dir.path(), &credentials);
+    let key = agent.read_key(&credentials).unwrap();
+    let first = agent.profile_event(&key).unwrap();
+    agents
+        .published(
+            &agent.pubkey,
+            RELAY,
+            Published {
+                name: agent.name.clone(),
+                picture: agent.picture.clone(),
+                about: agent.about.clone(),
+                created_at: first["created_at"].as_u64().unwrap(),
+            },
+        )
+        .unwrap();
+    let current = agents.get(&agent.pubkey, RELAY).unwrap();
+    assert!(current.profile_is_current());
+    assert!(!current.profile_due(false));
+    assert!(current.profile_due(true));
+    let event = current.profile_event(&key).unwrap();
+    assert_eq!(event["kind"], 0);
+    assert_eq!(event["pubkey"], agent.pubkey.as_str());
+    let saved: Vec<String> = serde_json::from_str(&current.auth).unwrap();
+    assert_eq!(event["tags"], serde_json::json!([saved]));
+    assert!(event["created_at"].as_u64() > first["created_at"].as_u64());
+}
+
+#[test]
+fn the_last_membership_ignores_unfinished_joins_and_counts_live_ones() {
+    const OTHER: &str = "wss://other.example";
+    let dir = tempfile::tempdir().unwrap();
+    let credentials = Memory::default();
+    let (agents, agent) = created(dir.path(), &credentials);
+    assert!(agents.is_last_membership(&agent.pubkey, RELAY).unwrap());
+    agents
+        .update(|rows| {
+            rows.push(AppAgent {
+                relay: OTHER.into(),
+                home: Some(RELAY.into()),
+                joining: true,
+                ..agent.clone()
+            });
+            Ok(())
+        })
+        .unwrap();
+    // As `remove` decides: an unfinished join is no community it stays in.
+    assert!(agents.is_last_membership(&agent.pubkey, RELAY).unwrap());
+    agents
+        .join(&agent.pubkey, RELAY, OTHER, None, &credentials)
+        .unwrap();
+    assert!(!agents.is_last_membership(&agent.pubkey, RELAY).unwrap());
+    assert!(!agents.is_last_membership(&agent.pubkey, OTHER).unwrap());
 }

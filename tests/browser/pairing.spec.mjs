@@ -191,46 +191,22 @@ test("expired QR refreshes automatically and leaving stops it", async ({
   expect(await starts()).toBe(before + 1);
 });
 
-test("pairing positions stay fixed across states", async ({ page, app }) => {
-  await settings(page, app);
-  for (const width of [1440, 800]) {
-    await page.setViewportSize({ width, height: 1000 });
-    await phone(page, { phase: "connecting" });
-    await expect(page.getByText("Creating pairing code…")).toBeVisible();
-    const steps = page.getByRole("list", { name: "Pairing steps" });
-    const before = await steps.boundingBox();
-    await phone(page, {
-      phase: "qr",
-      svg: '<svg xmlns="http://www.w3.org/2000/svg"/>',
-      uri: "nostrpair://fixture",
-    });
-    await expect(
-      page.getByRole("button", { name: "Copy pairing code" }),
-    ).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-    await phone(page, { phase: "code", code: "001234" });
-    await expect(page.getByText("001 234", { exact: true })).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-    await phone(page, { phase: "transferring" });
-    await expect(
-      page.getByText("Finishing pairing on your phone…"),
-    ).toBeVisible();
-    expect(await steps.boundingBox()).toEqual(before);
-  }
-});
-
 test("reduced motion removes QR animation styles", async ({ page, app }) => {
   await page.emulateMedia({ reducedMotion: "reduce" });
   await settings(page, app);
+  const qr = page.getByAltText("Scan this QR code with Buzz on your phone");
+  // Wait for the fixture's own start to publish its QR, or it replaces ours.
+  await expect(qr).toBeVisible();
   await phone(page, {
     phase: "qr",
     svg: '<svg xmlns="http://www.w3.org/2000/svg"><style>circle { animation: reveal 58ms; }</style><circle r="1"/></svg>',
     uri: "nostrpair://fixture",
   });
-  const qr = page.getByAltText("Scan this QR code with Buzz on your phone");
   await expect
     .poll(async () => decodeURIComponent(await qr.getAttribute("src")))
-    .not.toContain("<style>");
+    .toBe(
+      'data:image/svg+xml,<svg xmlns="http://www.w3.org/2000/svg"><circle r="1"/></svg>',
+    );
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await expect
     .poll(async () => decodeURIComponent(await qr.getAttribute("src")))

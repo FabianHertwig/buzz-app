@@ -1,3 +1,4 @@
+import { viewerMember } from "./membership";
 import type {
   ChannelQueries,
   ChannelMessage,
@@ -5,10 +6,11 @@ import type {
 } from "./contracts";
 import type { RelayEvent } from "./events";
 import type { RelayReader } from "./reader";
-import { byteSize } from "./budget";
+import { listByteSize } from "./budget";
 import { eventVisibility } from "./event-access";
 import { foldMessages, messageAuthor } from "./fold";
 import { validReactionContent } from "./emoji";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type InboxReaction = Readonly<{
   id: string;
@@ -62,6 +64,8 @@ export function createInboxReactions({
   let work: Promise<void> | undefined;
   let closed = false;
   let requested = false;
+  /** The stream dropped: reads wait for reconnect, which runs them. */
+  let dropped = false;
   let dirty = false;
   const eligible = (event: RelayEvent) =>
     event.kind === 7 &&
@@ -74,7 +78,7 @@ export function createInboxReactions({
     !channel.archived &&
     !channel.huddle &&
     !channel.metadataPending &&
-    channel.members?.includes(viewer);
+    viewerMember(channel, viewer);
   const allowed = (id: string) =>
     channels
       .list()
@@ -111,7 +115,7 @@ export function createInboxReactions({
       )
         throw new Error("Reaction updates did not advance. Retry activity.");
       result.push(...page);
-      if (result.length > 2000 || byteSize(result) > 4 * 1024 * 1024)
+      if (result.length > 2000 || listByteSize(result) > 4 * 1024 * 1024)
         throw new Error(
           "Reaction updates exceed the read budget. Retry activity.",
         );
@@ -191,7 +195,7 @@ export function createInboxReactions({
       currentOverlays.push(...connected);
     }
     evidence.push(...currentOverlays);
-    if (byteSize(evidence) > 8 * 1024 * 1024)
+    if (listByteSize(evidence) > 8 * 1024 * 1024)
       throw new Error(
         "Reaction activity exceeds the read budget. Retry activity.",
       );
@@ -227,7 +231,7 @@ export function createInboxReactions({
               id: `reaction:${message.id}`,
               channelId,
               message,
-              events: Object.freeze(events),
+              events: freezeArray(events),
               createdAt: latest.created_at,
             }),
           );
@@ -237,7 +241,7 @@ export function createInboxReactions({
     known = new Set(evidence.map((event) => event.id));
     retained = reactions;
     for (const reaction of reactions) pending.delete(reaction.id);
-    publish({ status: "ready", items: Object.freeze(items) });
+    publish({ status: "ready", items: freezeArray(items) });
     signal.throwIfAborted();
     for (const item of items)
       for (const event of item.events) {
@@ -333,8 +337,15 @@ export function createInboxReactions({
         arrivals.delete(listener);
       };
     },
-    ensure: () =>
-      work ?? (snapshot.status === "idle" ? refresh() : Promise.resolve()),
+    ensure() {
+      if (dropped) {
+        requested = true;
+        return Promise.resolve();
+      }
+      return (
+        work ?? (snapshot.status === "idle" ? refresh() : Promise.resolve())
+      );
+    },
     refresh,
     receive(events: readonly RelayEvent[], phase?: "live" | "replay") {
       if (closed) return;
@@ -376,7 +387,16 @@ export function createInboxReactions({
       if (changed) void refresh();
     },
     clear,
+    /** A dropped stream cancels the running read; reconnect reads again. */
+    stale() {
+      dropped = true;
+      controller?.abort();
+      controller = undefined;
+      work = undefined;
+      publish({ ...snapshot, status: "idle", error: undefined });
+    },
     reconnect() {
+      dropped = false;
       if (requested) void refresh();
     },
     dispose() {

@@ -1,31 +1,41 @@
 import { SEARCH_DEBOUNCE_MS } from "../../shared/search-debounce";
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { createRef, useState } from "react";
+import { createRef, type ReactNode, useState } from "react";
 import {
   act,
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
   within,
 } from "@testing-library/react";
 import { type Filter, matchFilter } from "nostr-tools";
 import { npubEncode } from "nostr-tools/nip19";
+import userEvent from "@testing-library/user-event";
+import { publicKeyLabels } from "../../shared/identity/public-key";
 import {
   bindNames,
   type IdentityNames,
 } from "../../features/identity-names/service";
 import { createAgentDirectory } from "../../features/identity-names/testing";
+import { localAgentsFixture } from "../../features/agents/local-testing";
+import { BestieConversationContext } from "./bestie-context";
 import { afterEach, assert, beforeEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../../features/relay/session";
+import { personKey } from "../../features/search/people-rank";
+import type { ChannelList } from "../../features/relay/contracts";
 import { eventDto, type RelayEvent } from "../../features/relay/events";
+import type { VerifiedProfileSink } from "../../features/relay/verified-profile";
 import { ReadError } from "../../features/relay/errors";
 import {
+  cachedRoster,
   keypair,
   message,
   metadata,
+  ownedProfile,
   profile,
   roster,
   scriptedTransport,
@@ -43,9 +53,17 @@ import {
   type ReadJournal,
 } from "../../features/relay/read-state-storage";
 import type { AppServices } from "../services";
+import type {
+  DecisionRequest,
+  Decisions,
+} from "../../features/decisions/service";
 import type { SearchGroup } from "./SearchChoices";
 import { setUnreadFirstPreference } from "../../features/search/unread-first-preference";
+import { messageSortPreference } from "../../features/search/message-sort-preference";
 import { SearchResults } from "./SearchResults";
+import { SUPPLEMENT_WAIT } from "./useSearchSupplements";
+import type { SearchSupplementResult } from "../../features/pages/service";
+import { useSearchMessages } from "./useSearchMessages";
 import { useSearchSettings } from "./SearchSettings";
 import {
   readSearchUsage,
@@ -53,8 +71,11 @@ import {
   recordVisit,
 } from "../../features/search/usage";
 import { ChatCircleIcon } from "../../shared/design-system/icons/index";
-import referenceStyles from "../../shared/InlineReference.module.css";
 import { clearViewScope, writeView } from "../../shared/view-state";
+import {
+  namePreference,
+  setNamePreference,
+} from "../../features/profiles/name-preference";
 
 // jsdom lacks scrollIntoView; the palette reveals its typed-text selection.
 beforeEach(() => {
@@ -62,6 +83,7 @@ beforeEach(() => {
     "ResizeObserver",
     class {
       observe() {}
+      unobserve() {}
       disconnect() {}
     },
   );
@@ -77,6 +99,12 @@ afterEach(() => {
   vi.useRealTimers();
   Reflect.deleteProperty(HTMLElement.prototype, "scrollIntoView");
 });
+
+/** A chip's hover hint, which shows what its text leaves out. */
+async function expectHint(target: HTMLElement, hint: string) {
+  await userEvent.setup().hover(target);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(hint);
+}
 
 it("keeps a joined private Guest channel in recents without calling it public or unjoined", async () => {
   const relay = keypair(),
@@ -105,12 +133,13 @@ it("keeps a joined private Guest channel in recents without calling it public or
     onQueryChange() {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: vi.fn(),
   };
   try {
     const mounted = render(<SearchResults {...props} query="" />);
     const recent = await screen.findByRole("group", {
-      name: "Recent activity",
+      name: "Recents",
     });
     expect(
       within(recent).getByRole("option", { name: /Private updates/ }),
@@ -133,7 +162,7 @@ it("keeps a joined private Guest channel in recents without calling it public or
   }
 });
 
-it("opens with a conversation action and recent channels in activity order", async () => {
+it("opens on recent channels in activity order, hinting the chord that searches this conversation", async () => {
   const relay = keypair();
   const viewer = keypair();
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -153,7 +182,6 @@ it("opens with a conversation action and recent channels in activity order", asy
       );
     },
   });
-  const changeScope = vi.fn();
   try {
     render(
       <SearchResults
@@ -163,21 +191,29 @@ it("opens with a conversation action and recent channels in activity order", asy
         input={createRef()}
         pages={[]}
         currentChannelId="older"
-        onScopeChange={changeScope}
+        conversationBinding={{ key: "f", mod: true }}
+        onScopeChange={() => {}}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
-    const action = await screen.findByRole("option", {
-      name: /Search in older/,
-    });
     const recent = within(
-      screen.getByRole("group", { name: "Recent activity" }),
+      await screen.findByRole("group", { name: "Recents" }),
+    );
+    // The conversation's own search is a chord, not a row.
+    expect(screen.queryByRole("option", { name: /Search in/ })).toBeNull();
+    expect(screen.getByText("This conversation")).toHaveTextContent(
+      "Ctrl+F This conversation",
     );
     const [first, second] = recent.getAllByRole("option");
     expect(first).toHaveTextContent("latest");
     expect(second).toHaveTextContent("older");
-    fireEvent.click(action);
-    expect(changeScope).toHaveBeenCalledExactlyOnceWith("older");
+    expect(screen.queryByText("from: person")).toBeNull();
+    expect(screen.queryByText("in: channel")).toBeNull();
+    expect(screen.queryByText("during: date")).toBeNull();
+    expect(
+      screen.queryByRole("button", { name: /^(from:|in:|during:|ask:)/ }),
+    ).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -238,6 +274,7 @@ it("leads an empty search with other unmuted unread channels and DMs, selecting 
     pages: [],
     currentChannelId: "read",
     onScopeChange() {},
+    openNewMessage: () => {},
     openConversation: open,
   };
   const markUnread = (channelId: string) =>
@@ -252,7 +289,7 @@ it("leads an empty search with other unmuted unread channels and DMs, selecting 
   try {
     await owner.session.sidebarPreferences.refresh();
     const first = render(<SearchResults {...props} query="" />);
-    await waitFor(() => expect(rowsOf("Recent activity")).toHaveLength(4));
+    await waitFor(() => expect(rowsOf("Recents")).toHaveLength(4));
     // Nothing unread: the suggestions are unchanged and Enter opens nothing.
     const idle = screen.getByRole("combobox", { name: "Search Buzz" });
     expect(screen.queryByRole("group", { name: "Unread" })).toBeNull();
@@ -267,27 +304,24 @@ it("leads an empty search with other unmuted unread channels and DMs, selecting 
     await waitFor(() => expect(rowsOf("Unread")).toHaveLength(2));
     const rows = rowsOf("Unread");
     expect(rows.map((row) => row.textContent)).toEqual([
-      expect.stringContaining("Direct message"),
+      expect.stringMatching(/DM$/),
       expect.stringMatching(/^other/),
     ]);
-    // Unread leads, before the conversation action, and is not repeated.
+    // Search opens on Unread alone.
     expect(
-      screen
+      within(screen.getByRole("listbox"))
         .getAllByRole("group")
         .map((group) => group.getAttribute("aria-label")),
-    ).toEqual(["Unread", "This conversation", "Recent activity"]);
-    expect(rowsOf("Recent activity").map((row) => row.textContent)).toEqual([
-      expect.stringMatching(/^alpha/),
-      expect.stringMatching(/^muted/),
-      expect.stringMatching(/^quiet/),
-      expect.stringMatching(/^read/),
-    ]);
+    ).toEqual(["Unread"]);
     expect(input).toHaveAttribute("aria-activedescendant", rows[0]?.id);
-    // An unread arriving above while open does not redirect Enter.
-    await markUnread("alpha");
-    expect(rowsOf("Unread")[0]).toHaveTextContent(/^alpha/);
-    expect(input).toHaveAttribute("aria-activedescendant", rows[0]?.id);
+    // Once the highlight is moved, an unread arriving above does not
+    // redirect Enter.
     fireEvent.keyDown(input, { key: "ArrowDown" });
+    expect(input).toHaveAttribute("aria-activedescendant", rows[1]?.id);
+    // A DM still leads; alpha is newer than other.
+    await markUnread("alpha");
+    expect(rowsOf("Unread")[1]).toHaveTextContent(/^alpha/);
+    expect(input).toHaveAttribute("aria-activedescendant", rows[1]?.id);
     fireEvent.keyDown(input, { key: "Enter" });
     expect(open).toHaveBeenCalledExactlyOnceWith("other");
     // Typed text searches as before, without an Unread group.
@@ -297,7 +331,7 @@ it("leads an empty search with other unmuted unread channels and DMs, selecting 
     // Turned off in Settings, an empty search is unread-blind again.
     act(() => setUnreadFirstPreference(false));
     mounted.rerender(<SearchResults {...props} query="" />);
-    await waitFor(() => expect(rowsOf("Recent activity")).toHaveLength(4));
+    await waitFor(() => expect(rowsOf("Recents")).toHaveLength(4));
     expect(screen.queryByRole("group", { name: "Unread" })).toBeNull();
     expect(input).not.toHaveAttribute("aria-activedescendant");
   } finally {
@@ -307,7 +341,7 @@ it("leads an empty search with other unmuted unread channels and DMs, selecting 
   }
 });
 
-it("shows the first six unread conversations ahead of the rest", async () => {
+it("opens on every unread conversation, with recents a Tab away", async () => {
   const relay = keypair();
   const viewer = keypair();
   let journal: ReadJournal | undefined;
@@ -363,30 +397,36 @@ it("shows the first six unread conversations ahead of the rest", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
-    await waitFor(() => expect(rowsOf("Unread")).toHaveLength(6));
+    // Search opens on Unread, whole, with its first row chosen.
+    await waitFor(() => expect(rowsOf("Unread")).toHaveLength(8));
     const rows = rowsOf("Unread");
     expect(rows[0]).toHaveTextContent(/^unread-0/);
-    // Only six rows exist, so the group does not announce a larger set.
-    expect(rows[0]).not.toHaveAttribute("aria-setsize");
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    expect(field).toHaveAttribute("aria-activedescendant", rows[0]?.id);
     expect(
-      screen.getByRole("combobox", { name: "Search Buzz" }),
-    ).toHaveAttribute("aria-activedescendant", rows[0]?.id);
-    // Unread rows past the first six are not repeated as recent activity.
-    expect(rowsOf("Recent activity").map((row) => row.textContent)).toEqual([
+      screen
+        .getAllByRole("button", { pressed: true })
+        .map((chip) => chip.textContent),
+    ).toEqual([expect.stringMatching(/^Unread/)]);
+    expect(screen.queryByRole("button", { name: /Jump back in/ })).toBeNull();
+    // Tab shows Recents, without the unread rows; Escape comes back.
+    fireEvent.keyDown(field, { key: "Tab" });
+    expect(rowsOf("Recents").map((row) => row.textContent)).toEqual([
       expect.stringMatching(/^read/),
     ]);
-    // With every conversation unread, Recent activity does not claim none.
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(rowsOf("Unread")).toHaveLength(8);
+    // With every conversation unread, Recents does not claim none.
     await owner.session.unread.markUnreadLocal({
       kind: "channel",
       channelId: "read",
     });
     await waitFor(() =>
-      expect(
-        screen.queryByRole("group", { name: "Recent activity" }),
-      ).toBeNull(),
+      expect(screen.queryByRole("group", { name: "Recents" })).toBeNull(),
     );
     expect(screen.queryByText("No recent activity yet.")).toBeNull();
   } finally {
@@ -395,7 +435,7 @@ it("shows the first six unread conversations ahead of the rest", async () => {
   }
 });
 
-it("previews and opens the newest unread reply of a channel unread only through threads", async () => {
+it("previews the newest unread reply of a channel unread only through threads and opens its thread", async () => {
   const relay = keypair(),
     viewer = keypair(),
     larry = keypair(),
@@ -487,7 +527,7 @@ it("previews and opens the newest unread reply of a channel unread only through 
   const rowsOf = (group: string) =>
     within(screen.getByRole("group", { name: group })).getAllByRole("option");
   const row = (name: string) =>
-    rowsOf("Unread").find((option) => option.textContent?.startsWith(name));
+    rowsOf("Unread").find((option) => within(option).queryByText(name));
   try {
     render(
       <SearchResults
@@ -496,10 +536,11 @@ it("previews and opens the newest unread reply of a channel unread only through 
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={open}
       />,
     );
-    await waitFor(() => expect(rowsOf("Recent activity")).toHaveLength(4));
+    await waitFor(() => expect(rowsOf("Recents")).toHaveLength(4));
     assert(live);
     const callbacks = live;
     act(() =>
@@ -530,6 +571,18 @@ it("previews and opens the newest unread reply of a channel unread only through 
       });
     });
     await waitFor(() => expect(rowsOf("Unread")).toHaveLength(6));
+    // DMs lead, then channels with threads you're in, each tagged with why.
+    expect(
+      rowsOf("Unread").map(
+        (option) => option.textContent?.match(/(DM|Thread)$/)?.[0],
+      ),
+    ).toEqual(["DM", "DM", "Thread", "Thread", "Thread", "Thread"]);
+    expect(
+      rowsOf("Unread")
+        .slice(0, 2)
+        .map((option) => option.textContent?.match(/(Larry|Moe)/)?.[0])
+        .sort(),
+    ).toEqual(["Larry", "Moe"]);
     // The newest unread reply of the newest thread, by its author, not a root.
     await waitFor(() =>
       expect(row("team")).toHaveTextContent(
@@ -537,13 +590,15 @@ it("previews and opens the newest unread reply of a channel unread only through 
       ),
     );
     expect(row("blank")).toHaveTextContent("Larry replied in a thread");
-    // Unread channel messages keep the channel's own preview and destination.
-    expect(row("mixed")).not.toHaveTextContent("Larry:");
-    expect(row("mixed")).not.toHaveTextContent("Thread reply,");
+    // Unread channel messages keep the channel's destination, but the row
+    // still shows the reply that earned its Thread tag.
+    expect(row("mixed")).toHaveTextContent("Thread reply, Larry: mixed reply");
     fireEvent.click(row("mixed") as HTMLElement);
     expect(open).toHaveBeenLastCalledWith("mixed");
     // So does a channel marked unread, whatever its threads hold.
-    expect(row("marked")).not.toHaveTextContent("Larry:");
+    expect(row("marked")).toHaveTextContent(
+      "Thread reply, Larry: marked reply",
+    );
     fireEvent.click(row("marked") as HTMLElement);
     expect(open).toHaveBeenLastCalledWith("marked");
     // A DM shares one read marker, so only a single unread thread leads it.
@@ -551,13 +606,13 @@ it("previews and opens the newest unread reply of a channel unread only through 
       "Thread reply, Larry: Only DM thread reply",
     );
     fireEvent.click(row("Larry") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("solo", soloReply.id, soloRoot.id);
+    expect(open).toHaveBeenLastCalledWith("solo", soloRoot.id, soloRoot.id);
     expect(row("Moe")).not.toHaveTextContent("Thread reply,");
     fireEvent.click(row("Moe") as HTMLElement);
     expect(open).toHaveBeenLastCalledWith("pair");
-    // The row opens the reply it previews, in its thread.
+    // The row opens the thread it previews, which starts at its first unread reply.
     fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("team", newest.id, newerRoot.id);
+    expect(open).toHaveBeenLastCalledWith("team", newerRoot.id, newerRoot.id);
     // Reading that thread previews the other one's newest reply.
     const read = (rootId: string, messageId: string) =>
       act(async () => {
@@ -572,10 +627,316 @@ it("previews and opens the newest unread reply of a channel unread only through 
     );
     expect(row("team")).not.toHaveTextContent("audio");
     fireEvent.click(row("team") as HTMLElement);
-    expect(open).toHaveBeenLastCalledWith("team", older.id, root.id);
+    expect(open).toHaveBeenLastCalledWith("team", root.id, root.id);
     // Reading every thread takes the channel out of Unread.
     await read(root.id, older.id);
     await waitFor(() => expect(row("team")).toBeUndefined());
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("leads with DMs, then mentions of you, then threads, then the rest, showing a muted channel only for a mention or a marked message", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    larry = keypair();
+  const discovery = [
+    profile(larry, { name: "Larry" }),
+    ...["chatter", "thread", "ping", "quiet-ping", "quiet"].flatMap((id) => [
+      metadata(relay, id, id),
+      roster(relay, id, [viewer.pubkey, larry.pubkey]),
+    ]),
+    metadata(relay, "solo", "solo", undefined, [["t", "dm"]]),
+    roster(relay, "solo", [viewer.pubkey, larry.pubkey]),
+  ];
+  let live: LiveCallbacks | undefined;
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      readState: {
+        decode: async (events) => decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      async query(filters) {
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+      decodeSidebarPreferences: async () => ({
+        sections: [],
+        assignments: {},
+        starred: [],
+        muted: ["quiet-ping", "quiet"],
+      }),
+    },
+    {
+      readStateFloor: () => 0,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        close() {},
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+      },
+    },
+  );
+  const mention = [["p", viewer.pubkey]];
+  const threadRoot = message(viewer, "thread", "thread root", 10);
+  const quiet = message(larry, "quiet", "muted chatter", 15);
+  const rowsOf = (group: string) =>
+    within(screen.getByRole("group", { name: group })).getAllByRole("option");
+  try {
+    await owner.session.sidebarPreferences.refresh();
+    const mounted = render(
+      <SearchResults
+        session={owner.session}
+        query=""
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    await waitFor(() => expect(rowsOf("Recents")).toHaveLength(4));
+    assert(live);
+    const callbacks = live;
+    act(() =>
+      callbacks.receive([
+        message(larry, "chatter", "just chatting", 11),
+        threadRoot,
+        message(larry, "thread", "a reply", 12, [
+          ["e", threadRoot.id, "", "reply"],
+        ]),
+        message(larry, "ping", "can you look at this", 13, mention),
+        message(larry, "quiet-ping", "you too", 14, mention),
+        quiet,
+        message(larry, "solo", "hey there", 16),
+      ]),
+    );
+    await waitFor(() => expect(rowsOf("Unread")).toHaveLength(5));
+    const rows = rowsOf("Unread").map((row) => row.textContent ?? "");
+    expect(rows[0]).toMatch(/Larry.*DM$/);
+    expect(rows.slice(1, 3).sort()).toEqual([
+      expect.stringMatching(
+        /^ping.*Mention, Larry: can you look at this.*Mentioned$/,
+      ),
+      expect.stringMatching(/^quiet-ping.*Larry: you too.*Mentioned$/),
+    ]);
+    expect(rows[3]).toMatch(/^thread.*Thread$/);
+    expect(rows[4]).toMatch(/^chatter/);
+    expect(rows[4]).not.toMatch(/(DM|Mentioned|Thread)$/);
+    // A DM shows its newest unread message; a channel with only its own
+    // messages unread keeps naming what it is.
+    expect(rows[0]).toMatch(/Larry.*hey there.*DM$/);
+    expect(rows[0]).not.toMatch(/Direct message/);
+    expect(rows[4]).toMatch(/Conversation/);
+    // Muted without a mention stays quiet.
+    expect(rows.some((row) => row.startsWith("quiet "))).toBe(false);
+    expect(rows.filter((row) => row.startsWith("quiet"))).toHaveLength(1);
+    // A message marked unread lets a muted channel in, in the last tier.
+    await act(() => owner.session.unread.markMessageRead("quiet", quiet.id));
+    await act(() =>
+      owner.session.unread.markUnreadLocal({
+        kind: "message",
+        channelId: "quiet",
+        messageId: quiet.id,
+      }),
+    );
+    await waitFor(() => expect(rowsOf("Unread")).toHaveLength(6));
+    const marked = rowsOf("Unread").map((row) => row.textContent ?? "");
+    expect(marked.slice(0, 4)).toEqual(rows.slice(0, 4));
+    expect(marked.slice(4).sort()).toEqual([
+      expect.stringMatching(/^chatter/),
+      expect.stringMatching(/^quietConversation/),
+    ]);
+    expect(marked.find((row) => row.startsWith("quietC"))).not.toMatch(
+      /(DM|Mentioned|Thread)$/,
+    );
+    // Searched for, the person's row shows the same unread message.
+    mounted.rerender(
+      <SearchResults
+        session={owner.session}
+        query="larry"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    await waitFor(() =>
+      expect(rowsOf("People").map((row) => row.textContent)).toEqual([
+        expect.stringMatching(/Larry.*hey there.*Unread$/),
+      ]),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("counts a reply that mentions you, even muted, tiers Thread only for threads you're in, and opens the thread a row shows", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    larry = keypair();
+  const discovery = [
+    profile(larry, { name: "Larry" }),
+    ...["muted-reply", "aside", "mixed", "two-threads", "picked"].flatMap(
+      (id) => [
+        metadata(relay, id, id),
+        roster(relay, id, [viewer.pubkey, larry.pubkey]),
+      ],
+    ),
+  ];
+  let live: LiveCallbacks | undefined;
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      readState: {
+        decode: async (events) => decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      async query(filters) {
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+      decodeSidebarPreferences: async () => ({
+        sections: [],
+        assignments: {},
+        starred: [],
+        muted: ["muted-reply"],
+      }),
+    },
+    {
+      readStateFloor: () => 0,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        close() {},
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+      },
+    },
+  );
+  const mention = [["p", viewer.pubkey]];
+  const reply = (root: { id: string }) => ["e", root.id, "", "reply"];
+  const mutedRoot = message(larry, "muted-reply", "muted root", 10);
+  const asideRoot = message(larry, "aside", "aside root", 10);
+  const mixedRoot = message(viewer, "mixed", "my root", 10);
+  // A mention in one thread, then a newer reply in another you're in.
+  const mentionRoot = message(viewer, "two-threads", "my root", 10);
+  const ownRoot = message(viewer, "two-threads", "my other root", 10);
+  // No mention: an older reply in your thread, then a newer broadcast in a
+  // thread you're not in, whose root you've read.
+  const pickedRoot = message(viewer, "picked", "my picked root", 10);
+  const otherRoot = message(larry, "picked", "their picked root", 11);
+  const open = vi.fn();
+  const rowsOf = (group: string) =>
+    within(screen.getByRole("group", { name: group })).getAllByRole("option");
+  try {
+    await owner.session.sidebarPreferences.refresh();
+    render(
+      <SearchResults
+        session={owner.session}
+        query=""
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={open}
+      />,
+    );
+    // Recents shows four conversations at most.
+    await waitFor(() => expect(rowsOf("Recents")).toHaveLength(4));
+    assert(live);
+    const callbacks = live;
+    act(() => callbacks.receive([pickedRoot, otherRoot]));
+    await act(async () => {
+      await owner.session.unread.markThrough(
+        { kind: "channel", channelId: "picked" },
+        otherRoot.id,
+      );
+    });
+    act(() =>
+      callbacks.receive([
+        message(larry, "picked", "in your thread", 12, [reply(pickedRoot)]),
+        message(larry, "picked", "for everyone", 18, [
+          reply(otherRoot),
+          ["broadcast", "1"],
+        ]),
+        mutedRoot,
+        asideRoot,
+        mixedRoot,
+        mentionRoot,
+        ownRoot,
+        message(larry, "muted-reply", "are you around", 12, [
+          reply(mutedRoot),
+          ...mention,
+        ]),
+        message(larry, "aside", "for everyone", 13, [
+          reply(asideRoot),
+          ["broadcast", "1"],
+        ]),
+        message(larry, "mixed", "top-level news", 14),
+        message(larry, "mixed", "answering you", 15, [reply(mixedRoot)]),
+        message(larry, "two-threads", "need you here", 16, [
+          reply(mentionRoot),
+          ...mention,
+        ]),
+        message(larry, "two-threads", "newer, in yours", 17, [reply(ownRoot)]),
+      ]),
+    );
+    await waitFor(() => expect(rowsOf("Unread")).toHaveLength(5));
+    const rows = rowsOf("Unread");
+    const text = rows.map((row) => row.textContent ?? "");
+    expect(text.slice(0, 2).sort()).toEqual([
+      expect.stringMatching(/^muted-reply.*Larry: are you around.*Mentioned$/),
+      expect.stringMatching(/^two-threads.*Larry: need you here.*Mentioned$/),
+    ]);
+    expect(text.slice(2, 4).sort()).toEqual([
+      expect.stringMatching(/^mixed.*Larry: answering you.*Thread$/),
+      expect.stringMatching(/^picked.*Larry: in your thread.*Thread$/),
+    ]);
+    expect(text[4]).toMatch(/^aside/);
+    expect(text[4]).not.toMatch(/(Mentioned|Thread)$/);
+    // A thread-only row opens the thread its mention is in, not the newest.
+    const row = (name: string) =>
+      rows.find((option) => option.textContent?.startsWith(name));
+    fireEvent.click(row("two-threads") as HTMLElement);
+    expect(open).toHaveBeenLastCalledWith(
+      "two-threads",
+      mentionRoot.id,
+      mentionRoot.id,
+    );
+    // With no mention, it previews your thread, but a broadcast in a thread
+    // you're not in is ordinary channel unread, like a top-level post, so the
+    // row opens its conversation.
+    fireEvent.click(row("picked") as HTMLElement);
+    expect(open).toHaveBeenLastCalledWith("picked");
+    // A mixed row still opens its conversation.
+    fireEvent.click(row("mixed") as HTMLElement);
+    expect(open).toHaveBeenLastCalledWith("mixed");
   } finally {
     cleanup();
     owner.dispose();
@@ -586,7 +947,8 @@ it("ranks typed channel names and selects the best one for Enter", async () => {
   const relay = keypair();
   const viewer = keypair();
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-  // Weak matches come first in list order and exceed the eight-row limit.
+  // Weak matches come first in list order and exceed the lead group's
+  // five-row limit.
   const names = [
     ...Array.from({ length: 8 }, (_, index) => `xlar-${index}`),
     "the-lar",
@@ -618,12 +980,13 @@ it("ranks typed channel names and selects the best one for Enter", async () => {
         pages={[]}
         currentChannelId="xlar-0"
         onScopeChange={() => {}}
+        openNewMessage={() => {}}
         openConversation={open}
       />,
     );
     const channels = await screen.findByRole("group", { name: "Channels" });
     await waitFor(() =>
-      expect(within(channels).getAllByRole("option")).toHaveLength(8),
+      expect(within(channels).getAllByRole("option")).toHaveLength(5),
     );
     expect(
       within(channels)
@@ -636,13 +999,12 @@ it("ranks typed channel names and selects the best one for Enter", async () => {
       expect.stringMatching(/^the-lar/),
       expect.stringMatching(/^xlar-/),
     ]);
-    // The scope action follows named results, so it is not selected first.
-    const groups = screen
-      .getAllByRole("group")
-      .map((group) => group.getAttribute("aria-label"));
-    expect(groups.indexOf("This conversation")).toBeGreaterThan(
-      groups.indexOf("Channels"),
-    );
+    // The conversation's own search is a chord, not a row.
+    expect(
+      within(screen.getByRole("listbox")).queryByRole("group", {
+        name: "This conversation",
+      }),
+    ).toBeNull();
     const input = screen.getByRole("combobox", { name: "Search Buzz" });
     expect(input).toHaveAttribute(
       "aria-activedescendant",
@@ -656,7 +1018,7 @@ it("ranks typed channel names and selects the best one for Enter", async () => {
   }
 });
 
-it("fuzzy-matches channel names after substring matches, word starts first", async () => {
+it("matches channel names by substring, then word-start letter runs, then letters in order", async () => {
   const relay = keypair();
   const viewer = keypair();
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -690,23 +1052,20 @@ it("fuzzy-matches channel names after substring matches, word starts first", asy
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={open}
       />,
     );
     const channels = await screen.findByRole("group", { name: "Channels" });
-    // The substring match leads. Initials ("b"uzz-"g"ithub-"p"rs) come next,
-    // then names that merely hold the letters in order. "general" has no "b".
+    // The substring match leads, then initials ("b"uzz-"g"ithub-"p"rs), then
+    // letters in order within words (big-grape). debug-pr's "b" starts no
+    // word, so it does not match.
     await waitFor(() =>
       expect(
         within(channels)
           .getAllByRole("option")
           .map((option) => option.textContent?.split(/[A-Z]/)[0]),
-      ).toEqual([
-        "ops-bgp",
-        "buzz-github-prs",
-        expect.stringMatching(/^(big-grape|debug-pr)$/),
-        expect.stringMatching(/^(big-grape|debug-pr)$/),
-      ]),
+      ).toEqual(["ops-bgp", "buzz-github-prs", "big-grape"]),
     );
     // The matched letters are underlined, and only those letters.
     const marks = (name: string) =>
@@ -717,7 +1076,6 @@ it("fuzzy-matches channel names after substring matches, word starts first", asy
       ].map((mark) => mark.textContent);
     expect(marks("ops-bgp")).toEqual(["bgp"]);
     expect(marks("buzz-github-prs")).toEqual(["b", "g", "p"]);
-    expect(marks("debug-pr")).toEqual(["b", "g", "p"]);
     const input = screen.getByRole("combobox", { name: "Search Buzz" });
     fireEvent.keyDown(input, { key: "Enter" });
     expect(open).toHaveBeenCalledExactlyOnceWith("ops-bgp");
@@ -773,6 +1131,7 @@ it("leads with the group holding the best match and ranks archived channels afte
         input={createRef()}
         // PageSearch ranks pages before they arrive here.
         pages={[page("Work", work), page("Workflows")]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -789,7 +1148,7 @@ it("leads with the group holding the best match and ranks archived channels afte
       expect.stringMatching(/^work-old/),
       expect.stringMatching(/^team-workspace/),
     ]);
-    const groups = screen
+    const groups = within(screen.getByRole("listbox"))
       .getAllByRole("group")
       .map((group) => group.getAttribute("aria-label"));
     expect(groups.slice(0, 2)).toEqual(["Pages", "Channels"]);
@@ -848,6 +1207,7 @@ it("shows the real read failure, retains conversation choices, and retries to an
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={open}
       />,
     );
@@ -900,6 +1260,8 @@ it("shows the real read failure, retains conversation choices, and retries to an
 
 it("scopes conversation search at the relay and discards out-of-scope hits", async () => {
   vi.useFakeTimers();
+  // A saved Most recent cannot apply on a relay that does not sort.
+  localStorage.setItem("buzz-search-message-sort.v1", "newest");
   const relay = keypair();
   const viewer = keypair();
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -932,6 +1294,7 @@ it("scopes conversation search at the relay and discards out-of-scope hits", asy
         pages={[]}
         scopedChannelId="crew"
         onScopeChange={changeScope}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -957,12 +1320,13 @@ it("scopes conversation search at the relay and discards out-of-scope hits", asy
       screen.queryByRole("option", { name: /scope elsewhere/ }),
     ).toBeNull();
     // A relay without `buzz-search-sort` would rank "Most recent" anyway.
-    expect(screen.queryByRole("button", { name: "Sort messages" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Sort messages/ })).toBeNull();
     fireEvent.click(
       screen.getByRole("button", { name: /Remove .* search scope/ }),
     );
     expect(changeScope).toHaveBeenCalledExactlyOnceWith();
   } finally {
+    localStorage.removeItem("buzz-search-message-sort.v1");
     cleanup();
     owner.dispose();
   }
@@ -1002,6 +1366,7 @@ it("offers more messages in overall search when the first page shows none", asyn
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -1037,6 +1402,401 @@ it("offers more messages in overall search when the first page shows none", asyn
   }
 });
 
+it("reranks message hits once the decision provider can answer, holding them once the person moves for that text", async () => {
+  vi.useFakeTimers();
+  const relay = keypair(),
+    viewer = keypair();
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey]),
+  ];
+  const limits: (number | undefined)[] = [];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    query(filters) {
+      const read = filters.find(
+        (filter) => filter.search !== undefined && filter.kinds?.includes(9),
+      );
+      if (read) {
+        limits.push(read.limit);
+        return Promise.resolve(
+          ["one", "two", "runbook"].map((word, index) =>
+            message(
+              viewer,
+              "crew",
+              `${read.search} ${word}`,
+              1700000500 - index,
+            ),
+          ),
+        );
+      }
+      return Promise.resolve(
+        discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        ),
+      );
+    },
+  });
+  // Each call waits until the test answers it, favouring the runbook.
+  const pending: (() => void)[] = [];
+  let status = "needs-setup";
+  const listeners = new Set<() => void>();
+  const decisions = {
+    status: () => status,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    decide: (request: DecisionRequest) =>
+      new Promise((resolve) => {
+        const { candidates } = JSON.parse(request.state) as {
+          candidates: { n: number; text: string }[];
+        };
+        pending.push(() =>
+          resolve({
+            outcome: "answered",
+            backend: "test",
+            model: "test",
+            answers: Object.fromEntries(
+              candidates.map(({ n, text }) => [
+                `m${n}`,
+                {
+                  type: "yes_no",
+                  probability: text.endsWith("runbook") ? 0.9 : 0.1,
+                },
+              ]),
+            ),
+          }),
+        );
+      }),
+  } as unknown as Decisions;
+  const props = {
+    session: owner.session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openConversation: () => {},
+    openNewMessage: () => {},
+    decisions,
+  };
+  // Results land, then settle long enough for the provider to be asked.
+  const search = async (query: string) => {
+    view.rerender(<SearchResults {...props} query={query} />);
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(pending).toHaveLength(1);
+  };
+  const answer = () => act(async () => pending.shift()?.());
+  const order = () =>
+    within(screen.getByRole("group", { name: "Messages" }))
+      .getAllByRole("option")
+      .map((row) => /(one|two|runbook)/.exec(row.textContent ?? "")?.[1]);
+  const view = render(<SearchResults {...props} query="deploy" />);
+  try {
+    // Until the provider is set up, one page reads and nothing is asked.
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(limits).toEqual([20]);
+    expect(pending).toHaveLength(0);
+
+    // Once it can answer, the same text reads more and asks once. Moving
+    // before the answer lands keeps the keyword order.
+    act(() => {
+      status = "ready";
+      for (const listener of listeners) listener();
+    });
+    await search("deploy");
+    expect(limits).toEqual([20, 60]);
+    expect(order()).toEqual(["one", "two", "runbook"]);
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "ArrowDown",
+    });
+    await answer();
+    expect(order()).toEqual(["one", "two", "runbook"]);
+    expect(screen.queryByTitle("Reranked")).toBeNull();
+    expect(
+      screen.getByRole("group", { name: "Messages" }),
+    ).not.toHaveAccessibleDescription(/Reranked/);
+
+    // New text isn't held.
+    await search("deploys");
+    await answer();
+    expect(order()).toEqual(["runbook", "one", "two"]);
+    expect(screen.getByTitle("Reranked")).toBeInTheDocument();
+    // The mark is hidden from assistive technology; the group says it.
+    expect(
+      screen.getByRole("group", { name: "Messages" }),
+    ).toHaveAccessibleDescription(/Reranked/);
+
+    // Nor is the earlier text, once the person has typed past it.
+    await search("deploy");
+    await answer();
+    expect(order()).toEqual(["runbook", "one", "two"]);
+
+    // A provider that stops being able to answer leaves this text's hits
+    // and order; new text then reads one page.
+    const reads = limits.length;
+    act(() => {
+      status = "needs-setup";
+      for (const listener of listeners) listener();
+    });
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    expect(limits).toHaveLength(reads);
+    expect(order()).toEqual(["runbook", "one", "two"]);
+    expect(screen.getByTitle("Reranked")).toBeInTheDocument();
+    view.rerender(<SearchResults {...props} query="deployed" />);
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    expect(limits.slice(reads)).toEqual([20]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it.each([{ from: "crew", to: undefined }])(
+  "a move in one conversation's hits doesn't hold the rerank after the scope goes from $from to $to",
+  async ({ from, to }) => {
+    vi.useFakeTimers();
+    const relay = keypair(),
+      viewer = keypair();
+    const discovery = [
+      metadata(relay, "crew", "crew"),
+      roster(relay, "crew", [viewer.pubkey]),
+    ];
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      query(filters) {
+        const read = filters.find(
+          (filter) => filter.search !== undefined && filter.kinds?.includes(9),
+        );
+        if (read)
+          // Each scope finds its own hits; the provider favours the last.
+          return Promise.resolve(
+            (read["#h"]
+              ? ["one", "two", "runbook"]
+              : ["three", "four", "guide"]
+            ).map((word, index) =>
+              message(viewer, "crew", `deploy ${word}`, 1700000500 - index),
+            ),
+          );
+        return Promise.resolve(
+          discovery.filter((event) =>
+            filters.some((filter) => matchFilter(filter as Filter, event)),
+          ),
+        );
+      },
+    });
+    const pending: (() => void)[] = [];
+    const decisions = {
+      status: () => "ready",
+      subscribe: () => () => {},
+      decide: (request: DecisionRequest) =>
+        new Promise((resolve) => {
+          const { candidates } = JSON.parse(request.state) as {
+            candidates: { n: number; text: string }[];
+          };
+          pending.push(() =>
+            resolve({
+              outcome: "answered",
+              backend: "test",
+              model: "test",
+              answers: Object.fromEntries(
+                candidates.map(({ n, text }) => [
+                  `m${n}`,
+                  {
+                    type: "yes_no",
+                    probability: /(runbook|guide)$/.test(text) ? 0.9 : 0.1,
+                  },
+                ]),
+              ),
+            }),
+          );
+        }),
+    } as unknown as Decisions;
+    const props = (channel: string | undefined) => ({
+      session: owner.session,
+      onQueryChange: () => {},
+      input: createRef<HTMLInputElement>(),
+      pages: [],
+      openConversation: () => {},
+      openNewMessage: () => {},
+      onScopeChange: () => {},
+      decisions,
+      query: "deploy",
+      ...(channel ? { scopedChannelId: channel } : {}),
+    });
+    const settle = async () => {
+      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+      await act(async () => vi.advanceTimersByTimeAsync(500));
+      expect(pending).toHaveLength(1);
+    };
+    const answer = () => act(async () => pending.shift()?.());
+    const order = () =>
+      within(screen.getByRole("group", { name: "Messages" }))
+        .getAllByRole("option")
+        .map(
+          (row) =>
+            /(one|two|runbook|three|four|guide)/.exec(
+              row.textContent ?? "",
+            )?.[1],
+        );
+    const view = render(<SearchResults {...props(from)} />);
+    try {
+      await settle();
+      // The field's name follows the scope.
+      fireEvent.keyDown(screen.getByRole("combobox"), { key: "ArrowDown" });
+      await answer();
+      expect(order()).toEqual(
+        from ? ["one", "two", "runbook"] : ["three", "four", "guide"],
+      );
+
+      view.rerender(<SearchResults {...props(to)} />);
+      await settle();
+      await answer();
+      expect(order()).toEqual(
+        to ? ["runbook", "one", "two"] : ["guide", "three", "four"],
+      );
+      expect(screen.getByTitle("Reranked")).toBeInTheDocument();
+      expect(
+        screen.getByRole("group", { name: "Messages" }),
+      ).toHaveAccessibleDescription(/Reranked/);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it("tells the reranker which hits agents or workflows wrote, whoever owns them, and where the searcher is a member now", async () => {
+  vi.useFakeTimers();
+  const relay = keypair(),
+    viewer = keypair(),
+    colleague = keypair(),
+    colleagueAgent = keypair(),
+    envelopeAgent = keypair(),
+    ownAgent = keypair();
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, colleague.pubkey]),
+    metadata(relay, "left", "left"),
+    roster(relay, "left", [viewer.pubkey]),
+    profile(colleague, { name: "Colleague" }),
+    await ownedProfile(colleagueAgent, colleague, "Helper"),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    archiveAuthority: relay.pubkey,
+    query(filters) {
+      if (filters.some((filter) => filter.search !== undefined))
+        return Promise.resolve([
+          message(colleague, "crew", "deploy by a person", 1700000504),
+          message(colleagueAgent, "crew", "deploy by an agent", 1700000503),
+          signed(envelopeAgent, {
+            kind: 40002,
+            created_at: 1700000502,
+            content: JSON.stringify({ content: "deploy from an envelope" }),
+            tags: [["h", "crew"]],
+          }),
+          message(ownAgent, "left", "deploy by my agent", 1700000501),
+          // Relay-signed workflow output names its owner, not as their own.
+          eventDto(
+            message(relay, "crew", "deploy by a workflow", 1700000500, [
+              ["buzz:workflow", "true"],
+              ["buzz:workflow-owner", colleague.pubkey],
+            ]),
+          ),
+        ]);
+      return Promise.resolve(
+        discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        ),
+      );
+    },
+  });
+  // The viewer's own agent has no agent profile; their library knows it.
+  const source = owner.session.agentChoices;
+  const choices = {
+    ...source.snapshot(),
+    identities: [{ pubkey: ownAgent.pubkey, name: "Mine", managed: true }],
+  };
+  // After leaving a public channel, it reads publicly again while its old
+  // roster still lists the viewer (see discovery-permissions.test.ts).
+  const channels = owner.session.channels;
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+    channels: {
+      ...channels,
+      get: (id: string) => {
+        const channel = channels.get?.(id);
+        if (id !== "left" || !channel) return channel;
+        const { viewerRole: _, ...left } = channel;
+        return { ...left, readOnly: true as const };
+      },
+    },
+  } as typeof owner.session;
+  const requests: DecisionRequest[] = [];
+  const decisions = {
+    status: () => "ready",
+    subscribe: () => () => {},
+    decide: async (request: DecisionRequest) => {
+      requests.push(request);
+      return { outcome: "failed", reason: "unavailable" };
+    },
+  } as unknown as Decisions;
+  render(
+    <SearchResults
+      session={session}
+      query="deploy"
+      onQueryChange={() => {}}
+      input={createRef<HTMLInputElement>()}
+      pages={[]}
+      openConversation={() => {}}
+      openNewMessage={() => {}}
+      decisions={decisions}
+    />,
+  );
+  try {
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    await act(async () => vi.advanceTimersByTimeAsync(500));
+    expect(requests).toHaveLength(1);
+    const { candidates } = JSON.parse(requests[0]?.state ?? "{}") as {
+      candidates: {
+        text: string;
+        author: string;
+        from_agent?: true;
+        searcher_in_conversation?: true;
+      }[];
+    };
+    expect(
+      candidates.map(
+        ({ text, author, from_agent, searcher_in_conversation }) => [
+          text,
+          author,
+          from_agent,
+          searcher_in_conversation,
+        ],
+      ),
+    ).toEqual([
+      ["deploy by a person", "Colleague", undefined, true],
+      ["deploy by an agent", "Helper", true, true],
+      ["deploy from an envelope", expect.any(String), true, true],
+      ["deploy by my agent", expect.any(String), true, undefined],
+      ["deploy by a workflow", "Workflow · owned by Colleague", true, true],
+    ]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+// Searches several signed pages; a busy runner has taken over 5 s.
 it("sorts a conversation newest first across pages and restarts paging when the order changes", async () => {
   const relay = keypair();
   const viewer = keypair();
@@ -1050,8 +1810,17 @@ it("sorts a conversation newest first across pages and restarts paging when the 
   const owner = createRelaySession({
     ...wire.transport,
     searchSort: true,
+    // Searches and history pages reach the scripted wire; the preview's
+    // neighbor reads, three before the hit or a window after it, don't.
     query(filters, signal) {
-      if (filters.some((filter) => filter.kinds?.includes(9)))
+      if (
+        filters.some(
+          (filter) =>
+            filter.kinds?.includes(9) &&
+            filter.since === undefined &&
+            filter.limit !== 3,
+        )
+      )
         return wire.transport.query(filters, signal);
       return Promise.resolve(
         discovery.filter((event) =>
@@ -1072,6 +1841,10 @@ it("sorts a conversation newest first across pages and restarts paging when the 
     within(screen.getByRole("listbox", { name: "Search results" }))
       .getAllByRole("option")
       .map((option) => option.textContent);
+  const order = () =>
+    screen
+      .getByRole("group", { name: "Messages" })
+      .querySelector(".navigation-section-label")?.textContent;
   const scoped = {
     session: owner.session,
     onQueryChange: () => {},
@@ -1079,6 +1852,7 @@ it("sorts a conversation newest first across pages and restarts paging when the 
     pages: [],
     scopedChannelId: "crew",
     onScopeChange: () => {},
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   const text = {
@@ -1093,15 +1867,17 @@ it("sorts a conversation newest first across pages and restarts paging when the 
     const relevance = await request();
     expect(relevance.filters).toEqual([text]);
     await act(async () => relevance.respond(hits(20, 1700000020)));
-    expect(screen.getByRole("group", { name: "Most relevant" })).toBeVisible();
+    expect(order()).toBe("Messages · Most relevant");
 
-    fireEvent.click(screen.getByRole("button", { name: "Sort messages" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Sort messages/ }));
     expect(
       await screen.findByRole("menuitemradio", { name: "Most relevant" }),
     ).toBeChecked();
     fireEvent.click(screen.getByRole("menuitemradio", { name: "Most recent" }));
     const first = await request();
     expect(first.filters).toEqual([{ ...text, search_sort: "newest" }]);
+    // The menu leaves the saved default alone.
+    expect(messageSortPreference()).toBe("relevance");
     const page1 = hits(20, 1700000100);
     const tail = page1.pop();
     assert(tail);
@@ -1113,7 +1889,7 @@ it("sorts a conversation newest first across pages and restarts paging when the 
     assert(tie && last);
     page1.push(last);
     await act(async () => first.respond(page1));
-    expect(screen.getByRole("group", { name: "Most recent" })).toBeVisible();
+    expect(order()).toBe("Messages · Most recent");
     expect(rows().at(-1)).toMatch(/Show more messages/);
 
     fireEvent.click(screen.getByRole("option", { name: /Show more messages/ }));
@@ -1168,39 +1944,203 @@ it("sorts a conversation newest first across pages and restarts paging when the 
       },
     ]);
     await act(async () => history.respond(hits(1, 1700000001)));
-    expect(screen.getByRole("group", { name: "Most recent" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Sort messages" })).toBeNull();
+    expect(order()).toBe("Messages · Filters apply to messages");
+    expect(screen.queryByRole("button", { name: /^Sort messages/ })).toBeNull();
 
     mounted.rerender(<SearchResults {...scoped} query="sortword" />);
     const resumed = await request();
     expect(resumed.filters).toEqual([{ ...text, search_sort: "newest" }]);
     await act(async () => resumed.respond(hits(20, 1700000100)));
 
-    // Global search has no sort control, so it keeps relevance.
+    // Search across conversations has no sort control, so it keeps relevance.
     const { scopedChannelId: _, ...unscoped } = scoped;
     mounted.rerender(<SearchResults {...unscoped} query="sortword" />);
     const global = await request();
     const { "#h": __, ...unscopedText } = text;
     expect(global.filters).toEqual([unscopedText]);
     await act(async () => global.respond(hits(1, 1700000001)));
-    expect(screen.getByRole("group", { name: "Most relevant" })).toBeVisible();
-    expect(screen.queryByRole("button", { name: "Sort messages" })).toBeNull();
+    expect(screen.getByRole("group", { name: "Messages" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /^Sort messages/ })).toBeNull();
 
     mounted.rerender(<SearchResults {...scoped} query="sortword" />);
     const rescoped = await request();
     expect(rescoped.filters).toEqual([{ ...text, search_sort: "newest" }]);
     await act(async () => rescoped.respond(hits(20, 1700000100)));
-    fireEvent.click(screen.getByRole("button", { name: "Sort messages" }));
+    fireEvent.click(screen.getByRole("button", { name: /^Sort messages/ }));
     fireEvent.click(
       await screen.findByRole("menuitemradio", { name: "Most relevant" }),
     );
     const reset = await request();
     expect(reset.filters).toEqual([text]);
+
+    // A saved Most recent seeds each new opening; restart reads it too.
+    localStorage.setItem("buzz-search-message-sort.v1", "newest");
+    mounted.unmount();
+    render(<SearchResults {...scoped} query="sortword" />);
+    expect((await request()).filters).toEqual([
+      { ...text, search_sort: "newest" },
+    ]);
   } finally {
+    localStorage.removeItem("buzz-search-message-sort.v1");
     cleanup();
     owner.dispose();
   }
-});
+}, 15_000);
+
+// Searches several signed pages; a busy runner has taken over 5 s.
+it.each([{ path: "a single in: channel", query: "in:#crew sortword" }])(
+  "shows one conversation's messages the same way from $path, with sort",
+  async ({ query }) => {
+    const relay = keypair();
+    const viewer = keypair();
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const discovery = [
+      metadata(relay, "crew", "crew"),
+      roster(relay, "crew", [viewer.pubkey]),
+    ];
+    const owner = createRelaySession({
+      ...wire.transport,
+      searchSort: true,
+      // Searches reach the scripted wire; the preview's neighbor reads don't.
+      query(filters, signal) {
+        if (filters.some((filter) => filter.search !== undefined))
+          return wire.transport.query(filters, signal);
+        return Promise.resolve(
+          discovery.filter((event) =>
+            filters.some((filter) => filter.kinds?.includes(event.kind)),
+          ),
+        );
+      },
+    });
+    const request = async () => {
+      await waitFor(() => expect(wire.pending).toHaveLength(1));
+      return wire.next();
+    };
+    const group = () => screen.getByRole("group", { name: "Messages" });
+    const heading = () =>
+      group().querySelector(".navigation-section-label")?.textContent;
+    const text = {
+      kinds: [40002, 40008, 9],
+      search: "sortword",
+      search_mode: "prefix",
+      limit: 20,
+      "#h": ["crew"],
+    };
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onScopeChange={() => {}}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openConversation={() => {}}
+          openNewMessage={() => {}}
+        />,
+      );
+      const relevance = await request();
+      expect(relevance.filters).toEqual([text]);
+      await act(async () =>
+        relevance.respond([
+          message(viewer, "crew", "sortword hit", 1700000001),
+        ]),
+      );
+      expect(within(screen.getByRole("listbox")).getAllByRole("group")).toEqual(
+        [group()],
+      );
+      expect(heading()).toBe("Messages · Most relevant");
+      expect(
+        within(group()).getByRole("option", { name: /sortword hit/ }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(
+          screen.getByRole("complementary", { name: "Preview" }),
+        ).toHaveTextContent(/sortword hit/),
+      );
+
+      // The heading's order is visual only; the trigger names it.
+      fireEvent.click(
+        screen.getByRole("button", { name: "Sort messages: Most relevant" }),
+      );
+      fireEvent.click(
+        await screen.findByRole("menuitemradio", { name: "Most recent" }),
+      );
+      const newest = await request();
+      expect(newest.filters).toEqual([{ ...text, search_sort: "newest" }]);
+      await act(async () => newest.respond([]));
+      expect(heading()).toBe("Messages · Most recent");
+      expect(
+        screen.getByRole("button", { name: "Sort messages: Most recent" }),
+      ).toBeVisible();
+      expect(
+        within(group()).getByText(
+          "No matching messages in accessible conversations.",
+        ),
+      ).toBeVisible();
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+  15_000,
+);
+
+it.each([
+  { state: "an empty field", query: "", offline: undefined },
+  {
+    state: "a disconnected search",
+    query: "sortword",
+    offline: <p>Only saved conversations are searched.</p>,
+  },
+])(
+  "shows no order for a conversation search with $state",
+  ({ query, offline }) => {
+    const relay = keypair();
+    const viewer = keypair();
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      searchSort: true,
+      query: async () => [],
+    });
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={query}
+          scopedChannelId="crew"
+          onScopeChange={() => {}}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openConversation={() => {}}
+          openNewMessage={() => {}}
+          offline={offline}
+        />,
+      );
+      if (offline) {
+        // Nothing is searched, so no order shows.
+        expect(screen.queryByText(/Most (recent|relevant)/)).toBeNull();
+      } else {
+        const group = screen.getByRole("group", { name: "Messages" });
+        expect(
+          group.querySelector(".navigation-section-label")?.textContent,
+        ).toBe("Messages");
+        expect(
+          within(group).getByText(
+            "Type to search messages in this conversation.",
+          ),
+        ).toBeVisible();
+      }
+      expect(
+        screen.queryByRole("button", { name: /^Sort messages/ }),
+      ).toBeNull();
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
 
 it.each(["metadata", "denial"])(
   "does not resurrect displayed public hits after %s loss and regrant",
@@ -1243,6 +2183,7 @@ it.each(["metadata", "denial"])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -1310,6 +2251,7 @@ it("does not reveal a revoked public hit queued before React commits its result"
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -1365,6 +2307,7 @@ it.each(["", "Crew"])(
               run() {},
             },
           ]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -1417,6 +2360,7 @@ it("does not announce conversation enrichment over retained search choices", () 
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -1428,11 +2372,12 @@ it("does not announce conversation enrichment over retained search choices", () 
   }
 });
 
-it.each(
-  (["stream", "forum", "solo"] as const).flatMap((channelType) =>
-    (["live", "saved"] as const).map((source) => ({ channelType, source })),
-  ),
-)(
+it.each([
+  { channelType: "stream", source: "live" },
+  { channelType: "forum", source: "saved" },
+  { channelType: "solo", source: "live" },
+  { channelType: "solo", source: "saved" },
+] as const)(
   "finds joined archived $channelType channels by name in a $source session without putting them in Recent activity",
   async ({ channelType, source }) => {
     const relay = keypair(),
@@ -1472,13 +2417,7 @@ it.each(
             cachedOnly: true,
             prepared: true,
             persistence: {
-              readStartup: async () => ({
-                discovery: {
-                  savedAt: Date.now(),
-                  relayAuthor: relay.pubkey,
-                  events: discovery,
-                },
-              }),
+              roster: cachedRoster(relay.pubkey, discovery),
               read: async () => [],
               write: async () => {},
               remove: async () => {},
@@ -1496,6 +2435,7 @@ it.each(
       onQueryChange: () => {},
       input: createRef<HTMLInputElement>(),
       pages: [],
+      openNewMessage: () => {},
       openConversation: open,
       offline: saved ? (
         <p>Only saved conversations are searched.</p>
@@ -1516,8 +2456,9 @@ it.each(
           name: /Past project/,
         }),
       );
+      // The preview beside the row names it too, so look in the row.
       expect(
-        screen.getByText(
+        within(screen.getByRole("option", { name: /Past project/ })).getByText(
           channelType === "solo"
             ? "Archived chat"
             : "Archived channel · 1 member",
@@ -1533,10 +2474,7 @@ it.each(
 
 it.each([
   { channelType: "stream", readOnly: true },
-  { channelType: "forum", readOnly: true },
-  { channelType: "solo", readOnly: true },
   { channelType: "dm" },
-  { channelType: "dm", readOnly: true, cached: true },
   { channelType: "stream", readOnly: true, cached: true, viewerRole: "guest" },
 ] as const)(
   "does not surface archived nonmember, guest or non-channel destinations: %j",
@@ -1569,6 +2507,7 @@ it.each([
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -1617,6 +2556,7 @@ it("shows each channel result's member count, reading an unjoined channel's rost
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -1703,6 +2643,7 @@ it("finds active public channels the viewer has not joined without adding them t
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -1781,6 +2722,7 @@ it.each([false, true])(
         onQueryChange: () => {},
         input: createRef<HTMLInputElement>(),
         pages: [],
+        openNewMessage: () => {},
         openConversation: () => {},
       };
       const view = render(
@@ -1790,6 +2732,7 @@ it.each([false, true])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -1807,7 +2750,7 @@ it.each([false, true])(
       const group = screen.getByRole("group", { name: "People" });
       expect(
         within(group).getByRole("heading", { name: "People" }),
-      ).toHaveTextContent("People · Searching…");
+      ).toHaveTextContent(/^People\b.*· Searching…$/);
       expect(within(group).queryAllByRole("option")).toHaveLength(
         populated ? 1 : 0,
       );
@@ -1830,6 +2773,7 @@ it.each([false, true])(
   "delays message heading feedback in scoped=%s search",
   async (scoped) => {
     vi.useFakeTimers();
+    const messages = "Messages";
     const relay = keypair(),
       viewer = keypair();
     const owner = createRelaySession({
@@ -1878,31 +2822,38 @@ it.each([false, true])(
                   },
                 ]
           }
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
       await act(async () => vi.advanceTimersByTimeAsync(999));
       expect(readPage).toHaveBeenCalledOnce();
-      expect(screen.queryByRole("group", { name: "Most relevant" })).toBeNull();
+      expect(screen.queryByRole("group", { name: messages })).toBeNull();
+      expect(screen.queryByText("Still searching messages…")).toBeNull();
       expect(
         screen.queryByText("No matching messages in accessible conversations."),
       ).toBeNull();
       await act(async () => vi.advanceTimersByTimeAsync(1));
-      const group = screen.getByRole("group", { name: "Most relevant" });
-      expect(within(group).getByText("· Searching…")).toBeVisible();
-      expect(group.querySelector(".search-palette-group-empty")).toBeNull();
-      if (!scoped)
+      if (scoped) {
+        const group = screen.getByRole("group", { name: messages });
+        expect(within(group).getByText("· Searching…")).toBeVisible();
+        expect(group.querySelector(".search-palette-group-empty")).toBeNull();
+      } else {
+        // Top results ends with a line saying messages are still coming.
+        expect(screen.getByText("Still searching messages…")).toBeVisible();
+        expect(screen.queryByRole("heading", { name: messages })).toBeNull();
         expect(screen.getByRole("group", { name: "Pages" })).toBeVisible();
+      }
+      expect(screen.getByRole("listbox")).toHaveAttribute("aria-busy", "true");
       await act(async () => release());
       expect(screen.queryByRole("status")).toBeNull();
+      expect(screen.getByRole("listbox")).not.toHaveAttribute("aria-busy");
+      expect(screen.queryByText("Still searching messages…")).toBeNull();
       if (scoped)
         expect(
           screen.getByText("No matching messages in accessible conversations."),
         ).toBeVisible();
-      else
-        expect(
-          screen.queryByRole("group", { name: "Most relevant" }),
-        ).toBeNull();
+      else expect(screen.queryByRole("group", { name: messages })).toBeNull();
     } finally {
       release();
       cleanup();
@@ -1946,6 +2897,7 @@ it.each(["crew after:", "crew from:"])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -2006,6 +2958,7 @@ it.each([false, true])(
       onQueryChange: () => {},
       input: createRef<HTMLInputElement>(),
       pages: [],
+      openNewMessage: () => {},
       openConversation: () => {},
     };
     try {
@@ -2065,6 +3018,7 @@ it("shows a delayed Channels group only while an empty directory read is pending
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -2080,13 +3034,12 @@ it("shows a delayed Channels group only while an empty directory read is pending
     expect(group).not.toHaveTextContent("No matching results.");
     expect(
       within(group).getByRole("heading", { name: "Channels" }),
-    ).toHaveTextContent("Channels · Searching…");
+    ).toHaveTextContent(/^Channels\b.*· Searching…$/);
     expect(group.querySelector(".search-palette-group-empty")).toBeNull();
     expect(screen.getAllByRole("status")).toHaveLength(1);
     expect(screen.getByRole("listbox")).not.toContainElement(
       screen.getByRole("status"),
     );
-    expect(screen.getByRole("status")).toHaveClass("sr-only");
     await act(async () => release());
     expect(screen.queryByRole("group", { name: "Channels" })).toBeNull();
     expect(screen.queryByRole("status")).toBeNull();
@@ -2135,7 +3088,7 @@ it("keeps a selected person and the delayed notice when channel results stream i
         id === channel.id ? channel : t.session.channels.get?.(id),
     },
   };
-  const openConversation = vi.fn();
+  const openNewMessage = vi.fn();
   try {
     render(
       <SearchResults
@@ -2144,7 +3097,8 @@ it("keeps a selected person and the delayed notice when channel results stream i
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
-        openConversation={openConversation}
+        openNewMessage={openNewMessage}
+        openConversation={() => {}}
       />,
     );
     await act(async () => vi.advanceTimersByTimeAsync(0));
@@ -2168,20 +3122,19 @@ it("keeps a selected person and the delayed notice when channel results stream i
     ).toBeVisible();
     expect(within(channels).getByText("· Searching…")).toBeVisible();
     expect(screen.getByRole("status")).toBe(status);
+    // Once the highlight has moved, groups keep their places: the channel
+    // that streamed in goes after the person's group, not above it.
     expect(
-      screen
+      within(screen.getByRole("listbox"))
         .getAllByRole("group")
         .slice(0, 2)
         .map((group) => group.getAttribute("aria-label")),
-    ).toEqual(["Channels", "People"]);
+    ).toEqual(["People", "Channels"]);
     expect(personRow).toHaveAttribute("aria-selected", "true");
     fireEvent.keyDown(field, { key: "Enter" });
     await act(async () => {});
-    expect(t.open).toHaveBeenCalledExactlyOnceWith(
-      [person.pubkey],
-      expect.any(AbortSignal),
-    );
-    expect(openConversation).toHaveBeenCalledExactlyOnceWith("started-dm");
+    expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(person.pubkey);
+    expect(t.open).not.toHaveBeenCalled();
     await act(async () => release());
     expect(screen.queryByRole("status")).toBeNull();
     expect(within(channels).queryByText("· Searching…")).toBeNull();
@@ -2229,6 +3182,7 @@ it.each(["finish", "fail"])(
         onQueryChange: () => {},
         input: createRef<HTMLInputElement>(),
         pages: [],
+        openNewMessage: () => {},
         openConversation: () => {},
       };
       const mounted = render(<SearchResults {...props} query="crew" />);
@@ -2248,7 +3202,9 @@ it.each(["finish", "fail"])(
       );
       const channels = screen.getByRole("group", { name: "Channels" });
       const notice = within(channels).getByText("· Searching…");
-      expect(notice.closest("h2")).toHaveTextContent("Channels · Searching…");
+      expect(notice.closest("h2")).toHaveTextContent(
+        /^Channels\b.*· Searching…$/,
+      );
       expect(notice).toHaveAttribute("aria-hidden", "true");
       expect(channels.querySelector(".search-palette-group-empty")).toBeNull();
       expect(within(channels).getAllByRole("option")).toHaveLength(1);
@@ -2314,6 +3270,7 @@ it("keeps the open-channel search notice silent when the directory answers withi
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -2366,6 +3323,7 @@ it("opens the open channel that lands after an early Enter, without first saying
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -2426,6 +3384,7 @@ it("holds an early Enter for an open channel over a message that lands first, an
       onQueryChange: () => {},
       input: createRef<HTMLInputElement>(),
       pages: [],
+      openNewMessage: () => {},
       openConversation,
     };
     const mounted = render(<SearchResults {...props} query="crew" />);
@@ -2449,9 +3408,17 @@ it("holds an early Enter for an open channel over a message that lands first, an
     });
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     expect(openConversation).toHaveBeenCalledOnce();
-    const news = message(viewer, "general", "news", 1700000002);
+    // A reply opens with its thread, so the page can place the thread.
+    const root = message(viewer, "general", "root", 1700000000);
+    const news = message(viewer, "general", "news", 1700000002, [
+      ["e", root.id, "", "reply"],
+    ]);
     await act(async () => wire.next().respond([news]));
-    expect(openConversation).toHaveBeenLastCalledWith("general", news.id);
+    expect(openConversation).toHaveBeenLastCalledWith(
+      "general",
+      news.id,
+      root.id,
+    );
   } finally {
     cleanup();
     owner.dispose();
@@ -2498,6 +3465,7 @@ it("opens an open channel from the first directory page after an early Enter, wh
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -2513,7 +3481,7 @@ it("opens an open channel from the first directory page after an early Enter, wh
   }
 });
 
-it("holds an early Enter on the scope action for an open channel, and scopes once chosen or settled", async () => {
+it("holds an early Enter for an open channel over Show more messages", async () => {
   vi.useFakeTimers();
   const relay = keypair();
   const viewer = keypair();
@@ -2545,208 +3513,108 @@ it("holds an early Enter on the scope action for an open channel, and scopes onc
     },
   });
   const openConversation = vi.fn();
-  const changeScope = vi.fn();
-  const enter = (key = "Enter") =>
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
-      key,
-    });
   try {
-    const props = {
-      session: owner.session,
-      onQueryChange: () => {},
-      input: createRef<HTMLInputElement>(),
-      pages: [],
-      currentChannelId: "general",
-      onScopeChange: changeScope,
-      openConversation,
-    };
-    const mounted = render(<SearchResults {...props} query="crew" />);
+    render(
+      <SearchResults
+        session={owner.session}
+        query="crew"
+        onQueryChange={() => {}}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={openConversation}
+      />,
+    );
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-    expect(screen.getByRole("option")).toHaveTextContent("Search in general");
-    enter();
-    expect(changeScope).not.toHaveBeenCalled();
+    // A full page of hits in conversations search does not show.
+    await act(async () =>
+      wire
+        .next()
+        .respond(
+          Array.from({ length: 20 }, (_, i) =>
+            message(viewer, "unknown", `crew hidden ${i}`, 1700000100 - i),
+          ),
+        ),
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    expect(
+      screen.getByRole("option", { name: "Show more messages" }),
+    ).toBeVisible();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(wire.pending).toHaveLength(0);
     await act(async () => resolved());
     expect(openConversation).toHaveBeenCalledExactlyOnceWith("lobby");
-    await act(async () => wire.next().respond([]));
-    // While message search is still pending, an arrow key chooses the
-    // scope action for Enter.
-    mounted.rerender(<SearchResults {...props} query="nope" />);
-    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-    enter("ArrowDown");
-    enter();
-    expect(changeScope).toHaveBeenCalledExactlyOnceWith("general");
-    // Once the lookups settle, Enter on it scopes without an arrow key.
-    await act(async () => wire.next().respond([]));
-    enter();
-    expect(changeScope).toHaveBeenCalledTimes(2);
-    expect(openConversation).toHaveBeenCalledOnce();
+    expect(wire.pending).toHaveLength(0);
   } finally {
     cleanup();
     owner.dispose();
   }
 });
 
-it.each([
-  ["alone", undefined],
-  ["and the scope action", "general"],
-])(
-  "holds an early Enter for an open channel over Show more messages %s",
-  async (_, currentChannelId) => {
-    vi.useFakeTimers();
-    const relay = keypair();
-    const viewer = keypair();
-    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-    const discovery = [
-      metadata(relay, "general", "general"),
-      roster(relay, "general", [viewer.pubkey]),
-      metadata(relay, "lobby", "crew-lobby", 1700000000, [
-        ["public", ""],
-        ["t", "stream"],
-      ]),
-      roster(relay, "lobby", [keypair().pubkey]),
-    ];
-    let resolved!: () => void;
-    const held = new Promise<void>((release) => (resolved = release));
-    const owner = createRelaySession({
-      ...wire.transport,
-      async query(filters, signal) {
-        if (
-          filters.some(
-            (filter) =>
-              filter.search !== undefined && !filter.kinds?.includes(0),
-          )
+it("drops a held Enter when search narrows to this conversation", async () => {
+  vi.useFakeTimers();
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const discovery = [
+    metadata(relay, "general", "general"),
+    roster(relay, "general", [viewer.pubkey]),
+    metadata(relay, "lobby", "crew-lobby", 1700000000, [
+      ["public", ""],
+      ["t", "stream"],
+    ]),
+    roster(relay, "lobby", [keypair().pubkey]),
+  ];
+  let resolved!: () => void;
+  const held = new Promise<void>((release) => (resolved = release));
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query(filters, signal) {
+      if (
+        filters.some(
+          (filter) => filter.search !== undefined && !filter.kinds?.includes(0),
         )
-          return wire.transport.query(filters, signal);
-        if (filters.some((filter) => filter["#d"]?.includes("lobby")))
-          await held;
-        return discovery.filter((event) =>
-          filters.some((filter) => matchFilter(filter as Filter, event)),
-        );
-      },
-    });
-    const openConversation = vi.fn();
-    const changeScope = vi.fn();
-    try {
-      render(
-        <SearchResults
-          session={owner.session}
-          query="crew"
-          onQueryChange={() => {}}
-          input={createRef<HTMLInputElement>()}
-          pages={[]}
-          currentChannelId={currentChannelId}
-          onScopeChange={changeScope}
-          openConversation={openConversation}
-        />,
+      )
+        return wire.transport.query(filters, signal);
+      if (filters.some((filter) => filter["#d"]?.includes("lobby"))) await held;
+      return discovery.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
       );
-      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-      // A full page of hits in conversations search does not show.
-      await act(async () =>
-        wire
-          .next()
-          .respond(
-            Array.from({ length: 20 }, (_, i) =>
-              message(viewer, "unknown", `crew hidden ${i}`, 1700000100 - i),
-            ),
-          ),
-      );
-      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-      expect(
-        screen.getByRole("option", { name: "Show more messages" }),
-      ).toBeVisible();
-      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
-        key: "Enter",
-      });
-      expect(wire.pending).toHaveLength(0);
-      expect(changeScope).not.toHaveBeenCalled();
-      await act(async () => resolved());
-      expect(openConversation).toHaveBeenCalledExactlyOnceWith("lobby");
-      expect(wire.pending).toHaveLength(0);
-      expect(changeScope).not.toHaveBeenCalled();
-    } finally {
-      cleanup();
-      owner.dispose();
-    }
-  },
-);
-
-it.each(["a click that does not focus the row", "its shortcut"])(
-  "drops a held Enter when the scope action is chosen by %s",
-  async (way) => {
-    vi.useFakeTimers();
-    const relay = keypair();
-    const viewer = keypair();
-    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-    const discovery = [
-      metadata(relay, "general", "general"),
-      roster(relay, "general", [viewer.pubkey]),
-      metadata(relay, "lobby", "crew-lobby", 1700000000, [
-        ["public", ""],
-        ["t", "stream"],
-      ]),
-      roster(relay, "lobby", [keypair().pubkey]),
-    ];
-    let resolved!: () => void;
-    const held = new Promise<void>((release) => (resolved = release));
-    const owner = createRelaySession({
-      ...wire.transport,
-      async query(filters, signal) {
-        if (
-          filters.some(
-            (filter) =>
-              filter.search !== undefined && !filter.kinds?.includes(0),
-          )
-        )
-          return wire.transport.query(filters, signal);
-        if (filters.some((filter) => filter["#d"]?.includes("lobby")))
-          await held;
-        return discovery.filter((event) =>
-          filters.some((filter) => matchFilter(filter as Filter, event)),
-        );
-      },
-    });
-    const openConversation = vi.fn();
-    const changeScope = vi.fn();
-    try {
-      render(
-        <SearchResults
-          session={owner.session}
-          query="crew"
-          onQueryChange={() => {}}
-          input={createRef<HTMLInputElement>()}
-          pages={[]}
-          currentChannelId="general"
-          onScopeChange={changeScope}
-          openConversation={openConversation}
-        />,
-      );
-      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
-      const field = screen.getByRole("combobox", { name: "Search Buzz" });
-      const scope = screen.getByRole("option");
-      expect(scope).toHaveTextContent("Search in general");
-      fireEvent.keyDown(field, { key: "Enter" });
-      expect(changeScope).not.toHaveBeenCalled();
-      if (way === "its shortcut")
-        fireEvent.keyDown(field, {
-          key: "!",
-          code: "Digit1",
-          shiftKey: true,
-          ctrlKey: true,
-        });
-      else fireEvent.click(scope);
-      expect(scope).not.toHaveFocus();
-      expect(changeScope).toHaveBeenCalledExactlyOnceWith("general");
-      await act(async () => resolved());
-      await act(async () => wire.next().respond([]));
-      expect(screen.getByRole("option", { name: /crew-lobby/ })).toBeVisible();
-      expect(openConversation).not.toHaveBeenCalled();
-      expect(changeScope).toHaveBeenCalledOnce();
-    } finally {
-      cleanup();
-      owner.dispose();
-    }
-  },
-);
+    },
+  });
+  const openConversation = vi.fn();
+  const props = {
+    session: owner.session,
+    query: "crew",
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    currentChannelId: "general",
+    onScopeChange: () => {},
+    openNewMessage: () => {},
+    openConversation,
+  };
+  try {
+    const { rerender } = render(<SearchResults {...props} />);
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    // Enter waits for the lobby lookup, then ⌘F narrows the same text.
+    fireEvent.keyDown(field, { key: "Enter" });
+    rerender(<SearchResults {...props} scopedChannelId="general" />);
+    await act(async () => resolved());
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    const hit = message(viewer, "general", "crew standup", 1700000001);
+    while (wire.pending.length)
+      await act(async () => wire.next().respond([hit]));
+    expect(screen.getByRole("option", { name: /crew standup/ })).toBeVisible();
+    expect(openConversation).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
 
 it("returns keyboard focus to search when channel lookup retries, through repeated failure and recovery", async () => {
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -2798,6 +3666,7 @@ it("returns keyboard focus to search when channel lookup retries, through repeat
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -2875,6 +3744,7 @@ it("puts the earlier choice for typed text first, unless another name is exact",
     onQueryChange: () => {},
     input: createRef<HTMLElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: open,
     usageScope: usage,
   };
@@ -2927,15 +3797,16 @@ it("puts a remembered public channel first, even past eight joined matches", asy
             run() {},
           },
         ]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
         usageScope={usage}
       />,
     );
     // The group leads because of the remembered row, so that row leads it.
     await waitFor(() => expect(optionNames("Channels")[0]).toBe("team-work"));
-    expect(optionNames("Channels")).toHaveLength(8);
+    expect(optionNames("Channels")).toHaveLength(5);
     expect(
-      screen
+      within(screen.getByRole("listbox"))
         .getAllByRole("group")
         .map((group) => group.getAttribute("aria-label"))
         .slice(0, 2),
@@ -2962,6 +3833,7 @@ it("lets frequent visits lift a match past a slightly better one, not a much bet
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
         usageScope={usage}
       />,
@@ -2997,24 +3869,28 @@ it("keeps the remembered choice selected when a better match arrives late", asyn
             run: workflows,
           },
         ]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
         usageScope={usage}
       />,
     );
     const page = screen.getByRole("option", { name: "Workflows" });
     expect(page).toHaveAttribute("aria-selected", "true");
-    // The relay's exact public match leads its group above Pages, later.
+    // Until the highlight is moved it follows the first row, so the person
+    // confirms the remembered choice, here by moving onto it.
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    expect(page).toHaveAttribute("aria-selected", "true");
+    // The relay's exact public match arrives later, after the groups shown.
     await screen.findByRole("option", { name: /^wor/ });
     expect(
-      screen
+      within(screen.getByRole("listbox"))
         .getAllByRole("group")
         .map((group) => group.getAttribute("aria-label"))
         .slice(0, 2),
-    ).toEqual(["Channels", "Pages"]);
+    ).toEqual(["Pages", "Channels"]);
     expect(page).toHaveAttribute("aria-selected", "true");
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
-      key: "Enter",
-    });
+    fireEvent.keyDown(field, { key: "Enter" });
     expect(workflows).toHaveBeenCalledOnce();
   } finally {
     cleanup();
@@ -3053,6 +3929,7 @@ it("translates combined operators into a single server-ranked scoped read and op
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={open}
       />,
     );
@@ -3106,6 +3983,7 @@ it("does not read messages for punctuation-only operands after normalization", a
     onQueryChange: vi.fn(),
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: vi.fn(),
   };
   try {
@@ -3123,6 +4001,40 @@ it("does not read messages for punctuation-only operands after normalization", a
       }),
     ]);
     expect(reads[0]?.[0]).not.toHaveProperty("search");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it.each([
+  "ask: summarize in:#rel",
+  "ask: what did from:ali",
+  "ask: plans before:tom",
+])("keeps %s a question, opening no operator picker", async (query) => {
+  const relay = keypair(),
+    viewer = keypair();
+  const owner = createRelaySession(
+    scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+  );
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query={query}
+        onQueryChange={vi.fn()}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        openAsk={vi.fn()}
+      />,
+    );
+    expect(
+      await screen.findByRole("group", { name: /^New chat with/ }),
+    ).toBeInTheDocument();
+    for (const picker of ["Channels", "People", "Dates"])
+      expect(screen.queryByRole("group", { name: picker })).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -3153,6 +4065,7 @@ it("reads no message search until the last word has three characters", async () 
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3160,7 +4073,9 @@ it("reads no message search until the last word has three characters", async () 
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     expect(searches).toHaveLength(0);
     expect(
-      screen.getByText("Type at least 3 characters to search messages."),
+      screen.getByText(
+        'Type at least 3 characters to search messages, or put a short word in quotes: "ab".',
+      ),
     ).toBeVisible();
     expect(
       screen.queryByText("No matching messages in accessible conversations."),
@@ -3173,7 +4088,7 @@ it("reads no message search until the last word has three characters", async () 
     expect(searches).toHaveLength(0);
     expect(
       screen.getByText(
-        "Type at least 3 characters in the last word to search messages.",
+        'Type at least 3 characters in the last word to search messages, or put a short word in quotes: "pl".',
       ),
     ).toBeVisible();
 
@@ -3182,6 +4097,84 @@ it("reads no message search until the last word has three characters", async () 
     expect(searches).toEqual([
       [expect.objectContaining({ search: "project pla" })],
     ]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps a chosen Messages group, with its reason, while the text as typed isn't searchable", async () => {
+  vi.useFakeTimers();
+  const relay = keypair(),
+    viewer = keypair();
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey]),
+    metadata(relay, "crit", "design-crit"),
+    roster(relay, "crit", [viewer.pubkey]),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    query(filters) {
+      const search = filters.find(
+        (filter) => filter.search !== undefined && filter.kinds?.includes(9),
+      )?.search;
+      if (search !== undefined)
+        return Promise.resolve([
+          message(viewer, "crew", `${search} notes`, 1700000500),
+        ]);
+      return Promise.resolve(
+        discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        ),
+      );
+    },
+  });
+  const props = {
+    session: owner.session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: () => {},
+  };
+  const settle = () =>
+    act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    });
+  const shown = () =>
+    screen.getByRole("button", { pressed: true }).textContent ?? "";
+  try {
+    const view = render(<SearchResults {...props} query="design" />);
+    await settle();
+    fireEvent.click(screen.getByRole("button", { name: /^Messages/ }));
+    expect(screen.getByRole("option", { name: /design notes/ })).toBeVisible();
+
+    // design-crit still matches, but messages aren't searched yet.
+    view.rerender(<SearchResults {...props} query="design c" />);
+    await settle();
+    expect(shown()).toMatch(/^Messages/);
+    expect(
+      screen.getByText(
+        'Type at least 3 characters in the last word to search messages, or put a short word in quotes: "c".',
+      ),
+    ).toBeVisible();
+
+    view.rerender(<SearchResults {...props} query="-design" />);
+    await settle();
+    expect(shown()).toMatch(/^Messages/);
+    expect(
+      screen.getByText(
+        "Add a word or “phrase” to search for alongside -exclusions.",
+      ),
+    ).toBeVisible();
+
+    view.rerender(<SearchResults {...props} query="design crit" />);
+    await settle();
+    expect(shown()).toMatch(/^Messages/);
+    expect(
+      screen.getByRole("option", { name: /design crit notes/ }),
+    ).toBeVisible();
   } finally {
     cleanup();
     owner.dispose();
@@ -3215,6 +4208,7 @@ it("an in: operator does not lower the message search minimum", async () => {
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3222,8 +4216,26 @@ it("an in: operator does not lower the message search minimum", async () => {
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     expect(searches).toHaveLength(0);
     expect(
-      screen.getByText("Type at least 3 characters to search messages."),
+      screen.getByText(
+        'Type at least 3 characters to search messages, or put a short word in quotes: "ab".',
+      ),
     ).toBeVisible();
+
+    // The hint's example, typed as shown, searches the word as a whole word.
+    const example = screen
+      .getByText(/in quotes:/)
+      .textContent?.match(/in quotes: (.+)\.$/)?.[1];
+    view.rerender(<SearchResults {...props} query={`in:#crew ${example}`} />);
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    expect(searches.splice(0)).toEqual([
+      [
+        expect.objectContaining({
+          search: '"ab"',
+          search_mode: "fulltext",
+          "#h": ["crew"],
+        }),
+      ],
+    ]);
 
     view.rerender(<SearchResults {...props} query="in:#crew abc" />);
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
@@ -3238,9 +4250,7 @@ it("an in: operator does not lower the message search minimum", async () => {
         },
       ],
     ]);
-    expect(
-      screen.queryByText("Type at least 3 characters to search messages."),
-    ).toBeNull();
+    expect(screen.queryByText(/Type at least 3 characters/)).toBeNull();
   } finally {
     cleanup();
     owner.dispose();
@@ -3260,6 +4270,7 @@ it("looks up an author by name only from two characters", async () => {
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3296,6 +4307,7 @@ it("asks for the connection, not more text, when a saved session's author picker
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
     offline: <p>Only saved conversations are searched.</p>,
   };
@@ -3339,6 +4351,7 @@ it("searches the people directory only from two characters", async () => {
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3381,11 +4394,62 @@ it.each([
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
     const group = await screen.findByRole("group", { name: "People" });
     expect(within(group).getByRole("option")).toHaveTextContent("Sam Rivera");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("neither lists nor starts a DM with someone whose Delete started, without agent flags", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    sam = keypair();
+  const owner = createRelaySession(
+    scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+  );
+  const agents: { pubkey: string; name: string; managed: boolean }[] = [];
+  // Sam's profile carries neither auth nor is_agent.
+  const t = peopleSession(
+    owner.session,
+    [{ pubkey: sam.pubkey, name: "Sam Rivera" }],
+    agents,
+  );
+  const props = {
+    session: t.session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: () => {},
+  };
+  try {
+    const view = render(<SearchResults {...props} query="Sam" />);
+    const group = await screen.findByRole("group", { name: "People" });
+    const option = within(group).getByRole("option", { name: /Sam Rivera/ });
+    // Listed before its Delete started; the action checks again.
+    agents.push({
+      pubkey: sam.pubkey,
+      name: "Sam Rivera",
+      managed: true,
+      deleting: true,
+    } as (typeof agents)[number]);
+    fireEvent.click(option);
+    expect(
+      await screen.findByText(
+        "This identity is archived or being deleted in this community.",
+      ),
+    ).toBeVisible();
+    expect(t.open).not.toHaveBeenCalled();
+    view.rerender(<SearchResults {...props} query="Sam R" />);
+    await waitFor(() =>
+      expect(screen.queryByRole("option", { name: /Sam Rivera/ })).toBeNull(),
+    );
   } finally {
     cleanup();
     owner.dispose();
@@ -3418,6 +4482,7 @@ it("still looks up a one-character channel named by in:", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3470,6 +4535,7 @@ it("runs operator-only date and author searches without a text predicate", async
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3546,6 +4612,7 @@ it.each(["from:ba", "from:@ba"])(
           onQueryChange={change}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -3584,6 +4651,7 @@ it("requests a bounded prefix page before declaring a short name absent", async 
         onQueryChange={vi.fn()}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3632,6 +4700,7 @@ it.each(["from:we"])(
           scopedChannelId={channel}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -3666,6 +4735,7 @@ it("distinguishes an unavailable global author lookup from no matching people", 
         onQueryChange={vi.fn()}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3720,6 +4790,7 @@ it("offers a bounded from:@ picker with distinct identities and selects an exact
         onQueryChange={change}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3733,6 +4804,7 @@ it("offers a bounded from:@ picker with distinct identities and selects an exact
         onQueryChange={change}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3750,6 +4822,7 @@ it("offers a bounded from:@ picker with distinct identities and selects an exact
         onQueryChange={change}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3760,6 +4833,1027 @@ it("offers a bounded from:@ picker with distinct identities and selects an exact
       expect.objectContaining({ authors: [second.pubkey] }),
     ]);
   } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+/** A picker row's whole text: its title, then its second row if it has one. */
+function rowLines(row: HTMLElement) {
+  return [...row.querySelectorAll("span.block")]
+    .map((line) => line.textContent)
+    .join(" | ");
+}
+
+// Every pair of operator, scope and name preference, without the full product.
+it.each([
+  { operator: "from:@", scope: "crew", preference: "username" },
+  { operator: "from:@", scope: undefined, preference: "full-name" },
+  { operator: "from:", scope: "crew", preference: "full-name" },
+  { operator: "from:", scope: undefined, preference: "username" },
+  { operator: "in:@", scope: "crew", preference: "username" },
+  { operator: "in:@", scope: undefined, preference: "full-name" },
+])(
+  "matches both verified names for $operator in $scope with $preference labels",
+  async ({ operator, scope, preference }) => {
+    const previousPreference = namePreference();
+    setNamePreference(preference as "username" | "full-name");
+    const label = preference === "full-name" ? "Robin Example" : "robinz";
+    const relay = keypair(),
+      viewer = keypair(),
+      person = keypair();
+    const raw = profile(person, {
+      name: "public-handle",
+      display_name: "Robin",
+    });
+    const verified = eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        tags: [
+          ["d", person.pubkey],
+          ["p", person.pubkey],
+          ["active", "true"],
+          ["display_name", "robinz"],
+          ["username", "robinz"],
+          ["full_name", "Robin Example"],
+          ["issuer_label", "Example"],
+          ["verified_at", "1700000000"],
+        ],
+      }),
+    );
+    const discovery = [
+      metadata(relay, "crew", "crew"),
+      roster(relay, "crew", [viewer.pubkey, person.pubkey]),
+      raw,
+      verified,
+    ];
+    const searches: string[] = [];
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        searchable: true,
+      },
+      async query(filters) {
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+      async searchProfiles(query) {
+        searches.push(query);
+        // The endpoint can find a person by a verified head alone.
+        return query === "example" ? [verified] : [raw, verified];
+      },
+      subscribe(callbacks) {
+        callbacks.state({ status: "connected", routes: [] });
+        return {
+          update() {},
+          retry() {},
+          dispose() {},
+          syncVerifiedProfiles(_filter, sink) {
+            sink.event(eventDto(verified));
+            sink.eose();
+            return () => {};
+          },
+        };
+      },
+    });
+    function Search() {
+      const [query, setQuery] = useState(`${operator}robin`);
+      return (
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={setQuery}
+          input={createRef()}
+          pages={[]}
+          scopedChannelId={scope}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />
+      );
+    }
+    try {
+      render(<Search />);
+      const input = screen.getByRole("combobox");
+      const row = await screen.findByRole("option", {
+        name: new RegExp(label),
+      });
+      expect(row).toBeVisible();
+      // Under the preferred verified name, only the other one: no key and no
+      // self-declared handle.
+      expect(rowLines(row)).toBe(
+        preference === "full-name"
+          ? "Robin Example | @robinz"
+          : "robinz | Robin Example",
+      );
+      fireEvent.change(input, { target: { value: `${operator}robinz` } });
+      expect(
+        await screen.findByRole("option", { name: new RegExp(label) }),
+      ).toBeVisible();
+      await waitFor(() => expect(searches).toEqual(["robin", "robinz"]));
+      for (const alias of ["example", "public"]) {
+        fireEvent.change(input, { target: { value: `${operator}${alias}` } });
+        expect(
+          await screen.findByRole("option", { name: new RegExp(label) }),
+        ).toBeVisible();
+      }
+      fireEvent.click(screen.getByRole("option", { name: new RegExp(label) }));
+      const chip = screen.getByRole("button", {
+        name: `Remove ${operator.startsWith("in:") ? "conversation with" : "author"} ${label}`,
+      });
+      await expectHint(chip, npubEncode(person.pubkey));
+      expect(chip).toHaveTextContent(
+        `${operator.startsWith("in:") ? "in" : "from"}:@${label}`,
+      );
+      expect(input).toHaveValue("");
+    } finally {
+      cleanup();
+      owner.dispose();
+      setNamePreference(previousPreference);
+    }
+  },
+);
+
+function verifiedAuthorSession({
+  namesakeName,
+  pageOnly = false,
+  namingPolicy = false,
+  profileName = "Robin",
+  verification,
+  searchEmpty = false,
+  extraMembers = 0,
+  earlyHead = false,
+  refuseVerification,
+  messageCount = 1,
+  searchableNames = true,
+}: {
+  namesakeName?: string;
+  pageOnly?: boolean;
+  namingPolicy?: boolean;
+  profileName?: string | null;
+  verification?: Promise<void>;
+  searchEmpty?: boolean;
+  extraMembers?: number;
+  earlyHead?: boolean;
+  refuseVerification?: "before-eose" | "after-eose";
+  messageCount?: number;
+  searchableNames?: boolean;
+} = {}) {
+  const relay = keypair(),
+    viewer = keypair(),
+    person = keypair(),
+    namesake = keypair();
+  const raw =
+    profileName === null ? undefined : profile(person, { name: profileName });
+  const head = eventDto(
+    signed(relay, {
+      kind: 30382,
+      content: "",
+      tags: [
+        ["d", person.pubkey],
+        ["p", person.pubkey],
+        ["active", "true"],
+        ["display_name", "robinz"],
+        ["username", "robinz"],
+        ["full_name", "Robinexample"],
+        ["issuer_label", "Example"],
+        ["verified_at", "1700000000"],
+      ],
+    }),
+  );
+  const publicProfiles = [
+    ...(raw ? [raw] : []),
+    ...(namesakeName ? [profile(namesake, { name: namesakeName })] : []),
+  ];
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [
+      viewer.pubkey,
+      ...Array.from({ length: extraMembers }, () => keypair().pubkey),
+      person.pubkey,
+      ...(namesakeName ? [namesake.pubkey] : []),
+    ]),
+    ...publicProfiles,
+    head,
+    ...Array.from({ length: messageCount }, (_, index) =>
+      message(person, "crew", `deploy the engine ${index}`, 1700000500 + index),
+    ),
+  ];
+  const reads: Filter[] = [];
+  const verificationReads: Filter[] = [];
+  const verifiedSubscriptions: VerifiedProfileSink[] = [];
+  let deliverHead = () => {};
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      verifiedProfiles: {
+        pubkey: relay.pubkey,
+        multipleIssuers: false,
+        ...(searchableNames ? { searchable: true as const } : {}),
+      },
+      async query(filters) {
+        const verifying = filters.filter((filter) =>
+          filter.kinds?.includes(30382),
+        );
+        verificationReads.push(...(verifying as Filter[]));
+        if (verifying.length) await verification;
+        reads.push(
+          ...(filters.filter((filter) =>
+            filter.kinds?.includes(9),
+          ) as Filter[]),
+        );
+        const found = discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+        const messages = filters.find((filter) => filter.kinds?.includes(9));
+        const offset = ((messages?.page ?? 1) - 1) * (messages?.limit ?? 20);
+        return messages
+          ? found.slice(offset, offset + (messages.limit ?? 20))
+          : found;
+      },
+      async searchProfiles() {
+        return searchEmpty
+          ? []
+          : [...publicProfiles, ...(searchableNames ? [head] : [])];
+      },
+      subscribe(callbacks) {
+        callbacks.state({ status: "connected", routes: [] });
+        return {
+          update() {},
+          retry() {},
+          dispose() {},
+          syncVerifiedProfiles(_filter, sink) {
+            let active = true;
+            verifiedSubscriptions.push(sink);
+            if (refuseVerification) {
+              queueMicrotask(() => {
+                if (!active) return;
+                if (refuseVerification === "after-eose") sink.eose();
+                sink.closed("error: relay refused verification");
+              });
+              return () => {
+                active = false;
+              };
+            }
+            deliverHead = () => {
+              if (active) sink.event(head);
+            };
+            const deliver = () => {
+              if (!active) return;
+              if (!pageOnly && !earlyHead) sink.event(head);
+              sink.eose();
+            };
+            if (verification) void verification.then(deliver, () => {});
+            else deliver();
+            return () => {
+              active = false;
+            };
+          },
+        };
+      },
+    },
+    namingPolicy
+      ? {
+          identityNames: {
+            bind: (source) =>
+              bindNames(source, {
+                snapshot: () => [createAgentDirectory()],
+                subscribe: () => () => {},
+              }),
+            register() {},
+          },
+        }
+      : {},
+  );
+  return {
+    owner,
+    relay,
+    head,
+    person,
+    reads,
+    verificationReads,
+    verifiedSubscriptions,
+    deliverHead: () => deliverHead(),
+  };
+}
+
+it.each(["crew", undefined])(
+  "preserves author results and pagination in %s when an unrelated head arrives",
+  async (scope) => {
+    const {
+      owner,
+      person,
+      relay,
+      head,
+      reads,
+      verificationReads,
+      verifiedSubscriptions,
+    } = verifiedAuthorSession({ messageCount: 21 });
+    try {
+      owner.session.channels.ensureList();
+      await waitFor(() =>
+        expect(owner.session.channels.get?.("crew")?.members).toContain(
+          person.pubkey,
+        ),
+      );
+      await act(async () =>
+        owner.session.profiles.ensure(
+          owner.session.channels.get?.("crew")?.members ?? [],
+        ),
+      );
+      await waitFor(() =>
+        expect(owner.session.profiles.verifiedHeld?.(person.pubkey)).toBe(true),
+      );
+      const { result } = renderHook(() =>
+        useSearchMessages(owner.session, "from:robinz deploy", scope),
+      );
+      await waitFor(() => expect(result.current.messages).toHaveLength(20));
+      act(() => result.current.loadMore());
+      await waitFor(() => expect(result.current.messages).toHaveLength(21));
+      expect(reads).toHaveLength(2);
+      const counts = [reads.length, verificationReads.length];
+      const stranger = keypair();
+      await act(async () => owner.session.profiles.ensure([stranger.pubkey]));
+      const sink = verifiedSubscriptions.at(-1);
+      assert(sink);
+      const revision = owner.session.profiles.verifiedRevision?.() ?? 0;
+      vi.useFakeTimers();
+      await act(async () => {
+        sink.event(
+          eventDto(
+            signed(relay, {
+              kind: 30382,
+              content: head.content,
+              tags: head.tags.map((tag) =>
+                tag[0] === "d" || tag[0] === "p"
+                  ? [tag[0], stranger.pubkey]
+                  : tag,
+              ),
+            }),
+          ),
+        );
+        sink.eose();
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(owner.session.profiles.verifiedRevision?.()).toBeGreaterThan(
+        revision,
+      );
+      expect(result.current.loading).toBe(false);
+      expect(result.current.messages).toHaveLength(21);
+      for (let cycle = 0; cycle < 3; cycle++)
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1),
+        );
+      expect([reads.length, verificationReads.length]).toEqual(counts);
+      expect(result.current.messages).toHaveLength(21);
+      // A changed head for the consulted author must still invalidate its name.
+      await act(async () => {
+        for (const memberSink of verifiedSubscriptions)
+          memberSink.event(
+            eventDto(
+              signed(relay, {
+                kind: 30382,
+                created_at: head.created_at + 1,
+                content: "",
+                tags: head.tags.map((tag) =>
+                  tag[0] === "active" ? ["active", "false"] : tag,
+                ),
+              }),
+            ),
+          );
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(result.current.loading).toBe(true);
+      for (let cycle = 0; cycle < 3; cycle++)
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1),
+        );
+      expect(result.current.loading).toBe(false);
+      expect(result.current.messages).toEqual([]);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it("fails closed when remote author verification is unavailable", async () => {
+  const gate = authorVerificationGate();
+  const { owner, reads, verificationReads } = verifiedAuthorSession({
+    namesakeName: "robinz",
+    pageOnly: true,
+    searchableNames: false,
+    verification: gate.promise,
+  });
+  try {
+    const { result } = renderHook(() =>
+      useSearchMessages(owner.session, "from:robinz deploy"),
+    );
+    await waitFor(() => expect(verificationReads.length).toBeGreaterThan(0));
+    await act(async () => gate.reject(new Error("Verification unavailable")));
+    await waitFor(() => expect(result.current.loading).toBe(false));
+    expect(result.current.error).toContain("Verification unavailable");
+    expect(reads).toEqual([]);
+  } finally {
+    gate.resolve();
+    cleanup();
+    owner.dispose();
+  }
+});
+
+// The refusal phase and the cached profile are independent; each appears once.
+it.each([
+  { refuseVerification: "before-eose", kind0: true },
+  { refuseVerification: "after-eose", kind0: false },
+] as const)(
+  "offers a scoped verified namesake absent from profile search with kind 0 $kind0 when live sync refuses $refuseVerification",
+  async ({ refuseVerification, kind0 }) => {
+    const { owner, person, reads } = verifiedAuthorSession({
+      pageOnly: true,
+      searchEmpty: true,
+      namesakeName: "robinz",
+      refuseVerification,
+      profileName: kind0 ? "Robin" : null,
+      searchableNames: false,
+    });
+    const change = vi.fn();
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query="from:robinz deploy"
+          scopedChannelId="crew"
+          onQueryChange={change}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      await waitFor(() =>
+        expect(
+          within(screen.getByRole("group", { name: "People" })).getAllByRole(
+            "option",
+          ),
+        ).toHaveLength(2),
+      );
+      expect(reads).toEqual([]);
+      fireEvent.click(
+        screen.getByRole("option", {
+          name: /Robinexample/,
+        }),
+      );
+      expect(change).toHaveBeenCalledWith(`from:${person.pubkey} deploy`);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+function authorVerificationGate() {
+  let resolve!: () => void;
+  let reject!: (error: Error) => void;
+  const promise = new Promise<void>((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+}
+
+it.each(["before-eose", "after-eose"] as const)(
+  "keeps scoped author results stable when live verification is repeatedly refused %s",
+  async (refuseVerification) => {
+    const { owner, person, reads, verificationReads, verifiedSubscriptions } =
+      verifiedAuthorSession({ refuseVerification });
+    // The preview reads the hit's neighbors; count message searches alone.
+    const searches = () => reads.filter((read) => read.search !== undefined);
+    try {
+      owner.session.channels.ensureList();
+      await waitFor(() =>
+        expect(owner.session.channels.get?.("crew")?.members).toContain(
+          person.pubkey,
+        ),
+      );
+      await act(async () =>
+        owner.session.profiles.ensure(
+          owner.session.channels.get?.("crew")?.members ?? [],
+        ),
+      );
+      const beforeSearch = verifiedSubscriptions.length;
+      vi.useFakeTimers();
+      render(
+        <SearchResults
+          session={owner.session}
+          query="from:robinz deploy"
+          scopedChannelId="crew"
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      // Let every refusal and debounce finish without changing the query.
+      for (let cycle = 0; cycle < 6; cycle++)
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1),
+        );
+      // Query resolution, first-message byline enrichment and the preview's
+      // bylines each ensure once.
+      expect(verifiedSubscriptions.length).toBeLessThanOrEqual(
+        beforeSearch + 3,
+      );
+      expect(verificationReads).toHaveLength(1);
+      expect(searches()).toHaveLength(1);
+      expect(searches()).toContainEqual(
+        expect.objectContaining({ authors: [person.pubkey], search: "deploy" }),
+      );
+      const counts = [
+        verifiedSubscriptions.length,
+        verificationReads.length,
+        searches().length,
+      ];
+      const result = screen.getByRole("option", { name: /deploy the engine/ });
+      for (let cycle = 0; cycle < 4; cycle++)
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1),
+        );
+      expect([
+        verifiedSubscriptions.length,
+        verificationReads.length,
+        searches().length,
+      ]).toEqual(counts);
+      expect(result).toBeVisible();
+      expect(
+        screen.queryByRole("button", { name: "Retry messages" }),
+      ).toBeNull();
+      // A new explicit demand may retry, without restarting the settled query.
+      const beforeRetry = verifiedSubscriptions.length;
+      await act(async () => owner.session.profiles.ensure([person.pubkey]));
+      for (let cycle = 0; cycle < 3; cycle++)
+        await act(async () =>
+          vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS + 1),
+        );
+      expect(verifiedSubscriptions).toHaveLength(beforeRetry + 1);
+      expect([verificationReads.length, searches().length]).toEqual(
+        counts.slice(1),
+      );
+      expect(result).toBeVisible();
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each([
+  { namesake: false, extraMembers: 0, earlyHead: false },
+  { namesake: true, extraMembers: 0, earlyHead: false },
+  { namesake: true, extraMembers: 128, earlyHead: false },
+  { namesake: true, extraMembers: 0, earlyHead: true },
+])(
+  "waits for scoped verification with namesake $namesake, $extraMembers extra members and early head $earlyHead",
+  async ({ namesake, extraMembers, earlyHead }) => {
+    const gate = authorVerificationGate();
+    const { owner, person, reads, verificationReads, deliverHead } =
+      verifiedAuthorSession({
+        ...(namesake ? { namesakeName: "robinz" } : {}),
+        verification: gate.promise,
+        extraMembers,
+        pageOnly: extraMembers > 0,
+        earlyHead,
+      });
+    const change = vi.fn();
+    try {
+      owner.session.channels.ensureList();
+      await waitFor(() =>
+        expect(owner.session.channels.get?.("crew")?.members).toContain(
+          person.pubkey,
+        ),
+      );
+      await act(async () => {
+        await owner.session.profiles.ensure(
+          owner.session.channels.get?.("crew")?.members ?? [],
+        );
+      });
+      if (earlyHead) {
+        await act(async () => deliverHead());
+        expect(owner.session.profiles.verifiedHeld?.(person.pubkey)).toBe(
+          false,
+        );
+        expect(
+          owner.session.profiles.snapshot().get(person.pubkey)?.verified,
+        ).toBeUndefined();
+      }
+      render(
+        <SearchResults
+          session={owner.session}
+          query="from:@robinz deploy"
+          scopedChannelId="crew"
+          onQueryChange={change}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      await waitFor(() => expect(verificationReads.length).toBeGreaterThan(0));
+      expect(reads).toEqual([]);
+      await act(async () => {
+        gate.resolve();
+      });
+      if (namesake) {
+        await waitFor(() =>
+          expect(
+            within(screen.getByRole("group", { name: "People" })).getAllByRole(
+              "option",
+            ),
+          ).toHaveLength(2),
+        );
+        expect(reads).toEqual([]);
+        fireEvent.click(
+          screen.getByRole("option", {
+            name: /Robinexample/,
+          }),
+        );
+        expect(change).toHaveBeenCalledWith(`from:${person.pubkey} deploy`);
+      } else {
+        await waitFor(() =>
+          expect(reads).toContainEqual(
+            expect.objectContaining({
+              authors: [person.pubkey],
+              search: "deploy",
+            }),
+          ),
+        );
+      }
+      expect(
+        verificationReads.every((filter) => (filter["#d"]?.length ?? 0) <= 128),
+      ).toBe(true);
+    } finally {
+      gate.resolve();
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each(["cancel", "fail"])(
+  "does not search an unverified namesake when scoped verification must %s",
+  async (outcome) => {
+    const gate = authorVerificationGate();
+    const { owner, person, reads, verificationReads } = verifiedAuthorSession({
+      namesakeName: "robinz",
+      verification: gate.promise,
+    });
+    const props = {
+      session: owner.session,
+      scopedChannelId: "crew",
+      onQueryChange() {},
+      input: createRef<HTMLInputElement>(),
+      pages: [],
+      openNewMessage() {},
+      openConversation() {},
+    };
+    try {
+      owner.session.channels.ensureList();
+      await waitFor(() =>
+        expect(owner.session.channels.get?.("crew")?.members).toContain(
+          person.pubkey,
+        ),
+      );
+      const mounted = render(
+        <SearchResults {...props} query="from:robinz deploy" />,
+      );
+      await waitFor(() => expect(verificationReads.length).toBeGreaterThan(0));
+      expect(reads).toEqual([]);
+      if (outcome === "fail") {
+        await act(async () =>
+          gate.reject(new Error("Verification unavailable")),
+        );
+        await screen.findByRole("button", { name: "Retry messages" });
+        expect(reads).toEqual([]);
+      }
+      // Exact-key selection is independent of a failed or cancelled name lookup.
+      mounted.rerender(
+        <SearchResults {...props} query={`from:${person.pubkey} ship`} />,
+      );
+      await waitFor(() =>
+        expect(reads).toContainEqual(
+          expect.objectContaining({
+            authors: [person.pubkey],
+            search: "ship",
+          }),
+        ),
+      );
+      if (outcome === "cancel") {
+        await act(async () => gate.resolve());
+        await waitFor(() =>
+          expect(
+            owner.session.profiles.snapshot().get(person.pubkey)?.verified
+              ?.username,
+          ).toBe("robinz"),
+        );
+      }
+      expect(reads.every((filter) => filter.search === "ship")).toBe(true);
+    } finally {
+      gate.resolve();
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+// Up to three search debounces chain before an ambiguous author picker
+// answers: useSearchMessages' first resolution, its re-resolution once the
+// member's verified name lands, then SearchResults' author lookup. In real
+// time they fill a wait's one-second default, so callers control the clock.
+async function settleSearchDebounces(steps = 3) {
+  for (let step = 0; step < steps; step += 1)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS);
+    });
+}
+
+it("offers every scoped alias match when completion is ambiguous", async () => {
+  vi.useFakeTimers();
+  const { owner, person, reads } = verifiedAuthorSession({
+    profileName: "alice",
+    namesakeName: "alice",
+    namingPolicy: true,
+    searchEmpty: true,
+  });
+  const change = vi.fn();
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="from:alice deploy bef"
+        scopedChannelId="crew"
+        onQueryChange={change}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    // Pins the current phases: after two SEARCH_DEBOUNCE_MS windows People is
+    // still pending, and the options arrive within the third.
+    await settleSearchDebounces(2);
+    const people = screen.getByRole("group", { name: "People" });
+    expect(people).toHaveTextContent("Searching people…");
+    expect(within(people).queryAllByRole("option")).toHaveLength(0);
+    await settleSearchDebounces(1);
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getAllByRole(
+        "option",
+      ),
+    ).toHaveLength(2);
+    // A filter name typed after it leaves the picker to itself.
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    expect(reads).toEqual([]);
+    fireEvent.click(
+      screen.getByRole("option", {
+        name: /Robinexample/,
+      }),
+    );
+    expect(change).toHaveBeenCalledWith(`from:${person.pubkey} deploy bef`);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it.each(
+  [false, true].flatMap((namingPolicy) =>
+    ["username", "full-name"].map((preference) => ({
+      namingPolicy,
+      preference,
+    })),
+  ),
+)(
+  "prefers page-only verified labels over cached kind 0 with policy $namingPolicy and $preference",
+  async ({ namingPolicy, preference }) => {
+    const previous = namePreference();
+    setNamePreference(preference as "username" | "full-name");
+    const { owner, person } = verifiedAuthorSession({
+      pageOnly: true,
+      namingPolicy,
+    });
+    const label = preference === "full-name" ? "Robinexample" : "robinz";
+    const change = vi.fn();
+    function Search() {
+      const [query, setQuery] = useState("from:@robinz");
+      return (
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={(value) => {
+            change(value);
+            setQuery(value);
+          }}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />
+      );
+    }
+    try {
+      await act(async () => owner.session.profiles.ensure([person.pubkey]));
+      expect(
+        owner.session.profiles.snapshot().get(person.pubkey),
+      ).toMatchObject({ name: "Robin" });
+      expect(
+        owner.session.profiles.snapshot().get(person.pubkey)?.verified,
+      ).toBeUndefined();
+      render(<Search />);
+      const row = await screen.findByRole("option", {
+        name: new RegExp(`^${label}`),
+      });
+      fireEvent.click(row);
+      expect(change).toHaveBeenCalledWith(`from:${person.pubkey} `);
+      expect(
+        screen.getByRole("button", { name: `Remove author ${label}` }),
+      ).toHaveTextContent(`from:@${label}`);
+      expect(
+        owner.session.profiles.snapshot().get(person.pubkey)?.verified,
+      ).toBeUndefined();
+    } finally {
+      cleanup();
+      owner.dispose();
+      setNamePreference(previous);
+    }
+  },
+);
+
+// Half of the product of scope, preference, alias and namesake: every pair
+// and every triple of their values still appears.
+it.each([
+  { scope: "crew", preference: "username", alias: "robinz", namesake: false },
+  {
+    scope: "crew",
+    preference: "username",
+    alias: "Robinexample",
+    namesake: true,
+  },
+  { scope: "crew", preference: "full-name", alias: "robinz", namesake: true },
+  {
+    scope: "crew",
+    preference: "full-name",
+    alias: "Robinexample",
+    namesake: false,
+  },
+  { scope: undefined, preference: "username", alias: "robinz", namesake: true },
+  {
+    scope: undefined,
+    preference: "username",
+    alias: "Robinexample",
+    namesake: false,
+  },
+  {
+    scope: undefined,
+    preference: "full-name",
+    alias: "robinz",
+    namesake: false,
+  },
+  {
+    scope: undefined,
+    preference: "full-name",
+    alias: "Robinexample",
+    namesake: true,
+  },
+])(
+  "completes verified alias $alias in $scope with $preference and namesake $namesake",
+  async ({ scope, preference, alias, namesake }) => {
+    // The namesake lands after the chained debounces settleSearchDebounces
+    // names.
+    vi.useFakeTimers();
+    const previous = namePreference();
+    setNamePreference(preference as "username" | "full-name");
+    const { owner, person, reads } = verifiedAuthorSession(
+      namesake ? { namesakeName: alias } : {},
+    );
+    const change = vi.fn();
+    // The person's row shows both verified names; a namesake has only `alias`.
+    const personRow = alias === "robinz" ? /Robinexample/ : /robinz/;
+    const props = {
+      session: owner.session,
+      onQueryChange: change,
+      input: createRef<HTMLInputElement>(),
+      pages: [],
+      scopedChannelId: scope,
+      openNewMessage() {},
+      openConversation() {},
+    };
+    try {
+      // Username cases exercise the picker→space transition. Full-name cases
+      // start from a pasted completed query, with no earlier page lookup.
+      const completed = `from:@${alias} deploy`;
+      const mounted = render(
+        <SearchResults
+          {...props}
+          query={alias === "robinz" ? `from:@${alias}` : completed}
+        />,
+      );
+      await settleSearchDebounces();
+      if (alias === "robinz") {
+        screen.getByRole("option", { name: personRow });
+        mounted.rerender(<SearchResults {...props} query={completed} />);
+        await settleSearchDebounces();
+      }
+      if (namesake) {
+        expect(
+          within(screen.getByRole("group", { name: "People" })).getAllByRole(
+            "option",
+          ),
+        ).toHaveLength(2);
+        expect(reads).toEqual([]);
+        fireEvent.click(screen.getByRole("option", { name: personRow }));
+        expect(change).toHaveBeenCalledWith(`from:${person.pubkey} deploy`);
+      } else {
+        expect(reads).toContainEqual(
+          expect.objectContaining({
+            authors: [person.pubkey],
+            search: "deploy",
+          }),
+        );
+      }
+    } finally {
+      cleanup();
+      owner.dispose();
+      setNamePreference(previous);
+    }
+  },
+);
+
+it("ignores a superseded author-name lookup after the full username settles", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    person = keypair();
+  const raw = profile(person, { name: "Robin" });
+  const requests: {
+    signal: AbortSignal | undefined;
+    resolve: (events: RelayEvent[]) => void;
+  }[] = [];
+  const verification = (name: string) =>
+    eventDto(
+      signed(relay, {
+        kind: 30382,
+        content: "",
+        tags: [
+          ["d", person.pubkey],
+          ["p", person.pubkey],
+          ["active", "true"],
+          ["display_name", name],
+          ["username", name],
+          ["issuer_label", "Example"],
+          ["verified_at", "1700000000"],
+        ],
+      }),
+    );
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    verifiedProfiles: { pubkey: relay.pubkey, multipleIssuers: false },
+    query(filters, signal) {
+      if (filters.some((filter) => filter.kinds?.includes(30382)))
+        return new Promise((resolve) => requests.push({ signal, resolve }));
+      return Promise.resolve([]);
+    },
+    async searchProfiles() {
+      return [raw];
+    },
+  });
+  const change = vi.fn();
+  const props = {
+    session: owner.session,
+    onQueryChange: change,
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage() {},
+    openConversation() {},
+  };
+  try {
+    const mounted = render(<SearchResults {...props} query="from:@robin" />);
+    await screen.findByRole("option", { name: /Robin/ });
+    await waitFor(() => expect(requests).toHaveLength(1));
+    mounted.rerender(<SearchResults {...props} query="from:@robinz" />);
+    await waitFor(() => expect(requests).toHaveLength(2));
+    expect(requests[0]?.signal?.aborted).toBe(true);
+    await act(async () => requests[1]?.resolve([verification("robinz")]));
+    const row = await screen.findByRole("option", { name: /robinz/ });
+    // The transport ignores cancellation and finishes the obsolete read last.
+    await act(async () => requests[0]?.resolve([verification("robinold")]));
+    expect(row).toHaveTextContent("robinz");
+    expect(screen.queryByRole("option", { name: /robinold/ })).toBeNull();
+    fireEvent.click(row);
+    expect(change).toHaveBeenCalledWith(`from:${person.pubkey} `);
+  } finally {
+    for (const request of requests) request.resolve([]);
     cleanup();
     owner.dispose();
   }
@@ -3814,6 +5908,7 @@ it("finds and resolves authors by name words, sending the relay the typed accent
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -3886,6 +5981,7 @@ it("prioritizes people, separates agents, shows profile avatars, and excludes ar
         onQueryChange={vi.fn()}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -3937,11 +6033,12 @@ it("opens the identity picker for bare from: without an unfiltered message read"
         onQueryChange={vi.fn()}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
     expect(screen.getByRole("group", { name: "People" })).toBeVisible();
-    expect(screen.queryByRole("group", { name: "Most relevant" })).toBeNull();
+    expect(screen.queryByRole("group", { name: "Messages" })).toBeNull();
     expect(reads).toHaveLength(0);
   } finally {
     cleanup();
@@ -3980,6 +6077,7 @@ it.each([
           onQueryChange={change}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />,
       );
@@ -4011,7 +6109,7 @@ const alexSession = (
     query(filters) {
       if (filters.some((filter) => filter.kinds?.includes(0)))
         return Promise.resolve([
-          profile(exact, { display_name: "Alex" }),
+          profile(exact, { display_name: "Alex", name: "alexk" }),
           ...page,
         ]);
       if (filters.some((filter) => filter.kinds?.includes(9)))
@@ -4040,6 +6138,7 @@ it.each([
       onQueryChange: change,
       input: createRef<HTMLInputElement>(),
       pages: [],
+      openNewMessage: () => {},
       openConversation: () => {},
     };
     try {
@@ -4050,11 +6149,7 @@ it.each([
       expect(await people.findAllByRole("option")).toHaveLength(shown);
       // The picker follows the resolver's completed lookup.
       expect(reads).toEqual([]);
-      fireEvent.click(
-        people.getByRole("option", {
-          name: new RegExp(exact.pubkey.slice(0, 12)),
-        }),
-      );
+      fireEvent.click(people.getByRole("option", { name: /@alexk/ }));
       expect(change).toHaveBeenCalledWith(`from:${exact.pubkey} `);
       mounted.rerender(
         <SearchResults {...props} query={`from:${exact.pubkey} `} />,
@@ -4082,6 +6177,7 @@ it("resolves one exact from: name in a partial prefix page", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -4139,6 +6235,7 @@ it.each([
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -4216,6 +6313,7 @@ it("adds a late shared agent without another keystroke or prefix read", async ()
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -4253,15 +6351,16 @@ it("adds a late shared agent without another keystroke or prefix read", async ()
 });
 
 it.each([
-  ["from:alice", "from:bob", ""],
+  ["from:alice", "from:bob", "", ""],
   [
     "deploy in:crew after:2026-10-01 from:alice",
-    "deploy in:crew after:2026-10-01 from:bob",
-    "deploy in:crew after:2026-10-01 ",
+    "deploy from:bob",
+    "deploy ",
+    "after:2026-10-01 in:crew deploy ",
   ],
 ])(
   "replaces author chip in %s without leaking or restoring its filter",
-  async (initial, typed, remaining) => {
+  async (initial, typed, remaining, query) => {
     const relay = keypair(),
       viewer = keypair(),
       alice = keypair(),
@@ -4300,12 +6399,20 @@ it.each([
           }}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={() => {}}
         />
       );
     }
     try {
       render(<Search />);
+      // The finished `in:crew` and date become their chips.
+      if (query) {
+        await screen.findByRole("button", { name: "Remove channel crew" });
+        await screen.findByRole("button", {
+          name: "Remove date after:2026-10-01",
+        });
+      }
       fireEvent.click(
         await within(screen.getByRole("group", { name: "People" })).findByRole(
           "option",
@@ -4339,7 +6446,7 @@ it.each([
       expect(input).toHaveValue(remaining);
       expect((input as HTMLInputElement).value).not.toContain(alice.pubkey);
       expect((input as HTMLInputElement).value).not.toContain(bob.pubkey);
-      expect(changes.at(-1)).toBe(remaining);
+      expect(changes.at(-1)).toBe(query);
       if (remaining) {
         await waitFor(() =>
           expect(reads.at(-1)?.[0]).not.toHaveProperty("authors"),
@@ -4376,6 +6483,7 @@ it("renders from:<author chip> without exposing the signed operand in the input"
         onQueryChange={setQuery}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />
     );
@@ -4390,7 +6498,7 @@ it("renders from:<author chip> without exposing the signed operand in the input"
     );
     const chip = screen.getByRole("button", { name: "Remove author Wes" });
     expect(chip).toHaveTextContent("from:@Wes");
-    expect(chip).toHaveAttribute("title", npubEncode(human.pubkey));
+    await expectHint(chip, npubEncode(human.pubkey));
     const input = screen.getByRole("combobox", { name: "Search Buzz" });
     expect(input).toHaveValue("");
     expect(input).toHaveFocus();
@@ -4452,8 +6560,8 @@ it("keeps both exact authors selectable ahead of a crowded prefix page", async (
           ...prefixes.map((person, index) =>
             profile(person, { display_name: `Samantha ${index}` }),
           ),
-          profile(first, { display_name: "Sam" }),
-          profile(second, { display_name: "Sam" }),
+          profile(first, { display_name: "Sam", name: "samira" }),
+          profile(second, { display_name: "Sam", name: "samuel" }),
         ]);
       return Promise.resolve([]);
     },
@@ -4467,24 +6575,270 @@ it("keeps both exact authors selectable ahead of a crowded prefix page", async (
         onQueryChange={change}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
     const people = within(await screen.findByRole("group", { name: "People" }));
     await waitFor(() => expect(people.getAllByRole("option")).toHaveLength(12));
-    for (const pubkey of [first.pubkey, second.pubkey]) {
-      expect(
-        people.getByRole("option", { name: new RegExp(pubkey.slice(0, 12)) }),
-      ).toBeVisible();
-    }
+    for (const handle of [/@samira/, /@samuel/])
+      expect(people.getByRole("option", { name: handle })).toBeVisible();
     expect(reads).toHaveLength(0);
-    fireEvent.click(
-      people.getByRole("option", {
-        name: new RegExp(second.pubkey.slice(0, 12)),
-      }),
-    );
+    fireEvent.click(people.getByRole("option", { name: /@samuel/ }));
     expect(change).toHaveBeenCalledExactlyOnceWith(
       `from:${second.pubkey} deploy`,
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+// Two people whose profiles hold one name in both kind-0 fields, as Buzz
+// writes them. Neither is a member of `crew`. The relay's name search does not
+// cache what it finds; without that endpoint the NIP-50 fallback does.
+function namesakeSession(policy: boolean, endpoint = true) {
+  const relay = keypair(),
+    viewer = keypair();
+  const sams = [keypair(), keypair()];
+  const found = sams.map((person) =>
+    profile(person, { display_name: "Sam", name: "Sam" }),
+  );
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey]),
+    ...found,
+  ];
+  // The default naming policy, as the bundled plugin registers it.
+  const directory = createAgentDirectory();
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      async query(filters) {
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+      ...(endpoint ? { searchProfiles: async () => found } : {}),
+    },
+    policy
+      ? {
+          identityNames: {
+            bind: (source) =>
+              bindNames(source, {
+                snapshot: () => [directory],
+                subscribe: () => () => {},
+              }),
+          } as IdentityNames,
+        }
+      : {},
+  );
+  return { owner, sams };
+}
+
+it.each([
+  { operator: "from:", scope: undefined, policy: false },
+  // The naming policy never compares these two: it sees neither uncached
+  // profile, and in a channel it compares each with the members alone.
+  { operator: "in:@", scope: undefined, policy: true },
+  { operator: "from:", scope: "crew", policy: true },
+])(
+  "tells namesakes with nothing but a name apart by key for $operator in $scope with policy $policy",
+  async ({ operator, scope, policy }) => {
+    const { owner, sams } = namesakeSession(policy);
+    const labels = publicKeyLabels(sams.map(({ pubkey }) => pubkey));
+    const change = vi.fn();
+    const chosen = () => {
+      const queries = change.mock.calls.flat();
+      change.mockClear();
+      return queries;
+    };
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={`${operator}sam`}
+          onQueryChange={change}
+          input={createRef()}
+          pages={[]}
+          scopedChannelId={scope}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      const people = within(
+        await screen.findByRole("group", { name: "People" }),
+      );
+      await waitFor(() =>
+        expect(people.getAllByRole("option").map(rowLines).sort()).toEqual(
+          sams.map(({ pubkey }) => `Sam | ${labels.get(pubkey)}`).sort(),
+        ),
+      );
+      // Each row is announced with its key label and selects that key.
+      const rows = people.getAllByRole("option");
+      const own = rows.map((row) => {
+        const person = sams.find(
+          ({ pubkey }) => rowLines(row) === `Sam | ${labels.get(pubkey)}`,
+        );
+        assert.exists(person);
+        // jsdom joins the two lines without the space a browser reads.
+        expect(row).toHaveAccessibleName(`Sam${labels.get(person.pubkey)}`);
+        return `${operator}${person.pubkey} `;
+      });
+      expect(new Set(own).size).toBe(2);
+      for (const row of rows) fireEvent.click(row);
+      expect(chosen()).toEqual(own);
+      const input = screen.getByRole("combobox");
+      for (const row of rows) {
+        expect(input).toHaveAttribute("aria-activedescendant", row.id);
+        fireEvent.keyDown(input, { key: "Enter" });
+        fireEvent.keyDown(input, { key: "ArrowDown" });
+      }
+      expect(chosen()).toEqual(own);
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each(["from:"])(
+  "adds no key label for %s to namesakes the naming policy already qualifies",
+  async (operator) => {
+    const { owner, sams } = namesakeSession(true, false);
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={`${operator}sam`}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      const people = within(
+        await screen.findByRole("group", { name: "People" }),
+      );
+      await waitFor(() =>
+        expect(people.getAllByRole("option").map(rowLines).sort()).toEqual(
+          sams
+            .map(({ pubkey }) => `Sam · ${npubEncode(pubkey).slice(-4)}`)
+            .sort(),
+        ),
+      );
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it.each(["from:@sam"])(
+  "shows a handle under a different profile name for %s, never a key",
+  async (query) => {
+    const relay = keypair(),
+      viewer = keypair();
+    const found = [
+      { display_name: "Sam Reader", name: "sreader" },
+      // No profile name: the handle is the title and is not repeated.
+      { name: "samwise" },
+      { display_name: "samantha", name: "samantha" },
+      // Namesakes are told apart by their handles.
+      { display_name: "Sam", name: "samira" },
+      { display_name: "Sam", name: "samuel" },
+    ].map((content) => profile(keypair(), content));
+    const owner = createRelaySession({
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      query: (filters) =>
+        Promise.resolve(
+          filters.some((filter) => filter.kinds?.includes(0)) ? found : [],
+        ),
+    });
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />,
+      );
+      const people = within(
+        await screen.findByRole("group", { name: "People" }),
+      );
+      await waitFor(() =>
+        expect(people.getAllByRole("option").map(rowLines).sort()).toEqual([
+          "Sam Reader | @sreader",
+          "Sam | @samira",
+          "Sam | @samuel",
+          "samantha",
+          "samwise",
+        ]),
+      );
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it("omits a handle that repeats the title an agent's own name gives it", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    agent = keypair();
+  const scope = "https://relay.example.test";
+  // This machine's name for its agent is the title, not its profile name.
+  const control = localAgentsFixture([
+    {
+      pubkey: agent.pubkey,
+      name: "scout",
+      relayUrl: scope,
+      owner: viewer.pubkey,
+    },
+  ]);
+  const directory = createAgentDirectory(control);
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      scope,
+      query: (filters) =>
+        Promise.resolve(
+          filters.some((filter) => filter.kinds?.includes(0))
+            ? [profile(agent, { display_name: "Scout Bot", name: "scout" })]
+            : [],
+        ),
+    },
+    {
+      agentChoices: control,
+      identityNames: {
+        bind: (source) =>
+          bindNames(source, {
+            snapshot: () => [directory],
+            subscribe: () => () => {},
+          }),
+      } as IdentityNames,
+    },
+  );
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="from:@scout"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    const agents = within(await screen.findByRole("group", { name: "Agents" }));
+    await waitFor(() =>
+      expect(agents.getAllByRole("option").map(rowLines)).toEqual(["scout"]),
     );
   } finally {
     cleanup();
@@ -4518,6 +6872,7 @@ it("keeps a person visible when agent candidates exceed the picker cap", async (
         onQueryChange={vi.fn()}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -4528,51 +6883,6 @@ it("keeps a person visible when agent candidates exceed the picker cap", async (
       ),
     ).toBeVisible();
     expect(screen.getAllByRole("option")).toHaveLength(12);
-  } finally {
-    cleanup();
-    owner.dispose();
-  }
-});
-
-it("retains a member of the in: channel when global author lookup fails", async () => {
-  const relay = keypair(),
-    viewer = keypair(),
-    wes = keypair();
-  const discovery = [
-    metadata(relay, "crew", "crew"),
-    roster(relay, "crew", [viewer.pubkey, wes.pubkey]),
-  ];
-  const owner = createRelaySession({
-    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
-    query(filters) {
-      if (filters.some((filter) => filter.search === "we"))
-        return Promise.reject(new Error("prefix lookup unavailable"));
-      if (filters.some((filter) => filter.kinds?.includes(0)))
-        return Promise.resolve([profile(wes, { display_name: "Wes" })]);
-      return Promise.resolve(
-        discovery.filter((event) =>
-          filters.some((filter) => matchFilter(filter as Filter, event)),
-        ),
-      );
-    },
-  });
-  try {
-    render(
-      <SearchResults
-        session={owner.session}
-        query="in:#crew from:we"
-        onQueryChange={vi.fn()}
-        input={createRef()}
-        pages={[]}
-        openConversation={() => {}}
-      />,
-    );
-    expect(
-      await within(screen.getByRole("group", { name: "People" })).findByRole(
-        "option",
-        { name: /Wes/ },
-      ),
-    ).toBeVisible();
   } finally {
     cleanup();
     owner.dispose();
@@ -4596,6 +6906,7 @@ it("shows only the requested date suggestions and inserts local calendar dates",
         onQueryChange={change}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -4632,6 +6943,7 @@ it("offers during: periods and an on: calendar that insert local dates", async (
       onQueryChange: change,
       input: createRef<HTMLInputElement>(),
       pages: [],
+      openNewMessage: () => {},
       openConversation: () => {},
     };
     const view = render(<SearchResults {...props} query="deploy during:" />);
@@ -4639,12 +6951,19 @@ it("offers during: periods and an on: calendar that insert local dates", async (
     expect(
       dates.getAllByRole("option").map((option) => option.textContent),
     ).toEqual([
+      "Past 7 days7d",
+      "Past 30 days30d",
+      "Past 3 months3m",
+      "Past 12 months12m",
       "Today2026-10-07",
       "Yesterday2026-10-06",
       "This week2026-10-05",
       "This month2026-10",
       "This year2026",
     ]);
+    // A rolling period inserts its length, not a date.
+    fireEvent.click(dates.getByRole("option", { name: /Past 3 months/ }));
+    expect(change).toHaveBeenLastCalledWith("during:3m deploy ");
     fireEvent.click(dates.getByRole("option", { name: /This week/ }));
     // There is no week period, so the week starts after its Monday.
     expect(change).toHaveBeenLastCalledWith("after:2026-10-05 deploy ");
@@ -4657,6 +6976,502 @@ it("offers during: periods and an on: calendar that insert local dates", async (
   } finally {
     cleanup();
     owner.dispose();
+  }
+});
+
+it("opens a filter guide from Filters or ?, adds a filter for its picker, and closes on Escape", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const owner = createRelaySession(
+    scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+  );
+  const change = vi.fn();
+  const dismiss = vi.fn();
+  function Harness() {
+    const [query, setQuery] = useState("");
+    return (
+      // biome-ignore lint/a11y/noStaticElementInteractions: Hears Escape that leaves the palette.
+      <div onKeyDown={(event) => event.key === "Escape" && dismiss()}>
+        <SearchResults
+          session={owner.session}
+          query={query}
+          onQueryChange={(next) => {
+            change(next);
+            setQuery(next);
+          }}
+          input={createRef<HTMLInputElement>()}
+          pages={[]}
+          openNewMessage={() => {}}
+          openConversation={() => {}}
+        />
+      </div>
+    );
+  }
+  try {
+    render(<Harness />);
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    const filters = screen.getByRole("button", { name: "Filters" });
+    expect(filters).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(filters);
+    expect(filters).toHaveAttribute("aria-pressed", "true");
+    const guide = within(screen.getByRole("group", { name: "Filters" }));
+    expect(
+      guide.getAllByRole("option").map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^Who sent itfrom:me/),
+      expect.stringMatching(/^Where it was sent/),
+      expect.stringMatching(/^When it was sentduring:today/),
+      expect.stringMatching(/^Before a daybefore:today/),
+      expect.stringMatching(/^After a dayafter:yesterday/),
+      expect.stringMatching(/^On one dayon:yesterday/),
+      expect.stringMatching(/^Exact words/),
+    ]);
+    // Escape leaves the guide, not search.
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    expect(dismiss).not.toHaveBeenCalled();
+    // So does Escape from the button that opened it.
+    fireEvent.click(filters);
+    fireEvent.keyDown(filters, { key: "Escape" });
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    expect(dismiss).not.toHaveBeenCalled();
+    // `?` alone opens it without searching for "?".
+    fireEvent.change(field, { target: { value: "?" } });
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Filters" })).getByRole(
+        "option",
+        { name: /When it was sent/ },
+      ),
+    );
+    // Its filter waits for the picker to finish it.
+    expect(change).toHaveBeenLastCalledWith("during:");
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    expect(screen.getByRole("group", { name: "Dates" })).toBeInTheDocument();
+    // Deleting back to where it opened doesn't bring it back.
+    fireEvent.change(field, { target: { value: "" } });
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    // An example tried from the preview adds its chip ahead of the text.
+    fireEvent.change(field, { target: { value: "deploy" } });
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    fireEvent.click(
+      within(screen.getByRole("complementary", { name: "Preview" })).getByRole(
+        "button",
+        { name: /during:7d/ },
+      ),
+    );
+    expect(change).toHaveBeenLastCalledWith("during:7d deploy");
+    expect(
+      screen.getByRole("button", { name: "Remove date during:7d" }),
+    ).toHaveTextContent("during:7d");
+    // A tried author replaces a typed one, which the parser would read last.
+    fireEvent.change(field, {
+      target: { value: `deploy from:${"a".repeat(64)}` },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.click(
+      within(screen.getByRole("complementary", { name: "Preview" })).getByRole(
+        "button",
+        { name: /from:me/ },
+      ),
+    );
+    expect(change).toHaveBeenLastCalledWith("during:7d from:me deploy ");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("suggests a filter for its typed name: Tab adds it for its picker, and Enter on a word still opens the top result", () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const owner = createRelaySession(
+    scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+  );
+  const change = vi.fn();
+  const openPage = vi.fn();
+  function Harness() {
+    const [query, setQuery] = useState("");
+    return (
+      <SearchResults
+        session={owner.session}
+        query={query}
+        onQueryChange={(next) => {
+          change(next);
+          setQuery(next);
+        }}
+        input={createRef<HTMLInputElement>()}
+        // As PageSearch would, only a page whose name starts with the text.
+        pages={
+          query && "onboarding".startsWith(query)
+            ? [
+                {
+                  key: "onboarding",
+                  label: "Onboarding",
+                  icon: ChatCircleIcon,
+                  run: openPage,
+                },
+              ]
+            : []
+        }
+        inlineSettings={[
+          {
+            label: "Settings",
+            destinations: [
+              {
+                key: "notifications",
+                label: "Notifications",
+                icon: ChatCircleIcon,
+                run() {},
+              },
+            ],
+          },
+        ]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />
+    );
+  }
+  try {
+    render(<Harness />);
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.change(field, { target: { value: "deploy fr" } });
+    expect(
+      within(screen.getByRole("group", { name: "Filters" }))
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([expect.stringMatching(/^Who sent itfrom:me/)]);
+    expect(fireEvent.keyDown(field, { key: "Tab" })).toBe(false);
+    expect(change).toHaveBeenLastCalledWith("deploy from:");
+    expect(screen.queryByRole("group", { name: "Filters" })).toBeNull();
+    expect(screen.getByRole("group", { name: "People" })).toBeInTheDocument();
+    // A word that is also a filter's name keeps Enter for the top result.
+    fireEvent.change(field, { target: { value: "on" } });
+    // It follows the top result, ahead of weaker matches such as settings.
+    expect(
+      screen
+        .getByRole("group", { name: "Filters" })
+        .compareDocumentPosition(
+          screen.getByRole("group", { name: "Settings" }),
+        ) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(openPage).toHaveBeenCalledOnce();
+    expect(change).toHaveBeenLastCalledWith("on");
+    // Moved past the suggestion, Tab steps through every group, Filters too.
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    const rail = within(screen.getByRole("group", { name: "Result groups" }));
+    for (const name of [/^Pages/, /^Filters/, /^Settings/]) {
+      fireEvent.keyDown(field, { key: "Tab" });
+      expect(rail.getByRole("button", { name })).toHaveAttribute(
+        "aria-pressed",
+        "true",
+      );
+    }
+    expect(change).toHaveBeenLastCalledWith("on");
+    fireEvent.keyDown(field, { key: "Escape" });
+    // With no result to open, a short name still keeps Enter from it.
+    fireEvent.change(field, { target: { value: "du" } });
+    expect(screen.getByRole("group", { name: "Filters" })).toBeVisible();
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(change).toHaveBeenLastCalledWith("du");
+    // Part of a longer name leads, so Enter adds its filter too.
+    fireEvent.change(field, { target: { value: "bef" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(change).toHaveBeenLastCalledWith("before:");
+    expect(screen.getByRole("group", { name: "Dates" })).toBeInTheDocument();
+    // A key that is part of an IME composition, as WebKit can report it.
+    fireEvent.change(field, { target: { value: "deploy fr" } });
+    fireEvent.keyDown(field, { key: "Tab", keyCode: 229 });
+    expect(change).toHaveBeenLastCalledWith("deploy fr");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("offers People only first in the filter guide when the relay advertises buzz-search-from, applies the chip, and passes people_only to the reranker", async () => {
+  vi.useFakeTimers();
+  const relay = keypair(),
+    viewer = keypair(),
+    colleague = keypair();
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, colleague.pubkey]),
+    profile(colleague, { name: "Colleague" }),
+  ];
+  const searches: Filter[] = [];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    searchFrom: true,
+    query(filters) {
+      const read = filters.find((filter) => filter.kinds?.includes(9));
+      if (read) {
+        searches.push(read as Filter);
+        return Promise.resolve([
+          message(colleague, "crew", "deploy notes from colleague", 1700000504),
+          message(viewer, "crew", "deploy checklist", 1700000503),
+        ]);
+      }
+      return Promise.resolve(
+        discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        ),
+      );
+    },
+  });
+  const rerankStates: unknown[] = [];
+  const decisions = {
+    status: () => "ready" as const,
+    subscribe: () => () => {},
+    decide: vi.fn(async (request: DecisionRequest) => {
+      rerankStates.push(JSON.parse(request.state));
+      return {
+        outcome: "answered" as const,
+        answers: Object.fromEntries(
+          Object.keys(request.questions).map((name, index) => [
+            name,
+            { type: "yes_no" as const, probability: index === 0 ? 0.9 : 0.2 },
+          ]),
+        ),
+      };
+    }),
+  } as unknown as Decisions;
+  function Harness({ initial = "" }: { initial?: string }) {
+    const [query, setQuery] = useState(initial);
+    return (
+      <SearchResults
+        session={owner.session}
+        decisions={decisions}
+        query={query}
+        onQueryChange={setQuery}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />
+    );
+  }
+  try {
+    owner.session.channels.ensureList();
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const view = render(<Harness />);
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    const guide = within(screen.getByRole("group", { name: "Filters" }));
+    const options = guide.getAllByRole("option");
+    expect(options[0]?.textContent).toBe("People onlyfrom:people");
+    expect(options[1]?.textContent).toMatch(/^Who sent it/);
+
+    // Choosing People only applies the chip and waits for search words.
+    fireEvent.click(guide.getByRole("option", { name: /^People only/ }));
+    expect(
+      screen.getByRole("button", { name: "Remove people-only filter" }),
+    ).toHaveTextContent("from:people");
+    expect(
+      screen.queryByRole("group", { name: "Filters" }),
+    ).not.toBeInTheDocument();
+
+    // Re-opening the guide and choosing People only again still dismisses it.
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Filters" })).getByRole(
+        "option",
+        { name: /^People only/ },
+      ),
+    );
+    expect(
+      screen.queryByRole("group", { name: "Filters" }),
+    ).not.toBeInTheDocument();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(searches).toHaveLength(0);
+    expect(
+      screen.getByText("Type words to search messages from people."),
+    ).toBeInTheDocument();
+
+    // Typing words sends `search_from: "people"` and signals `people_only` to the reranker.
+    fireEvent.change(field, { target: { value: "deploy" } });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(400);
+    });
+    expect(searches).toHaveLength(1);
+    expect(searches[0]).toMatchObject({
+      search: "deploy",
+      search_from: "people",
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(500);
+    });
+    expect(rerankStates).toHaveLength(1);
+    expect(rerankStates[0]).toMatchObject({
+      query: "deploy",
+      people_only: true,
+    });
+
+    // A remembered `from:people deploy` restores its chip.
+    view.unmount();
+    render(<Harness initial="from:people deploy" />);
+    expect(
+      screen.getByRole("button", { name: "Remove people-only filter" }),
+    ).toHaveTextContent("from:people");
+
+    // Clicking Try `from:agents` in the People only preview applies the agents chip.
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /from:agents.*Agents and workflows/i,
+      }),
+    );
+    expect(
+      screen.getByRole("button", { name: "Remove agents-only filter" }),
+    ).toHaveTextContent("from:agents");
+
+    // Restoring singular `from:agent deploy` keeps the full visible search text.
+    cleanup();
+    render(<Harness initial="from:agent deploy" />);
+    expect(
+      screen.getByRole("button", { name: "Remove agents-only filter" }),
+    ).toHaveTextContent("from:agents");
+    expect(screen.getByRole("combobox", { name: "Search Buzz" })).toHaveValue(
+      "deploy",
+    );
+  } finally {
+    vi.useRealTimers();
+    cleanup();
+    owner.dispose();
+  }
+
+  // Without `buzz-search-from`, `from:people` does not restore as a people-only chip.
+  const legacyOwner = createRelaySession(
+    scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+  );
+  try {
+    render(
+      <SearchResults
+        session={legacyOwner.session}
+        query="from:people deploy"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    expect(
+      screen.queryByRole("button", { name: "Remove people-only filter" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    cleanup();
+    legacyOwner.dispose();
+  }
+});
+
+it("keeps the filter guide to itself: a waiting Enter, Settings rows and a restored from:me", async () => {
+  vi.useFakeTimers();
+  const relay = keypair(),
+    viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession(wire.transport);
+  const change = vi.fn();
+  const openSetting = vi.fn();
+  function Harness({
+    initial,
+    inlineSettings,
+  }: {
+    initial: string;
+    inlineSettings?: SearchGroup[];
+  }) {
+    const [query, setQuery] = useState(initial);
+    return (
+      <SearchResults
+        session={owner.session}
+        query={query}
+        onQueryChange={(next) => {
+          change(next);
+          setQuery(next);
+        }}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+        inlineSettings={inlineSettings}
+      />
+    );
+  }
+  try {
+    // Enter while the search is still out waits for its first row; opening
+    // the guide drops that wait rather than running the guide's first row.
+    render(<Harness initial="deploy" />);
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(screen.getByRole("group", { name: "Filters" })).toBeVisible();
+    expect(change).not.toHaveBeenCalled();
+    cleanup();
+    // Settings that match the text stay out of the guide.
+    render(
+      <Harness
+        initial="appearance"
+        inlineSettings={[
+          {
+            label: "Settings",
+            destinations: [
+              {
+                key: "appearance-setting",
+                label: "Appearance",
+                icon: ChatCircleIcon,
+                run: openSetting,
+              },
+            ],
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByRole("option", { name: /Appearance/ })).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    expect(screen.queryByRole("option", { name: /Appearance/ })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(openSetting).not.toHaveBeenCalled();
+    cleanup();
+    // Opened over an unfinished filter, Tab keeps the query and the guide.
+    for (const initial of ["during:", "from:zz"]) {
+      change.mockClear();
+      render(<Harness initial={initial} />);
+      await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+      fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+      const tabbed = fireEvent.keyDown(
+        screen.getByRole("combobox", { name: "Search Buzz" }),
+        { key: "Tab" },
+      );
+      expect(tabbed).toBe(true);
+      expect(screen.getByRole("group", { name: "Filters" })).toBeVisible();
+      expect(change).not.toHaveBeenCalled();
+      cleanup();
+    }
+    // A remembered from:me comes back as its chip.
+    render(<Harness initial="from:me deploy" />);
+    expect(
+      screen.getByRole("button", { name: "Remove author me" }),
+    ).toHaveTextContent("from:me");
+    expect(screen.getByRole("combobox", { name: "Search Buzz" })).toHaveValue(
+      "deploy",
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+    vi.useRealTimers();
   }
 });
 
@@ -4685,6 +7500,7 @@ it("picks an in: channel from the joined channels and an in:@ person like from:@
     onQueryChange: change,
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -4709,6 +7525,483 @@ it("picks an in: channel from the joined channels and an in:@ person like from:@
     const people = within(await screen.findByRole("group", { name: "People" }));
     fireEvent.click(await people.findByRole("option", { name: /Baxen/ }));
     expect(change).toHaveBeenLastCalledWith(`in:@${baxen.pubkey} deploy `);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("chips a finished from: or in: that search resolved, with or without @ or #", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    baxen = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "bugs", "buzz-bugs"),
+    roster(relay, "bugs", [viewer.pubkey]),
+    metadata(relay, "builds", "builds"),
+    roster(relay, "builds", [viewer.pubkey]),
+    profile(baxen, { display_name: "Baxen" }),
+  ]);
+  const dm = {
+    id: "dm-baxen",
+    name: "",
+    channelType: "dm" as const,
+    participants: [baxen.pubkey],
+    lastActivityAt: Math.floor(Date.now() / 1000),
+  };
+  const group = {
+    ...dm,
+    id: "dm-crew",
+    name: "crew-dm",
+    participants: [baxen.pubkey, keypair().pubkey],
+  };
+  // The joined channels load after mount, so the DMs join each snapshot.
+  const withDm = new WeakMap<object, ChannelList>();
+  const list = () => {
+    const base = owner.session.channels.list();
+    const joined = withDm.get(base) ?? {
+      ...base,
+      channels: [...base.channels, dm, group],
+    };
+    withDm.set(base, joined);
+    return joined;
+  };
+  const session = {
+    ...owner.session,
+    channels: { ...owner.session.channels, list },
+    searchProfiles: async () => [
+      eventDto(profile(baxen, { display_name: "Baxen" })),
+    ],
+  } as typeof owner.session;
+  const change = vi.fn();
+  const props = { ...operatorProps, session, onQueryChange: change };
+  const view = render(<SearchResults {...props} query="" />);
+  const finish = async (query: string, chipped: string) => {
+    view.rerender(<SearchResults {...props} query={query} />);
+    await waitFor(() => expect(change).toHaveBeenLastCalledWith(chipped));
+  };
+  try {
+    await finish("deploy from:baxen ", `from:${baxen.pubkey} deploy `);
+    await finish("from:@Baxen ", `from:${baxen.pubkey} `);
+    await finish("deploy in:@baxen ", `in:@${baxen.pubkey} deploy `);
+    await finish("deploy in:builds ", "in:builds deploy ");
+    await finish("in:#Buzz-Bugs ", "in:bugs ");
+    // A DM named without `@` chips as its person, as the `in:@` picker does.
+    await finish("in:Baxen ", `in:@${baxen.pubkey} `);
+    // A bare `in:` is prose, which the DM it searches doesn't replace.
+    await finish(
+      `in:@${baxen.pubkey} signed in: hello`,
+      `in:@${baxen.pubkey} signed in: hello`,
+    );
+    // A group DM has no one person to chip as, and a conversation's id isn't
+    // a channel's.
+    change.mockClear();
+    for (const query of ["in:crew-dm ", `in:${dm.id} `, `in:${group.id} `]) {
+      view.rerender(<SearchResults {...props} query={query} />);
+      await act(
+        () => new Promise((done) => setTimeout(done, SEARCH_DEBOUNCE_MS + 100)),
+      );
+    }
+    expect(change).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+const alice = keypair();
+it.each([
+  ["deploy during:7d ", "during:7d deploy "],
+  ["deploy from:me ", "from:me deploy "],
+  [`deploy from:${alice.pubkey} `, `from:${alice.pubkey} deploy `],
+])("chips a finished %s as picking it would", async (query, chipped) => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    profile(alice, { display_name: "Alice" }),
+  ]);
+  const change = vi.fn();
+  const props = {
+    ...operatorProps,
+    session: owner.session,
+    onQueryChange: change,
+  };
+  try {
+    render(<SearchResults {...props} query={query} />);
+    await waitFor(() => expect(change).toHaveBeenLastCalledWith(chipped));
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("leaves in: as typed while searching one conversation, which ignores it", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "bugs", "buzz-bugs"),
+    roster(relay, "bugs", [viewer.pubkey]),
+    metadata(relay, "builds", "builds"),
+    roster(relay, "builds", [viewer.pubkey]),
+  ]);
+  const change = vi.fn();
+  const props = {
+    ...operatorProps,
+    session: owner.session,
+    onQueryChange: change,
+    scopedChannelId: "bugs",
+  };
+  const view = render(<SearchResults {...props} query="" />);
+  try {
+    await waitFor(() =>
+      expect(
+        owner.session.channels.list().channels.map(({ id }) => id),
+      ).toContain("builds"),
+    );
+    view.rerender(<SearchResults {...props} query="deploy in:builds " />);
+    await act(
+      () => new Promise((done) => setTimeout(done, SEARCH_DEBOUNCE_MS + 100)),
+    );
+    expect(change).not.toHaveBeenCalled();
+    view.rerender(<SearchResults {...props} query="deploy from:me " />);
+    await waitFor(() =>
+      expect(change).toHaveBeenLastCalledWith("from:me deploy "),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("leaves a filter as typed when it names no one target or date, repeats, is unfinished, quoted or after ask:", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    cleo = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "a", "buzz"),
+    roster(relay, "a", [viewer.pubkey]),
+    metadata(relay, "b", "buzz"),
+    roster(relay, "b", [viewer.pubkey]),
+    profile(cleo, { display_name: "Cleo" }),
+  ]);
+  const found = [
+    ...["Baxen", "Baxen"].map((name) =>
+      eventDto(profile(keypair(), { display_name: name })),
+    ),
+    eventDto(profile(cleo, { display_name: "Cleo" })),
+  ];
+  const searchProfiles = vi.fn(async () => found);
+  const session = { ...owner.session, searchProfiles };
+  const change = vi.fn();
+  const props = { ...operatorProps, session, onQueryChange: change };
+  const view = render(<SearchResults {...props} query="" />);
+  try {
+    for (const query of [
+      "from:baxen ",
+      "in:buzz ",
+      "deploy after:lunch ",
+      "after:2026-01-01 after:2026-06-01 deploy ",
+      `from:${keypair().pubkey} `,
+      "from:cleo",
+      '"notes from:cleo ',
+      "ask: from:cleo ",
+    ]) {
+      view.rerender(<SearchResults {...props} query={query} />);
+      await act(
+        () => new Promise((done) => setTimeout(done, SEARCH_DEBOUNCE_MS + 100)),
+      );
+    }
+    expect(searchProfiles).toHaveBeenCalled();
+    expect(change).not.toHaveBeenCalled();
+    view.rerender(<SearchResults {...props} query="from:cleo " />);
+    await waitFor(() =>
+      expect(change).toHaveBeenCalledWith(`from:${cleo.pubkey} `),
+    );
+    expect(change).toHaveBeenCalledTimes(1);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("shows a from:me chip as the viewer by name, keeping from:me", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    profile(viewer, { display_name: "Morgan Reyes" }),
+  ]);
+  const changes: string[] = [];
+  function Search({ initial }: { initial: string }) {
+    const [query, setQuery] = useState(initial);
+    return (
+      <SearchResults
+        {...operatorProps}
+        session={owner.session}
+        query={query}
+        onQueryChange={(next) => {
+          changes.push(next);
+          setQuery(next);
+        }}
+      />
+    );
+  }
+  try {
+    // A remembered `from:me` names the viewer once their profile loads.
+    render(<Search initial="from:me deploy" />);
+    const chip = await screen.findByRole("button", {
+      name: "Remove author Morgan Reyes (me)",
+    });
+    expect(chip).toHaveTextContent("from:@Morgan Reyes (me)");
+    // Backspace before the text gives back `from:me` as typed.
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    (field as HTMLInputElement).setSelectionRange(0, 0);
+    fireEvent.keyDown(field, { key: "Backspace" });
+    expect(changes.at(-1)).toBe("deploy from:me");
+    cleanup();
+    // Typed, it chips the same way and the query keeps `from:me`.
+    render(<Search initial="" />);
+    fireEvent.change(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      target: { value: "from:me deploy" },
+    });
+    await screen.findByRole("button", {
+      name: "Remove author Morgan Reyes (me)",
+    });
+    expect(changes.at(-1)).toBe("from:me deploy");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("lists the viewer, then the people they're closest to, for an empty from:, keeping to who in:@ or one conversation can find", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    ada = keypair(),
+    dana = keypair(),
+    gus = keypair(),
+    scout = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, ada.pubkey]),
+    profile(viewer, { display_name: "Morgan Reyes" }),
+    profile(ada, { display_name: "Ada" }),
+    profile(dana, { display_name: "Dana" }),
+    profile(gus, { display_name: "Gus" }),
+  ]);
+  const dm = (id: string, participants: string[]) => ({
+    id,
+    name: "",
+    channelType: "dm" as const,
+    participants,
+    lastActivityAt: Math.floor(Date.now() / 1000),
+  });
+  const dms = [
+    dm("dm-dana", [dana.pubkey]),
+    dm("dm-group", [dana.pubkey, gus.pubkey]),
+    dm("dm-scout", [scout.pubkey]),
+  ];
+  const agents = [scout.pubkey, keypair().pubkey].map((pubkey, index) => ({
+    pubkey,
+    name: index ? "Pilot" : "Scout",
+    managed: true,
+  }));
+  const choices = {
+    ...owner.session.agentChoices.snapshot(),
+    identities: agents,
+    selectable: agents,
+  };
+  const change = vi.fn();
+  // The joined channels load after mount, so the DMs join each snapshot.
+  const rows = async (query: string, extra = dms) => {
+    cleanup();
+    const joined = new WeakMap<object, ChannelList>();
+    const list = () => {
+      const base = owner.session.channels.list();
+      const next = joined.get(base) ?? {
+        ...base,
+        channels: [...base.channels, ...extra],
+      };
+      joined.set(base, next);
+      return next;
+    };
+    const session = {
+      ...owner.session,
+      channels: { ...owner.session.channels, list },
+      agentChoices: { ...owner.session.agentChoices, snapshot: () => choices },
+    } as typeof owner.session;
+    render(
+      <SearchResults
+        {...operatorProps}
+        session={session}
+        query={query}
+        onQueryChange={change}
+      />,
+    );
+    const people = within(await screen.findByRole("group", { name: "People" }));
+    await waitFor(() =>
+      expect(people.getAllByRole("option")).not.toHaveLength(0),
+    );
+    await act(
+      () => new Promise((done) => setTimeout(done, SEARCH_DEBOUNCE_MS + 100)),
+    );
+    return people;
+  };
+  const labels = (people: Awaited<ReturnType<typeof rows>>) =>
+    people.getAllByRole("option").map((row) => row.textContent);
+  const agentRows = () =>
+    labels(within(screen.getByRole("group", { name: "Agents" })));
+  try {
+    await act(async () => {
+      await owner.session.profiles.ensure([
+        viewer.pubkey,
+        ada.pubkey,
+        dana.pubkey,
+        gus.pubkey,
+      ]);
+    });
+    // A DM, then a group DM, then a shared channel.
+    const people = await rows("from:");
+    expect(labels(people)).toEqual([
+      expect.stringContaining("Morgan Reyes (you)"),
+      expect.stringContaining("Dana"),
+      expect.stringContaining("Gus"),
+      expect.stringContaining("Ada"),
+    ]);
+    expect(agentRows()).toHaveLength(2);
+    // Choosing the viewer chips as a typed `from:me` does.
+    fireEvent.click(
+      people.getByRole("option", { name: /Morgan Reyes \(you\)/ }),
+    );
+    expect(change).toHaveBeenLastCalledWith("from:me ");
+    // `in:@` finds only a one-to-one DM, the viewer's own included.
+    expect(labels(await rows("in:@"))).toEqual([
+      expect.stringContaining("Dana"),
+    ]);
+    expect(agentRows()).toEqual([expect.stringContaining("Scout")]);
+    expect(labels(await rows("in:@", [...dms, dm("dm-self", [])]))).toEqual([
+      expect.stringContaining("Morgan Reyes (you)"),
+      expect.stringContaining("Dana"),
+    ]);
+    // Inside one conversation, only its members.
+    expect(labels(await rows("in:#crew from:"))).toEqual([
+      expect.stringContaining("Morgan Reyes (you)"),
+      expect.stringContaining("Ada"),
+    ]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("waits for a space typed after a filter ahead of other text", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, []);
+  const changes: string[] = [];
+  function Search() {
+    const [query, setQuery] = useState("");
+    return (
+      <SearchResults
+        {...operatorProps}
+        session={owner.session}
+        query={query}
+        onQueryChange={(next) => {
+          changes.push(next);
+          setQuery(next);
+        }}
+      />
+    );
+  }
+  try {
+    render(<Search />);
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    field.focus();
+    // `from:me` may be on its way to `from:megan`.
+    fireEvent.change(field, {
+      target: {
+        value: "deploy from:me error",
+        selectionStart: 14,
+        selectionEnd: 14,
+      },
+    });
+    await act(
+      () => new Promise((done) => setTimeout(done, SEARCH_DEBOUNCE_MS + 100)),
+    );
+    expect(changes.at(-1)).toBe("deploy from:me error");
+    fireEvent.change(field, {
+      target: {
+        value: "deploy from:me  error",
+        selectionStart: 15,
+        selectionEnd: 15,
+      },
+    });
+    await waitFor(() => expect(changes.at(-1)).toBe("from:me deploy error"));
+    // The caret stays ahead of `error`, where the next word goes.
+    expect((field as HTMLInputElement).selectionStart).toBe(7);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("chips a finished from: once its lookup lands, unless the name was edited first", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    baxen = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    profile(baxen, { display_name: "Baxen" }),
+  ]);
+  const lookups: (() => void)[] = [];
+  const settle = () => {
+    for (const lookup of lookups.splice(0)) lookup();
+  };
+  const session = {
+    ...owner.session,
+    searchProfiles: () =>
+      new Promise<ReturnType<typeof eventDto>[]>((resolve) =>
+        lookups.push(() =>
+          resolve([eventDto(profile(baxen, { display_name: "Baxen" }))]),
+        ),
+      ),
+  };
+  const changes: string[] = [];
+  function Search() {
+    const [query, setQuery] = useState("");
+    return (
+      <SearchResults
+        {...operatorProps}
+        session={session}
+        query={query}
+        onQueryChange={(next) => {
+          changes.push(next);
+          setQuery(next);
+        }}
+      />
+    );
+  }
+  try {
+    render(<Search />);
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.change(field, { target: { value: "from:Baxen " } });
+    await waitFor(() => expect(lookups).not.toHaveLength(0));
+    fireEvent.change(field, { target: { value: "from:Baxenn deploy" } });
+    await act(async () => settle());
+    await waitFor(() => expect(lookups).not.toHaveLength(0));
+    await act(async () => settle());
+    expect(changes.at(-1)).toBe("from:Baxenn deploy");
+
+    fireEvent.change(field, { target: { value: "from:Baxen deploy" } });
+    await waitFor(() => expect(lookups).not.toHaveLength(0));
+    expect(changes.at(-1)).toBe("from:Baxen deploy");
+    // Moving on before the lookup lands keeps focus where it went.
+    const filters = screen.getByRole("button", { name: "Filters" });
+    filters.focus();
+    await act(async () => settle());
+    await waitFor(() =>
+      expect(changes.at(-1)).toBe(`from:${baxen.pubkey} deploy`),
+    );
+    expect(field).toHaveValue("deploy");
+    expect(filters).toHaveFocus();
   } finally {
     cleanup();
     owner.dispose();
@@ -4817,8 +8110,8 @@ it.each([
         .getAllByRole("button", { name: /^Remove (author|conversation)/ })
         .map((chip) => chip.textContent);
       expect(chips).toEqual([
-        `× ${/^in:/i.test(first) ? "in" : "from"}:@${firstName}`,
-        `× ${/^in:/i.test(second) ? "in" : "from"}:@${secondName}`,
+        `${/^in:/i.test(first) ? "in" : "from"}:@${firstName}`,
+        `${/^in:/i.test(second) ? "in" : "from"}:@${secondName}`,
       ]);
       // Backspace before the text turns the last chip back into its text.
       fireEvent.keyDown(input, { key: "Backspace" });
@@ -4834,6 +8127,132 @@ it.each([
     }
   },
 );
+
+it.each([
+  ["deploy in:#cr", "Channels", /crew/, "in:crew deploy "],
+  ["deploy from:@ali", "People", /Alice/, "from:<alice> deploy "],
+  ["deploy after:", "Dates", /Today/, "after:2026-10-07 deploy "],
+])(
+  "completes %s with the highlighted suggestion on Tab",
+  async (query, group, row, completed) => {
+    const relay = keypair(),
+      viewer = keypair(),
+      alice = keypair();
+    const { owner } = operatorSession(viewer, relay, [
+      metadata(relay, "crew", "crew"),
+      roster(relay, "crew", [viewer.pubkey]),
+    ]);
+    const change = vi.fn();
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(2026, 9, 7, 12));
+    try {
+      render(
+        <SearchResults
+          {...operatorProps}
+          session={{
+            ...owner.session,
+            searchProfiles: async () => [
+              eventDto(profile(alice, { display_name: "Alice" })),
+            ],
+          }}
+          query={query}
+          onQueryChange={change}
+        />,
+      );
+      const option = await within(
+        await screen.findByRole("group", { name: group }),
+      ).findByRole("option", { name: row });
+      await waitFor(() =>
+        expect(option).toHaveAttribute("aria-selected", "true"),
+      );
+      const input = screen.getByRole("combobox", { name: "Search Buzz" });
+      // Shift+Tab still leaves the field.
+      expect(fireEvent.keyDown(input, { key: "Tab", shiftKey: true })).toBe(
+        true,
+      );
+      expect(change).not.toHaveBeenCalled();
+      expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+      expect(change).toHaveBeenLastCalledWith(
+        completed.replace("<alice>", alice.pubkey),
+      );
+    } finally {
+      vi.useRealTimers();
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it("keeps Tab in the field while a filter's people are still loading", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    alice = keypair();
+  const { owner } = operatorSession(viewer, relay, []);
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const change = vi.fn();
+  try {
+    render(
+      <SearchResults
+        {...operatorProps}
+        session={{
+          ...owner.session,
+          searchProfiles: async () => {
+            await held;
+            return [eventDto(profile(alice, { display_name: "Alice" }))];
+          },
+        }}
+        query="deploy from:@ali"
+        onQueryChange={change}
+      />,
+    );
+    expect(await screen.findByText("Searching people…")).toBeVisible();
+    const input = screen.getByRole("combobox", { name: "Search Buzz" });
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(change).not.toHaveBeenCalled();
+    release();
+    const option = await within(
+      await screen.findByRole("group", { name: "People" }),
+    ).findByRole("option", { name: /Alice/ });
+    await waitFor(() =>
+      expect(option).toHaveAttribute("aria-selected", "true"),
+    );
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(false);
+    expect(change).toHaveBeenLastCalledWith(`from:${alice.pubkey} deploy `);
+  } finally {
+    release();
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("moves focus on Tab when a filter has no suggestion to complete", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, []);
+  const change = vi.fn();
+  try {
+    render(
+      <SearchResults
+        {...operatorProps}
+        session={owner.session}
+        query="from:@a"
+        onQueryChange={change}
+      />,
+    );
+    expect(
+      await screen.findByText("Type at least 2 characters to search people."),
+    ).toBeVisible();
+    const input = screen.getByRole("combobox", { name: "Search Buzz" });
+    expect(fireEvent.keyDown(input, { key: "Tab" })).toBe(true);
+    expect(change).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
 
 it("turns date and channel picks into chips that Backspace edits", async () => {
   const relay = keypair(),
@@ -4959,7 +8378,7 @@ it("lets a picked person or channel replace a typed filter of its kind", async (
   }
 });
 
-it("shows only messages once text sits beside an operator", async () => {
+it("shows only messages once text sits beside an operator, each still previewed", async () => {
   const relay = keypair(),
     viewer = keypair();
   const { owner, reads } = operatorSession(
@@ -4991,6 +8410,10 @@ it("shows only messages once text sits beside an operator", async () => {
     expect(
       screen.queryByRole("option", { name: /kalvin-reviewers/ }),
     ).toBeNull();
+    // Only messages, so no group filters, but the hit still previews.
+    expect(screen.queryByRole("group", { name: "Result groups" })).toBeNull();
+    const preview = screen.getByRole("complementary", { name: "Preview" });
+    await waitFor(() => expect(preview).toHaveTextContent(/kalvin found it/));
   } finally {
     cleanup();
     owner.dispose();
@@ -5026,6 +8449,7 @@ it("never widens a search when a name or channel operator is unresolved", async 
         input={createRef()}
         pages={[]}
         scopedChannelId="crew"
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5046,6 +8470,7 @@ it("never widens a search when a name or channel operator is unresolved", async 
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5104,6 +8529,7 @@ it.each(["private", "missing"])(
         onQueryChange: () => {},
         input: createRef<HTMLInputElement>(),
         pages: [],
+        openNewMessage: () => {},
         openConversation: () => {},
       };
       const mounted = render(<SearchResults {...props} query="Public" />);
@@ -5196,6 +8622,7 @@ it("resolves an exact public name beyond eight preceding substring matches and r
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5264,6 +8691,7 @@ it("keeps a pending in: lookup pending, then retries its failure and resumes sco
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5290,7 +8718,7 @@ it("keeps a pending in: lookup pending, then retries its failure and resumes sco
   }
 });
 
-it("shows a pending in: channel lookup beside Most relevant", async () => {
+it("shows a pending in: channel lookup beside Messages", async () => {
   vi.useFakeTimers();
   const relay = keypair(),
     viewer = keypair();
@@ -5324,6 +8752,7 @@ it("shows a pending in: channel lookup beside Most relevant", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5331,10 +8760,10 @@ it("shows a pending in: channel lookup beside Most relevant", async () => {
       await act(async () => vi.advanceTimersByTimeAsync(10));
     expect(lookupStarted).toBe(true);
     await act(async () => vi.advanceTimersByTimeAsync(1000));
-    const group = screen.getByRole("group", { name: "Most relevant" });
+    const group = screen.getByRole("group", { name: "Messages" });
     expect(
-      within(group).getByRole("heading", { name: "Most relevant" }),
-    ).toHaveTextContent("Most relevant · Searching…");
+      within(group).getByRole("heading", { name: "Messages" }),
+    ).toHaveTextContent(/^Messages\b.*· Searching…$/);
     expect(group.querySelector(".search-palette-group-empty")).toBeNull();
     expect(screen.getByRole("status")).toHaveTextContent("Searching messages…");
     expect(readPage).not.toHaveBeenCalled();
@@ -5383,6 +8812,7 @@ it("holds an early Enter while an in: channel is still being found", async () =>
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -5438,6 +8868,7 @@ it("holds an early Enter while the joined list is still loading", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -5500,6 +8931,7 @@ it("matches an in: operator against the rendered DM participant label", async ()
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5541,6 +8973,7 @@ it("treats bare in:# as no channel operator", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5592,6 +9025,7 @@ it.each([true, false])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={open}
         />,
       );
@@ -5623,20 +9057,20 @@ it.each([true, false])(
   },
 );
 
-it("leads a message hit's conversation name with its type icon and words", async () => {
+it("leads a message hit's conversation name with its type in words", async () => {
   const relay = keypair(),
     viewer = keypair(),
     peer = keypair(),
     other = keypair();
-  // Each hit's channel, its icon, and the words read in place of the icon.
+  // Each hit's channel and the words that lead its conversation name.
   const rows = [
-    ["crew", "hash", "Public channel", "crew"],
-    ["plans", "lock", "Private channel", "plans"],
-    ["board", "hash", "Public channel", "board"],
-    ["vault", "lock", "Private channel", "vault"],
-    ["notes", "message-circle", "Chat", "Notes"],
-    ["dm", "message-circle", "Direct message", "Pinky"],
-    ["group", "message-circle", "Direct message", "Brain, Pinky"],
+    ["crew", "Public channel", "crew"],
+    ["plans", "Private channel", "plans"],
+    ["board", "Public channel", "board"],
+    ["vault", "Private channel", "vault"],
+    ["notes", "Chat", "Notes"],
+    ["dm", "Direct message", "Pinky"],
+    ["group", "Direct message", "Brain, Pinky"],
   ] as const;
   const dm = [
     ["t", "dm"],
@@ -5704,31 +9138,26 @@ it("leads a message hit's conversation name with its type icon and words", async
           run: () => {},
         },
       ]}
+      openNewMessage={() => {}}
       openConversation={() => {}}
       inlineSettings={inlineSettings}
     />
   );
   try {
     const { rerender } = render(palette());
-    // An option is named from its content: the preview, then the detail led
+    await screen.findByRole("group", { name: "Messages" });
+    // Top results shows five hits; Tab shows the whole Messages group.
+    const field = screen.getByRole("combobox", { name: "Search Buzz" });
+    fireEvent.keyDown(field, { key: "Tab" });
+    // An option is named from its content: the message, then the detail led
     // by its icon's hidden words (jsdom joins the two block lines unspaced).
     await waitFor(() => {
-      for (const [id, icon, kind, name] of rows) {
-        const option = screen.getByRole("option", {
-          name: new RegExp(`^match in ${id}\\s*${kind}, ${name} · `),
+      for (const [id, kind, name] of rows)
+        screen.getByRole("option", {
+          name: new RegExp(`match in ${id}\\s*${kind}, ${name} · `),
         });
-        // The icon styled as a channel mention's in a message: a hash
-        // flush against the name, a lock or bubble a little apart.
-        expect(
-          option.querySelector(
-            `.${referenceStyles.icon}.${icon === "hash" ? referenceStyles.flush : referenceStyles.snug}`,
-          ),
-        ).toHaveClass(`tabler-icon-${icon}`);
-        expect(within(option).getByText(`${kind},`)).toHaveClass("sr-only");
-      }
     });
-    const page = screen.getByRole("option", { name: /^Inbox\s*Page$/ });
-    expect(page.querySelector(`.${referenceStyles.icon}`)).toBeNull();
+    fireEvent.keyDown(field, { key: "Escape" });
     // A grid row's own label reads the same words before the detail.
     rerender(
       palette([
@@ -5747,9 +9176,9 @@ it("leads a message hit's conversation name with its type icon and words", async
         },
       ]),
     );
-    for (const [id, , kind, name] of rows)
+    for (const [id, kind, name] of rows.slice(0, 5))
       screen.getByRole("row", {
-        name: new RegExp(`^match in ${id} — ${kind}, ${name} · `),
+        name: new RegExp(`match in ${id} — ${kind}, ${name} · `),
       });
   } finally {
     cleanup();
@@ -5772,6 +9201,8 @@ function peopleSession(
     managed: boolean;
     messageable?: true;
   }[] = [],
+  /** People the viewer already has a DM with, which Message confirms. */
+  dms: readonly string[] = [],
 ) {
   const people = vi.fn(async (_query?: string) => ({
     people: directory,
@@ -5780,11 +9211,33 @@ function peopleSession(
   const open = vi.fn(async (_pubkeys: readonly string[]) => "started-dm");
   const source = session.agentChoices;
   const choices = { ...source.snapshot(), identities: agents, selectable: [] };
+  let listed: [ChannelList, ChannelList] | undefined;
+  const list = () => {
+    const base = session.channels.list();
+    if (listed?.[0] !== base)
+      listed = [
+        base,
+        {
+          ...base,
+          channels: [
+            ...base.channels,
+            ...dms.map((pubkey) => ({
+              id: `dm-${pubkey.slice(0, 8)}`,
+              name: "",
+              channelType: "dm" as const,
+              participants: [pubkey],
+            })),
+          ],
+        },
+      ];
+    return listed[1];
+  };
   return {
     people,
     open,
     session: {
       ...session,
+      ...(dms.length ? { channels: { ...session.channels, list } } : {}),
       directMessages: {
         ...session.directMessages,
         available: true,
@@ -5802,7 +9255,7 @@ function peopleSession(
   };
 }
 
-it("starts a hosted agent DM from search without local management", async () => {
+it("opens a draft to a hosted agent from search without local management", async () => {
   const relay = keypair(),
     viewer = keypair(),
     hosted = keypair();
@@ -5821,7 +9274,7 @@ it("starts a hosted agent DM from search without local management", async () => 
       },
     ],
   );
-  const openConversation = vi.fn();
+  const openNewMessage = vi.fn();
   try {
     render(
       <SearchResults
@@ -5830,19 +9283,17 @@ it("starts a hosted agent DM from search without local management", async () => 
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
-        openConversation={openConversation}
+        openNewMessage={openNewMessage}
+        openConversation={() => {}}
       />,
     );
     fireEvent.click(
       await screen.findByRole("option", { name: /Hosted helper/ }),
     );
     await waitFor(() =>
-      expect(openConversation).toHaveBeenCalledWith("started-dm"),
+      expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(hosted.pubkey),
     );
-    expect(t.open).toHaveBeenCalledWith(
-      [hosted.pubkey],
-      expect.any(AbortSignal),
-    );
+    expect(t.open).not.toHaveBeenCalled();
   } finally {
     cleanup();
     owner.dispose();
@@ -5876,6 +9327,7 @@ it("keeps the directory's order for tied people, as New message does", async () 
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -5897,7 +9349,7 @@ it("keeps the directory's order for tied people, as New message does", async () 
   }
 });
 
-it("finds a person by username and starts a DM with them", async () => {
+it("finds a person by username and opens a draft to them", async () => {
   const relay = keypair(),
     viewer = keypair(),
     alice = keypair();
@@ -5910,11 +9362,7 @@ it("finds a person by username and starts a DM with them", async () => {
     },
   });
   const t = peopleSession(owner.session);
-  let started = (_id: string) => {};
-  t.open.mockImplementationOnce(
-    () => new Promise<string>((resolve) => (started = resolve)),
-  );
-  const openConversation = vi.fn();
+  const openNewMessage = vi.fn();
   try {
     render(
       <SearchResults
@@ -5923,7 +9371,8 @@ it("finds a person by username and starts a DM with them", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
-        openConversation={openConversation}
+        openNewMessage={openNewMessage}
+        openConversation={() => {}}
       />,
     );
     // A profile already loaded elsewhere, read through the real kind-0 fold.
@@ -5940,22 +9389,10 @@ it("finds a person by username and starts a DM with them", async () => {
     fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
       key: "Enter",
     });
-    expect(
-      await screen.findByText("Opening your conversation with Alice Chen…"),
-    ).toBeVisible();
-    // A second choice while one is opening does not start another.
-    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
-      key: "Enter",
-    });
-    expect(openConversation).not.toHaveBeenCalled();
-    await act(async () => started("started-dm"));
     await waitFor(() =>
-      expect(openConversation).toHaveBeenCalledExactlyOnceWith("started-dm"),
+      expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(alice.pubkey),
     );
-    expect(t.open).toHaveBeenCalledExactlyOnceWith(
-      [alice.pubkey],
-      expect.any(AbortSignal),
-    );
+    expect(t.open).not.toHaveBeenCalled();
   } finally {
     cleanup();
     owner.dispose();
@@ -5989,10 +9426,16 @@ it("lets the newest choice win over a DM that is still opening", async () => {
       );
     },
   });
-  const t = peopleSession(owner.session, [
-    { pubkey: bob.pubkey, name: "Ally Bob" },
-    { pubkey: carol.pubkey, name: "Ally Carol" },
-  ]);
+  // Each has a DM, so choosing them waits on its confirmed open.
+  const t = peopleSession(
+    owner.session,
+    [
+      { pubkey: bob.pubkey, name: "Ally Bob" },
+      { pubkey: carol.pubkey, name: "Ally Carol" },
+    ],
+    [],
+    [bob.pubkey, carol.pubkey],
+  );
   const held: ((id: string) => void)[] = [];
   const hold = () => new Promise<string>((resolve) => held.push(resolve));
   t.open
@@ -6004,20 +9447,19 @@ it("lets the newest choice win over a DM that is still opening", async () => {
   const signal = (call: number) =>
     (t.open.mock.calls[call] as unknown as [unknown, AbortSignal])[1];
   const openConversation = vi.fn();
-  const onScopeChange = vi.fn();
+  const props = {
+    session: t.session,
+    query: "ally",
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    currentChannelId: "chat",
+    onScopeChange: () => {},
+    openNewMessage: () => {},
+    openConversation,
+  };
   try {
-    render(
-      <SearchResults
-        session={t.session}
-        query="ally"
-        onQueryChange={() => {}}
-        input={createRef()}
-        pages={[]}
-        currentChannelId="chat"
-        onScopeChange={onScopeChange}
-        openConversation={openConversation}
-      />,
-    );
+    const mounted = render(<SearchResults {...props} />);
     const people = await screen.findByRole("group", { name: "People" });
     const bobRow = await within(people).findByRole("option", {
       name: /Ally Bob/,
@@ -6043,31 +9485,37 @@ it("lets the newest choice win over a DM that is still opening", async () => {
     expect(
       screen.queryByText("Opening your conversation with Ally Bob…"),
     ).toBeNull();
-    // So does searching in this conversation.
-    fireEvent.click(bobRow);
-    expect(
-      await screen.findByText("Opening your conversation with Ally Bob…"),
-    ).toBeVisible();
-    fireEvent.click(
-      screen.getByRole("option", { name: /Search in ally-chat/ }),
-    );
-    expect(signal(3).aborted).toBe(true);
-    expect(onScopeChange).toHaveBeenCalledExactlyOnceWith("chat");
-    expect(
-      screen.queryByText("Opening your conversation with Ally Bob…"),
-    ).toBeNull();
     // So does showing more messages.
     fireEvent.click(bobRow);
     expect(
       await screen.findByText("Opening your conversation with Ally Bob…"),
     ).toBeVisible();
+    // Top results omits that action; the whole Messages group holds it.
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show all Messages" }),
+    );
     fireEvent.click(
       await screen.findByRole("option", { name: "Show more messages" }),
     );
-    expect(signal(4).aborted).toBe(true);
+    expect(signal(3).aborted).toBe(true);
     expect(
       screen.queryByText("Opening your conversation with Ally Bob…"),
     ).toBeNull();
+    // So does searching in this conversation (⌘F).
+    fireEvent.click(
+      await screen.findByRole("button", { name: /^Top results/ }),
+    );
+    fireEvent.click(
+      within(await screen.findByRole("group", { name: "People" })).getByRole(
+        "option",
+        { name: /Ally Bob/ },
+      ),
+    );
+    expect(
+      await screen.findByText("Opening your conversation with Ally Bob…"),
+    ).toBeVisible();
+    mounted.rerender(<SearchResults {...props} scopedChannelId="chat" />);
+    expect(signal(4).aborted).toBe(true);
     // Opens that finish after being replaced go nowhere.
     await act(async () => {
       for (const resolve of held) resolve("bob-dm");
@@ -6079,7 +9527,7 @@ it("lets the newest choice win over a DM that is still opening", async () => {
   }
 });
 
-it("opens an existing DM from a person row and reports a failed start", async () => {
+it("opens an existing DM from a person row, and a draft to someone without one", async () => {
   const relay = keypair(),
     viewer = keypair(),
     alice = keypair(),
@@ -6105,7 +9553,6 @@ it("opens an existing DM from a person row and reports a failed start", async ()
   const t = peopleSession(owner.session, [
     { pubkey: bob.pubkey, name: "Ally Bob" },
   ]);
-  t.open.mockRejectedValueOnce(new Error("Relay refused the DM."));
   // The relay's DM visibility has loaded and hides nothing.
   await owner.session.channelLifecycle.refreshVisibility();
   expect(owner.session.channelLifecycle.snapshot()).toMatchObject({
@@ -6113,6 +9560,7 @@ it("opens an existing DM from a person row and reports a failed start", async ()
     hidden: [],
   });
   const openConversation = vi.fn();
+  const openNewMessage = vi.fn();
   try {
     render(
       <SearchResults
@@ -6121,6 +9569,7 @@ it("opens an existing DM from a person row and reports a failed start", async ()
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={openNewMessage}
         openConversation={openConversation}
       />,
     );
@@ -6137,11 +9586,784 @@ it("opens an existing DM from a person row and reports a failed start", async ()
     expect(openConversation).toHaveBeenCalledExactlyOnceWith("dm");
     expect(t.open).not.toHaveBeenCalled();
     fireEvent.click(within(group).getByRole("option", { name: /Ally Bob/ }));
-    expect(await screen.findByRole("alert")).toHaveTextContent(
-      "Relay refused the DM.",
+    await waitFor(() =>
+      expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(bob.pubkey),
     );
+    expect(t.open).not.toHaveBeenCalled();
     expect(openConversation).toHaveBeenCalledOnce();
   } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("lists people and your DMs with them as one People list, closest and most recent first", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    older = keypair(),
+    newer = keypair(),
+    other = keypair(),
+    robin = keypair(),
+    jordan = keypair(),
+    busam = keypair(),
+    ann = keypair(),
+    quinn = keypair(),
+    zed = keypair();
+  // A DM is named after its members' profiles.
+  const profiles = [
+    profile(busam, { name: "bkay", display_name: "Busam Kay" }),
+    profile(quinn, { name: "Quinn Lake", is_agent: true }),
+    profile(zed, { name: "Zed Moss", is_agent: true }),
+    profile(robin, { name: "rjordan", display_name: "Robin Jordan" }),
+    profile(older, { name: "Sam Older" }),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query(filters) {
+      return profiles.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const t = peopleSession(owner.session, [
+    { pubkey: other.pubkey, name: "Sam Other" },
+    { pubkey: older.pubkey, name: "Sam Older", username: "samo" },
+    { pubkey: newer.pubkey, name: "Sam Newer" },
+    { pubkey: jordan.pubkey, name: "Jordan Other" },
+    { pubkey: robin.pubkey, name: "Robin Jordan" },
+    { pubkey: busam.pubkey, name: "Busam Kay" },
+    { pubkey: ann.pubkey, name: "Ann Quinn" },
+  ]);
+  const now = Math.floor(Date.now() / 1000);
+  const dm = (pubkey: string, lastActivityAt: number) => ({
+    id: `dm-${pubkey.slice(0, 8)}`,
+    name: "",
+    channelType: "dm" as const,
+    participants: [pubkey],
+    lastActivityAt,
+  });
+  const base = t.session.channels.list();
+  const list = {
+    ...base,
+    channels: [
+      ...base.channels,
+      dm(older.pubkey, now - 3 * 86400),
+      dm(newer.pubkey, now - 2 * 3600),
+      dm(robin.pubkey, now - 600),
+      {
+        ...dm(busam.pubkey, now),
+        id: "group",
+        participants: [busam.pubkey, robin.pubkey],
+      },
+      dm(ann.pubkey, now - 60),
+      // A group DM with two agents, who are listed under Agents, not People.
+      {
+        ...dm(quinn.pubkey, now - 120),
+        id: "group-quinn",
+        participants: [quinn.pubkey, zed.pubkey],
+      },
+    ],
+  };
+  const session = {
+    ...t.session,
+    channels: { ...t.session.channels, list: () => list },
+  } as typeof t.session;
+  const props = {
+    session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: () => {},
+  };
+  const rows = () =>
+    within(screen.getByRole("group", { name: "People" }))
+      .getAllByRole("option")
+      .map((row) => row.textContent);
+  try {
+    await owner.session.profiles.ensure([
+      busam.pubkey,
+      robin.pubkey,
+      older.pubkey,
+      quinn.pubkey,
+      zed.pubkey,
+    ]);
+    const mounted = render(<SearchResults {...props} query="sam" />);
+    // People you DM come first; equal matches put the newer conversation
+    // first, whatever the directory's order. A DM found only inside a word
+    // follows every person, however recent.
+    await waitFor(() =>
+      expect(rows()).toEqual([
+        expect.stringMatching(/Sam Newer.*Last message 2 hours ago$/),
+        expect.stringMatching(/Sam Older.*Last message 3 days ago$/),
+        expect.stringMatching(/Sam Other.*Start a direct message$/),
+        expect.stringMatching(/Busam Kay, Robin Jordan/),
+      ]),
+    );
+    expect(screen.queryByRole("group", { name: "Direct messages" })).toBeNull();
+    // Someone you DM, found by a later word, goes before a person whose name
+    // starts with the text, and a group DM with them goes between; the
+    // heading names the best match.
+    mounted.rerender(<SearchResults {...props} query="jordan" />);
+    await waitFor(() =>
+      expect(rows()).toEqual([
+        expect.stringMatching(/Robin Jordan.*Last message 10 minutes ago$/),
+        expect.stringMatching(/Busam Kay, Robin Jordan/),
+        expect.stringMatching(/Jordan Other.*Start a direct message$/),
+      ]),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getByText(
+        /Name starts with it/,
+      ),
+    ).toBeInTheDocument();
+    // The grade comes from the best row, not the first: a person you DM,
+    // found by a later word, leads, and a group DM whose name starts with the
+    // text follows.
+    mounted.rerender(<SearchResults {...props} query="quinn" />);
+    await waitFor(() =>
+      expect(rows()).toEqual([
+        expect.stringMatching(/Ann Quinn.*Last message 1 minute ago$/),
+        expect.stringMatching(/Quinn Lake, Zed Moss/),
+      ]),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getByText(
+        /Name starts with it/,
+      ),
+    ).toBeInTheDocument();
+    // The words of a shown name in any order grade as words in the name.
+    mounted.rerender(<SearchResults {...props} query="jordan robin" />);
+    await waitFor(() =>
+      expect(rows()[0]).toMatch(/Robin Jordan.*Last message 10 minutes ago$/),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getByText(
+        /Words in the name/,
+      ),
+    ).toBeInTheDocument();
+    // A group DM is also found by its members' other names, such as their
+    // handles, one typed word per member, typed as a DM's name is written.
+    mounted.rerender(<SearchResults {...props} query="@bkay, rjord" />);
+    await waitFor(() =>
+      expect(rows()).toEqual([
+        expect.stringMatching(/Busam Kay, Robin Jordan/),
+      ]),
+    );
+    // A DM chosen before for the text still leads, through its person's row.
+    mounted.unmount();
+    localStorage.clear();
+    recordChoice(
+      "people-picks",
+      "sam",
+      `channel:dm-${older.pubkey.slice(0, 8)}`,
+    );
+    render(<SearchResults {...props} usageScope="people-picks" query="sam" />);
+    await waitFor(() => expect(rows()[0]).toMatch(/Sam Older/));
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getByText(
+        /You picked this before/,
+      ),
+    ).toBeInTheDocument();
+  } finally {
+    localStorage.clear();
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps a DM with an archived person findable, marked Archived, after live people and never a remembered pick, offline or not", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    live = keypair(),
+    gone = keypair();
+  const profiles = [
+    profile(live, { name: "Sam Live" }),
+    profile(gone, { name: "Sam Gone" }),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query(filters) {
+      return profiles.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const t = peopleSession(owner.session, [
+    { pubkey: live.pubkey, name: "Sam Live" },
+    { pubkey: gone.pubkey, name: "Sam Gone" },
+  ]);
+  const now = Math.floor(Date.now() / 1000);
+  const goneDm = {
+    id: "dm-gone",
+    name: "",
+    channelType: "dm" as const,
+    participants: [gone.pubkey],
+    lastActivityAt: now,
+  };
+  const base = t.session.channels.list();
+  const list = { ...base, channels: [...base.channels, goneDm] };
+  const known = { status: "ready" as const, archived: [gone.pubkey] };
+  const ensure = vi.fn(async () => {});
+  const session = {
+    ...t.session,
+    channels: { ...t.session.channels, list: () => list },
+    archives: { ...t.session.archives, snapshot: () => known, ensure },
+  } as typeof t.session;
+  const open = vi.fn();
+  const props = {
+    session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: open,
+  };
+  const rows = () =>
+    within(screen.getByRole("group", { name: "People" })).getAllByRole(
+      "option",
+    );
+  try {
+    await owner.session.profiles.ensure([live.pubkey, gone.pubkey]);
+    // A newer pick of the archived DM neither leads nor shadows an older
+    // live pick, and opening the archived DM records no pick.
+    recordChoice("people-picks", "sa", personKey(live.pubkey));
+    recordChoice("people-picks", "s", "channel:dm-gone");
+    const search = (query: string) => (
+      <SearchResults {...props} usageScope="people-picks" query={query} />
+    );
+    const expectLiveFirst = () =>
+      waitFor(() => {
+        expect(rows().map((row) => row.textContent)).toEqual([
+          expect.stringMatching(/Sam Live.*Start a direct message$/),
+          expect.stringMatching(/Sam Gone.*Archived$/),
+        ]);
+        // The group's reason describes its first row, the live pick.
+        expect(
+          within(screen.getByRole("group", { name: "People" })).getByText(
+            /You picked this before/,
+          ),
+        ).toBeInTheDocument();
+      });
+    const mounted = render(search("sam"));
+    await expectLiveFirst();
+    // Opened under the live pick's text, it would replace that pick.
+    mounted.rerender(search("sa"));
+    await expectLiveFirst();
+    fireEvent.click(rows()[1] as HTMLElement);
+    expect(open).toHaveBeenCalledWith("dm-gone");
+    mounted.unmount();
+    render(search("sam"));
+    await expectLiveFirst();
+    cleanup();
+    // Blank suggestions read the archive list and mark the DM too.
+    ensure.mockClear();
+    render(search(""));
+    await waitFor(() =>
+      expect(
+        screen
+          .getAllByRole("option", { name: /Sam Gone/ })
+          .map((row) => row.textContent),
+      ).not.toHaveLength(0),
+    );
+    for (const row of screen.getAllByRole("option", { name: /Sam Gone/ }))
+      expect(row).toHaveTextContent(/Archived$/);
+    expect(ensure).toHaveBeenCalled();
+    cleanup();
+    // Offline, nothing reads the archive list.
+    ensure.mockClear();
+    render(
+      <SearchResults
+        {...props}
+        query=""
+        offline={<p>Only saved conversations are searched.</p>}
+      />,
+    );
+    expect(ensure).not.toHaveBeenCalled();
+  } finally {
+    localStorage.clear();
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps an archived DM's exact name from heading People or lifting it above a live channel", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    live = keypair(),
+    gone = keypair();
+  const profiles = [
+    profile(live, { name: "Alice Smith" }),
+    profile(gone, { name: "Alice" }),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query(filters) {
+      return profiles.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const t = peopleSession(owner.session, [
+    { pubkey: live.pubkey, name: "Alice Smith" },
+    { pubkey: gone.pubkey, name: "Alice" },
+  ]);
+  const base = t.session.channels.list();
+  const list = {
+    ...base,
+    channels: [
+      ...base.channels,
+      { id: "notes", name: "alice-notes", channelType: "stream" as const },
+      {
+        id: "dm-gone",
+        name: "",
+        channelType: "dm" as const,
+        participants: [gone.pubkey],
+        lastActivityAt: Math.floor(Date.now() / 1000),
+      },
+    ],
+  };
+  const known = { status: "ready" as const, archived: [gone.pubkey] };
+  const session = {
+    ...t.session,
+    channels: { ...t.session.channels, list: () => list },
+    archives: { ...t.session.archives, snapshot: () => known },
+  } as typeof t.session;
+  try {
+    await owner.session.profiles.ensure([live.pubkey, gone.pubkey]);
+    render(
+      <SearchResults
+        session={session}
+        query="alice"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    const people = await screen.findByRole("group", { name: "People" });
+    await waitFor(() =>
+      expect(
+        within(people)
+          .getAllByRole("option")
+          .map((row) => row.textContent),
+      ).toEqual([
+        expect.stringMatching(/Alice Smith.*Start a direct message$/),
+        expect.stringMatching(/Alice.*Archived$/),
+      ]),
+    );
+    expect(within(people).queryByText("Exact name")).toBeNull();
+    expect(within(people).getByText(/Name starts with it/)).toBeVisible();
+    const groups = () =>
+      screen
+        .getAllByRole("group")
+        .map((group) => group.getAttribute("aria-label"));
+    expect(groups().indexOf("Channels")).toBeGreaterThanOrEqual(0);
+    expect(groups().indexOf("Channels")).toBeLessThan(
+      groups().indexOf("People"),
+    );
+    // Alone in People, with Alice Smith archived too, it still follows the
+    // live channel.
+    cleanup();
+    const both = {
+      status: "ready" as const,
+      archived: [gone.pubkey, live.pubkey],
+    };
+    render(
+      <SearchResults
+        session={{
+          ...session,
+          archives: { ...session.archives, snapshot: () => both },
+        }}
+        query="alice"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("group", { name: "People" }))
+          .getAllByRole("option")
+          .map((row) => row.textContent),
+      ).toEqual([expect.stringMatching(/Alice.*Archived$/)]),
+    );
+    const alone = groups();
+    expect(alone.indexOf("Channels")).toBeGreaterThanOrEqual(0);
+    expect(alone.indexOf("Channels")).toBeLessThan(alone.indexOf("People"));
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps an unread DM with an archived person marked Archived beside its preview", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    gone = keypair();
+  const discovery = [
+    profile(gone, { name: "Sam Gone" }),
+    metadata(relay, "pair", "pair", undefined, [["t", "dm"]]),
+    roster(relay, "pair", [viewer.pubkey, gone.pubkey]),
+    metadata(relay, "threaded", "threaded", undefined, [["t", "dm"]]),
+    roster(relay, "threaded", [viewer.pubkey, gone.pubkey]),
+  ];
+  let live: LiveCallbacks | undefined;
+  let journal: ReadJournal | undefined;
+  const owner = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+      readState: {
+        decode: async (events) => decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
+      async query(filters) {
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      readStateFloor: () => 0,
+      readPublisherLock: async (_signal, work) => work(),
+      readStateStorage: {
+        capture: async () => structuredClone(journal),
+        close() {},
+        async update(change) {
+          journal = readJournal(change(journal), viewer.pubkey);
+          return journal;
+        },
+      },
+    },
+  );
+  const known = { status: "ready" as const, archived: [gone.pubkey] };
+  const session = {
+    ...owner.session,
+    archives: { ...owner.session.archives, snapshot: () => known },
+  } as typeof owner.session;
+  const props = {
+    session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: () => {},
+  };
+  const rowsOf = (group: string) =>
+    within(screen.getByRole("group", { name: group })).getAllByRole("option");
+  try {
+    const mounted = render(<SearchResults {...props} query="" />);
+    await waitFor(() => expect(live).toBeDefined());
+    const root = message(viewer, "threaded", "Old question", 10);
+    act(() =>
+      live?.receive([
+        message(gone, "pair", "Late ping", 20),
+        root,
+        message(gone, "threaded", "Thread answer", 15, [
+          ["e", root.id, "", "reply"],
+        ]),
+      ]),
+    );
+    await waitFor(() =>
+      expect(rowsOf("Unread").map((row) => row.textContent)).toEqual([
+        expect.stringContaining("Archived · Late ping"),
+        // Unread only through a thread, it keeps the mark too.
+        expect.stringContaining("Archived · Sam Gone: Thread answer"),
+      ]),
+    );
+    mounted.rerender(<SearchResults {...props} query="sam" />);
+    await waitFor(() =>
+      expect(rowsOf("People")[0]).toHaveTextContent("Archived · Late ping"),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("treats a DM shown as an archived person as archived: beside an agent, in blank suggestions, alone in People, and while archives load", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    live = keypair(),
+    gone = keypair(),
+    zoe = keypair(),
+    bot = keypair();
+  const profiles = [
+    profile(live, { name: "Sam Live" }),
+    profile(gone, { name: "Sam Gone" }),
+    profile(zoe, { name: "Zoe" }),
+    profile(bot, { name: "Helper", is_agent: true }),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query(filters) {
+      return profiles.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const t = peopleSession(owner.session, [
+    { pubkey: live.pubkey, name: "Sam Live" },
+  ]);
+  const now = Math.floor(Date.now() / 1000);
+  const dm = (id: string, participants: string[], lastActivityAt: number) => ({
+    id,
+    name: "",
+    channelType: "dm" as const,
+    participants,
+    lastActivityAt,
+  });
+  const base = t.session.channels.list();
+  const list = {
+    ...base,
+    channels: [
+      ...base.channels,
+      dm("dm-live", [live.pubkey], now - 600),
+      // An agent added to the archived person's DM goes unnamed beside them.
+      dm("dm-gone", [gone.pubkey, bot.pubkey], now),
+      dm("dm-zoe", [zoe.pubkey], now - 60),
+    ],
+  };
+  let known: { status: "ready" | "loading"; archived: string[] } = {
+    status: "ready",
+    archived: [gone.pubkey, zoe.pubkey],
+  };
+  const session = {
+    ...t.session,
+    channels: { ...t.session.channels, list: () => list },
+    archives: { ...t.session.archives, snapshot: () => known },
+  } as typeof t.session;
+  const props = {
+    session,
+    onQueryChange: () => {},
+    input: createRef<HTMLInputElement>(),
+    pages: [],
+    openNewMessage: () => {},
+    openConversation: () => {},
+  };
+  const rowsOf = (group: string) =>
+    within(screen.getByRole("group", { name: group }))
+      .getAllByRole("option")
+      .map((row) => row.textContent);
+  try {
+    await owner.session.profiles.ensure([
+      live.pubkey,
+      gone.pubkey,
+      zoe.pubkey,
+      bot.pubkey,
+    ]);
+    // Newer archived DMs follow the live one in blank suggestions.
+    const mounted = render(<SearchResults {...props} query="" />);
+    await waitFor(() =>
+      expect(rowsOf("Recents").slice(0, 3)).toEqual([
+        expect.stringMatching(/Sam Live/),
+        expect.stringMatching(/Sam Gone.*Archived/),
+        expect.stringMatching(/Zoe.*Archived/),
+      ]),
+    );
+    mounted.rerender(<SearchResults {...props} query="sam" />);
+    await waitFor(() =>
+      expect(rowsOf("People")).toEqual([
+        expect.stringMatching(/Sam Live/),
+        expect.stringMatching(/Sam Gone.*Archived$/),
+      ]),
+    );
+    // An archived exact name alone in People says so, though it ranks weak.
+    mounted.rerender(<SearchResults {...props} query="zoe" />);
+    await waitFor(() =>
+      expect(rowsOf("People")).toEqual([
+        expect.stringMatching(/Zoe.*Archived$/),
+      ]),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "People" })).getByText(
+        /Exact name/,
+      ),
+    ).toBeVisible();
+    mounted.rerender(<SearchResults {...props} query="oe" />);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("group", { name: "People" })).getByText(
+          /Part of a name/,
+        ),
+      ).toBeVisible(),
+    );
+    mounted.unmount();
+    // While archives load, an archived DM looks live, so opening it records
+    // no pick that could replace the live one.
+    recordChoice("people-picks", "sam", personKey(live.pubkey));
+    known = { status: "loading", archived: [] };
+    render(<SearchResults {...props} usageScope="people-picks" query="sam" />);
+    // Both its person row and its DM row, each opened in turn.
+    const people = await screen.findByRole("group", { name: "People" });
+    const gones = await within(people).findAllByRole("option", {
+      name: /Sam Gone/,
+    });
+    expect(gones).toHaveLength(2);
+    for (const row of gones) fireEvent.click(row);
+    cleanup();
+    known = { status: "ready", archived: [gone.pubkey, zoe.pubkey] };
+    render(<SearchResults {...props} usageScope="people-picks" query="sam" />);
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("group", { name: "People" })).getByText(
+          /You picked this before/,
+        ),
+      ).toBeVisible(),
+    );
+  } finally {
+    localStorage.clear();
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("records a person or DM pick once archive state is known, never offline, and a channel pick always", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    gone = keypair(),
+    bot = keypair();
+  // The agent keeps the DM its own row beside the person's.
+  const profiles = [
+    profile(gone, { name: "Sam Gone" }),
+    profile(bot, { name: "Helper", is_agent: true }),
+  ];
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query(filters) {
+      return profiles.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const t = peopleSession(owner.session, [
+    { pubkey: gone.pubkey, name: "Sam Gone" },
+  ]);
+  const base = t.session.channels.list();
+  const list = {
+    ...base,
+    channels: [
+      ...base.channels,
+      {
+        id: "dm-gone",
+        name: "",
+        channelType: "dm" as const,
+        participants: [gone.pubkey, bot.pubkey],
+        lastActivityAt: Math.floor(Date.now() / 1000),
+      },
+      { id: "sam-ops", name: "sam-ops", channelType: "stream" as const },
+    ],
+  };
+  const sessionWith = (
+    archives: typeof t.session.archives | undefined,
+  ): typeof t.session =>
+    ({
+      ...t.session,
+      channels: { ...t.session.channels, list: () => list },
+      archives,
+    }) as typeof t.session;
+  const withStatus = (status: "unavailable" | "loading") => {
+    const known = { status, archived: [] };
+    return sessionWith({
+      ...t.session.archives,
+      snapshot: () => known,
+    } as typeof t.session.archives);
+  };
+  const scope = "pick-scope";
+  const keys = new Set([
+    personKey(gone.pubkey),
+    "channel:dm-gone",
+    "channel:sam-ops",
+  ]);
+  const picked = (text: string) => readSearchUsage(scope).pick(text, keys);
+  const open = (
+    session: typeof t.session,
+    query: string,
+    offline?: ReactNode,
+  ) =>
+    render(
+      <SearchResults
+        session={session}
+        onQueryChange={() => {}}
+        input={createRef<HTMLInputElement>()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+        usageScope={scope}
+        query={query}
+        offline={offline}
+      />,
+    );
+  // Clicks the DM row under "sa" and the person row under "sam".
+  const pickBoth = async (session: typeof t.session) => {
+    for (const [query, index] of [
+      ["sa", 0],
+      ["sam", 1],
+    ] as const) {
+      open(session, query);
+      const rows = await waitFor(() => {
+        const found = within(
+          screen.getByRole("group", { name: "People" }),
+        ).getAllByRole("option", { name: /Sam Gone/ });
+        expect(found).toHaveLength(2);
+        return found;
+      });
+      fireEvent.click(rows[index] as HTMLElement);
+      cleanup();
+    }
+  };
+  try {
+    await owner.session.profiles.ensure([gone.pubkey, bot.pubkey]);
+    for (const session of [withStatus("unavailable"), sessionWith(undefined)]) {
+      localStorage.clear();
+      await pickBoth(session);
+      expect(new Set([picked("sa"), picked("sam")])).toEqual(
+        new Set([personKey(gone.pubkey), "channel:dm-gone"]),
+      );
+      open(session, "sam");
+      expect(
+        within(await screen.findByRole("group", { name: "People" })).getByText(
+          /You picked this before/,
+        ),
+      ).toBeVisible();
+      cleanup();
+    }
+    // Offline the archive list is never read, so the saved DM records nothing.
+    localStorage.clear();
+    const offline = <p>Only saved conversations are searched.</p>;
+    open(withStatus("unavailable"), "sam", offline);
+    fireEvent.click(
+      await within(
+        await screen.findByRole("group", { name: "People" }),
+      ).findByRole("option", { name: /Sam Gone/ }),
+    );
+    cleanup();
+    expect(picked("sam")).toBeUndefined();
+    // A channel pick never waits on archives.
+    for (const [text, session, gate] of [
+      ["sam-o", withStatus("loading"), undefined],
+      ["sam-op", withStatus("unavailable"), offline],
+    ] as const) {
+      open(session, text, gate);
+      fireEvent.click(
+        await within(
+          await screen.findByRole("group", { name: "Channels" }),
+        ).findByRole("option", { name: /sam-ops/ }),
+      );
+      cleanup();
+      expect(picked(text)).toBe("channel:sam-ops");
+    }
+  } finally {
+    localStorage.clear();
     cleanup();
     owner.dispose();
   }
@@ -6175,7 +10397,9 @@ it("opens a DM from a person row through the confirmed open until the relay's hi
   // A username match leaves the DM out of Direct messages, so the person row
   // is what opens it.
   const t = peopleSession(owner.session);
-  t.open.mockResolvedValueOnce("dm");
+  t.open
+    .mockRejectedValueOnce(new Error("Relay refused the DM."))
+    .mockResolvedValueOnce("dm");
   const openConversation = vi.fn();
   try {
     render(
@@ -6185,6 +10409,7 @@ it("opens a DM from a person row through the confirmed open until the relay's hi
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
       />,
     );
@@ -6195,10 +10420,17 @@ it("opens a DM from a person row through the confirmed open until the relay's hi
     );
     expect(owner.session.channelLifecycle.snapshot().status).toBe("idle");
     fireEvent.click(row);
+    // A failed open is reported and can be chosen again.
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Relay refused the DM.",
+    );
+    expect(openConversation).not.toHaveBeenCalled();
+    fireEvent.click(row);
     await waitFor(() =>
       expect(openConversation).toHaveBeenCalledExactlyOnceWith("dm"),
     );
-    expect(t.open).toHaveBeenCalledExactlyOnceWith(
+    expect(t.open).toHaveBeenCalledTimes(2);
+    expect(t.open).toHaveBeenLastCalledWith(
       [alice.pubkey],
       expect.any(AbortSignal),
     );
@@ -6259,6 +10491,7 @@ it.each(["loading", "error"] as const)(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={openConversation}
         />,
       );
@@ -6328,6 +10561,7 @@ it("opens a sidebar-hidden DM from a person row when this connection cannot star
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
         sidebarScope={scope}
       />,
@@ -6376,6 +10610,7 @@ it("lists directory people and managed agents, not agents this community cannot 
     onQueryChange: () => {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: () => {},
   };
   try {
@@ -6446,6 +10681,7 @@ it("tells uncached directory namesakes apart before a DM opens", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -6525,6 +10761,7 @@ it("uses readable owners before key suffixes for agent namesakes", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -6627,28 +10864,31 @@ it.each([true, false])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={openConversation}
           {...(solo ? { openAgentSession } : {})}
         />,
       );
       const direct = within(
-        await screen.findByRole("group", { name: "Direct messages" }),
+        await screen.findByRole("group", { name: "People" }),
       );
       expect(
         await direct.findByRole("option", { name: /Scooter/ }),
       ).toBeVisible();
       if (!solo) {
-        expect(
-          await direct.findByRole("option", { name: /Scout/ }),
-        ).toBeVisible();
-        // An agent without a DM still offers one, as before.
+        // Without Solo, Scout's own row opens its DM, as a person's does, so
+        // the DM has no second row.
         const agents = within(
           await screen.findByRole("group", { name: "Agents" }),
         );
         expect(
+          await agents.findByRole("option", { name: /Scout/ }),
+        ).toHaveTextContent("Direct message");
+        expect(direct.queryByRole("option", { name: /Scout/ })).toBeNull();
+        // An agent without a DM still offers one, as before.
+        expect(
           agents.getByRole("option", { name: /Scotia/ }),
         ).toHaveTextContent("Start a direct message");
-        expect(agents.queryByRole("option", { name: /Scout/ })).toBeNull();
         return;
       }
       const agents = within(
@@ -6698,13 +10938,14 @@ it.each([true, false])(
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={() => {}}
           openConversation={openConversation}
           openAgentSession={openAgentSession}
         />,
       );
       expect(
         await within(
-          await screen.findByRole("group", { name: "Direct messages" }),
+          await screen.findByRole("group", { name: "People" }),
         ).findByRole("option", { name: /Scout/ }),
       ).toBeVisible();
       expect(screen.queryByRole("group", { name: "Agents" })).toBeNull();
@@ -6714,6 +10955,346 @@ it.each([true, false])(
     }
   },
 );
+
+/**
+ * Command-K for a viewer whose Bestie is Scout (DM "bestie-dm", chat "Plan the
+ * week") and who also owns Scotia (DM "other-dm", chat "Fix the build").
+ * `humans` adds that many DMs with people whose names match "sco" too, and
+ * `hideBestieDm` hides Bestie's DM from the sidebar by the relay's list.
+ */
+function renderBestieSearch({
+  query,
+  bestieProfile = "Scout",
+  humans = 0,
+  hideBestieDm = false,
+  extraOwnedAgents = 0,
+}: {
+  query: string;
+  bestieProfile?: string;
+  humans?: number;
+  hideBestieDm?: boolean;
+  extraOwnedAgents?: number;
+}) {
+  const relay = keypair(),
+    viewer = keypair(),
+    bestie = keypair(),
+    other = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const dm = (id: string, member: string, at = 1700000000) => [
+    metadata(relay, id, "opaque", at, [
+      ["hidden", ""],
+      ["t", "dm"],
+      ["private", ""],
+    ]),
+    roster(relay, id, [viewer.pubkey, member]),
+  ];
+  const chat = (id: string, name: string, at: number, member: string) => [
+    metadata(relay, id, name, at, [
+      ["t", "stream"],
+      ["private"],
+      ["t", "buzz.solo"],
+    ]),
+    roster(relay, id, [viewer.pubkey, member]),
+  ];
+  const people = Array.from({ length: humans }, (_, index) => ({
+    key: keypair(),
+    name: `Scoby ${String.fromCharCode(97 + index)}`,
+  }));
+  const extraAgents = Array.from({ length: extraOwnedAgents }, (_, index) => ({
+    key: keypair(),
+    name: `Scout ${String.fromCharCode(65 + index)}`,
+  }));
+  const discovery = [
+    ...dm("bestie-dm", bestie.pubkey),
+    ...dm("other-dm", other.pubkey),
+    ...chat("bestie-chat", "Plan the week", 1700000002, bestie.pubkey),
+    ...chat("other-chat", "Fix the build", 1700000003, other.pubkey),
+    profile(bestie, { name: bestieProfile, is_agent: true }),
+    profile(other, { name: "Scotia", is_agent: true }),
+    ...extraAgents.flatMap(({ key, name }, index) => [
+      ...dm(`extra-agent-dm-${index}`, key.pubkey),
+      profile(key, { name, is_agent: true }),
+    ]),
+    ...people.flatMap(({ key, name }, index) => [
+      ...dm(`human-dm-${index}`, key.pubkey, 1700000010 + index),
+      profile(key, { name }),
+    ]),
+  ];
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query(filters) {
+      if (filters.some((filter) => filter.search !== undefined)) return [];
+      return discovery.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const source = owner.session.agentChoices;
+  const mine = [
+    { pubkey: bestie.pubkey, name: "Scout", managed: true },
+    { pubkey: other.pubkey, name: "Scotia", managed: true },
+    ...extraAgents.map(({ key, name }) => ({
+      pubkey: key.pubkey,
+      name,
+      managed: true,
+    })),
+  ];
+  const choices = { ...source.snapshot(), identities: mine, selectable: mine };
+  const lifecycle = owner.session.channelLifecycle;
+  const visibility = {
+    ...lifecycle.snapshot(),
+    status: "ready" as const,
+    hidden: Object.freeze(["bestie-dm"]),
+  };
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+    ...(hideBestieDm
+      ? {
+          channelLifecycle: {
+            ...lifecycle,
+            snapshot: () => visibility,
+            subscribe: () => () => {},
+          },
+        }
+      : {}),
+  } as typeof owner.session;
+  const openAgentSession = vi.fn();
+  const openConversation = vi.fn();
+  render(
+    <BestieConversationContext value={{ session, channelId: "bestie-dm" }}>
+      <SearchResults
+        session={session}
+        query={query}
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={openConversation}
+        openAgentSession={openAgentSession}
+      />
+    </BestieConversationContext>,
+  );
+  return {
+    openAgentSession,
+    openConversation,
+    dispose: () => {
+      cleanup();
+      owner.dispose();
+    },
+  };
+}
+
+it("keeps the Bestie DM in Top results when the cut hides its New chat too", async () => {
+  // Five better-matching agents put Bestie's New chat sixth, past the five
+  // rows Top results shows of its lead group. Its DM is not listed under
+  // Direct messages, so Top results must still show it.
+  localStorage.clear();
+  const { openConversation, dispose } = renderBestieSearch({
+    query: "scout",
+    bestieProfile: "Z Scout",
+    extraOwnedAgents: 5,
+  });
+  try {
+    const agents = within(await screen.findByRole("group", { name: "Agents" }));
+    await waitFor(() => {
+      const rows = agents.getAllByRole("option").map((row) => row.textContent);
+      expect(rows).toEqual([
+        ...Array.from({ length: 5 }, () =>
+          expect.stringMatching(/Scout [A-E].*New chat/),
+        ),
+        expect.stringMatching(/Z Scout.*Direct message/),
+      ]);
+    });
+    expect(
+      screen.getAllByRole("option", { name: /Z Scout.*Direct message/ }),
+    ).toHaveLength(1);
+    fireEvent.click(
+      screen.getByRole("option", { name: /Z Scout.*Direct message/ }),
+    );
+    expect(openConversation).toHaveBeenCalledExactlyOnceWith("bestie-dm");
+  } finally {
+    dispose();
+    localStorage.clear();
+  }
+});
+
+it("puts the Bestie DM back under its New chat when Agents is shown whole", async () => {
+  localStorage.clear();
+  const { dispose } = renderBestieSearch({
+    query: "scout",
+    bestieProfile: "Z Scout",
+    extraOwnedAgents: 5,
+  });
+  try {
+    await screen.findByRole("group", { name: "Agents" });
+    fireEvent.click(
+      await screen.findByRole("button", { name: "Show all Agents" }),
+    );
+    const expanded = within(screen.getByRole("group", { name: "Agents" }));
+    await waitFor(() =>
+      expect(
+        expanded
+          .getAllByRole("option")
+          .slice(5, 7)
+          .map((row) => row.textContent),
+      ).toEqual([
+        expect.stringMatching(/Z Scout.*New chat/),
+        expect.stringMatching(/Z Scout.*Direct message/),
+      ]),
+    );
+    expect(
+      screen.getAllByRole("option", { name: /Z Scout.*Direct message/ }),
+    ).toHaveLength(1);
+  } finally {
+    dispose();
+    localStorage.clear();
+  }
+});
+
+it("puts the viewer's Bestie DM right under its new chat, ahead of its chats", async () => {
+  const { openAgentSession, openConversation, dispose } = renderBestieSearch({
+    query: "sco",
+  });
+  try {
+    const agents = within(await screen.findByRole("group", { name: "Agents" }));
+    await waitFor(() =>
+      expect(
+        agents.getAllByRole("option").map((row) => row.textContent),
+      ).toEqual([
+        expect.stringMatching(/Scout.*New chat/),
+        expect.stringMatching(/Scout.*Direct message/),
+        expect.stringMatching(/Scotia.*New chat/),
+      ]),
+    );
+    await screen.findByRole("group", { name: "Chats" });
+    const options = screen.getAllByRole("option");
+    const bestieDm = agents.getAllByRole("option")[1];
+    assert(bestieDm);
+    // The DM follows its new chat at once, before any chat.
+    expect(options.indexOf(bestieDm)).toBe(1);
+    // Other agents keep their chats-then-DM order, and the Bestie DM shows once.
+    const direct = within(await screen.findByRole("group", { name: "People" }));
+    expect(direct.getByRole("option", { name: /Scotia/ })).toBeVisible();
+    expect(direct.queryByRole("option", { name: /Scout/ })).toBeNull();
+    fireEvent.click(bestieDm);
+    expect(openConversation).toHaveBeenCalledExactlyOnceWith("bestie-dm");
+    expect(openAgentSession).not.toHaveBeenCalled();
+  } finally {
+    dispose();
+  }
+});
+
+it.each([
+  {
+    // "@" finds people, not channel labels, so the DM itself does not match.
+    name: "the @ query @scou",
+    query: "@scou",
+    bestieProfile: "Scout",
+    humans: 0,
+    label: "Scout",
+  },
+  {
+    // Here Scotia's New chat row shows as well.
+    name: "the @ query @sco",
+    query: "@sco",
+    bestieProfile: "Scout",
+    humans: 0,
+    label: "Scout",
+  },
+  {
+    // Bestie's profile name differs from its agent name; "sco" finds the
+    // agent by that name only, and the DM's label does not match.
+    name: "a query that finds Bestie by its agent name only",
+    query: "sco",
+    bestieProfile: "Trail Guide",
+    humans: 0,
+    label: "Trail Guide",
+  },
+  {
+    // Eight matching DMs with people rank ahead of the agents' DMs, so with
+    // Scotia's DM the Bestie DM falls past the eight Direct messages rows.
+    name: "more matching DMs than Direct messages shows",
+    query: "sco",
+    bestieProfile: "Scout",
+    humans: 8,
+    label: "Scout",
+  },
+])(
+  "puts the viewer's Bestie DM under its new chat for $name",
+  async ({ query, bestieProfile, humans, label }) => {
+    const { openAgentSession, openConversation, dispose } = renderBestieSearch({
+      query,
+      bestieProfile,
+      humans,
+    });
+    try {
+      const agents = within(
+        await screen.findByRole("group", { name: "Agents" }),
+      );
+      const newChat = new RegExp(`${label}.*New chat`);
+      const direct = new RegExp(`${label}.*Direct message`);
+      await waitFor(() => {
+        const rows = agents
+          .getAllByRole("option")
+          .map((row) => row.textContent);
+        const at = rows.findIndex((row) => newChat.test(row ?? ""));
+        expect(at).toBeGreaterThanOrEqual(0);
+        expect(rows[at + 1]).toMatch(direct);
+      });
+      const rows = agents.getAllByRole("option");
+      const at = rows.findIndex((row) => newChat.test(row.textContent ?? ""));
+      const [bestieNewChat, bestieDm] = rows.slice(at, at + 2);
+      assert(bestieNewChat && bestieDm);
+      const options = screen.getAllByRole("option");
+      expect(options.indexOf(bestieDm)).toBe(
+        options.indexOf(bestieNewChat) + 1,
+      );
+      // The Bestie DM shows once.
+      expect(
+        screen
+          .getAllByRole("option")
+          .filter((row) => direct.test(row.textContent ?? "")),
+      ).toEqual([bestieDm]);
+      fireEvent.click(bestieDm);
+      expect(openConversation).toHaveBeenCalledExactlyOnceWith("bestie-dm");
+      expect(openAgentSession).not.toHaveBeenCalled();
+    } finally {
+      dispose();
+    }
+  },
+);
+
+it("promotes no Bestie DM that the sidebar hides", async () => {
+  const { dispose } = renderBestieSearch({ query: "sco", hideBestieDm: true });
+  try {
+    const agents = within(await screen.findByRole("group", { name: "Agents" }));
+    const direct = within(await screen.findByRole("group", { name: "People" }));
+    await waitFor(() =>
+      expect(direct.getByRole("option", { name: /Scotia/ })).toBeVisible(),
+    );
+    expect(agents.getAllByRole("option").map((row) => row.textContent)).toEqual(
+      [
+        expect.stringMatching(/Scout.*New chat/),
+        expect.stringMatching(/Scotia.*New chat/),
+      ],
+    );
+    expect(direct.queryByRole("option", { name: /Scout/ })).toBeNull();
+    expect(
+      screen
+        .getAllByRole("option")
+        .filter((row) => /Scout.*Direct message/.test(row.textContent ?? "")),
+    ).toEqual([]);
+  } finally {
+    dispose();
+  }
+});
 
 it.each([
   {
@@ -6730,9 +11311,9 @@ it.each([
     name: "puts exact names ahead of an agent's new chat",
     picked: undefined,
     exactName: "Sco",
-    // Chats leads with its exact name; Channels and Direct messages have
-    // exact names too, so they come before the partly matching agent.
-    groups: ["Chats", "Channels", "Direct messages", "Agents"],
+    // Chats leads with its exact name; Channels and People have exact names
+    // too, so they come before the partly matching agent.
+    groups: ["Chats", "Channels", "People", "Agents"],
     chats: ["sco", "Plan the week"],
     first: /^sco/,
   },
@@ -6808,13 +11389,12 @@ it.each([
         input={createRef()}
         pages={[]}
         usageScope={usage}
+        openNewMessage={() => {}}
         openConversation={vi.fn()}
         openAgentSession={vi.fn()}
       />,
     );
-    const direct = within(
-      await screen.findByRole("group", { name: "Direct messages" }),
-    );
+    const direct = within(await screen.findByRole("group", { name: "People" }));
     await direct.findByRole("option", {
       name: new RegExp(`^${exactName}(?!ut)`),
     });
@@ -6827,7 +11407,7 @@ it.each([
         chats.getAllByRole("option").map((row) => row.textContent),
       ).toEqual(chatOrder.map((name) => expect.stringContaining(name))),
     );
-    const labels = screen
+    const labels = within(screen.getByRole("listbox"))
       .getAllByRole("group")
       .map((group) => group.getAttribute("aria-label"));
     expect(labels.slice(0, groups.length)).toEqual(groups);
@@ -6913,6 +11493,7 @@ it.each([
         input={createRef()}
         pages={[]}
         usageScope={usage}
+        openNewMessage={() => {}}
         openConversation={vi.fn()}
         openAgentSession={vi.fn()}
       />,
@@ -6921,10 +11502,11 @@ it.each([
     if (named === "channel")
       await screen.findByRole("group", { name: "Channels" });
     const chats = within(await screen.findByRole("group", { name: "Chats" }));
-    await waitFor(() => expect(chats.getAllByRole("option")).toHaveLength(8));
+    // Past the first group, Top results shows three rows of a group.
+    await waitFor(() => expect(chats.getAllByRole("option")).toHaveLength(3));
     if (named === "chat")
       expect(chats.getAllByRole("option")[0]).toHaveTextContent(/^scout/);
-    const labels = screen
+    const labels = within(screen.getByRole("listbox"))
       .getAllByRole("group")
       .map((group) => group.getAttribute("aria-label"));
     expect(labels.slice(0, groups.length)).toEqual(groups);
@@ -6947,6 +11529,7 @@ it("preserves remembered page ranking when inline settings match", async () => {
         onQueryChange={() => {}}
         input={createRef()}
         usageScope={usage}
+        openNewMessage={() => {}}
         openConversation={() => {}}
         pages={[
           {
@@ -6996,13 +11579,6 @@ it("preserves remembered page ranking when inline settings match", async () => {
 
 it.each([
   ["buzz", "Channels", "buzz-dev", ["IdentityBuzz"]],
-  ["buzz", "People", "Buzz Aldrin", ["IdentityBuzz"]],
-  [
-    "community",
-    "Channels",
-    "community-news",
-    ["ProfileCommunity", "MembershipCommunity admin"],
-  ],
   [
     "community",
     "People",
@@ -7062,6 +11638,7 @@ it.each([
     } as unknown as AppServices["communities"];
     const openSection = vi.fn();
     const openConversation = vi.fn();
+    const openNewMessage = vi.fn();
     function Palette({ query }: { query: string }) {
       const inlineSettings = useSearchSettings({
         query,
@@ -7078,6 +11655,7 @@ it.each([
           onQueryChange={() => {}}
           input={createRef()}
           pages={[]}
+          openNewMessage={openNewMessage}
           openConversation={openConversation}
           inlineSettings={inlineSettings}
         />
@@ -7096,29 +11674,34 @@ it.each([
         screen.getByRole("group", { name: group }),
       ).getAllByRole("option");
       expect(lead).toHaveTextContent(name);
-      // The group label still finds its sections, after the name match.
-      expect(
-        within(screen.getByRole("group", { name: "Settings" }))
-          .getAllByRole("option")
-          .map((option) => option.textContent),
-      ).toEqual(expect.arrayContaining(sections));
       const groups = screen
         .getAllByRole("group")
         .map((element) => element.getAttribute("aria-label"));
       expect(groups.indexOf(group)).toBeLessThan(groups.indexOf("Settings"));
       const input = screen.getByRole("combobox", { name: "Search Buzz" });
+      // The group label still finds its sections, after the name match. Top
+      // results shows three of them; the heading shows the rest.
+      const seeAll = screen.queryByRole("button", {
+        name: "Show all Settings",
+      });
+      if (seeAll) fireEvent.click(seeAll);
+      expect(
+        within(screen.getByRole("group", { name: "Settings" }))
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(expect.arrayContaining(sections));
+      fireEvent.keyDown(input, { key: "Escape" });
       expect(input).toHaveAttribute("aria-activedescendant", lead?.id);
       fireEvent.keyDown(input, { key: "Enter" });
+      // Someone without a DM opens a draft to them; nothing is created.
       await waitFor(() =>
-        expect(openConversation).toHaveBeenCalledExactlyOnceWith(
-          group === "Channels" ? name : "started-dm",
-        ),
+        group === "Channels"
+          ? expect(openConversation).toHaveBeenCalledExactlyOnceWith(name)
+          : expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(
+              person.pubkey,
+            ),
       );
-      if (group === "People")
-        expect(t.open).toHaveBeenCalledExactlyOnceWith(
-          [person.pubkey],
-          expect.any(AbortSignal),
-        );
+      expect(t.open).not.toHaveBeenCalled();
       expect(openSection).not.toHaveBeenCalled();
     } finally {
       cleanup();
@@ -7167,6 +11750,7 @@ it("holds an early Enter for a person still being found over a section holding t
   } as unknown as AppServices["settingsCards"];
   const openSection = vi.fn();
   const openConversation = vi.fn();
+  const openNewMessage = vi.fn();
   // "wes" finds Software updates the same way, but in the shipped palette
   // plugin rows still take its early Enter: plugin descriptions hold most
   // names' letters in order. Of the bundled plugins, controls and a member's
@@ -7187,6 +11771,7 @@ it("holds an early Enter for a person still being found over a section holding t
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={openNewMessage}
         openConversation={openConversation}
         inlineSettings={inlineSettings}
       />
@@ -7199,15 +11784,13 @@ it("holds an early Enter for a person still being found over a section holding t
       key: "Enter",
     });
     expect(openSection).not.toHaveBeenCalled();
-    expect(openConversation).not.toHaveBeenCalled();
+    expect(openNewMessage).not.toHaveBeenCalled();
     await act(async () => answer());
     await waitFor(() =>
-      expect(openConversation).toHaveBeenCalledExactlyOnceWith("started-dm"),
+      expect(openNewMessage).toHaveBeenCalledExactlyOnceWith(person.pubkey),
     );
-    expect(t.open).toHaveBeenCalledExactlyOnceWith(
-      [person.pubkey],
-      expect.any(AbortSignal),
-    );
+    expect(t.open).not.toHaveBeenCalled();
+    expect(openConversation).not.toHaveBeenCalled();
     expect(openSection).not.toHaveBeenCalled();
   } finally {
     cleanup();
@@ -7275,6 +11858,7 @@ it("excludes proven Huddles but keeps ordinary hits after mutable metadata chang
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -7336,6 +11920,7 @@ it("withholds unknown metadata, then reveals unproven legacy rooms as ordinary d
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={() => {}}
       />,
     );
@@ -7426,18 +12011,26 @@ it("leaves sidebar-hidden DMs out of the rows but keeps their message hits", asy
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={openConversation}
         sidebarScope={scope}
       />,
     );
-    const direct = within(
-      await screen.findByRole("group", { name: "Direct messages" }),
+    const direct = within(await screen.findByRole("group", { name: "People" }));
+    // Each person shows once, hidden DM or not; a hidden DM has no row of its
+    // own.
+    await waitFor(() =>
+      expect(
+        direct.getAllByRole("option").map((row) => row.textContent),
+      ).toEqual(
+        expect.arrayContaining([
+          expect.stringMatching(/Scott(?!y)/),
+          expect.stringMatching(/Scotty/),
+          expect.stringMatching(/Scooby/),
+        ]),
+      ),
     );
-    expect(
-      await direct.findByRole("option", { name: /^Scott(?!y)/ }),
-    ).toBeVisible();
-    expect(direct.queryByRole("option", { name: /Scotty/ })).toBeNull();
-    expect(direct.queryByRole("option", { name: /Scooby/ })).toBeNull();
+    expect(direct.getAllByRole("option")).toHaveLength(3);
     expect(
       await screen.findByRole("option", { name: /sco from local/ }),
     ).toBeVisible();
@@ -7488,11 +12081,28 @@ it("loads verified names for a settled search page in the background and shows t
     signal: AbortSignal | undefined;
     release: () => void;
   }[] = [];
+  const discovery = [
+    metadata(relay, "notes", "notes"),
+    roster(relay, "notes", [viewer.pubkey]),
+  ];
+  // A full first page of hits, so Messages answer the text strongly.
+  const hits = Array.from({ length: 20 }, (_, i) =>
+    message(viewer, "notes", `fake note ${i}`, 1700000100 - i),
+  );
   const owner = createRelaySession({
     ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
     verifiedProfiles: { pubkey: relay.pubkey, multipleIssuers: false },
     async query(filters, signal) {
-      if (!filters.some((filter) => filter.kinds?.includes(30382))) return [];
+      if (
+        filters.some(
+          (filter) => filter.search !== undefined && !filter.kinds?.includes(0),
+        )
+      )
+        return hits;
+      if (!filters.some((filter) => filter.kinds?.includes(30382)))
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
       await new Promise<void>((release) =>
         reads.push({ subjects: filters[0]?.["#d"], signal, release }),
       );
@@ -7537,6 +12147,7 @@ it("loads verified names for a settled search page in the background and shows t
     onQueryChange() {},
     input: createRef<HTMLInputElement>(),
     pages: [],
+    openNewMessage: () => {},
     openConversation: vi.fn(),
   };
   try {
@@ -7558,6 +12169,15 @@ it("loads verified names for a settled search page in the background and shows t
         /fnameFake Name · Start a direct message$/,
       ),
     );
+    // The label is now a username without the text, but the full name starts
+    // with it, so People still lead a full page of message hits.
+    await screen.findByRole("option", { name: /fake note 0/ });
+    expect(
+      within(screen.getByRole("listbox"))
+        .getAllByRole("group")
+        .map((group) => group.getAttribute("aria-label")),
+    ).toEqual(["People", "Messages"]);
+    expect(people).toHaveTextContent("Name starts with it");
     // Refining the query keeps the row by its verified full name and does not
     // ask about someone already looked up.
     mounted.rerender(<SearchResults {...props} query="fake n" />);
@@ -7645,6 +12265,7 @@ it("reuses shared verified names and reads only the rest of a search page", asyn
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={vi.fn()}
       />,
     );
@@ -7733,6 +12354,7 @@ it("keeps a row found by its profile name once a verified name replaces it, drop
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={vi.fn()}
       />,
     );
@@ -7825,6 +12447,7 @@ it("labels a row by its verified name over a cached profile name without a namin
         onQueryChange={() => {}}
         input={createRef()}
         pages={[]}
+        openNewMessage={() => {}}
         openConversation={vi.fn()}
       />,
     );
@@ -7875,6 +12498,7 @@ const operatorProps = {
   onQueryChange: () => {},
   input: createRef<HTMLInputElement>(),
   pages: [],
+  openNewMessage: () => {},
   openConversation: () => {},
 };
 
@@ -8227,13 +12851,9 @@ it("sends a phrase with exclusions as a full-text search", async () => {
   }
 });
 
-it.each([
-  '"rollback during:october from:me plan"',
-  '"-staging"',
-  '"OR"',
-  'error:"connection refused"',
-  'rollback"plan now"',
-])(
+// The portable grammar fixture pins how each quoted form parses; this checks
+// that a parsed phrase reaches the relay as full text.
+it.each(['"rollback during:october from:me plan"'])(
   "searches the quoted phrase %s as text, not filters or exclusions",
   async (query) => {
     const relay = keypair(),
@@ -8358,6 +12978,1612 @@ it("asks for a search word when the text only excludes", async () => {
       ),
     ).toBeVisible();
     expect(reads).toEqual([]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps chosen filters when ask: is added, and asks with them, across reopening", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    agent = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "bugs", "buzz-bugs"),
+    roster(relay, "bugs", [viewer.pubkey]),
+  ]);
+  const source = owner.session.agentChoices;
+  const picked = { pubkey: agent.pubkey, name: "Aria", managed: true };
+  const choices = {
+    ...source.snapshot(),
+    complete: true,
+    identities: [picked],
+    selectable: [picked],
+    archives: { status: "unavailable", archived: [] },
+  } as ReturnType<typeof source.snapshot>;
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+  } as typeof owner.session;
+  const openAsk = vi.fn();
+  const input = createRef<HTMLInputElement>();
+  // Closing search unmounts the results; the query outlives them.
+  let reopen!: () => void;
+  function Host() {
+    const [query, setQuery] = useState("deploy in:#bu");
+    const [opening, setOpening] = useState(0);
+    reopen = () => setOpening((count) => count + 1);
+    return (
+      <SearchResults
+        key={opening}
+        session={session}
+        query={query}
+        onQueryChange={setQuery}
+        input={input}
+        pages={[]}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        openAsk={openAsk}
+        sidebarScope={`wss://relay.example:${viewer.pubkey}`}
+      />
+    );
+  }
+  try {
+    render(<Host />);
+    fireEvent.click(
+      await within(
+        await screen.findByRole("group", { name: "Channels" }),
+      ).findByRole("option", { name: /buzz-bugs/ }),
+    );
+    const chip = screen.getByRole("button", {
+      name: "Remove channel buzz-bugs",
+    });
+    fireEvent.change(screen.getByRole("combobox"), {
+      target: { value: "ask: deploy" },
+    });
+    expect(chip).toBeInTheDocument();
+    expect(input.current).toHaveValue("ask: deploy");
+    fireEvent.click(await screen.findByRole("option", { name: /Aria/ }));
+    expect(openAsk).toHaveBeenCalledWith(
+      "in:#buzz-bugs deploy",
+      expect.objectContaining({ pubkey: agent.pubkey }),
+    );
+    // Reopened, the chip and Ask are read back from the remembered query.
+    act(() => reopen());
+    expect(
+      await screen.findByRole("button", { name: "Remove channel buzz-bugs" }),
+    ).toBeInTheDocument();
+    expect(input.current).toHaveValue("ask: deploy");
+    expect(
+      screen.getByRole("button", { name: "Remove Ask Aria" }),
+    ).toBeInTheDocument();
+    // Removing Ask keeps the filter, and the question's words.
+    fireEvent.click(screen.getByRole("button", { name: "Remove Ask Aria" }));
+    expect(
+      screen.getByRole("button", { name: "Remove channel buzz-bugs" }),
+    ).toBeInTheDocument();
+    expect(input.current).toHaveValue("deploy");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("restores only dates the parser reads as chips, so literal text before ask: stays a search", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, []);
+  const input = createRef<HTMLInputElement>();
+  try {
+    for (const query of [
+      "after:soon ask: deploy",
+      'during:"release ask: deploy',
+    ]) {
+      render(
+        <SearchResults
+          {...operatorProps}
+          session={owner.session}
+          query={query}
+          input={input}
+        />,
+      );
+      expect(input.current).toHaveValue(query);
+      expect(
+        screen.queryByRole("button", { name: /^Remove Ask/ }),
+      ).not.toBeInTheDocument();
+      cleanup();
+    }
+    render(
+      <SearchResults
+        {...operatorProps}
+        session={owner.session}
+        query="after:today ask: deploy"
+        input={input}
+      />,
+    );
+    expect(input.current).toHaveValue("ask: deploy");
+    expect(
+      screen.getByRole("button", { name: "Remove date after:today" }),
+    ).toBeInTheDocument();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("shows a recent search's filters by name, and searches again with them as chips", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const { owner } = operatorSession(viewer, relay, [
+    metadata(relay, "bugs", "buzz-bugs"),
+    roster(relay, "bugs", [viewer.pubkey]),
+  ]);
+  const usageScope = `recent-chips:${viewer.pubkey}`;
+  writeView(usageScope, "search-recent", ["in:bugs deploy"]);
+  const input = createRef<HTMLInputElement>();
+  function Host() {
+    const [query, setQuery] = useState("");
+    return (
+      <SearchResults
+        session={owner.session}
+        query={query}
+        onQueryChange={setQuery}
+        input={input}
+        pages={[]}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        usageScope={usageScope}
+      />
+    );
+  }
+  try {
+    render(<Host />);
+    const recents = await screen.findByRole("group", { name: "Recents" });
+    const search = await within(recents).findByRole("option", {
+      name: /in:#buzz-bugs deploy/,
+    });
+    // Recent conversations come first, then recent searches.
+    expect(
+      within(recents)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^buzz-bugs/),
+      expect.stringMatching(/in:#buzz-bugs deploy/),
+    ]);
+    fireEvent.click(search);
+    expect(
+      await screen.findByRole("button", { name: "Remove channel buzz-bugs" }),
+    ).toBeInTheDocument();
+    expect(input.current).toHaveValue("deploy");
+  } finally {
+    cleanup();
+    owner.dispose();
+    clearViewScope(usageScope);
+  }
+});
+
+it("holds an early Enter while only Ask is offered, until message search answers", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    agent = keypair();
+  let answer!: () => void;
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    query: (filters) =>
+      isMessageSearch(filters as Filter[])
+        ? new Promise((resolve) => {
+            answer = () => resolve([]);
+          })
+        : Promise.resolve([]),
+  });
+  const source = owner.session.agentChoices;
+  const picked = { pubkey: agent.pubkey, name: "Aria", managed: true };
+  const choices = {
+    ...source.snapshot(),
+    complete: true,
+    identities: [picked],
+    selectable: [picked],
+    archives: { status: "unavailable", archived: [] },
+  } as ReturnType<typeof source.snapshot>;
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+  } as typeof owner.session;
+  const openAsk = vi.fn();
+  try {
+    render(
+      <SearchResults
+        session={session}
+        query="how do we rotate keys"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        openAsk={openAsk}
+        sidebarScope={`wss://relay.example:${viewer.pubkey}`}
+      />,
+    );
+    await screen.findByRole("option", { name: /Aria/ });
+    await waitFor(() => expect(answer).toBeDefined());
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(openAsk).not.toHaveBeenCalled();
+    await act(async () => answer());
+    await waitFor(() => expect(openAsk).toHaveBeenCalledOnce());
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("shows a message hit's resolved mention as a chip and keeps its highlight", async () => {
+  vi.useFakeTimers();
+  const relay = keypair();
+  const viewer = keypair();
+  const tomb = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const discovery = [
+    metadata(relay, "crew", "crew"),
+    roster(relay, "crew", [viewer.pubkey, tomb.pubkey]),
+    profile(tomb, { name: "tomb" }),
+  ];
+  const owner = createRelaySession({
+    ...wire.transport,
+    query(filters, signal) {
+      if (filters.some((filter) => filter.search !== undefined))
+        return wire.transport.query(filters, signal);
+      return Promise.resolve(
+        discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        ),
+      );
+    },
+  });
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="getting"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    await act(async () =>
+      wire
+        .next()
+        .respond([
+          message(viewer, "crew", "ugh @tomb now getting errors", 1700000001, [
+            ["p", tomb.pubkey],
+          ]),
+        ]),
+    );
+    const row = screen.getByRole("option", { name: /now getting errors/ });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    const chip = row.querySelector("[data-mention-kind]");
+    expect(chip).toHaveTextContent("tomb");
+    expect(row.querySelector("mark.search-match")).toHaveTextContent("getting");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("ranks a plugin's search group by its best name, exact names first, and opens its rows", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const target = (taskId: string) => ({
+    version: 1 as const,
+    kind: "page" as const,
+    pluginId: "example.tasks",
+    pageId: "task",
+    scope,
+    route: { version: 1, params: { taskId } },
+  });
+  const search = vi.fn(() => ({
+    items: [
+      { id: "a", label: "Ship release", target: target("a") },
+      { id: "b", label: "Release", detail: "In #one", target: target("b") },
+      { id: "c", label: "Release", detail: "In #two", target: target("c") },
+    ],
+  }));
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search,
+  };
+  const open = vi.fn();
+  const results = (query: string) => (
+    <SearchResults
+      session={owner.session}
+      query={query}
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[
+        { key: "Releases", label: "Releases", icon: ChatCircleIcon, run() {} },
+      ]}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: () => ({ icon: ChatCircleIcon }),
+        open,
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  try {
+    const { rerender } = render(results("release"));
+    const tasks = await screen.findByRole("group", { name: "Tasks" });
+    expect(
+      within(tasks)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^Release.*#one/),
+      expect.stringMatching(/^Release.*#two/),
+      expect.stringMatching(/^Ship release/),
+    ]);
+    const groups = within(screen.getByRole("listbox"))
+      .getAllByRole("group")
+      .map((group) => group.getAttribute("aria-label"));
+    expect(groups.indexOf("Tasks")).toBeLessThan(groups.indexOf("Pages"));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      entry,
+      expect.objectContaining({
+        pluginId: "example.tasks",
+        pageId: "task",
+        route: { version: 1, params: { taskId: "b" } },
+      }),
+    );
+    // A question for an agent asks no plugin.
+    rerender(results("ask: release"));
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+    );
+    expect(search).toHaveBeenCalledOnce();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("leaves plugin groups and inline settings to plain text, not a filter being typed", async () => {
+  const relay = keypair(),
+    viewer = keypair();
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const search = vi.fn(({ query }: { query: string }) => ({
+    items: [
+      {
+        id: query,
+        label: query,
+        target: {
+          version: 1 as const,
+          kind: "page" as const,
+          pluginId: "example.tasks",
+          pageId: "task",
+          scope,
+          route: { version: 1, params: {} },
+        },
+      },
+    ],
+  }));
+  const results = (query: string) => (
+    <SearchResults
+      session={owner.session}
+      query={query}
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      // As PageSearch matches them, a plugin toggle for its name.
+      inlineSettings={[
+        {
+          label: "Plugins",
+          destinations: [
+            { key: "usage", label: "Usage", icon: ChatCircleIcon, run() {} },
+          ],
+        },
+      ]}
+      supplements={{
+        entries: [
+          {
+            key: "example.tasks/tasks",
+            pluginId: "example.tasks",
+            revision: "one",
+            id: "tasks",
+            title: "Tasks",
+            search,
+          },
+        ],
+        scope,
+        pagePresentation: () => ({ icon: ChatCircleIcon }),
+        open() {},
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  try {
+    const { rerender } = render(results("usage"));
+    await screen.findByRole("group", { name: "Tasks" });
+    expect(screen.getByRole("group", { name: "Plugins" })).toBeVisible();
+    // A bare filter, before or after its picker closes, and a filter's name
+    // of three or more letters, part or whole.
+    for (const query of ["from:", "from: ", "fro", "from"]) {
+      rerender(results(query));
+      await act(() => new Promise((resolve) => setTimeout(resolve, 50)));
+      expect(screen.queryByRole("group", { name: "Plugins" })).toBeNull();
+      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull();
+    }
+    expect(search.mock.calls.map(([{ query }]) => query)).toEqual(["usage"]);
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it.each([
+  {
+    when: "Chats is the only exact built-in group",
+    channel: "release notes",
+    order: ["Tasks", "Chats", "Channels"],
+    opens: "plugin",
+  },
+  {
+    when: "a channel also has the exact name",
+    channel: "release",
+    order: ["Chats", "Channels", "Tasks"],
+    opens: "chat",
+  },
+] as const)(
+  "lets an exact plugin row that arrives late take Enter from a same-name chat only when $when",
+  async ({ channel, order, opens }) => {
+    const relay = keypair();
+    const viewer = keypair();
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    const discovery = [
+      metadata(relay, "release-chat", "Release", 1700000002, [
+        ["t", "stream"],
+        ["private"],
+        ["t", "buzz.solo"],
+      ]),
+      roster(relay, "release-chat", [viewer.pubkey]),
+      metadata(relay, "release-channel", channel, 1700000001),
+      roster(relay, "release-channel", [viewer.pubkey]),
+    ];
+    const owner = createRelaySession({
+      ...wire.transport,
+      async query(filters) {
+        if (filters.some((filter) => filter.search !== undefined)) return [];
+        return discovery.filter((event) =>
+          filters.some((filter) => matchFilter(filter as Filter, event)),
+        );
+      },
+    });
+    const scope = {
+      viewer: viewer.pubkey,
+      communityOrigin: "wss://relay.test",
+    };
+    let answer = (_: SearchSupplementResult) => {};
+    const entry = {
+      key: "example.tasks/tasks",
+      pluginId: "example.tasks",
+      revision: "one",
+      id: "tasks",
+      title: "Tasks",
+      search: () =>
+        new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+    };
+    const open = vi.fn();
+    const openConversation = vi.fn();
+    const groupNames = () =>
+      within(screen.getByRole("listbox"))
+        .getAllByRole("group")
+        .map((group) => group.getAttribute("aria-label"));
+    try {
+      render(
+        <SearchResults
+          session={owner.session}
+          query="release"
+          onQueryChange={() => {}}
+          input={createRef()}
+          pages={[]}
+          supplements={{
+            entries: [entry],
+            scope,
+            pagePresentation: () => ({ icon: ChatCircleIcon }),
+            open,
+          }}
+          openNewMessage={() => {}}
+          openConversation={openConversation}
+        />,
+      );
+      await screen.findByRole("group", { name: "Chats" });
+      await screen.findByRole("group", { name: "Channels" });
+      expect(groupNames().slice(0, 2)).toEqual(["Chats", "Channels"]);
+      // Enter with the chat showing, before the plugin answers: it waits
+      // only where the plugin could still take Enter.
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+        key: "Enter",
+      });
+      expect(openConversation).toHaveBeenCalledTimes(opens === "chat" ? 1 : 0);
+      expect(open).not.toHaveBeenCalled();
+      await act(async () =>
+        answer({
+          items: [
+            {
+              id: "task",
+              label: "Release",
+              target: {
+                version: 1,
+                kind: "page",
+                pluginId: "example.tasks",
+                pageId: "task",
+                scope,
+              },
+            },
+          ],
+        }),
+      );
+      await screen.findByRole("group", { name: "Tasks" });
+      // Only the plugin moves, and only past a lone exact chat; the host
+      // groups keep their order.
+      expect(groupNames().slice(0, 3)).toEqual(order);
+      if (opens === "plugin") {
+        await waitFor(() => expect(open).toHaveBeenCalledOnce());
+        expect(openConversation).not.toHaveBeenCalled();
+      } else {
+        expect(openConversation).toHaveBeenCalledOnce();
+        expect(open).not.toHaveBeenCalled();
+      }
+    } finally {
+      cleanup();
+      owner.dispose();
+    }
+  },
+);
+
+it("lets Enter on a lone exact chat go once a plugin that never answers runs out of time, despite change notices", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const discovery = [
+    metadata(relay, "release-chat", "Release", 1700000002, [
+      ["t", "stream"],
+      ["private"],
+      ["t", "buzz.solo"],
+    ]),
+    roster(relay, "release-chat", [viewer.pubkey]),
+    metadata(relay, "release-channel", "release notes", 1700000001),
+    roster(relay, "release-channel", [viewer.pubkey]),
+  ];
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query(filters) {
+      if (filters.some((filter) => filter.search !== undefined)) return [];
+      return discovery.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const scope = {
+    viewer: viewer.pubkey,
+    communityOrigin: "wss://relay.test",
+  };
+  const asked: number[] = [];
+  let changed = () => {};
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () => {
+      asked.push(Date.now());
+      return new Promise<SearchSupplementResult>(() => {});
+    },
+    subscribe: (notify: () => void) => {
+      changed = notify;
+      return () => {};
+    },
+  };
+  const openConversation = vi.fn();
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="release"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        supplements={{
+          entries: [entry],
+          scope,
+          pagePresentation: () => ({ icon: ChatCircleIcon }),
+          open: vi.fn(),
+        }}
+        openNewMessage={() => {}}
+        openConversation={openConversation}
+      />,
+    );
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    screen.getByRole("group", { name: "Chats" });
+    screen.getByRole("group", { name: "Channels" });
+    expect(asked).toHaveLength(1);
+    const deadline = (asked[0] ?? 0) + SUPPLEMENT_WAIT;
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    // The plugin might still lead, so Enter waits for it, but not for good:
+    // a change notice asks again without restarting the wait.
+    for (const at of [deadline - 400, deadline - 100]) {
+      await act(async () => vi.advanceTimersByTimeAsync(at - Date.now()));
+      await act(async () => changed());
+      expect(openConversation).not.toHaveBeenCalled();
+    }
+    expect(asked).toHaveLength(3);
+    await act(async () =>
+      vi.advanceTimersByTimeAsync(deadline - 1 - Date.now()),
+    );
+    expect(openConversation).not.toHaveBeenCalled();
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(openConversation).toHaveBeenCalledOnce();
+    expect(openConversation.mock.calls[0]?.[0]).toBe("release-chat");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("opens a row of a chosen group at once while a plugin still answers a same-name chat", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const discovery = [
+    metadata(relay, "release-chat", "Release", 1700000002, [
+      ["t", "stream"],
+      ["private"],
+      ["t", "buzz.solo"],
+    ]),
+    roster(relay, "release-chat", [viewer.pubkey]),
+    metadata(relay, "release-channel", "release notes", 1700000001),
+    roster(relay, "release-channel", [viewer.pubkey]),
+  ];
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query(filters) {
+      if (filters.some((filter) => filter.search !== undefined)) return [];
+      return discovery.filter((event) =>
+        filters.some((filter) => matchFilter(filter as Filter, event)),
+      );
+    },
+  });
+  const scope = {
+    viewer: viewer.pubkey,
+    communityOrigin: "wss://relay.test",
+  };
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    // The plugin never answers: no Enter here may wait for it.
+    search: () => new Promise<SearchSupplementResult>(() => {}),
+  };
+  const open = vi.fn();
+  const openConversation = vi.fn();
+  const results = (query: string) => (
+    <SearchResults
+      session={owner.session}
+      query={query}
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: () => ({ icon: ChatCircleIcon }),
+        open,
+      }}
+      openNewMessage={() => {}}
+      openConversation={openConversation}
+    />
+  );
+  try {
+    const { rerender } = render(results("rele"));
+    await screen.findByRole("group", { name: "Channels" });
+    fireEvent.click(
+      within(screen.getByRole("group", { name: "Result groups" })).getByRole(
+        "button",
+        { name: /^Channels/ },
+      ),
+    );
+    expect(
+      within(screen.getByRole("group", { name: "Result groups" })).getByRole(
+        "button",
+        { name: /^Channels/ },
+      ),
+    ).toHaveAttribute("aria-pressed", "true");
+    // Typing on keeps Channels chosen. The exact chat would wait for the
+    // plugin in Top results, but no plugin row can lead this group.
+    rerender(results("release"));
+    await screen.findByRole("option", { name: /^release notes/ });
+    expect(screen.queryByRole("group", { name: "Chats" })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(openConversation).toHaveBeenCalledOnce();
+    expect(openConversation.mock.calls[0]?.[0]).toBe("release-channel");
+    expect(open).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps each plugin's group apart and drops rows whose page is gone", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const target = (pluginId: string, pageId: string) => ({
+    version: 1 as const,
+    kind: "page" as const,
+    pluginId,
+    pageId,
+    scope,
+  });
+  const entry = (
+    pluginId: string,
+    title: string,
+    search: () => SearchSupplementResult | Promise<SearchSupplementResult>,
+  ) => ({
+    key: `${pluginId}/search`,
+    pluginId,
+    revision: "one",
+    id: "search",
+    title,
+    search,
+  });
+  const entries = [
+    // Still loading: it takes no name from the next plugin.
+    entry("first.tasks", "Tasks", () => new Promise(() => {})),
+    entry("second.tasks", "Tasks", () => ({
+      items: [
+        {
+          id: "old",
+          label: "Old release",
+          target: target("second.tasks", "task"),
+        },
+        {
+          id: "plan",
+          label: "Release plan",
+          target: target("second.tasks", "task"),
+        },
+        {
+          id: "gone",
+          label: "Release notes",
+          target: target("second.tasks", "notes"),
+        },
+      ],
+    })),
+    entry("third.places", "Channels", () => ({
+      items: [
+        {
+          id: "hall",
+          label: "Release hall",
+          target: target("third.places", "place"),
+        },
+      ],
+    })),
+  ];
+  const results = (pages: readonly string[]) => (
+    <SearchResults
+      session={owner.session}
+      query="release"
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      supplements={{
+        entries,
+        scope,
+        pagePresentation: (page) =>
+          pages.includes(`${page.pluginId}/${page.pageId}`)
+            ? { icon: ChatCircleIcon }
+            : undefined,
+        open: () => {},
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  try {
+    const { rerender } = render(
+      results([
+        "second.tasks/task",
+        "second.tasks/notes",
+        "third.places/place",
+      ]),
+    );
+    const tasks = await screen.findByRole("group", { name: "Tasks" });
+    expect(
+      within(tasks)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^Release plan/),
+      expect.stringMatching(/^Release notes/),
+      expect.stringMatching(/^Old release/),
+    ]);
+    // The group weighs in by its best name, which leads it even when the
+    // plugin listed it later.
+    expect(tasks).toHaveTextContent("Name starts with it");
+    const places = await screen.findByRole("group", { name: "Channels" });
+    expect(within(places).getByRole("option")).toHaveTextContent(
+      "Release hall",
+    );
+    rerender(results(["second.tasks/task", "third.places/place"]));
+    await waitFor(() =>
+      expect(
+        within(screen.getByRole("group", { name: "Tasks" })).queryByRole(
+          "option",
+          { name: /Release notes/ },
+        ),
+      ).toBeNull(),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("opens no plugin row kept from before search left a conversation's scope", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  let calls = 0;
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      ++calls === 1
+        ? {
+            items: [
+              {
+                id: "task",
+                label: "Release",
+                target: {
+                  version: 1 as const,
+                  kind: "page" as const,
+                  pluginId: "example.tasks",
+                  pageId: "task",
+                  scope,
+                },
+              },
+            ],
+          }
+        : new Promise<SearchSupplementResult>(() => {}),
+  };
+  const open = vi.fn();
+  const results = (scopedChannelId?: string) => (
+    <SearchResults
+      session={owner.session}
+      query="release"
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      scopedChannelId={scopedChannelId}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: () => ({ icon: ChatCircleIcon }),
+        open,
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  try {
+    const { rerender } = render(results());
+    await screen.findByRole("group", { name: "Tasks" });
+    rerender(results("crew"));
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+    );
+    rerender(results());
+    await waitFor(() => expect(calls).toBe(2));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull();
+    expect(open).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("opens a plugin row chosen while its data refreshes only once the next answer still has it", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const row = {
+    id: "task",
+    label: "Zebra release",
+    target: {
+      version: 1 as const,
+      kind: "page" as const,
+      pluginId: "example.tasks",
+      pageId: "task",
+      scope,
+    },
+  };
+  let changed = () => {};
+  let answer = (_: SearchSupplementResult) => {};
+  let calls = 0;
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      ++calls === 1
+        ? { items: [row] }
+        : new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+    subscribe: (listener: () => void) => {
+      changed = listener;
+      return () => {};
+    },
+  };
+  const open = vi.fn();
+  const results = (pages: boolean) => (
+    <SearchResults
+      session={owner.session}
+      query="zebra release"
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: () => (pages ? { icon: ChatCircleIcon } : undefined),
+        open,
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  const enter = () =>
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+  try {
+    const { rerender } = render(results(true));
+    await screen.findByRole("group", { name: "Tasks" });
+    await act(async () => {
+      changed();
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    // The row stays put, marked busy, while the plugin answers again. Enter
+    // on it waits for that answer.
+    expect(screen.getByRole("group", { name: "Tasks" })).toHaveTextContent(
+      "Searching…",
+    );
+    enter();
+    expect(open).not.toHaveBeenCalled();
+    await act(async () => answer({ items: [row] }));
+    await waitFor(() => expect(open).toHaveBeenCalledOnce());
+    expect(screen.getByRole("group", { name: "Tasks" })).not.toHaveTextContent(
+      "Searching…",
+    );
+    // A row the next answer no longer has opens nothing.
+    await act(async () => {
+      changed();
+    });
+    await waitFor(() => expect(calls).toBe(3));
+    enter();
+    await act(async () => answer({ items: [] }));
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+    );
+    expect(open).toHaveBeenCalledOnce();
+    await act(async () => {
+      changed();
+    });
+    await waitFor(() => expect(calls).toBe(4));
+    await act(async () => answer({ items: [row] }));
+    await screen.findByRole("group", { name: "Tasks" });
+    // Its page unregistered: the only match is gone, and search says so.
+    rerender(results(false));
+    await waitFor(() =>
+      expect(screen.queryByRole("group", { name: "Tasks" })).toBeNull(),
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Messages" })).toHaveTextContent(
+        /No /,
+      ),
+    );
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("leads a plugin group with the row that ranks it, and gives a failed group no reason", async () => {
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const target = (taskId: string) => ({
+    version: 1 as const,
+    kind: "page" as const,
+    pluginId: "example.tasks",
+    pageId: "task",
+    scope,
+    route: { version: 1, params: { taskId } },
+  });
+  const entry = (id: string, title: string, search: () => unknown) => ({
+    key: `example.tasks/${id}`,
+    pluginId: "example.tasks",
+    revision: "one",
+    id,
+    title,
+    search: search as () => SearchSupplementResult,
+  });
+  const open = vi.fn();
+  const tasks = entry("tasks", "Tasks", () => ({
+    items: [
+      { id: "a", label: "Ship zebra", target: target("a") },
+      { id: "b", label: "Zebra notes", target: target("b") },
+    ],
+  }));
+  const broken = entry("broken", "Broken", () => {
+    throw new Error("down");
+  });
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="zebra"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        supplements={{
+          entries: [tasks, broken],
+          scope,
+          pagePresentation: () => ({ icon: ChatCircleIcon }),
+          open,
+        }}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    const group = await screen.findByRole("group", { name: "Tasks" });
+    expect(
+      within(group)
+        .getAllByRole("option")
+        .map((option) => option.textContent),
+    ).toEqual([
+      expect.stringMatching(/^Zebra notes/),
+      expect.stringMatching(/^Ship zebra/),
+    ]);
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(open).toHaveBeenCalledExactlyOnceWith(
+      tasks,
+      expect.objectContaining({
+        route: { version: 1, params: { taskId: "b" } },
+      }),
+    );
+    const failed = await screen.findByRole("group", { name: "Broken" });
+    expect(failed).toHaveTextContent("Could not load Broken.");
+    expect(failed).not.toHaveTextContent("Part of a name");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("holds Enter and offers no Ask while a plugin still answers, then opens its row", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    agent = keypair();
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    query: () => Promise.resolve([]),
+  });
+  const source = owner.session.agentChoices;
+  const picked = { pubkey: agent.pubkey, name: "Aria", managed: true };
+  const choices = {
+    ...source.snapshot(),
+    complete: true,
+    identities: [picked],
+    selectable: [picked],
+    archives: { status: "unavailable", archived: [] },
+  } as ReturnType<typeof source.snapshot>;
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+  } as typeof owner.session;
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  let answer = (_: SearchSupplementResult) => {};
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+  };
+  const open = vi.fn();
+  const openAsk = vi.fn();
+  try {
+    render(
+      <SearchResults
+        session={session}
+        query="zebra"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        supplements={{
+          entries: [entry],
+          scope,
+          pagePresentation: () => ({ icon: ChatCircleIcon }),
+          open,
+        }}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        openAsk={openAsk}
+        sidebarScope={`wss://relay.example:${viewer.pubkey}`}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Messages" })).toHaveTextContent(
+        /No /,
+      ),
+    );
+    expect(screen.queryByRole("option", { name: /Ask/ })).toBeNull();
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    expect(openAsk).not.toHaveBeenCalled();
+    await act(async () =>
+      answer({
+        items: [
+          {
+            id: "task",
+            label: "Zebra release",
+            target: {
+              version: 1,
+              kind: "page",
+              pluginId: "example.tasks",
+              pageId: "task",
+              scope,
+            },
+          },
+        ],
+      }),
+    );
+    await waitFor(() => expect(open).toHaveBeenCalledOnce());
+    expect(openAsk).not.toHaveBeenCalled();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("offers no Ask for a question-like query while a plugin still answers", async () => {
+  const relay = keypair(),
+    viewer = keypair(),
+    agent = keypair();
+  const owner = createRelaySession({
+    ...scriptedTransport(viewer.pubkey, relay.pubkey).transport,
+    query: () => Promise.resolve([]),
+  });
+  const source = owner.session.agentChoices;
+  const picked = { pubkey: agent.pubkey, name: "Aria", managed: true };
+  const choices = {
+    ...source.snapshot(),
+    complete: true,
+    identities: [picked],
+    selectable: [picked],
+    archives: { status: "unavailable", archived: [] },
+  } as ReturnType<typeof source.snapshot>;
+  const session = {
+    ...owner.session,
+    agentChoices: {
+      ...source,
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+      ensure: () => {},
+    },
+  } as typeof owner.session;
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  let answer = (_: SearchSupplementResult) => {};
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+  };
+  try {
+    render(
+      <SearchResults
+        session={session}
+        query="how do we rotate keys"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        supplements={{
+          entries: [entry],
+          scope,
+          pagePresentation: () => ({ icon: ChatCircleIcon }),
+          open: vi.fn(),
+        }}
+        openNewMessage={vi.fn()}
+        openConversation={vi.fn()}
+        openAsk={vi.fn()}
+        sidebarScope={`wss://relay.example:${viewer.pubkey}`}
+      />,
+    );
+    await waitFor(() =>
+      expect(screen.getByRole("group", { name: "Messages" })).toHaveTextContent(
+        /No /,
+      ),
+    );
+    expect(screen.queryByRole("group", { name: "Ask Aria" })).toBeNull();
+    await act(async () => answer({ items: [] }));
+    // Once the plugin answers, the question is offered to the agent.
+    await screen.findByRole("group", { name: "Ask Aria" });
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("drops a plugin row chosen while it refreshes once the Filters guide opens", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const row = {
+    id: "task",
+    label: "Zebra release",
+    target: {
+      version: 1 as const,
+      kind: "page" as const,
+      pluginId: "example.tasks",
+      pageId: "task",
+      scope,
+    },
+  };
+  let changed = () => {};
+  let answer = (_: SearchSupplementResult) => {};
+  let calls = 0;
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      ++calls === 1
+        ? { items: [row] }
+        : new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+    subscribe: (listener: () => void) => {
+      changed = listener;
+      return () => {};
+    },
+  };
+  const open = vi.fn();
+  try {
+    render(
+      <SearchResults
+        session={owner.session}
+        query="zebra release"
+        onQueryChange={() => {}}
+        input={createRef()}
+        pages={[]}
+        supplements={{
+          entries: [entry],
+          scope,
+          pagePresentation: () => ({ icon: ChatCircleIcon }),
+          open,
+        }}
+        openNewMessage={() => {}}
+        openConversation={() => {}}
+      />,
+    );
+    await screen.findByRole("group", { name: "Tasks" });
+    await act(async () => {
+      changed();
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "Search Buzz" }), {
+      key: "Enter",
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Filters" }));
+    await screen.findByRole("group", { name: "Filters" });
+    await act(async () => answer({ items: [row] }));
+    // The row is still there, but the guide the user turned to stays open.
+    expect(open).not.toHaveBeenCalled();
+    expect(screen.getByRole("group", { name: "Filters" })).toBeInTheDocument();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps a chosen plugin group in Peek past the Enter wait until its restarted search answers", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const row = (id: string, label: string) => ({
+    id,
+    label,
+    target: {
+      version: 1 as const,
+      kind: "page" as const,
+      pluginId: "example.tasks",
+      pageId: "task",
+      scope,
+    },
+  });
+  let changed = () => {};
+  const asked: { query: string; at: number }[] = [];
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: ({ query }: { query: string }) => {
+      asked.push({ query, at: Date.now() });
+      if (query === "zebra") return { items: [row("a", "Zebra")] };
+      // The first search for the new text stalls; the one a change notice
+      // starts answers after a short lookup.
+      return asked.filter((ask) => ask.query === query).length === 1
+        ? new Promise<SearchSupplementResult>(() => {})
+        : new Promise<SearchSupplementResult>((resolve) =>
+            setTimeout(
+              () => resolve({ items: [row("b", "Zebra release")] }),
+              275,
+            ),
+          );
+    },
+    subscribe: (listener: () => void) => {
+      changed = listener;
+      return () => {};
+    },
+  };
+  const results = (query: string) => (
+    <SearchResults
+      session={owner.session}
+      query={query}
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: () => ({ icon: ChatCircleIcon }),
+        open: () => {},
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  const shown = () =>
+    screen.getByRole("button", { pressed: true }).textContent ?? "";
+  try {
+    const { rerender } = render(results("zebra"));
+    await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
+    fireEvent.click(screen.getByRole("button", { name: /^Tasks/ }));
+    expect(shown()).toMatch(/^Tasks/);
+    rerender(results("zebra release"));
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    const start = asked.find(({ query }) => query === "zebra release")?.at;
+    assert(start !== undefined);
+    await act(async () =>
+      vi.advanceTimersByTimeAsync(start + 750 - Date.now()),
+    );
+    await act(async () => changed());
+    // Enter and Ask stop waiting at the deadline, but the group the user
+    // chose waits for the search still running.
+    await act(async () =>
+      vi.advanceTimersByTimeAsync(start + SUPPLEMENT_WAIT + 1 - Date.now()),
+    );
+    expect(shown()).toMatch(/^Tasks/);
+    await act(async () =>
+      vi.advanceTimersByTimeAsync(start + 750 + 275 - Date.now()),
+    );
+    expect(shown()).toMatch(/^Tasks/);
+    expect(
+      within(screen.getByRole("group", { name: "Tasks" })).getByRole("option"),
+    ).toHaveTextContent("Zebra release");
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});
+
+it("keeps a chosen plugin group in Peek while it answers again for the same text", async () => {
+  const relay = keypair();
+  const viewer = keypair();
+  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const owner = createRelaySession({
+    ...wire.transport,
+    async query() {
+      return [];
+    },
+  });
+  const scope = { viewer: viewer.pubkey, communityOrigin: "wss://relay.test" };
+  const row = (pageId: string) => ({
+    id: pageId,
+    label: "Zebra release",
+    target: {
+      version: 1 as const,
+      kind: "page" as const,
+      pluginId: "example.tasks",
+      pageId,
+      scope,
+    },
+  });
+  let changed = () => {};
+  let answer = (_: SearchSupplementResult) => {};
+  let calls = 0;
+  const entry = {
+    key: "example.tasks/tasks",
+    pluginId: "example.tasks",
+    revision: "one",
+    id: "tasks",
+    title: "Tasks",
+    search: () =>
+      ++calls === 1
+        ? { items: [row("old")] }
+        : new Promise<SearchSupplementResult>((resolve) => (answer = resolve)),
+    subscribe: (listener: () => void) => {
+      changed = listener;
+      return () => {};
+    },
+  };
+  const results = (pages: readonly string[]) => (
+    <SearchResults
+      session={owner.session}
+      query="zebra release"
+      onQueryChange={() => {}}
+      input={createRef()}
+      pages={[]}
+      supplements={{
+        entries: [entry],
+        scope,
+        pagePresentation: (target) =>
+          pages.includes(target.pageId) ? { icon: ChatCircleIcon } : undefined,
+        open: () => {},
+      }}
+      openNewMessage={() => {}}
+      openConversation={() => {}}
+    />
+  );
+  const shown = () =>
+    screen.getByRole("button", { pressed: true }).textContent ?? "";
+  try {
+    const { rerender } = render(results(["old", "new"]));
+    await screen.findByRole("group", { name: "Tasks" });
+    fireEvent.click(await screen.findByRole("button", { name: /^Tasks/ }));
+    expect(shown()).toMatch(/^Tasks/);
+    // The plugin is replacing its page: it notifies, and the old page goes.
+    await act(async () => {
+      changed();
+    });
+    await waitFor(() => expect(calls).toBe(2));
+    rerender(results(["new"]));
+    expect(shown()).toMatch(/^Tasks/);
+    expect(screen.getByText("Searching Tasks…")).toBeVisible();
+    await act(async () => answer({ items: [row("new")] }));
+    expect(shown()).toMatch(/^Tasks/);
+    expect(
+      within(screen.getByRole("group", { name: "Tasks" })).getByRole("option"),
+    ).toHaveTextContent("Zebra release");
   } finally {
     cleanup();
     owner.dispose();

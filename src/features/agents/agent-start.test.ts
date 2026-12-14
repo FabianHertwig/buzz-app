@@ -1,7 +1,16 @@
-import { finalizeEvent, generateSecretKey } from "nostr-tools";
+import { artifactTemplate } from "./agent-config-artifacts";
+import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 import { describe, expect, it } from "vitest";
 import type { RelayEvent } from "../relay/events";
-import { AgentConfigStore, type Subject } from "./agent-config";
+import {
+  AgentConfigStore,
+  settingsProblem,
+  syncedSettings,
+  type Subject,
+} from "./agent-config";
+import { fields } from "./community-config";
+import { edited } from "./config-writes";
+import { onRecommended } from "./recommended";
 import { resolveStart, type Mode, type StartInput } from "./agent-start";
 import {
   syncedSettingsSchema,
@@ -10,9 +19,11 @@ import {
 import type { Config } from "../../bundled/claude-code/runtime";
 import * as codex from "../../bundled/codex/settings";
 import * as goose from "../../bundled/goose/settings";
+import { NOT_OWNERS } from "./mcp-servers";
 import { memoryStorage } from "./test-fakes";
 
 const key = generateSecretKey();
+const OWNER = getPublicKey(key);
 const base = {
   owner: "a".repeat(64),
   community: "c",
@@ -35,7 +46,7 @@ const local = {
   scope: "thread",
 } as unknown as Config;
 
-const revision = (body: object | null, op = "create") =>
+const revision = (body: object | null, op = "create", signer = key) =>
   finalizeEvent(
     {
       kind: 45010,
@@ -43,7 +54,7 @@ const revision = (body: object | null, op = "create") =>
       content: body === null ? "" : JSON.stringify({ version: 1, ...body }),
       tags: [["op", op]],
     },
-    key,
+    signer,
   ) as RelayEvent;
 
 function install(
@@ -77,6 +88,7 @@ function input(
     store,
     local,
     agentType: "claude-code",
+    owner: OWNER,
     settings: { mode, subject: settings, ...plugin },
     instructions: { mode, subject: instructions },
     ...extra,
@@ -125,6 +137,7 @@ describe("start resolution", () => {
           store,
           local: own,
           agentType,
+          owner: OWNER,
           settings: {
             mode: "synced",
             subject: settings,
@@ -203,9 +216,22 @@ describe("start resolution", () => {
     });
   });
 
-  it("refuses settings for another agent type, or holding workspace or an unknown value", () => {
+  it("reports the agent type mismatch without version guidance", () => {
+    const { store } = seeded();
+    install(
+      store,
+      settings,
+      revision({ agentType: "codex", settings: { model: "m" } }),
+    );
+    expect(resolveStart(input(store))).toMatchObject({
+      ok: false,
+      state: "invalid",
+      reason: "These settings are for another agent type",
+    });
+  });
+
+  it("refuses settings holding workspace or an unknown value", () => {
     for (const body of [
-      { agentType: "codex", settings: { model: "m" } },
       { agentType: "claude-code", settings: { workspace: "/elsewhere" } },
       { agentType: "claude-code", settings: { scope: "galaxy" } },
     ]) {
@@ -216,6 +242,72 @@ describe("start resolution", () => {
         state: "invalid",
       });
     }
+  });
+
+  it.each([
+    [{ scope: "galaxy" }, 'Setting "scope" has an unsupported value'],
+    [{ future: "value" }, 'Unknown setting "future"'],
+    [{ model: 42 }, 'Setting "model" is not text'],
+  ])(
+    "explains incompatible settings while preserving the reason: %j",
+    (value, reason) => {
+      const { store } = seeded();
+      install(
+        store,
+        settings,
+        revision({ agentType: "claude-code", settings: value }),
+      );
+      expect(resolveStart(input(store))).toMatchObject({
+        ok: false,
+        state: "invalid",
+        reason: `These agent settings aren't compatible with this version of Buzz: ${reason}`,
+      });
+    },
+  );
+
+  it("pauses the list when another member's revision carries no MCP servers", () => {
+    const { store } = seeded();
+    const body = { agentType: "claude-code", settings: {} };
+    install(store, settings, revision(body, "update", generateSecretKey()));
+    const start = resolveStart(input(store));
+    if (!start.ok) throw new Error(start.reason);
+    const config = start.config as {
+      mcpServers?: unknown;
+      mcpPaused?: unknown;
+    };
+    expect(config.mcpPaused).toBe(NOT_OWNERS);
+    expect(config.mcpServers).toBeUndefined();
+  });
+
+  it("starts MCP servers only from a revision the owner published", () => {
+    const mcpServers = { servers: [], enabledInherited: ["github"] };
+    const body = { agentType: "claude-code", settings: {}, mcpServers };
+    const started = (signer: Uint8Array) => {
+      const { store } = seeded();
+      install(store, settings, revision(body, "update", signer));
+      const start = resolveStart(input(store));
+      if (!start.ok) throw new Error(start.reason);
+      return start.config as { mcpServers?: unknown; mcpPaused?: unknown };
+    };
+    expect(started(key)).toMatchObject({ mcpServers });
+    const other = started(generateSecretKey());
+    expect(other.mcpServers).toBeUndefined();
+    expect(other.mcpPaused).toBe(NOT_OWNERS);
+  });
+
+  it("reports malformed settings as unusable", () => {
+    const { store } = seeded();
+    install(
+      store,
+      settings,
+      revision({ agentType: "claude-code" }),
+      "Settings missing",
+    );
+    expect(resolveStart(input(store))).toMatchObject({
+      ok: false,
+      state: "invalid",
+      reason: "Settings can't be used: Settings missing",
+    });
   });
 
   it("keeps serving a confirmed head while the relay is unreachable, but not after lost access", () => {
@@ -308,5 +400,99 @@ describe("team sections", () => {
       state: "unavailable",
       reason: expect.stringContaining('"team-1"'),
     });
+  });
+});
+
+describe("the synced Recommended mark", () => {
+  // Synthetic: an agent on Recommended has blank model settings.
+  const pointer = {
+    ...local,
+    model: "",
+    effort: "",
+    preset: "recommended",
+  } as unknown as Config;
+  const agent = {
+    pubkey: "c".repeat(64),
+    name: "Agent A",
+    type: "claude-code",
+    schema: syncedSettingsSchema,
+  };
+  const published = (config: object, head?: RelayEvent) =>
+    revision(
+      JSON.parse(
+        edited(head, fields("settings", { ...agent, config }, config, head)),
+      ),
+    );
+  const start = (head: RelayEvent, own: Config = local) => {
+    const store = new AgentConfigStore(memoryStorage());
+    install(store, settings, head);
+    // Only settings sync here; instructions stay this device's.
+    const { instructions: _, ...rest } = input(store);
+    const resolved = resolveStart({ ...rest, local: own });
+    if (!resolved.ok) throw new Error(resolved.reason);
+    return resolved.config;
+  };
+
+  it("round-trips beside the settings, where an older strict check never sees it", () => {
+    const head = published(pointer);
+    const body = JSON.parse(head.content);
+    expect(body.preset).toBe("recommended");
+    // What older versions check: only `settings`, strictly. It passes.
+    expect(
+      settingsProblem(syncedSettingsSchema, body.settings),
+    ).toBeUndefined();
+    expect(
+      syncedSettings(head.content, "claude-code", syncedSettingsSchema),
+    ).toMatchObject({ recommended: true });
+    // An agent off Recommended publishes exactly what it did before.
+    expect(JSON.parse(published(local).content)).not.toHaveProperty("preset");
+  });
+
+  it("tags the revision it saves, so Automatic can be counted from tags", () => {
+    const save = (config: object) =>
+      artifactTemplate({
+        channel: "c",
+        type: "buzz.agent.settings",
+        d: "d",
+        op: "create",
+        title: "Agent settings",
+        content: edited(
+          undefined,
+          fields("settings", { ...agent, config }, config),
+        ),
+      }).tags.filter(([name]) => name === "preset");
+    expect(save(pointer)).toEqual([["preset", "recommended"]]);
+    expect(save(local)).toEqual([]);
+  });
+
+  it("shows Automatic on a second device that never had the mark", () => {
+    const config = start(published(pointer), local);
+    expect(onRecommended(config)).toBe(true);
+  });
+
+  it("is cleared by a synced manual model choice, with no flip-back after a blank one", () => {
+    const first = published(pointer);
+    const named = published(
+      { ...pointer, model: "model-a", preset: undefined },
+      first,
+    );
+    expect(JSON.parse(named.content)).not.toHaveProperty("preset");
+    expect(onRecommended(start(named, pointer))).toBe(false);
+    // Back to the harness default from another device: still Custom, even
+    // though this device once had the mark.
+    const blank = published({ ...local, model: "", effort: "" }, named);
+    const config = start(blank, pointer);
+    expect(config).not.toHaveProperty("preset");
+    expect(onRecommended(config)).toBe(false);
+  });
+
+  it("stays Custom when an older version names a model and keeps the mark it doesn't know", () => {
+    // Older writers keep unknown fields (NIP-AP "Editing") but set a model.
+    const head = revision({
+      agentType: "claude-code",
+      settings: { model: "model-a", effort: "", scope: "thread" },
+      preset: "recommended",
+    });
+    expect(onRecommended(start(head, local))).toBe(false);
   });
 });

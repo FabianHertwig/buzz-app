@@ -4,24 +4,28 @@ import { useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { ProfileQueries } from "../../features/relay/profile-directory";
 import { selectProfiles } from "../../features/relay/profile-selection";
-import { sortParticipantNames } from "../../features/identity-names/participant-order";
+import { useProfileGeneration } from "../../features/relay/react";
+import {
+  dmNamedParticipants,
+  sortParticipantNames,
+} from "../../features/identity-names/participant-order";
 
-/** Visible labels share the session's bounded profile directory, not per-row fetches. */
+/** What a channel list shows. Not access: an archived or hidden channel is
+ * still joined. */
+const listed = (channel: ChannelSummary) =>
+  !channel.archived && (!channel.hidden || channel.channelType === "dm");
+
+/** Share bounded profiles, not per-row fetches; pickers may widen the name scope.
+ * `channels` are the rows a channel list shows; `joined` is every row given,
+ * the archived and hidden ones too, for resolving a tab's conversation. */
 export function useChannelLabels(
   roster: readonly ChannelSummary[],
   queries: ProfileQueries,
   names?: IdentityNameView,
+  nameCandidates?: readonly string[],
 ) {
   const resolveName = useIdentityNames(names);
-  const channels = useMemo(
-    () =>
-      roster.filter(
-        (channel) =>
-          !channel.archived &&
-          (!channel.hidden || channel.channelType === "dm"),
-      ),
-    [roster],
-  );
+  const channels = useMemo(() => roster.filter(listed), [roster]);
   const key = useMemo(
     () =>
       [...new Set(channels.flatMap((channel) => channel.participants ?? []))]
@@ -31,17 +35,20 @@ export function useChannelLabels(
     [channels],
   );
   const ids = useMemo(() => (key ? key.split(":") : []), [key]);
-  const selection = useMemo(() => selectProfiles(queries, ids), [queries, ids]);
+  // This inventory includes offscreen rows and must not pin the whole base.
+  // The directory already protects a bounded set of DM partners.
+  const selection = useMemo(
+    () => selectProfiles(queries, ids, { retain: false }),
+    [queries, ids],
+  );
   const profiles = useSyncExternalStore(
     selection.subscribe,
     selection.snapshot,
     selection.snapshot,
   );
-  // A name read can come back empty or fail (offline), and a full cache clear
-  // empties the directory, without changing DM participants. Retry missing
-  // names when channel membership changes, not for message previews/renders;
-  // keep enrichment in the background, which skips names a read on this
-  // connection found absent.
+  // Enrich once per participant or channel-list change and after a purge.
+  // Don't refill offscreen labels on each eviction: another view may need
+  // that cache room. Background enrichment also skips known absences.
   const membership = useMemo(
     () =>
       roster
@@ -50,11 +57,15 @@ export function useChannelLabels(
         .join(":"),
     [roster],
   );
-  const missing = ids.filter((id) => !profiles.has(id)).join(":");
+  const generation = useProfileGeneration(queries);
   useEffect(() => {
-    if (membership && missing)
-      void queries.ensure(missing.split(":"), "background").catch(() => {});
-  }, [queries, missing, membership]);
+    if (!membership) return;
+    void generation;
+    const loaded = queries.snapshot();
+    const missing = ids.filter((id) => !loaded.has(id));
+    if (missing.length)
+      void queries.ensure(missing, "background").catch(() => {});
+  }, [queries, ids, membership, generation]);
   const labelled = useRef(
     new WeakMap<
       ChannelSummary,
@@ -63,28 +74,30 @@ export function useChannelLabels(
         channel: ChannelSummary;
         profiles: typeof profiles;
         resolveName: typeof resolveName;
+        nameCandidates: typeof nameCandidates;
       }
     >(),
   );
-  const labelledChannels = useMemo(
+  const joined = useMemo(
     () =>
-      channels.map((channel) => {
+      roster.map((channel) => {
         if (channel.channelType !== "dm" || !channel.participants)
           return channel;
         // Roster changes keep unchanged channels; their names need no lookup.
         const previous = labelled.current.get(channel);
         if (
           previous?.profiles === profiles &&
-          previous.resolveName === resolveName
+          previous.resolveName === resolveName &&
+          previous.nameCandidates === nameCandidates
         )
           return previous.channel;
         const name = channel.participants.length
           ? sortParticipantNames(
-              channel.participants.map((id) =>
+              dmNamedParticipants(channel.participants, profiles).map((id) =>
                 resolveName(
                   id,
                   profiles.get(id)?.name ?? id.slice(0, 10),
-                  channel.participants,
+                  nameCandidates ?? channel.participants,
                 ),
               ),
             ).join(", ")
@@ -96,10 +109,12 @@ export function useChannelLabels(
           channel: result,
           profiles,
           resolveName,
+          nameCandidates,
         });
         return result;
       }),
-    [channels, profiles, resolveName],
+    [roster, profiles, resolveName, nameCandidates],
   );
-  return { channels: labelledChannels, profiles };
+  const labelledChannels = useMemo(() => joined.filter(listed), [joined]);
+  return { channels: labelledChannels, joined, profiles };
 }

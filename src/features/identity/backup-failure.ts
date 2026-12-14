@@ -14,8 +14,10 @@ const SIGNED_OUT =
  * them all on its next wake; `unavailable`, `interrupted`, `timeout` and
  * `unknown` are the renderer's. A `cause` is what Settings shows before saying
  * a later Builderlab sign-in tries again: every retryable kind's, and
- * `signed_out`'s, which a new sign-in clears though first run's Try again,
- * sending the same credential, cannot. No message carries a service or IPC
+ * `signed_out`'s, which a new sign-in clears though a retry sending the same
+ * credential cannot. `retryable` is that default; first run's backup step
+ * overrides it for `signed_out`, since its Try again signs in again first
+ * (`backupKey` in Welcome.tsx). No message carries a service or IPC
  * answer. A leaf module: vite.config.ts validates the development seed
  * against it through Node's native loader.
  */
@@ -32,6 +34,12 @@ export const BACKUP_FAILURES = {
   interrupted: retry("The backup was interrupted."),
   timeout: retry("Builderlab is taking too long to confirm your backup."),
   signed_out: { cause: SIGNED_OUT, message: SIGNED_OUT, retryable: false },
+  reauthentication_required: {
+    cause: "Sign in again to back up your key.",
+    message:
+      "Sign in again to back up your key. Your current session is still usable.",
+    retryable: false,
+  },
   not_offered: {
     message: "Builderlab doesn’t offer key backup for this account yet.",
     retryable: false,
@@ -43,7 +51,7 @@ export const BACKUP_FAILURES = {
   },
   other_key_linked: {
     message:
-      "Your Builderlab account is linked to a different key, so this one can’t be backed up.",
+      "Your Builderlab account already has a different Buzz identity, so this one can’t be backed up there, and communities may refuse it when you sign in with this account. You may have used this identity with a different email before. Try that one. If that doesn’t work, contact support.",
     retryable: false,
   },
   invalid_service: {

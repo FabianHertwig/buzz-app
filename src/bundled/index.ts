@@ -1,22 +1,21 @@
 import meshManifest from "./mesh-compute/manifest.json";
-import * as mesh from "./mesh-compute";
 import voiceNotesManifest from "./voice-notes/manifest.json";
 import * as voiceNotes from "./voice-notes";
 
 import draftsSentManifest from "./drafts-sent/manifest.json";
-import * as draftsSent from "./drafts-sent";
 import pairingManifest from "./pairing/manifest.json";
 import * as pairing from "./pairing";
-import todosManifest from "./todos/manifest.json";
 import huddlesManifest from "./huddles/manifest.json";
 import * as huddles from "./huddles";
 import builderlabManifest from "./builderlab/manifest.json";
 import * as builderlab from "./builderlab";
-import * as todos from "./todos";
 import diffsManifest from "./diffs/manifest.json";
 import * as diffs from "./diffs";
 import mermaidManifest from "./mermaid/manifest.json";
 import * as mermaid from "./mermaid";
+import webhooksManifest from "./webhooks/manifest.json";
+import * as webhooks from "./webhooks";
+import chartsManifest from "./charts/manifest.json";
 import namingManifest from "./identity-naming/manifest.json";
 import * as naming from "./identity-naming";
 import feedbackManifest from "./feedback/manifest.json";
@@ -39,7 +38,7 @@ import * as codex from "./codex";
 import gooseManifest from "./goose/manifest.json";
 import * as goose from "./goose";
 import piManifest from "./pi/manifest.json";
-import * as pi from "./pi";
+import acpManifest from "./acp/manifest.json";
 import channelsManifest from "./channels/manifest.json";
 import githubManifest from "./github/manifest.json";
 import * as channels from "./channels";
@@ -47,20 +46,23 @@ import * as github from "./github";
 import bestieManifest from "./bestie/manifest.json";
 import * as bestie from "./bestie";
 import usageManifest from "./usage/manifest.json";
-import * as usage from "./usage";
 import inboxManifest from "./inbox/manifest.json";
 import * as inbox from "./inbox";
 import focusManifest from "./focus/manifest.json";
-import * as focus from "./focus";
+import communityMarketplaceManifest from "./community-marketplace/manifest.json";
+import voiceJumpManifest from "./voice-jump/manifest.json";
 import remindersManifest from "./reminders/manifest.json";
-import * as reminders from "./reminders";
+import scheduledManifest from "./scheduled/manifest.json";
 import reposManifest from "./repos/manifest.json";
 import * as repos from "./repos";
+import changesetsManifest from "./changesets/manifest.json";
 import workflowsManifest from "./workflows/manifest.json";
-import * as workflows from "./workflows";
 import type { BundledPlugin } from "../plugins/manager";
+import { orgPlugins } from "./org";
 import linksManifest from "./links/manifest.json";
 import * as links from "./links";
+import linkPreviewsManifest from "./link-previews/manifest.json";
+import * as linkPreviews from "./link-previews";
 import moderationManifest from "./moderation/manifest.json";
 import * as moderation from "./moderation";
 import relayStaffManifest from "./relay-staff/manifest.json";
@@ -69,9 +71,11 @@ import typesafeManifest from "./typesafe/manifest.json";
 import * as typesafe from "./typesafe";
 import pluginDevelopmentManifest from "./plugin-development/manifest.json";
 import * as pluginDevelopment from "./plugin-development";
+import performanceDiagnosticsManifest from "./performance-diagnostics/manifest.json";
 
-import relayNotesManifest from "./relay-notes/manifest.json";
-import * as relayNotes from "./relay-notes";
+import bittiesManifest from "./bitties/manifest.json";
+import docsManifest from "./docs/manifest.json";
+import smartRoutingManifest from "./smart-routing/manifest.json";
 
 const codexHarness: BundledPlugin = {
   manifest: { ...codexManifest, apiVersion: 1 },
@@ -87,13 +91,21 @@ const claudeHarness: BundledPlugin = {
 export const bundledPlugins: readonly BundledPlugin[] = [
   {
     manifest: { ...meshManifest, apiVersion: 1 },
-    module: mesh,
+    load: () => import("./mesh-compute"),
     // Opt-in: it reads community membership in the background once enabled.
     enabledByDefault: false,
   },
   {
-    manifest: { ...relayNotesManifest, apiVersion: 1 },
-    module: relayNotes,
+    manifest: { ...smartRoutingManifest, apiVersion: 1 },
+    load: () => import("./smart-routing"),
+    // Off until it has had more testing. On, it routes only while decisions
+    // can be answered.
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...bittiesManifest, apiVersion: 1 },
+    load: () => import("./bitties"),
+    // Opt-in: turning it on adds a Bitties tab to the avatar picker.
     enabledByDefault: false,
   },
   {
@@ -113,7 +125,7 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   },
   {
     manifest: { ...draftsSentManifest, apiVersion: 1 },
-    module: draftsSent,
+    load: () => import("./drafts-sent"),
     // Opt-in until it is ready for everyone.
     enabledByDefault: false,
   },
@@ -128,11 +140,6 @@ export const bundledPlugins: readonly BundledPlugin[] = [
     enabledByDefault: true,
   },
   {
-    manifest: { ...todosManifest, apiVersion: 1 },
-    module: todos,
-    enabledByDefault: false,
-  },
-  {
     manifest: { ...diffsManifest, apiVersion: 1 },
     module: diffs,
     enabledByDefault: true,
@@ -141,6 +148,16 @@ export const bundledPlugins: readonly BundledPlugin[] = [
     manifest: { ...mermaidManifest, apiVersion: 1 },
     module: mermaid,
     enabledByDefault: true,
+  },
+  {
+    manifest: { ...webhooksManifest, apiVersion: 1 },
+    module: webhooks,
+    enabledByDefault: true,
+  },
+  {
+    manifest: { ...chartsManifest, apiVersion: 1 },
+    load: () => import("./charts"),
+    enabledByDefault: false,
   },
   {
     manifest: { ...namingManifest, apiVersion: 1 },
@@ -168,9 +185,19 @@ export const bundledPlugins: readonly BundledPlugin[] = [
     enabledByDefault: true,
   },
   {
+    manifest: { ...linkPreviewsManifest, apiVersion: 1 },
+    module: linkPreviews,
+    enabledByDefault: true,
+  },
+  {
     manifest: { ...channelsManifest, apiVersion: 1 },
     module: channels,
     enabledByDefault: true,
+  },
+  {
+    manifest: { ...docsManifest, apiVersion: 1 },
+    load: () => import("./docs"),
+    enabledByDefault: false,
   },
   {
     manifest: { ...githubManifest, apiVersion: 1 },
@@ -180,11 +207,11 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   {
     manifest: { ...bestieManifest, apiVersion: 1 },
     module: bestie,
-    enabledByDefault: false,
+    enabledByDefault: true,
   },
   {
     manifest: { ...usageManifest, apiVersion: 1 },
-    module: usage,
+    load: () => import("./usage"),
     enabledByDefault: false,
   },
   {
@@ -194,12 +221,27 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   },
   {
     manifest: { ...remindersManifest, apiVersion: 1 },
-    module: reminders,
+    load: () => import("./reminders"),
     enabledByDefault: false,
   },
   {
+    manifest: { ...scheduledManifest, apiVersion: 1 },
+    load: () => import("./scheduled"),
+    enabledByDefault: true,
+  },
+  {
     manifest: { ...focusManifest, apiVersion: 1 },
-    module: focus,
+    load: () => import("./focus"),
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...communityMarketplaceManifest, apiVersion: 1 },
+    load: () => import("./community-marketplace"),
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...voiceJumpManifest, apiVersion: 1 },
+    load: () => import("./voice-jump"),
     enabledByDefault: false,
   },
   {
@@ -229,12 +271,24 @@ export const bundledPlugins: readonly BundledPlugin[] = [
   },
   {
     manifest: { ...piManifest, apiVersion: 1 },
-    module: pi,
+    load: () => import("./pi"),
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...changesetsManifest, apiVersion: 1 },
+    load: () => import("./changesets"),
+    enabledByDefault: false,
+  },
+  {
+    manifest: { ...acpManifest, apiVersion: 1 },
+    load: () => import("./acp"),
+    // Off by default: its agents run a command the owner types in, so turning
+    // it on is a deliberate choice.
     enabledByDefault: false,
   },
   {
     manifest: { ...workflowsManifest, apiVersion: 1 },
-    module: workflows,
+    load: () => import("./workflows"),
     enabledByDefault: false,
   },
   {
@@ -257,4 +311,11 @@ export const bundledPlugins: readonly BundledPlugin[] = [
     module: pluginDevelopment,
     enabledByDefault: true,
   },
+  {
+    manifest: { ...performanceDiagnosticsManifest, apiVersion: 1 },
+    load: () => import("./performance-diagnostics"),
+    enabledByDefault: false,
+  },
+  // An organization's own build may bundle plugins here (org.ts).
+  ...orgPlugins,
 ];

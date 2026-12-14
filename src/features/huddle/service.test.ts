@@ -3,21 +3,27 @@ vi.mock("../channel-members/members", () => ({
   addChannelMember: vi.fn(async () => {}),
 }));
 import { Context } from "@deepseek-ai/cordis";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelayData, RelaySnapshot } from "../relay/service";
 import { keypair, signed } from "../relay/testing";
+import { createOutbox } from "../relay/outbox";
+import { createChannelWrites } from "../relay/channel-writes";
 import { createRelaySession } from "../relay/session";
+import type { AudioSettingsState, HuddleAudioSettings } from "./audio-settings";
 import type { HuddleAudio, OpenHuddleAudio } from "./audio";
 import type { HuddleBridge, HuddleDestination, HuddleUpdate } from "./bridge";
 import { createHuddles, provideHuddleStatus } from "./service";
 
+const viewerKey = keypair();
+const relayKey = keypair();
+const botKey = keypair();
 const destination: HuddleDestination = {
   channelId: "00000000-0000-4000-8000-000000000001",
   channelName: "Design",
   scope: "https://relay.example:viewer",
   relayUrl: "wss://relay.example",
-  viewer: "ab".repeat(32),
+  viewer: viewerKey.pubkey,
 };
 function deferred<T>() {
   let resolve = (_: T) => {};
@@ -41,6 +47,27 @@ function harness(
   const accessListeners = new Set<() => void>();
   const store = createRelaySession(null);
   const read = vi.fn<typeof store.session.read>(async () => []);
+  const snapshotRead = vi.fn<NonNullable<typeof store.session.snapshotRead>>(
+    async () => [],
+  );
+  const archive = vi.fn(async () => {});
+  const publish = vi.fn(async () => {});
+  const writes = createOutbox(
+    viewerKey.pubkey,
+    {
+      sign: async (event) => signed(viewerKey, event),
+      publish,
+    },
+    { load: () => [], save: () => {} },
+  );
+  const writeLifetime = new AbortController();
+  const channelWrites = createChannelWrites(
+    writes.outbox,
+    store.session.channels,
+    { read: async () => [] },
+    writeLifetime.signal,
+    writes.local,
+  );
   let connection: RelaySnapshot = {
     status: "ready",
     generation: 1,
@@ -49,6 +76,15 @@ function harness(
     session: {
       ...store.session,
       read,
+      snapshotRead,
+      relayAuthor: relayKey.pubkey,
+      outbox: writes.outbox,
+      channelWrites,
+      channelLifecycle: {
+        ...store.session.channelLifecycle,
+        available: true,
+        run: archive,
+      },
       channels: {
         ...store.session.channels,
         subscribeList(fn: () => void) {
@@ -77,6 +113,7 @@ function harness(
       };
     },
     retry() {},
+    tryAgain() {},
     disconnect() {},
     async clearCache() {},
   };
@@ -88,8 +125,19 @@ function harness(
   };
   let receive = (_: HuddleUpdate) => {};
   let send = (_: number[]) => {};
+  let headset = (_: boolean) => {};
+  const inputMute = {
+    start: vi.fn(async (fn: (muted: boolean) => void, _: string | null) => {
+      headset = fn;
+      return 7;
+    }),
+    set: vi.fn(async (_: boolean) => {}),
+    device: vi.fn(async (_: number, __: string | null) => {}),
+    stop: vi.fn(async (_: number) => {}),
+  };
   const bridge: HuddleBridge = {
     available: true,
+    inputMute,
     open: vi.fn(async (_id, _context, _room, fn) => {
       receive = fn;
     }),
@@ -104,12 +152,17 @@ function harness(
   const service = createHuddles(relay, bridge, openAudio, dmAgent);
   return {
     service,
+    snapshotRead,
+    archive,
+    publish,
     read,
     bridge,
+    inputMute,
     audio,
     openAudio,
     receive: (e: HuddleUpdate) => receive(e),
     send: (pcm: number[]) => send(pcm),
+    headset: (muted: boolean) => headset(muted),
     access(next: ChannelSummary[], incomplete = false) {
       channels = next;
       partial = incomplete;
@@ -121,6 +174,8 @@ function harness(
     },
     async dispose() {
       await service.dispose();
+      writeLifetime.abort();
+      writes.dispose();
       store.dispose();
     },
   };
@@ -187,6 +242,167 @@ describe("Huddle lifetime", () => {
     expect(h.bridge.close).toHaveBeenCalledTimes(1);
     expect(h.service.snapshot().phase).toBe("idle");
     h.receive({ type: "connected", room: "late", participants: [] });
+    expect(h.service.snapshot().phase).toBe("idle");
+    await h.dispose();
+  });
+  it("keeps the Huddle mute and the system input mute in step", async () => {
+    const h = harness();
+    await h.service.join(destination);
+    expect(h.bridge.inputMute?.start).not.toHaveBeenCalled();
+    h.receive({ type: "connected", room: "room", participants: [] });
+    await vi.waitFor(() =>
+      expect(h.bridge.inputMute?.start).toHaveBeenCalledTimes(1),
+    );
+    // A headset gesture mutes the call and its button.
+    h.headset(true);
+    expect(h.service.snapshot().muted).toBe(true);
+    expect(h.audio.mute).toHaveBeenLastCalledWith(true);
+    h.send([1]);
+    expect(h.bridge.send).not.toHaveBeenCalled();
+    // The button drives the system mute, and its echo changes nothing.
+    h.service.mute();
+    await vi.waitFor(() =>
+      expect(h.bridge.inputMute?.set).toHaveBeenLastCalledWith(false),
+    );
+    h.headset(false);
+    expect(h.service.snapshot().muted).toBe(false);
+    expect(h.audio.mute).toHaveBeenCalledTimes(2);
+    await h.service.leave();
+    expect(h.bridge.inputMute?.stop).toHaveBeenCalledWith(7);
+    h.headset(true);
+    expect(h.service.snapshot().muted).toBe(false);
+    await h.dispose();
+  });
+  it("ignores a stale system callback while its own mute is in flight", async () => {
+    const h = harness();
+    const started = deferred<number>();
+    let system = (_: boolean) => {};
+    h.inputMute.start.mockImplementationOnce((fn) => {
+      system = fn;
+      return started.promise;
+    });
+    // AVFAudio reports a change before `setInputMuted` returns.
+    h.inputMute.set.mockImplementationOnce(async (muted) => system(muted));
+    await h.service.join(destination);
+    h.receive({ type: "connected", room: "room", participants: [] });
+    h.service.mute();
+    // The start's reset to unmuted echoes after the person muted.
+    system(false);
+    h.send([1]);
+    expect(h.service.snapshot().muted).toBe(true);
+    expect(h.audio.mute).not.toHaveBeenCalledWith(false);
+    expect(h.bridge.send).not.toHaveBeenCalled();
+    started.resolve(7);
+    await vi.waitFor(() =>
+      expect(h.inputMute.set).toHaveBeenLastCalledWith(true),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The set's own echo supersedes the stale one, so settling keeps the mute.
+    expect(h.service.snapshot().muted).toBe(true);
+    expect(h.audio.mute).not.toHaveBeenCalledWith(false);
+    // Once settled, headset gestures apply again.
+    system(false);
+    expect(h.service.snapshot().muted).toBe(false);
+    system(true);
+    expect(h.service.snapshot().muted).toBe(true);
+    await h.dispose();
+  });
+  it("applies a headset gesture made while its own mute is in flight", async () => {
+    const h = harness();
+    await h.service.join(destination);
+    h.receive({ type: "connected", room: "room", participants: [] });
+    await vi.waitFor(() => expect(h.inputMute.start).toHaveBeenCalledTimes(1));
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const [first, second, third] = [
+      deferred<void>(),
+      deferred<void>(),
+      deferred<void>(),
+    ];
+    h.inputMute.set
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockImplementationOnce(() => third.promise);
+    // A double press: the first echo arrives once the button has moved on.
+    h.service.mute();
+    h.service.mute();
+    await vi.waitFor(() => expect(h.inputMute.set).toHaveBeenCalledTimes(2));
+    h.headset(true);
+    first.resolve();
+    h.headset(false);
+    second.resolve();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(h.service.snapshot().muted).toBe(false);
+    expect(h.audio.mute).toHaveBeenCalledTimes(2);
+    // A gesture after the echo waits for the call, then applies.
+    h.service.mute();
+    await vi.waitFor(() => expect(h.inputMute.set).toHaveBeenCalledTimes(3));
+    h.headset(true);
+    h.headset(false);
+    expect(h.service.snapshot().muted).toBe(true);
+    third.resolve();
+    await vi.waitFor(() => expect(h.service.snapshot().muted).toBe(false));
+    await h.dispose();
+  });
+  it("tells the system mute which microphone the Huddle uses", async () => {
+    const h = harness();
+    let state: AudioSettingsState = {
+      inputs: [{ id: "usb", label: "USB Mic" }],
+      outputs: [],
+      input: "usb",
+      output: "",
+      outputSupported: false,
+      loading: false,
+      busy: false,
+    };
+    const listeners = new Set<() => void>();
+    const settings: HuddleAudioSettings = {
+      snapshot: () => state,
+      subscribe(fn) {
+        listeners.add(fn);
+        return () => {
+          listeners.delete(fn);
+        };
+      },
+      refresh: async () => {},
+      select: async () => {},
+      close() {},
+    };
+    h.openAudio.mockImplementationOnce(async () => ({ ...h.audio, settings }));
+    await h.service.join(destination);
+    h.receive({ type: "connected", room: "room", participants: [] });
+    expect(h.inputMute.start).toHaveBeenCalledWith(
+      expect.any(Function),
+      "USB Mic",
+    );
+    state = { ...state, input: "" };
+    for (const fn of listeners) fn();
+    await vi.waitFor(() =>
+      expect(h.inputMute.device).toHaveBeenCalledWith(7, null),
+    );
+    await h.dispose();
+  });
+  it("leaves cleanly when releasing the system input mute fails", async () => {
+    const unhandled = vi.fn();
+    process.on("unhandledRejection", unhandled);
+    onTestFinished(() => void process.off("unhandledRejection", unhandled));
+    const h = harness();
+    // A plain function, since a vi.fn observes its own rejections.
+    const stop = deferred<void>();
+    Object.assign(h.bridge.inputMute ?? {}, {
+      stop: () => {
+        stop.resolve();
+        return Promise.reject(new Error("ipc"));
+      },
+    });
+    await h.service.join(destination);
+    h.receive({ type: "connected", room: "room", participants: [] });
+    await vi.waitFor(() =>
+      expect(h.bridge.inputMute?.start).toHaveBeenCalledTimes(1),
+    );
+    await h.service.leave();
+    await stop.promise;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(unhandled).not.toHaveBeenCalled();
     expect(h.service.snapshot().phase).toBe("idle");
     await h.dispose();
   });
@@ -805,4 +1021,259 @@ it("reports remote voice errors when idle without replacing a local call", async
   } finally {
     await h.dispose();
   }
+});
+
+describe("explicit last-human hangup", () => {
+  const room = "00000000-0000-4000-8000-000000000002";
+  function records(extra: string[][] = []) {
+    return [
+      signed(relayKey, {
+        kind: 39000,
+        content: "",
+        tags: [
+          ["d", room],
+          ["P", destination.viewer],
+        ],
+      }),
+      signed(relayKey, {
+        kind: 39002,
+        content: "",
+        tags: [
+          ["d", room],
+          ["p", destination.viewer, "", "owner"],
+          ["p", botKey.pubkey, "", "bot"],
+          ...extra,
+        ],
+      }),
+    ] as const;
+  }
+  async function connected() {
+    const h = harness();
+    h.snapshotRead.mockResolvedValue(records());
+    await h.service.join(destination);
+    h.receive({
+      type: "connected",
+      room,
+      participants: [destination.viewer, botKey.pubkey],
+    });
+    return h;
+  }
+  it("closes audio, publishes the end, and archives without removing history membership", async () => {
+    const h = await connected();
+    h.publish.mockImplementation(async () => {
+      expect(h.bridge.close).toHaveBeenCalled();
+      expect(h.audio.close).toHaveBeenCalled();
+      expect(h.archive).not.toHaveBeenCalled();
+    });
+    await h.service.leave();
+    expect(h.publish).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: 48103,
+        tags: expect.arrayContaining([["h", destination.channelId]]),
+        content: JSON.stringify({ ephemeral_channel_id: room }),
+      }),
+      expect.anything(),
+    );
+    expect(h.archive).toHaveBeenCalledWith(
+      "archive",
+      room,
+      expect.any(AbortSignal),
+      expect.any(Function),
+    );
+    expect(h.archive).toHaveBeenCalledTimes(1);
+    expect(h.service.snapshot().phase).toBe("idle");
+    await h.dispose();
+  });
+  it.each([
+    "second device",
+    "another human",
+    "unknown peer",
+    "missing roster",
+    "different creator",
+  ])("keeps the Huddle open for %s", async (reason) => {
+    const h = await connected();
+    if (reason === "second device")
+      h.receive({
+        type: "participants",
+        participants: [destination.viewer, destination.viewer, botKey.pubkey],
+      });
+    if (reason === "another human") {
+      const human = keypair().pubkey;
+      h.snapshotRead
+        .mockResolvedValueOnce(records([["p", human, "", "member"]]))
+        .mockResolvedValue([]);
+      h.receive({
+        type: "participants",
+        participants: [destination.viewer, botKey.pubkey, human],
+      });
+    }
+    if (reason === "unknown peer")
+      h.receive({
+        type: "participants",
+        participants: [destination.viewer, keypair().pubkey],
+      });
+    if (reason === "missing roster") h.snapshotRead.mockResolvedValue([]);
+    if (reason === "different creator")
+      h.snapshotRead.mockResolvedValue([
+        signed(relayKey, {
+          kind: 39000,
+          content: "",
+          tags: [
+            ["d", room],
+            ["P", botKey.pubkey],
+          ],
+        }),
+        records()[1],
+      ]);
+    await h.service.leave();
+    expect(h.publish).not.toHaveBeenCalled();
+    expect(h.archive).not.toHaveBeenCalled();
+    await h.dispose();
+  });
+
+  it.each([
+    "departed human",
+    "legacy agent",
+    "untrusted claim",
+    "failed lookup",
+  ])(
+    "classifies audio attendance while retaining history: %s",
+    async (scenario) => {
+      const h = await connected();
+      const other = keypair();
+      const base = records([["p", other.pubkey, "", "member"]]);
+      h.snapshotRead.mockResolvedValueOnce(base);
+      // Both identities remain members. Only a live audio seat affects hangup.
+      h.receive({
+        type: "participants",
+        participants: [destination.viewer, botKey.pubkey, other.pubkey],
+      });
+      if (scenario === "departed human")
+        h.receive({
+          type: "participants",
+          participants: [destination.viewer, botKey.pubkey],
+        });
+      else if (scenario === "failed lookup")
+        h.snapshotRead.mockRejectedValueOnce(
+          new Error("Agent lookup unavailable"),
+        );
+      else
+        h.snapshotRead.mockResolvedValueOnce([
+          signed(scenario === "legacy agent" ? viewerKey : other, {
+            kind: 30177,
+            content: "{}",
+            tags: [["d", other.pubkey]],
+          }),
+        ]);
+      await h.service.leave();
+      const ended =
+        scenario === "departed human" || scenario === "legacy agent";
+      expect(h.publish).toHaveBeenCalledTimes(ended ? 1 : 0);
+      expect(h.archive).toHaveBeenCalledTimes(ended ? 1 : 0);
+      if (ended)
+        expect(h.archive).toHaveBeenCalledWith(
+          "archive",
+          room,
+          expect.any(AbortSignal),
+          expect.any(Function),
+        );
+      if (scenario !== "departed human")
+        expect(h.snapshotRead).toHaveBeenNthCalledWith(
+          2,
+          [
+            {
+              kinds: [30177],
+              authors: [destination.viewer],
+              "#d": [other.pubkey],
+              limit: 1,
+              consistency: "strong",
+            },
+          ],
+          { signal: expect.any(AbortSignal) },
+        );
+      await h.dispose();
+    },
+  );
+  it("does not end after switching communities during the fresh read", async () => {
+    const h = await connected();
+    const gate = deferred<ReturnType<typeof records>>();
+    const started = deferred<void>();
+    h.snapshotRead.mockImplementation(() => {
+      started.resolve();
+      return gate.promise;
+    });
+    const leaving = h.service.leave();
+    await started.promise;
+    h.replace();
+    gate.resolve(records());
+    await leaving;
+    expect(h.publish).not.toHaveBeenCalled();
+    expect(h.archive).not.toHaveBeenCalled();
+    await h.dispose();
+  });
+  it.each(["remote end", "audio error", "dispose"])(
+    "does not finalize on %s",
+    async (reason) => {
+      const h = await connected();
+      if (reason === "remote end") h.receive({ type: "ended", error: null });
+      if (reason === "audio error") await h.service.leave("Audio disconnected");
+      if (reason === "dispose") await h.service.dispose();
+      await h.service.leave();
+      expect(h.snapshotRead).not.toHaveBeenCalled();
+      expect(h.publish).not.toHaveBeenCalled();
+      await h.dispose();
+    },
+  );
+  it("retains the room when its fresh roster cannot be read", async () => {
+    const h = await connected();
+    h.snapshotRead.mockRejectedValue(new Error("Roster unavailable"));
+    await h.service.leave();
+    expect(h.publish).not.toHaveBeenCalled();
+    expect(h.archive).not.toHaveBeenCalled();
+    expect(h.service.snapshot().error).toBe("Roster unavailable");
+    await h.dispose();
+  });
+  it.each([true, false])(
+    "confirms concurrent relay archive: %s",
+    async (archived) => {
+      const h = await connected();
+      h.archive.mockImplementation(async () => {
+        h.snapshotRead.mockResolvedValue([
+          signed(relayKey, {
+            kind: 39000,
+            content: "",
+            tags: [
+              ["d", room],
+              ["archived", String(archived)],
+            ],
+          }),
+        ]);
+        throw new Error("This action is no longer permitted");
+      });
+      await h.service.leave();
+      expect(h.publish).toHaveBeenCalledTimes(1);
+      expect(h.snapshotRead).toHaveBeenCalledTimes(2);
+      expect(h.service.snapshot().phase).toBe(archived ? "idle" : "error");
+      await h.dispose();
+    },
+  );
+  it("does not report successful ending when archive times out", async () => {
+    const h = await connected();
+    const deadline = new AbortController();
+    const timeout = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockReturnValue(deadline.signal);
+    h.archive.mockImplementation(async () => {
+      deadline.abort();
+      throw new Error("Archive timed out");
+    });
+    try {
+      await h.service.leave();
+      expect(h.service.snapshot().error).toBe("Archive timed out");
+      expect(h.snapshotRead).toHaveBeenCalledTimes(1);
+    } finally {
+      timeout.mockRestore();
+      await h.dispose();
+    }
+  });
 });

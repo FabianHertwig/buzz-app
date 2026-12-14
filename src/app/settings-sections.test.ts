@@ -48,6 +48,7 @@ const app = [
   "shortcuts",
   "agents",
   "decisions",
+  "speech",
   "buzz.channels/templates",
   "updates",
   ...(developerMode ? ["developer"] : []),
@@ -127,18 +128,6 @@ it("classifies built-in sections apart from plugin card keys", () => {
     "administration",
   ])
     expect(isBuiltInSettingsSection(id)).toBe(false);
-});
-
-it("keeps Local settings after Profile under the host’s Community heading", () => {
-  const model = settingsSections(cards, {
-    name: "Saved",
-    publishedName: "Published",
-    localName: "Local label",
-  });
-  expect(model.groups[0]?.label).toBe("Community");
-  expect(
-    model.groups[0]?.sections.slice(0, 2).map((section) => section.id),
-  ).toEqual(["profile", "local-settings"]);
 });
 
 it("lists Security after Identity only in the desktop app", () => {

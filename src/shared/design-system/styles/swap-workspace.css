@@ -197,11 +197,18 @@
 }
 
 /* Pointer capture routes events, but the browser can still choose a cursor from
-   the element under the pointer. Own it for the gesture, including outside the
-   stage. The attribute is removed on release, cancel, blur and unmount. */
+   the element under the pointer. Own it for the gesture with a single viewport
+   overlay instead of matching `*` (which recalculates every element in the DOM).
+   The attribute is removed on release, cancel, blur and unmount. */
 @layer utilities {
-  html[data-swap-dragging],
-  html[data-swap-dragging] * {
+  html[data-swap-dragging] {
+    cursor: grabbing;
+  }
+  html[data-swap-dragging]::after {
+    content: "";
+    position: fixed;
+    inset: 0;
+    z-index: 2147483647;
     cursor: grabbing;
   }
 }

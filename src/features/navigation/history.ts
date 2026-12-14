@@ -1,13 +1,45 @@
-import { parseOpenTarget, targetKey, type OpenTarget } from "./targets";
+import {
+  joinBeneath,
+  parseOpenTarget,
+  targetKey,
+  withoutJoin,
+  type OpenTarget,
+} from "./targets";
 
 export const HISTORY_CAPACITY = 100;
 
 /** Stable visit identity, distinct from the cancellable attempts to reveal it. */
 export type NavigationEntry = Readonly<{ id: string; target: OpenTarget }>;
-/** Match a logical dialog (including its sections), or exact content visits. */
+/** Match a logical dialog (including its sections), or exact content visits.
+ * A predicate also gets the visit's ID, to name both: visits it saw by ID,
+ * and ones restored after a reload, whose IDs it never saw, by address. */
 export type DismissedVisits =
   | readonly string[]
-  | ((target: OpenTarget) => boolean);
+  | ((target: OpenTarget, id: string) => boolean);
+/**
+ * Which entries a dismissal retires: the visits it names, and every join
+ * dialog presented over one of them, so Forward cannot reopen a closed view
+ * with its join. Closing one join leaves other openings over the same view.
+ */
+export function dismissalOf(
+  entries: readonly NavigationEntry[],
+  visits: DismissedVisits,
+) {
+  const named = (entry: NavigationEntry) =>
+    typeof visits === "function"
+      ? visits(entry.target, entry.id) ||
+        (!!entry.target.join && visits(withoutJoin(entry.target), entry.id))
+      : visits.includes(entry.id);
+  const closedViews = new Set(
+    entries
+      .filter((entry) => !entry.target.join && named(entry))
+      .map((entry) => targetKey(joinBeneath(entry.target))),
+  );
+  return (entry: NavigationEntry) =>
+    named(entry) ||
+    (!!entry.target.join &&
+      closedViews.has(targetKey(joinBeneath(entry.target))));
+}
 export type HistorySnapshot = Readonly<{
   current: NavigationEntry;
   /** Managed, non-dismissed return window, including identities retained across reload. */
@@ -30,6 +62,9 @@ export interface NavigationHistory {
   replace(target: OpenTarget): void;
   /** Explicit dismissal retires visits; traversal alone never retires one. */
   dismiss(visits: DismissedVisits, fallback: OpenTarget): void;
+  /** The retained visit a dismissal of `visits` would leave on top: the first
+   * one beneath the current visit that it doesn't retire, when known. */
+  beneath(visits: DismissedVisits): NavigationEntry | undefined;
   back(): void;
   forward(): void;
   returnTo(entryId: string): boolean;
@@ -116,11 +151,7 @@ export function createMemoryHistory(
     dismiss(visits, input) {
       if (disposed || (typeof visits !== "function" && !visits.length)) return;
       const fallback = parseOpenTarget(input);
-      const closing = entries.filter((entry) =>
-        typeof visits === "function"
-          ? visits(entry.target)
-          : visits.includes(entry.id),
-      );
+      const closing = entries.filter(dismissalOf(entries, visits));
       for (const entry of closing) dismissed.add(entry.id);
       if (dismissed.has(snapshot.current.id)) {
         const previous = adjacent(-1);
@@ -130,6 +161,14 @@ export function createMemoryHistory(
         else entries[index] = navigationEntry(fallback);
       }
       emit();
+    },
+    beneath(visits) {
+      const closes = dismissalOf(entries, visits);
+      for (let next = index - 1; next >= 0; next--) {
+        const entry = entries[next] as NavigationEntry;
+        if (!dismissed.has(entry.id) && !closes(entry)) return entry;
+      }
+      return undefined;
     },
     back() {
       const next = adjacent(-1);

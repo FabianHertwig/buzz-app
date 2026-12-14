@@ -231,6 +231,12 @@ it.each(["closed", "minimize"] as const)(
         id: "00000000-0000-4000-8000-000000000002",
       });
       await vi.waitFor(() => expect(h.bridge.open).toHaveBeenCalledTimes(3));
+      // Only the person's own Open Huddle asks the window to take focus.
+      expect(vi.mocked(h.bridge.open).mock.calls.map((c) => c[2])).toEqual([
+        false,
+        true,
+        false,
+      ]);
       h.action(id, "closed");
       expect(h.companion.snapshot().visible).toBe(true);
     } finally {
@@ -308,11 +314,42 @@ it("sends speaking levels with the matching participant", async () => {
         ],
       }),
       expect.any(Function),
+      expect.any(Boolean),
     );
   } finally {
     await h.dispose();
   }
 });
+
+it.each([
+  ["before the native open starts", [true]],
+  ["while the native open is in flight", [false, true]],
+] as const)(
+  "keeps Open Huddle's focus when it lands %s",
+  async (when, calls) => {
+    const h = harness();
+    const initial = h.call.snapshot();
+    try {
+      h.set({
+        ...initial,
+        phase: "incoming",
+        room: initial.id ?? "",
+        requester: "alex",
+        participants: ["alex"],
+      });
+      if (when === "while the native open is in flight")
+        await vi.waitFor(() => expect(h.bridge.open).toHaveBeenCalledOnce());
+      const clicked = h.companion.open();
+      h.release();
+      await clicked;
+      expect(vi.mocked(h.bridge.open).mock.calls.map((c) => c[2])).toEqual(
+        calls,
+      );
+    } finally {
+      await h.dispose();
+    }
+  },
+);
 
 it("keeps the request window through acceptance and reuses it for the connected call", async () => {
   const h = harness();

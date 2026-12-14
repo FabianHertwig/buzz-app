@@ -1,5 +1,6 @@
 import type { ComponentProps, ReactElement } from "react";
 import { Button, type ButtonProps } from "./Button";
+import { bool, element, fn, oneOf, pluginProps, str } from "../plugin-props";
 
 type IconButtonVariant =
   | NonNullable<ButtonProps["variant"]>
@@ -10,7 +11,8 @@ type IconButtonVariant =
   | "chrome"
   | "avatar"
   | "media"
-  | "bare";
+  | "bare"
+  | "glyph";
 type IconButtonSize =
   | NonNullable<ButtonProps["size"]>
   | "xs"
@@ -23,14 +25,18 @@ export type IconButtonProps = Omit<
   "children" | "size" | "variant" | "shape"
 > & {
   "aria-label": string;
-  icon: ReactElement;
   variant?: IconButtonVariant;
   size?: IconButtonSize;
   shape?: IconButtonShape;
-};
+} & (
+    | { icon: ReactElement; emoji?: never }
+    /** A glyph in place of an icon, such as a hand in the chosen skin tone. */
+    | { emoji: string; icon?: never }
+  );
 
 export function IconButton({
   icon,
+  emoji,
   variant = "ghost",
   size = "sm",
   shape = variant === "avatar" ? "round" : "control",
@@ -50,7 +56,8 @@ export function IconButton({
                   variant === "chrome" ||
                   variant === "avatar" ||
                   variant === "media" ||
-                  variant === "bare"
+                  variant === "bare" ||
+                  variant === "glyph"
                 ? "ghost"
                 : variant
       }
@@ -65,7 +72,27 @@ export function IconButton({
       data-icon-size={size}
       data-icon-shape={shape}
     >
-      {icon}
+      {emoji === undefined ? (
+        icon
+      ) : (
+        <span className="buzz-icon-button-emoji" aria-hidden="true">
+          {emoji}
+        </span>
+      )}
     </Button>
   );
 }
+
+/** Without an icon, the adapter shows the name on a plain button. */
+export const plugin = pluginProps<IconButtonProps>()({
+  icon: element,
+  "aria-label": str.or(""),
+  title: str,
+  onClick: fn,
+  variant: oneOf("ghost", "subtle", "prominent", "destructive").or("ghost"),
+  size: oneOf("xs", "sm", "md").or("sm"),
+  loading: bool.or(false),
+  disabled: bool.or(false),
+  "aria-pressed": bool,
+  "aria-expanded": bool,
+});

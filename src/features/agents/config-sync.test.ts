@@ -57,13 +57,13 @@ async function revision(
 }
 
 /** Relay-signed channel state the confirm read returns. */
-const metadata = (tags: string[][] = []) =>
-  signed(relay, { kind: 39000, content: "", tags: [["d", channel], ...tags] });
-const members = (pubkeys = [owner.pubkey]) =>
+const metadata = (tags: string[][] = [], d = channel) =>
+  signed(relay, { kind: 39000, content: "", tags: [["d", d], ...tags] });
+const members = (pubkeys = [owner.pubkey], d = channel) =>
   signed(relay, {
     kind: 39002,
     content: "",
-    tags: [["d", channel], ...pubkeys.map((p) => ["p", p])],
+    tags: [["d", d], ...pubkeys.map((p) => ["p", p])],
   });
 
 /** A session whose syncs, reads and connections the test drives. */
@@ -89,6 +89,13 @@ function controlled(
       members(),
     ],
     discovery: (_filter: ReadFilter): RelayEvent[] => [],
+    /** Channels the reader lost: the relay leaves them out of its answer. */
+    omitted: new Set<string>(),
+    /** How many confirms naming several channels fail, with `batchError`. */
+    batchFailures: 0,
+    batchError: new Error("Relay read failed (503)"),
+    /** The signal each confirm naming several channels was read under. */
+    batchSignals: [] as (AbortSignal | undefined)[],
     /** False: the session has no sync capacity left. */
     capacity: true,
   };
@@ -98,11 +105,28 @@ function controlled(
       connections.add(listener);
       return () => connections.delete(listener);
     },
-    read: async ([filter]) => {
+    read: async ([filter], options) => {
       if (!filter) return [];
       reads.push(filter);
       if (filter["#P"]) return state.discovery(filter);
-      if (filter["#d"] && filter.kinds?.includes(39000)) return state.channel();
+      if (filter["#d"] && filter.kinds?.includes(39000)) {
+        // A batched confirm names several channels: `channel` answers from
+        // `state`, any other is an active channel the owner is in.
+        if (filter["#d"].length > 1) {
+          state.batchSignals.push(options?.signal);
+          if (state.batchFailures > 0) {
+            state.batchFailures--;
+            throw state.batchError;
+          }
+        }
+        const named = filter["#d"].filter((d) => !state.omitted.has(d));
+        const others = named.filter((d) => d !== channel);
+        const main = named.includes(channel) ? await state.channel() : [];
+        return [
+          ...main,
+          ...others.flatMap((d) => [metadata([], d), members(undefined, d)]),
+        ];
+      }
       return answer(filter);
     },
     sync(filter) {
@@ -255,7 +279,7 @@ describe("config sync over one NIP-AR sync", () => {
     const other = "5f0c3a5e-1a1b-4c2d-9e8f-001122334455";
     const confirms = (id: string) =>
       relayFeed.reads.filter(
-        (f) => f.kinds?.includes(39000) && f["#d"]?.[0] === id,
+        (f) => f.kinds?.includes(39000) && f["#d"]?.includes(id),
       ).length;
     const discoveries = () => relayFeed.reads.filter((f) => f["#P"]).length;
     expect(confirms(channel)).toBe(1);
@@ -282,12 +306,143 @@ describe("config sync over one NIP-AR sync", () => {
       expect(relayFeed.view()?.filter["#h"]).toContain(third),
     );
     // The connection dropped while that set loaded.
+    const before = relayFeed.reads.length;
     relayFeed.reconnect();
     relayFeed.set("live", [a]);
     await rebound;
     expect(confirms(channel)).toBe(2);
     expect(confirms(other)).toBe(2);
     expect(confirms(third)).toBe(1);
+    // Every client reconnects at once after a relay restart: the connection
+    // confirms all its channels in one strong read, not one each.
+    expect(
+      relayFeed.reads
+        .slice(before)
+        .filter((f) => f.kinds?.includes(39000) && f["#d"]),
+    ).toEqual([
+      expect.objectContaining({
+        kinds: [39000, 39002],
+        "#d": expect.arrayContaining([channel, other, third]),
+        limit: 6,
+        consistency: "strong",
+      }),
+    ]);
+  });
+
+  /** Two bound channels, then a reconnect that confirms both in one read.
+   * Returns the confirm reads it sent, as `#d` lists. */
+  async function twoChannels() {
+    const f = await synced();
+    const other = "5f0c3a5e-1a1b-4c2d-9e8f-001122334455";
+    const bound = f.sync.bind([
+      { ...binding, subject: keypair().pubkey, channel: other },
+    ]);
+    await vi.waitFor(() =>
+      expect(f.relayFeed.view()?.filter["#h"]).toContain(other),
+    );
+    f.relayFeed.set("live", [f.a]);
+    await bound;
+    f.roster.mockClear();
+    const before = f.relayFeed.reads.length;
+    const reconnect = () => {
+      f.relayFeed.reconnect();
+      f.relayFeed.set("loading");
+      f.relayFeed.set("live", [f.a]);
+    };
+    const confirms = () =>
+      f.relayFeed.reads
+        .slice(before)
+        .filter((r) => r.kinds?.includes(39000) && r["#d"])
+        .map((r) => r["#d"]);
+    return { ...f, other, reconnect, confirms };
+  }
+
+  it("a failed batched confirm is tried once more, then asks each channel alone", async () => {
+    const f = await twoChannels();
+    f.relayFeed.state.batchFailures = Number.POSITIVE_INFINITY;
+    f.reconnect();
+    await vi.waitFor(() => expect(f.roster).toHaveBeenCalledWith(channel));
+    await vi.waitFor(() => expect(f.roster).toHaveBeenCalledWith(f.other));
+    const [first, second, ...rest] = f.confirms();
+    expect(first).toEqual(expect.arrayContaining([channel, f.other]));
+    expect(second).toEqual(expect.arrayContaining([channel, f.other]));
+    expect(rest).toHaveLength(2);
+    expect(rest).toContainEqual([channel]);
+    expect(rest).toContainEqual([f.other]);
+    expect(f.problem).not.toHaveBeenCalled();
+    expect(f.store.instructions(instructions)).toEqual({ ok: true, text: "A" });
+  });
+
+  it("a batched confirm that fails once reads no channel alone", async () => {
+    const f = await twoChannels();
+    f.relayFeed.state.batchFailures = 1;
+    f.reconnect();
+    await vi.waitFor(() => expect(f.roster).toHaveBeenCalledWith(channel));
+    await vi.waitFor(() => expect(f.roster).toHaveBeenCalledWith(f.other));
+    expect(f.confirms()).toEqual([
+      expect.arrayContaining([channel, f.other]),
+      expect.arrayContaining([channel, f.other]),
+    ]);
+    expect(f.problem).not.toHaveBeenCalled();
+  });
+
+  it("a cancelled batched confirm is neither retried nor split", async () => {
+    const f = await twoChannels();
+    // The session cancels reads in flight when the connection drops.
+    f.relayFeed.state.batchFailures = Number.POSITIVE_INFINITY;
+    f.relayFeed.state.batchError = Object.assign(new Error("aborted"), {
+      name: "AbortError",
+    });
+    f.reconnect();
+    await vi.waitFor(() => expect(f.confirms()).toHaveLength(1));
+    await flush();
+    expect(f.confirms()).toHaveLength(1);
+    expect(f.roster).not.toHaveBeenCalled();
+  });
+
+  it("dispose cancels a batched confirm in flight", async () => {
+    const f = await twoChannels();
+    const confirm = held<RelayEvent[]>();
+    f.relayFeed.state.channel = () => confirm.promise;
+    f.reconnect();
+    await vi.waitFor(() => expect(f.confirms()).toHaveLength(1));
+    const signal = f.relayFeed.state.batchSignals.at(-1);
+    expect(signal?.aborted).toBe(false);
+    f.sync.dispose();
+    expect(signal?.aborted).toBe(true);
+    confirm.release([metadata(), members()]);
+    await flush();
+    expect(f.roster).not.toHaveBeenCalled();
+  });
+
+  it("a channel the relay leaves out of a batched confirm stales only its own binding", async () => {
+    const { a, sync, relayFeed, problem, roster, store } = await synced();
+    const other = "5f0c3a5e-1a1b-4c2d-9e8f-001122334455";
+    const bound = sync.bind([
+      { ...binding, subject: keypair().pubkey, channel: other },
+    ]);
+    await vi.waitFor(() =>
+      expect(relayFeed.view()?.filter["#h"]).toContain(other),
+    );
+    relayFeed.set("live", [a]);
+    await bound;
+    // The reader lost access: the relay answers 200 without the channel.
+    relayFeed.state.omitted.add(other);
+    roster.mockClear();
+    relayFeed.reconnect();
+    relayFeed.set("loading");
+    relayFeed.set("live", [a]);
+    await vi.waitFor(() =>
+      expect(problem).toHaveBeenCalledWith(
+        expect.objectContaining({ channel: other, kind: "stale" }),
+      ),
+    );
+    // The healthy channel was confirmed again, not just left as it was.
+    await vi.waitFor(() => expect(roster).toHaveBeenCalledWith(channel));
+    expect(problem).not.toHaveBeenCalledWith(
+      expect.objectContaining({ channel }),
+    );
+    expect(store.instructions(instructions)).toEqual({ ok: true, text: "A" });
   });
 
   it.each(["stale", "loading"] as const)(
@@ -325,9 +480,10 @@ describe("config sync over one NIP-AR sync", () => {
     const relayFeed = controlled((filter) =>
       filter["#h"]?.includes(other) ? lookup.promise : [],
     );
+    // Each set confirms both bindings in one read.
     let confirms = 0;
     relayFeed.state.channel = () =>
-      ++confirms <= 2 ? [metadata(), members()] : archived();
+      ++confirms <= 1 ? [metadata(), members()] : archived();
     const store = new AgentConfigStore(memoryStorage());
     const sync = createConfigSync(store, relayFeed.feed, owner.pubkey, "c");
     const bound = sync.bind([
@@ -342,7 +498,7 @@ describe("config sync over one NIP-AR sync", () => {
     lookup.release([]);
     relayFeed.set("live", [a]);
     await bound;
-    await vi.waitFor(() => expect(confirms).toBe(4));
+    await vi.waitFor(() => expect(confirms).toBe(2));
     expect(store.instructions(instructions).ok).toBe(false);
   });
 
@@ -361,10 +517,10 @@ describe("config sync over one NIP-AR sync", () => {
     await bound;
     expect(relayFeed.reads).toContainEqual(
       expect.objectContaining({
-        kinds: [39000],
+        kinds: [39000, 39002],
         authors: [relay.pubkey],
         "#d": [channel],
-        limit: 1,
+        limit: 2,
         consistency: "strong",
       }),
     );
@@ -779,7 +935,7 @@ describe("config sync without a sync", () => {
     const hear = (event: RelayEvent) => {
       for (const follow of relayFeed.follows) follow.listener([event]);
     };
-    return { a, relayFeed, store, spies, revoke, hear };
+    return { a, relayFeed, store, sync, spies, revoke, hear };
   }
 
   it.each([
@@ -833,6 +989,32 @@ describe("config sync without a sync", () => {
       }),
     );
     expect(f.spies.problem).not.toHaveBeenCalled();
+  });
+
+  it("a shared confirm answered after one binding recovered never undoes it", async () => {
+    const f = await following();
+    const other = "5f0c3a5e-1a1b-4c2d-9e8f-001122334455";
+    await f.sync.bind([
+      { ...binding, subject: keypair().pubkey, channel: other },
+    ]);
+    const shared = held<RelayEvent[]>();
+    let confirms = 0;
+    f.relayFeed.state.channel = () =>
+      ++confirms === 1 ? shared.promise : [metadata(), members()];
+    // The connection confirms both channels in one read, held here.
+    f.relayFeed.reconnect();
+    await vi.waitFor(() => expect(confirms).toBe(1));
+    f.revoke();
+    await vi.waitFor(() => expect(confirms).toBe(2));
+    f.spies.roster.mockClear();
+    // Read before the access change, answered after the recovery.
+    shared.release(archived());
+    await vi.waitFor(() => expect(f.spies.roster).toHaveBeenCalledWith(other));
+    await flush();
+    expect(f.store.instructions(instructions)).toEqual({ ok: true, text: "A" });
+    expect(f.spies.problem).not.toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "denied" }),
+    );
   });
 
   it("an older confirm never undoes a newer one's authority", async () => {
@@ -1210,22 +1392,38 @@ describe("config sync binding lifetime", () => {
 });
 
 describe("config sync rediscovery", () => {
-  it("strongly rediscovers config channels created while disconnected", async () => {
-    const { relayFeed, discovery } = await synced();
+  it("rediscovers config channels created while disconnected from a replica", async () => {
+    const { relayFeed, discovery, problem, store } = await synced();
     const created = signed(relay, {
       kind: 39000,
       content: "",
       tags: [["d", "5f0c3a5e-1a1b-4c2d-9e8f-001122334455"]],
     });
-    relayFeed.state.discovery = () => [created];
+    // The replica still holds an archive since undone on the writer.
+    const stale = metadata([["archived", "true"]]);
+    relayFeed.state.discovery = () => [created, stale];
     relayFeed.reconnect();
     await vi.waitFor(() => expect(discovery).toHaveBeenCalledWith(created));
+    await flush();
+    expect(discovery).not.toHaveBeenCalledWith(stale);
+    expect(problem).not.toHaveBeenCalled();
+    expect(store.instructions(instructions)).toEqual({ ok: true, text: "A" });
     // Only labeled config channels, not every channel the owner created.
     expect(relayFeed.reads).toContainEqual(
       expect.objectContaining({
         "#P": [owner.pubkey],
         "#t": ["agent-config", "team-config"],
       }),
+    );
+    // Every client reconnects at once after a relay restart: discovery must
+    // not pin the relay's writer.
+    for (const filter of relayFeed.reads.filter((f) => f["#P"]))
+      expect(filter.consistency).toBeUndefined();
+    // An archive the writer confirms retires the binding.
+    relayFeed.state.channel = archived;
+    relayFeed.reconnect();
+    await vi.waitFor(() =>
+      expect(store.instructions(instructions).ok).toBe(false),
     );
   });
 

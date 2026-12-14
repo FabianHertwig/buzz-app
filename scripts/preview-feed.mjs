@@ -8,15 +8,38 @@ import {
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-// Must match the key and endpoint embedded by the updater-enabled release build (#312).
+// Must match the key and endpoints embedded by updater-enabled release builds (#312).
 const publicKeyBase64 =
   "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJDQjQ2RDZFMUEwOERFMTEKUldRUjNnZ2FibTIwTE10QkVaMzFyYkZlY0R4ajhmbFBjdncvNVRCYnNpSm9kaFNBaHQzemZlZHkK";
-const endpoint =
-  "https://github.com/block/buzz-app/releases/download/preview-feed/latest.json";
-const [command, version, assetDir, manifestPath, binaryPath, currentPath] =
-  process.argv.slice(2);
-const versionPattern =
-  /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-preview\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
+// A version's format selects its feed, so previews and stable releases never
+// share one; betas match neither and are never served.
+const channels = {
+  preview: {
+    pattern: /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-preview\.([1-9]\d*)$/,
+    feed: "preview-feed",
+    notes: "desktop preview",
+  },
+  stable: {
+    pattern: /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/,
+    feed: "stable-feed",
+    notes: "desktop",
+  },
+};
+const [
+  command,
+  version,
+  preservesArg,
+  assetDir,
+  manifestPath,
+  binaryPath,
+  currentPath,
+] = process.argv.slice(2);
+const [channelName, channel] =
+  Object.entries(channels).find(([, { pattern }]) => pattern.test(version)) ??
+  [];
+assert.ok(channel, `Invalid feed version: ${version}`);
+const versionPattern = channel.pattern;
+const endpoint = `https://github.com/block/buzz-app/releases/download/${channel.feed}/latest.json`;
 const release = `v${version}`;
 // Linux entries are installer-specific: a deb install must never receive an AppImage.
 const assets = {
@@ -27,18 +50,31 @@ const assets = {
   "linux-x86_64-appimage": `Buzz_${version}_x86_64.AppImage`,
 };
 const usage =
-  "Usage: preview-feed.mjs generate|verify <version> <asset-dir> <manifest-file> <macos-app-binary-file> [current-manifest-file]";
+  "Usage: preview-feed.mjs generate|verify <version> <preserves-calendar-timer-history:true|false> <asset-dir> <manifest-file> <macos-app-binary-file> [current-manifest-file]";
 
-function previewNumber(value) {
-  const match = versionPattern.exec(value);
-  assert.ok(match, `Invalid preview version: ${value}`);
+// The preview feed may still serve a stable release (one installs preview users
+// were moved to), so it compares across formats by SemVer precedence: a
+// preview sorts below its own release. The stable feed accepts only stable.
+const comparable =
+  channelName === "preview"
+    ? [channels.preview.pattern, channels.stable.pattern]
+    : [versionPattern];
+
+function versionNumbers(value) {
+  const match = comparable.map((pattern) => pattern.exec(value)).find(Boolean);
+  assert.ok(match, `Invalid ${channelName} version: ${value}`);
   return match.slice(1).map(BigInt);
 }
 
 function compareVersions(left, right) {
-  const a = previewNumber(left);
-  const b = previewNumber(right);
-  for (let i = 0; i < a.length; i++) {
+  const a = versionNumbers(left);
+  const b = versionNumbers(right);
+  for (let i = 0; i < 3; i++) {
+    if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
+  }
+  // Same X.Y.Z: the release outranks its previews.
+  if (a.length !== b.length) return a.length < b.length ? 1 : -1;
+  for (let i = 3; i < a.length; i++) {
     if (a[i] !== b[i]) return a[i] > b[i] ? 1 : -1;
   }
   return 0;
@@ -126,14 +162,25 @@ function verifyMacosBinary() {
   );
 }
 
+// Only releases containing calendar timers (#4526) may be offered as a
+// rollback target (docs/releases.md), so the field is absent otherwise.
+const preserves = preservesArg === "true";
+const field = "preservesCalendarTimerHistory";
+
 function validate(manifest, platforms) {
   assert.equal(manifest.version, version);
   assert.deepEqual(manifest.platforms, platforms);
+  assert.equal(manifest[field], preserves || undefined, `Wrong ${field}`);
 }
 
-previewNumber(version);
 if (command !== "generate" && command !== "verify") throw new Error(usage);
-assert.ok(assetDir && manifestPath && binaryPath, usage);
+assert.ok(
+  ["true", "false"].includes(preservesArg) &&
+    assetDir &&
+    manifestPath &&
+    binaryPath,
+  usage,
+);
 const key = publicKey();
 const platforms = Object.fromEntries(
   Object.entries(assets).map(([target, asset]) => {
@@ -163,9 +210,10 @@ if (command === "generate") {
     `${JSON.stringify(
       {
         version,
-        notes: `Buzz ${version} desktop preview`,
+        notes: `Buzz ${version} ${channel.notes}`,
         pub_date: new Date().toISOString(),
         platforms,
+        ...(preserves && { [field]: true }),
       },
       null,
       2,
@@ -176,7 +224,7 @@ if (command === "generate") {
   if (currentPath) {
     const current = JSON.parse(readFileSync(currentPath, "utf8"));
     const order = compareVersions(version, current.version);
-    assert.ok(order >= 0, "Refusing preview feed rollback");
+    assert.ok(order >= 0, `Refusing ${channelName} feed rollback`);
     if (order === 0) {
       assert.equal(
         readFileSync(manifestPath, "utf8"),

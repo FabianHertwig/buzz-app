@@ -22,6 +22,7 @@ const credential = (revision: string): Credential =>
       email: "a@example.com",
       canUseRemoteAgents: false,
       canUseBuilderlabDecisions: false,
+      canUseHostedTranscription: false,
     }),
   });
 
@@ -81,7 +82,6 @@ const signedIn = {
     body: {
       email: "a@example.com",
       expires_at: "2030",
-      capabilities: { can_delete_buzz_communities: true },
     },
   },
 };
@@ -107,7 +107,6 @@ it("signs in through the shared session and keeps its credential out of results"
     auth: {
       email: "a@example.com",
       expiresAt: "2030",
-      capabilities: { can_delete_buzz_communities: true },
     },
   });
   expect(JSON.stringify(value)).not.toContain("token");
@@ -117,6 +116,23 @@ it("signs in through the shared session and keeps its credential out of results"
   });
   expect(session.snapshot().status).toBe("signed-out");
   await expect(backend.auth()).resolves.toBeNull();
+});
+
+it("follows the session's sign-in server for its origin", () => {
+  const { session } = setup({});
+  let target: string | undefined;
+  const backend = createNativeBackend(
+    {
+      ...session,
+      get target() {
+        return target;
+      },
+    },
+    async () => {},
+  );
+  expect(backend.origin).toBe("https://app.builderlab.xyz");
+  target = "https://app.builderlabstaging.xyz/api/goose";
+  expect(backend.origin).toBe("https://app.builderlabstaging.xyz");
 });
 
 it("forwards only allowlisted fields to the configured Builderlab", async () => {
@@ -139,9 +155,15 @@ it("forwards only allowlisted fields to the configured Builderlab", async () => 
   await expect(backend.send("archive", {})).rejects.toThrow(
     "Missing community_id",
   );
-  await expect(backend.send("unknown")).rejects.toThrow(
-    "Unknown Builderlab route",
-  );
+  for (const action of ["unknown", "delete"])
+    await expect(backend.send(action)).rejects.toThrow(
+      "Unknown Builderlab route",
+    );
+});
+
+it("names the configured web console as its origin", () => {
+  vi.stubEnv("VITE_BUZZ_BUILDERLAB_URL", "https://app.builderlabstaging.xyz");
+  expect(setup({}).backend.origin).toBe("https://app.builderlabstaging.xyz");
 });
 
 it("passes structured errors through with their status and rejects others", async () => {
@@ -219,7 +241,7 @@ it("refuses only the call when a community route returns 401", async () => {
   await vi.waitFor(() => expect(requests).toHaveLength(2));
   answer({ status: 401, body: { error: { code: "unauthorized" } } });
   await expect(current).rejects.toThrow(
-    "Your Builderlab session expired. Sign in again.",
+    "Builderlab didn’t accept this request. Try again.",
   );
   expect(session.snapshot().status).toBe("signed-in");
 });
@@ -301,12 +323,31 @@ it("does not sign a challenge issued to a session that has since ended", async (
   expect(sign).not.toHaveBeenCalled();
 });
 
-it("forwards a native signing refusal as an error", async () => {
+it("never signs a challenge for another site", async () => {
+  const sign = vi.fn();
   const { backend, signIn, requests } = setup(
     {
       ...signedIn,
       "/v1/buzz/nostr-identities/challenge": {
         body: { challenge_id: "x", origin: "https://example.com" },
+      },
+    },
+    { identity_sign_builderlab_binding: sign },
+  );
+  await signIn();
+  await expect(backend.send("bind")).rejects.toThrow(
+    "Builderlab returned a challenge for another site.",
+  );
+  expect(sign).not.toHaveBeenCalled();
+  expect(requests.some(({ url }) => url.endsWith("/verify"))).toBe(false);
+});
+
+it("forwards a native signing refusal as an error", async () => {
+  const { backend, signIn, requests } = setup(
+    {
+      ...signedIn,
+      "/v1/buzz/nostr-identities/challenge": {
+        body: { challenge_id: "x", origin: "https://app.builderlab.xyz" },
       },
     },
     {

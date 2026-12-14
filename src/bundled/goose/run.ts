@@ -12,13 +12,16 @@ export const gooseRun = (
 ): Pick<
   AgentType<Config>,
   | "sessionControls"
+  | "supportsGuardedWake"
   | "run"
   | "runOnce"
   | "timeoutMs"
   | "syncedSettings"
+  | "mcpServers"
   | "resumes"
   | "readFile"
 > => ({
+  supportsGuardedWake: true,
   sessionControls: {
     scope: (agent) => config(agent.config).scope,
     state: (agent, place) => runtime.sessionState(agent, place),
@@ -33,6 +36,7 @@ export const gooseRun = (
     return runtime.workspaceFile(agent, path);
   },
   timeoutMs: HANDOVER_MS,
+  mcpServers: { transports: ["stdio", "http"], label: "goose" },
   syncedSettings: {
     schema: syncedSettingsSchema,
     withSynced: withSyncedSettings,

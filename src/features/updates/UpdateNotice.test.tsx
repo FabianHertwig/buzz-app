@@ -10,6 +10,7 @@ import {
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
+import { UpdateAction } from "./UpdateAction";
 import { UpdateNotice } from "./UpdateNotice";
 import { createUpdates, type Updates } from "./updates";
 
@@ -29,6 +30,17 @@ function deferred() {
   return { promise, resolve, reject };
 }
 
+const READY = "Update to 1.2.3. Buzz will restart.";
+
+function UpdateSurfaces({ updates }: { updates: Updates }) {
+  return (
+    <ToastProvider>
+      <UpdateAction updates={updates} />
+      <UpdateNotice updates={updates} />
+    </ToastProvider>
+  );
+}
+
 async function readyUpdate() {
   const download = deferred();
   const install = deferred();
@@ -38,35 +50,33 @@ async function readyUpdate() {
     install: vi.fn(() => install.promise),
     close: vi.fn(async () => {}),
   };
-  const checks = [update, null, update];
+  const checks = [update, null, null, update];
   const relaunch = vi.fn(async () => {});
   updates = createUpdates({
     desktop: true,
     check: async () => checks.shift() ?? null,
     relaunch,
   });
-  const view = render(
-    <ToastProvider>
-      <UpdateNotice updates={updates} />
-    </ToastProvider>,
-  );
+  const view = render(<UpdateSurfaces updates={updates} />);
   await waitFor(() => expect(updates?.snapshot().state).toBe("downloading"));
-  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.queryByRole("button")).not.toBeInTheDocument();
   download.resolve();
-  await screen.findByRole("dialog", { name: "Ready to update!" });
+  await screen.findByRole("button", { name: READY });
   return { updates, update, install, relaunch, view };
 }
 
-it("offers update and restart once the download is ready", async () => {
+it("offers restart from the top bar without a toast once the download is ready", async () => {
   const { update, install, relaunch } = await readyUpdate();
-  expect(screen.getByText("Click to update")).toBeVisible();
-
-  fireEvent.click(screen.getByRole("button", { name: "Update now" }));
-  expect(await screen.findByText("Updating")).toBeVisible();
-  expect(screen.getByRole("button", { name: "Update now" })).toHaveAttribute(
-    "aria-disabled",
-    "true",
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: READY })).toHaveTextContent(
+    "Update to 1.2.3",
   );
+
+  fireEvent.click(screen.getByRole("button", { name: READY }));
+  expect(
+    await screen.findByRole("button", { name: "Updating Buzz" }),
+  ).toHaveAttribute("aria-disabled", "true");
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   expect(update.install).toHaveBeenCalledOnce();
   install.resolve();
   await waitFor(() => expect(relaunch).toHaveBeenCalledOnce());
@@ -78,7 +88,7 @@ it.each(["install", "restart"])(
     const { install, relaunch, view, updates } = await readyUpdate();
     if (failure === "restart")
       relaunch.mockRejectedValueOnce(new Error("shutdown refused"));
-    fireEvent.click(screen.getByRole("button", { name: "Update now" }));
+    fireEvent.click(screen.getByRole("button", { name: READY }));
     if (failure === "install") install.reject(new Error("read-only location"));
     else install.resolve();
     expect(
@@ -89,13 +99,12 @@ it.each(["install", "restart"])(
         failure === "install" ? "read-only location" : "shutdown refused",
       ),
     ).toBeVisible();
+    expect(
+      screen.queryByRole("button", { name: READY }),
+    ).not.toBeInTheDocument();
     // App restoration may remount the notice; recovery belongs to the update owner.
     view.unmount();
-    render(
-      <ToastProvider>
-        <UpdateNotice updates={updates} />
-      </ToastProvider>,
-    );
+    render(<UpdateSurfaces updates={updates} />);
     fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
     expect(
       await screen.findByText("You're on the latest version."),
@@ -109,35 +118,16 @@ it("does not surface background check failures", async () => {
   });
   updates = createUpdates({ desktop: true, check, relaunch: async () => {} });
   await act(async () => {});
-  render(
-    <ToastProvider>
-      <UpdateNotice updates={updates} />
-    </ToastProvider>,
-  );
+  render(<UpdateSurfaces updates={updates} />);
   expect(check).toHaveBeenCalledOnce();
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });
 
-it("stays dismissed until the update leaves the ready state", async () => {
-  const { updates } = await readyUpdate();
-  fireEvent.click(
-    screen.getByRole("button", { name: "Dismiss update notification" }),
-  );
-  await waitFor(() =>
-    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
-  );
-  expect(updates.snapshot().state).toBe("ready");
-
-  await updates.checkForUpdate();
-  expect(updates.snapshot().state).toBe("up-to-date");
-  void updates.checkForUpdate();
-  expect(
-    await screen.findByRole("dialog", { name: "Ready to update!" }),
-  ).toBeVisible();
-});
-
-it("stays dismissed when the notice remounts, e.g. during community restoration", async () => {
-  const { updates, view } = await readyUpdate();
+it("a dismissed failure stays hidden across remounts and later checks", async () => {
+  const { install, view, updates } = await readyUpdate();
+  fireEvent.click(screen.getByRole("button", { name: READY }));
+  install.reject(new Error("read-only location"));
+  await screen.findByRole("dialog", { name: "Update failed" });
   fireEvent.click(
     screen.getByRole("button", { name: "Dismiss update notification" }),
   );
@@ -146,17 +136,13 @@ it("stays dismissed when the notice remounts, e.g. during community restoration"
   );
 
   view.unmount();
-  render(
-    <ToastProvider>
-      <UpdateNotice updates={updates} />
-    </ToastProvider>,
-  );
-  expect(updates.snapshot().state).toBe("ready");
+  render(<UpdateSurfaces updates={updates} />);
+  expect(updates.snapshot().state).toBe("error");
   expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
   await updates.checkForUpdate();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
   void updates.checkForUpdate();
-  expect(
-    await screen.findByRole("dialog", { name: "Ready to update!" }),
-  ).toBeVisible();
+  expect(await screen.findByRole("button", { name: READY })).toBeVisible();
+  expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 });

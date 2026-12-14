@@ -1,10 +1,10 @@
 //! Paired tools: `pair`, and requests made with a paired token, which act as
 //! the human under the same operation policy as an agent's.
-use super::pairing::{Approver, Human, Record};
+use super::pairing::{Approver, Human, Record, SIGN_IN_AGAIN};
 use super::{digest, on_relay, permitted, unsupported};
 use super::{full_budgets, spend, CredentialService, Failure, Unsigned};
 use crate::identity::EventTemplate;
-use buzz_agent_controller::{bounded, framed, CANVAS_MAX_EVENT_BYTES};
+use buzz_agent_controller::{bounded, framed, signing_limit};
 use serde_json::json;
 use std::net::SocketAddr;
 
@@ -28,9 +28,7 @@ impl CredentialService {
                 store_account,
                 fi_account,
             }),
-            None if self.0.session.expired() => {
-                Human::Pending("Your Builderlab sign-in expired; sign in again in Buzz")
-            }
+            None if self.0.session.expired() => Human::Pending(SIGN_IN_AGAIN),
             None => Human::Pending(STARTING),
         }
     }
@@ -42,8 +40,11 @@ impl CredentialService {
         params: &[String],
         connection: Option<(SocketAddr, SocketAddr)>,
     ) -> Result<String, Failure> {
-        let [client, relay] = params else {
-            return Err(Failure::new("invalid_request", "Wrong parameters for pair"));
+        // A tool that names no relay pairs for the community open in Buzz.
+        let (client, relay) = match params {
+            [client] => (client, self.0.pairings.active()?),
+            [client, relay] => (client, relay.clone()),
+            _ => return Err(Failure::new("invalid_request", "Wrong parameters for pair")),
         };
         let process = || async move {
             let (peer, service) = connection?;
@@ -52,7 +53,7 @@ impl CredentialService {
         let (token, approver) = self
             .0
             .pairings
-            .pair(client, relay, process, || self.human())
+            .pair(client, &relay, process, || self.human())
             .await?;
         Ok(json!({
             "token": token,
@@ -70,6 +71,9 @@ impl CredentialService {
         params: &[String],
     ) -> Result<String, Failure> {
         let (record, generation) = self.0.pairings.admit(token, self.human().await).await?;
+        // A pairing restored from an earlier build may name a relay this one blocks.
+        crate::relay_policy::allowed(&record.relay)
+            .map_err(|error| Failure::new("denied", &error))?;
         {
             let mut budgets = self
                 .0
@@ -124,13 +128,7 @@ impl CredentialService {
                 permitted(&event, &record.relay)?;
                 bounded(event.kind, &event.content, &event.tags)
                     .map_err(|error| Failure::new("invalid_request", &error))?;
-                // A Canvas is bounded by its content above and its complete
-                // event below, as an agent's is; every other kind by 64 KiB.
-                let limit = if event.kind == 40100 {
-                    CANVAS_MAX_EVENT_BYTES
-                } else {
-                    64 * 1024
-                };
+                let limit = signing_limit(event.kind);
                 let kind = event.kind;
                 identity
                     .sign_bounded(

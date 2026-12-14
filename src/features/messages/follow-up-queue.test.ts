@@ -28,8 +28,18 @@ function fixture(extra: Partial<RelaySession> = {}) {
     [];
   let typing: ActivityTyping = [];
   const deactivate = vi.fn();
+  /** Conversations the queue holds in the session's foreground lane. */
+  const held = new Map<string, number>();
   const session = {
     channels: { list: () => ({ channels: [{ id: "chat" }, { id: "other" }] }) },
+    foreground(channelId: string) {
+      held.set(channelId, (held.get(channelId) ?? 0) + 1);
+      return () => {
+        const holds = (held.get(channelId) ?? 0) - 1;
+        if (holds > 0) held.set(channelId, holds);
+        else held.delete(channelId);
+      };
+    },
     ...extra,
     agentActivity: {
       activate: () => deactivate,
@@ -45,6 +55,7 @@ function fixture(extra: Partial<RelaySession> = {}) {
     queue,
     session,
     deactivate,
+    held: () => [...held.keys()],
     work(messageId: string, state: LocalWork["state"], channelId = "chat") {
       local = [
         ...local.filter((row) => row.messageId !== messageId),
@@ -104,6 +115,8 @@ it("sends idle messages immediately and holds rapid follow-ups through the start
   h.queue.submit(second);
   h.queue.submit(third);
   expect(second.publish).not.toHaveBeenCalled();
+  // The chat hears its agent at once while sends wait on it, even offscreen.
+  expect(h.held()).toEqual(["chat"]);
   h.work("first", "working");
   h.work("first", "done");
   expect(second.publish).toHaveBeenCalledOnce();
@@ -112,6 +125,9 @@ it("sends idle messages immediately and holds rapid follow-ups through the start
   h.work("second", "done");
   expect(third.publish).toHaveBeenCalledOnce();
   expect(h.queue.snapshot()).toEqual([]);
+  h.work("third", "working");
+  h.work("third", "done");
+  expect(h.held()).toEqual([]);
 });
 
 it("waits for existing work, survives lost evidence, and permits Send now", () => {
@@ -125,6 +141,57 @@ it("waits for existing work, survives lost evidence, and permits Send now", () =
   expect(entry.publish).toHaveBeenCalledOnce();
   h.work("previous", "done");
   expect(entry.publish).toHaveBeenCalledOnce();
+});
+
+it("holds only a held chat's automatic release, until every hold ends", async () => {
+  const h = fixture(),
+    files = { ...h.entry("files"), beforeRelease: vi.fn(async () => {}) },
+    independent = h.entry("independent"),
+    entry = h.entry("next"),
+    later = h.entry("later");
+  const first = h.queue.hold("chat"),
+    second = h.queue.hold("chat");
+  // A confirmed view of the same chat still sends, also a send that
+  // revalidates its recipients first, as one with files does.
+  h.queue.submit(files);
+  await vi.waitFor(() => expect(files.publish).toHaveBeenCalledOnce());
+  h.work("files", "working");
+  h.work("files", "done");
+  expect(h.queue.submit(independent, true)).toBe("independent");
+  h.work("independent", "working");
+  h.queue.submit(entry);
+  h.queue.submit(later);
+  h.work("independent", "done");
+  first();
+  first();
+  expect(entry.publish).not.toHaveBeenCalled();
+  h.queue.sendNow(h.queue.snapshot()[0]?.id ?? "missing");
+  expect(entry.publish).toHaveBeenCalledOnce();
+  h.work("next", "working");
+  h.work("next", "done");
+  expect(later.publish).not.toHaveBeenCalled();
+  second();
+  expect(later.publish).toHaveBeenCalledOnce();
+});
+
+it("holds a revalidating send that a turn started during its check", async () => {
+  const h = fixture(),
+    entry = {
+      ...h.entry("files"),
+      beforeRelease: vi
+        .fn(async () => {})
+        .mockImplementationOnce(async () => h.work("turn", "working")),
+    };
+  const release = h.queue.hold("chat");
+  h.queue.submit(entry);
+  await vi.waitFor(() => expect(entry.beforeRelease).toHaveBeenCalledOnce());
+  await new Promise((done) => setTimeout(done));
+  expect(entry.publish).not.toHaveBeenCalled();
+  h.work("turn", "done");
+  await new Promise((done) => setTimeout(done));
+  expect(entry.publish).not.toHaveBeenCalled();
+  release();
+  await vi.waitFor(() => expect(entry.publish).toHaveBeenCalledOnce());
 });
 
 it("uses explicit remote completion, never a stale unknown state", () => {
@@ -452,7 +519,7 @@ it("observes independent owned-agent typing and releases on its updates", () => 
           unsubscribe();
         };
       },
-    } as RelaySession["typing"],
+    } as unknown as RelaySession["typing"],
     agentChoices: {
       snapshot: () => ({ identities: [{ pubkey: "agent" }] }),
       subscribe: () => () => {},

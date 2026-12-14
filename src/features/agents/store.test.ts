@@ -1,5 +1,10 @@
 import { expect, it, vi } from "vitest";
-import { sourceCompleted, sourceSignature, validateObject } from "./attention";
+import {
+  OBJECT_LIMIT,
+  sourceCompleted,
+  sourceSignature,
+  validateObject,
+} from "./attention";
 import { fileStore } from "./state";
 import {
   STORAGE_KEY,
@@ -58,6 +63,49 @@ it("round-trips records and drops attention objects a reader would ignore", asyn
   // Fixing it moves it back to the attention it applies.
   const fixed = setAttention(read[pubkey] as AgentRecord, "watch/bad", null);
   expect(fixed.skipped).toEqual({});
+});
+
+it("skips a saved watch whose Interest is skipped, and saves it back as it was", async () => {
+  const storage = memoryStorage();
+  const watch = {
+    slug: "watch/tick",
+    value: {
+      type: "timer",
+      interest_id: "x",
+      prompt: "tick",
+      enabled: true,
+      interval_secs: 60,
+      armed_at: 1,
+      max_occurrences: null,
+      expires_at: null,
+    },
+    modifiedAt: 1,
+  };
+  storage.setItem(
+    recordKey(pubkey),
+    JSON.stringify({
+      ...record,
+      attention: {
+        "interest/x": {
+          slug: "interest/x",
+          value: { type: "interest" },
+          modifiedAt: 1,
+        },
+        "watch/tick": watch,
+      },
+    }),
+  );
+  const read = readRecords(storage)[pubkey] as AgentRecord;
+  expect(read.attention).toEqual({});
+  expect(read.skipped?.["watch/tick"]?.problem).toBe(
+    "Its Interest interest/x is skipped",
+  );
+  await writeRecord(storage, read);
+  expect(
+    JSON.parse(storage.getItem(recordKey(pubkey)) as string).attention[
+      "watch/tick"
+    ],
+  ).toEqual(watch);
 });
 
 it("keeps each agent's record under its own key and moves the old shared value", async () => {
@@ -119,8 +167,8 @@ it("saves attention only as on; absent or anything else reads as off", async () 
 it("skips objects over the count limit in slug order, and refuses to add more", () => {
   const storage = memoryStorage();
   const attention = Object.fromEntries(
-    Array.from({ length: 101 }, (_, n) => {
-      const slug = `interest/i${String(n).padStart(3, "0")}`;
+    Array.from({ length: OBJECT_LIMIT + 1 }, (_, n) => {
+      const slug = `interest/i${String(n).padStart(4, "0")}`;
       return [
         slug,
         { slug, value: { type: "interest", instructions: "x" }, modifiedAt: 1 },
@@ -135,9 +183,12 @@ it("skips objects over the count limit in slug order, and refuses to add more", 
     }),
   );
   const read = readRecords(storage)[pubkey] as AgentRecord;
-  expect(Object.keys(read.attention)).toHaveLength(100);
-  expect(Object.keys(read.skipped ?? {})).toEqual(["interest/i100"]);
-  const { "interest/i099": _, ...full } = read.attention;
+  const pad = (n: number) => String(n).padStart(4, "0");
+  expect(Object.keys(read.attention)).toHaveLength(OBJECT_LIMIT);
+  expect(Object.keys(read.skipped ?? {})).toEqual([
+    `interest/i${pad(OBJECT_LIMIT)}`,
+  ]);
+  const { [`interest/i${pad(OBJECT_LIMIT - 1)}`]: _, ...full } = read.attention;
   expect(() =>
     setAttention({ ...read, attention: full }, "interest/new", {
       type: "interest",
@@ -146,7 +197,7 @@ it("skips objects over the count limit in slug order, and refuses to add more", 
   ).not.toThrow();
   expect(() =>
     setAttention(read, "interest/new", { type: "interest", instructions: "x" }),
-  ).toThrow(/at most 100/);
+  ).toThrow(`at most ${OBJECT_LIMIT}`);
 });
 
 it("keeps a timer's budget across edits; only a rearm moves its deadline", () => {
@@ -588,6 +639,43 @@ it("stores paused-interest watches fail-closed and restores their exact settings
   );
 });
 
+it("keeps a scheduled timer's used runs when an older build rewrites the record", async () => {
+  const storage = memoryStorage();
+  const timer = {
+    type: "timer",
+    interest_id: "task",
+    prompt: "Daily recap",
+    enabled: true,
+    schedule: { time: "09:00", time_zone: "Australia/Hobart" },
+    armed_at: 1,
+    max_occurrences: 3,
+    expires_at: null,
+  } as const;
+  let saved = setAttention(
+    record,
+    "interest/task",
+    { type: "interest", instructions: "Recap the day." },
+    1,
+  );
+  saved = setAttention(saved, "watch/recap", timer, 1);
+  saved = {
+    ...saved,
+    timers: { "watch/recap": { armedAt: 1, nextDue: 90_000, used: 2 } },
+  };
+  await writeRecord(storage, saved);
+  const raw = JSON.parse(storage.getItem(recordKey(pubkey)) ?? "{}");
+  // An older build skips the timer it cannot read, keeps its value and drops
+  // the record's run state for it.
+  expect(
+    validateObject("watch/recap", raw.attention["watch/recap"].value),
+  ).toMatch(/Unknown field/);
+  delete raw.timers;
+  storage.setItem(recordKey(pubkey), JSON.stringify(raw));
+  const restored = readRecords(storage)[pubkey];
+  expect(restored?.timers).toEqual(saved.timers);
+  expect(restored?.attention["watch/recap"]?.value).toEqual(timer);
+});
+
 it("retains the original pause envelope when a child exceeds the supported object limit", async () => {
   const storage = memoryStorage();
   const value = {
@@ -614,8 +702,8 @@ it("retains the original pause envelope when a child exceeds the supported objec
           modifiedAt: 1,
         },
         ...Object.fromEntries(
-          Array.from({ length: 101 }, (_, index) => {
-            const slug = `watch/${String(index).padStart(3, "0")}`;
+          Array.from({ length: OBJECT_LIMIT + 1 }, (_, index) => {
+            const slug = `watch/${String(index).padStart(4, "0")}`;
             return [slug, { slug, value, modifiedAt: 1 }];
           }),
         ),
@@ -624,12 +712,12 @@ it("retains the original pause envelope when a child exceeds the supported objec
   );
   const read = readRecords(storage)[pubkey];
   if (!read) throw new Error("fixture");
-  expect(read.skipped?.["watch/100"]?.value).toEqual(value);
+  const over = `watch/${String(OBJECT_LIMIT).padStart(4, "0")}`;
+  expect(read.skipped?.[over]?.value).toEqual(value);
   await writeRecord(storage, read);
   expect(
-    JSON.parse(storage.getItem(recordKey(pubkey)) ?? "{}").attention[
-      "watch/100"
-    ].value,
+    JSON.parse(storage.getItem(recordKey(pubkey)) ?? "{}").attention[over]
+      .value,
   ).toEqual(value);
 });
 
@@ -790,4 +878,38 @@ it("keeps a titled active Interest's watches unreadable to older builds, which w
   const plain = JSON.parse(storage.getItem(recordKey(pubkey)) ?? "{}");
   for (const slug of Object.keys(watches))
     expect(olderApplies(slug, plain.attention[slug].value)).toBe(true);
+});
+
+it("saves a model route beside the config, so older readers run their default", async () => {
+  const storage = memoryStorage();
+  const routed = {
+    ...record,
+    config: { word: "hi", model: "route:auto-fast" },
+  };
+  await writeRecord(storage, routed);
+  const stored = JSON.parse(storage.getItem(recordKey(pubkey)) as string);
+  expect(stored.config).toEqual({ word: "hi", model: "" });
+  expect(stored.modelRoute).toBe("auto-fast");
+  expect(readRecords(storage)[pubkey]?.config).toEqual(routed.config);
+  // A model an older version saved takes the agent off its route, and a
+  // version that dropped `modelRoute` leaves it on its default.
+  storage.setItem(
+    recordKey(pubkey),
+    JSON.stringify({ ...stored, config: { word: "hi", model: "gpt-x" } }),
+  );
+  expect(readRecords(storage)[pubkey]?.config).toEqual({
+    word: "hi",
+    model: "gpt-x",
+  });
+  const { modelRoute: _, ...dropped } = stored;
+  storage.setItem(recordKey(pubkey), JSON.stringify(dropped));
+  expect(readRecords(storage)[pubkey]?.config).toEqual({
+    word: "hi",
+    model: "",
+  });
+  // Without a route, nothing moves.
+  await writeRecord(storage, record);
+  expect(
+    JSON.parse(storage.getItem(recordKey(pubkey)) as string),
+  ).not.toHaveProperty("modelRoute");
 });

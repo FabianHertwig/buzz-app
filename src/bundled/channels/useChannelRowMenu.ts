@@ -6,6 +6,7 @@ type RowMenu = {
   channelId: string;
   sectionKey: string;
   anchor?: HTMLElement;
+  triggerId?: string;
 };
 
 /** Sidebar-owned menu identity follows rendered placement, not a saved group id. */
@@ -27,11 +28,17 @@ export function useChannelRowMenu(
       setRowMenu(undefined);
   }
   const open = useCallback(
-    (channel: ChannelSummary, sectionKey: string, anchor?: HTMLElement) => {
+    (
+      channel: ChannelSummary,
+      sectionKey: string,
+      anchor?: HTMLElement,
+      triggerId?: string,
+    ) => {
       setRowMenu({
         channelId: channel.id,
         sectionKey,
         ...(anchor ? { anchor } : {}),
+        ...(triggerId ? { triggerId } : {}),
       });
     },
     [],

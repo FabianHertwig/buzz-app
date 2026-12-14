@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import type { DeviceSetting } from "../../shared/device-settings";
 import type { VerifiedProfile } from "../relay/verified-profile";
 
 /** How this device shows people a community has verified. */
@@ -50,6 +51,24 @@ export function setNamePreference(value: NamePreference): void {
   if (typeof window !== "undefined")
     window.dispatchEvent(new Event(changedEvent));
 }
+
+/** How verified people appear, as a device setting. */
+export const namePreferenceSetting = {
+  key: "people.show_by",
+  description:
+    "How people with verified names appear: their username or their full name.",
+  schema: { type: "string", enum: ["username", "full-name"] },
+  applies: "In communities that verify names.",
+  read: () => ({
+    value: namePreference(),
+    unsaved:
+      unsavedPreference === undefined
+        ? null
+        : "This choice is active, but could not be saved on this device.",
+  }),
+  write: (value) => setNamePreference(value as NamePreference),
+  subscribe: subscribeNamePreference,
+} as const satisfies DeviceSetting;
 
 /** The name a verified person goes by on this device. */
 export function verifiedLabel(

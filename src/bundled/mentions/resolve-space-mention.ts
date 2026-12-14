@@ -2,7 +2,12 @@ import {
   fullSession,
   type ComposerSession,
 } from "../../features/messages/composer-session";
-import { allowsOutsideMentions } from "../../features/messages/mention-admission";
+import {
+  allowsOutsideMentions,
+  directMessageAddsAgents,
+  mentionChannel,
+  outsideMentionReferences,
+} from "../../features/messages/mention-admission";
 import type { MentionRecipient } from "../../features/messages/mention-draft";
 import type { MentionRoster } from "../../features/messages/draft-mention-roster";
 import type { Agent } from "../../features/agents/service";
@@ -32,6 +37,8 @@ export type SpaceMentionScope = {
   teamNames?: (() => readonly string[]) | undefined;
   /** The owner's agents in their other communities, as the chooser offers them. */
   elsewhere?: readonly Pick<Agent, "pubkey" | "name" | "relay">[] | undefined;
+  /** The page's `FixedDirectMessage`, where a tag adds no one. */
+  fixed?: string | undefined;
 };
 
 /**
@@ -40,8 +47,8 @@ export type SpaceMentionScope = {
  * text to prose; or, when only longer known names continue the name over the
  * complete choice set, those names, each resolvable under the same rule
  * (`continued`). The words typed after the chip may complete one of them, and
- * the host asks that one. A truncated page, a namesake, a team block, a DM
- * outsider, any failure, the caller's abort or the timeout is null.
+ * the host asks that one. A truncated page, a namesake, a team block, a
+ * person outside a DM, any failure, the caller's abort or the timeout is null.
  */
 export type SpaceMentionResolution =
   | MentionRecipient
@@ -94,6 +101,7 @@ async function resolve(
     selected,
     elsewhere,
     teamNames,
+    fixed,
   }: SpaceMentionScope,
   name: string,
   signal: AbortSignal,
@@ -111,9 +119,7 @@ async function resolve(
       signal,
     );
   }
-  const channel = session.channels
-    .list()
-    .channels.find((c) => c.id === channelId);
+  const channel = mentionChannel(session, channelId);
   const members = roster?.map((p) => p.pubkey) ?? channel?.members ?? [];
   // A member a completed read finds no profile for is known unnamed; a failed
   // read leaves its name missing, which only keeps the local step off.
@@ -152,6 +158,7 @@ async function resolve(
       roster,
       undefined,
       elsewhere,
+      fixed,
     ).map((c) => c.recipient.pubkey),
   );
   const profiles = session.profiles.snapshot();
@@ -176,6 +183,7 @@ async function resolve(
       selected,
       people,
       elsewhere,
+      fixed,
     );
     const pubkey = spaceMention(choices, local, query, {
       pending: false,
@@ -184,14 +192,22 @@ async function resolve(
     });
     const choice = choices.find((c) => c.recipient.pubkey === pubkey);
     if (choice) {
-      // Nobody can be added to a DM, and the chooser row that says "Will not
-      // be notified" was never shown: a chip must not promise a notification.
+      // A DM adds only agents and a Solo chat only the viewer's agents, and
+      // the chooser row that says "Will not be notified" was never shown: a
+      // chip must not promise a notification.
       if (
-        channel?.channelType === "dm" &&
-        !members.includes(choice.recipient.pubkey)
+        !members.includes(choice.recipient.pubkey) &&
+        !(choice.agent && directMessageAddsAgents(session, channel, fixed)) &&
+        outsideMentionReferences(
+          channel,
+          session.agentChoices.snapshot().identities,
+          choice.recipient.pubkey,
+        )
       )
         return null;
-      return choice.recipient;
+      return choice.agent
+        ? { ...choice.recipient, agent: true }
+        : choice.recipient;
     }
     if (!complete) return null;
     // Over the complete set a longer name is the first thing the rule checks,
@@ -211,10 +227,10 @@ async function resolve(
   // directory, as it does in the chooser.
   const direct = decide([], false, name);
   if (direct) return direct;
+  // Where outside people only become references, the directory still names
+  // namesakes of members, as the chooser shows them.
   const outside =
-    !roster &&
-    !invite &&
-    allowsOutsideMentions(channel) &&
+    allowsOutsideMentions(channel, roster, inviteAgents) &&
     !channel?.archived &&
     !channel?.readOnly;
   if (!outside) return decide([], true, name);

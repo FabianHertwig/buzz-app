@@ -17,7 +17,11 @@ import { App } from "./App";
 import { createServices, type AppServices } from "./services";
 import { matchesEvent } from "../features/relay/projection";
 import type { ReadFilter, RelayEvent } from "../features/relay/events";
-import { metadata, roster } from "../features/relay/testing";
+import {
+  metadata,
+  nativeSignatureChecks,
+  roster,
+} from "../features/relay/testing";
 import type { ComposerInputElement } from "../features/messages/composer-dom";
 import { composerDOMFixture } from "../features/messages/composer-testing";
 import * as communityApi from "../features/communities/api";
@@ -174,6 +178,10 @@ async function setup(
     "fetch",
     vi.fn(async (url: string, options?: RequestInit) => {
       if (url.endsWith("/identity")) return Response.json({ viewer });
+      if (url.endsWith("/verify-signatures"))
+        return Response.json(
+          nativeSignatureChecks(JSON.parse(String(options?.body))),
+        );
       if (url.endsWith("/session")) {
         if (connectionError) return new Response(null, { status: 502 });
         return Response.json({
@@ -783,7 +791,9 @@ it("keeps the same unsent conversation and companion panel through Settings sect
     ).toBe(editor);
     expect(editor).toHaveTextContent("Keep this draft behind Settings");
   };
-  const communities = screen.getByRole("navigation", { name: "Communities" });
+  const communities = screen.getByRole("button", {
+    name: /^Community switcher: /,
+  });
   await user.click(trigger);
   await user.click(await screen.findByRole("menuitem", { name: "Settings" }));
   const modal = await screen.findByRole("dialog", { name: "Settings" });
@@ -792,8 +802,10 @@ it("keeps the same unsent conversation and companion panel through Settings sect
   const workspace = frame?.parentElement;
   expect(workspace).toContainElement(composing);
   expect(workspace).toContainElement(panel);
-  // The dock remains in the workspace alongside the Settings frame.
-  expect(workspace).toContainElement(communities);
+  // The header's community switcher stays mounted behind the modal, outside
+  // the workspace that holds the Settings frame.
+  expect(communities).toBeInTheDocument();
+  expect(workspace).not.toContainElement(communities);
   expect(modal.closest('[aria-hidden="true"], [inert]')).toBeNull();
   await waitFor(() =>
     expect(modal).toContainElement(document.activeElement as HTMLElement),
@@ -1111,3 +1123,85 @@ it.each(["Close", "Back"] as const)(
   },
   15_000,
 );
+
+// Whole-app journeys through several Settings sections run slower in CI.
+it("opens Software updates and checks from the macOS menu request, not behind a modal", async () => {
+  const user = await setup();
+  if (!services) throw new Error("Missing services");
+  const updates = services.updates;
+  const request = () =>
+    act(() => {
+      window.dispatchEvent(new Event("buzz:check-for-updates"));
+    });
+  const confirmation = document.createElement("div");
+  confirmation.setAttribute("role", "alertdialog");
+  confirmation.setAttribute("aria-modal", "true");
+  document.body.append(confirmation);
+  try {
+    request();
+    await act(async () => {});
+    expect(screen.queryByRole("dialog", { name: "Settings" })).toBeNull();
+    expect(updates.snapshot().state).toBe("idle");
+  } finally {
+    confirmation.remove();
+  }
+  // Settings is itself a modal. A section opened outside the selected
+  // community's scope, with an unsaved edit, asks before the request leaves it.
+  // Keeping the edit cancels the request, so nothing is checked.
+  const current = services;
+  await act(async () => {
+    void current.navigation.open({
+      version: 1,
+      kind: "settings",
+      section: "profile",
+    });
+  });
+  const settings = await screen.findByRole("dialog", { name: "Settings" });
+  const name = await within(settings).findByRole("textbox", {
+    name: "Display name",
+  });
+  await waitFor(() => expect(name).toHaveValue("Community name"));
+  await user.clear(name);
+  await user.type(name, "Unsaved name");
+  const discard = () =>
+    screen.findByRole("alertdialog", { name: "Discard changes?" });
+  request();
+  await user.click(
+    within(await discard()).getByRole("button", { name: "Keep editing" }),
+  );
+  await act(async () => {});
+  expect(name).toHaveValue("Unsaved name");
+  expect(updates.snapshot().state).toBe("idle");
+  request();
+  await user.click(
+    within(await discard()).getByRole("button", { name: "Discard changes" }),
+  );
+  expect(
+    await within(settings).findByRole("heading", { name: "Software updates" }),
+  ).toBeVisible();
+  await waitFor(() => expect(updates.snapshot().state).not.toBe("idle"));
+  // From a section in the selected community's scope, as its sidebar opens
+  // them, the request switches section without a discard prompt.
+  const { viewer, selected } = current.communities.snapshot();
+  if (!viewer || !selected) throw new Error("Missing selected community");
+  await act(async () => {
+    void current.navigation.open({
+      version: 1,
+      kind: "settings",
+      section: "profile",
+      scope: { viewer, communityOrigin: communityDestination(selected).url },
+    });
+  });
+  const scopedName = await within(settings).findByRole("textbox", {
+    name: "Display name",
+  });
+  await user.clear(scopedName);
+  await user.type(scopedName, "Unsaved name");
+  request();
+  expect(
+    await within(settings).findByRole("heading", { name: "Software updates" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("alertdialog", { name: "Discard changes?" }),
+  ).toBeNull();
+}, 15_000);

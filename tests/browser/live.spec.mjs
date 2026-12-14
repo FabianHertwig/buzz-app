@@ -7,7 +7,7 @@ import {
   upper,
   expectAnchor,
   end,
-  edge,
+  toOlder,
   anchor,
 } from "./timeline.mjs";
 
@@ -17,11 +17,7 @@ test.use({
 });
 const history = (page) =>
   page.getByRole("region", { name: "Channel message history" });
-const notice = (page) =>
-  page.getByRole("dialog", {
-    name: "Buzz is having trouble connecting",
-    exact: true,
-  });
+const notice = (page) => page.locator("[data-recovery-notice]");
 const heads = (app, channel) =>
   app.report.queries.filter(
     ({ filter }) =>
@@ -110,9 +106,12 @@ test("production WS → broker → mounted UI delivers messages and retries a pa
         established(20001),
     )
     .toBe(true);
-  const socketCount = app.relay.sockets.length;
-  const globalRequests = app.relay.requests.filter(({ filters }) =>
-    filters.every((filter) => !filter["#h"]),
+  const socketCount = app.relay.sockets.filter(
+    (s) => s.community === "primary",
+  ).length;
+  const globalRequests = app.relay.requests.filter(
+    ({ community, filters }) =>
+      community === "primary" && filters.every((filter) => !filter["#h"]),
   ).length;
   // Pause the page clock before the failure and step it in 250 ms slices, so
   // the checks below land inside the 6 s cooldown.
@@ -160,10 +159,13 @@ test("production WS → broker → mounted UI delivers messages and retries a pa
   await page.clock.runFor(3_000);
   await expect(notice(page)).toHaveCount(0);
   expect(heads(app, "alpha")).toHaveLength(calls);
-  expect(app.relay.sockets).toHaveLength(socketCount);
   expect(
-    app.relay.requests.filter(({ filters }) =>
-      filters.every((filter) => !filter["#h"]),
+    app.relay.sockets.filter((s) => s.community === "primary"),
+  ).toHaveLength(socketCount);
+  expect(
+    app.relay.requests.filter(
+      ({ community, filters }) =>
+        community === "primary" && filters.every((filter) => !filter["#h"]),
     ),
   ).toHaveLength(globalRequests);
   // The timeline keeps the browser's own clock from here.
@@ -196,15 +198,24 @@ test("production WS → broker → mounted UI delivers messages and retries a pa
  * reconnect must keep both the paged range and the reading position. */
 async function pagedReader(page, app) {
   await ready(page, app);
-  await edge(page, -1);
-  await expect.poll(() => app.pending.length).toBe(1);
+  // Read ahead fills screens above the reader: take its read where it starts,
+  // so the held read does not wait out a Linux scroll to the top.
+  await toOlder(page, app, { top: false });
   await settle(page);
   const before = await anchor(page);
   const pageOne = app.pending.shift();
   pageOne.release();
-  await expect(
-    history(page).locator(`[data-message-id="${pageOne.events[0].id}"]`),
-  ).toBeAttached();
+  // The page landed: its aux closure is read next.
+  await expect
+    .poll(() =>
+      app.report.queries.some(
+        ({ filter }) =>
+          filter.include_aux &&
+          !filter.include_summaries &&
+          filter.until === pageOne.filter.until,
+      ),
+    )
+    .toBe(true);
   await settle(page);
   await expectAnchor(page, before);
   return { pageOne, reading: await upper(page) };
@@ -212,8 +223,7 @@ async function pagedReader(page, app) {
 
 /** The paged cursor survived: the next older page continues below page one. */
 async function pageOnward(page, app, pageOne) {
-  await edge(page, -1);
-  await expect.poll(() => app.pending.length).toBe(1);
+  await toOlder(page, app, { top: false });
   const pageTwo = app.pending.shift();
   expect(pageTwo.filter.until).toBeLessThan(pageOne.filter.until);
   pageTwo.release();
@@ -325,20 +335,19 @@ test("automatic recovery restores an empty paused roster without restarting heal
   await expect(
     page.getByRole("button", { name: "Alpha", exact: true }),
   ).toHaveCount(0);
+  // Every joined community holds its own stream; only the recovering one
+  // (primary) is under test.
+  const primary = (predicate) =>
+    app.relay.requests.filter(
+      ({ community, filters }) =>
+        community === "primary" && filters.some(predicate),
+    );
   const globals = () =>
-    app.relay.requests.filter(({ filters }) =>
-      filters.some(
-        (filter) => filter.kinds.includes(0) || filter.kinds.includes(44100),
-      ),
+    primary(
+      (filter) => filter.kinds.includes(0) || filter.kinds.includes(44100),
     );
-  const observer = () =>
-    app.relay.requests.filter(({ filters }) =>
-      filters.some((filter) => filter.kinds.includes(24200)),
-    );
-  const presence = () =>
-    app.relay.requests.filter(({ filters }) =>
-      filters.some((filter) => filter.kinds.includes(20001)),
-    );
+  const observer = () => primary((filter) => filter.kinds.includes(24200));
+  const presence = () => primary((filter) => filter.kinds.includes(20001));
   await expect.poll(() => globals().length).toBe(2);
   await expect.poll(() => observer().length).toBe(1);
   await expect.poll(() => presence().length).toBe(1);
@@ -354,9 +363,16 @@ test("automatic recovery restores an empty paused roster without restarting heal
       ),
     )
     .toBe(true);
-  const sockets = app.relay.sockets.length;
+  const sockets = app.relay.sockets.filter(
+    (s) => s.community === "primary",
+  ).length;
+  // A badge session opens after primary's first repair, here during its
+  // recovery, and reads its own roster.
   const rosters = () =>
-    app.report.queries.filter(({ filter }) => filter.kinds?.includes(39002));
+    app.report.queries.filter(
+      ({ community, filter }) =>
+        community === "primary" && filter.kinds?.includes(39002),
+    );
   const calls = rosters().length;
   await crossCooldown(page, app);
   // No click: the next scheduled retry after the cooldown reads the roster.
@@ -371,7 +387,9 @@ test("automatic recovery restores an empty paused roster without restarting heal
   ).toBeVisible();
   await expect(notice(page)).toHaveCount(0);
   expect(rosters()).toHaveLength(calls + 1);
-  expect(app.relay.sockets).toHaveLength(sockets);
+  expect(
+    app.relay.sockets.filter((s) => s.community === "primary"),
+  ).toHaveLength(sockets);
   // The first authoritative (empty) roster resets the access generation:
   // activity renews its live-only route. That lifecycle may not restart the
   // healthy profile/membership chat globals.

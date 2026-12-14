@@ -1,27 +1,49 @@
-import { interestPaused } from "./attention";
 // The agent runner: one queue per agent, its rate limit, mention and watch
 // matching, due timers, the run deadline and the claim that lets exactly one
 // host run each agent. It knows nothing of where it runs: everything it needs
 // of the device, community and storage comes through its RunnerHost, so the
 // desktop app and a standalone host run agents with the same code.
+
+import { interestPaused } from "./attention";
+import {
+  hasInvocationIntent,
+  type AgentSessionAssociation,
+  type AgentSessionSource,
+} from "./session-admission";
+import { onAutomatic } from "./recommended";
 import { bytesToHex } from "nostr-tools/utils";
-import type { ProtectionAction } from "../agent-protection/service";
 import type {
   Agent,
-  AgentAttention,
+  WatchReadFailure,
   AgentVoicePipe,
   AgentType,
   AgentHandle,
-  AgentCreationInput,
-  AgentReadout,
-  AgentUpdateInput,
-  TeamReadout,
-  TeamUpdateInput,
-  AgentHandoff,
   RegisteredAgentType,
+  SessionPlace,
   Trigger,
-} from "./service";
-import type { LocalAgentActivity, WorkOutcome } from "./local-activity";
+  TurnPlace,
+  Agents,
+} from "./types";
+import {
+  channelOf,
+  createRunnerHandle,
+  guarded,
+  requireCustody,
+  rootInChannel,
+  seconds,
+  type Revision,
+  type RunnerHandleHost,
+} from "./runner-handle";
+export type { Revision };
+import type { RoutedPick, TurnPick } from "./model-routes";
+import type {
+  LocalAgentActivity,
+  StepOrigin,
+  WorkOutcome,
+} from "./local-activity";
+import { mayDirect, type MentionRefusal } from "./owner-attestation";
+import type { MentionPlacement } from "./mention-placement";
+import { actualTurnNotes } from "./mention-context";
 import { threadReference } from "../relay/thread-reference";
 import {
   hasEventProof,
@@ -32,6 +54,8 @@ import { wake, wakePrompt } from "../agent-harness/wakes";
 import {
   type PluginTrigger,
   type ConversationWake,
+  placeOf,
+  turnChannel,
   unframed,
   wakeAnchor,
   wakeLands,
@@ -41,28 +65,25 @@ import { EFFORT_TAG, MODEL_TAG } from "../relay/messages";
 import type { LiveBatch } from "../relay/incoming";
 import { CHANNEL_KINDS, LIVE_REPLAY_LIMIT } from "../relay/live";
 import type { RelaySession } from "../relay/session";
-import type { ChannelSummary } from "../relay/contracts";
 import {
   addressedTo,
   CHAT_KINDS,
+  watchable,
   watchMatches,
   type AttentionObject,
-  type AttentionValue,
   sourceCompleted,
   sourceSignature,
+  nextOccurrence,
   timerSpent,
   timerState,
   type TimerState,
   type TimerWatch,
 } from "./attention";
 import {
-  checkedWrite,
-  interestIds,
-  show,
-  watchSummaries,
-  type ClassifierAvailability,
-  type WatchFilter,
-  type WriteOptions,
+  AttentionError,
+  type WakeFilter,
+  type WakeList,
+  type WakeSummary,
 } from "./attention-objects";
 import {
   classify,
@@ -72,14 +93,10 @@ import {
   type ClassifierInput,
 } from "./classifier";
 import type { Decisions } from "../decisions/service";
+import { readErrorKind } from "../relay/errors";
 import type { EventWatch } from "./attention";
-import {
-  type AgentEventTemplate,
-  type AgentsNative,
-  type Membership,
-  unconfirmedAgentEvent,
-} from "./native";
-import type { AgentKey } from "./membership";
+import type { AgentsNative, Membership } from "./native";
+import { type AgentKey, pubkeyOf } from "./membership";
 import { setAttention, type AgentRecord, type TimerProgress } from "./store";
 import type { Start } from "./agent-start";
 import { type Pulses, pulseTyping } from "./typing";
@@ -87,9 +104,12 @@ import {
   admitted,
   CATCH_UP_PAGES,
   finished,
+  heardAfter,
   heardOf,
   inStream,
+  MENTIONS,
   oldestFirst,
+  PRIVATE_MENTIONS,
   POLL_OVERLAP,
   readWindow,
   streamKey,
@@ -98,8 +118,25 @@ import {
   type Checkpoint,
   type Stream,
 } from "./catch-up";
-import type { Interrupted } from "./interrupted";
-import type { DeviceSettings } from "../../shared/device-settings";
+import {
+  interruptedChannels,
+  type Interrupted,
+  type InterruptedMention,
+  type InterruptedTurns,
+  interruptedBySwitch,
+  interruptedMentionOf,
+  interruptedNative,
+  switchedEntry,
+} from "./interrupted";
+import { AUTO_RESUME_MAX_AGE_SECONDS } from "./auto-resume";
+import {
+  fallbackNotice,
+  gatewayRoutes,
+  TURN_READINESS_WAIT_MS,
+  SELECTION_PENDING_NOTICE,
+  unattributedNotice,
+} from "./gateway/route";
+import { turnContextFor } from "./gateway/turn";
 
 /** Jobs waiting in each lane: mentions, and watch work (catch-up included),
  * so watches can never fill the room mentions need, as in Janet. */
@@ -117,6 +154,89 @@ const SEEN_LIMIT = 2_048;
 /** Watched events each agent keeps while their channel's roster is only the one
  * saved on disk, until the relay confirms it. */
 const HELD_LIMIT = 256;
+/** Delivered mentions remembered per agent. */
+const DELIVERED_LIMIT = 2000;
+/** The id wake_list gives a timer occurrence, which its turn keeps. */
+const timerWakeId = (slug: string, due: number) =>
+  `${slug.replace(/^watch\//, "timer/")}@${due}`;
+const remember = (ids: Set<string>, id: string) => {
+  ids.add(id);
+  if (ids.size > DELIVERED_LIMIT)
+    ids.delete(ids.values().next().value as string);
+};
+type TurnNote = { text: string; startup?: symbol };
+type StartupContext = { taken?: symbol };
+
+/** `handle` for one turn whose own `notes` come first, whatever
+ * conversation its harness asks for, and come back to it, not to that
+ * conversation, when the harness puts them back. */
+function withNotes(
+  handle: AgentHandle,
+  notes: readonly string[],
+  startup?: {
+    state: StartupContext;
+    read(
+      channel: string,
+      replyRoot?: string,
+      restored?: string,
+    ): string | undefined;
+  },
+) {
+  // A plugin's note cannot pose as the turn's event or steer section.
+  let pending: TurnNote[] = notes.map((text) => ({ text: unframed(text) }));
+  const taken: TurnNote[] = [];
+  let restoredContext: string | undefined;
+  const take = (channelId: string, root?: string, replyRoot?: string) => {
+    const own = pending;
+    pending = [];
+    if (startup && !startup.state.taken) {
+      const context = startup.read(channelId, replyRoot, restoredContext);
+      if (context) {
+        const token = Symbol();
+        startup.state.taken = token;
+        own.push({
+          text: restoredContext ?? unframed(context),
+          startup: token,
+        });
+        restoredContext = undefined;
+      }
+    }
+    taken.push(...own);
+    return [
+      ...own.map(({ text }) => text),
+      ...(handle.notes?.(channelId, root) ?? []),
+    ];
+  };
+  return Object.freeze({
+    ...handle,
+    notes: (channelId: string, root?: string) => take(channelId, root),
+    [actualTurnNotes]: take,
+    restoreNotes: (
+      channelId: string,
+      back: readonly string[],
+      root?: string,
+    ) => {
+      const others: string[] = [];
+      const own: TurnNote[] = [];
+      for (const text of back) {
+        const at = taken.findIndex((note) => note.text === text);
+        const note = taken[at];
+        if (!note) others.push(text);
+        else {
+          taken.splice(at, 1);
+          if (!note.startup) own.push(note);
+          // Only returning this take can make the request eligible again.
+          else if (startup?.state.taken === note.startup) {
+            delete startup.state.taken;
+            restoredContext = note.text;
+          }
+        }
+      }
+      pending = [...own, ...pending];
+      handle.restoreNotes?.(channelId, others, root);
+    },
+  });
+}
 /** Replayed events each agent keeps until it has room for them. A replay sends
  * minutes of traffic at once, which the queue and rate limit would otherwise
  * drop; past this, one is left unseen, so a later replay or catch-up can still
@@ -129,6 +249,9 @@ const SEEN_CHANNELS = 128;
  * each other. */
 const RATE_LIMIT = 60;
 const RATE_WINDOW_MS = 60_000;
+/** Seconds a mention stays worth answering once missed: catch-up and replay
+ * pass over older ones rather than answer stale asks. */
+const MISSED_MENTION_MAX_AGE = 60 * 60;
 /** How long catch-up waits for room in a full queue before it looks again. */
 const CATCH_UP_WAIT_MS = 1_000;
 /** Missed events one catch-up turn holds at most, and their most JSON
@@ -142,6 +265,11 @@ const WAITING_LIMIT = 512;
 const WAITING_BYTES = 4 * 1024 * 1024;
 /** How long a failed catch-up waits before it is tried again. */
 const CATCH_UP_RETRY_MS = 30_000;
+/** Failed reads after which turns resuming without the owner's click ask
+ * the owner instead. */
+const AUTO_RESUME_TRIES = 3;
+/** Failure waits grow to four minutes, plus up to 25% jitter: five minutes. */
+const CATCH_UP_RETRY_BASE_MAX_MS = 240_000;
 /** How often a stream live does not cover is read again, and how many
  * seconds that read stays behind now, for events the relay stores late. */
 const CATCH_UP_POLL_MS = 30_000;
@@ -168,6 +296,9 @@ async function pickFor(
     trigger.event.pubkey !== agent.owner
   )
     return {};
+  // An agent on Automatic runs on the recommendation; a pick for it, as one
+  // saved before it switched, is ignored.
+  if (onAutomatic(agent.config, type.id)) return {};
   const asked = (name: string) =>
     trigger.event.tags.find(
       (tag) => tag[0] === name && tag[1] === agent.pubkey,
@@ -192,16 +323,46 @@ async function pickFor(
   }
 }
 
+type WakeOutcome = Awaited<ReturnType<Agents["wake"]>>;
+export type MentionDelivery =
+  | Readonly<{ status: "delivered" }>
+  | Readonly<{
+      status: "dropped";
+      reason: "unavailable" | "not-owner" | "tagged" | "delivered" | "busy";
+    }>;
+type WakeDropReason = Extract<WakeOutcome, { status: "dropped" }>["reason"];
 type Job = {
   work?: ReturnType<LocalAgentActivity["begin"]>;
   trigger: Trigger;
   channelId?: string;
+  /** Shared across in-memory retries. A resumed request has no startup context. */
+  startupContext?: StartupContext | null | undefined;
+  /** This request already has native placement. */
+  nativePlacement?: true;
+  /** Private text a plugin added to a mention it delivered
+   * (`Agents.deliverMention`), for that turn. */
+  note?: string;
+  /** A resumed mention's place and notes, as its first turn was given
+   * them; the placer is not asked again. */
+  placed?: InterruptedMention;
   /** For a watch or timer: the object and attention epoch it was matched or
    * found due under. It runs only while both are still current, so a watch or
    * timer edited, disabled, rearmed, replaced or turned off and on again since
-   * then does not run it. */
-  matched?: { object: AttentionObject; epoch: number };
+   * then does not run it. `revision` is the relay head it was found under,
+   * when its attention is on the relay: a runtime removal applies only to it. */
+  matched?: {
+    object: AttentionObject;
+    epoch: number;
+    revision?: string | undefined;
+  };
   sourceCurrent?: () => boolean;
+  /** The id wake_list gave it; its copies keep it, from queue to turn. */
+  wake?: string;
+  guardedWake?: {
+    current(): boolean;
+    accepted(): void;
+    drop(reason?: WakeDropReason): void;
+  };
 };
 type WatchTrigger = Extract<Trigger, { type: "watch" }>;
 type CatchUpTrigger = Extract<Trigger, { type: "catch-up" }>;
@@ -242,8 +403,6 @@ function conversationWake(
     at: Date.now(),
   };
 }
-const channelOf = (event: RelayEvent) =>
-  event.tags.find(([key]) => key === "h")?.[1];
 /** The key of the catch-up stream that `trigger`'s event is in. */
 const streamOf = (
   key: AgentKey,
@@ -271,6 +430,32 @@ type PendingEvent = {
   replay?: true;
 };
 type Heard = { triggers: Trigger[]; held?: true; discarded?: string[] };
+/** What wake_list says of a watch or timer job, or undefined for others. */
+const summary = (
+  trigger: Trigger,
+): Omit<WakeSummary, "id" | "state"> | undefined => {
+  if (addressed(trigger)) return undefined;
+  const { slug, interest_id } =
+    trigger.type === "timer"
+      ? { slug: trigger.slug, interest_id: trigger.timer.interest_id }
+      : { slug: trigger.slug, interest_id: trigger.watch.interest_id };
+  const watch = slug.replace(/^watch\//, "");
+  switch (trigger.type) {
+    case "watch":
+      return { watch, interest_id, kind: "event", events: [trigger.event.id] };
+    case "catch-up":
+      return {
+        watch,
+        interest_id,
+        kind: "catch-up",
+        events: trigger.events.map(({ event }) => event.id),
+      };
+    case "source":
+      return { watch, interest_id, kind: "source" };
+    default:
+      return { watch, interest_id, kind: "timer" };
+  }
+};
 
 /** One agent's runtime in one of its communities, for as long as it is a
  * member there. Edits do not replace it: each job reads the agent as it is
@@ -286,7 +471,12 @@ type Runner = {
   /** The registration whose `run` it calls; a new one aborts the in-flight run. */
   type: RegisteredAgentType | undefined;
   protectionRevision: number;
+  /** Its type or protection changed since its community was last ready, so
+   * a reload in place no longer holds its custody. */
+  changed?: true;
   controller: AbortController;
+  /** Ends its turns, but not its Attention commands, when aborted. */
+  turns: AbortController;
   /** Events waiting to run in each lane, mentions first; due timers are found
    * when a run starts instead. */
   readonly queues: Record<Lane, Job[]>;
@@ -297,6 +487,11 @@ type Runner = {
    * have, so the older events come first. */
   catching: ReadonlySet<string>;
   readonly waiting: Map<string, { jobs: Job[]; bytes: number }>;
+  /** Failed history streams keep their deadlines across reconnects. */
+  readonly readRetries: Map<
+    string,
+    { object: AttentionObject; delay: number; failure: WatchReadFailure }
+  >;
   /** Watch jobs released from `waiting`, oldest first, going into the queue
    * as it has room. */
   readonly later: Job[];
@@ -306,6 +501,14 @@ type Runner = {
    * other channels' traffic cannot push out one a replay sends again. Only the
    * `SEEN_CHANNELS` most recently active channels are kept. */
   readonly seenIn: Map<string, Set<string>>;
+  /** Mentions it was given, with their times, kept while a read can find
+   * them again, and seen as long. Any traffic pushes ids out of the seen
+   * sets, which only hold a count, and one pass can read a mention another
+   * gave. */
+  readonly mentioned: Map<string, number>;
+  /** Owner messages plugins delivered as mentions (`deliverMention`), so
+   * each reaches the agent once, and never also as a watch. */
+  readonly delivered: Set<string>;
   /** Replayed events waiting, oldest first, until the agent has room for the
    * jobs each makes. */
   readonly backlog: PendingEvent[];
@@ -335,6 +538,9 @@ type Runner = {
   /** Whether a claim has been answered, so `mayHold` is known rather than
    * assumed. */
   asked?: boolean;
+  /** Whether the last claim failed, so `mayHold` is false but another copy
+   * may not hold the agent either. */
+  custodyUnknown?: boolean;
   /** Classified watch events not yet queued or dropped, against
    * CLASSIFY_LIMIT. */
   classifying: number;
@@ -344,6 +550,12 @@ type Runner = {
   readonly classifyingIn: Map<string, number>;
   /** Lanes running a job now: "mention", or an attention job's Interest. */
   readonly busy: Set<string>;
+  /** The job each attention lane in `busy` runs, and when it started. */
+  readonly active: Map<string, { job: Job; at: number }>;
+  /** Jobs waiting on their classifier, counted in `classifyingIn`: whether
+   * its result can still queue, and how to give back the queue and Interest
+   * room it holds when it is cancelled. */
+  readonly classifyingJobs: Map<Job, { live(): boolean; release(): void }>;
   /** The last classified event's release: results queue in arrival order. */
   classified: Promise<void>;
   compiled?: {
@@ -363,18 +575,16 @@ export type Connection = {
 /** An agent's community while it is live: one object for as long as its
  * session lasts. */
 export type LiveCommunity = {
-  readonly session: Pick<
-    RelaySession,
-    "read" | "readRemote" | "live" | "attendPending"
-  >;
+  readonly session: Pick<RelaySession, "readRemote" | "live" | "attendPending">;
   /** Aborts when the session is replaced, so no work outlives it. */
   readonly controller: AbortController;
   readonly connection: Connection;
 };
-/** One agent's catch-up, for the attention, community and connect it started
- * under; any of them changing starts another. */
+/** One agent's catch-up, for the community and connect it started under, and
+ * for its watches, the attention; any of them changing starts another. The
+ * mention pass has no attention: an edit does not change what it reads. */
 type Pass = {
-  attention: Agent["attention"];
+  attention?: Agent["attention"];
   community: LiveCommunity;
   epoch: number;
   controller: AbortController;
@@ -400,7 +610,28 @@ const coveredSince = (stream: Stream, live: ReadonlyMap<string, number>) =>
 const overlapOf = (live: ReadonlyMap<string, number>) => (stream: Stream) =>
   coveredSince(stream, live) === undefined ? POLL_OVERLAP : 0;
 
-const seconds = () => Math.floor(Date.now() / 1000);
+/** Never publish the relay's response text or error cause to plugins. */
+function watchReadErrorSummary(error: unknown): string {
+  switch (readErrorKind(error)) {
+    case "denied":
+      return "Channel history access was denied";
+    case "invalid-response":
+      return "The relay returned invalid channel history";
+    case "cancelled":
+      return "The channel history read was interrupted";
+    default:
+      return "Channel history could not be read";
+  }
+}
+
+/** The key of an agent's mention or watch catch-up pass. */
+/** Catch-up lanes, each its own pass: neither mentions nor private mentions
+ * wait behind the other's backlog, nor behind watch work. */
+const PASSES = ["mentions", "private", "watches"] as const;
+type PassLane = (typeof PASSES)[number];
+const passOf = (stream: Stream): PassLane =>
+  stream.private ? "private" : stream.mentions ? "mentions" : "watches";
+const passKey = (agent: AgentKey, lane: PassLane) => `${agent}:${lane}`;
 const message = (error: unknown) =>
   String(error instanceof Error ? error.message : error);
 
@@ -417,36 +648,68 @@ export type RunnerMember = Readonly<{
 
 /** What the runner needs of its host. Each agent it names is a membership,
  * by its key. */
-export type RunnerHost = {
+export type RunnerHost = RunnerHandleHost & {
   /** Session controls refresh when this copy gains or loses native custody. */
   ownershipChanged?(): void;
+  /** A failed watch read set or cleared its retry status. */
+  watchReadFailuresChanged(): void;
+  transitionChanged?(pubkey: string): void;
   /** The agent, while its community is live to run it in. */
   ready(key: AgentKey): Agent | undefined;
-  /** A running agent, in any community. */
-  agent(key: AgentKey): Agent | undefined;
-  /** Whether the agent is in the event's channel, or undefined while its
-   * roster is only the one saved on disk and the relay has not confirmed it. */
-  member(agent: Agent, event: Pick<RelayEvent, "tags">): boolean | undefined;
-  /** Whether the agent may read the event's channel: it is in it, or the
-   * channel is public; undefined as for `member`. Only a member may be
-   * delivered to. */
-  reads(agent: Agent, event: Pick<RelayEvent, "tags">): boolean | undefined;
+  /** Whether the agent's community is reloading in place: it starts nothing
+   * new until ready, but keeps custody and its turn meanwhile. */
+  reloading?(key: AgentKey): boolean;
+  /** The membership's saved Attention, even while it is disconnected. */
+  savedAttention(key: AgentKey): Agent["attention"];
+  /** Whether the agent's own read of DMs its owner cannot read is due: false
+   * while it backs off, undefined when it has none here. */
+  privateMentionsDue?(agent: Agent): boolean | undefined;
+  /** Reads the agent's mentions as itself, failing while any DM they are in
+   * is only partly known. */
+  readPrivateMentions?(
+    agent: Agent,
+    filter: ReadFilter,
+    signal: AbortSignal,
+  ): Promise<readonly RelayEvent[]>;
+  /** Reads as the agent itself what the owner's session cannot, resolving
+   * the channels of what it returns, or undefined when the agent has no read
+   * of its own here. */
+  readAsAgent?(
+    agent: Agent,
+    filter: ReadFilter,
+    signal: AbortSignal,
+  ): Promise<readonly RelayEvent[]> | undefined;
+  /** Whether the event is in a DM only the agent, not its owner, can read. */
+  ownerHidden?(agent: Agent, event: RelayEvent): boolean;
+  /** A profile the agent's community has already read, with no new read. */
+  profile?(agent: Agent, pubkey: string): RelayEvent | undefined;
   /** Whether the event's channel is a DM between the agent and one other. */
   dm(agent: Agent, event: RelayEvent): boolean;
   /** Whether the event came as it would have with no watch keeping channels
    * live or looking them up; one heard `live`, or read by catch-up. */
   unattended(agent: Agent, event: RelayEvent, live: boolean): boolean;
-  /** While the owner is still starting this chat, settles once it can take
-   * the agent's events; undefined otherwise. */
-  starting?(agent: Agent, channelId: string): Promise<void> | undefined;
+  /** Whether the channel is flat, with no threads: a DM of any size or a
+   * Solo chat. */
+  flat(agent: Agent, channelId: string): boolean;
   /** Its community, while live. */
   community(agent: Agent): LiveCommunity | undefined;
   /** Arms saved composer follow-ups behind these exact interrupted requests. */
   resumeFollowUps?(agent: Agent, turns: Readonly<Record<string, string>>): void;
+  /** Settles once the agent's session discovered its channels and confirmed
+   * `channels`: false when one could not be confirmed. */
+  confirmChannels?(
+    agent: Agent,
+    channels: readonly string[],
+    signal: AbortSignal,
+  ): Promise<boolean>;
+  /** Whether the owner's choice to resume without asking is still saved:
+   * false when it is off or could not be read. */
+  autoResumes?(): Promise<boolean>;
+  /** False when the agent's session is gone, so nothing was released. */
   abandonFollowUps?(
     agent: Agent,
     turns: Readonly<Record<string, string>>,
-  ): void;
+  ): boolean | undefined;
   /** Every saved record, whose watches' catch-up progress is kept. */
   records(): readonly AgentRecord[];
   /** Catch-up progress, as saved. */
@@ -458,26 +721,20 @@ export type RunnerHost = {
   /** Mention turns working when the page went away, as saved. */
   interrupted: {
     read(): Interrupted;
-    /** Saves the agent's turns. Throws when storage refuses it. */
-    write(key: AgentKey, turns: Readonly<Record<string, string>>): void;
+    /** Saves the agent's turns. Rejects when storage refuses it. */
+    write(key: AgentKey, turns: InterruptedTurns): Promise<void>;
     /** This copy began or stopped holding an agent with saved turns. */
     changed(): void;
+    /** Turns of the agent resumed without asking. */
+    resumed?(key: AgentKey): void;
   };
   /** The partition its community's activity is kept under, while live. */
   scope(agent: Agent): string | undefined;
-  /** Whether a plugin that shows Attention is on; Attention runs only then. */
-  attentionShown(): boolean;
   /** Whether plugins have finished starting. */
   pluginsSettled(): boolean;
-  /** Its record as its attention handle reads it; throws once it is gone. */
-  record(key: AgentKey): AgentRecord;
-  /** Changes its record after the changes sent before it, from the newest
-   * saved record; settles with the saved record once it is saved, and
-   * rejects when `apply` throws or the save fails. */
-  change(
-    key: AgentKey,
-    apply: (record: AgentRecord) => AgentRecord | Promise<AgentRecord>,
-  ): Promise<AgentRecord>;
+  /** The relay head of `slug` in its attention set, when its attention is on
+   * the relay. */
+  revision?(key: AgentKey, slug: string): string | undefined;
   /** Whether a change other than timer progress is waiting or saving. Its
    * timers wait for it, since it may rearm, restart or remove one. */
   changing(key: AgentKey): boolean;
@@ -488,42 +745,60 @@ export type RunnerHost = {
   progress(key: AgentKey, progress: TimerProgress): void;
   /** The team sections of its prompt; empty without a team. */
   team(key: AgentKey): string;
+  /** When the agent runs on a model route for this turn, given the owner's
+   * `pick` for it: what chooses the model and effort of a turn it starts. */
+  route?(
+    agent: Agent,
+    type: RegisteredAgentType,
+    trigger: Trigger,
+    place: SessionPlace | undefined,
+    pick: Readonly<{ model?: string; effort?: string }>,
+    signal: AbortSignal,
+  ): Promise<((signal: AbortSignal) => Promise<RoutedPick>) | undefined>;
   /** What its next run starts with, from this device's storage only. */
   start(agent: Agent): Start<unknown> | Promise<Start<unknown>>;
-  protection?(agent: Agent): AgentHandle["protection"];
-  agentTypes(): ReturnType<NonNullable<AgentHandle["agentTypes"]>>;
-  createAgent(
+  prepareSession?(
     agent: Agent,
-    input: AgentCreationInput,
-  ): Promise<Readonly<{ requestId: string; saved: false }>>;
-  updateAgent(
+    type: RegisteredAgentType,
+    trigger: Trigger,
+    placement: Readonly<{
+      source: AgentSessionSource;
+      conversation: AgentSessionSource;
+    }>,
+    signal: AbortSignal,
+  ): Promise<
+    | Readonly<{
+        session: AgentSessionAssociation;
+        context?: string;
+        acknowledged(): void;
+      }>
+    | undefined
+  >;
+  /** Where a plugin places this top-level mention's reply; see
+   * `Agents.registerMentionPlacement`. */
+  placeMention?(
     agent: Agent,
-    input: AgentUpdateInput,
-  ): Promise<Readonly<{ requestId: string; saved: false }>>;
-  readAgents(
+    channel: string,
+    event: RelayEvent,
+    signal: AbortSignal,
+  ): Promise<import("./mention-placement").PlacedMention>;
+  mentionContext?(
     agent: Agent,
-    target?: string,
-  ): Promise<AgentReadout | readonly AgentReadout[]>;
-  readTeams(
+    channel: string,
+    event: RelayEvent,
+  ): string | undefined;
+  routeConversation?(
     agent: Agent,
-    target?: string,
-  ): Promise<TeamReadout | readonly TeamReadout[]>;
-  updateTeam(
-    agent: Agent,
-    input: TeamUpdateInput,
-  ): Promise<Readonly<{ requestId: string; saved: false }>>;
-  /** This device's plugins as the agent's handle offers them. */
-  plugins?(agent: Agent): AgentHandle["plugins"];
-  /** Wakes the agent in another of its conversations, as its own handoff. */
-  handoff(agent: Agent, handoff: AgentHandoff): void;
-  /** The owner's channel templates as the agent's handle offers them. */
-  templates(agent: Agent): ReturnType<AgentHandle["templates"]>;
-  /** The owner's thread tabs as the agent's handle offers them. */
-  tabs(agent: Agent): ReturnType<AgentHandle["tabs"]>;
-  /** Buzz settings on this device, where there are any. */
-  settings?(): DeviceSettings | undefined;
-  /** Whether watch classifiers can run here. */
-  classifier(): ClassifierAvailability;
+    type: RegisteredAgentType,
+    trigger: Extract<Trigger, { type: "mention" | "plugin" | "attention" }>,
+    placement: Readonly<{
+      source: AgentSessionSource;
+      conversation: AgentSessionSource;
+    }>,
+    signal: AbortSignal,
+    nativePlacement?: true,
+    pinNativePlacement?: () => Promise<void> | undefined,
+  ): ReturnType<NonNullable<import("./types").Delivery["routeConversation"]>>;
   /** The decisions service that runs classifiers, where there is one. */
   decisions(): Decisions | undefined;
   /** The event's surroundings for the classifier. */
@@ -532,26 +807,11 @@ export type RunnerHost = {
   displayName(agent: Agent, pubkey: string): string | null;
   /** Signs, reads and claims as each agent; absent where agents cannot run. */
   custody:
-    | Pick<
-        AgentsNative,
-        | "claim"
-        | "release"
-        | "publish"
-        | "query"
-        | "searchProfiles"
-        | "upload"
-        | "media"
-        | "gitAuth"
-        | "remember"
-      >
+    | (NonNullable<RunnerHandleHost["custody"]> &
+        Pick<AgentsNative, "claim" | "release">)
     | undefined;
   /** This device's view of each agent's work. */
   activity: LocalAgentActivity;
-  /** The event's channel as the agent's community lists it now. */
-  channel(
-    agent: Agent,
-    event: Pick<RelayEvent, "tags">,
-  ): ChannelSummary | undefined;
   /** Whether a mention in `channel` continues the agent's owner's Solo chat,
    * so its turn answers, and shows typing, at channel top level. */
   soloChat(
@@ -559,8 +819,9 @@ export type RunnerHost = {
     channel: string,
     signal: AbortSignal,
   ): Promise<boolean>;
-  /** The agent wrote this memory through its handle. */
-  remembered(key: AgentKey, slug: string, body: string | null): void;
+  /** Whether the channel's turns are at its top level (a Solo chat), when
+   * its community knows the channel's kind now; undefined when it doesn't. */
+  flatChannel?(agent: Agent, channel: string): boolean | undefined;
   woke?(
     key: AgentKey,
     object: AttentionObject,
@@ -578,8 +839,22 @@ export class AgentRunners {
   private readonly readAddressable = new WeakMap<RelayEvent, boolean>();
   private readonly sourceJobs = new Map<Job, string>();
   private readonly failedSources = new WeakSet<AttentionObject>();
+  /** Wakes whose failure to start was reported, until one of their turns
+   * starts again, so a failing repeat reports once. */
+  private readonly reportedWakes = new Set<string>();
+  /** Jobs wake_cancel dropped while their classifier ran. */
+  private readonly cancelled = new WeakSet<Job>();
+  /** The rate window each queued watch job was charged to. */
+  private readonly charged = new WeakMap<Job, number>();
   /** A terminal producer retains its registration until every queued turn settles. */
-  async completeSource(key: AgentKey, object: AttentionObject) {
+  async completeSource(
+    key: AgentKey,
+    object: AttentionObject,
+    revision: string | undefined,
+  ) {
+    let remove = false;
+    // Its completion is saved here first, as run state: a removal that its
+    // attention's store then refuses never runs the producer again.
     await this.host.change(key, (record) => {
       if (record.attention[object.slug] !== object) return record;
       const pending =
@@ -589,27 +864,47 @@ export class AgentRunners {
         this.runners
           .get(key)
           ?.queues.watch.some((job) => job.matched?.object === object);
-      return pending || this.failedSources.has(object)
-        ? {
-            ...record,
-            sourceRuns: {
-              ...record.sourceRuns,
-              [object.slug]: sourceSignature(object),
-            },
-          }
-        : setAttention(record, object.slug, null);
+      remove = !pending && !this.failedSources.has(object);
+      return {
+        ...record,
+        sourceRuns: {
+          ...record.sourceRuns,
+          [object.slug]: sourceSignature(object),
+        },
+      };
     });
+    if (remove)
+      await this.host.change(
+        key,
+        (record) =>
+          record.attention[object.slug] === object
+            ? setAttention(record, object.slug, null)
+            : record,
+        false,
+        { slug: object.slug, head: revision },
+      );
   }
 
   private readonly runners = new Map<string, Runner>();
   /** Holds newly joined memberships while their global provider/policy changes. */
   private readonly transitions = new Set<string>();
+  /** Voice seats opening or live, by agent key. */
+  private readonly seats = new Map<string, number>();
   /** Each agent's last claim or release, which its next waits for. */
   private readonly custody = new Map<string, Promise<void>>();
   /** Agents whose community was live at the last resume. */
   private connected = new Set<string>();
+  /** Runners whose custody a reload in place holds, as of `resume`. */
+  private reloads = new Set<string>();
   /** Catch-up progress of each watch stream, as saved. */
   private checkpoints: Readonly<Record<string, Checkpoint>>;
+  /** Whether `checkpoints` is the record the host read or was given, which it
+   * keeps as what is saved and compares with the next: the first change after
+   * that copies it, and the rest change the copy. */
+  private checkpointsShared = true;
+  private batchingCheckpoints = false;
+  private heardCheckpointDirty = false;
+  private checkpointFlushQueued = false;
   /** By agent, its catch-up running or last run. */
   private passes = new Map<string, Pass>();
   /** By community, for its connect, when each channel's route was first seen
@@ -639,6 +934,9 @@ export class AgentRunners {
   }
   /** Whether live events are held until startup ends. */
   private heldForStartup = false;
+  /** The agents holding live events until their attention on the relay is
+   * read. */
+  private heldPending = new Set<AgentKey>();
   /** Mention turns working now, which closing or reloading the app would
    * stop, and those the app left working last time until they are given
    * again or forgotten, as saved. */
@@ -646,11 +944,33 @@ export class AgentRunners {
   /** The turns the app left working last time, by agent, until the owner
    * forgets them, or resumes them and each agent's are read again. */
   private left: Interrupted;
+  /** When each agent's turns a failed read left are read again while the same
+   * session stays connected, backing off as catch-up does; a reconnect or a
+   * replacement session tries now. */
+  private readonly resumeRetries = new Map<
+    AgentKey,
+    { delay: number; at: number; connection: Connection; epoch: number }
+  >();
   /** The turns the app left working last time, as this page started: only
    * Resume gives them again, never a replay or live delivery. */
   private readonly stopped: Interrupted;
   /** The agents whose `left` the owner chose to resume. */
   private resuming = new Set<string>();
+  /** Those resuming without asking, as the owner chose in Settings: a turn
+   * whose sender can no longer direct the agent, or that is old, is left for
+   * the owner to answer. */
+  private readonly automatic = new Set<string>();
+  /** Failed automatic tries of each agent, until it settles or asks. */
+  private readonly autoTries = new Map<string, number>();
+  /** Automatic agents a try already gave turns to, and ones a try left
+   * turns for the owner, until the agent settles. */
+  private readonly autoKept = new Set<string>();
+  private readonly autoAsked = new Set<string>();
+  /** Agents whose follow-ups wait for their stopped turns, as given then. */
+  private readonly followUpHolds = new Map<string, Agent>();
+  /** Per pubkey: native custody is one lock for an agent in every
+   * community. */
+  private readonly custodyLosses = new Map<string, number>();
   private workingNow = false;
   private readonly workingListeners = new Set<() => void>();
   constructor(private readonly host: RunnerHost) {
@@ -661,6 +981,10 @@ export class AgentRunners {
   /** Whether any agent has a job in a lane or a turn still working. */
   isWorking() {
     return this.workingNow;
+  }
+  /** Whether an agent holds a voice seat, opening or live. */
+  inVoiceCall() {
+    return this.seats.size > 0;
   }
   subscribeWorking(listener: () => void) {
     this.workingListeners.add(listener);
@@ -682,17 +1006,103 @@ export class AgentRunners {
       Object.keys(this.left).filter((key) => !this.resuming.has(key)),
     );
   }
+  /** Whether a change of harness stopped some of `key`'s interrupted turns. */
+  interruptedBySwitch(key: AgentKey) {
+    return Object.values(this.left[key] ?? {}).some(interruptedBySwitch);
+  }
+  /** The mentions the app left `key` working on, each with its channel or
+   * "" without one. */
+  interruptedTurns(key: AgentKey): Readonly<Record<string, string>> {
+    return interruptedChannels(this.left[key]);
+  }
   /** Gives each of `keys` again the turns it was left working on, once
-   * its community is connected. */
-  resumeInterrupted(keys: readonly AgentKey[]) {
+   * its community is connected. `automatic` gives only the turns that may
+   * resume without asking (`autoResumable`); the others wait for the owner. */
+  resumeInterrupted(keys: readonly AgentKey[], automatic = false) {
     for (const key of keys) {
       this.resuming.add(key);
-      const agent = this.host.agent(key);
-      const turns = this.left[key];
-      if (agent && turns && this.runners.get(key)?.type?.resumes)
-        this.host.resumeFollowUps?.(agent, turns);
+      if (automatic) this.automatic.add(key);
+      else this.automatic.delete(key);
     }
+    this.holdFollowUps(keys);
     for (const runner of this.runners.values()) this.resumeTurns(runner);
+  }
+  /** Follow-ups queued in the chats of `keys`' stopped turns wait for those
+   * turns, until each settles or is forgotten: seeded for every agent of one
+   * decision before any reads. */
+  holdFollowUps(keys: readonly AgentKey[], chats?: ReadonlySet<string>) {
+    for (const key of keys) {
+      const agent = this.host.agent(key);
+      const turns = Object.fromEntries(
+        Object.entries(interruptedChannels(this.left[key])).filter(
+          ([, channel]) => !chats || chats.has(channel),
+        ),
+      );
+      if (!agent || !Object.keys(turns).length) continue;
+      if (!this.runners.get(key)?.type?.resumes) continue;
+      this.followUpHolds.set(key, agent);
+      this.host.resumeFollowUps?.(agent, turns);
+    }
+  }
+  /** Follow-ups queued in `chats` before the restart wait for the owner's
+   * Send instead of going once another agent's turn there ends: `keys`'
+   * stopped turns there still ask. */
+  pauseFollowUps(keys: readonly AgentKey[], chats: ReadonlySet<string>) {
+    for (const key of keys) {
+      const agent = this.host.agent(key);
+      const turns = Object.fromEntries(
+        Object.entries(interruptedChannels(this.left[key])).filter(
+          ([, channel]) => chats.has(channel),
+        ),
+      );
+      if (agent && Object.keys(turns).length)
+        this.host.abandonFollowUps?.(agent, turns);
+    }
+  }
+  /** Lets follow-ups go that waited for `key`'s turns still unanswered, as
+   * this copy will not resume or forget them: the agent is gone, or another
+   * copy holds it now. */
+  private releaseFollowUps(key: AgentKey) {
+    const agent = this.followUpHolds.get(key);
+    const turns = this.left[key];
+    if (!agent) return;
+    if (
+      !turns ||
+      this.host.abandonFollowUps?.(agent, interruptedChannels(turns)) !== false
+    )
+      this.followUpHolds.delete(key);
+  }
+  /** How many times another copy was confirmed to hold `key`'s agent:
+   * work started before a change may be stale even if this copy holds it
+   * again. */
+  custodyGeneration(key: AgentKey) {
+    return this.custodyLosses.get(pubkeyOf(key)) ?? 0;
+  }
+  /** Another copy holds the agent now, in every community, and may run its
+   * turns: none resumes without asking, read in flight or waiting. */
+  private lostTo(pubkey: string) {
+    this.custodyLosses.set(pubkey, (this.custodyLosses.get(pubkey) ?? 0) + 1);
+    const keys = new Set([
+      ...Object.keys(this.left),
+      ...this.resuming,
+      ...this.automatic,
+      ...this.autoTries.keys(),
+      ...this.resumeRetries.keys(),
+      ...this.autoKept,
+      ...this.autoAsked,
+    ]);
+    for (const key of keys)
+      if (pubkeyOf(key as AgentKey) === pubkey) this.forgetResume(key);
+  }
+  /** Drops the choice to resume `key`'s turns, as another copy holds it
+   * now and may run them: if this copy holds it again, the notice asks. */
+  private forgetResume(key: AgentKey) {
+    this.resuming.delete(key);
+    this.automatic.delete(key);
+    this.autoTries.delete(key);
+    this.resumeRetries.delete(key);
+    this.autoKept.delete(key);
+    this.autoAsked.delete(key);
   }
   /** Forgets the turns the app left `keys` working on last time. */
   dismissInterrupted(keys: readonly AgentKey[]) {
@@ -700,7 +1110,8 @@ export class AgentRunners {
       const { [key]: turns, ...rest } = this.left;
       if (!turns || !this.runs(key)) continue;
       const agent = this.host.agent(key);
-      if (agent) this.host.abandonFollowUps?.(agent, turns);
+      if (agent)
+        this.host.abandonFollowUps?.(agent, interruptedChannels(turns));
       this.unmark(key, Object.keys(turns));
       this.left = rest;
     }
@@ -731,8 +1142,8 @@ export class AgentRunners {
         runner.protectionRevision !== (identity.protectionRevision ?? 0)
       ) {
         runner.protectionRevision = identity.protectionRevision ?? 0;
-        runner.controller.abort();
-        runner.controller = new AbortController();
+        if (!this.host.ready(identity.key)) runner.changed = true;
+        this.endRuns(runner);
         runner.type = type;
         void this.drain(runner);
       }
@@ -743,14 +1154,36 @@ export class AgentRunners {
    * another host takes over without waiting for an event or tick. `ready` is
    * the agents whose community is live now. */
   resume(ready: ReadonlySet<string>) {
-    for (const runner of this.runners.values())
+    const connected = new Set<string>();
+    const reloads = new Set<string>();
+    for (const runner of this.runners.values()) {
+      const retained =
+        ready.has(runner.key) &&
+        !this.host.ready(runner.key) &&
+        this.retained(runner);
+      const live =
+        ready.has(runner.key) && (!!this.host.ready(runner.key) || retained);
+      if (live) connected.add(runner.key);
+      if (retained) reloads.add(runner.key);
+      else if (!live && this.reloads.has(runner.key)) {
+        // A reload that settles without its community ends the turns it kept
+        // before custody goes, so no other copy takes over one still running.
+        this.endRuns(runner);
+      }
       if (
         runner.queues.mention.length ||
         runner.queues.watch.length ||
-        ready.has(runner.key) !== this.connected.has(runner.key)
+        live !== this.connected.has(runner.key)
       )
         void this.drain(runner);
-    this.connected = new Set(ready);
+    }
+    this.connected = connected;
+    this.reloads = reloads;
+  }
+  /** Whether a reload in place holds the runner's custody: only while its
+   * type and protection are those it had when its community was last ready. */
+  private retained(runner: Runner) {
+    return !runner.changed && !!this.host.reloading?.(runner.key);
   }
   /** Wakes each runner, which starts any timer that is due. */
   tick() {
@@ -766,6 +1199,68 @@ export class AgentRunners {
   }
   /** Queues a plugin's wake in the agent's mention lane. Throws when this
    * copy does not run the agent, or the lane is full. */
+  /** Delivers one of the owner's own messages to the agent as if the owner
+   * had tagged it: an ordinary mention from then on, placed like any other.
+   * Nothing is published. The caller checked the event is the owner's,
+   * signed. */
+  deliverMention(
+    key: AgentKey,
+    event: RelayEvent,
+    channelId: string,
+    note: string | undefined,
+  ): MentionDelivery {
+    const runner = this.runners.get(key);
+    const agent = this.host.ready(key);
+    if (!runner || !this.runs(key) || !agent)
+      return { status: "dropped", reason: "unavailable" };
+    if (event.pubkey !== agent.owner)
+      return { status: "dropped", reason: "not-owner" };
+    if (addressedTo(event, agent.pubkey))
+      return { status: "dropped", reason: "tagged" };
+    if (runner.mentioned.has(event.id) || runner.delivered.has(event.id))
+      return { status: "dropped", reason: "delivered" };
+    // Even when a watch already woke it for this message: like a tag, the
+    // mention is owed a reply, which a watch turn never is.
+    const queued = this.enqueue(runner, {
+      trigger: { type: "mention", event },
+      channelId,
+      ...(note ? { note } : {}),
+    });
+    // Refused: a later try may still deliver it.
+    if (!queued) {
+      runner.mentioned.delete(event.id);
+      return { status: "dropped", reason: "busy" };
+    }
+    remember(runner.delivered, event.id);
+    return { status: "delivered" };
+  }
+  /** Where an addressed turn lives, by `placeOf`; undefined when it has no
+   * conversation, or the channel's kind can't be read and the harness is
+   * left to decide by the same rule. */
+  private async placeTurn(
+    agent: Agent,
+    job: Job,
+    placement: import("./mention-placement").MentionPlacement | undefined,
+    signal: AbortSignal,
+  ) {
+    const { trigger } = job;
+    if (
+      trigger.type !== "mention" &&
+      trigger.type !== "plugin" &&
+      trigger.type !== "attention"
+    )
+      return undefined;
+    const channel = turnChannel(
+      trigger,
+      job.channelId ? { channelId: job.channelId } : {},
+    );
+    if (!channel) return undefined;
+    signal.throwIfAborted();
+    const flat = this.host.flatChannel?.(agent, channel);
+    return flat === undefined
+      ? undefined
+      : placeOf(trigger, channel, flat, placement);
+  }
   wakeIn(key: AgentKey, trigger: PluginTrigger) {
     const runner = this.runners.get(key);
     if (!runner || !this.runs(key) || !this.host.ready(key))
@@ -773,18 +1268,101 @@ export class AgentRunners {
     if (!this.enqueue(runner, { trigger, channelId: trigger.channel }))
       throw new Error("The agent is busy and could not take this wake");
   }
+  wakeGuarded(
+    key: AgentKey,
+    trigger: PluginTrigger,
+    options: Parameters<Agents["wake"]>[2],
+    available: () => boolean,
+    lifetime: AbortSignal,
+  ): Promise<WakeOutcome> {
+    const runner = this.runners.get(key);
+    if (!runner || !this.runs(key) || !this.host.ready(key))
+      return Promise.resolve({ status: "dropped", reason: "unavailable" });
+    if (runner.type?.supportsGuardedWake !== true)
+      return Promise.resolve({ status: "dropped", reason: "refused" });
+    const controller = runner.controller.signal;
+    return new Promise((resolve) => {
+      let outcome: WakeOutcome | undefined;
+      const signals = [
+        controller,
+        lifetime,
+        ...(options.signal ? [options.signal] : []),
+      ];
+      const finish = (result: WakeOutcome) => {
+        if (outcome) return;
+        outcome = result;
+        for (const signal of signals)
+          signal.removeEventListener("abort", cancel);
+        if (result.status === "dropped") {
+          const index = runner.queues.mention.indexOf(job);
+          if (index >= 0) runner.queues.mention.splice(index, 1);
+          job.work?.remove();
+        }
+        resolve(result);
+      };
+      const drop = (reason: WakeDropReason = "refused") =>
+        finish({ status: "dropped", reason });
+      const current = () => {
+        if (outcome?.status === "dropped") return false;
+        if (controller.aborted || lifetime.aborted || !available()) {
+          drop("unavailable");
+          return false;
+        }
+        if (options.signal?.aborted) {
+          drop("aborted");
+          return false;
+        }
+        try {
+          const valid = options.current() === true;
+          if (controller.aborted || lifetime.aborted || !available())
+            drop("unavailable");
+          else if (options.signal?.aborted) drop("aborted");
+          else if (valid) return true;
+          else drop("stale");
+        } catch {
+          drop("guard-error");
+        }
+        return false;
+      };
+      const job: Job = {
+        trigger,
+        channelId: trigger.channel,
+        guardedWake: {
+          current,
+          accepted: () => finish({ status: "delivered" }),
+          drop,
+        },
+      };
+      const cancel = () => {
+        // An active harness owns its last guard and transport handoff. Let it
+        // settle that race; only work still in this queue can be removed here.
+        if (runner.queues.mention.includes(job)) current();
+      };
+      for (const signal of signals)
+        signal.addEventListener("abort", cancel, { once: true });
+      if (!current()) return;
+      if (!this.enqueue(runner, job)) drop();
+    });
+  }
   wakeSource(
     key: AgentKey,
     trigger: Extract<Trigger, { type: "source" }>,
     object: AttentionObject,
     sourceCurrent: () => boolean,
+    /** The relay head its producer's run started from: a job it emits
+     * after the watch was replaced still removes only the old one. */
+    revision: string | undefined,
   ) {
     const runner = this.runners.get(key);
     if (!runner || !this.runs(key) || !this.host.ready(key))
       throw new Error("This copy of Buzz does not run that agent");
     const job = {
       trigger,
-      matched: { object, epoch: runner.epoch },
+      matched: {
+        object,
+        epoch: runner.epoch,
+        revision,
+      },
       sourceCurrent,
     };
     const agent = this.host.ready(key) as Agent;
@@ -832,6 +1410,37 @@ export class AgentRunners {
     voice: NonNullable<AgentType["voice"]>,
     pluginId?: string,
   ) {
+    const end = this.reserveVoice(seat.agent.key);
+    // The host aborts the seat's signal when its call ends.
+    seat.signal.addEventListener("abort", end, { once: true });
+    try {
+      return await this.connectVoice(seat, voice, pluginId);
+    } catch (error) {
+      end();
+      throw error;
+    }
+  }
+  /** Counts a voice seat from before its call opens, so a restart refuses
+   * it; refused while the agent restarts or changes type. Returns its end. */
+  reserveVoice(key: AgentKey) {
+    const pubkey = this.runners.get(key)?.member.pubkey;
+    if (pubkey && this.transitions.has(pubkey))
+      throw new Error("This agent is restarting or changing provider");
+    this.seats.set(key, (this.seats.get(key) ?? 0) + 1);
+    let ended = false;
+    return () => {
+      if (ended) return;
+      ended = true;
+      const left = (this.seats.get(key) ?? 1) - 1;
+      if (left) this.seats.set(key, left);
+      else this.seats.delete(key);
+    };
+  }
+  private async connectVoice(
+    seat: AgentVoicePipe,
+    voice: NonNullable<AgentType["voice"]>,
+    pluginId?: string,
+  ) {
     const agent = this.host.ready(seat.agent.key);
     const handle = agent && this.handle(agent.key, pluginId);
     const type = this.runners.get(seat.agent.key)?.type;
@@ -874,7 +1483,10 @@ export class AgentRunners {
   handle(key: AgentKey, pluginId?: string, run = false) {
     const held = () => {
       const runner = this.runners.get(key);
-      const agent = this.host.ready(key);
+      // A reload in place keeps the handle; its calls wait for the session.
+      const agent =
+        this.host.ready(key) ??
+        (runner && this.retained(runner) ? this.host.agent(key) : undefined);
       return runner?.type &&
         (pluginId === undefined || runner.type.pluginId === pluginId) &&
         !runner.transitioning &&
@@ -894,10 +1506,30 @@ export class AgentRunners {
         );
     });
   }
+  /** Process liveness is independent of the temporary pause on handle calls
+   * during a harness switch. The runner signal still retires the command when
+   * the saved type, plugin, or protection changes. */
+  attentionCommandCurrent(key: AgentKey) {
+    const runner = this.runners.get(key);
+    const signal = runner?.controller.signal;
+    return () =>
+      signal?.aborted === false &&
+      this.runners.get(key) === runner &&
+      this.runs(key) &&
+      !!this.host.ready(key) &&
+      this.host.attentionShown();
+  }
   /** Whether another copy of the app runs an agent this one could. */
   yielded(key: AgentKey) {
     const runner = this.runners.get(key);
     return !!runner?.type?.run && !runner.mayHold && !!this.host.ready(key);
+  }
+  /** Whether a turn of the agent is working now, in any community it is in. */
+  answering(key: AgentKey) {
+    const pubkey = this.runners.get(key)?.member.pubkey;
+    return [...this.runners.values()].some(
+      (runner) => runner.member.pubkey === pubkey && runner.working,
+    );
   }
   /** Whether a change of type holds the agent's runner now. */
   transitioning(key: AgentKey) {
@@ -918,53 +1550,104 @@ export class AgentRunners {
       );
     return change();
   }
-  /** Runs `change` while a change of type holds the agent's idle runners, in
+  /** Runs `change` while a change of type holds the agent's runners, in
    * every community it is in, as its type is theirs: no turn starts
-   * meanwhile, and their queues resume after. Refused while a turn is
-   * working, and unless this copy of the app holds the agent. */
-  async retype<T>(
+   * meanwhile, and their queues resume after. Refused unless this copy of
+   * the app holds the agent, and while a turn is working unless `interrupts`,
+   * when `change` may end them with `stopTurns`. */
+  retype<T>(
     key: AgentKey,
     name: string,
     change: () => Promise<T>,
+    interrupts = false,
+  ) {
+    return this.hold(key, change, {
+      busy: () => `${name} is answering; change its type when it finishes`,
+      interrupts,
+      absent:
+        "This agent is not running in this copy of Buzz. Change its provider in the Buzz app that runs it.",
+      changing: `${name}'s provider is already changing`,
+      elsewhere:
+        "Another copy of Buzz is running this agent. Change its provider there, or quit that copy of Buzz and try again.",
+    });
+  }
+  /** Runs `change`, which stops the agent's processes, as `retype` holds it,
+   * and also refused while it has a voice seat opening or live. */
+  restart<T>(key: AgentKey, name: string, change: () => Promise<T>) {
+    return this.hold(key, change, {
+      busy: (pubkey) =>
+        this.inCall(pubkey)
+          ? `${name} is in a call; restart it when the call ends`
+          : `${name} is answering; restart it when it finishes`,
+      absent:
+        "This agent is not running in this copy of Buzz. Restart it in the Buzz app that runs it.",
+      changing: `${name} is already restarting or changing provider`,
+      elsewhere:
+        "Another copy of Buzz is running this agent. Restart it there, or quit that copy of Buzz and try again.",
+      call: true,
+    });
+  }
+  /** Stops the turns the agent is working on, in every community it is in. */
+  stopTurns(key: AgentKey) {
+    const pubkey = this.runners.get(key)?.member.pubkey;
+    for (const runner of this.runners.values())
+      if (runner.member.pubkey === pubkey && runner.working) {
+        runner.turns.abort();
+        runner.turns = new AbortController();
+      }
+  }
+  private inCall(pubkey: string) {
+    return [...this.runners.values()].some(
+      (runner) => runner.member.pubkey === pubkey && this.seats.has(runner.key),
+    );
+  }
+  private async hold<T>(
+    key: AgentKey,
+    change: () => Promise<T>,
+    refusals: Readonly<{
+      busy: (pubkey: string) => string;
+      absent: string;
+      changing: string;
+      elsewhere: string;
+      call?: boolean;
+      interrupts?: boolean;
+    }>,
   ): Promise<T> {
     const runner = this.runners.get(key);
     const held = [...this.runners.values()].filter(
       (other) => other.member.pubkey === runner?.member.pubkey,
     );
-    const answering = () =>
-      new Error(`${name} is answering; change its type when it finishes`);
-    const working = () => held.some((other) => other.working);
-    if (working()) throw answering();
-    if (!runner)
-      throw new Error(
-        "This agent is not running in this copy of Buzz. Change its provider in the Buzz app that runs it.",
-      );
+    const busy = () =>
+      (!refusals.interrupts && held.some((other) => other.working)) ||
+      (!!refusals.call && !!runner && this.inCall(runner.member.pubkey));
+    if (busy()) throw new Error(refusals.busy(runner?.member.pubkey ?? ""));
+    if (!runner) throw new Error(refusals.absent);
     const pubkey = runner.member.pubkey;
     if (
       this.transitions.has(pubkey) ||
       held.some((other) => other.transitioning)
     )
-      throw new Error(`${name}'s provider is already changing`);
+      throw new Error(refusals.changing);
     this.transitions.add(pubkey);
     for (const other of held) other.transitioning = true;
     try {
       if (!(await this.claimForRetype(runner)))
-        throw new Error(
-          "Another copy of Buzz is running this agent. Change its provider there, or quit that copy of Buzz and try again.",
-        );
-      if (working()) throw answering();
+        throw new Error(refusals.elsewhere);
+      if (busy()) throw new Error(refusals.busy(pubkey));
       return await change();
     } finally {
       this.transitions.delete(pubkey);
-      for (const other of this.runners.values()) {
-        if (other.member.pubkey !== pubkey) continue;
-        other.transitioning = false;
-        void this.drain(other);
-      }
+      for (const other of this.runners.values())
+        if (other.member.pubkey === pubkey) other.transitioning = false;
+      // Let a newer synced harness reserve all memberships before work drains.
+      this.host.transitionChanged?.(pubkey);
+      for (const other of this.runners.values())
+        if (other.member.pubkey === pubkey) void this.drain(other);
     }
   }
   /** Retires every runner, as when the host stops. */
   clear() {
+    if (this.heardCheckpointDirty) this.saveCheckpoints();
     for (const runner of this.runners.values()) this.retire(runner);
     this.runners.clear();
   }
@@ -980,6 +1663,7 @@ export class AgentRunners {
       type,
       protectionRevision: protectionRevision ?? 0,
       controller: new AbortController(),
+      turns: new AbortController(),
       queues: { mention: [], watch: [] },
       running: false,
       rates: {
@@ -988,9 +1672,12 @@ export class AgentRunners {
       },
       catching: new Set(),
       waiting: new Map(),
+      readRetries: new Map(),
       later: [],
       seen: new Set(),
       seenIn: new Map(),
+      mentioned: new Map(),
+      delivered: new Set(),
       backlog: [],
       working: 0,
       typing: new Map(),
@@ -1002,12 +1689,27 @@ export class AgentRunners {
       classifying: 0,
       classifyingIn: new Map(),
       busy: new Set(),
+      active: new Map(),
+      classifyingJobs: new Map(),
       classified: Promise.resolve(),
     };
   }
+  private passUnderway(runner: Runner, lane: PassLane) {
+    const pass = this.passes.get(passKey(runner.key, lane));
+    return !!pass && !pass.done && !pass.failedAt;
+  }
+  /** Stops the runner's turns and kept handles, leaving it ready for more. */
+  private endRuns(runner: Runner) {
+    runner.controller.abort();
+    runner.controller = new AbortController();
+  }
   private retire(runner: Runner) {
-    this.passes.get(runner.key)?.controller.abort();
-    this.passes.delete(runner.key);
+    this.releaseFollowUps(runner.key);
+    for (const lane of PASSES) {
+      const key = passKey(runner.key, lane);
+      this.passes.get(key)?.controller.abort();
+      this.passes.delete(key);
+    }
     this.host.activity.clear(runner.scope, runner.member.pubkey);
     this.dropMentions(runner, true);
     this.dropWatchWork(runner);
@@ -1042,40 +1744,51 @@ export class AgentRunners {
   /** Gives a community's live events, and replayed ones from `since` on, to
    * the agents in it. */
   dispatch(batch: LiveBatch, heard: (agent: Agent) => boolean, since: number) {
-    for (const runner of this.runners.values()) {
-      const agent = this.host.ready(runner.key);
-      if (!agent || !heard(agent) || !runner.type?.run) continue;
-      let overflow = 0;
-      for (const event of batch.events) {
-        if (batch.replay && event.created_at < since) continue;
-        if (!batch.replay) {
-          this.hear(runner, agent, event, batch.channelId);
-          continue;
+    this.batchCheckpoints(() => {
+      for (const runner of this.runners.values()) {
+        const agent = this.host.ready(runner.key);
+        if (!agent || !heard(agent) || !runner.type?.run) continue;
+        // An earlier slice may have filled the queue before a rate window
+        // opened. Give that work room before filling it with this slice.
+        if (
+          batch.replay &&
+          runner.backlog.length &&
+          runner.backlog.length + batch.events.length > BACKLOG_LIMIT
+        ) {
+          this.admit(runner);
+          if (runner.controller.signal.aborted) continue;
         }
-        const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
-        if (this.hasSeen(runner, event.id, channel)) continue;
-        // Left unseen, so a later replay or catch-up can still deliver it.
-        if (runner.backlog.length >= BACKLOG_LIMIT) {
-          overflow++;
-          continue;
+        let overflow = 0;
+        for (const event of batch.events) {
+          if (batch.replay && event.created_at < since) continue;
+          if (!batch.replay) {
+            this.hear(runner, agent, event, batch.channelId);
+            continue;
+          }
+          const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
+          if (this.hasSeen(runner, event.id, channel)) continue;
+          if (runner.backlog.length >= BACKLOG_LIMIT) {
+            overflow++;
+            continue;
+          }
+          this.markSeen(runner, event.id, channel);
+          if (this.isOwn(agent, event)) continue;
+          // A replay waits for room rather than take the drops a burst of
+          // live traffic would.
+          runner.backlog.push({
+            event,
+            ...(batch.channelId ? { channelId: batch.channelId } : {}),
+            addressable: this.host.unattended(agent, event, true),
+            replay: true,
+          });
         }
-        this.markSeen(runner, event.id, channel);
-        if (this.isOwn(agent, event)) continue;
-        // A replay waits for room rather than take the drops a burst of
-        // live traffic would.
-        runner.backlog.push({
-          event,
-          ...(batch.channelId ? { channelId: batch.channelId } : {}),
-          addressable: this.host.unattended(agent, event, true),
-          replay: true,
-        });
+        if (overflow)
+          console.warn(
+            `Agent ${agent.name} left ${overflow} replayed events for later`,
+          );
+        if (batch.replay) this.admit(runner);
       }
-      if (overflow)
-        console.warn(
-          `Agent ${agent.name} left ${overflow} replayed events for later`,
-        );
-      if (batch.replay) this.admit(runner);
-    }
+    });
   }
   /** The agent's watches whose streams started after a replayed `event`.
    * Asked as it is admitted: an attention change starts its streams in the
@@ -1095,6 +1808,7 @@ export class AgentRunners {
   private hasSeen(runner: Runner, id: string, channel: string | undefined) {
     return (
       runner.seen.has(id) ||
+      runner.mentioned.has(id) ||
       (!!channel && !!runner.seenIn.get(channel)?.has(id))
     );
   }
@@ -1204,32 +1918,50 @@ export class AgentRunners {
       runner.later.shift();
       this.submit(runner, agent, job);
     }
-    while (runner.backlog.length) {
-      const { event, channelId, addressable, replay, ...entry } = runner
-        .backlog[0] as Runner["backlog"][0];
-      // Matched against the watches as they are now: one turned on while a
-      // replay waited does not wake for it.
-      const done = replay
-        ? new Set([...(entry.done ?? []), ...this.before(runner, agent, event)])
-        : entry.done;
-      const heard = this.heard(runner, agent, event, addressable, done);
-      if (
-        (heard.held && runner.held.size >= HELD_LIMIT) ||
-        !this.takes(runner, heard.triggers)
-      )
-        return;
-      runner.backlog.shift();
-      this.deliver(
-        runner,
-        agent,
-        event,
-        channelId,
-        addressable,
-        heard,
-        done,
-        replay,
-      );
-    }
+    if (!runner.backlog.length) return;
+    this.batchCheckpoints(() => {
+      while (runner.backlog.length) {
+        const { event, channelId, addressable, replay, ...entry } = runner
+          .backlog[0] as Runner["backlog"][0];
+        // Matched against the watches as they are now: one turned on while a
+        // replay waited does not wake for it.
+        const done = replay
+          ? new Set([
+              ...(entry.done ?? []),
+              ...this.before(runner, agent, event),
+            ])
+          : entry.done;
+        const all = this.heard(runner, agent, event, addressable, done);
+        // A replay's mentions are missed ones, as catch-up's are: past
+        // MISSED_MENTION_MAX_AGE they are passed over, before `takes`, so a
+        // stale one needs no room and holds nothing up.
+        const heard =
+          replay && event.created_at < seconds() - MISSED_MENTION_MAX_AGE
+            ? {
+                ...all,
+                triggers: all.triggers.filter(
+                  (trigger) => trigger.type !== "mention",
+                ),
+              }
+            : all;
+        if (
+          (heard.held && runner.held.size >= HELD_LIMIT) ||
+          !this.takes(runner, heard.triggers)
+        )
+          return;
+        runner.backlog.shift();
+        this.deliver(
+          runner,
+          agent,
+          event,
+          channelId,
+          addressable,
+          heard,
+          done,
+          replay,
+        );
+      }
+    });
   }
   /** Gives the agent `event` once, however many times it arrives. */
   private hear(
@@ -1240,15 +1972,14 @@ export class AgentRunners {
   ) {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     if (this.hasSeen(runner, event.id, channel)) return;
+    if (this.isOwn(agent, event)) {
+      this.markSeen(runner, event.id, channel);
+      return;
+    }
+    const addressable = this.host.unattended(agent, event, true);
+    const heard = this.heard(runner, agent, event, addressable);
     this.markSeen(runner, event.id, channel);
-    if (this.isOwn(agent, event)) return;
-    this.deliver(
-      runner,
-      agent,
-      event,
-      channelId,
-      this.host.unattended(agent, event, true),
-    );
+    this.deliver(runner, agent, event, channelId, addressable, heard);
   }
   /** Saves `event` as heard by each of the agent's streams it is in and has
    * not passed yet, so catch-up after a restart does not give it again. */
@@ -1261,35 +1992,66 @@ export class AgentRunners {
     for (const stream of streamsOf(agent))
       if ((!done || done.has(stream.slug)) && inStream(stream, event))
         changed = this.heardIn(stream.key, event) || changed;
-    if (changed) this.saveCheckpoints();
+    if (!changed) return;
+    if (this.batchingCheckpoints) this.heardCheckpointDirty = true;
+    else this.saveCheckpoints();
   }
   /** Adds `event` to what the stream heard past its checkpoint, unless it is
    * not past it; returns whether it did. */
   private heardIn(key: string, event: RelayEvent) {
     const checkpoint = this.checkpoints[key];
     if (!checkpoint || !undelivered(checkpoint, event)) return false;
-    this.checkpoints = {
-      ...this.checkpoints,
-      [key]: heardOf(checkpoint, [...(checkpoint.heard ?? []), event]),
-    };
+    this.changeCheckpoints()[key] = heardAfter(checkpoint, event);
     return true;
+  }
+  /** The checkpoints, to change a stream's in place: one copy for all the
+   * changes made before the next save, not one for each. */
+  private changeCheckpoints() {
+    if (this.checkpointsShared) {
+      this.checkpoints = { ...this.checkpoints };
+      this.checkpointsShared = false;
+    }
+    return this.checkpoints as Record<string, Checkpoint>;
   }
   /** Sets a stream's checkpoint, keeping what it heard live past it as well
    * as what the checkpoint itself lists as heard. */
   private setCheckpoint(key: string, checkpoint: Checkpoint) {
     // Kept below a window's cursor too: one read with an overlap lists there
     // what it gave, which a restart before it is done must not give again.
-    this.checkpoints = {
-      ...this.checkpoints,
-      [key]: heardOf(checkpoint, [
-        ...(this.checkpoints[key]?.heard ?? []),
-        ...(checkpoint.heard ?? []),
-      ]),
-    };
+    const heard = this.checkpoints[key]?.heard ?? [];
+    this.changeCheckpoints()[key] = heardOf(checkpoint, [
+      ...heard,
+      ...(checkpoint.heard ?? []),
+    ]);
+  }
+  private currentReadRetry(
+    attention: Agent["attention"],
+    prior: AttentionObject,
+  ) {
+    const object = attention[prior.slug];
+    return (
+      object?.value.type === "event" &&
+      object.value.enabled &&
+      !interestPaused(attention, object.value.interest_id) &&
+      // A new session can reload an unchanged saved definition into a new object.
+      (object === prior || JSON.stringify(object) === JSON.stringify(prior))
+    );
+  }
+  watchReadFailures(agent: Agent): readonly WatchReadFailure[] {
+    const runner = this.runners.get(agent.key);
+    if (
+      !agent.attentionEnabled ||
+      !runner?.type?.run ||
+      !runner.readRetries.size
+    )
+      return [];
+    return [...runner.readRetries.values()].flatMap(({ object, failure }) =>
+      this.currentReadRetry(agent.attention, object) ? [failure] : [],
+    );
   }
   /** Keeps each agent's catch-up going: on start, and after each connect, its
-   * event watches read the events they missed from their saved checkpoints,
-   * up to the connect. From then on live events cover a stream whose channel
+   * mentions and event watches read the events they missed from their saved
+   * checkpoints, up to the connect. From then on live events cover a stream whose channel
    * is live, of kinds live hears, so while the connection stays up a `tick`
    * moves its checkpoint to now; a quit or a drop leaves the checkpoint where
    * the next catch-up starts. Any other stream, and one whose checkpoint is
@@ -1332,7 +2094,8 @@ export class AgentRunners {
     // Until plugins finish starting or Attention is shown, every checkpoint
     // stays put, so the first catch-up still reads what the app missed while
     // closed, and live events stay held. After that, no plugin showing
-    // Attention is like turning it off.
+    // Attention is like turning it off. An agent whose attention on the relay
+    // is not read yet waits the same way, alone.
     const shown = this.host.attentionShown();
     const held = this.starting();
     for (const runner of this.runners.values()) {
@@ -1341,18 +2104,46 @@ export class AgentRunners {
       const community = agent && this.host.community(agent);
       const on = !!agent?.attentionEnabled && !!runner.type?.run;
       const reading: Stream[] = [];
-      for (const stream of agent && !held ? streamsOf(agent) : []) {
+      // Only an agent with reads of its own here has private mentions.
+      const streams = agent
+        ? streamsOf(agent).filter(
+            (stream) =>
+              !stream.private ||
+              this.host.privateMentionsDue?.(agent) !== undefined,
+          )
+        : [];
+      // Saved edits still invalidate retries when a disconnect hides the row.
+      const attention =
+        agent?.attention ?? this.host.savedAttention(runner.key);
+      let retriesChanged = false;
+      // Waiting for the relay set keeps backoff, as startup does.
+      for (const [key, retry] of runner.readRetries)
+        if (
+          !shown ||
+          !runner.type?.run ||
+          !this.currentReadRetry(attention, retry.object)
+        ) {
+          runner.readRetries.delete(key);
+          retriesChanged = true;
+        }
+      if (retriesChanged) this.host.watchReadFailuresChanged();
+      // Mentions need no attention, so only watches wait for the relay set.
+      const waits = (stream: Stream) =>
+        held || (!!agent?.attentionPending && !stream.mentions);
+      for (const stream of streams.filter((stream) => !waits(stream))) {
         const checkpoint = this.checkpoints[stream.key];
-        if (!on || !stream.enabled) {
+        // Mentions are answered with Attention off or not shown.
+        const hidden = !shown && !stream.mentions;
+        if (!(stream.mentions ? runner.type?.run : on) || !stream.enabled) {
           // Saved too, so one turned on after a restart starts from about
           // when this copy last saw it off, or from when Attention is shown.
           this.quiet.add(stream.key);
           this.started.delete(stream.key);
           if (
             (checkpoint?.through ?? 0) < now ||
-            (!shown && !checkpoint?.hidden)
+            (hidden && !checkpoint?.hidden)
           )
-            move(stream.key, { through: now, ...(!shown && { hidden: true }) });
+            move(stream.key, { through: now, ...(hidden && { hidden: true }) });
         } else if (
           this.quiet.delete(stream.key) ||
           !checkpoint ||
@@ -1366,187 +2157,411 @@ export class AgentRunners {
         // Until its channel's metadata is known, a read returns none of its
         // events: it waits, with its checkpoint where it was.
         else if (
-          stream.channel === undefined ||
-          !community?.session.attendPending(stream.channel)
+          (stream.channel === undefined ||
+            !community?.session.attendPending(stream.channel)) &&
+          (runner.readRetries.get(stream.key)?.failure.retryAt ?? 0) <=
+            Date.now() &&
+          // Not due only holds back a new private pass; one under way runs
+          // until its window completes.
+          !(
+            stream.private &&
+            !this.host.privateMentionsDue?.(agent as Agent) &&
+            !this.passUnderway(runner, "private")
+          )
         )
           reading.push(stream);
       }
-      const pass = this.passes.get(runner.key);
       const since = community?.connection.since;
       // Seen on every call, so a route that drops and comes back between
       // ticks is not taken as live all along.
       const live =
         community && since !== undefined ? liveOf(community) : undefined;
-      if (!agent || !community || since === undefined || !reading.length) {
-        pass?.controller.abort();
-        this.passes.delete(runner.key);
-        this.setCatching(runner, new Set());
-        continue;
-      }
-      if (
-        pass?.attention === agent.attention &&
-        pass.community === community &&
-        pass.epoch === community.connection.epoch &&
-        !(pass.failedAt && Date.now() - pass.failedAt >= CATCH_UP_RETRY_MS)
-      ) {
-        if (!pass.done) continue;
-        const channels = live ?? new Map<string, number>();
-        // Read up to the connect, and to when live began to cover it.
-        const due = (stream: Stream) =>
-          Math.max(since, coveredSince(stream, channels) ?? since);
-        // How far it was read: one read with an overlap keeps its
-        // checkpoint behind that.
-        const through = (stream: Stream) => {
-          const checkpoint = this.checkpoints[stream.key];
-          return checkpoint?.read ?? checkpoint?.through ?? 0;
+      // A mention a read cannot find again need not be remembered: below its
+      // stream's checkpoint, with an overlap's margin for the watches' reads.
+      const mentioned =
+        this.checkpoints[streamKey(runner.key, MENTIONS)]?.through ?? 0;
+      for (const [id, created] of runner.mentioned)
+        if (created < mentioned - POLL_OVERLAP) runner.mentioned.delete(id);
+      // Mentions have their own pass, so watch work waiting for room never
+      // holds up the next mention read.
+      for (const lane of PASSES) {
+        const mentions = lane !== "watches";
+        const key = passKey(runner.key, lane);
+        const streams = reading.filter((stream) => passOf(stream) === lane);
+        const pass = this.passes.get(key);
+        // Only a watch's live events wait for its catch-up.
+        const catching = (slugs: readonly Stream[]) => {
+          if (!mentions)
+            this.setCatching(runner, new Set(slugs.map(({ slug }) => slug)));
         };
-        const ticks = (stream: Stream) =>
-          coveredSince(stream, channels) !== undefined &&
-          through(stream) >= due(stream);
-        if (tick)
-          for (const stream of reading.filter(ticks)) {
-            const checkpoint = this.checkpoints[stream.key];
-            if (checkpoint && !checkpoint.upper && checkpoint.through < now)
-              move(stream.key, { through: now });
-          }
-        const behind = reading.filter(
-          (stream) => through(stream) < due(stream),
-        );
-        const polled = reading.filter((stream) => !ticks(stream));
-        if (
-          !behind.length &&
-          !(
-            polled.length && Date.now() - (pass.doneAt ?? 0) >= CATCH_UP_POLL_MS
-          )
-        )
+        if (!agent || !community || since === undefined || !streams.length) {
+          pass?.controller.abort();
+          this.passes.delete(key);
+          catching([]);
           continue;
-        const next: Pass = { ...pass, controller: new AbortController() };
-        delete next.done;
-        delete next.doneAt;
-        this.passes.set(runner.key, next);
-        // Only one behind holds its live events back, to go on in order.
-        this.setCatching(runner, new Set(behind.map(({ slug }) => slug)));
+        }
+        const attention = mentions ? undefined : agent.attention;
+        if (
+          pass &&
+          pass.attention === attention &&
+          pass.community === community &&
+          pass.epoch === community.connection.epoch &&
+          !(pass.failedAt && Date.now() - pass.failedAt >= CATCH_UP_RETRY_MS)
+        ) {
+          if (!pass.done) continue;
+          const channels = live ?? new Map<string, number>();
+          // Read up to the connect, and to when live began to cover it.
+          const due = (stream: Stream) =>
+            Math.max(since, coveredSince(stream, channels) ?? since);
+          // How far it was read: one read with an overlap keeps its
+          // checkpoint behind that.
+          const through = (stream: Stream) => {
+            const checkpoint = this.checkpoints[stream.key];
+            return checkpoint?.read ?? checkpoint?.through ?? 0;
+          };
+          const ticks = (stream: Stream) =>
+            coveredSince(stream, channels) !== undefined &&
+            through(stream) >= due(stream);
+          if (tick)
+            for (const stream of streams.filter(ticks)) {
+              const checkpoint = this.checkpoints[stream.key];
+              if (checkpoint && !checkpoint.upper && checkpoint.through < now)
+                move(stream.key, { through: now });
+            }
+          const behind = streams.filter(
+            (stream) => through(stream) < due(stream),
+          );
+          const poll = Date.now() - (pass.doneAt ?? 0) >= CATCH_UP_POLL_MS;
+          const polled = streams.filter(
+            (stream) =>
+              !ticks(stream) &&
+              (poll ||
+                behind.includes(stream) ||
+                runner.readRetries.has(stream.key)),
+          );
+          if (!polled.length) continue;
+          const next: Pass = { ...pass, controller: new AbortController() };
+          delete next.done;
+          if (poll || mentions) delete next.doneAt;
+          this.passes.set(key, next);
+          // Only one behind holds its live events back, to go on in order.
+          catching(behind);
+          void this.readMissed(
+            runner,
+            next,
+            polled,
+            // One behind reads up to when live began to cover it; any other
+            // stays behind now, for events the relay stores late.
+            (stream) =>
+              Math.max(
+                now - CATCH_UP_POLL_LAG,
+                behind.includes(stream) ? due(stream) : since,
+              ),
+            overlapOf(channels),
+          );
+          continue;
+        }
+        pass?.controller.abort();
+        const next: Pass = {
+          ...(attention && { attention }),
+          community,
+          epoch: community.connection.epoch,
+          controller: new AbortController(),
+        };
+        this.passes.set(key, next);
+        catching(streams);
+        const channels = live ?? new Map<string, number>();
         void this.readMissed(
           runner,
           next,
-          polled,
-          // One behind reads up to when live began to cover it; any other
-          // stays behind now, for events the relay stores late.
+          streams,
+          // A stream live does not cover is read as a poll reads it: an edit
+          // starts a new pass, and edits more often than the poll would
+          // otherwise keep it from being read.
           (stream) =>
-            Math.max(
-              now - CATCH_UP_POLL_LAG,
-              behind.includes(stream) ? due(stream) : since,
-            ),
+            coveredSince(stream, channels) === undefined
+              ? Math.max(since, now - CATCH_UP_POLL_LAG)
+              : since,
           overlapOf(channels),
         );
-        continue;
       }
-      pass?.controller.abort();
-      const next: Pass = {
-        attention: agent.attention,
-        community,
-        epoch: community.connection.epoch,
-        controller: new AbortController(),
-      };
-      this.passes.set(runner.key, next);
-      this.setCatching(runner, new Set(reading.map(({ slug }) => slug)));
-      const channels = live ?? new Map<string, number>();
-      void this.readMissed(
-        runner,
-        next,
-        reading,
-        // A stream live does not cover is read as a poll reads it: an edit
-        // starts a new pass, and edits more often than the poll would
-        // otherwise keep it from being read.
-        (stream) =>
-          coveredSince(stream, channels) === undefined
-            ? Math.max(since, now - CATCH_UP_POLL_LAG)
-            : since,
-        overlapOf(channels),
-      );
     }
     // Once each catch-up is under way, so they are heard after what it reads.
     if (!held && this.heldForStartup) {
       this.heldForStartup = false;
       this.releaseHeld(() => true);
     }
+    const read = [...this.heldPending].filter(
+      (key) => !this.host.agent(key)?.attentionPending,
+    );
+    if (read.length) {
+      for (const key of read) this.heldPending.delete(key);
+      this.releaseHeld((agent) => read.includes(agent.key));
+    }
     if (changed) this.saveCheckpoints();
   }
   /** Once the owner chose to resume them, gives the agent again the mention
    * turns the app left it working on, when its community is connected: each
-   * read again from the relay, as only its id was saved. Each stays saved
-   * until its new turn ends, so closing the app again first loses none; one
-   * the relay no longer has, or that was given meanwhile, is forgotten. A
-   * failed read leaves them for the next try. */
+   * read again from the relay, as only its id was saved. A queued mention
+   * stays saved until the harness that starts it takes over recovery. A
+   * failed read leaves the missing mentions for the next try. */
   private resumeTurns(runner: Runner) {
     const left = this.left[runner.key];
     const agent = this.host.ready(runner.key);
     const community = agent && this.host.community(agent);
+    const retry = this.resumeRetries.get(runner.key);
     if (
       !this.resuming.has(runner.key) ||
       !left ||
+      !this.runs(runner.key) ||
       !agent ||
       !runner.type ||
-      community?.connection.since === undefined
+      community?.connection.since === undefined ||
+      (retry?.connection === community.connection &&
+        retry.epoch === community.connection.epoch &&
+        retry.at > Date.now())
     )
       return;
+    const generation = this.custodyGeneration(runner.key);
     const { [runner.key]: _, ...rest } = this.left;
     this.left = rest;
-    const ids = Object.keys(left);
+    const switched = new Set(
+      Object.keys(left).filter((id) => interruptedBySwitch(left[id])),
+    );
+    let channels = interruptedChannels(left);
+    // A harness that can't resume its own turns still takes those a change of
+    // harness stopped, as new turns.
     if (!runner.type.resumes) {
-      this.host.abandonFollowUps?.(agent, left);
-      return this.unmark(runner.key, ids);
-    }
-    this.host.resumeFollowUps?.(agent, left);
-    // Not read(): it returns the owner's own mentions as unproven outbox copies.
-    void community.session
-      .readRemote([{ ids, limit: ids.length }], {
-        signal: community.controller.signal,
-        fresh: true,
-      })
-      .then(
-        (events) => {
-          // A turn's own run forgets it when it settles.
-          const kept = new Set<string>();
-          // Oldest first, as they were sent: a later correction stays last.
-          const proven = (events.filter(hasEventProof) as RelayEvent[]).sort(
-            (a, b) =>
-              a.created_at - b.created_at ||
-              (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
-          );
-          for (const event of proven) {
-            const channel = left[event.id];
-            if (channel === undefined) continue;
-            if (!this.hasSeen(runner, event.id, channelOf(event)))
-              this.markSeen(runner, event.id, channelOf(event));
-            const queued = this.enqueue(runner, {
-              trigger: { type: "mention", event, resumed: true },
-              ...(channel ? { channelId: channel } : {}),
-            });
-            if (queued) kept.add(event.id);
-          }
-          const forgotten = Object.fromEntries(
-            Object.entries(left).filter(([id]) => !kept.has(id)),
-          );
-          this.host.abandonFollowUps?.(agent, forgotten);
-          this.unmark(runner.key, Object.keys(forgotten));
-        },
-        (error) => {
-          this.left = { ...this.left, [runner.key]: left };
-          if (!community.controller.signal.aborted)
-            console.warn(
-              `Agent ${agent.name} could not resume its turns`,
-              error,
-            );
-        },
+      const unresumable = Object.fromEntries(
+        Object.entries(channels).filter(([id]) => !switched.has(id)),
       );
+      this.host.abandonFollowUps?.(agent, unresumable);
+      this.unmark(runner.key, Object.keys(unresumable));
+      channels = Object.fromEntries(
+        Object.entries(channels).filter(([id]) => switched.has(id)),
+      );
+    }
+    const ids = Object.keys(channels);
+    if (!ids.length) return;
+    const automatic = this.automatic.has(runner.key);
+    this.host.resumeFollowUps?.(agent, channels);
+    const { signal } = community.controller;
+    const { connection } = community;
+    const { epoch } = connection;
+    // Not read(): it returns the owner's own mentions as unproven outbox copies.
+    const read = async () => {
+      // Each read failing leaves its turns for the next try; the other still
+      // resumes what it finds.
+      let retry: readonly string[] = [];
+      // The owner may have turned it off since, here or in another copy.
+      if (
+        automatic &&
+        this.host.autoResumes &&
+        !(await this.host.autoResumes())
+      )
+        return { events: [], retry: ids, off: true };
+      // Without the owner's click it may run before the session discovered
+      // its channels: a turn not found then may only be hidden, so it stays.
+      const confirmed =
+        !automatic ||
+        !this.host.confirmChannels ||
+        (await this.host.confirmChannels(
+          agent,
+          [...new Set(Object.values(channels))].filter(Boolean),
+          signal,
+        ));
+      const owned = await community.session
+        .readRemote([{ ids, limit: ids.length }], { signal, fresh: true })
+        .catch((error) => {
+          if (signal.aborted) throw error;
+          console.warn(`Agent ${agent.name} could not resume its turns`, error);
+          retry = ids;
+          return [] as RelayEvent[];
+        });
+      const found = new Set(owned.filter(hasEventProof).map(({ id }) => id));
+      const hidden = ids.filter((id) => !found.has(id));
+      let agents: readonly RelayEvent[] | undefined;
+      if (hidden.length)
+        try {
+          agents = await this.host.readAsAgent?.(
+            agent,
+            { ids: hidden, limit: hidden.length },
+            signal,
+          );
+        } catch (error) {
+          if (signal.aborted) throw error;
+          retry = [...new Set([...retry, ...hidden])];
+          console.warn(
+            `Agent ${agent.name} could not resume its private turns`,
+            error,
+          );
+        }
+      const recovered = new Set(
+        (agents ?? []).filter(hasEventProof).map(({ id }) => id),
+      );
+      if (!confirmed) retry = hidden;
+      return {
+        events: [...owned, ...(agents ?? [])],
+        retry: retry.filter((id) => !recovered.has(id)),
+        off: false,
+      };
+    };
+    void read().then(
+      ({ events, retry, off }) => {
+        // Another copy held it during the read, even if this one holds it
+        // again: that copy may have run these turns.
+        const lost = this.custodyGeneration(runner.key) !== generation;
+        // Custody is unknown, as when a claim failed: as after a failed read,
+        // the turns wait, held, for the next try once this copy holds it.
+        if (!lost && !this.runs(runner.key) && runner.custodyUnknown) {
+          this.restoreInterrupted(runner.key, left);
+          return;
+        }
+        // Another copy holds it, or did: this one neither starts nor forgets
+        // its turns, and the notice asks while this copy holds it.
+        if (lost || !this.runs(runner.key)) {
+          this.restoreInterrupted(runner.key, left);
+          this.forgetResume(runner.key);
+          this.host.abandonFollowUps?.(agent, channels);
+          this.host.interrupted.changed();
+          return;
+        }
+        // Without the owner's click, a few failed tries ask instead: a
+        // channel may never be confirmed, as when the owner left it.
+        const tries =
+          automatic && retry.length
+            ? (this.autoTries.get(runner.key) ?? 0) + 1
+            : 0;
+        const giveUp = off || tries >= AUTO_RESUME_TRIES;
+        if (tries && !giveUp) this.autoTries.set(runner.key, tries);
+        else this.autoTries.delete(runner.key);
+        const settled = !retry.length || giveUp;
+        // Turns a failed read left back off until a try finds them all.
+        if (settled) this.resumeRetries.delete(runner.key);
+        else {
+          const delay = Math.min(
+            (this.resumeRetries.get(runner.key)?.delay ??
+              CATCH_UP_RETRY_MS / 2) * 2,
+            CATCH_UP_RETRY_BASE_MAX_MS,
+          );
+          this.resumeRetries.set(runner.key, {
+            delay,
+            at: Date.now() + delay + Math.floor((delay * Math.random()) / 4),
+            connection,
+            epoch,
+          });
+        }
+        // Oldest first, as they were sent: a later correction stays last.
+        const proven = (events.filter(hasEventProof) as RelayEvent[]).sort(
+          (a, b) =>
+            a.created_at - b.created_at ||
+            (a.id < b.id ? -1 : a.id > b.id ? 1 : 0),
+        );
+        // Turns that may not resume without asking stay saved, for the owner:
+        // those a change of harness stopped, found or not, always do.
+        const asks = new Set(
+          automatic
+            ? [
+                ...ids.filter((id) => switched.has(id)),
+                ...proven
+                  .filter(
+                    (event) =>
+                      channels[event.id] !== undefined &&
+                      !this.autoResumable(agent, event),
+                  )
+                  .map(({ id }) => id),
+              ]
+            : [],
+        );
+        const back = [...new Set([...retry, ...asks])];
+        if (back.length)
+          this.restoreInterrupted(
+            runner.key,
+            Object.fromEntries(back.map((id) => [id, left[id] ?? ""])),
+          );
+        if (asks.size) this.autoAsked.add(runner.key);
+        // Once nothing is left to read, the notice asks about them. Their
+        // chats' follow-ups wait for the owner's Send, not for an answer that
+        // may never come; they still need Send after the owner's Resume.
+        if (settled) {
+          if (automatic && back.length)
+            this.host.abandonFollowUps?.(
+              agent,
+              Object.fromEntries(back.map((id) => [id, channels[id] ?? ""])),
+            );
+          this.automatic.delete(runner.key);
+          if (back.length) {
+            this.resuming.delete(runner.key);
+            this.host.interrupted.changed();
+          }
+        }
+        const resumed = proven.filter(
+          ({ id }) => channels[id] !== undefined && !asks.has(id),
+        );
+        // The run handles recovery for mentions that make it onto the queue.
+        const kept = new Set<string>();
+        for (const event of resumed) {
+          const channel = channels[event.id];
+          if (channel === undefined) continue;
+          if (!this.hasSeen(runner, event.id, channelOf(event)))
+            this.markSeen(runner, event.id, channelOf(event));
+          const mention = interruptedMentionOf(left[event.id]);
+          const queued = this.enqueue(runner, {
+            trigger: { type: "mention", event, resumed: true },
+            ...(channel ? { channelId: channel } : {}),
+            ...(interruptedNative(left[event.id])
+              ? { nativePlacement: true }
+              : {}),
+            ...(mention ? { placed: mention } : {}),
+          });
+          if (queued) kept.add(event.id);
+        }
+        if (automatic && kept.size) this.autoKept.add(runner.key);
+        // Said once it settles; one that still asks shows only in that notice.
+        if (automatic && settled) {
+          if (
+            this.autoKept.has(runner.key) &&
+            !this.autoAsked.has(runner.key) &&
+            !back.length
+          )
+            this.host.interrupted.resumed?.(runner.key);
+          this.autoKept.delete(runner.key);
+          this.autoAsked.delete(runner.key);
+        }
+        const forgotten = Object.fromEntries(
+          Object.entries(channels).filter(
+            ([id]) => !kept.has(id) && !back.includes(id),
+          ),
+        );
+        this.host.abandonFollowUps?.(agent, forgotten);
+        this.unmark(runner.key, Object.keys(forgotten));
+      },
+      (error) => {
+        this.restoreInterrupted(runner.key, left);
+        if (!community.controller.signal.aborted)
+          console.warn(`Agent ${agent.name} could not resume its turns`, error);
+      },
+    );
   }
-  /** Saves the mention `id` as working, in `channel` or "" without one. */
-  private mark(key: AgentKey, id: string, channel: string) {
-    this.saveTurns(key, {
+  private restoreInterrupted(key: AgentKey, turns: InterruptedTurns) {
+    this.left = { ...this.left, [key]: { ...turns, ...this.left[key] } };
+    if (!this.resuming.has(key)) this.host.interrupted.changed();
+  }
+  private mark(key: AgentKey, id: string, entry: InterruptedTurns[string]) {
+    return this.saveTurns(key, {
       ...this.turns,
-      [key]: { ...this.turns[key], [id]: channel },
+      [key]: { ...this.turns[key], [id]: entry },
     });
+  }
+  /** Keeps a turn the change of harness stopped for the owner to resume or
+   * forget. */
+  private leave(key: AgentKey, id: string, current: InterruptedTurns[string]) {
+    const entry = switchedEntry(this.turns[key]?.[id] ?? current);
+    // Saved too, so it is offered again after a reload.
+    void this.mark(key, id, entry);
+    this.left = { ...this.left, [key]: { ...this.left[key], [id]: entry } };
+    // Asked again, though the owner resumed earlier turns.
+    this.resuming.delete(key);
   }
   private unmark(key: AgentKey, ids: readonly string[]) {
     const { [key]: turns = {}, ...rest } = this.turns;
@@ -1561,18 +2576,20 @@ export class AgentRunners {
   /** Saves `key`'s turns only: another program may run the others. */
   private saveTurns(key: AgentKey, turns: Interrupted) {
     this.turns = turns;
-    try {
-      this.host.interrupted.write(key, turns[key] ?? {});
-    } catch (error) {
-      console.warn("Agent turns in progress were not saved", error);
-    }
+    const saved = this.host.interrupted.write(key, turns[key] ?? {});
+    void saved.catch((error) =>
+      console.warn("Agent turns in progress were not saved", error),
+    );
+    return saved;
   }
   /** Reads each stream's missed events through `upper`, or its own `upper`
    * when that is a function, a window at a time,
    * and delivers them oldest first, in batches, saving its checkpoint after
    * each. A stream with an `overlap` keeps that many seconds below its
    * window open for its next read. A watch's streams are read one after
-   * another; once all of them are read, its live events that waited go on. */
+   * another; once all of them are read, its live events that waited go on.
+   * A failed history read leaves that stream for the next try, while the
+   * other streams go on. */
   private async readMissed(
     runner: Runner,
     pass: Pass,
@@ -1585,23 +2602,32 @@ export class AgentRunners {
       pass.community.controller.signal,
     ]);
     const name = () => this.host.agent(runner.key)?.name;
-    const read = async (filter: ReadFilter) => {
-      const events = await pass.community.session.read([filter], {
-        signal,
-        priority: "background",
-        fresh: true,
-        // Of every channel: a public one the session does not know yet too.
-        ...(filter["#h"] ? {} : { resolveChannels: true }),
-      });
-      signal.throwIfAborted();
-      // Only what the relay signed: a read also returns the owner's own
-      // messages not yet sent, which can be older than its page.
-      const signed = events.filter(hasEventProof) as RelayEvent[];
+    const read = (stream: Stream) => async (filter: ReadFilter) => {
+      // Only the relay's page: read() also adds events the session observed
+      // meanwhile and the owner's messages not yet sent, and an older one of
+      // those would page past events the relay has not returned yet.
       const agent = this.host.agent(runner.key);
+      const events = stream.private
+        ? agent && this.host.readPrivateMentions
+          ? await this.host.readPrivateMentions(agent, filter, signal)
+          : []
+        : await pass.community.session.readRemote([filter], {
+            signal,
+            priority: "background",
+            fresh: true,
+            // Of every channel: a public one the session does not know yet too.
+            ...(filter["#h"] ? {} : { resolveChannels: true }),
+          });
+      signal.throwIfAborted();
+      // Only what the relay signed.
+      const signed = events.filter(hasEventProof) as RelayEvent[];
       for (const event of signed)
         this.readAddressable.set(
           event,
-          !!agent && this.host.unattended(agent, event, false),
+          !!agent &&
+            this.host.unattended(agent, event, false) &&
+            // The owner's mentions stream gives the rest.
+            (!stream.private || !!this.host.ownerHidden?.(agent, event)),
         );
       return signed;
     };
@@ -1618,16 +2644,70 @@ export class AgentRunners {
               stream,
               this.checkpoints[stream.key],
               typeof upper === "number" ? upper : upper(stream),
-              read,
-            );
+              read(stream),
+            )
+              .then((window) => {
+                signal.throwIfAborted();
+                if (window && runner.readRetries.delete(stream.key))
+                  this.host.watchReadFailuresChanged();
+                return window;
+              })
+              .catch((error) => {
+                if (stream.private && !signal.aborted) {
+                  console.warn(
+                    `Agent ${name()} could not catch up its private mentions`,
+                    error,
+                  );
+                  return undefined;
+                }
+                if (signal.aborted || stream.mentions) throw error;
+                const object = pass.attention?.[slug];
+                if (!object) throw error;
+                const prior = runner.readRetries.get(stream.key);
+                const delay = Math.min(
+                  (prior?.delay ?? CATCH_UP_RETRY_MS / 2) * 2,
+                  CATCH_UP_RETRY_BASE_MAX_MS,
+                );
+                const failedAt = Date.now();
+                const failure = Object.freeze({
+                  agentKey: runner.key,
+                  watchSlug: slug,
+                  channelId: stream.channel ?? null,
+                  summary: watchReadErrorSummary(error),
+                  consecutiveFailures:
+                    (prior?.failure.consecutiveFailures ?? 0) + 1,
+                  failedAt,
+                  retryAt:
+                    failedAt + delay + Math.floor((delay * Math.random()) / 4),
+                });
+                runner.readRetries.set(stream.key, { object, delay, failure });
+                this.host.watchReadFailuresChanged();
+                console.warn(
+                  `Agent ${name()} could not catch up ${slug} in ${stream.channel ?? "all channels"}`,
+                  error,
+                );
+                return undefined;
+              });
             if (!window) break;
             if (window.skipped)
               console.warn(
                 `Agent ${name()} skipped the oldest events ${slug} missed: catch-up reads at most ${CATCH_UP_PAGES} pages`,
               );
             progress(stream.key, window.checkpoint);
-            const events = window.events.filter((event) =>
-              inStream(stream, event),
+            // A mention the owner's app would not hear for the owner, or
+            // from someone who can't direct the agent, wakes only watches,
+            // which their own pass reads: the mention pass passes it, so a
+            // full Interest cannot hold up the mentions, and the watch's own
+            // checkpoint moves past it. A one-to-one DM stays a mention.
+            const agent = this.host.agent(runner.key);
+            const events = window.events.filter(
+              (event) =>
+                inStream(stream, event) &&
+                (!stream.mentions ||
+                  (!!agent &&
+                    !!this.readAddressable.get(event) &&
+                    (this.takesAsMention(agent, event) ||
+                      (event.kind === 9 && this.host.dm(agent, event))))),
             );
             let skipped = window.skipped;
             for (let index = 0; index < events.length; ) {
@@ -1661,17 +2741,20 @@ export class AgentRunners {
               ),
             );
           }
-        const catching = new Set(runner.catching);
-        catching.delete(slug);
-        this.setCatching(runner, catching);
+        if (runner.catching.has(slug)) {
+          const catching = new Set(runner.catching);
+          catching.delete(slug);
+          this.setCatching(runner, catching);
+        }
       }
       pass.done = true;
-      pass.doneAt = Date.now();
+      pass.doneAt ??= Date.now();
     } catch (error) {
       if (signal.aborted) return;
       pass.failedAt = Date.now();
-      // Live events go on rather than wait for the next try.
-      this.setCatching(runner, new Set());
+      // Live events go on rather than wait for the next try. Mentions never
+      // wait, so their pass leaves the watches' catch-up alone.
+      if (!streams[0]?.mentions) this.setCatching(runner, new Set());
       console.warn(`Agent ${name()} could not catch up`, error);
     }
   }
@@ -1681,11 +2764,12 @@ export class AgentRunners {
    * goes to its watches a few at a time. Each watch they match gets one
    * job with all of its events, oldest first, so a long absence does not
    * cost a turn per message. One from before the listener started wakes only
-   * watches, so a mention from before the app listened is not answered late.
+   * watches, so a mention from before the app listened is not answered late;
+   * nor is one older than MISSED_MENTION_MAX_AGE.
    * A later one live would have heard, mentions too; catch-up may read it
    * before replay does, which then skips it as seen. Returns how many events
-   * were taken, or 0 when an edit since ends the pass: the next one reads them
-   * again. */
+   * were taken, or 0 when an edit since ends the watches' pass: the next one
+   * reads them again. */
   private async caughtUp(
     runner: Runner,
     pass: Pass,
@@ -1697,7 +2781,8 @@ export class AgentRunners {
     for (;;) {
       signal.throwIfAborted();
       const agent = this.host.ready(runner.key);
-      if (agent?.attention !== pass.attention) return 0;
+      if (!agent || (pass.attention && agent.attention !== pass.attention))
+        return 0;
       const taken = this.batch(runner, agent, pass, slug, events, skipped);
       if (taken) return taken;
       await new Promise<void>((resolve) => {
@@ -1750,11 +2835,13 @@ export class AgentRunners {
           done: new Set([...(fanning?.done ?? []), ...heard.discarded]),
         };
       }
-      const listened = event.created_at >= pass.community.connection.start;
+      const answerable =
+        event.created_at >= pass.community.connection.start &&
+        event.created_at >= seconds() - MISSED_MENTION_MAX_AGE;
       const triggers = heard.triggers.filter((trigger) =>
         trigger.type === "watch"
           ? !fanning?.done.has(trigger.slug) && this.missed(runner, trigger)
-          : !fanning && listened,
+          : !fanning && answerable,
       );
       if (heard.held) {
         if (!taken) this.fanOut(runner, agent, event, triggers, slug, skipped);
@@ -1901,21 +2988,50 @@ export class AgentRunners {
     const checkpoint = this.checkpoints[streamOf(runner.key, trigger)];
     return !!checkpoint && undelivered(checkpoint, trigger.event);
   }
+  /** Keep progress current during admission. A relay slice may arrive as
+   * several synchronous deliveries with different channel provenance. */
+  private batchCheckpoints(run: () => void) {
+    if (this.batchingCheckpoints) return run();
+    this.batchingCheckpoints = true;
+    try {
+      run();
+    } finally {
+      this.batchingCheckpoints = false;
+      if (this.heardCheckpointDirty && !this.checkpointFlushQueued) {
+        this.checkpointFlushQueued = true;
+        queueMicrotask(() => {
+          this.checkpointFlushQueued = false;
+          if (this.heardCheckpointDirty) this.saveCheckpoints();
+        });
+      }
+    }
+  }
   /** Saves the checkpoints of watches that still exist. Unsaved, catch-up
    * starts from the last saved one again, which `seen` dedupes until a
    * restart, and each stream's saved `heard` after one. */
   private saveCheckpoints() {
-    const keys = new Set(
-      this.host.records().flatMap((record) =>
+    this.heardCheckpointDirty = false;
+    const keys = new Set([
+      ...this.host.records().flatMap((record) =>
         // A record's `pubkey` is its membership's key.
         streamsOf({ key: record.pubkey, attention: record.attention }).map(
           (stream) => stream.key,
         ),
       ),
-    );
-    this.checkpoints = Object.fromEntries(
-      Object.entries(this.checkpoints).filter(([key]) => keys.has(key)),
-    );
+      // Mentions need no record: a membership added to a community has none
+      // until something is saved for it there.
+      ...[...this.runners.keys()].flatMap((key) => [
+        streamKey(key, MENTIONS),
+        streamKey(key, PRIVATE_MENTIONS),
+      ]),
+    ]);
+    // Only a stream that went is taken out: the record is kept otherwise.
+    if (Object.keys(this.checkpoints).some((key) => !keys.has(key))) {
+      this.checkpoints = Object.fromEntries(
+        Object.entries(this.checkpoints).filter(([key]) => keys.has(key)),
+      );
+    }
+    this.checkpointsShared = true;
     try {
       this.host.checkpoints.write(this.checkpoints);
     } catch (error) {
@@ -2075,20 +3191,34 @@ export class AgentRunners {
       else runner.classifyingIn.delete(interest);
     };
     count(1);
-    // Hands the room it holds to its queued job, or gives it back.
-    let reserved = true;
-    const unreserve = () => {
-      if (!reserved) return;
-      reserved = false;
-      runner.classifying -= inputs.length;
+    // Hands the queue and Interest room it holds to its queued job, or gives
+    // it back. Cancelled, it gives that back at once; its classifier keeps
+    // its in-flight place until it settles.
+    let roomHeld = true;
+    const release = () => {
+      if (!roomHeld) return;
+      roomHeld = false;
       count(-1);
+      runner.classifyingJobs.delete(job);
+    };
+    let classifying = true;
+    const unreserve = () => {
+      release();
+      if (!classifying) return;
+      classifying = false;
+      runner.classifying -= inputs.length;
     };
     const lifetime = runner.controller.signal;
-    // Whether this runner, as it is now, should still act on the event.
-    const live = () =>
-      !lifetime.aborted &&
+    // Source output belongs to its watch registration, which can survive a
+    // harness change. Event classification still belongs to its original run.
+    const sameRunner = () =>
       this.runners.get(runner.key) === runner &&
+      (trigger.type === "source" || !lifetime.aborted);
+    const live = () =>
+      sameRunner() &&
+      !this.cancelled.has(job) &&
       this.stillCurrent(runner, job);
+    runner.classifyingJobs.set(job, { live, release });
     // Checked as non-null by the caller.
     const classifier = trigger.watch.classifier as NonNullable<
       EventWatch["classifier"]
@@ -2109,9 +3239,10 @@ export class AgentRunners {
       try {
         await previous;
         const results = await outcomes;
-        // A retired or replaced runner keeps none of its work.
-        if (lifetime.aborted || this.runners.get(runner.key) !== runner) return;
+        if (!sameRunner()) return;
         unreserve();
+        // Cancelled with wake_cancel while its classifier ran.
+        if (this.cancelled.has(job)) return;
         if (trigger.type === "watch" || trigger.type === "source") {
           const [result] = results;
           if (result)
@@ -2140,7 +3271,11 @@ export class AgentRunners {
             object &&
             sourceCompleted(this.host.record(agent.key).sourceRuns, object)
           )
-            await this.completeSource(agent.key, object).catch((error) =>
+            await this.completeSource(
+              agent.key,
+              object,
+              job.matched?.revision,
+            ).catch((error) =>
               console.warn("Attention source completion was not saved", error),
             );
         }
@@ -2216,28 +3351,51 @@ export class AgentRunners {
     // An addressed event the owner's app hears for the owner never reaches a
     // watch. Only conversation starts a run, not an encrypted DM (kind 4) it
     // cannot read yet. A reaction to its message is not addressed, so a watch
-    // can still hear it.
-    if (addressable && addressedTo(event, agent.pubkey))
-      return CHAT_KINDS.includes(event.kind)
-        ? { triggers: [{ type: "mention", event }] }
-        : { triggers: [] };
-    // An agent whose Attention waits for startup holds what it would hear.
-    const waiting = !agent.attentionEnabled && this.starting();
+    // can still hear it. One from someone who can't direct the agent is heard
+    // as if untagged: a watch takes it only as what it watches for.
+    if (addressable && addressedTo(event, agent.pubkey)) {
+      if (!CHAT_KINDS.includes(event.kind)) return { triggers: [] };
+      if (this.takesAsMention(agent, event))
+        return { triggers: [{ type: "mention", event }] };
+    }
+    // Nor does one a plugin delivered as a mention.
+    if (runner.delivered.has(event.id)) return { triggers: [] };
+    // An agent whose Attention waits for startup, or for its attention on the
+    // relay, holds what it would hear.
+    const pending = !!agent.attentionPending;
+    const waiting = !agent.attentionEnabled && (pending || this.starting());
     if (!agent.attentionEnabled && !waiting) return { triggers: [] };
     const matches = this.watches(runner, agent).filter(
       ({ slug, watch }) => !done.has(slug) && watchMatches(watch, event),
     );
-    if (!matches.length) return { triggers: [] };
+    // While its relay set is read, its watches may differ from the ones
+    // here, so one none of them takes waits too: catch-up reads only up to
+    // the connect on a channel live covers, and the set's watches match it
+    // once it is read. Not one no watch could take, or in a channel it can't
+    // read.
+    if (!matches.length) {
+      if (
+        !(waiting && pending) ||
+        !watchable(event) ||
+        this.host.reads(agent, event) === false
+      )
+        return { triggers: [] };
+      this.heldPending.add(agent.key);
+      return { triggers: [], held: true };
+    }
     if (waiting) {
       // Not for a stream last seen hidden: Attention was off then, so showing
-      // it wakes nothing from before.
+      // it wakes nothing from before. While its relay set is read, a watch
+      // that set brings may still take it.
       const hidden = (match: (typeof matches)[number]) => {
         const key = streamOf(agent.key, { ...match, event });
         return !!key && !!this.checkpoints[key]?.hidden;
       };
       const discarded = matches.filter(hidden).map(({ slug }) => slug);
-      if (discarded.length === matches.length) return { triggers: [] };
-      this.heldForStartup = true;
+      if (discarded.length === matches.length && !pending)
+        return { triggers: [] };
+      if (pending) this.heldPending.add(agent.key);
+      else this.heldForStartup = true;
       return { triggers: [], held: true, discarded };
     }
     const reads = this.host.reads(agent, event);
@@ -2248,17 +3406,34 @@ export class AgentRunners {
         ? this.host.member(agent, { tags: [["h", watch.channel]] })
         : true,
     );
+    const triggers = matches.flatMap((match, index) =>
+      destinations[index] ? [{ type: "watch" as const, event, ...match }] : [],
+    );
     return {
-      triggers: matches.flatMap((match, index) =>
-        destinations[index]
-          ? [{ type: "watch" as const, event, ...match }]
-          : [],
-      ),
+      triggers,
       discarded: matches.flatMap(({ slug }, index) =>
         destinations[index] === false ? [slug] : [],
       ),
       ...(destinations.includes(undefined) ? { held: true as const } : {}),
     };
+  }
+  /** Whether a stopped turn may resume without the owner's answer: its
+   * sender may still direct the agent, and it is recent. */
+  private autoResumable(agent: Agent, event: RelayEvent) {
+    return (
+      this.takesAsMention(agent, event) &&
+      Date.now() / 1000 - event.created_at <= AUTO_RESUME_MAX_AGE_SECONDS
+    );
+  }
+  /** Whether a tagged chat event goes to the agent's mention path: one that
+   * may be its owner's (`mayDirect`), or in a DM its owner can't read, which
+   * no watch hears. */
+  private takesAsMention(agent: Agent, event: RelayEvent) {
+    return (
+      mayDirect(event, agent.owner, agent.pubkey, (pubkey) =>
+        this.host.profile?.(agent, pubkey),
+      ) || !!this.host.ownerHidden?.(agent, event)
+    );
   }
   /** The job as it should run now, or undefined when it should not run: a
    * watch's event is matched again against the agent's current attention, so
@@ -2266,6 +3441,7 @@ export class AgentRunners {
    * queued wakes nothing, even if it now matches again. */
   private current(runner: Runner, agent: Agent, job: Job): Job | undefined {
     const { trigger } = job;
+    if (job.guardedWake && !job.guardedWake.current()) return undefined;
     if (job.sourceCurrent && !job.sourceCurrent()) return undefined;
     if (trigger.type === "source" && job.matched) {
       const { object, epoch } = job.matched;
@@ -2325,6 +3501,7 @@ export class AgentRunners {
   /** Whether `job`, already started, should still run: the rule `current()`
    * applies to a queued job, asked again for work a type queued itself. */
   private stillCurrent(runner: Runner, job: Job) {
+    if (job.guardedWake && !job.guardedWake.current()) return false;
     const agent = this.host.agent(runner.key);
     if (!agent) return false;
     const { trigger } = job;
@@ -2349,10 +3526,11 @@ export class AgentRunners {
     );
   }
 
-  // Spec schedule rules: occurrence k is due at armed_at + k × interval, at most one
-  // runs when overdue, then the next is due interval after it ran. A timer with no
-  // saved state counts what was already due as used (see timerState). Checked as a
-  // run starts, so no timer has more than one occurrence waiting, and one removed,
+  // Spec schedule rules: occurrence k is due at armed_at + k × interval, or at
+  // the schedule's k-th local time. At most one runs when overdue, then the next
+  // is due an interval after it ran, or at the schedule's next local time. A
+  // timer with no saved state counts what was already due as used (see
+  // timerState). Checked as a run starts, so no timer has more than one occurrence waiting, and one removed,
   // disabled or expired meanwhile never runs. The longest-waiting timer runs first,
   // so one whose runs outlast its interval cannot hold back the others.
   private dueTimer(
@@ -2402,7 +3580,7 @@ export class AgentRunners {
     const ran = next && {
       ...next.state,
       used: next.state.used + 1,
-      nextDue: now + next.timer.interval_secs,
+      nextDue: nextOccurrence(next.timer, now),
     };
     if (next && ran)
       changed = {
@@ -2414,6 +3592,7 @@ export class AgentRunners {
     const { slug, timer, object } = next;
     const interest = agent.attention[`interest/${timer.interest_id}`]?.value;
     return {
+      wake: timerWakeId(slug, next.state.nextDue),
       trigger: {
         type: "timer",
         slug,
@@ -2421,12 +3600,302 @@ export class AgentRunners {
         ...(interest?.type === "interest" ? { interest } : {}),
         spent: timerSpent(timer, ran, ran.nextDue),
       },
-      matched: { object, epoch: runner.epoch },
+      matched: {
+        object,
+        epoch: runner.epoch,
+        revision: this.host.revision?.(agent.key, object.slug),
+      },
     };
   }
 
+  /** The id wake_list gives a waiting job, stable while it waits. */
+  private wakeId(job: Job) {
+    job.wake ??= `wake-${bytesToHex(crypto.getRandomValues(new Uint8Array(6)))}`;
+    return job.wake;
+  }
+  /** Why none of the agent's wakes can start now, if one stops them all. */
+  private wakesPaused(runner: Runner | undefined, agent: Agent | undefined) {
+    if (!runner || !agent)
+      return "This copy of the app is not running this agent.";
+    // The attention tools run only while Attention is shown, so from one
+    // this means its attention on the relay is not read yet or can't be.
+    if (!agent.attentionEnabled)
+      return agent.attentionPending
+        ? "Its attention is still loading; no watch or timer wakes until it is."
+        : agent.attentionProblem
+          ? `${agent.attentionProblem.replace(/\.$/, "")}. No watch or timer wakes until then.`
+          : "Attention is off; no watch or timer wakes.";
+    if (!this.host.ready(runner.key))
+      return "Its community is not connected; wakes start once it is.";
+    if (runner.transitioning)
+      return "Its agent type or provider is changing; wakes start after.";
+    if (runner.activityClaimed === false)
+      return "Another copy of the app holds this agent; wakes start there.";
+    return undefined;
+  }
+  /** The wakes the agent's watches and timers have running, queued or held:
+   * running first, then queued oldest first (a free Interest lane takes its
+   * oldest), then held. A wake its watch's change, removal or pause voided
+   * is left out: it never runs. */
+  wakes(key: AgentKey, filter: WakeFilter = {}): WakeList {
+    const runner = this.runners.get(key);
+    const agent = this.host.agent(key);
+    const paused = this.wakesPaused(runner, agent);
+    if (!runner || !agent) return { ...(paused ? { paused } : {}), wakes: [] };
+    const wakes: WakeSummary[] = [];
+    const busyLanes = [...runner.busy].filter((lane) => lane !== "mention");
+    const lanesFull = busyLanes.length >= INTEREST_LANES;
+    const ready = this.host.ready(key);
+    const add = (job: Job, state: WakeSummary["state"], reason?: string) => {
+      const wake = summary(job.trigger);
+      // One its watch's change, removal or pause voided never runs.
+      if (!wake || !this.current(runner, ready ?? agent, job)) return;
+      wakes.push({
+        id: this.wakeId(job),
+        ...wake,
+        state,
+        ...(reason ? { reason } : {}),
+      });
+    };
+    for (const { job, at } of runner.active.values()) {
+      const wake = summary(job.trigger);
+      if (wake)
+        wakes.push({
+          id: this.wakeId(job),
+          ...wake,
+          state: "running",
+          started_at: at,
+        });
+    }
+    for (const job of runner.queues.watch)
+      add(
+        job,
+        "queued",
+        runner.busy.has(`interest/${interestOf(job.trigger)}`)
+          ? "Waits for its Interest's running wake."
+          : lanesFull
+            ? `Waits for one of the ${INTEREST_LANES} attention lanes.`
+            : undefined,
+      );
+    for (const job of runner.later)
+      add(job, "queued", "Waits for room in the agent's queue.");
+    const timers = this.dueTimers(runner, agent);
+    wakes.push(...timers.filter((wake) => wake.state === "queued"));
+    // One whose run ended has its result discarded: it never runs.
+    for (const [job, { live }] of runner.classifyingJobs)
+      if (live()) add(job, "held", "Its watch's classifier is checking it.");
+    for (const { jobs } of runner.waiting.values())
+      for (const job of jobs)
+        add(job, "held", "Waits for its watch to finish catching up.");
+    wakes.push(...timers.filter((wake) => wake.state === "held"));
+    const unmatched = runner.held.size + runner.backlog.length;
+    return {
+      ...(paused ? { paused } : {}),
+      wakes: wakes.filter(
+        (wake) =>
+          (!filter.interest || wake.interest_id === filter.interest) &&
+          (!filter.watch || wake.watch === filter.watch),
+      ),
+      ...(unmatched ? { unmatched } : {}),
+    };
+  }
+  /** Each timer occurrence that is due and not running, with what it waits
+   * for, as `dueTimer` would find it. */
+  private dueTimers(runner: Runner, agent: Agent): WakeSummary[] {
+    // Off, none runs, as in dueTimer; its objects may be a stale snapshot.
+    if (!agent.attentionEnabled) return [];
+    const now = seconds();
+    const timers = this.host.timers(agent.key);
+    const due: WakeSummary[] = [];
+    for (const object of Object.values(agent.attention)) {
+      const timer = object.value;
+      if (timer.type !== "timer" || !timer.enabled) continue;
+      const state = timerState(timer, timers[object.slug], now);
+      if (now < state.nextDue || timerSpent(timer, state, now)) continue;
+      const member = timer.channel
+        ? this.host.member(agent, { tags: [["h", timer.channel]] })
+        : true;
+      const interest = timer.interest_id;
+      const lanes = [...runner.busy].filter((lane) => lane !== "mention");
+      // Held: waiting on something other than its turn in the lanes.
+      const [waits, reason] = interestPaused(agent.attention, interest)
+        ? ["held", "Its Interest is paused."]
+        : this.host.changing(agent.key)
+          ? ["held", "Waits for an attention change to save."]
+          : member === false
+            ? [
+                "held",
+                "Blocked: the agent is not a member of its delivery channel.",
+              ]
+            : member === undefined
+              ? ["held", "Waits for confirmed destination membership."]
+              : runner.busy.has(`interest/${interest}`) ||
+                  runner.queues.watch.some(
+                    (job) => interestOf(job.trigger) === interest,
+                  )
+                ? [
+                    "queued",
+                    "Waits for its Interest's running and queued wakes.",
+                  ]
+                : lanes.length >= INTEREST_LANES
+                  ? [
+                      "queued",
+                      `Waits for one of the ${INTEREST_LANES} attention lanes.`,
+                    ]
+                  : ["queued", undefined];
+      due.push({
+        id: timerWakeId(object.slug, state.nextDue),
+        watch: object.slug.replace(/^watch\//, ""),
+        interest_id: interest,
+        kind: "timer",
+        state: waits as WakeSummary["state"],
+        due_at: state.nextDue,
+        ...(reason ? { reason } : {}),
+      });
+    }
+    return due.sort((a, b) => (a.due_at ?? 0) - (b.due_at ?? 0));
+  }
+  /** The waiting job wake_list named `id`, with the list that holds it. */
+  private findWake(runner: Runner, agent: Agent, id: string) {
+    const lists: { list: Job[]; waiting?: string }[] = [
+      { list: runner.queues.watch },
+      { list: runner.later },
+      ...[...runner.waiting].map(([waiting, { jobs }]) => ({
+        list: jobs,
+        waiting,
+      })),
+    ];
+    for (const { list, waiting } of lists) {
+      const index = list.findIndex((job) => job.wake === id);
+      const job = list[index];
+      if (job && this.current(runner, agent, job))
+        return { list, index, job, waiting };
+    }
+    return undefined;
+  }
+  /** Takes the job `findWake` found out of its list, with the room it held. */
+  private take(
+    runner: Runner,
+    found: NonNullable<ReturnType<AgentRunners["findWake"]>>,
+  ) {
+    found.list.splice(found.index, 1);
+    if (found.list === runner.queues.watch) {
+      // It was charged to the rate when it queued; a later window owes it
+      // nothing.
+      const rate = runner.rates.watch;
+      if (
+        this.charged.get(found.job) === rate.windowStart &&
+        Date.now() - rate.windowStart < RATE_WINDOW_MS
+      )
+        rate.admitted = Math.max(0, rate.admitted - 1);
+    }
+    if (found.waiting === undefined) return;
+    const waiting = runner.waiting.get(found.waiting);
+    if (!waiting) return;
+    waiting.bytes -= sizeOf((found.job.trigger as WatchTrigger).event);
+    if (!waiting.jobs.length) runner.waiting.delete(found.waiting);
+  }
+  /** A wake's watch must be in `interest`, when one scopes the call. */
+  private wakeScope(wake: WakeSummary | undefined, interest?: string) {
+    if (interest && wake && wake.interest_id !== interest)
+      throw new AttentionError(
+        "wrong-scope",
+        `wake ${wake.id} belongs to Interest ${wake.interest_id}`,
+      );
+  }
+  /** Drops one queued or held event wake, or skips a due timer occurrence,
+   * which then counts as used, as if it ran. A running wake is not stopped. */
+  cancelWake(key: AgentKey, id: string, interest?: string): WakeSummary {
+    const runner = this.runners.get(key);
+    const agent = this.host.agent(key);
+    if (!runner || !agent)
+      throw new AttentionError("not-found", `no wake ${id}`);
+    const listed = this.wakes(key).wakes.find((wake) => wake.id === id);
+    this.wakeScope(listed, interest);
+    if (listed?.state === "running")
+      throw new AttentionError(
+        "invalid-operation",
+        `wake ${id} is running; it can't be cancelled`,
+      );
+    if (listed?.kind === "source")
+      throw new AttentionError(
+        "invalid-operation",
+        `wake ${id} is a source wake; disable its watch instead`,
+      );
+    if (listed?.kind === "timer") {
+      const slug = `watch/${listed.watch}`;
+      const timer = agent.attention[slug]?.value;
+      const saved = this.host.timers(key)[slug];
+      if (timer?.type !== "timer")
+        throw new AttentionError("not-found", `no wake ${id}`);
+      // Its saved progress is only this copy's to spend while its
+      // attention is live and it holds the agent.
+      const paused = this.wakesPaused(runner, agent);
+      if (paused)
+        throw new AttentionError(
+          "invalid-operation",
+          `can't cancel wake ${id} now: ${paused}`,
+        );
+      // A pending change may rearm, restart or remove it, as in dueTimer.
+      if (this.host.changing(key))
+        throw new AttentionError(
+          "invalid-operation",
+          `an attention change is saving; try cancelling wake ${id} again`,
+        );
+      const now = seconds();
+      const state = timerState(timer, saved, now);
+      this.host.progress(key, {
+        [slug]: {
+          seen: saved,
+          next: {
+            ...state,
+            used: state.used + 1,
+            nextDue: nextOccurrence(timer, now),
+          },
+        },
+      });
+      void this.drain(runner);
+      return listed;
+    }
+    const ready = this.host.ready(key);
+    const found = ready && this.findWake(runner, ready, id);
+    if (found) this.take(runner, found);
+    else {
+      const classifying = [...runner.classifyingJobs.keys()].find(
+        (job) => job.wake === id,
+      );
+      // Listed, it still waits, but only a ready agent's can be taken out.
+      if (!classifying && listed && !ready)
+        throw new AttentionError(
+          "invalid-operation",
+          `can't cancel wake ${id} now: ${this.wakesPaused(runner, agent) ?? "this agent can't take wakes now."}`,
+        );
+      if (!classifying || !listed)
+        throw new AttentionError("not-found", `no wake ${id}`);
+      // Its classifier still settles in order; its result is then dropped.
+      this.cancelled.add(classifying);
+      runner.classifyingJobs.get(classifying)?.release();
+    }
+    if (!listed) throw new AttentionError("not-found", `no wake ${id}`);
+    // Room it took may let held work, or a due timer behind it, in.
+    this.admit(runner);
+    void this.drain(runner);
+    return listed;
+  }
   /** Queues `job`, or drops it when the lane is full; returns whether queued. */
   private enqueue(runner: Runner, job: Job) {
+    // Like a tag, a mention a plugin delivered (`deliverMention`) means no
+    // watch turn for the same message.
+    if (
+      job.trigger.type === "watch" &&
+      runner.delivered.has(job.trigger.event.id)
+    )
+      return true;
+    if (job.trigger.type === "mention") {
+      runner.mentioned.set(job.trigger.event.id, job.trigger.event.created_at);
+      if (job.startupContext === undefined)
+        job.startupContext = job.trigger.resumed ? null : {};
+    }
     const now = Date.now();
     const lane = laneOf(job.trigger);
     const rate = runner.rates[lane];
@@ -2458,6 +3927,7 @@ export class AgentRunners {
       return false;
     }
     rate.admitted++;
+    this.charged.set(job, rate.windowStart);
     if (runner.activityClaimed) this.showWork(runner, job);
     queue.push(job);
     void this.drain(runner);
@@ -2469,20 +3939,51 @@ export class AgentRunners {
     const resumed = runner.queues.mention.flatMap(({ trigger }) =>
       trigger.type === "mention" && trigger.resumed ? [trigger.event.id] : [],
     );
+    for (const job of [...runner.queues.mention])
+      job.guardedWake?.drop("unavailable");
     runner.queues.mention.length = 0;
     if (forget && resumed.length) this.unmark(runner.key, resumed);
   }
 
-  private showWork(runner: Runner, job: Job) {
-    if (job.work || job.trigger.type !== "mention") return;
+  private showWork(runner: Runner, job: Job, destination?: ConversationWake) {
+    if (job.work) return;
+    const trigger = job.trigger;
+    const wake =
+      destination ??
+      (trigger.type === "plugin" || trigger.type === "attention"
+        ? trigger
+        : undefined);
+    const event =
+      trigger.type === "mention" ? trigger.event : wake && wakeAnchor(wake);
+    if (!event) return;
     const agent = this.host.agent(runner.key);
     const scope = agent && this.host.scope(agent);
-    const event = job.trigger.event;
     const channelId =
-      job.channelId ?? event.tags.find(([key]) => key === "h")?.[1];
+      wake?.channel ??
+      job.channelId ??
+      event.tags.find(([key]) => key === "h")?.[1];
     if (!scope || !channelId) return;
-    const threadRootId = threadReference(event)?.rootId;
     const channel = this.host.channel(agent, event);
+    // A mention's work is where its turn will be, by the turn's own rule:
+    // a thread on a top-level mention, from the start, or where a resumed
+    // turn was placed. `placed` moves it if a plugin places the turn
+    // elsewhere. A DM is answered at its top level, so its work stays there.
+    const place =
+      trigger.type === "mention" && channel?.channelType !== "dm"
+        ? placeOf(
+            trigger,
+            channelId,
+            channel?.channelType === "solo",
+            job.placed?.placement,
+          )
+        : undefined;
+    const threadRootId =
+      place && "root" in place ? place.root : threadReference(event)?.rootId;
+    const thread = place
+      ? "root" in place
+      : threadRootId &&
+        channel?.channelType !== "solo" &&
+        channel?.channelType !== "dm";
     const soloChat =
       channel?.channelType === "solo" &&
       !channel.cached &&
@@ -2495,18 +3996,44 @@ export class AgentRunners {
         agent: runner.member.pubkey,
         channelId,
         messageId: event.id,
+        ...(wake
+          ? {
+              syntheticMessage: true,
+              ...(trigger.type === "timer"
+                ? { attentionTimerId: trigger.slug }
+                : {}),
+              ...(wake.text ? { requestText: wake.text } : {}),
+            }
+          : {}),
         threadRootId: threadRootId ?? event.id,
-        ...(threadRootId ? { thread: true } : {}),
+        sourceRootId:
+          channel?.channelType === "solo" ||
+          channel?.channelType === "dm" ||
+          (wake && !wake.root)
+            ? null
+            : (threadRootId ?? event.id),
+        ...(thread ? { thread: true } : {}),
         ...(soloChat ? { soloChat: true } : {}),
         ...(soloChat && conversationName ? { conversationName } : {}),
       },
-      // Retry queues the same mention again. It was seen when first heard,
-      // so it is not marked again; its run saves it as working as any does.
-      () =>
-        void this.enqueue(runner, {
-          trigger: { type: "mention", event },
-          ...(job.channelId ? { channelId: job.channelId } : {}),
-        }),
+      // A resumed mention must not reuse its resume marker on retry.
+      addressed(trigger) && !job.guardedWake
+        ? () =>
+            void this.enqueue(runner, {
+              trigger:
+                trigger.type === "mention"
+                  ? { type: "mention", event: trigger.event }
+                  : trigger,
+              startupContext: job.startupContext,
+              ...(job.channelId ? { channelId: job.channelId } : {}),
+              ...(job.nativePlacement ? { nativePlacement: true } : {}),
+              ...(job.note ? { note: job.note } : {}),
+              ...(job.placed ? { placed: job.placed } : {}),
+            })
+        : undefined,
+      trigger.type === "mention"
+        ? { author: trigger.event.pubkey, text: trigger.event.content }
+        : undefined,
     );
     if (
       !soloChat &&
@@ -2547,8 +4074,11 @@ export class AgentRunners {
     runner.running = true;
     while (this.runners.get(runner.key) === runner) {
       const agent = this.host.ready(runner.key);
+      if (agent) delete runner.changed;
       const type = runner.type;
       const run = type?.run;
+      // A reload pauses new starts; custody and queued work wait for it.
+      if (!agent && type && run && this.retained(runner)) break;
       // An agent this copy cannot run is left to another copy of the app.
       if (!agent || !type || !run) {
         if (agent) {
@@ -2622,6 +4152,103 @@ export class AgentRunners {
     );
     return timer && { lane: lane(timer), job: timer };
   }
+  /** The membership's gateway route, this turn's context and its harness's
+   * upstream base, frozen before the type is asked to run, as `gateway`. A
+   * type that names no harness, whose harness this build gives no upstream
+   * (including any harness under an invalid runtime descriptor, which fails
+   * open), or whose harness the gateway doesn't enable for this membership
+   * keeps its existing behavior, without a notice. While an access check is
+   * in flight, such as the first one at cold start, the turn waits for it
+   * for up to `TURN_READINESS_WAIT_MS`, or until the turn is cancelled. A
+   * blocked `auth` route (a 401 or 403) then fails the turn, and so does one
+   * still pending after the wait, whose answer could yet be a denial. Any
+   * other blocked route runs it with its own configuration and none of the
+   * Buzz context, as `gatewayFallback`, and notes that on a mention's
+   * request. The choice is made here, before dispatch, so nothing is ever
+   * replayed. A turn whose access is revoked after dispatch is the harness's
+   * to fail visibly. An `attribution` type's turn never waits or fails here:
+   * it takes the route as it stands, and any blocked route, `auth` and
+   * `readiness_pending` included, runs it unattributed with a notice. A
+   * harness a plugin's list leaves out (`GatewayRoutes.excludes`) runs with
+   * its own configuration, without a notice, whatever the route: a turn
+   * waits for the list first, within the same cap, and then neither waits
+   * for nor rechecks an access check. An `attribution` turn doesn't wait for
+   * the list either: while it is unknown, the turn runs unattributed with
+   * `SELECTION_PENDING_NOTICE`, unless its route is already external. */
+  private async gatewayRouting(
+    agent: Agent,
+    type: RegisteredAgentType,
+    job: Job,
+    anchor: ConversationWake | undefined,
+    signal: AbortSignal,
+  ) {
+    const harness = type.gateway?.harness;
+    const upstream = harness && gatewayRoutes.upstream(harness);
+    if (!upstream) return {};
+    const attribution = type.gateway?.mode === "attribution";
+    // Attribution never holds a turn, for the plugin's list or an access
+    // check. A list that leaves this harness out, or a route already
+    // external, runs it on its own configuration without a notice. While the
+    // list is unknown, it runs unattributed with a notice that says only
+    // that, since no access check has gone out yet.
+    if (attribution) {
+      if (gatewayRoutes.excludes(harness)) return {};
+      if (gatewayRoutes.selecting) {
+        if (gatewayRoutes.routeFor(agent.key).kind === "external") return {};
+        const notice = SELECTION_PENDING_NOTICE;
+        job.work?.notice(notice);
+        return {
+          gatewayFallback: Object.freeze({
+            reason: "readiness_pending" as const,
+            notice,
+          }),
+        };
+      }
+    }
+    // One cap for the list and the access check together.
+    const wait = attribution
+      ? undefined
+      : AbortSignal.any([signal, AbortSignal.timeout(TURN_READINESS_WAIT_MS)]);
+    // The list first, so a harness it leaves out never waits for, or
+    // rechecks, an access check. A route already external, such as an
+    // unlisted community's, doesn't wait for the list.
+    if (
+      wait &&
+      gatewayRoutes.selecting &&
+      gatewayRoutes.routeFor(agent.key).kind !== "external"
+    ) {
+      await gatewayRoutes.selectionForTurn(wait);
+      signal.throwIfAborted();
+    }
+    // A harness the plugin's list leaves out keeps its own configuration
+    // whatever the route, so a partial list never fails its turns.
+    if (gatewayRoutes.excludes(harness)) return {};
+    // Attribution takes the route as it stands, while any check carries on
+    // for later turns.
+    const route = await gatewayRoutes.routeForTurn(agent.key, wait);
+    signal.throwIfAborted();
+    if (route.kind === "external") return {};
+    if (route.kind === "blocked") {
+      if (attribution) {
+        const notice = unattributedNotice(route.reason);
+        job.work?.notice(notice);
+        return {
+          gatewayFallback: Object.freeze({ reason: route.reason, notice }),
+        };
+      }
+      if (route.reason === "auth" || route.reason === "readiness_pending")
+        throw new Error(route.message);
+      const notice = fallbackNotice(route.reason);
+      job.work?.notice(notice);
+      return {
+        gatewayFallback: Object.freeze({ reason: route.reason, notice }),
+      };
+    }
+    if (!route.harnesses.includes(harness)) return {};
+    const turn = this.gatewayTurn(agent, job, anchor);
+    return { gateway: Object.freeze({ route, turn, upstream }) };
+  }
+
   /** Runs `job` in `lane`, holding the lane until it may take another. */
   private start(
     runner: Runner,
@@ -2632,20 +4259,26 @@ export class AgentRunners {
     job: Job,
   ) {
     runner.busy.add(lane);
+    if (lane !== "mention") runner.active.set(lane, { job, at: seconds() });
     this.noteWorking();
     if (job.trigger.type === "source") this.sourceJobs.set(job, agent.key);
-    const lifetime = runner.controller.signal;
+    const lifetime = AbortSignal.any([
+      runner.controller.signal,
+      runner.turns.signal,
+    ]);
     const signal = AbortSignal.any([
       lifetime,
       AbortSignal.timeout(type.timeoutMs ?? 60_000),
     ]);
-    const handle = this.handleFor(runner, agent, true, job.work);
     const anchor = conversationWake(job.trigger, "");
+    this.showWork(runner, job, anchor);
+    const handle = this.handleFor(runner, agent, true, job.work, lifetime);
     const destination = !addressed(job.trigger) ? anchor : undefined;
     const working = this.working(
       runner,
       anchor ? { ...job, trigger: anchor, channelId: anchor.channel } : job,
       agent,
+      lifetime,
     );
     const trigger = job.trigger;
     const named =
@@ -2653,6 +4286,7 @@ export class AgentRunners {
         ? (title: string) => this.host.named(agent, trigger.event, title)
         : undefined;
     let attempted = false;
+    let rootRefused = false;
     const woke = () => {
       attempted = true;
       if (!addressed(trigger) && job.matched)
@@ -2672,31 +4306,299 @@ export class AgentRunners {
     };
     const completion = Promise.resolve().then(async () => {
       this.assertProtected(agent, type, handle);
-      const pick = await pickFor(job.trigger, agent, type);
+      if (
+        trigger.type === "mention" &&
+        !(type.invocationRouting && this.host.routeConversation)
+      ) {
+        const { event } = trigger;
+        const thread = threadReference(event);
+        const channelId =
+          job.channelId ?? event.tags.find(([tag]) => tag === "h")?.[1];
+        if (
+          thread &&
+          channelId &&
+          hasInvocationIntent({
+            agent: agent.key,
+            owner: agent.owner,
+            invocationId: event.id,
+            event,
+            source: { channelId, root: thread.rootId },
+          })
+        )
+          throw new Error(
+            "Invocation routing is unavailable for this agent. Restore it and retry.",
+          );
+      }
+      // Asked while the turn starts; the harness reads it on delivery. A
+      // resumed mention keeps what its first turn was given, and a Solo
+      // chat's turns are at its top level, wherever a plugin would put them.
+      const mentionChannel =
+        trigger.type === "mention" &&
+        !trigger.resumed &&
+        trigger.event.pubkey === agent.owner
+          ? (job.channelId ?? channelOf(trigger.event))
+          : undefined;
+      const placing =
+        trigger.type === "mention" &&
+        mentionChannel &&
+        this.host.placeMention &&
+        this.host.flatChannel?.(agent, mentionChannel) !== true
+          ? this.host
+              .placeMention(agent, mentionChannel, trigger.event, signal)
+              .catch(() => ({}))
+          : undefined;
+      // Before any type code (its models included) runs for this turn.
+      const routing = await this.gatewayRouting(
+        agent,
+        type,
+        job,
+        anchor,
+        signal,
+      );
+      const owned = await pickFor(job.trigger, agent, type);
+      // A watch or timer run as a standalone turn keeps its own picks: the
+      // harness starts it on its default, so no route chooses for it.
+      const runsAlone = !addressed(trigger) && !anchor && !!type.runOnce;
+      const choose = runsAlone
+        ? undefined
+        : await this.host.route?.(
+            agent,
+            type,
+            trigger,
+            trigger.type === "mention"
+              ? {
+                  channelId: job.channelId ?? channelOf(trigger.event) ?? "",
+                  root:
+                    threadReference(trigger.event)?.rootId ?? trigger.event.id,
+                }
+              : anchor && {
+                  channelId: anchor.channel,
+                  ...(anchor.root ? { root: anchor.root } : {}),
+                },
+            owned,
+            signal,
+          );
+      // The harness's Stop for this request, once it offers one.
+      let harnessStop: (() => Promise<void>) | undefined;
+      let selecting = false;
+      let chosen: Promise<TurnPick | undefined> | undefined;
+      // Asked by the harness as the turn starts, once: Stop meanwhile ends
+      // the choice, and the request with it.
+      const route =
+        choose &&
+        (() =>
+          (chosen ??= (async () => {
+            const stop = new AbortController();
+            selecting = true;
+            job.work?.interruptible(async () => {
+              stop.abort(new Error("The owner stopped the request"));
+              await harnessStop?.().catch(() => {});
+            });
+            try {
+              const { routed, ended, ...pick } = await choose(
+                AbortSignal.any([lifetime, stop.signal]),
+              );
+              // The conversation's last routed turn ends with its work.
+              if (ended) void working.settled.then(ended, ended);
+              // The turn's activity says what its route chose, and why.
+              if (routed)
+                job.work?.notice(
+                  `${routed.route.label}${routed.fallback ? " fell back to" : " chose"} ${routed.label}${routed.rationale ? `: ${routed.rationale}` : ""}`,
+                );
+              return pick;
+            } catch (error) {
+              if (stop.signal.aborted) return undefined;
+              throw error;
+            } finally {
+              selecting = false;
+              if (harnessStop) job.work?.interruptible(harnessStop);
+            }
+          })()));
+      // A route's pick is the turn's, chosen as it starts.
+      const pick = route ? {} : owned;
       const start = await this.host.start(agent);
       if (!start.ok) throw new Error(start.reason);
       const team = this.host.team(agent.key);
+      let admission:
+        | ReturnType<NonNullable<RunnerHost["prepareSession"]>>
+        | undefined;
+      const prepareSession: NonNullable<
+        import("./types").Delivery["prepareSession"]
+      > = async (placement, deferred = false) => {
+        admission ??=
+          this.host.prepareSession?.(
+            agent,
+            type,
+            addressed(job.trigger) ? job.trigger : (anchor ?? job.trigger),
+            placement,
+            deferred ? lifetime : signal,
+          ) ?? Promise.resolve(undefined);
+        const admitted = await admission;
+        if (admitted) job.work?.associate(admitted.session);
+        return admitted
+          ? {
+              session: admitted.session,
+              ...(admitted.context ? { context: admitted.context } : {}),
+            }
+          : undefined;
+      };
+      const asked: import("./mention-placement").PlacedMention =
+        (await placing) ?? {};
       signal.throwIfAborted();
+      const placement = job.placed
+        ? job.placed.placement
+        : trigger.type === "mention" && mentionChannel
+          ? await this.placedIn(
+              runner,
+              mentionChannel,
+              trigger.event,
+              asked.placement,
+            )
+          : undefined;
+      signal.throwIfAborted();
+      // The turn's own notes: they go with this delivery, wherever the
+      // harness keys its conversation, and never to another request.
+      const notes = job.placed
+        ? (job.placed.notes ?? [])
+        : [job.note, asked.note].filter((text): text is string => !!text);
+      // Where the turn lives, decided once here for every harness: they take
+      // their session, context and default `send` target from it. Left to
+      // the harness (`turnOf`, by the same rule) when the channel's kind
+      // can't be read.
+      const place = await this.placeTurn(agent, job, placement, signal);
+      signal.throwIfAborted();
+      working.placed(
+        place,
+        placement || notes.length
+          ? {
+              ...(placement ? { placement } : {}),
+              ...(notes.length ? { notes } : {}),
+            }
+          : undefined,
+      );
+      // Most harnesses follow placement. A harness that decides its own reply
+      // root can supply that root without changing the session's notes address.
+      const startupContext = job.startupContext;
+      const placedInThread = placement && "root" in placement;
+      let checkedContext = false;
+      const startup =
+        trigger.type === "mention" && mentionChannel && startupContext
+          ? {
+              state: startupContext,
+              read: (
+                channel: string,
+                replyRoot?: string,
+                restored?: string,
+              ) => {
+                if (
+                  channel !== mentionChannel ||
+                  (replyRoot === undefined
+                    ? placedInThread
+                    : replyRoot !== trigger.event.id)
+                )
+                  return;
+                if (restored !== undefined) return restored;
+                if (checkedContext) return;
+                checkedContext = true;
+                return this.host.mentionContext?.(
+                  agent,
+                  mentionChannel,
+                  trigger.event,
+                );
+              },
+            }
+          : undefined;
+      signal.throwIfAborted();
+      const turnHandle =
+        notes.length || startup ? withNotes(handle, notes, startup) : handle;
+      // The gateway's context names the conversation the turn moved to.
+      const routed =
+        placement && routing.gateway
+          ? {
+              ...routing,
+              gateway: Object.freeze({
+                ...routing.gateway,
+                turn: this.gatewayTurn(agent, job, anchor, placement),
+              }),
+            }
+          : routing;
+      const routingTrigger = addressed(job.trigger) ? job.trigger : anchor;
+      const routeConversation = this.host.routeConversation;
       const delivery = Object.freeze({
         trigger: job.trigger,
+        ...(routingTrigger && routeConversation
+          ? {
+              routeConversation: async (
+                placement: Parameters<
+                  NonNullable<import("./types").Delivery["routeConversation"]>
+                >[0],
+                admissionSignal = signal,
+              ) => {
+                const route = await routeConversation(
+                  agent,
+                  type,
+                  routingTrigger,
+                  placement,
+                  admissionSignal,
+                  job.nativePlacement,
+                  routingTrigger.type === "mention"
+                    ? working.pinNativePlacement
+                    : undefined,
+                );
+                if (route) {
+                  admissionSignal.throwIfAborted();
+                  job.work?.routed(route);
+                } else if (routingTrigger.type === "mention") {
+                  admissionSignal.throwIfAborted();
+                  // Ordinary turns keep the best-effort recovery write. A
+                  // matching router awaits the pin when it chooses native.
+                  void working.pinNativePlacement();
+                  job.nativePlacement = true;
+                }
+                return route;
+              },
+            }
+          : {}),
+        ...(type.sessionAdmission ? { prepareSession } : {}),
+        ...(place ? { place } : {}),
+        ...(placement ? { placement } : {}),
         ...(job.channelId ? { channelId: job.channelId } : {}),
-        agent: handle,
+        ...routed,
+        agent: turnHandle,
         config: start.config,
         revisions: start.revisions,
         ...(start.synced && { synced: start.synced }),
         ...pick,
+        ...(route ? { route } : {}),
         ...(team ? { team } : {}),
         signal,
+        ...(job.guardedWake ? { accepted: job.guardedWake.accepted } : {}),
         workingUntil: working.hold,
         ...(job.work
           ? {
-              ignored: () => job.work?.remove(),
-              acknowledged: () => job.work?.started(),
+              ignored: (refusal?: MentionRefusal) => job.work?.remove(refusal),
+              acknowledged: (input?: Readonly<{ steering?: true }>) => {
+                job.work?.started();
+                job.work?.acknowledged(input);
+                void admission?.then((admitted) => admitted?.acknowledged());
+              },
               superseded: () => job.work?.supersede(),
-              interruptible: (stop: () => Promise<void>) =>
-                job.work?.interruptible(stop),
-              step: (tool: string, target?: string) =>
-                job.work?.step(tool, target),
+              interruptible: (stop: () => Promise<void>) => {
+                harnessStop = stop;
+                // While a route chooses, its Stop calls this one too.
+                if (!selecting) job.work?.interruptible(stop);
+              },
+              action: (eventId: string, observedAt?: number) =>
+                job.work?.action(eventId, observedAt),
+              step: (tool: string, target?: string, origin?: StepOrigin) =>
+                job.work?.step(tool, target, origin),
+            }
+          : {}),
+        ...(!job.work && type.sessionAdmission
+          ? {
+              acknowledged: () => {
+                void admission?.then((admitted) => admitted?.acknowledged());
+              },
             }
           : {}),
         ...(named ? { named } : {}),
@@ -2707,21 +4609,30 @@ export class AgentRunners {
             this.host.member(agent, wakeAnchor(destination)) === true),
       });
       const runOnce = type.runOnce?.bind(type);
-      if (addressed(trigger)) return invoke(delivery);
+      if (addressed(trigger)) {
+        if (job.guardedWake && !delivery.current()) return;
+        return invoke(delivery);
+      }
       if (anchor) {
         if (!delivery.current()) return;
         if (anchor.root) {
-          if (!(await this.rootInChannel(agent, anchor.channel, anchor.root)))
+          if (!(await this.rootInChannel(agent, anchor.channel, anchor.root))) {
+            rootRefused = true;
             throw new Error("The delivery root is not in its channel");
+          }
           if (!delivery.current()) return;
         }
-        const wakeText = () =>
-          wakePrompt(
+        const wakeText = async () => {
+          const text = await wakePrompt(
             handle,
             trigger,
             trigger.slug.replace(/^watch\//, ""),
             delivery.current,
+            { includeReview: !type.conversationAddsAttention },
           );
+          if (text !== undefined) job.work?.requestText(text);
+          return text;
+        };
         const text = await wakeText();
         if (!text || !delivery.current()) return;
         return invoke({
@@ -2749,6 +4660,8 @@ export class AgentRunners {
     });
     void working.settled
       .then(async () => {
+        job.guardedWake?.current();
+        job.guardedWake?.drop();
         this.sourceJobs.delete(job);
         if (
           lifetime.aborted ||
@@ -2766,30 +4679,78 @@ export class AgentRunners {
           trigger.type === "source" &&
           sourceCompleted(this.host.record(agent.key).sourceRuns, object)
         )
-          await this.completeSource(agent.key, object);
+          await this.completeSource(agent.key, object, job.matched?.revision);
         if (trigger.type === "timer")
-          await this.host.change(agent.key, (record) =>
-            record.attention[object.slug] === object &&
-            timerSpent(
-              trigger.timer,
-              timerState(
+          await this.host.change(
+            agent.key,
+            (record) =>
+              record.attention[object.slug] === object &&
+              timerSpent(
                 trigger.timer,
-                record.timers?.[object.slug],
+                timerState(
+                  trigger.timer,
+                  record.timers?.[object.slug],
+                  Math.floor(Date.now() / 1000),
+                ),
                 Math.floor(Date.now() / 1000),
-              ),
-              Math.floor(Date.now() / 1000),
-            )
-              ? setAttention(record, object.slug, null)
-              : record,
+              )
+                ? setAttention(record, object.slug, null)
+                : record,
+            false,
+            { slug: object.slug, head: job.matched?.revision },
           );
       })
       .catch((error) =>
         console.warn("Completed subscription was not removed", error),
       );
+    // Set only for a wake that delivers to a conversation.
+    const reported =
+      destination &&
+      trigger.type !== "mention" &&
+      trigger.type !== "plugin" &&
+      trigger.type !== "attention"
+        ? { key: `${agent.key}\0${trigger.slug}`, trigger, destination }
+        : undefined;
     // Handover expiry releases the queue, never the actual work's outcome.
     void completion.then(
-      () => working.release(),
-      (error) => working.release({ ok: false, error: message(error) }),
+      () => {
+        if (!attempted) job.work?.remove();
+        working.release();
+        if (reported) this.reportedWakes.delete(reported.key);
+      },
+      (error) => {
+        if (!attempted && !this.stillCurrent(runner, job)) job.work?.remove();
+        working.release({ ok: false, error: message(error) });
+        // A wake that fails before its turn is handed over has no harness to
+        // report it, so it says so where its turn would have been, once until
+        // one of its turns starts again.
+        if (
+          !reported ||
+          lifetime.aborted ||
+          this.reportedWakes.has(reported.key) ||
+          !this.stillCurrent(runner, job) ||
+          this.host.member(agent, wakeAnchor(reported.destination)) !== true
+        )
+          return;
+        this.reportedWakes.add(reported.key);
+        const what = reported.trigger.type === "timer" ? "timer" : "watch";
+        const slug = reported.trigger.slug.replace(/^watch\//, "");
+        // A root refused as not in its channel is not replied to.
+        const root = rootRefused ? undefined : reported.destination.root;
+        void handle
+          .publish({
+            kind: 9,
+            content: `⚠️ My ${what} ${slug} woke me but its turn couldn't start: ${message(error).slice(0, 500)}`,
+            tags: [
+              ["h", reported.destination.channel],
+              ...(root ? [["e", root, "", "reply"]] : []),
+              ["p", agent.owner],
+            ],
+          })
+          .catch((failure) =>
+            console.warn("A failed wake could not be reported", failure),
+          );
+      },
     );
     const aborted = new Promise<never>((_, reject) => {
       if (signal.aborted) reject(signal.reason);
@@ -2822,6 +4783,7 @@ export class AgentRunners {
           );
     void held.then(() => {
       runner.busy.delete(lane);
+      runner.active.delete(lane);
       this.noteWorking();
       void this.drain(runner);
     });
@@ -2833,151 +4795,20 @@ export class AgentRunners {
     agent: Agent,
     run = false,
     work?: ReturnType<LocalAgentActivity["begin"]>,
+    lifetime?: AbortSignal,
   ): AgentHandle {
-    // Taken now, as a type change replaces the controller.
-    const lifetime = runner.controller.signal;
-    const protection = this.host.protection?.(agent);
-    const settings = run ? this.host.settings?.() : undefined;
-    const handle = guarded(
+    return createRunnerHandle(
+      this.host,
+      runner,
+      agent,
       {
-        protection: protection && {
-          ...protection,
-          check: (action: ProtectionAction, signal: AbortSignal) =>
-            protection.check(action, AbortSignal.any([lifetime, signal])),
-        },
-        key: agent.key,
-        pubkey: agent.pubkey,
-        relay: agent.relay,
-        name: agent.name,
-        owner: agent.owner,
-        // What acts as the agent stops with it: a turn still working once it
-        // is deleted, removed from this community or retyped can't.
-        publish: async (event: AgentEventTemplate, check?: () => void) => {
-          lifetime.throwIfAborted();
-          const destination = event.tags?.find((tag) => tag[0] === "h")?.[1];
-          const ownReply =
-            event.kind === 9 && !!work && destination === work.channelId;
-          const sent = ownReply ? work.sending() : undefined;
-          try {
-            const published = await this.publish(
-              runner,
-              event,
-              lifetime,
-              check,
-            );
-            if (ownReply) {
-              const channel = this.host.channel(agent, published);
-              if (
-                channel?.channelType === "solo" &&
-                !channel.cached &&
-                !channel.pending &&
-                !channel.metadataPending
-              )
-                work.confirmSolo(channel.name ?? undefined);
-              work.reply(published.id);
-            }
-            return published;
-          } catch (error) {
-            const uncertain = ownReply && unconfirmedAgentEvent(error);
-            if (uncertain) work.reply(uncertain);
-            throw error;
-          } finally {
-            sent?.();
-          }
-        },
-        query: async (filters: readonly object[]) => {
-          lifetime.throwIfAborted();
-          return this.require().query(agent, filters);
-        },
-        searchProfiles: async (query: string, limit: number) => {
-          lifetime.throwIfAborted();
-          return this.require().searchProfiles(agent, query, limit);
-        },
-        upload: async (data: string, mime: string) => {
-          lifetime.throwIfAborted();
-          return this.require().upload(agent, data, mime);
-        },
-        media: async (url: string) => {
-          lifetime.throwIfAborted();
-          return this.require().media(agent, url);
-        },
-        gitAuth: async (owner: string, repo: string) => {
-          lifetime.throwIfAborted();
-          return this.require().gitAuth(agent, owner, repo);
-        },
-        remember: async (slug: string, body: string | null, after: number) => {
-          lifetime.throwIfAborted();
-          const event = await this.require().remember(agent, slug, body, after);
-          this.host.remembered(agent.key, slug, body);
-          return event;
-        },
-        agentTypes: () => this.host.agentTypes(),
-        // Drafts outlive the run's handover deadline, as a turn still working may
-        // submit one, but not the agent or its type.
-        createAgent: async (input: AgentCreationInput) => {
-          lifetime.throwIfAborted();
-          return this.host.createAgent(agent, input);
-        },
-        updateAgent: async (input: AgentUpdateInput) => {
-          lifetime.throwIfAborted();
-          return this.host.updateAgent(agent, input);
-        },
-        readAgents: (target?: string) => {
-          lifetime.throwIfAborted();
-          return this.host.readAgents(agent, target);
-        },
-        readTeams: async (target?: string) => {
-          lifetime.throwIfAborted();
-          return this.host.readTeams(agent, target);
-        },
-        updateTeam: async (input: TeamUpdateInput) => {
-          lifetime.throwIfAborted();
-          return this.host.updateTeam(agent, input);
-        },
-        // Only a run hands off or manages plugins: through `Agents.handle` a
-        // plugin's call would read as the agent's own.
-        ...(run && {
-          plugins: this.host.plugins?.(agent),
-          handoff: (handoff: AgentHandoff) => {
-            lifetime.throwIfAborted();
-            this.host.handoff(agent, handoff);
-          },
-        }),
-        templates: () => this.host.templates(agent),
-        tabs: () => this.host.tabs(agent),
-        // Only a run's: a plugin acting through the agent doesn't get them.
-        ...(settings && { settings }),
-        notes: (channelId: string, root?: string) => {
-          const pending = runner.notes.get(channelId) ?? [];
-          const matches = (note: { root: string | undefined }) =>
-            root === undefined || note.root === root;
-          const notes = pending.filter(matches);
-          const kept = pending.filter((note) => !matches(note));
-          if (kept.length) runner.notes.set(channelId, kept);
-          else runner.notes.delete(channelId);
-          return notes.map((note) => note.text);
-        },
-        attention: this.attention(agent.key, lifetime),
+        wakes: (key, filter) => this.wakes(key, filter),
+        cancelWake: (key, id, interest) => this.cancelWake(key, id, interest),
       },
-      () => lifetime.throwIfAborted(),
+      run,
+      work,
+      lifetime,
     );
-    return Object.freeze({
-      ...handle,
-      // Compensation for an undelivered request can settle after retirement.
-      // It only returns local notes to this runner; acting as the agent stays
-      // guarded by the old lifetime above.
-      restoreNotes: (
-        channelId: string,
-        notes: readonly string[],
-        root?: string,
-      ) => {
-        if (notes.length)
-          runner.notes.set(channelId, [
-            ...notes.map((text) => ({ text, root })),
-            ...(runner.notes.get(channelId) ?? []),
-          ]);
-      },
-    });
   }
 
   /** Counts a run as working until it and everything it handed to
@@ -2987,9 +4818,11 @@ export class AgentRunners {
    * activity stays on this device. */
   private working(
     runner: Runner,
-    { trigger, channelId, work }: Job,
+    job: Job,
     agent: Agent,
+    lifetime: AbortSignal,
   ) {
+    const { trigger, channelId, nativePlacement, work } = job;
     work?.started();
     // A plugin wake types where it posts: its thread, a Solo chat, or the
     // channel explicitly addressed by a subscription, never its own id.
@@ -3005,40 +4838,63 @@ export class AgentRunners {
       event && (channelId ?? event.tags.find((tag) => tag[0] === "h")?.[1]);
     // Saved while it works, so a reload that stops it gives it again. A
     // plugin's wake has no event to read again.
-    const resumable =
-      trigger.type === "mention" && runner.type?.resumes
-        ? trigger.event.id
-        : undefined;
-    if (resumable) this.mark(runner.key, resumable, channel ?? "");
+    const mentionId = trigger.type === "mention" ? trigger.event.id : undefined;
+    const resumable = runner.type?.resumes ? mentionId : undefined;
+    let savedNative: Promise<void> | undefined;
     let typing: (() => void) | undefined;
+    // The turn's place, once the run has worked it out.
+    let place: TurnPlace | undefined;
+    // What a plugin gave it, saved with it so it resumes with them.
+    let given = job.placed;
+    const entry = (native: boolean): InterruptedTurns[string] =>
+      given
+        ? {
+            channel: channel ?? "",
+            ...(native ? {} : { placement: "pending" as const }),
+            mention: given,
+          }
+        : native
+          ? (channel ?? "")
+          : { channel: channel ?? "", placement: "pending" };
+    if (resumable) this.mark(runner.key, resumable, entry(!!nativePlacement));
+    else if (trigger.type === "mention" && trigger.resumed)
+      this.unmark(runner.key, [trigger.event.id]);
     const beginTyping = () => {
       if (typing || !event || !channel) return;
+      // Where the turn lives, when the run decided it; otherwise read the
+      // same way the harness does.
+      const at = place;
+      const placed =
+        at &&
+        "root" in at &&
+        at.root !== (threadReference(event)?.rootId ?? event.id)
+          ? { id: at.root, tags: [["h", at.channel]] }
+          : event;
       typing = pulseTyping(
         // Straight to custody, so pulses stay out of what it wrote.
         async (pulse) => this.require().publish(runner.member, pulse),
-        // Where its turn answers, read the same way.
-        this.host
-          .soloChat(agent, channel, runner.controller.signal)
-          .then((flat) => {
-            if (wake && !wakeLands(wake, flat))
-              throw new Error("The wake has no conversation here");
-            return flat || wake?.topLevel === true;
-          }),
-        event,
-        channel,
+        at
+          ? Promise.resolve("topLevel" in at)
+          : this.host.soloChat(agent, channel, lifetime).then((flat) => {
+              if (wake && !wakeLands(wake, flat))
+                throw new Error("The wake has no conversation here");
+              return flat || wake?.topLevel === true;
+            }),
+        placed,
+        at?.channel ?? channel,
         runner.typing,
       );
     };
     let holds = 1;
     let outcome: WorkOutcome = { ok: true };
-    const lifetime = runner.controller.signal;
+    const halted = runner.turns.signal;
     let stopped!: () => void;
     const settled = new Promise<void>((resolve) => {
       stopped = resolve;
     });
     runner.working++;
     this.noteWorking();
-    const stop = () => {
+    const stop = (switched = false) => {
       if (holds < 0) return;
       holds = -1;
       stopped();
@@ -3046,11 +4902,13 @@ export class AgentRunners {
       runner.working--;
       this.noteWorking();
       typing?.();
-      if (resumable) this.unmark(runner.key, [resumable]);
+      if (switched && mentionId)
+        this.leave(runner.key, mentionId, entry(!!job.nativePlacement));
+      else if (resumable) this.unmark(runner.key, [resumable]);
     };
     const abort = () => {
       work?.remove();
-      stop();
+      stop(halted.aborted && !runner.controller.signal.aborted);
     };
     lifetime.addEventListener("abort", abort, { once: true });
     const release = (result?: unknown) => {
@@ -3083,6 +4941,27 @@ export class AgentRunners {
       }
     };
     return {
+      placed: (
+        decided: TurnPlace | undefined,
+        mention: InterruptedMention | undefined,
+      ) => {
+        place = decided;
+        given = mention;
+        if (mention && resumable && holds > 0)
+          this.mark(
+            runner.key,
+            resumable,
+            entry(!!nativePlacement || savedNative !== undefined),
+          );
+        // Its activity follows, as the typing does.
+        if (decided && trigger.type === "mention")
+          work?.placed("root" in decided ? decided.root : undefined);
+      },
+      pinNativePlacement: () => {
+        if (holds <= 0 || !resumable || nativePlacement) return;
+        savedNative ??= this.mark(runner.key, resumable, entry(true));
+        return savedNative;
+      },
       ok: () => outcome.ok && !outcome.stopped,
       /** Settles once the run and all it handed off have, or it is retired. */
       settled,
@@ -3098,23 +4977,27 @@ export class AgentRunners {
     };
   }
 
-  private claimed(runner: Runner, held: boolean) {
+  /** `lost` unless custody is only uncertain, as when a claim failed. */
+  private claimed(runner: Runner, held: boolean, lost = !held) {
     const before = this.runs(runner.key);
     runner.mayHold = held;
     runner.asked = true;
+    runner.custodyUnknown = !held && !lost;
     this.heldChanged(runner, before);
+    if (lost && !this.runs(runner.key)) this.releaseFollowUps(runner.key);
     if (before !== this.runs(runner.key)) this.host.ownershipChanged?.();
     return held;
   }
   private claim(runner: Runner) {
     return this.custodied(runner.member.pubkey, async () => {
       try {
-        return this.claimed(
-          runner,
-          (await this.host.custody?.claim(runner.member.pubkey)) ?? false,
-        );
+        const held =
+          (await this.host.custody?.claim(runner.member.pubkey)) ?? false;
+        // Another copy holds it: that copy may run its turns meanwhile.
+        if (!held) this.lostTo(runner.member.pubkey);
+        return this.claimed(runner, held);
       } catch (error) {
-        this.claimed(runner, false);
+        this.claimed(runner, false, false);
         // Uncertain custody must not admit a stale protection policy.
         console.warn(
           `Agent ${this.host.agent(runner.key)?.name} was not claimed`,
@@ -3149,12 +5032,12 @@ export class AgentRunners {
   /** Claims exclusively for a provider migration. Unlike turn execution,
    * uncertainty is unsafe here because changing native type is destructive. */
   private claimForRetype(runner: Runner) {
-    return this.custodied(runner.member.pubkey, async () =>
-      this.claimed(
-        runner,
-        (await this.host.custody?.claim(runner.member.pubkey)) ?? false,
-      ),
-    );
+    return this.custodied(runner.member.pubkey, async () => {
+      const held =
+        (await this.host.custody?.claim(runner.member.pubkey)) ?? false;
+      if (!held) this.lostTo(runner.member.pubkey);
+      return this.claimed(runner, held);
+    });
   }
   private async release(runner: Runner) {
     if (!runner.mayHold) return;
@@ -3172,179 +5055,66 @@ export class AgentRunners {
     });
   }
 
-  private async rootInChannel(
-    member: Membership,
+  /** A placer's thread as the agent can read it: the thread of a message
+   * in the mention's channel, by that thread's root. Anything else keeps
+   * the native place. */
+  private async placedIn(
+    runner: Runner,
     channel: string,
-    root: string,
-  ) {
-    const roots = await this.require().query(member, [
-      { ids: [root], kinds: [9, 40002], "#h": [channel], limit: 1 },
-    ]);
-    return roots.some(
-      (event) =>
-        event.id === root &&
-        [9, 40002].includes(event.kind) &&
-        channelOf(event) === channel,
-    );
+    event: RelayEvent,
+    placement: MentionPlacement | undefined,
+  ): Promise<MentionPlacement | undefined> {
+    if (!placement || !("root" in placement)) return placement;
+    try {
+      const [found] = (
+        await this.require().query(runner.member, [
+          {
+            ids: [placement.root],
+            kinds: [9, 40002],
+            "#h": [channel],
+            limit: 1,
+          },
+        ])
+      ).filter(
+        (root) =>
+          root.id === placement.root &&
+          [9, 40002].includes(root.kind) &&
+          channelOf(root) === channel,
+      );
+      const root = (
+        found &&
+        (threadReference(found)?.rootId ?? found.id)
+      )?.toLowerCase();
+      return root && root !== event.id ? { root } : undefined;
+    } catch (error) {
+      console.warn("A placed mention's thread could not be read", error);
+      return undefined;
+    }
   }
 
-  /** The agent's attention as its handle offers it, until `lifetime` ends.
-   * Reads the saved record each call, so it is current however long the run
-   * lasts. */
-  private attention(key: AgentKey, lifetime: AbortSignal): AgentAttention {
-    const record = () => this.host.record(key);
-    return guarded(
-      {
-        enabled: () => this.host.attentionShown(),
-        classifier: () => this.host.classifier(),
-        show: async (slug: string, interest?: string) => {
-          const result = await show(record(), slug, seconds(), interest);
-          const object = result.object;
-          const agent = this.host.agent(key);
-          if (
-            !agent ||
-            !object ||
-            object.type === "interest" ||
-            !object.channel
-          )
-            return result;
-          const member = this.host.member(agent, {
-            tags: [["h", object.channel]],
-          });
-          if (member === true && object.root) {
-            let valid: boolean;
-            try {
-              valid = await this.rootInChannel(
-                agent,
-                object.channel,
-                object.root,
-              );
-            } catch {
-              return {
-                ...result,
-                delivery: {
-                  status: "held" as const,
-                  reason:
-                    "Could not verify the delivery root. Retry when relay reads are available; you can still edit or disable this watch.",
-                },
-              };
-            }
-            if (!valid)
-              return {
-                ...result,
-                delivery: {
-                  status: "blocked" as const,
-                  reason:
-                    "Delivery root was not found in its channel. Set root to an accessible message in that channel or remove root for channel-level delivery. Rearm a spent timer to retry it.",
-                },
-              };
-          }
-          return member === true
-            ? result
-            : {
-                ...result,
-                delivery:
-                  member === undefined
-                    ? {
-                        status: "held" as const,
-                        reason: "Waiting for confirmed destination membership.",
-                      }
-                    : {
-                        status: "blocked" as const,
-                        reason:
-                          "Agent is not a member of the delivery channel.",
-                      },
-              };
-        },
-        interests: (search?: string) => interestIds(record(), search),
-        watches: (filter: WatchFilter = {}) =>
-          watchSummaries(record(), filter, seconds()),
-        write: async (
-          slug: string,
-          value: AttentionValue | null,
-          options: WriteOptions,
-          check?: () => void,
-        ) => {
-          // The token is checked against the newest saved record, in turn
-          // with the other changes to it, so no change lands between.
-          const after = await this.host.change(key, async (before) => {
-            lifetime.throwIfAborted();
-            check?.();
-            const next = await checkedWrite(
-              before,
-              slug,
-              value,
-              options,
-              seconds(),
-            );
-            lifetime.throwIfAborted();
-            check?.();
-            return next;
-          });
-          return show(after, slug, seconds());
-        },
-      },
-      () => lifetime.throwIfAborted(),
-    );
+  /** The gateway's context for this turn, in the conversation a plugin
+   * placed the mention in when it did. */
+  private gatewayTurn(
+    agent: Agent,
+    job: Job,
+    anchor: ConversationWake | undefined,
+    placement?: MentionPlacement,
+  ) {
+    return turnContextFor(job.trigger, {
+      channelId: job.channelId,
+      wake: anchor,
+      flat: (channelId) => this.host.flat(agent, channelId),
+      ...(placement ? { placement } : {}),
+    });
+  }
+
+  private rootInChannel(member: Membership, channel: string, root: string) {
+    return rootInChannel(this.host, member, channel, root);
   }
 
   private require() {
-    if (!this.host.custody)
-      throw new Error("Agents run only in the desktop app");
-    return this.host.custody;
+    return requireCustody(this.host);
   }
-  private async publish(
-    runner: Runner,
-    event: AgentEventTemplate,
-    lifetime: AbortSignal,
-    check?: () => void,
-  ) {
-    const channel = event.tags?.find((tag) => tag[0] === "h")?.[1];
-    const agent = this.host.agent(runner.key);
-    // The relay takes a reply in a starting chat only once it confirms it;
-    // a failed start leaves the relay to refuse it.
-    if (channel && agent) {
-      await this.host.starting?.(agent, channel)?.catch(() => {});
-      lifetime.throwIfAborted();
-    }
-    check?.();
-    return this.require().publish(runner.member, event);
-  }
-}
-
-const AsyncFunction = (async () => {}).constructor;
-
-/** `target`, with `live()` checked before each of its calls, however deep:
- * its async methods reject when it fails, and the others throw. */
-function guarded<T extends object>(target: T, live: () => void): T {
-  return Object.freeze(
-    Object.fromEntries(
-      Object.entries(target).map(([key, value]) => [
-        key,
-        typeof value !== "function"
-          ? value && typeof value === "object"
-            ? Array.isArray(value)
-              ? Object.freeze(
-                  value.map((item) =>
-                    item && typeof item === "object"
-                      ? guarded(item, live)
-                      : item,
-                  ),
-                )
-              : guarded(value, live)
-            : value
-          : value.constructor === AsyncFunction
-            ? async (...args: unknown[]) => {
-                live();
-                return value(...args);
-              }
-            : (...args: unknown[]) => {
-                live();
-                return value(...args);
-              },
-      ]),
-    ),
-  ) as T;
 }
 
 /** Runs a standalone turn with a signal that also aborts

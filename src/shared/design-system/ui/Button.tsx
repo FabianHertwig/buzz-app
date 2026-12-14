@@ -2,6 +2,7 @@ import { Button as BaseButton } from "@base-ui/react/button";
 import { CircleNotchIcon } from "../icons/index";
 import type { ComponentProps, ReactNode } from "react";
 import { Tooltip, type HintTiming } from "./Tooltip";
+import { bool, fn, node, oneOf, pluginProps, str } from "../plugin-props";
 
 type ButtonVariant =
   | "prominent"
@@ -11,6 +12,7 @@ type ButtonVariant =
   | "ghost"
   | "destructive"
   | "outline"
+  | "outline-subtle"
   | "attention"
   | "glass"
   | "glass-ghost"
@@ -95,8 +97,11 @@ export function Button({
           ? "prominent"
           : variant === "quiet" || variant === "subtle-muted"
             ? "subtle"
-            : variant
+            : variant === "outline-subtle"
+              ? "outline"
+              : variant
       }
+      data-outline-subtle={variant === "outline-subtle" || undefined}
       data-muted={variant === "subtle-muted" || undefined}
       data-size={size === "compact" ? "sm" : size === "default" ? "md" : size}
       data-button-shape={shape}
@@ -132,3 +137,23 @@ export function Button({
     control
   );
 }
+
+export const plugin = pluginProps<ButtonProps>()({
+  children: node,
+  variant: oneOf(
+    "prominent",
+    "subtle",
+    "ghost",
+    "destructive",
+    "outline-subtle",
+  ).or("subtle"),
+  size: oneOf("xs", "sm", "md").or("md"),
+  shape: oneOf("capsule", "control").or("capsule"),
+  loading: bool.or(false),
+  disabled: bool.or(false),
+  type: oneOf("button", "submit", "reset").or("button"),
+  form: str,
+  onClick: fn,
+  title: str,
+  "aria-label": str,
+});

@@ -8,3 +8,7 @@ snapshot/comment metadata themselves, then invoke production preparation.
 These fixtures exercise decoding, structural metadata cleanup, preservation of
 animation containers and the WebKit lossless WebP worker. They are not live
 relay acceptance or maximum-size evidence.
+
+`portrait.png` is a `564×1002` portrait-aspect image retained from an earlier
+shell background (see `NOTICE.md`) for gallery, inline-media, and thread
+performance tests.

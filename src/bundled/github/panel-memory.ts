@@ -23,10 +23,13 @@ export type PanelMemory = Readonly<{
   ): Readonly<{
     view?: PanelView | undefined;
     review?: ReviewDraft | undefined;
+    comment?: string | undefined;
   }>;
   setView(url: string, view: PanelView, channelId?: string): void;
   /** Undefined forgets the draft. */
   setReview(url: string, review: ReviewDraft | undefined): void;
+  /** The unsent top-level comment; empty forgets it. */
+  setComment(url: string, comment: string): void;
 }>;
 
 /** GitHub names are not case-sensitive, so one key holds every casing, as in
@@ -39,6 +42,7 @@ const keyOf = (url: string) => {
 export function createPanelMemory(): PanelMemory {
   const views = new Map<string, PanelView>();
   const reviews = new Map<string, ReviewDraft>();
+  const comments = new Map<string, string>();
   const viewKey = (key: string, channelId = "") => `${channelId} ${key}`;
   return {
     get(url, channelId) {
@@ -47,6 +51,7 @@ export function createPanelMemory(): PanelMemory {
         ? {
             view: views.get(viewKey(key, channelId)),
             review: reviews.get(key),
+            comment: comments.get(key),
           }
         : {};
     },
@@ -59,6 +64,12 @@ export function createPanelMemory(): PanelMemory {
       if (!key) return;
       if (review) reviews.set(key, review);
       else reviews.delete(key);
+    },
+    setComment(url, comment) {
+      const key = keyOf(url);
+      if (!key) return;
+      if (comment.trim()) comments.set(key, comment);
+      else comments.delete(key);
     },
   };
 }

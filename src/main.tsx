@@ -13,7 +13,11 @@ import { useKeyboardFocusVisibility } from "./shared/design-system/useKeyboardFo
 import { useRejectUnclaimedDrops } from "./features/messages/use-file-drop";
 import { TooltipProvider } from "./shared/design-system/ui/Tooltip";
 import { clearReactDevMeasures } from "./features/developer/react-dev-timing";
-import { showStartupFailure, startupHandedToReact } from "./app/launch";
+import {
+  showStartupFailure,
+  startupHandedToReact,
+  startupUnsupported,
+} from "./app/launch";
 
 // React dev builds otherwise fill the User Timing buffer without limit.
 if (import.meta.env.DEV) clearReactDevMeasures();
@@ -28,37 +32,39 @@ if (!container) {
 // It settles, with localStorage at worst, so the window always starts.
 // What stops startup shows "Buzz couldn’t open" from public/launch-init.js
 // instead of a stuck launch or empty window; what unmounts the whole app once
-// its launch has ended shows "Buzz stopped working" there.
-void loadAgentStorage().finally(() => {
-  try {
-    const services = createServices();
-    const root = createRoot(container, {
-      onUncaughtError: (error, info) =>
-        showStartupFailure(error, info.componentStack),
-    });
-    function HostApp() {
-      useKeyboardFocusVisibility();
-      useRejectUnclaimedDrops();
-      return (
-        <TooltipProvider>
-          <App services={services} />
-        </TooltipProvider>
-      );
-    }
-    root.render(
-      <StrictMode>
-        <HostApp />
-      </StrictMode>,
-    );
-    startupHandedToReact();
-
-    if (import.meta.hot) {
-      import.meta.hot.dispose(() => {
-        root.unmount();
-        void services.dispose().catch(console.error);
+// its launch has ended shows "Buzz stopped working" there. A web engine too
+// old for Buzz already shows that there, so nothing starts.
+if (!startupUnsupported())
+  void loadAgentStorage().finally(() => {
+    try {
+      const services = createServices();
+      const root = createRoot(container, {
+        onUncaughtError: (error, info) =>
+          showStartupFailure(error, info.componentStack),
       });
+      function HostApp() {
+        useKeyboardFocusVisibility();
+        useRejectUnclaimedDrops();
+        return (
+          <TooltipProvider>
+            <App services={services} />
+          </TooltipProvider>
+        );
+      }
+      root.render(
+        <StrictMode>
+          <HostApp />
+        </StrictMode>,
+      );
+      startupHandedToReact();
+
+      if (import.meta.hot) {
+        import.meta.hot.dispose(() => {
+          root.unmount();
+          void services.dispose().catch(console.error);
+        });
+      }
+    } catch (error) {
+      showStartupFailure(error);
     }
-  } catch (error) {
-    showStartupFailure(error);
-  }
-});
+  });

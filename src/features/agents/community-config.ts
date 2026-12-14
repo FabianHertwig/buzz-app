@@ -1,5 +1,8 @@
 // Wires config channels into one bound community: the relay's support check,
 // then for each agent its config channel, live sync, and online saves.
+import { listOf } from "./mcp-servers";
+import { notesOf } from "./plugin-notes";
+import { onRecommended, PRESET } from "./recommended";
 import type { RelayEvent } from "../relay/events";
 import type { RelaySession } from "../relay/session";
 import {
@@ -37,6 +40,7 @@ import {
   type Saved,
   type WriteSide,
 } from "./config-writes";
+import { publishedRoute } from "./synced-route";
 import { discoverTeams, type SyncedTeams } from "./team-config";
 import { type TeamEdit, teamOps } from "./team-ops";
 
@@ -74,6 +78,7 @@ export function fields(
     return { version: 1, text: typeof text === "string" ? text : "" };
   }
   const schema = agent.schema ?? {};
+  const pluginNotes = notesOf(config);
   const { settings, agentType } = headFields(head);
   // Another type's settings are not this one's to keep; a head naming no
   // type is this one's (NIP-AP).
@@ -85,20 +90,56 @@ export function fields(
           Object.entries(settings).filter(([name]) => !(name in schema)),
         )
       : {};
+  const own = publishedRoute(pickSettings(schema, config));
   return {
     version: 1,
     agentType: agent.type,
-    settings: { ...kept, ...pickSettings(schema, config) },
+    settings: { ...kept, ...own.settings },
+    // Undefined drops a mark the head had: the agent is off Recommended.
+    preset: onRecommended(config) ? PRESET : undefined,
+    // Beside `settings`, so versions without routes never see one as a
+    // model; undefined drops the head's.
+    modelRoute: own.modelRoute,
+    // Left out, the head's notes stay, so a settings form that drops them
+    // never loses a plugin's note.
+    // An empty map is published as none (undefined drops the head's), so
+    // clearing the last note leaves no empty field behind.
+    ...(pluginNotes && {
+      pluginNotes: Object.keys(pluginNotes).length ? pluginNotes : undefined,
+    }),
+    // The MCP server list; left out, the head's stays. An empty one is
+    // published as none (undefined drops the head's), so a Reset over
+    // another member's revision always publishes.
+    ...("mcpServers" in config && {
+      mcpServers: emptyList((config as { mcpServers?: unknown }).mcpServers)
+        ? undefined
+        : (config as { mcpServers?: unknown }).mcpServers,
+    }),
   };
 }
 
-/** Whether saving `config` would change the side's head. */
+const emptyList = (value: unknown) => {
+  const list = listOf(value);
+  return !!list && !list.servers.length && !list.enabledInherited.length;
+};
+
+/** Whether saving `config` would change the side's head. An MCP list saved
+ * over a revision `owner` didn't sign always does: only the owner's own
+ * revision starts the list, even one with the same content. */
 export function changes(
   side: Side,
   agent: ConfigAgent,
   config: object,
-  head?: RelayEvent,
+  head: RelayEvent | undefined,
+  owner: string,
 ) {
+  if (
+    side === "settings" &&
+    (config as { mcpServers?: unknown }).mcpServers !== undefined &&
+    head &&
+    head.pubkey !== owner
+  )
+    return true;
   const next = fields(side, agent, config, head);
   return JSON.stringify({ ...headFields(head), ...next }) !== head?.content;
 }
@@ -153,7 +194,7 @@ export function sessionFeed(
 export async function communityConfig(
   input: CommunityConfigInput,
   signal: AbortSignal,
-) {
+): Promise<CommunityConfig | null> {
   const { session, owner, community, store } = input;
   const writer = session.configArtifactWriter;
   const read = session.snapshotRead;
@@ -177,6 +218,7 @@ export async function communityConfig(
     channels: createConfigChannels(session, owner, feed),
     sync,
     writer: createConfigWriter({
+      owner,
       read: feed.read,
       writer,
       store,
@@ -293,7 +335,17 @@ export function agentConfigs(
   void refreshTeams();
 
   async function sidesIn(agent: ConfigAgent, channel: string) {
-    const which = agent.schema ? SIDES : (["instructions"] as const);
+    const settings = {
+      owner,
+      community,
+      subject: agent.pubkey,
+      channel,
+      type: SIDE_TYPE.settings,
+    };
+    const which =
+      agent.schema || store.hadVersion(settings)
+        ? SIDES
+        : (["instructions"] as const);
     return new Map(
       await Promise.all(
         which.map(async (side): Promise<[Side, WriteSide]> => {
@@ -375,12 +427,13 @@ export function agentConfigs(
     const member = await channels.addMember(channel.id, agent.pubkey, signal);
     if (member.status !== "confirmed")
       throw new Error(member.error ?? "The agent's membership is unconfirmed");
-    const sides = await sidesIn(agent, channel.id);
     await bind({
       family: "agent-config",
       subject: agent.pubkey,
       channel: channel.id,
     });
+    if (disposed) return;
+    const sides = await sidesIn(agent, channel.id);
     if (disposed) return;
     sidesOf.set(agent.pubkey, sides);
     const binding: AgentBinding = {};
@@ -419,7 +472,12 @@ export function agentConfigs(
     ).catch(() => undefined);
     if (disposed || !head || "problem" in checkedHead(head, source.expected))
       return;
-    await writer.save(local, JSON.parse(head.content), null);
+    const body = JSON.parse(head.content) as Record<string, unknown>;
+    await writer.save(
+      local,
+      head.pubkey === owner ? body : { ...body, mcpServers: undefined },
+      null,
+    );
   }
 
   /** Moves a side's local config into its empty channel as the first
@@ -643,7 +701,7 @@ export function agentConfigs(
         const opened = side in base ? (base[side] ?? null) : undefined;
         if (opened === undefined) continue;
         const head = store.state(local.subject).head;
-        if (head?.id === opened && !changes(side, agent, config, head))
+        if (head?.id === opened && !changes(side, agent, config, head, owner))
           continue;
         results[side] = await writer.save(
           local,

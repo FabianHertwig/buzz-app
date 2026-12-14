@@ -1,4 +1,5 @@
-import { createPortal } from "react-dom";
+import { FfmpegInstall } from "../messages/FfmpegInstall";
+import { UploadError } from "../relay/attachments";
 import { Popover } from "@base-ui/react/popover";
 import { useEffect, useLayoutEffect, useId, useRef, useState } from "react";
 import {
@@ -19,6 +20,7 @@ import { ScrollEdgeMaterial } from "../../shared/design-system/ui/ScrollEdgeMate
 import { Tabs } from "../../shared/design-system/ui/Tabs";
 import {
   avatarPictureError,
+  profilePictureError,
   emojiAvatar,
   emojiAvatarScale,
   paintEmojiAvatar,
@@ -29,15 +31,14 @@ import { AvatarCustomColor } from "./AvatarCustomColor";
 import type { EmojiSearchSelection } from "../../bundled/emoji/emoji-mart";
 
 type Props = {
-  triggerStyle?: "dotted-squircle";
   emptyStyle?: "dotted-circle" | undefined;
-  inlinePicker?: boolean;
   triggerLabel?: string;
-  actionTarget?: HTMLElement | null | undefined;
   value: string;
   name: string;
   community?: string | undefined;
   shape?: "circle" | "squircle";
+  /** A person's own profile, which keeps an emoji avatar saved by Buzz mobile. */
+  personal?: boolean;
   size?: "compact" | "default";
   /** Reuse the active session's already-authorized cached thumbnail in compact previews. */
   thumbnailMedia?: (url: string, size: "small") => string | undefined;
@@ -91,9 +92,8 @@ const outsideEditor = (popup: HTMLElement | null, target: EventTarget | null) =>
 /** One draft editor for humans and agents; the enclosing form owns profile Save. */
 export function AvatarEditor(props: Props) {
   const setupAnchor = useRef<HTMLDivElement>(null);
-  const [open, setOpen] = useState(!!props.inlinePicker);
+  const [open, setOpen] = useState(false);
   const [draftPreview, setDraftPreview] = useState<DraftPreview | null>(null);
-  const [sizeTarget, setSizeTarget] = useState<HTMLElement | null>(null);
   // Compact profile previews reuse the header's cached thumbnail; full-size
   // editors still request original artwork (see avatar-source.grit).
   const preview = useAvatarPreview(
@@ -102,7 +102,9 @@ export function AvatarEditor(props: Props) {
     props.size === "compact" ? "small" : undefined,
     props.size === "compact" ? props.thumbnailMedia : undefined,
   );
-  const pictureError = avatarPictureError(props.value);
+  const pictureError = (
+    props.personal ? profilePictureError : avatarPictureError
+  )(props.value);
   const errorId = useId();
   // The empty and filled triggers swap as the draft preview changes. One id
   // lets Base UI follow the mounted one, for Tab and return focus.
@@ -126,7 +128,7 @@ export function AvatarEditor(props: Props) {
   // and Escape from outside would also dismiss an enclosing dialog. A press
   // focuses on mousedown, and a label also focuses its control on click.
   useEffect(() => {
-    if (!open || !unsaved || props.inlinePicker) return;
+    if (!open || !unsaved) return;
     const keepFocus = (event: MouseEvent) => {
       if (
         outsideEditor(popupElement.current, event.target) &&
@@ -141,13 +143,12 @@ export function AvatarEditor(props: Props) {
       document.removeEventListener("mousedown", keepFocus, true);
       document.removeEventListener("click", keepFocus, true);
     };
-  }, [open, unsaved, props.inlinePicker]);
+  }, [open, unsaved]);
   const draft = open && (
     <AvatarDraft
       key={props.community ?? "local"}
       {...props}
       onPreview={setDraftPreview}
-      sizeTarget={sizeTarget}
       done={(value) => {
         props.onChange(value);
         setOpen(false);
@@ -155,17 +156,10 @@ export function AvatarEditor(props: Props) {
     />
   );
   return (
-    <div
-      className={props.inlinePicker ? styles.inlineEditor : undefined}
-      data-editing={open || undefined}
-      ref={setupAnchor}
-    >
+    <div data-editing={open || undefined} ref={setupAnchor}>
       <Popover.Root
         open={open}
         onOpenChange={(next, details) => {
-          // An inline picker stays open, so Escape belongs to its dialog.
-          if (props.inlinePicker && details.reason === "escape-key")
-            details.allowPropagation();
           // Pressing or focusing the emoji preview moves the emoji, so it
           // never dismisses. An unsaved draft survives a press elsewhere.
           // Escape still discards it, and so does tabbing out onto a guard.
@@ -182,7 +176,7 @@ export function AvatarEditor(props: Props) {
                 !target.closest("[data-base-ui-focus-guard]")))
           )
             return details.cancel();
-          if (!props.inlinePicker || next) setOpen(next);
+          setOpen(next);
         }}
       >
         {props.emptyStyle === "dotted-circle" &&
@@ -217,46 +211,6 @@ export function AvatarEditor(props: Props) {
               </svg>
               <PlusIcon size={40} aria-hidden="true" />
             </Popover.Trigger>
-          </div>
-        ) : props.triggerStyle === "dotted-squircle" ? (
-          <div className={styles.dottedFrame}>
-            <Popover.Trigger
-              id={triggerId}
-              render={
-                <button
-                  type="button"
-                  className={styles.dottedTrigger}
-                  aria-label="Edit avatar"
-                  disabled={props.disabled}
-                />
-              }
-            >
-              <svg
-                className={styles.dottedOutline}
-                viewBox="0 0 100 100"
-                aria-hidden="true"
-              >
-                <path d="M 50 1 C 92.14 1 99 7.86 99 50 C 99 92.14 92.14 99 50 99 C 7.86 99 1 92.14 1 50 C 1 7.86 7.86 1 50 1 Z" />
-              </svg>
-              {draftPreview?.emoji ? null : preview ? (
-                <img
-                  src={preview}
-                  alt="Avatar preview"
-                  data-avatar-shape="squircle"
-                />
-              ) : (
-                <PlusIcon size={28} aria-hidden="true" />
-              )}
-            </Popover.Trigger>
-            {/* A sibling, not trigger content, so it stays its own control. */}
-            {draftPreview?.emoji && (
-              <EmojiPreview
-                preview={draftPreview}
-                emoji={draftPreview.emoji}
-                shape="squircle"
-              />
-            )}
-            {props.inlinePicker && <div ref={setSizeTarget} />}
           </div>
         ) : props.triggerLabel ? (
           <Popover.Trigger
@@ -331,36 +285,32 @@ export function AvatarEditor(props: Props) {
             {pictureError}
           </p>
         )}
-        {props.inlinePicker ? (
-          draft
-        ) : (
-          <Popover.Portal>
-            <Popover.Positioner
-              anchor={
-                props.emptyStyle === "dotted-circle" ? setupAnchor : undefined
-              }
-              side="bottom"
-              align="center"
-              sideOffset={8}
-              collisionPadding={12}
-              collisionAvoidance={{
-                side: props.emptyStyle === "dotted-circle" ? "none" : "shift",
-                align: "shift",
-                fallbackAxisSide: "none",
-              }}
-              style={{ zIndex: "var(--layer-popover)" }}
+        <Popover.Portal>
+          <Popover.Positioner
+            anchor={
+              props.emptyStyle === "dotted-circle" ? setupAnchor : undefined
+            }
+            side="bottom"
+            align="center"
+            sideOffset={8}
+            collisionPadding={12}
+            collisionAvoidance={{
+              side: props.emptyStyle === "dotted-circle" ? "none" : "shift",
+              align: "shift",
+              fallbackAxisSide: "none",
+            }}
+            style={{ zIndex: "var(--layer-popover)" }}
+          >
+            <Popover.Popup
+              ref={popupElement}
+              data-buzz-ui=""
+              className={`popover-surface ${styles.popup}`}
             >
-              <Popover.Popup
-                ref={popupElement}
-                data-buzz-ui=""
-                className={`popover-surface ${styles.popup}`}
-              >
-                <Popover.Title className="sr-only">Edit avatar</Popover.Title>
-                {draft}
-              </Popover.Popup>
-            </Popover.Positioner>
-          </Popover.Portal>
-        )}
+              <Popover.Title className="sr-only">Edit avatar</Popover.Title>
+              {draft}
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
       </Popover.Root>
     </div>
   );
@@ -466,18 +416,20 @@ export function EmojiArtwork({
   emoji,
   scale,
   offset,
+  x,
   animate,
 }: {
   emoji: string;
   scale?: number | undefined;
   offset?: number | undefined;
+  x?: number | undefined;
   animate: boolean;
 }) {
   const canvas = useRef<HTMLCanvasElement>(null);
   useLayoutEffect(() => {
     if (canvas.current)
-      paintEmojiAvatar(canvas.current, emoji, undefined, scale, offset);
-  }, [emoji, scale, offset]);
+      paintEmojiAvatar(canvas.current, emoji, undefined, scale, offset, x);
+  }, [emoji, scale, offset, x]);
   return (
     <canvas
       ref={canvas}
@@ -492,18 +444,15 @@ export function EmojiArtwork({
 }
 
 function AvatarDraft({
-  actionTarget,
-  inlinePicker,
   value,
   community,
+  personal,
   onPreview,
-  sizeTarget,
   disabled = false,
   done,
 }: Props & {
   done(value: string): void;
   onPreview(value: DraftPreview | null): void;
-  sizeTarget: HTMLElement | null;
 }) {
   const [customColorOpen, setCustomColorOpen] = useState(false);
   const customColorTrigger = useRef<HTMLButtonElement>(null);
@@ -551,7 +500,9 @@ function AvatarDraft({
   // A share of the image height that the preview drags; positive is down.
   const [offset, setOffset] = useState(0);
   const [pulse, setPulse] = useState(0);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | { file: File; retry(): void }>(
+    "",
+  );
   const [busy, setBusy] = useState(false);
   const [dragging, setDragging] = useState(false);
   const dragDepth = useRef(0);
@@ -598,8 +549,9 @@ function AvatarDraft({
     pending.current = request;
     setBusy(true);
     setError("");
+    let file: File | undefined;
     try {
-      const file = await makeFile();
+      file = await makeFile();
       request.signal.throwIfAborted();
       const url = await uploadAvatar(file, community, request.signal);
       if (!request.signal.aborted) {
@@ -609,9 +561,11 @@ function AvatarDraft({
     } catch (reason) {
       if (!request.signal.aborted)
         setError(
-          reason instanceof Error
-            ? reason.message
-            : "Image upload failed. Try again.",
+          reason instanceof UploadError && reason.code === "ffmpeg" && file
+            ? { file, retry: () => void upload(makeFile, apply) }
+            : reason instanceof Error
+              ? reason.message
+              : "Image upload failed. Try again.",
         );
     } finally {
       if (!request.signal.aborted) {
@@ -620,7 +574,9 @@ function AvatarDraft({
       }
     }
   }
-  const pictureError = avatarPictureError(picture);
+  const pictureError = (personal ? profilePictureError : avatarPictureError)(
+    picture,
+  );
   // Validate late: show the URL error after blur or an attempt to apply it,
   // then keep it current so it clears as soon as the URL is fixed.
   // An invalid saved URL is not a new attempt, so it shows at once.
@@ -664,10 +620,7 @@ function AvatarDraft({
 
   const renderPanel = (tab: string) =>
     tab === "image" ? (
-      <div
-        className={styles.imagePanel}
-        data-surface={inlinePicker ? "panel" : undefined}
-      >
+      <div className={styles.imagePanel}>
         <button
           type="button"
           className={styles.dropzone}
@@ -703,7 +656,7 @@ function AvatarDraft({
           error={checkPicture ? pictureError : undefined}
         >
           <InputGroup
-            surface={inlinePicker ? "panel" : "inset"}
+            surface="inset"
             leading={<LinkIcon size={18} aria-hidden="true" />}
           >
             <Input
@@ -737,7 +690,7 @@ function AvatarDraft({
             setPulse((current) => (animate ? current + 1 : 0));
           }}
         />
-        {!sizeTarget && sizeSlider}
+        {sizeSlider}
       </div>
     ) : (
       <div className={styles.backgroundPanel}>
@@ -777,8 +730,6 @@ function AvatarDraft({
     );
   return (
     <div className={styles.panelViewport} style={{ height: panelHeight }}>
-      {/* An inline editor shows the size under its preview, on every tab. */}
-      {sizeTarget && mode !== "image" && createPortal(sizeSlider, sizeTarget)}
       <fieldset
         ref={panels}
         aria-label="Avatar picker"
@@ -835,10 +786,18 @@ function AvatarDraft({
             Uploading avatar…
           </p>
         )}
-        {error && (
-          <p role="alert" className="text-body-sm text-danger">
-            {error}
-          </p>
+        {typeof error !== "string" ? (
+          <FfmpegInstall
+            file={error.file}
+            disabled={!!disabled}
+            retry={error.retry}
+          />
+        ) : (
+          error && (
+            <p role="alert" className="text-body-sm text-danger">
+              {error}
+            </p>
+          )
         )}
         {!community && (
           <p className="text-body-sm text-subtle">
@@ -848,21 +807,16 @@ function AvatarDraft({
         )}
         {!(mode === "background" && customColorOpen) && (
           <div ref={setFooter} className={styles.footer}>
-            {/* A short popup scrolls beneath its actions; inline, they sit in flow. */}
-            {!inlinePicker && <ScrollEdgeMaterial edge="bottom" />}
+            <ScrollEdgeMaterial edge="bottom" />
             <div className={styles.footerActions}>
-              {!inlinePicker && (
-                <Button
-                  variant="destructive"
-                  disabled={(!value && !picture) || disabled || busy}
-                  onClick={() => done("")}
-                >
-                  Remove avatar
-                </Button>
-              )}
-              {actionTarget
-                ? createPortal(doneButton, actionTarget)
-                : doneButton}
+              <Button
+                variant="destructive"
+                disabled={(!value && !picture) || disabled || busy}
+                onClick={() => done("")}
+              >
+                Remove avatar
+              </Button>
+              {doneButton}
             </div>
           </div>
         )}
@@ -884,15 +838,16 @@ export function AvatarEmojiPicker({
 }) {
   const host = useRef<HTMLDivElement>(null);
   const pointer = useRef(false);
-  const callback = useRef<(value: string) => void>(() => {});
+  const callback = useRef<(value: string) => boolean>(() => false);
   callback.current = (value) => {
-    if (disabled) return;
+    if (disabled) return false;
     const fromPointer = pointer.current;
     pointer.current = false;
     const animate =
       fromPointer &&
       !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     onSelect(value, animate);
+    return true;
   };
   const [error, setError] = useState(false);
   const [{ scale, perLine }, setLayout] = useState({

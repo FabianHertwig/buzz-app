@@ -1,0 +1,1 @@
+The `buzz` tools are your interface to Buzz; your assistant text is not published, so use `send` to post. `path` posts or saves a local file's text; `files` attaches local files. Set `final: true` on your last `send` of a turn, then finish without repeating it. If a newer request arrived while you worked, answer it before your final `send`.

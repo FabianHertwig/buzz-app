@@ -11,8 +11,10 @@ import {
 afterEach(() => {
   document.body.innerHTML = "";
 });
+/** Ordinary backlog: bold only, never a destination. */
 const unread = '<span data-channel-unread=""></span>';
-const activity = '<span data-channel-activity=""></span>';
+/** A DM, mention or followed-thread reply: the row needs you. */
+const needs = '<span data-channel-needs-you=""></span>';
 /** Rows are `id` or `id:` plus markup; `*id` is the open one; `s-id` is Solo. */
 function sidebar(rows: string[], wrap = (html: string) => html) {
   document.body.innerHTML = `<aside><nav aria-label="Subscribed channels">${wrap(
@@ -53,8 +55,15 @@ it("starts from the top for next and the bottom for previous when the open conve
   expect(step("previous")).toBe("c");
 });
 
-it("skips to the nearest conversation that shows unread or thread activity", () => {
-  sidebar([`a:${unread}`, "b", "*c", "d", `e:${activity}`, `f:${unread}`]);
+it("skips to the nearest conversation that needs you, passing ordinary unread", () => {
+  sidebar([
+    `a:${needs}`,
+    `b:${unread}`,
+    "*c",
+    `d:${unread}`,
+    `e:${needs}`,
+    `f:${needs}`,
+  ]);
   expect(step("next", true)).toBe("e");
   expect(step("previous", true)).toBe("a");
   sidebar(["a", "*b", "c"]);
@@ -63,12 +72,12 @@ it("skips to the nearest conversation that shows unread or thread activity", () 
 });
 
 it("wraps unread stepping past either end", () => {
-  sidebar([`a:${unread}`, "b", `c:${activity}`, "*d", "e"]);
+  sidebar([`a:${needs}`, `b:${unread}`, `c:${needs}`, "*d", "e"]);
   expect(step("next", true)).toBe("a");
-  sidebar(["a", "*b", "c", `d:${unread}`, `e:${unread}`]);
+  sidebar(["a", "*b", "c", `d:${needs}`, `e:${needs}`, `f:${unread}`]);
   expect(step("previous", true)).toBe("e");
   // The open conversation alone is not a destination, even when unread.
-  sidebar(["a", `*b:${unread}`, "c"]);
+  sidebar(["a", `*b:${needs}`, "c"]);
   expect(step("next", true)).toBeUndefined();
 });
 
@@ -145,4 +154,53 @@ it("recognises terminals and text fields outside the composer", () => {
   expect(inFieldOutsideComposer()).toBe(false);
   focus("#button");
   expect(inFieldOutsideComposer()).toBe(false);
+});
+
+it("steps into rows past a card's edge, but not past a collapsed section or into a leaving copy", () => {
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <div data-card-rows="">
+      <div data-card-row=""><button data-channel-id="a" aria-current="page"></button></div>
+      <div data-card-row="" data-card-clipped="" inert><button data-channel-id="b"></button></div>
+      <div data-card-row="" data-card-clipped="" inert><button data-channel-id="c">${needs}</button></div>
+      <div data-card-row="" data-card-clipped="" data-card-leaving="" inert aria-hidden="true"><button data-channel-id="gone">${needs}</button></div>
+    </div>
+    <div inert><div data-card-row="" data-card-clipped="" inert><button data-channel-id="closed"></button></div></div>
+    <div hidden data-card-clipped=""><button data-channel-id="pane"></button></div>
+    <button data-channel-id="d"></button>
+  </nav>`;
+  expect(conversationRows().map(id)).toEqual(["a", "b", "c", "d"]);
+  expect(step("next")).toBe("b");
+  expect(step("next", true)).toBe("c");
+});
+
+it("scrolls to where a row past a card's edge pins", () => {
+  document.body.innerHTML = `<nav aria-label="Subscribed channels">
+    <div data-card-rows="">
+      <div data-card-row=""><button data-channel-id="a" aria-current="page"></button></div>
+      <div data-card-row="" data-card-clipped="" inert><button data-channel-id="b"></button></div>
+    </div>
+  </nav>`;
+  const nav = document.querySelector("nav") as HTMLElement;
+  const card = document.querySelector("[data-card-rows]") as HTMLElement;
+  const clipped = document.querySelector("[data-card-clipped]") as HTMLElement;
+  const rect = (top: number, bottom: number) =>
+    ({ top, bottom, height: bottom - top }) as DOMRect;
+  vi.spyOn(nav, "getBoundingClientRect").mockReturnValue(rect(0, 100));
+  vi.spyOn(card, "getBoundingClientRect").mockReturnValue(rect(20, 90));
+  // Laid out far below, where the card clips it.
+  vi.spyOn(clipped, "getBoundingClientRect").mockReturnValue(rect(400, 430));
+  const clicked = vi.fn();
+  clipped.querySelector("button")?.addEventListener("click", clicked);
+  nav.scrollTop = 0;
+  stepConversation("next", false);
+  expect(clicked).toHaveBeenCalledOnce();
+  expect(nav.scrollTop).toBe(20);
+  // With a row already pinned, the next one takes the pin's place.
+  const pin = document.createElement("div");
+  pin.setAttribute("data-card-pinned", "");
+  card.append(pin);
+  vi.spyOn(pin, "getBoundingClientRect").mockReturnValue(rect(80, 110));
+  nav.scrollTop = 0;
+  stepConversation("next", false);
+  expect(nav.scrollTop).toBe(10);
 });

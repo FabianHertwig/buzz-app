@@ -5,13 +5,19 @@ import styles from "./ProfileHero.module.css";
 export function ProfileBackdrop({
   src,
   children,
+  panelArtwork,
 }: {
   src: string | null | undefined;
   children?: ReactNode;
+  panelArtwork?: boolean;
 }) {
   if (!src) return null;
   return (
-    <div className={styles.avatarBackdrop} aria-hidden="true">
+    <div
+      className={styles.avatarBackdrop}
+      data-panel-artwork={panelArtwork ? "" : undefined}
+      aria-hidden="true"
+    >
       <div
         className={styles.avatarBackdropImage}
         style={

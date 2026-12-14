@@ -30,6 +30,8 @@
 @import "./settings-controls.css";
 @import "./overlays.css";
 @import "./chips.css";
+@import "./tour.css";
+@import "./schematic.css";
 @import "./bento.css";
 @source "../";
 @source "../../../../tests/fixtures/design-system";
@@ -40,7 +42,17 @@
      so the app-root modality fact gates ordinary keyboard focus treatments.
      Shared dialog buttons provide their own always-visible focus ring. */
   :focus:not(:focus-visible),
-  html:not([data-keyboard-navigation]) :focus-visible {
+  html:not([data-keyboard-navigation])
+    :where(
+      a,
+      button,
+      input,
+      textarea,
+      select,
+      summary,
+      [tabindex],
+      [contenteditable]
+    ):focus-visible {
     outline: none;
   }
 

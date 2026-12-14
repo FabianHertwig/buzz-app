@@ -5,15 +5,22 @@ import {
   cleanup,
   fireEvent,
   screen,
+  waitFor,
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../agents/avatar-testing";
-import { writeView } from "../../shared/view-state";
+import { readView, writeView } from "../../shared/view-state";
+import { attachmentDraft } from "../messages/attachment-draft";
 import { conversationTarget, soloDraftTarget } from "./routes";
 import type { Contribution } from "../../plugins/contributions";
 import type { ChatIcon, ChatMenu } from "../conversation/service";
+import { Context } from "@deepseek-ai/cordis";
+import {
+  SidebarRowsService,
+  type SidebarRowContribution,
+} from "./sidebar-rows-service";
 
 import {
   fixture,
@@ -26,13 +33,404 @@ import {
   scope,
   viewer,
 } from "../../app/shell/sidebar-testing";
+
+// The once-per-device sidebar tour is covered by its own tests.
+vi.mock("../../bundled/channels/SidebarTour", () => ({
+  SidebarTour: () => null,
+}));
 stubAvatarBrowserApis();
-afterEach(() => {
+const rowOwners: Context[] = [];
+afterEach(async () => {
   cleanup();
+  for (const owner of rowOwners.splice(0)) await owner.fiber.dispose();
   for (const owner of owners.splice(0)) owner.dispose();
   localStorage.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
 });
+
+async function contributedRows(contribution?: SidebarRowContribution) {
+  const root = new Context();
+  rowOwners.push(root);
+  let active = true;
+  const listeners = new Set<() => void>();
+  root.provide("pluginStatus", {
+    isActive: () => active,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  });
+  const rows = new SidebarRowsService(root);
+  const fiber = root
+    .extend({ pluginOwner: { id: "fixture.rows", revision: "one" } })
+    .plugin((ctx) => {
+      if (contribution) ctx.reflect.get("sidebarRows")?.register(contribution);
+    });
+  await fiber.await();
+  return {
+    rows,
+    fiber,
+    listeners,
+    dispose: () => root.fiber.dispose(),
+    disable() {
+      act(() => {
+        active = false;
+        for (const listener of listeners) listener();
+      });
+    },
+  };
+}
+
+it.each([false, true])(
+  "decorates ordinary Solo rows through the %s combined host with live metadata",
+  async (combined) => {
+    const seen = vi.fn();
+    const plugin = await contributedRows({
+      version: 1,
+      id: "details",
+      render(row, Default) {
+        seen(row);
+        return (
+          <div data-plugin-row={row.id}>
+            {Default}
+            <span>
+              {row.kind}:{row.sectionKey}:
+              {row.channel.lastActivityAt ?? "unknown"}:
+              {row.unread.observedCount ?? "unknown"}
+            </span>
+          </div>
+        );
+      },
+    });
+    const f = fixture(
+      combined,
+      false,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { sidebarRows: plugin.rows },
+    );
+    const row = screen.getByRole("button", { name: /^Planning/ });
+    expect(row.closest("[data-plugin-row]")).toHaveAttribute(
+      "data-plugin-row",
+      id,
+    );
+    expect(seen).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id,
+        kind: "solo",
+        sectionKey: "",
+        label: "Planning",
+      }),
+    );
+    f.roster((channels) =>
+      channels.map((channel) =>
+        channel.id === id ? { ...channel, lastActivityAt: 123 } : channel,
+      ),
+    );
+    expect(screen.getByText("solo::123:2")).toBeInTheDocument();
+    f.clearUnread();
+    expect(screen.getByText("solo::123:0")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Planning/ })).toBe(row);
+    f.activity({
+      ...f.activitySnapshot,
+      status: "listening",
+      turns: [
+        {
+          channelId: id,
+          agent,
+          turnId: "one",
+          timestamp: Date.now(),
+          state: "working",
+        },
+      ],
+    });
+    expect(
+      within(row).getByRole("img", { name: /working/ }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Planning/ })).toBe(row);
+    await act(() => plugin.fiber.dispose());
+    expect(row.isConnected).toBe(false);
+    expect(
+      screen
+        .getByRole("button", { name: /^Planning/ })
+        .closest("[data-plugin-row]"),
+    ).toBeNull();
+    cleanup();
+    expect(f.listeners.size).toBe(0);
+    await plugin.dispose();
+    expect(plugin.listeners.size).toBe(0);
+  },
+);
+
+it("keeps the original Solo DOM when the capability has no render contributions", async () => {
+  const html = () =>
+    document
+      .querySelector(`[data-solo-project=""]`)
+      ?.innerHTML.replace(/base-ui-_r_[a-z0-9]+_/g, "base-ui-generated");
+  fixture();
+  const expected = html();
+  cleanup();
+  const plugin = await contributedRows({
+    version: 1,
+    id: "sort-only",
+    sortModes: [{ id: "reverse", label: "Reverse", compare: () => -1 }],
+  });
+  fixture(false, false, undefined, undefined, 0, undefined, undefined, {
+    sidebarRows: plugin.rows,
+  });
+  expect(html()).toBe(expected);
+});
+
+it("hides the whole Solo entry and skips it as a successor, then restores it on disable", async () => {
+  const plugin = await contributedRows({
+    version: 1,
+    id: "hide",
+    render: (row, Default) => (row.id === id ? null : Default),
+  });
+  const f = fixture(
+    true,
+    false,
+    undefined,
+    undefined,
+    0,
+    undefined,
+    undefined,
+    { sidebarRows: plugin.rows },
+  );
+  expect(screen.queryByRole("button", { name: /^Planning/ })).toBeNull();
+  expect(
+    screen.queryByRole("button", { name: "Actions for Planning" }),
+  ).toBeNull();
+  expect(document.querySelector(`[data-solo-menu-id="${id}"]`)).toBeNull();
+  expect(f.handoff()?.soloNeighbors.current?.(other)).not.toContain(id);
+  plugin.disable();
+  expect(screen.getByRole("button", { name: /^Planning/ })).toBeInTheDocument();
+  expect(f.handoff()?.soloNeighbors.current?.(other)).toContain(id);
+});
+
+it.each(["neighbor", "heading", "moved"])(
+  "recovers focus after plugin hiding to the %s without stealing it",
+  async (destination) => {
+    const plugin = await contributedRows({
+      version: 1,
+      id: "live-hide",
+      render: (row, Default) =>
+        row.channel.lastActivityAt === 1 ? null : Default,
+    });
+    const f = fixture(
+      false,
+      false,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      {
+        sidebarRows: plugin.rows,
+      },
+    );
+    screen.getByRole("button", { name: /^Planning/ }).focus();
+    await act(async () => {
+      f.roster((channels) =>
+        channels.map((channel) =>
+          channel.id === id || destination === "heading"
+            ? { ...channel, lastActivityAt: 1 }
+            : channel,
+        ),
+      );
+      if (destination === "moved")
+        screen.getByRole("button", { name: "Chats" }).focus();
+    });
+    expect(screen.queryByRole("button", { name: /^Planning/ })).toBeNull();
+    expect(
+      screen.getByRole("button", {
+        name: destination === "neighbor" ? /^Other/ : "Chats",
+      }),
+    ).toHaveFocus();
+  },
+);
+
+it.each(["throw", "invalid", "descendant", "disable"])(
+  "retains Solo focus through a live %s transition",
+  async (failure) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    function Broken(): never {
+      throw new Error("broken decoration");
+    }
+    const plugin = await contributedRows({
+      version: 1,
+      id: "live-failure",
+      render(row, Default) {
+        if (row.id === id && row.channel.lastActivityAt === 1) {
+          if (failure === "throw") throw new Error("broken renderer");
+          if (failure === "invalid") return "invalid" as never;
+          if (failure === "descendant") return <Broken />;
+        }
+        return <div>{Default}</div>;
+      },
+    });
+    const f = fixture(
+      false,
+      false,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      {
+        sidebarRows: plugin.rows,
+      },
+    );
+    screen.getByRole("button", { name: /^Planning/ }).focus();
+    await act(async () => {
+      if (failure === "disable") plugin.disable();
+      else
+        f.roster((channels) =>
+          channels.map((channel) =>
+            channel.id === id ? { ...channel, lastActivityAt: 1 } : channel,
+          ),
+        );
+    });
+    expect(screen.getByRole("button", { name: /^Planning/ })).toHaveFocus();
+    if (failure !== "disable") {
+      await act(async () =>
+        f.roster((channels) =>
+          channels.map((channel) =>
+            channel.id === id ? { ...channel, lastActivityAt: 2 } : channel,
+          ),
+        ),
+      );
+      expect(screen.getByRole("button", { name: /^Planning/ })).toHaveFocus();
+    }
+  },
+);
+
+it("reports the saved Solo workspace id rather than its drag target key, and which chat is open", async () => {
+  const seen = vi.fn();
+  const plugin = await contributedRows({
+    version: 1,
+    id: "workspace",
+    render(row, Default) {
+      seen(row);
+      return Default;
+    },
+  });
+  const f = fixture(
+    false,
+    false,
+    undefined,
+    undefined,
+    0,
+    undefined,
+    undefined,
+    { sidebarRows: plugin.rows },
+  );
+  const preferences = f.session.sidebarPreferences.snapshot();
+  Object.assign(preferences, {
+    data: {
+      ...preferences.data,
+      sections: [{ id: "work", name: "Work" }],
+      assignments: { [id]: "work" },
+    },
+  });
+  seen.mockClear();
+  f.replaceSession();
+  expect(seen).toHaveBeenCalledWith(
+    expect.objectContaining({
+      id,
+      kind: "solo",
+      sectionKey: "work",
+      selected: false,
+    }),
+  );
+  expect(seen).toHaveBeenCalledWith(
+    expect.objectContaining({ id: other, sectionKey: "", selected: true }),
+  );
+});
+
+it("retains selection, menu keyboard access, and rename through the opaque host element", async () => {
+  const plugin = await contributedRows({
+    version: 1,
+    id: "wrap",
+    render: (_, Default) => <div data-plugin-row="wrapped">{Default}</div>,
+  });
+  const f = fixture(
+    false,
+    false,
+    undefined,
+    undefined,
+    0,
+    undefined,
+    undefined,
+    { sidebarRows: plugin.rows },
+  );
+  const user = userEvent.setup();
+  Object.assign(f.session, {
+    channelDetails: { ...f.session.channelDetails, available: true },
+  });
+  f.replaceSession();
+  const row = screen.getByRole("button", { name: /^Other/ });
+  expect(row).toHaveAttribute("aria-current", "page");
+  fireEvent.keyDown(row, { key: "ContextMenu" });
+  await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+  expect(screen.getByRole("textbox", { name: "Chat name" })).toHaveValue(
+    "Other",
+  );
+  await user.keyboard("{Escape}");
+  expect(screen.getByRole("button", { name: /^Other/ })).toHaveFocus();
+  fireEvent.click(screen.getByRole("button", { name: /^Planning/ }), {
+    detail: 0,
+  });
+  expect(f.open).toHaveBeenLastCalledWith(conversationTarget(scope, id));
+});
+
+it.each(["throw", "invalid", "descendant"])(
+  "restores the complete host Solo row after a %s renderer failure",
+  async (failure) => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    function Broken(): never {
+      throw new Error("broken decoration");
+    }
+    const plugin = await contributedRows({
+      version: 1,
+      id: "broken",
+      render(row, Default) {
+        if (row.id !== id) return <div data-plugin-row="other">{Default}</div>;
+        if (failure === "throw") throw new Error("broken renderer");
+        if (failure === "invalid") return "invalid" as never;
+        return <Broken />;
+      },
+    });
+    const f = fixture(
+      false,
+      false,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      { sidebarRows: plugin.rows },
+    );
+    const row = screen.getByRole("button", { name: /^Planning/ });
+    expect(
+      screen.getByRole("button", { name: "Actions for Planning" }),
+    ).toBeInTheDocument();
+    expect(
+      screen
+        .getByRole("button", { name: /^Other/ })
+        .closest("[data-plugin-row]"),
+    ).toBeInTheDocument();
+    f.clearUnread();
+    const restored = screen.getByRole("button", { name: /^Planning/ });
+    if (failure !== "descendant") expect(restored).toBe(row);
+    fireEvent.click(restored, { detail: 0 });
+    expect(f.open).toHaveBeenLastCalledWith(conversationTarget(scope, id));
+  },
+);
 
 it.each(["unavailable", "cached", "readOnly"])(
   "immediately opens a narrow Solo row when rename is %s",
@@ -270,33 +668,39 @@ it.each([
   { observedCount: 1, attentionCount: 1 },
   { observedCount: 1, attentionCount: 0 },
 ])(
-  "bolds a Solo chat for any unread message, without an attention dot ($observedCount unread, $attentionCount attention)",
+  "bolds a Solo chat for any unread message, without a needs-you cue ($observedCount unread, $attentionCount attention)",
   (counts) => {
     const f = fixture(false, false, undefined, counts);
     const row = screen.getByRole("button", { name: /^Planning/ });
     expect(
       row.querySelector('[data-channel-unread-title="true"]'),
     ).toBeInTheDocument();
-    expect(row.querySelector("[data-channel-priority]")).toBeNull();
+    expect(row.querySelector("[data-channel-needs-you]")).toBeNull();
     f.clearUnread();
     expect(row.querySelector('[data-channel-unread-title="true"]')).toBeNull();
   },
 );
 
-it.each(["new", "linked", "agent"])(
-  "shows and selects the ordinary New chat draft row for %s",
+it.each(["new", "linked", "agent", "region"])(
+  "selects ordinary drafts without marking a region draft as New chat (%s)",
   async (route) => {
     const f = fixture();
     writeView(scope, "solo:collapsed-projects", [""]);
     const target = soloDraftTarget(
       scope,
-      route === "agent"
-        ? { agent }
-        : route === "linked"
-          ? { linked: "33333333-3333-4333-8333-333333333333" }
-          : {},
+      route === "region"
+        ? { region: "buzz.region:example:tasks" }
+        : route === "agent"
+          ? { agent }
+          : route === "linked"
+            ? { linked: "33333333-3333-4333-8333-333333333333" }
+            : {},
     );
     act(() => f.navigate(target));
+    if (route === "region") {
+      expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
+      return;
+    }
     const draft = await screen.findByRole("button", { name: "New chat" });
     expect(draft).toHaveAttribute("aria-current", "page");
     expect(draft).toHaveAttribute("data-selected", "true");
@@ -314,6 +718,92 @@ it.each(["new", "linked", "agent"])(
   },
 );
 
+it.each([false, true])(
+  "resumes workspace drafts and retains unsent text/files across sidebar remount (%s combined)",
+  async (combined) => {
+    const f = fixture(combined);
+    const user = userEvent.setup();
+    const before = f.session.sidebarPreferences.snapshot();
+    vi.spyOn(f.session.sidebarPreferences, "snapshot").mockReturnValue({
+      ...before,
+      data: {
+        sections: [{ id: "work", name: "Work", order: 0 }],
+        assignments: {},
+        starred: [],
+        muted: [],
+      },
+    });
+    const target = soloDraftTarget(scope, { project: "work", agent });
+    const settings = { name: "Keep my title", canvas: "Keep instructions" };
+    act(() => {
+      writeView(scope, "solo:new-draft", "An independent unfiled idea");
+      writeView(scope, "solo:project:work:new-draft", "Workspace idea");
+      writeView(scope, "solo:project:work:new-project", "another");
+      writeView(scope, "solo:project:work:settings", settings);
+      f.navigate(target);
+    });
+    expect(screen.getAllByRole("button", { name: "New chat" })).toHaveLength(2);
+    await user.click(
+      screen.getByRole("button", {
+        name: combined ? "New options" : "New chat or workspace",
+      }),
+    );
+    await user.click(await screen.findByRole("menuitem", { name: "New chat" }));
+    expect(f.open).toHaveBeenLastCalledWith(target);
+    expect(readView(scope, "solo:project:work:settings", null)).toEqual(
+      settings,
+    );
+    await user.click(screen.getByRole("button", { name: /^Planning/ }));
+    const choices = screen.getAllByRole("button", {
+      name: "New chat in Work",
+    });
+    const create =
+      choices.find((choice) => choice.textContent === "New chat") ?? choices[0];
+    if (!create) throw new Error("Missing workspace New chat action");
+    await user.click(create);
+    expect(f.open).toHaveBeenLastCalledWith(
+      soloDraftTarget(scope, { project: "work" }),
+    );
+    expect(readView(scope, "solo:project:work:new-project", null)).toBe(
+      "another",
+    );
+    expect(readView(scope, "solo:project:work:settings", null)).toEqual(
+      settings,
+    );
+    const unfiled = soloDraftTarget(scope);
+    act(() => {
+      writeView(scope, "solo:project:work:new-draft", "");
+      f.navigate(unfiled);
+    });
+    await user.click(screen.getByRole("button", { name: /^Planning/ }));
+    const row = screen.getByRole("button", { name: "New chat" });
+    expect(row).toHaveAccessibleDescription("Unsent draft");
+    expect(row).not.toHaveAttribute("aria-current");
+    act(() => f.sidebar(false));
+    act(() => f.sidebar(true));
+    await user.click(screen.getByRole("button", { name: "New chat" }));
+    expect(f.open).toHaveBeenLastCalledWith(unfiled);
+    await user.click(screen.getByRole("button", { name: /^Planning/ }));
+    const files = attachmentDraft(
+      f.session,
+      `${scope}:solo:new-draft`,
+      "",
+      true,
+    );
+    act(() => {
+      files.adopt([
+        { id: "held", file: new File(["idea"], "idea.txt"), status: "error" },
+      ]);
+      writeView(scope, "solo:new-draft", "");
+    });
+    expect(
+      screen.getByRole("button", { name: "New chat" }),
+    ).toBeInTheDocument();
+    act(() => files.clear());
+    expect(screen.queryByRole("button", { name: "New chat" })).toBeNull();
+  },
+);
+
 it("keeps the open, unread and working chats listed past a workspace's cap", () => {
   const f = fixture(false, false, undefined, undefined, 10);
   const listed = () =>
@@ -321,11 +811,11 @@ it("keeps the open, unread and working chats listed past a workspace's cap", () 
       .getAllByRole("button")
       .map((button) => button.getAttribute("data-solo-channel-id"))
       .filter(Boolean);
-  // Seven newest, then unread Planning and open Other past the cap, in order.
+  // Seven newest, then open Other and unread Planning past the cap, in order.
   expect(listed()).toEqual([
     ...Array.from({ length: 7 }, (_, index) => `newer-${index}`),
-    id,
     other,
+    id,
   ]);
   // Reading it does not pull the row away; it stays until the workspace folds.
   f.clearUnread();
@@ -418,6 +908,54 @@ it("renames and opens settings for a chat the roster delivers after mount", asyn
   expect(await screen.findByRole("dialog")).toBeVisible();
 });
 
+it("opens chat settings with the current visit after a thread move", async () => {
+  const f = fixture(true);
+  Object.assign(f.session, {
+    canvas: {
+      ...f.session.canvas,
+      available: true,
+      read: async () => undefined,
+    },
+    channelDetails: {
+      ...f.session.channelDetails,
+      available: true,
+      load: vi.fn(async (channelId: string) => ({
+        channelId,
+        name: "Planning",
+        description: "",
+        visibility: "private",
+        labels: ["buzz.solo"],
+        canEdit: true,
+        version: "one",
+      })),
+    },
+  });
+  f.replaceSession();
+  const user = userEvent.setup();
+  await user.click(await screen.findByRole("button", { name: /^Planning/ }));
+  // Opening a thread ends the previous visit without rendering the sidebar.
+  f.navigateWithin({
+    version: 1,
+    kind: "conversation",
+    scope: { viewer, communityOrigin: "https://relay.test" },
+    channelId: id,
+    messageId: root,
+    threadRootId: root,
+  });
+  fireEvent.keyDown(screen.getByRole("button", { name: /^Planning/ }), {
+    key: "ContextMenu",
+  });
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Chat settings" }),
+  );
+  const dialog = await screen.findByRole("dialog");
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("button", { name: "Save changes" }),
+    ).toBeEnabled(),
+  );
+});
+
 it("describes a Solo row as Shared only when its Shared mark renders", () => {
   fixture();
   expect(screen.getByRole("button", { name: /^Planning/ })).not.toHaveAttribute(
@@ -447,4 +985,85 @@ it("shows plugin actions in the primary sidebar right-click menu", async () => {
   expect(
     await screen.findByRole("menuitem", { name: "Unlink pull request" }),
   ).toBeVisible();
+});
+
+it.each([false, true])(
+  "batches Solo recency changes in the %s combined host and flushes for reduced motion",
+  async (combined) => {
+    const media = Object.assign(new EventTarget(), { matches: false });
+    vi.stubGlobal("matchMedia", () => media);
+    vi.useFakeTimers();
+    try {
+      const f = fixture(combined);
+      f.roster((channels) =>
+        channels.map((channel) =>
+          channel.id === id ? { ...channel, lastActivityAt: 1 } : channel,
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(200));
+      const rowAttribute = combined
+        ? "data-solo-destination-id"
+        : "data-solo-channel-id";
+      const rows = () => [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          `button[${rowAttribute}]:not([inert] *)`,
+        ),
+      ];
+      const original = rows();
+      expect(original.map((row) => row.getAttribute(rowAttribute))).toEqual([
+        id,
+        other,
+      ]);
+      original[1]?.focus();
+      f.roster((channels) =>
+        channels.map((channel) =>
+          channel.id === other ? { ...channel, lastActivityAt: 100 } : channel,
+        ),
+      );
+      await act(() => vi.advanceTimersByTimeAsync(199));
+      expect(rows()).toEqual(original);
+      await act(() => vi.advanceTimersByTimeAsync(1));
+      expect(rows()).toEqual([original[1], original[0]]);
+      expect(original[1]).toHaveFocus();
+
+      // A live preference change flushes a pending batch on the mounted list.
+      f.roster((channels) =>
+        channels.map((channel) =>
+          channel.id === id ? { ...channel, lastActivityAt: 200 } : channel,
+        ),
+      );
+      act(() => {
+        media.matches = true;
+        media.dispatchEvent(new Event("change"));
+      });
+      expect(rows()).toEqual(original);
+      f.roster((channels) =>
+        channels.map((channel) =>
+          channel.id === other ? { ...channel, lastActivityAt: 300 } : channel,
+        ),
+      );
+      expect(rows()).toEqual([original[1], original[0]]);
+      expect(original[1]).toHaveFocus();
+    } finally {
+      cleanup();
+      await vi.runOnlyPendingTimersAsync();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("orders SoloInventory rows by Recent creation fallback rather than updatedAt", () => {
+  const f = fixture(false);
+  f.roster((channels) =>
+    channels.map((channel) =>
+      channel.id === id
+        ? { ...channel, createdAt: 10, updatedAt: 500, lastActivityAt: 50 }
+        : { ...channel, createdAt: 100 },
+    ),
+  );
+  const listed = screen
+    .getAllByRole("button")
+    .map((button) => button.getAttribute("data-solo-channel-id"))
+    .filter(Boolean);
+  expect(listed).toEqual([other, id]);
 });

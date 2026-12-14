@@ -11,6 +11,16 @@ import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKe
 const ready = new URLSearchParams(location.search).has("ready");
 const queue = new URLSearchParams(location.search).has("queue");
 let queued = false;
+// The conversation's own read: nothing said yet.
+const emptyTimeline = {
+  repository: {
+    isArchived: false,
+    pullRequest: {
+      locked: false,
+      timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [] },
+    },
+  },
+};
 let draft = false;
 const gh: GitHubCli = async (query) => {
   if (query.startsWith("mutation($input:ConvertPullRequestToDraftInput!")) {
@@ -23,6 +33,8 @@ const gh: GitHubCli = async (query) => {
   }
   if (!query.startsWith("query("))
     throw new Error("Unsupported fixture action");
+  if (query.includes("timelineItems"))
+    return JSON.parse(JSON.stringify(emptyTimeline));
   // The plugin's store reads each pull request under an alias.
   return JSON.parse(
     JSON.stringify({

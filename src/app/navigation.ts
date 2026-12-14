@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -8,7 +9,13 @@ import {
 } from "react";
 import type { AppServices } from "./services";
 import { communityDestination } from "../features/communities/destination";
-import { targetKey, type OpenTarget } from "../features/navigation/targets";
+import {
+  joinBeneath,
+  targetKey,
+  type NavigationScope,
+  withoutJoin,
+  type OpenTarget,
+} from "../features/navigation/targets";
 import type { PageNavigation } from "../features/navigation/service";
 import type {
   OpenAttempt,
@@ -19,8 +26,15 @@ import type {
 } from "../features/navigation/controller";
 import { isBuiltInSettingsSection } from "./settings-sections";
 import { linkedPage, linkedPageTarget } from "../features/pages/plugin-link";
+import {
+  claimsMessageLinks,
+  claimsThreadOpens,
+  offerMessageLink,
+} from "../features/pages/message-link";
 
 const channelsKey = "buzz.channels/channels";
+const isMessageLink = (target: OpenTarget) =>
+  target.kind === "conversation" && !!target.messageLink;
 /** Presentation-only lease for an already-confirmed Settings departure. */
 export type PendingSettingsDeparture = {
   attempt: OpenAttempt;
@@ -41,6 +55,7 @@ export function shellSnapshot(navigation: Navigation) {
     if (
       last.status !== "opening" ||
       next.status !== "opened" ||
+      isMessageLink(next.entry.target) ||
       keys.length !== Object.keys(last).length ||
       keys.some((key) => key !== "status" && next[key] !== last[key])
     )
@@ -80,7 +95,16 @@ export function useAppNavigation(
   );
 
   const startup = plugins.configuration.status;
-  const target = state.entry.target;
+  // The join dialog is presentation over a visit; routing sees the visit. A
+  // join for another viewer is not shown, so it covers nothing.
+  const join =
+    state.entry.target.join?.viewer === client.viewer
+      ? state.entry.target.join
+      : undefined;
+  const target = useMemo(
+    () => withoutJoin(state.entry.target),
+    [state.entry.target],
+  );
   const settings = target.kind === "settings";
   const provider = settings ? target.provider : undefined;
   const providerAvailable = useSyncExternalStore(
@@ -114,7 +138,12 @@ export function useAppNavigation(
     { target: OpenTarget; entryId: string } | undefined
   >(undefined);
   if (target.kind !== "settings")
-    lastNonSettings.current = { target, entryId: state.entry.id };
+    lastNonSettings.current = {
+      target: state.attempt.address
+        ? withoutJoin(state.attempt.address)
+        : target,
+      entryId: state.entry.id,
+    };
   const scope = "scope" in target ? target.scope : undefined;
   const pageKey =
     target.kind === "page"
@@ -187,26 +216,20 @@ export function useAppNavigation(
     )
       failure = "unavailable";
   }
-  if (
-    target.kind === "settings" &&
-    !failure &&
-    !waiting &&
-    target.section &&
-    !isBuiltInSettingsSection(target.section)
-  ) {
-    // Plugin cards are addressed by contribution key.
-    const section = target.section;
-    const owner = section.split("/")[0] ?? "";
-    if (visibility !== true) {
-      if (
-        retainedAttempt !== state.attempt ||
-        startup === "loading" ||
-        plugins.activation[owner]?.status === "starting" ||
-        visibility === "pending"
-      )
-        waiting = true;
-      else failure = "unavailable";
-    }
+  // Plugin cards are addressed by contribution key, prefixed by their plugin.
+  const cardOwner =
+    settings && target.section && !isBuiltInSettingsSection(target.section)
+      ? target.section.split("/")[0]
+      : undefined;
+  if (cardOwner !== undefined && !failure && !waiting && visibility !== true) {
+    if (
+      retainedAttempt !== state.attempt ||
+      startup === "loading" ||
+      plugins.activation[cardOwner]?.status === "starting" ||
+      visibility === "pending"
+    )
+      waiting = true;
+    else failure = "unavailable";
   }
   if (provider && !failure && !waiting) {
     const owner = provider.split("/")[0] ?? "";
@@ -217,16 +240,24 @@ export function useAppNavigation(
       waiting = true;
     else if (!providerAvailable) failure = "unavailable";
   }
-  // An installed plugin that is turned off has no pages: say so, not "removed".
-  // Paused external plugins can't start this launch, so Enable wouldn't help.
+  // An installed plugin that is turned off has no pages or Settings cards:
+  // say so, not "removed". Paused external plugins can't start this launch,
+  // so Enable wouldn't help. A card key is "<plugin>/<card>"; a bare section
+  // id names no plugin, so it keeps the not-available card.
   const configuration = plugins.configuration;
+  const pluginId =
+    target.kind === "page" || target.kind === "plugin"
+      ? target.pluginId
+      : settings && target.section?.includes("/")
+        ? cardOwner
+        : undefined;
   const turnedOff =
     failure === "unavailable" &&
-    (target.kind === "page" || target.kind === "plugin") &&
+    pluginId !== undefined &&
     configuration.status === "ready"
       ? configuration.catalog.plugins.find(
           (plugin) =>
-            plugin.manifest.id === target.pluginId &&
+            plugin.manifest.id === pluginId &&
             !plugin.enabled &&
             !(
               configuration.externalPluginsPaused &&
@@ -273,49 +304,183 @@ export function useAppNavigation(
     () => ({ attempt: state.attempt, page, waiting, failure }),
     [state.attempt, page, waiting, failure],
   );
-  const [presentation, setPresentation] = useState<{
-    owner: typeof owner;
-    request: PageNavigation;
-  }>();
+  // The page's request reaches only its subscribers, not the whole shell.
+  const [presented] = useState(() => {
+    let value: { owner: typeof owner; request: PageNavigation } | undefined;
+    const listeners = new Set<() => void>();
+    return {
+      get: () => value,
+      set(next: NonNullable<typeof value>) {
+        value = next;
+        for (const listener of listeners) listener();
+      },
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+    };
+  });
   const workspace = useRef<{
     owner: typeof owner;
     presentation: ReturnType<AppServices["navigationHost"]["request"]>;
+    projection?: { key: string; offered: string } | undefined;
   }>(undefined);
-  useEffect(() => () => workspace.current?.presentation.dispose(), []);
+  const parked = useRef<{
+    workspace: NonNullable<typeof workspace.current>;
+    fromSettings: boolean;
+  }>(undefined);
+  // Settings' own visit, kept while a join dialog presents over it.
+  const settingsView = useRef<{
+    attempt: OpenAttempt;
+    presentation: ReturnType<AppServices["navigationHost"]["request"]>;
+  }>(undefined);
+  const messageAddress =
+    state.entry.target.kind === "conversation"
+      ? (state.attempt.address ?? state.entry.target)
+      : state.entry.target;
+  const replayingMessage = (retained: typeof workspace.current) =>
+    !!retained?.owner.attempt.address &&
+    !!retained.owner.page &&
+    retained.owner.attempt.entry.target.kind === "page" &&
+    pages.includes(retained.owner.page) &&
+    retained.owner.attempt.entry.id === state.entry.id &&
+    targetKey(retained.owner.attempt.address) === targetKey(messageAddress);
+  // Keep the page hidden during a same-visit readmission, including a return
+  // from Settings, and restore it only if the same route is offered again.
+  const parkedWorkspace =
+    state.status === "opening" && !failure && isMessageLink(messageAddress)
+      ? [workspace.current, parked.current?.workspace].find(replayingMessage)
+      : undefined;
+  const parkedFromSettings = parkedWorkspace
+    ? parked.current?.workspace === parkedWorkspace
+      ? parked.current.fromSettings
+      : !!settingsView.current
+    : false;
+  const offered =
+    owner.attempt.address &&
+    owner.attempt.entry.target.kind === "page" &&
+    targetKey(owner.attempt.entry.target);
+  const carriedProjection =
+    workspace.current?.owner.attempt.id === owner.attempt.id &&
+    workspace.current.owner.page === owner.page
+      ? workspace.current.projection
+      : undefined;
+  const restoringWorkspace =
+    parked.current?.workspace.owner.page === owner.page &&
+    parked.current?.workspace.owner.attempt.entry.id ===
+      owner.attempt.entry.id &&
+    parked.current?.workspace.projection?.offered === offered
+      ? parked.current
+      : undefined;
+  // A page can normalize the offered route in place without remounting.
+  const projection = useMemo(
+    () =>
+      offered && owner.page
+        ? (carriedProjection ??
+          restoringWorkspace?.workspace.projection ?? {
+            key: owner.attempt.id,
+            offered,
+          })
+        : undefined,
+    [offered, owner, carriedProjection, restoringWorkspace],
+  );
+  useEffect(
+    () => () => {
+      workspace.current?.presentation.dispose();
+      settingsView.current?.presentation.dispose();
+    },
+    [],
+  );
   useLayoutEffect(() => {
+    // A join dialog over Settings: Settings keeps its own visit beneath, as a
+    // page does, so what it presents is not reopened by the dialog's visit.
+    const beneath =
+      join && settings && !owner.waiting && !owner.failure
+        ? settingsBeneath(settingsView.current, owner.attempt)
+        : undefined;
+    if (beneath) {
+      services.navigationHost.complete(owner.attempt, { status: "opened" });
+      presented.set({ owner, request: beneath });
+      return;
+    }
+    settingsView.current?.presentation.dispose();
+    settingsView.current = undefined;
+    if (parked.current?.workspace !== parkedWorkspace)
+      parked.current = parkedWorkspace && {
+        workspace: parkedWorkspace,
+        fromSettings: parkedFromSettings,
+      };
     if (owner.waiting || owner.failure) return;
     const previous = workspace.current;
+    if (
+      !settings &&
+      previous?.owner === owner &&
+      !previous.presentation.request.signal.aborted
+    )
+      return;
     if (!settings && previous?.presentation.resume(owner.attempt)) {
-      setPresentation({ owner, request: previous.presentation.request });
+      presented.set({ owner, request: previous.presentation.request });
       previous.owner = owner;
+      return;
+    }
+    // A join dialog over a retained page: the page keeps its own visit beneath,
+    // so the dialog's visit is acknowledged here, not by the page.
+    if (
+      join &&
+      !settings &&
+      previous &&
+      !previous.presentation.request.signal.aborted &&
+      previous.owner.attempt.entry.id !== owner.attempt.entry.id &&
+      sameVisitBeneath(previous.owner.attempt, owner.attempt)
+    ) {
+      services.navigationHost.complete(owner.attempt, { status: "opened" });
       return;
     }
     if (!settings) {
       previous?.presentation.dispose();
       workspace.current = undefined;
     }
+    const visitTarget = owner.attempt.entry.target;
+    const inlineProjection =
+      visitTarget.kind === "conversation" &&
+      visitTarget.inline &&
+      !visitTarget.messageId &&
+      owner.attempt.address;
+    const source = inlineProjection || visitTarget;
+    const link =
+      source.kind === "conversation" &&
+      source.messageLink &&
+      !source.context &&
+      !source.panel &&
+      !source.detail &&
+      !source.forward &&
+      !source.layer &&
+      !source.join
+        ? source
+        : undefined;
+    function valid() {
+      // Check exact registration identity at use time, before eventual React cleanup.
+      if (owner.page && !services.pages.snapshot().includes(owner.page))
+        return false;
+      if (!("scope" in visitTarget) || visitTarget.scope === undefined)
+        return true;
+      const client = services.communities.snapshot();
+      if (client.status === "loading") return false;
+      if (visitTarget.scope === null) return client.selected === null;
+      const scope = visitTarget.scope;
+      return (
+        client.viewer === scope.viewer &&
+        client.memberships.some(
+          (item) =>
+            item.id === client.selected &&
+            communityDestination(item.id).url === scope.communityOrigin,
+        )
+      );
+    }
     const next = services.navigationHost.request(
       owner.attempt,
       {
-        valid() {
-          // Check exact registration identity at use time, before eventual React cleanup.
-          if (owner.page && !services.pages.snapshot().includes(owner.page))
-            return false;
-          const target = owner.attempt.entry.target;
-          if (!("scope" in target) || target.scope === undefined) return true;
-          const client = services.communities.snapshot();
-          if (client.status === "loading") return false;
-          if (target.scope === null) return client.selected === null;
-          const scope = target.scope;
-          return (
-            client.viewer === scope.viewer &&
-            client.memberships.some(
-              (item) =>
-                item.id === client.selected &&
-                communityDestination(item.id).url === scope.communityOrigin,
-            )
-          );
-        },
+        valid,
         subscribe(listener) {
           const stopPages = services.pages.subscribe(listener);
           const stopClient = services.communities.subscribe(listener);
@@ -327,35 +492,131 @@ export function useAppNavigation(
           };
         },
       },
-      !settings && !!owner.page,
+      settings || !!owner.page,
+      link && {
+        available: () =>
+          link.messageLink === "thread"
+            ? claimsThreadOpens(services.pages)
+            : claimsMessageLinks(services.pages),
+        // Leave time for the ordinary reader to commit its reveal.
+        remaining,
+        projectInline: (target) =>
+          services.navigationHost.resolve(owner.attempt, target, true),
+        ...(inlineProjection && { inlineFallback: visitTarget }),
+        async run(root, verified, signal) {
+          const connection = services.relay.snapshot();
+          const channels = connection.session.channels;
+          const access = new AbortController();
+          const attempt = AbortSignal.any([
+            owner.attempt.signal,
+            signal,
+            access.signal,
+          ]);
+          const live = () => {
+            const state = navigation.snapshot();
+            const channel = channels.get?.(link.channelId);
+            return (
+              !attempt.aborted &&
+              state.attempt === owner.attempt &&
+              !state.ingress &&
+              state.status === "opening" &&
+              valid() &&
+              connection.status === "ready" &&
+              !connection.cached &&
+              connection.origin === link.scope.communityOrigin &&
+              connection.viewer === link.scope.viewer &&
+              !!channel &&
+              !channel.cached &&
+              !channel.pending &&
+              !channel.huddle &&
+              !channel.metadataPending &&
+              verified()
+            );
+          };
+          if (!live()) return;
+          const budget = remaining();
+          if (budget <= 0) return;
+          const stop = channels.subscribeList(() => {
+            if (!live()) access.abort();
+          });
+          try {
+            await offerMessageLink(
+              services.pages,
+              link,
+              root,
+              live,
+              attempt,
+              budget,
+              (target) =>
+                services.navigationHost.resolve(owner.attempt, target, true),
+            );
+          } finally {
+            stop();
+          }
+        },
+      },
     );
-    setPresentation({ owner, request: next.request });
-    if (settings) return next.dispose;
-    workspace.current = { owner, presentation: next };
-  }, [services, owner, settings]);
+    function remaining() {
+      return Math.max(
+        0,
+        services.navigationHost.remaining(owner.attempt) - 500,
+      );
+    }
+    presented.set({ owner, request: next.request });
+    if (settings) {
+      settingsView.current = { attempt: owner.attempt, presentation: next };
+      return;
+    }
+    workspace.current = { owner, presentation: next, projection };
+  }, [
+    services,
+    owner,
+    settings,
+    presented,
+    join,
+    navigation,
+    parkedWorkspace,
+    parkedFromSettings,
+    projection,
+  ]);
   const retained = workspace.current;
+  // Join over a page retained from its own visit: present that page beneath.
+  const covered =
+    settings ||
+    (!!join &&
+      !!retained &&
+      !retained.presentation.request.signal.aborted &&
+      retained.owner.attempt.entry.id !== state.entry.id &&
+      sameVisitBeneath(retained.owner.attempt, state.attempt));
   const sameWorkspaceVisit =
     retained &&
     retained.owner.attempt.entry.id === state.entry.id &&
-    targetKey(retained.owner.attempt.entry.target) === targetKey(target);
+    targetKey(retained.owner.attempt.entry.target) ===
+      targetKey(state.entry.target);
   const retainedRequest =
     retained && !retained.presentation.request.signal.aborted
       ? retained.presentation.request
       : undefined;
-  const request =
+  const requestFor = (presentation: ReturnType<typeof presented.get>) =>
     presentation?.owner === owner
       ? presentation.request
-      : !settings && sameWorkspaceVisit
-        ? retainedRequest
-        : undefined;
-  const workspacePage = settings
+      : join && settings && !waiting && !failure
+        ? settingsBeneath(settingsView.current, state.attempt)
+        : !settings && sameWorkspaceVisit
+          ? retainedRequest
+          : undefined;
+  const workspacePage = covered
     ? retainedRequest && retained?.owner.page
     : page;
   const workspaceTarget =
-    settings && retainedRequest && retained
-      ? retained.owner.attempt.entry.target
+    covered && retainedRequest && retained
+      ? withoutJoin(retained.owner.attempt.entry.target)
       : target;
-  const workspaceRequest = settings ? retainedRequest : request;
+  const workspaceProjection =
+    covered && retainedRequest ? retained?.projection : projection;
+  const workspaceRequestFor = (
+    presentation: ReturnType<typeof presented.get>,
+  ) => (covered ? retainedRequest : requestFor(presentation));
   useEffect(() => {
     if (state.attempt.signal.aborted) return;
     if (failure) {
@@ -406,60 +667,71 @@ export function useAppNavigation(
       void navigation.retry();
     }
   }, [navigation, state, failure, offline, relay.status]);
-  const select = (
-    key: string,
-    options?: Pick<NavigationOpenOptions, "focus"> & {
-      /** Settings only: open at this section. */
-      section?: string;
+  // Stable, so the shell's page navigation renders only when pages change.
+  const select = useCallback(
+    (
+      key: string,
+      options?: Pick<NavigationOpenOptions, "focus" | "replace"> & {
+        /** Settings only: open at this section. */
+        section?: string;
+      },
+    ) => {
+      const selectedClient = services.communities.snapshot();
+      let destination: OpenTarget;
+      if (key === "settings")
+        destination = {
+          version: 1,
+          kind: "settings",
+          ...(options?.section ? { section: options.section } : {}),
+          ...(selectedClient.viewer && selectedClient.selected
+            ? {
+                scope: {
+                  viewer: selectedClient.viewer,
+                  communityOrigin: communityDestination(selectedClient.selected)
+                    .url,
+                },
+              }
+            : { scope: null }),
+        };
+      else {
+        const selected = pages.find((page) => page.key === key);
+        if (!selected) return;
+        destination = {
+          version: 1,
+          kind: "page",
+          pluginId: selected.pluginId,
+          pageId: selected.id,
+          ...(selectedClient.viewer && selectedClient.selected
+            ? {
+                scope: {
+                  viewer: selectedClient.viewer,
+                  communityOrigin: communityDestination(selectedClient.selected)
+                    .url,
+                },
+              }
+            : { scope: null }),
+        };
+      }
+      void navigation.open(
+        destination,
+        options?.focus || options?.replace
+          ? {
+              ...(options.focus ? { focus: options.focus } : {}),
+              ...(options.replace ? { replace: true } : {}),
+            }
+          : undefined,
+      );
     },
-  ) => {
-    const selectedClient = services.communities.snapshot();
-    let destination: OpenTarget;
-    if (key === "settings")
-      destination = {
-        version: 1,
-        kind: "settings",
-        ...(options?.section ? { section: options.section } : {}),
-        ...(selectedClient.viewer && selectedClient.selected
-          ? {
-              scope: {
-                viewer: selectedClient.viewer,
-                communityOrigin: communityDestination(selectedClient.selected)
-                  .url,
-              },
-            }
-          : { scope: null }),
-      };
-    else {
-      const selected = pages.find((page) => page.key === key);
-      if (!selected) return;
-      destination = {
-        version: 1,
-        kind: "page",
-        pluginId: selected.pluginId,
-        pageId: selected.id,
-        ...(selectedClient.viewer && selectedClient.selected
-          ? {
-              scope: {
-                viewer: selectedClient.viewer,
-                communityOrigin: communityDestination(selectedClient.selected)
-                  .url,
-              },
-            }
-          : { scope: null }),
-      };
-    }
-    void navigation.open(
-      destination,
-      options?.focus ? { focus: options.focus } : undefined,
-    );
-  };
+    [services, pages, navigation],
+  );
   return {
     state,
     target,
     pages,
     page,
-    request,
+    presented,
+    requestFor,
+    workspaceRequestFor,
     select,
     waiting,
     failure,
@@ -474,12 +746,27 @@ export function useAppNavigation(
       !failure && (relay.status === "connecting" || !!relay.retrying),
     workspace: {
       page: workspacePage || undefined,
+      parked: parkedWorkspace?.owner.page &&
+        parkedWorkspace.projection && {
+          page: parkedWorkspace.owner.page,
+          request: parkedWorkspace.presentation.request,
+          key: parkedWorkspace.projection.key,
+          fromSettings: parkedFromSettings,
+        },
+      restoring: restoringWorkspace && {
+        request: restoringWorkspace.workspace.presentation.request,
+        fromSettings: restoringWorkspace.fromSettings,
+      },
       target: workspaceTarget,
-      request: workspaceRequest,
+      key: workspaceProjection?.key ?? workspacePage?.key,
+      projected: !!workspaceProjection,
+      /** The retained page's request under Settings; a page's own request
+       * reaches only subscribers of `presented`, through `workspaceRequestFor`. */
+      request: settings ? retainedRequest : undefined,
       selected:
         workspacePage?.key ?? (settings ? "home" : (pageKey ?? target.kind)),
       attempt:
-        settings && retainedRequest && retained
+        covered && retainedRequest && retained
           ? retained.owner.attempt.id
           : state.attempt.id,
     },
@@ -521,45 +808,35 @@ export function useAppNavigation(
     leaveSettings() {
       const current = navigation.snapshot().entry.target;
       if (current.kind !== "settings") return;
-      const {
-        section: _section,
-        provider: _provider,
-        pluginId: _pluginId,
-        ...dialog
-      } = current;
-      const dialogKey = targetKey(dialog);
+      const selectedClient = services.communities.snapshot();
+      const here =
+        selectedClient.viewer && selectedClient.selected
+          ? {
+              viewer: selectedClient.viewer,
+              communityOrigin: communityDestination(selectedClient.selected)
+                .url,
+            }
+          : null;
+      const dialogKey = settingsDialogKey(current, here);
       const dismiss = (fallback: OpenTarget) =>
-        navigation.dismiss((target) => {
-          if (target.kind !== "settings") return false;
-          const {
-            section: _section,
-            provider: _provider,
-            pluginId: _pluginId,
-            ...dialog
-          } = target;
-          return targetKey(dialog) === dialogKey;
-        }, fallback);
+        navigation.dismiss(
+          (target) =>
+            target.kind === "settings" &&
+            settingsDialogKey(target, here) === dialogKey,
+          fallback,
+        );
       const previous = lastNonSettings.current;
       if (previous) {
         dismiss(previous.target);
         return;
       }
-      const selectedClient = services.communities.snapshot();
       if (!selectedClient.viewer) return;
       dismiss({
         version: 1,
         kind: "page",
         pluginId: "buzz.channels",
         pageId: "channels",
-        ...(selectedClient.selected
-          ? {
-              scope: {
-                viewer: selectedClient.viewer,
-                communityOrigin: communityDestination(selectedClient.selected)
-                  .url,
-              },
-            }
-          : { scope: null }),
+        scope: here,
       });
     },
     retry() {
@@ -577,11 +854,22 @@ export function useAppNavigation(
       ) {
         const status = services.relay.snapshot().status;
         if (status === "error" || status === "disconnected")
-          services.relay.retry();
+          services.relay.tryAgain();
       }
       void navigation.retry();
     },
   };
+}
+
+/** Which Settings dialog `target` shows: Settings for its community, or for
+ * Personal space, whatever section or part within. A visit that names no
+ * community, as every link to Settings does, shows the one selected, `here`. */
+function settingsDialogKey(
+  target: Extract<OpenTarget, { kind: "settings" }>,
+  here: NavigationScope | null,
+) {
+  const scope = target.scope === undefined ? here : target.scope;
+  return targetKey({ version: 1, kind: "settings", ...(scope && { scope }) });
 }
 
 /** Retired page addresses resolve in place, retaining their account/community scope. */
@@ -627,4 +915,32 @@ function legacyPageTarget(
       ...scope,
     };
   }
+}
+
+/** Settings' request kept beneath this join dialog's visit, if it was opened
+ * over that Settings visit. */
+function settingsBeneath(
+  shown:
+    | { attempt: OpenAttempt; presentation: { request: PageNavigation } }
+    | undefined,
+  join: OpenAttempt,
+) {
+  return shown &&
+    !shown.presentation.request.signal.aborted &&
+    shown.attempt.entry.id !== join.entry.id &&
+    sameVisitBeneath(shown.attempt, join)
+    ? shown.presentation.request
+    : undefined;
+}
+
+/** Whether a retained page is the visit this join dialog was opened over: a
+ * multi-step traversal can land on a join whose page was never presented. */
+function sameVisitBeneath(
+  retained: Pick<OpenAttempt, "address" | "entry">,
+  join: Pick<OpenAttempt, "address" | "entry">,
+) {
+  return (
+    targetKey(joinBeneath(retained.address ?? retained.entry.target)) ===
+    targetKey(joinBeneath(join.address ?? join.entry.target))
+  );
 }

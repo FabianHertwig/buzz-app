@@ -1,7 +1,7 @@
 import { expect, it, vi } from "vitest";
 import type { AgentHandle } from "../features/agents/service";
 import type { AgentProtection } from "../features/agent-protection/service";
-import { appClient, readFile } from "./app-client";
+import { appClient, relayKeyOf, readFile } from "./app-client";
 import type { Host } from "../features/host/service";
 import { pngChunks } from "../features/messages/image-metadata";
 
@@ -111,6 +111,37 @@ it("withholds file bytes when the protected handle retires during a read", async
   }
 });
 
+it.each(["call", "route"])(
+  "exposes %s cancellation to added tools",
+  (scope) => {
+    const route = new AbortController();
+    const call = new AbortController();
+    const client = appClient({ pubkey: "agent" } as AgentHandle, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+      signal: route.signal,
+      ...(scope === "call" ? { callSignal: call.signal } : {}),
+    });
+    const reason = new Error("Tool stopped");
+    (scope === "call" ? call : route).abort(reason);
+    expect(() => client.signal?.throwIfAborted()).toThrow(reason);
+  },
+);
+
+it("reads the agent's community's current verified-profile authority", () => {
+  let authority: { pubkey: string; multipleIssuers: boolean } | undefined;
+  const client = appClient(
+    {
+      pubkey: "agent",
+      verifiedProfileAuthority: () => authority,
+    } as AgentHandle,
+    { read: vi.fn(), memories: async () => ({ entries: [], partial: false }) },
+  );
+  expect(client.verifiedProfileAuthority?.()).toBeUndefined();
+  authority = { pubkey: "a".repeat(64), multipleIssuers: false };
+  expect(client.verifiedProfileAuthority?.()).toBe(authority);
+});
+
 it("binds shared-tool review to native conversation context and refuses missing context", async () => {
   const check = vi.fn<AgentProtection["check"]>().mockResolvedValue();
   const agent = {
@@ -158,6 +189,30 @@ it("carries connection authorities independently of query event authors", async 
   expect(query).toHaveBeenCalledWith([{ kinds: [39000] }]);
 });
 
+it("reads effective edit state as the agent and withholds it after the turn retires", async () => {
+  const result = gate<Awaited<ReturnType<AgentHandle["effectiveEdit"]>>>();
+  const effectiveEdit = vi.fn(() => result.promise);
+  let live = true;
+  const client = appClient({ effectiveEdit } as unknown as AgentHandle, {
+    read: vi.fn(),
+    memories: async () => ({ entries: [], partial: false }),
+    check: () => {
+      if (!live) throw new Error("retired");
+    },
+  });
+  const pending = client.effectiveEdit?.("target", "private");
+  expect(effectiveEdit).toHaveBeenCalledWith("target", "private");
+  live = false;
+  result.resolve({ id: "head" } as Awaited<
+    ReturnType<AgentHandle["effectiveEdit"]>
+  >);
+  await expect(pending).rejects.toThrow("retired");
+  await expect(client.effectiveEdit?.("target", "private")).rejects.toThrow(
+    "retired",
+  );
+  expect(effectiveEdit).toHaveBeenCalledOnce();
+});
+
 it("does not invent authority when a host has none", () => {
   const client = appClient({ pubkey: "agent" } as AgentHandle, {
     read: vi.fn(),
@@ -165,6 +220,35 @@ it("does not invent authority when a host has none", () => {
   });
   expect(client.relayAuthor).toBeUndefined();
   expect(client.signingAuthority).toBeUndefined();
+});
+
+it("keeps a relay with no key apart from a key it can't tell", () => {
+  const options = {
+    read: vi.fn(),
+    memories: async () => ({ entries: [], partial: false }),
+  };
+  const agent = { pubkey: "agent" } as AgentHandle;
+  expect(
+    appClient(agent, { ...options, signingAuthority: null }),
+  ).toHaveProperty("signingAuthority", null);
+  expect(
+    "signingAuthority" in
+      appClient(agent, { ...options, signingAuthority: undefined }),
+  ).toBe(false);
+  expect(relayKeyOf(undefined)).toBeUndefined();
+  expect(relayKeyOf({ workflowAuthority: () => undefined })).toBeNull();
+  expect(relayKeyOf({ workflowAuthority: () => "relay" })).toBe("relay");
+  expect(appClient(agent, { ...options, searchFrom: true })).toHaveProperty(
+    "searchFrom",
+    true,
+  );
+  expect(appClient(agent, { ...options, searchFrom: false })).toHaveProperty(
+    "searchFrom",
+    false,
+  );
+  expect(
+    "searchFrom" in appClient(agent, { ...options, searchFrom: undefined }),
+  ).toBe(false);
 });
 
 it("withholds a query result when the owning turn ends during the read", async () => {
@@ -233,7 +317,8 @@ function metadataPng() {
     10,
     26,
     10,
-    ...chunk("IHDR", Array(13).fill(0)),
+    // 1x1, 8-bit RGBA.
+    ...chunk("IHDR", [0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0]),
     ...chunk("tEXt", "GPS\u000051.5,-0.12"),
     ...chunk("IDAT", [1, 2]),
     ...chunk("IEND"),
@@ -265,6 +350,85 @@ it("strips a proposed picture's metadata before uploading it as the agent", asyn
   const sent = Uint8Array.from(atob(data ?? ""), (c) => c.charCodeAt(0));
   expect(pngChunks(sent).map((c) => c.kind)).toEqual(["IHDR", "IDAT", "IEND"]);
 });
+
+/** A 1x1 two-colour GIF, with `extra` blocks before its image. */
+function gif(...extra: number[]) {
+  return new Uint8Array([
+    ...new TextEncoder().encode("GIF89a"),
+    ...[1, 0, 1, 0, 0x80, 0, 0, 0, 0, 0, 255, 255, 255],
+    ...extra,
+    ...[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 1, 0, 0x3b],
+  ]);
+}
+
+it("strips an attached image's metadata and sends other files as they are", async () => {
+  const upload = vi.fn(async (_data: string, type: string) => ({
+    url: "https://relay/media/x",
+    sha256: "ab",
+    size: 1,
+    type,
+  }));
+  const client = appClient(
+    { pubkey: "agent", upload } as unknown as AgentHandle,
+    {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+    },
+  );
+  const text = new TextEncoder().encode("GPS 51.5,-0.12");
+  // A comment extension carrying a location.
+  await client.upload(gif(0x21, 0xfe, 3, 0x47, 0x50, 0x53, 0), "image/gif");
+  await client.upload(text, "text/plain");
+  const sent = upload.mock.calls.map(([data, type]) => [
+    Uint8Array.from(atob(data), (c) => c.charCodeAt(0)),
+    type,
+  ]);
+  expect(sent).toEqual([
+    [gif(), "image/gif"],
+    [text, "text/plain"],
+  ]);
+});
+
+it.each(["signal", "check"])(
+  "uploads no attached image when the turn ends during its preparation (%s)",
+  async (retire) => {
+    const upload = vi.fn();
+    const controller = new AbortController();
+    let retired = false;
+    const client = appClient(
+      { pubkey: "agent", upload } as unknown as AgentHandle,
+      {
+        read: vi.fn(),
+        signal: controller.signal,
+        check: () => {
+          if (retired) throw new Error("Turn ended");
+        },
+        memories: async () => ({ entries: [], partial: false }),
+      },
+    );
+    // The second read is the prepared image's, after its last check.
+    const read = File.prototype.arrayBuffer;
+    let reads = 0;
+    const spy = vi
+      .spyOn(File.prototype, "arrayBuffer")
+      .mockImplementation(async function (this: File) {
+        if (++reads === 2) {
+          if (retire === "signal") controller.abort(new Error("Turn ended"));
+          else retired = true;
+        }
+        return read.call(this);
+      });
+    try {
+      await expect(client.upload(gif(), "image/gif")).rejects.toThrow(
+        "Turn ended",
+      );
+    } finally {
+      spy.mockRestore();
+    }
+    expect(reads).toBe(2);
+    expect(upload).not.toHaveBeenCalled();
+  },
+);
 
 it("refuses a proposed picture its preparation does not recognize", async () => {
   const upload = vi.fn();
@@ -338,6 +502,61 @@ it("refuses plugin calls after the calling turn ends", async () => {
   ).toBeUndefined();
 });
 
+it("offers a run handle's Bestie, checking the turn and connection before each call and before a set saves", async () => {
+  const bestie = {
+    read: vi.fn(async () => ({ device: null, account: null, here: false })),
+    set: vi.fn(),
+    clear: vi.fn(),
+  };
+  const memories = async () => ({ entries: [], partial: false });
+  expect(
+    appClient({ pubkey: "agent" } as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories,
+    }).bestie,
+  ).toBeUndefined();
+  let connected = true;
+  let ended = false;
+  const client = appClient(
+    {
+      pubkey: "agent",
+      bestie: () => (connected ? bestie : undefined),
+    } as unknown as AgentHandle,
+    {
+      read: vi.fn(),
+      memories,
+      check: () => {
+        if (ended) throw new Error("The turn has ended");
+      },
+    },
+  );
+  await client.bestie?.read();
+  expect(bestie.read).toHaveBeenCalledOnce();
+  connected = false;
+  expect(() => client.bestie?.set("b".repeat(64))).toThrow("not connected");
+  connected = true;
+  ended = true;
+  expect(() => client.bestie?.set("b".repeat(64))).toThrow("ended");
+  expect(() => client.bestie?.clear()).toThrow("ended");
+  expect(bestie.set).not.toHaveBeenCalled();
+  expect(bestie.clear).not.toHaveBeenCalled();
+  // A set checks the turn again once it has read the agents.
+  ended = false;
+  let read!: () => void;
+  bestie.set.mockImplementationOnce(
+    async (_pubkey: string, check: () => void) => {
+      await new Promise<void>((resolve) => {
+        read = resolve;
+      });
+      check();
+    },
+  );
+  const setting = client.bestie?.set("b".repeat(64));
+  ended = true;
+  read();
+  await expect(setting).rejects.toThrow("ended");
+});
+
 it("offers the handle's settings, checking the turn before each call", () => {
   const settings = {
     list: vi.fn(() => []),
@@ -375,6 +594,89 @@ it("offers the handle's settings, checking the turn before each call", () => {
   expect(settings.get).not.toHaveBeenCalled();
 });
 
+it("forwards workspace discovery and one-use filing only while the app client is live", async () => {
+  let live = true;
+  const file = vi.fn(async () => {});
+  const list = vi.fn(async () => [{ id: "work", name: "Work" }]);
+  const prepare = vi.fn(async () => file);
+  const client = appClient(
+    { workspaces: { list, prepare } } as unknown as AgentHandle,
+    {
+      read: async () => new Uint8Array(),
+      memories: async () => ({ entries: [], partial: false }),
+      check: () => {
+        if (!live) throw new Error("retired");
+      },
+    },
+  );
+  expect(await client.workspaces?.list()).toEqual([
+    { id: "work", name: "Work" },
+  ]);
+  const audience = { members: ["owner"], open: false };
+  const place = await client.workspaces?.prepare("work", audience, "chat");
+  expect(prepare).toHaveBeenCalledExactlyOnceWith(
+    "work",
+    audience,
+    "chat",
+    undefined,
+  );
+  live = false;
+  await expect(place?.("chat")).rejects.toThrow("retired");
+  expect(file).not.toHaveBeenCalled();
+  await expect(client.workspaces?.list()).rejects.toThrow("retired");
+});
+
+it("rejects app retirement after a completed placement without undoing it", async () => {
+  const started = gate<void>(),
+    release = gate<void>();
+  let live = true,
+    durable = false;
+  const file = vi.fn(async () => {
+    durable = true;
+    started.resolve();
+    await release.promise;
+    return { status: "filed" as const };
+  });
+  const client = appClient(
+    {
+      workspaces: { list: async () => [], prepare: async () => file },
+    } as unknown as AgentHandle,
+    {
+      read: async () => new Uint8Array(),
+      memories: async () => ({ entries: [], partial: false }),
+      check: () => {
+        if (!live) throw new Error("retired");
+      },
+    },
+  );
+  const place = await client.workspaces?.prepare(
+    "work",
+    { members: ["owner"], open: false },
+    "chat",
+  );
+  const pending = place?.("chat");
+  const refused = expect(pending).rejects.toThrow("retired");
+  try {
+    await started.promise;
+    expect(durable).toBe(true);
+    live = false;
+  } finally {
+    release.resolve();
+  }
+  await refused;
+  expect(file).toHaveBeenCalledExactlyOnceWith("chat");
+  expect(durable).toBe(true);
+});
+
+it("does not expose workspace capability on unsupported handles", () => {
+  expect(
+    appClient({} as AgentHandle, {
+      read: async () => new Uint8Array(),
+      memories: async () => ({ entries: [], partial: false }),
+    }).workspaces,
+  ).toBeUndefined();
+});
+
 it("never passes on an owner-read capability, even from a handle that carries one", () => {
   const read = vi.fn();
   const stale = Object.fromEntries(
@@ -395,3 +697,229 @@ it("never passes on an owner-read capability, even from a handle that carries on
   expect("ownerAccess" in client).toBe(false);
   expect(read).not.toHaveBeenCalled();
 });
+
+it("retains native context through the check and releases it on denial", async () => {
+  const release = vi.fn();
+  let finish!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  const check = vi.fn(async () => {
+    await hold;
+    throw new Error("denied");
+  });
+  const agent = {
+    pubkey: "agent",
+    protection: { check },
+  } as unknown as AgentHandle;
+  const client = appClient(agent, {
+    read: vi.fn(),
+    memories: async () => ({ entries: [], partial: false }),
+    captureProtectionContext: async () => ({ value: "snapshot", release }),
+  });
+  const result = client.protect?.({
+    kind: "tool",
+    session: "s",
+    content: { command: "write" },
+  });
+  await vi.waitFor(() => expect(check).toHaveBeenCalled());
+  expect(release).not.toHaveBeenCalled();
+  finish();
+  await expect(result).rejects.toThrow("denied");
+  expect(release).toHaveBeenCalledOnce();
+});
+
+it.each([undefined, true])(
+  "defaults to forwarding managedAttachments when localAttachments is %s",
+  async (localAttachments) => {
+    const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+    const client = appClient(
+      { pubkey: "agent", publish } as unknown as AgentHandle,
+      {
+        read: async () => new TextEncoder().encode("bytes"),
+        memories: async () => ({ entries: [], partial: false }),
+        ...(localAttachments !== undefined ? { localAttachments } : {}),
+      },
+    );
+    const event = { kind: 9, content: "attachment", tags: [] };
+    const options = {
+      managedAttachments: [
+        {
+          path: "/saved/file",
+          sha256: "a".repeat(64),
+          size: 5,
+          url: "https://example.test/media",
+        },
+      ],
+    };
+    await expect(client.publish(event, options)).resolves.toEqual({
+      id: "confirmed",
+    });
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      event,
+      expect.any(Function),
+      options,
+    );
+    await client.publish(event);
+    expect(publish).toHaveBeenLastCalledWith(event, expect.any(Function));
+  },
+);
+
+it("drops the options argument entirely when localAttachments is false and only managedAttachments was set", async () => {
+  const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+  const client = appClient(
+    { pubkey: "agent", publish } as unknown as AgentHandle,
+    {
+      read: async () => new TextEncoder().encode("bytes"),
+      memories: async () => ({ entries: [], partial: false }),
+      localAttachments: false,
+    },
+  );
+  const event = { kind: 9, content: "attachment", tags: [] };
+  await client.publish(event, {
+    managedAttachments: [
+      {
+        path: "/elsewhere/file",
+        sha256: "c".repeat(64),
+        size: 3,
+        url: "https://example.test/x",
+      },
+    ],
+  });
+  // The two-argument form keeps the existing publish arity with no options.
+  expect(publish).toHaveBeenCalledExactlyOnceWith(event, expect.any(Function));
+});
+
+it("refuses publish once the owning turn has ended, whether localAttachments is true or false", async () => {
+  for (const localAttachments of [true, false]) {
+    const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+    const controller = new AbortController();
+    const client = appClient(
+      { pubkey: "agent", publish } as unknown as AgentHandle,
+      {
+        read: async () => new TextEncoder().encode("bytes"),
+        memories: async () => ({ entries: [], partial: false }),
+        signal: controller.signal,
+        localAttachments,
+      },
+    );
+    controller.abort(new Error("Turn ended"));
+    await expect(async () =>
+      client.publish(
+        { kind: 9, content: "x", tags: [] },
+        {
+          managedAttachments: [
+            {
+              path: "/x",
+              sha256: "d".repeat(64),
+              size: 1,
+              url: "https://example.test/x",
+            },
+          ],
+        },
+      ),
+    ).rejects.toThrow();
+    expect(publish).not.toHaveBeenCalled();
+  }
+});
+
+it("refuses publish when the explicit check rejects, whether localAttachments is true or false", async () => {
+  for (const localAttachments of [true, false]) {
+    const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+    const client = appClient(
+      { pubkey: "agent", publish } as unknown as AgentHandle,
+      {
+        read: async () => new TextEncoder().encode("bytes"),
+        memories: async () => ({ entries: [], partial: false }),
+        check: () => {
+          throw new Error("Community ended");
+        },
+        localAttachments,
+      },
+    );
+    await expect(async () =>
+      client.publish(
+        { kind: 9, content: "x", tags: [] },
+        {
+          managedAttachments: [
+            {
+              path: "/x",
+              sha256: "e".repeat(64),
+              size: 1,
+              url: "https://example.test/x",
+            },
+          ],
+        },
+      ),
+    ).rejects.toThrow("Community ended");
+    expect(publish).not.toHaveBeenCalled();
+  }
+});
+
+it.each([
+  ["false", (): boolean => false],
+  ["missing result", (): undefined => undefined],
+  ["truthy result", (): string => "yes"],
+  ["async result", async (): Promise<boolean> => true],
+  [
+    "rejected async result",
+    async (): Promise<boolean> => {
+      throw new Error("Async veto failed");
+    },
+  ],
+  [
+    "throw",
+    (): never => {
+      throw new Error("Caller withdrew");
+    },
+  ],
+] as const)(
+  "refuses a checked publication with a caller's %s",
+  async (kind, isCurrent) => {
+    const publish = vi.fn();
+    const client = appClient({ publish } as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+    });
+    await expect(
+      client.publishChecked?.(
+        { kind: 9, content: "pending", tags: [] },
+        isCurrent as () => boolean,
+      ),
+    ).rejects.toThrow(
+      kind === "throw" ? "Caller withdrew" : "Publication is no longer current",
+    );
+    expect(publish).not.toHaveBeenCalled();
+  },
+);
+
+it.each([undefined, true, false])(
+  "preserves checked publication attachment handling when localAttachments is %s",
+  async (localAttachments) => {
+    const publish = vi.fn().mockResolvedValue({ id: "confirmed" });
+    const client = appClient({ publish } as unknown as AgentHandle, {
+      read: vi.fn(),
+      memories: async () => ({ entries: [], partial: false }),
+      ...(localAttachments === undefined ? {} : { localAttachments }),
+    });
+    const event = { kind: 9, content: "attachment", tags: [] };
+    const options = {
+      managedAttachments: [
+        {
+          path: "/saved/file",
+          sha256: "a".repeat(64),
+          size: 5,
+          url: "https://example.test/media",
+        },
+      ],
+    };
+    await expect(
+      client.publishChecked?.(event, () => true, options),
+    ).resolves.toEqual({ id: "confirmed" });
+    expect(publish).toHaveBeenCalledExactlyOnceWith(
+      event,
+      expect.any(Function),
+      ...(localAttachments === false ? [] : [options]),
+    );
+  },
+);

@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(target_os = "macos")]
+use crate::relay::tests::scripted_media_server;
 use crate::relay::tests::{
     hung_up, media_blob, media_response, ranged_media_server, spool_files_deleted,
     spool_files_reach, whole_media_server, SPOOL_TESTS,
@@ -12,7 +14,8 @@ fn any_url(target: &str) -> Option<Url> {
 }
 
 fn stream() -> MediaStream {
-    MediaStream::serve(IdentityHost::fixture(), None, any_url).unwrap()
+    let dev = Url::parse("http://localhost:1430").unwrap();
+    MediaStream::serve(IdentityHost::fixture(), None, Some(&dev), any_url).unwrap()
 }
 
 /// The listener's authority and the request target for `url`.
@@ -109,6 +112,15 @@ async fn requests_need_the_token_the_bound_host_and_the_app_origin() {
             format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://tauri.localhost\r\n\r\n"),
             200,
         ),
+        (
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://localhost:1430\r\n\r\n"),
+            200,
+        ),
+        // Only the development server this build loads.
+        (
+            format!("GET {path} HTTP/1.1\r\nHost: {authority}\r\nOrigin: http://localhost:1431\r\n\r\n"),
+            403,
+        ),
         (format!("GET {wrong_token} HTTP/1.1\r\nHost: {authority}\r\n\r\n"), 404),
         (format!("GET / HTTP/1.1\r\nHost: {authority}\r\n\r\n"), 404),
         // DNS rebinding names another host.
@@ -134,12 +146,14 @@ async fn requests_need_the_token_the_bound_host_and_the_app_origin() {
         assert_eq!(reply.status, status, "{head}");
         if status == 200 {
             assert_eq!(reply.body, blob);
+            // A CORS-mode `<video>` may be drawn into a canvas.
+            assert_eq!(reply.header("access-control-allow-origin"), Some("*"));
         } else {
             assert!(reply.body.is_empty());
         }
     }
     // The real validator still applies: never an arbitrary URL.
-    let strict = MediaStream::serve(IdentityHost::fixture(), None, media_url).unwrap();
+    let strict = MediaStream::serve(IdentityHost::fixture(), None, None, media_url).unwrap();
     assert_eq!(get(&strict, &url, "").await.status, 403);
 }
 
@@ -356,6 +370,48 @@ async fn menu_downloads_refuse_an_oversized_declared_total() {
             saves,
             "{total}"
         );
+    }
+}
+
+/// The media menu downloads an image from the listener with one GET for all
+/// of it. Whether the relay answers the listener's block read by `Range` or
+/// sends the image whole, the reply declares the image's length, which the
+/// menu's limit accepts.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_whole_image_get_declares_a_length_menu_downloads_accept() {
+    let blob = media_blob(4096);
+    let total = blob.len();
+    let image = |status: &str, headers: &str| {
+        let head = String::from_utf8(media_response(status, headers, &[])).unwrap();
+        [
+            head.replace("video/mp4", "image/png").into_bytes(),
+            blob.clone(),
+        ]
+        .concat()
+    };
+    let ranged = image(
+        "206 Partial Content",
+        &format!(
+            "Content-Range: bytes 0-{}/{total}\r\nContent-Length: {total}\r\n",
+            total - 1
+        ),
+    );
+    let whole = image("200 OK", &format!("Content-Length: {total}\r\n"));
+    let stream = stream();
+    for (response, name) in [(ranged, "c"), (whole, "d")] {
+        let (origin, served) = scripted_media_server(vec![response]);
+        let url = origin
+            .join(&format!("/media/{}.png", name.repeat(64)))
+            .unwrap();
+        let reply = get(&stream, &url, "").await;
+        assert_eq!(reply.status, 200, "{name}");
+        assert_eq!(reply.header("content-type"), Some("image/png"));
+        assert_eq!(reply.header("content-range"), None);
+        assert_eq!(length(&reply), total);
+        assert_eq!(reply.body, blob);
+        assert!(crate::media_context_menu::fits(length(&reply) as i64));
+        assert_eq!(served.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 }
 

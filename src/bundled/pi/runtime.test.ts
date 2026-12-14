@@ -1,3 +1,6 @@
+import { TOP_LEVEL_MENTION_PROMPT } from "../../buzz-mcp/prompt";
+import { workspaceCanvas } from "../../features/solo/workspace";
+import type { SectionChoices } from "../../features/agent-harness/sections/choices";
 import { afterEach, expect, it, vi } from "vitest";
 import {
   promptMessage,
@@ -5,6 +8,15 @@ import {
 } from "../../features/agents/activity-transcript";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
 import { pubkeyOf } from "../../features/agents/membership";
+import {
+  PROMPTS_PREFIX,
+  sessionPrompts,
+} from "../../features/agents/session-prompts";
+import { STANDALONE_PREFIX } from "../../features/agents/standalone-sessions";
+import { type AgentStore, localStore } from "../../features/agents/store";
+import { memoryStorage } from "../../features/agents/test-fakes";
+import { assignConversationFolder } from "../../features/agents/conversation-folders";
+import { messageTokenTags } from "../../features/messages/message-tokens";
 import { ownerReads } from "../../features/agents/reads";
 import type { MemoryEntry } from "../../features/agents/memory";
 import type {
@@ -15,8 +27,22 @@ import type {
 } from "../../features/agents/service";
 import type { EventData, RelayEvent } from "../../features/relay/events";
 import type { RelayData } from "../../features/relay/service";
-import { deferred, fakeHost, type Handler } from "./pi-testing";
+import { VECTOR_PROFILE } from "../../features/agents/gateway/vectors";
+import { turnContext } from "../../features/agents/gateway/turn";
+import { deferred, fakeHost, type Handler, PI_UPSTREAM } from "./pi-testing";
 import { type Config, DEFAULT_CONFIG, PiRuntime } from "./runtime";
+
+/** The agent's MCP values: none, as outside Tauri, unless a test holds them. */
+const values = vi.hoisted(() => ({
+  read: (): Promise<Readonly<Record<string, string>>> => Promise.resolve({}),
+}));
+vi.mock("../../features/agents/mcp-servers", async (original) => ({
+  ...(await original<typeof import("../../features/agents/mcp-servers")>()),
+  mcpValues: () => values.read(),
+}));
+import type { GatewayRoute, GatewaySeam } from "./gateway";
+
+type MemoryStorage = ReturnType<typeof memoryStorage>;
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -59,6 +85,7 @@ function setup(
   /** The channel's Canvas, as it reads now. */
   canvas?: { content: string; pubkey?: string },
   repositories?: (scope: string | undefined) => string,
+  seam?: GatewaySeam,
 ) {
   let submissions = 0;
   const host = fakeHost({
@@ -75,6 +102,7 @@ function setup(
   /** Channels that are the owner's own Solo chats; the owner is the viewer. */
   const solo = new Set<string>();
   const session = {
+    workflowAuthority: undefined as string | undefined,
     read: vi.fn(async () => [root]),
     agentMemories: {
       read: vi.fn(async () => ({
@@ -113,9 +141,11 @@ function setup(
       ),
     },
   };
+  /** The relay connection's status, which a test changes to drop it. */
+  const link = { status: "ready" };
   const relay = {
     snapshot: () => ({
-      status: "ready",
+      status: link.status,
       session,
       viewer: alice,
       scope: `https://agent.example:${alice}`,
@@ -125,6 +155,9 @@ function setup(
   /** Whether `Agents.handle` gives the agent outside a run. */
   const connection = { live: true };
   const desktop = { spawn: host.spawn };
+  /** Agent storage: the one a test stubbed, or else its own. A copy, as
+   * `localStore` freezes its own, so a test can spy on its methods. */
+  const storage = { ...localStore(globalThis.localStorage ?? memoryStorage()) };
   const runtime = new PiRuntime(
     desktop,
     (key) => ownerReads(relay, pubkeyOf(key)),
@@ -135,6 +168,12 @@ function setup(
       connection.live && key === self
         ? (agent as unknown as AgentHandle)
         : undefined,
+    undefined,
+    undefined,
+    storage,
+    seam,
+    undefined,
+    () => relay.snapshot().scope,
   );
   const published: { kind: number; content: string; tags: string[][] }[] = [];
   const agent = {
@@ -186,13 +225,16 @@ function setup(
     return { run, ...receipt };
   };
   /** What the turn `workingUntil` was given settled with. */
-  const settled = (receipt: {
+  const settled = async (receipt: {
     workingUntil: { mock: { calls: unknown[][] } };
-  }) =>
-    receipt.workingUntil.mock.calls[0]?.[0] as Promise<{
-      ok: boolean;
-      error?: string;
-    }>;
+  }) => {
+    let outcome: { ok: boolean; error?: string } = { ok: true };
+    for (const [pending] of receipt.workingUntil.mock.calls) {
+      const result = await (pending as Promise<typeof outcome | undefined>);
+      if (result && outcome.ok) outcome = result;
+    }
+    return outcome;
+  };
   const runOnce = (
     key: string,
     text: string | undefined,
@@ -216,9 +258,57 @@ function setup(
     session,
     solo,
     connection,
+    link,
     core,
+    storage,
   };
 }
+
+const folders = (missing = new Set<string>()) =>
+  vi.fn(async (path: string, options?: { create?: boolean }) => {
+    if (options?.create === false && missing.has(path))
+      throw new Error(`Could not find ${path}`);
+    return path.replace(/^~/, "/home/test");
+  });
+const assign = (store: AgentStore, conversation = `${channel}/${root.id}`) =>
+  assignConversationFolder(
+    store,
+    `https://agent.example:${alice}`,
+    self,
+    conversation,
+    "/repos/worktree",
+  );
+
+it("stamps a message with the context size its Pi conversation reported", async () => {
+  const f = setup();
+  try {
+    await f.deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+    const send = (text: string, contextTokens?: unknown) =>
+      f.runtime.tool({
+        agent: self,
+        conversation: CONVERSATION,
+        context: { channel, root: root.id },
+        ...(contextTokens !== undefined
+          ? { contextTokens: contextTokens as number }
+          : {}),
+        name: "send",
+        arguments: { text, audience: "agents" },
+      });
+    await send("sized", 435_123);
+    await send("unknown");
+    await send("malformed", "lots");
+    const sent = f.published.filter((event) =>
+      ["sized", "unknown", "malformed"].includes(event.content),
+    );
+    expect(
+      sent.map((event) =>
+        event.tags.filter(([name]) => name === "buzz:context"),
+      ),
+    ).toEqual([[["buzz:context", "435123"]], [], []]);
+  } finally {
+    await f.runtime.dispose();
+  }
+});
 
 it("contains delegated file reads with the current Pi handle's policy", async () => {
   const f = setup();
@@ -333,6 +423,25 @@ it("never opens a protected agent's storage in the shared host before its handle
   expect(host.processes).toEqual([]);
 });
 
+it.each([
+  ["150000", 150000],
+  ["50000", undefined],
+  ["", undefined],
+])(
+  "gives Pi the saved compaction threshold %s when it opens and delivers",
+  async (saved, tokens) => {
+    const { host, deliver } = setup();
+    await deliver(
+      { type: "mention", event: reply("2", "@Pi can you look?") },
+      { config: { ...DEFAULT_CONFIG, compactAt: saved } },
+    ).run;
+    const [open] = host.requests("open");
+    const [delivered] = host.requests("deliver");
+    expect(open?.params.compactAt).toBe(tokens);
+    expect(delivered?.params.compactAt).toBe(tokens);
+  },
+);
+
 it("hands an owner's mention to its thread's Pi conversation", async () => {
   const { host, deliver, published } = setup();
   const mention = reply("2", "@Pi can you look?");
@@ -369,10 +478,13 @@ it("hands an owner's mention to its thread's Pi conversation", async () => {
   expect(text).toMatch(/^<thread-context>\n/);
   expect(text).toContain(`"pubkey":"${alice}"`);
   expect(text).toContain("Build is red");
-  expect(text).toContain('Request: "@Pi can you look?"');
+  expect(text).not.toContain("\nRequest: ");
   expect(promptMessage(promptSections(text)).text).toBe("@Pi can you look?");
   expect(String(delivered?.params.steer)).toContain("@Pi can you look?");
   expect(String(delivered?.params.instructions)).toContain(self);
+  expect(String(delivered?.params.instructions)).toContain(
+    "This session is one thread",
+  );
   expect(turn.workingUntil).toHaveBeenCalledTimes(1);
   expect(published).toEqual([]);
 });
@@ -411,6 +523,355 @@ it("keeps one agent's two communities' storage apart, each under its membership'
   );
 });
 
+it("builds a turn's instructions with the owner's base section choices", async () => {
+  const { host, deliver, agent } = setup();
+  Object.assign(agent, {
+    promptSections: () => ({
+      owner: {
+        etiquette: { mode: "custom", text: "Be brief." },
+        progress: { mode: "off" },
+      },
+    }),
+  });
+  await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  const instructions = String(host.requests("deliver")[0]?.params.instructions);
+  expect(instructions).toContain(
+    '## Etiquette\n<owner-section id="etiquette">\nBe brief.\n</owner-section>',
+  );
+  expect(instructions).not.toContain("## Progress");
+});
+
+it("builds a conversation's instructions with the sections of the plugin that manages it, at each turn", async () => {
+  // Each turn ends, so the next one in its conversation is a new turn.
+  const { host, deliver, agent, settled } = setup({
+    wait: () => ({ status: "done", answer: 1, text: "" }),
+  });
+  let managed: SectionChoices = {
+    plugin: {
+      id: "example.plugin",
+      sections: { "working-location": "Work in the task's folder." },
+    },
+  };
+  Object.assign(agent, {
+    promptSections: (channelId?: string, thread?: string) =>
+      channelId === channel && thread === root.id ? managed : {},
+  });
+  const wrapper =
+    '## Working location\n<plugin-section id="working-location" plugin="example.plugin">\nWork in the task\'s folder.\n</plugin-section>';
+  const instructions = (turn: number) =>
+    String(host.requests("deliver")[turn]?.params.instructions);
+  const first = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await first.run;
+  await settled(first);
+  // Another conversation of the same agent has the default rule.
+  await deliver({
+    type: "mention",
+    event: message("3", "@Pi hi", {
+      tags: [
+        ["h", channel],
+        ["p", self],
+      ],
+    }),
+  }).run;
+  expect(instructions(0)).toContain(wrapper);
+  expect(instructions(0)).not.toContain("Make file changes on a new branch");
+  expect(instructions(1)).not.toContain("<plugin-section id=");
+  expect(instructions(1)).toContain("Make file changes on a new branch");
+
+  // The plugin clears its sections: the conversation's next turn has the default.
+  managed = {};
+  await deliver({ type: "mention", event: reply("4", "@Pi again") }).run;
+  expect(host.requests("deliver")[2]?.params.key).toBe(
+    host.requests("deliver")[0]?.params.key,
+  );
+  expect(instructions(2)).not.toContain("<plugin-section id=");
+});
+
+it("builds a one-off turn's instructions with no conversation's sections", async () => {
+  const { host, runOnce, agent } = setup({
+    wait: () => ({ status: "done", answer: 1, text: "" }),
+  });
+  const promptSections = vi.fn(() => ({}));
+  Object.assign(agent, { promptSections });
+  await runOnce("watch", "Check the build");
+  expect(promptSections.mock.calls).toEqual([[undefined, undefined]]);
+  expect(String(host.requests("once")[0]?.params.instructions)).toContain(
+    "This run joins no conversation",
+  );
+});
+
+it("tells a Solo chat whose plugin gives the working location to read its Canvas's folders", async () => {
+  const { host, deliver, solo, agent } = setup({}, [], {
+    content: workspaceCanvas({
+      folders: ["~/Development/app"],
+      worktree: { location: "~/Development/trees", baseBranch: "main" },
+      canvas: "Use the design system.",
+    }),
+  });
+  solo.add("solo-1");
+  Object.assign(agent, {
+    // A Solo chat is one conversation, with no thread root.
+    promptSections: (channelId?: string, thread?: string): SectionChoices =>
+      channelId === "solo-1" && !thread
+        ? {
+            plugin: {
+              id: "example.plugin",
+              sections: { "working-location": "Work in the task's folder." },
+            },
+          }
+        : {},
+  });
+  await deliver(
+    {
+      type: "mention",
+      event: message("2", "@Pi", { tags: [["h", "solo-1"]] }),
+    },
+    { channelId: "solo-1" },
+  ).run;
+  const [delivered] = host.requests("deliver");
+  expect(String(delivered?.params.instructions)).toContain(
+    '<plugin-section id="working-location" plugin="example.plugin">',
+  );
+  expect(String(delivered?.params.text)).toContain("They are for reading.");
+  expect(String(delivered?.params.text)).not.toContain("create a new worktree");
+});
+
+it("sets a new run up with the sections chosen once Pi is ready for it, and keeps its run's for a steer", async () => {
+  let managed = false;
+  let steers = false;
+  const prompts: unknown[] = [];
+  const { host, deliver, settled, agent, solo } = setup(
+    {
+      deliver: async (params, process) => {
+        // The plugin takes the working location while the turn waits, and
+        // gives it back while the run it starts works.
+        managed = !steers;
+        prompts.push(
+          (
+            await process.tool(
+              { agent: self, request: params.request, steers },
+              "prompt",
+            )
+          ).result,
+        );
+        managed = false;
+        return { submission: prompts.length, conversation: CONVERSATION };
+      },
+      wait: () => ({ status: "done", answer: 1, text: "Done" }),
+    },
+    [],
+    {
+      content: workspaceCanvas({
+        folders: ["~/Development/app"],
+        worktree: { location: "~/Development/trees", baseBranch: "main" },
+        canvas: "Use the design system.",
+      }),
+    },
+  );
+  solo.add("solo-1");
+  Object.assign(agent, {
+    promptSections: (): SectionChoices =>
+      managed
+        ? {
+            plugin: {
+              id: "example.plugin",
+              sections: { "working-location": "Work in the task's folder." },
+            },
+          }
+        : {},
+  });
+  const send = async (id: string) => {
+    const turn = deliver(
+      {
+        type: "mention",
+        event: message(id, "@Pi", { tags: [["h", "solo-1"]] }),
+      },
+      { channelId: "solo-1" },
+    );
+    await turn.run;
+    await settled(turn);
+  };
+  await send("2");
+  const [delivered] = host.requests("deliver");
+  // What it was handed before the wait had the earlier choices.
+  expect(String(delivered?.params.instructions)).not.toContain(
+    '<plugin-section id="working-location" plugin="example.plugin">',
+  );
+  const [started] = prompts as { text: string; instructions?: string }[];
+  expect(started?.instructions).toContain(
+    '<plugin-section id="working-location" plugin="example.plugin">',
+  );
+  expect(started?.text).toContain("They are for reading.");
+  expect(started?.text).not.toContain("create a new worktree");
+  // A turn that steers that run reads its Canvas as the run has it, and
+  // sets nothing up.
+  steers = true;
+  await send("3");
+  const steered = prompts[1] as { text: string; instructions?: string };
+  expect(steered).not.toHaveProperty("instructions");
+  expect(steered.text).toContain("They are for reading.");
+});
+
+it("leaves the Canvas out of a steer into a run that this app did not set up", async () => {
+  const prompts: { text: string }[] = [];
+  const { deliver, settled, solo } = setup(
+    {
+      // Pi still runs what an earlier app started, so the turn steers it.
+      deliver: async (params, process) => {
+        prompts.push(
+          (
+            await process.tool(
+              { agent: self, request: params.request, steers: true },
+              "prompt",
+            )
+          ).result as { text: string },
+        );
+        return { submission: 1, conversation: CONVERSATION };
+      },
+      wait: () => ({ status: "done", answer: 1, text: "Done" }),
+    },
+    [],
+    {
+      content: workspaceCanvas({
+        folders: ["~/Development/app"],
+        worktree: { location: "~/Development/trees", baseBranch: "main" },
+        canvas: "Use the design system.",
+      }),
+    },
+  );
+  solo.add("solo-1");
+  const turn = deliver(
+    {
+      type: "mention",
+      event: message("2", "@Pi also this", { tags: [["h", "solo-1"]] }),
+    },
+    { channelId: "solo-1" },
+  );
+  await turn.run;
+  await settled(turn);
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]?.text).toContain("also this");
+  expect(prompts[0]?.text).not.toContain("Use the design system.");
+});
+
+it("sets a new run up again with the sections chosen once Pi is ready, when the host stops first", async () => {
+  let hosts = 0;
+  let managed = false;
+  const prompts: { instructions?: string }[] = [];
+  const { deliver, settled, agent } = setup({
+    deliver: async (params, process) => {
+      // The plugin takes the working location while the turn waits.
+      managed = true;
+      prompts.push(
+        (
+          await process.tool(
+            { agent: self, request: params.request, steers: false },
+            "prompt",
+          )
+        ).result as { instructions?: string },
+      );
+      // The first host stops before it keeps the submission; the next one
+      // is set up from the turn as it was handed over.
+      if (++hosts === 1) {
+        queueMicrotask(() => process.exit(1, "Killed\n"));
+        return new Promise(() => {});
+      }
+      return { submission: 1, conversation: CONVERSATION };
+    },
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  Object.assign(agent, {
+    promptSections: (): SectionChoices =>
+      managed
+        ? {
+            plugin: {
+              id: "example.plugin",
+              sections: { "working-location": "Work in the task's folder." },
+            },
+          }
+        : {},
+  });
+  const turn = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  await expect(settled(turn)).resolves.toEqual({ ok: true });
+  expect(prompts).toHaveLength(2);
+  for (const prompt of prompts)
+    expect(prompt.instructions).toContain(
+      '<plugin-section id="working-location" plugin="example.plugin">',
+    );
+});
+
+it("checks a guarded turn once its new run's instructions are ready", async () => {
+  let managed = false;
+  let live = true;
+  const prompts: unknown[] = [];
+  const accepted = vi.fn();
+  const { deliver, agent, core } = setup({
+    deliver: async (params, process) => {
+      managed = true;
+      prompts.push(
+        (
+          await process.tool(
+            { agent: self, request: params.request, steers: false },
+            "prompt",
+          )
+        ).result,
+      );
+      return { submission: 1, conversation: CONVERSATION };
+    },
+  });
+  Object.assign(agent, {
+    promptSections: (): SectionChoices =>
+      managed
+        ? {
+            plugin: {
+              id: "example.plugin",
+              sections: { "working-location": "Work in the task's folder." },
+            },
+          }
+        : {},
+  });
+  // Withdrawn while the new instructions read the agent's memory.
+  core.mockImplementation(async () => {
+    if (managed) live = false;
+    return null;
+  });
+  await deliver(
+    { type: "mention", event: reply("2", "@Pi look") },
+    { accepted, current: () => live },
+  ).run;
+  expect(core).toHaveBeenCalledTimes(2);
+  // No prompt, so Pi submits nothing.
+  expect(prompts).toHaveLength(1);
+  expect(prompts[0]).toBeFalsy();
+  expect(accepted).not.toHaveBeenCalled();
+});
+
+it("tells a Solo chat given its own folder to read its Canvas's folders", async () => {
+  const { host, deliver, solo, storage, desktop } = setup({}, [], {
+    content: workspaceCanvas({
+      folders: ["~/Development/app"],
+      worktree: { location: "~/Development/trees", baseBranch: "main" },
+      canvas: "Use the design system.",
+    }),
+  });
+  Object.assign(desktop, { resolveDirectory: folders() });
+  solo.add("solo-1");
+  // A Solo chat is one conversation, with no thread root.
+  await assign(storage, "solo-1");
+  await deliver(
+    {
+      type: "mention",
+      event: message("2", "@Pi", { tags: [["h", "solo-1"]] }),
+    },
+    { channelId: "solo-1" },
+  ).run;
+  const [delivered] = host.requests("deliver");
+  expect(delivered?.params.cwd).toBe("/repos/worktree");
+  expect(String(delivered?.params.text)).toContain("They are for reading.");
+  expect(String(delivered?.params.text)).not.toContain("create a new worktree");
+});
+
 it("hands a conversation its own community repositories without changing its workspace", async () => {
   const repositories = vi.fn(
     () => "<community-repositories>/code/own</community-repositories>",
@@ -435,10 +896,276 @@ it("hands Pi the core memory apart from the instructions, and none it could not 
   // note that there is none.
   expect(read.core).toEqual({
     text: "<core-memory>\nRemember the build\n</core-memory>",
-    placeholder: expect.stringContaining("No core memory found"),
   });
   expect(String(read.instructions)).not.toContain("core-memory");
   expect(await turn(undefined)).not.toHaveProperty("core");
+});
+
+it("ends a turn's prompt with its conversation's instructions", async () => {
+  const { host, deliver, agent } = setup();
+  const conversationInstructions = vi.fn(() => ({
+    plugin: "acme.tasks",
+    text: "Review only.",
+  }));
+  Object.assign(agent, { conversationInstructions });
+  await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  expect(String(host.requests("deliver")[0]?.params.text)).toMatch(
+    /<owner-instructions source="acme\.tasks">\n[\s\S]*\n\nReview only\.\n<\/owner-instructions>/,
+  );
+  // Keyed as its session is: the reply's thread.
+  expect(conversationInstructions).toHaveBeenCalledWith(channel, root.id);
+});
+
+it("includes only the owner-selected skill chip addressed to this Pi agent", async () => {
+  const path = "/home/test/.agents/skills/pr-r-fixture/SKILL.md";
+  const skill = (target: string) => ({
+    kind: "skill" as const,
+    id: path,
+    label: "pr-r-fixture",
+    target,
+  });
+  const promptFor = async (event: RelayEvent) => {
+    const f = setup();
+    try {
+      await f.deliver({ type: "mention", event }).run;
+      return String(f.host.requests("deliver")[0]?.params.text ?? "");
+    } finally {
+      f.runtime.dispose();
+    }
+  };
+  const reference =
+    "<referenced-skills>\nThe owner's message asks you to use these skills on this device.";
+  const selected = await promptFor(
+    message("2", "@Pi use pr-r-fixture", {
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+        ["p", self],
+        ...messageTokenTags([skill(self)]),
+      ],
+    }),
+  );
+  expect(selected).toContain(reference);
+  expect(selected).toContain(JSON.stringify(path));
+  expect(
+    selected.match(/<referenced-skills>\nThe owner's message asks/g),
+  ).toHaveLength(1);
+
+  const wrongTarget = await promptFor(
+    message("3", "@Pi use pr-r-fixture", {
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+        ["p", self],
+        ...messageTokenTags([skill(bob)]),
+      ],
+    }),
+  );
+  expect(wrongTarget).not.toContain(reference);
+
+  const plainText = await promptFor(
+    message("4", "@Pi use pr-r-fixture", {
+      tags: [
+        ["h", channel],
+        ["e", root.id, "", "reply"],
+        ["p", self],
+      ],
+    }),
+  );
+  expect(plainText).not.toContain(reference);
+
+  const f = setup();
+  try {
+    await f.deliver({
+      type: "mention",
+      event: message("5", "@Pi use pr-r-fixture", {
+        pubkey: bob,
+        tags: [
+          ["h", channel],
+          ["e", root.id, "", "reply"],
+          ["p", self],
+          ...messageTokenTags([skill(self)]),
+        ],
+      }),
+    }).run;
+    expect(
+      String(f.host.requests("deliver")[0]?.params.text ?? ""),
+    ).not.toContain(reference);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("adds a selected skill once to a mid-turn Pi steer", async () => {
+  const path = "/home/test/.agents/skills/pr-r-fixture/SKILL.md";
+  const finished = deferred<unknown>();
+  const f = setup({ wait: () => finished.promise });
+  const reference =
+    "<referenced-skills>\nThe owner's message asks you to use these skills on this device.";
+  try {
+    await f.deliver({ type: "mention", event: reply("2", "start") }).run;
+    expect(
+      String(f.host.requests("deliver")[0]?.params.text ?? ""),
+    ).not.toContain(reference);
+
+    await f.deliver({
+      type: "mention",
+      event: message("3", "@Pi use pr-r-fixture", {
+        tags: [
+          ["h", channel],
+          ["e", root.id, "", "reply"],
+          ["p", self],
+          ...messageTokenTags([
+            {
+              kind: "skill",
+              id: path,
+              label: "pr-r-fixture",
+              target: self,
+            },
+          ]),
+        ],
+      }),
+    }).run;
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(2));
+    const steer = String(f.host.requests("deliver")[1]?.params.steer ?? "");
+    expect(steer).toContain(JSON.stringify(path));
+    expect(
+      steer.match(/<referenced-skills>\nThe owner's message asks/g),
+    ).toHaveLength(1);
+  } finally {
+    finished.resolve(undefined);
+    f.runtime.dispose();
+  }
+});
+
+it("gives a turn the notes plugins left for its conversation, taken when Pi builds its prompt", async () => {
+  let refreshed: unknown;
+  const { host, deliver, agent } = setup({
+    deliver: async (params, process) => {
+      // What Pi reads when the run starts has the notes too.
+      refreshed = (
+        await process.tool({ agent: self, request: params.request }, "prompt")
+      ).result;
+      return { submission: 1, conversation: CONVERSATION };
+    },
+  });
+  const notes = vi.fn(() => ["Build 7 is green", "Deploy is paused"]);
+  const restoreNotes = vi.fn();
+  Object.assign(agent, {
+    notes,
+    restoreNotes,
+    conversationInstructions: () => ({ plugin: "acme", text: "Review only." }),
+  });
+  await deliver(pluginWake(root.id), { accepted: vi.fn() }).run;
+  // Keyed as its session is: the wake's thread.
+  expect(notes.mock.calls).toEqual([[channel, root.id]]);
+  const [delivered] = host.requests("deliver");
+  // Only the prompt Pi builds, after it checks for an earlier submission,
+  // has them.
+  expect(String(delivered?.params.text)).not.toContain("Build 7 is green");
+  expect(String((refreshed as { text: string }).text)).toMatch(
+    /CI failed: lint[\s\S]*\n\nBuild 7 is green\n\nDeploy is paused\n\n<owner-instructions/,
+  );
+  expect(restoreNotes).not.toHaveBeenCalled();
+});
+
+it.each([
+  [
+    "a top-level wake",
+    () => ({ ...pluginWake(), topLevel: true as const }),
+    "stream",
+  ],
+  [
+    "a DM",
+    () => ({ type: "mention" as const, event: reply("2", "@Pi look") }),
+    "dm",
+  ],
+])(
+  "keys the notes of %s in the community session as its replies: the channel's",
+  async (_, request, channelType) => {
+    let refreshed: unknown;
+    const f = setup({
+      deliver: async (params, process) => {
+        refreshed = (
+          await process.tool({ agent: self, request: params.request }, "prompt")
+        ).result;
+        return { submission: 1, conversation: CONVERSATION };
+      },
+      wait: () => ({ status: "done", answer: 1, text: "Done" }),
+    });
+    const listed = f.session.channels.list();
+    const first = listed.channels[0];
+    if (!first) throw new Error("missing channel");
+    vi.spyOn(f.session.channels, "list").mockReturnValue({
+      ...listed,
+      channels: [{ ...first, channelType }],
+    });
+    const notes = vi.fn(() => ["Build 7 is green"]);
+    Object.assign(f.agent, { notes, restoreNotes: vi.fn() });
+    const turn = f.deliver(request(), {
+      config: { ...DEFAULT_CONFIG, scope: "community" },
+      accepted: vi.fn(),
+    });
+    await turn.run;
+    expect(await f.settled(turn)).toEqual({ ok: true });
+    expect(notes.mock.calls).toEqual([[channel, undefined]]);
+    expect(String((refreshed as { text: string }).text)).toContain(
+      "Build 7 is green",
+    );
+  },
+);
+
+it("puts a turn's notes back when Pi did not take it, and leaves them when it never reached Pi", async () => {
+  const f = setup({
+    deliver: async (params, process) => {
+      await process.tool({ agent: self, request: params.request }, "prompt");
+      return false;
+    },
+  });
+  const notes = vi.fn(() => ["CI failed: lint"]);
+  const restoreNotes = vi.fn();
+  Object.assign(f.agent, { notes, restoreNotes });
+  await f.deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  expect(restoreNotes.mock.calls).toEqual([
+    [channel, ["CI failed: lint"], root.id],
+  ]);
+  // A wake that is no longer current stops before the handover.
+  await f.deliver(pluginWake(root.id), { current: () => false }).run;
+  expect(notes).toHaveBeenCalledTimes(1);
+  expect(f.host.requests("deliver")).toHaveLength(1);
+});
+
+it("leaves notes queued for a turn Pi answers or fails before building its prompt, and keeps those of a turn whose outcome is unknown", async () => {
+  let mode: "held" | "unavailable" | "lost" = "held";
+  const f = setup({
+    deliver: async (params, process) => {
+      // A Retry of a request Pi has already is answered by its submission.
+      if (mode === "held") return { submission: 1, conversation: CONVERSATION };
+      if (mode === "unavailable") throw new Error("No model is available");
+      await process.tool({ agent: self, request: params.request }, "prompt");
+      throw new Error("Storage failed");
+    },
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  const notes = vi.fn(() => ["CI failed: lint"]);
+  const restoreNotes = vi.fn();
+  Object.assign(f.agent, { notes, restoreNotes });
+  const run = async (id: string) => {
+    const turn = f.deliver({ type: "mention", event: reply(id, "@Pi look") });
+    await turn.run;
+    await f.settled(turn);
+  };
+  await run("2");
+  mode = "unavailable";
+  await run("3");
+  expect(f.host.requests("deliver")).toHaveLength(2);
+  expect(notes).not.toHaveBeenCalled();
+  // Pi may have it: putting them back could give them twice.
+  mode = "lost";
+  await run("4");
+  expect(f.host.requests("deliver")).toHaveLength(3);
+  expect(notes).toHaveBeenCalledTimes(1);
+  expect(restoreNotes).not.toHaveBeenCalled();
 });
 
 it("shows a conversation only the messages it was not shown, nor its own replies", async () => {
@@ -457,6 +1184,37 @@ it("shows a conversation only the messages it was not shown, nor its own replies
   expect(text).toContain("Bob checked it");
   expect(text).not.toContain("Build is red");
   expect(text).not.toContain("Earlier from Pi");
+});
+
+it("keeps steering a busy run's effort through a follow-up without a pick", async () => {
+  const finished = deferred<unknown>();
+  const { host, deliver } = setup({ wait: () => finished.promise });
+  await deliver(
+    { type: "mention", event: reply("2", "first") },
+    { effort: "high" },
+  ).run;
+  await deliver({ type: "mention", event: reply("3", "no pick") }).run;
+  await deliver(
+    { type: "mention", event: reply("4", "high again") },
+    { effort: "high" },
+  ).run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(3));
+  finished.resolve(undefined);
+});
+
+it("steers a follow-up's own effort into a busy run", async () => {
+  const finished = deferred<unknown>();
+  const { host, deliver } = setup({ wait: () => finished.promise });
+  await deliver(
+    { type: "mention", event: reply("2", "first") },
+    { effort: "high" },
+  ).run;
+  await deliver(
+    { type: "mention", event: reply("3", "low now") },
+    { effort: "low" },
+  ).run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(2));
+  finished.resolve(undefined);
 });
 
 it("ignores a mention from someone who is not the owner", async () => {
@@ -505,7 +1263,7 @@ it("shows a conversation's activity on the request Pi took last", async () => {
     },
   });
   await vi.waitFor(() =>
-    expect(second.step).toHaveBeenCalledWith("bash", "npm test"),
+    expect(second.step).toHaveBeenCalledWith("bash", "npm test", undefined),
   );
   expect(first.step).not.toHaveBeenCalled();
 });
@@ -629,7 +1387,9 @@ it("hands off from Pi to another of its conversations", async () => {
       arguments: { channel: "chan-2", thread: thread.id, text: "carry on" },
     })
   )?.result;
-  expect(JSON.stringify(result)).toContain(`Handed off to thread ${thread.id}`);
+  expect(JSON.stringify(result)).toContain(
+    `Queued self-handoff to chan-2, thread ${thread.id}`,
+  );
   expect(agent.handoff).toHaveBeenCalledWith({
     channel: "chan-2",
     root: thread.id,
@@ -704,6 +1464,25 @@ it("reports a turn Pi left unanswered to the owner, in its thread", async () => 
   });
 });
 
+it("tags a failure reply when Pi's saved model is no longer in its catalog", async () => {
+  const { deliver, settled, published } = setup({
+    deliver: () => {
+      throw new Error("Pi has no model claude-retired-1 from anthropic");
+    },
+  });
+  const turn = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  await expect(settled(turn)).resolves.toEqual({
+    ok: false,
+    error: "Pi has no model claude-retired-1 from anthropic",
+  });
+  await vi.waitFor(() => expect(published).toHaveLength(1));
+  expect(published[0]?.tags).toContainEqual([
+    "buzz:model-unavailable",
+    "claude-retired-1",
+  ]);
+});
+
 it("continues an owner's Solo chat at the top level, and reports its failures there", async () => {
   const { host, deliver, settled, published, solo } = setup({
     wait: ({ submission }) =>
@@ -750,6 +1529,240 @@ const pluginWake = (root?: string, where = channel) => ({
   at: 200_000,
 });
 
+it("answers a placed mention where the matching wake goes, framed as the owner's request", async () => {
+  const mention = message("2", "@Pi back to the build", {
+    created_at: 110,
+    tags: [
+      ["h", channel],
+      ["p", self],
+    ],
+  });
+  // Pi's tools post from the context each delivery hands it.
+  const turn = async (
+    trigger: Delivery["trigger"],
+    extra: Partial<Delivery<Config>> = {},
+  ) => {
+    const { host, deliver } = setup();
+    await deliver(trigger, extra).run;
+    const params = host.requests("deliver")[0]?.params ?? {};
+    return {
+      key: params.key,
+      context: params.context,
+      block: String(params.text).match(/<context>[\s\S]*?<\/context>/)?.[0],
+    };
+  };
+  for (const [placement, wake] of [
+    [{ topLevel: true }, { ...pluginWake(), topLevel: true }],
+    [{ root: root.id }, pluginWake(root.id)],
+  ] as const) {
+    const placed = await turn(
+      { type: "mention", event: mention },
+      { placement },
+    );
+    const woken = await turn(wake);
+    const where = (context = "") =>
+      context
+        .split("\n")
+        .filter((line) =>
+          /^(Scope|Session scope|Channel|Thread root):/.test(line),
+        );
+    expect(placed.context, JSON.stringify(placement)).toEqual(
+      "topLevel" in placement ? { channel } : { channel, root: root.id },
+    );
+    // The same session and the same context for Pi's tools as the wake.
+    expect(placed.key, JSON.stringify(placement)).toEqual(woken.key);
+    expect(placed.context, JSON.stringify(placement)).toEqual(woken.context);
+    expect(where(placed.block), JSON.stringify(placement)).toEqual(
+      where(woken.block),
+    );
+    // Framed as a mention: no wake or Interest wording at the top level.
+    if ("topLevel" in placement) {
+      expect(placed.block).toContain(TOP_LEVEL_MENTION_PROMPT);
+      expect(placed.block).not.toContain("Interest");
+    } else expect(placed.block).toEqual(woken.block);
+  }
+});
+
+it("keeps a Pi run going until every placed destination has its final reply", async () => {
+  const finished = deferred<unknown>();
+  const { host, deliver, runtime } = setup({ wait: () => finished.promise });
+  const config = { ...DEFAULT_CONFIG, scope: "channel" as const };
+  const mention = reply("2", "threaded");
+  await deliver({ type: "mention", event: mention }, { config }).run;
+  await deliver({ ...pluginWake(), topLevel: true }, { config }).run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(2));
+  for (const [request, entry] of [
+    [mention.id, 1],
+    [`plugin/${WAKE_ID}`, 2],
+  ] as const)
+    runtime.event({
+      agent: self,
+      conversation: CONVERSATION,
+      type: "placed",
+      request,
+      entry,
+    });
+  const send = (args: Record<string, unknown>) =>
+    host.processes[0]?.tool({
+      agent: self,
+      conversation: CONVERSATION,
+      context: { channel, root: root.id },
+      name: "send",
+      arguments: { audience: "everyone", final: true, ...args },
+    });
+  const thread = await send({ text: "Thread reply", reply: root.id });
+  expect(thread?.result).not.toMatchObject({ isError: true });
+  expect(thread?.result).not.toMatchObject({ final: true });
+  const top = await send({ text: "Channel reply", channel });
+  expect(top?.result).toMatchObject({ final: true });
+  finished.resolve(undefined);
+});
+
+it.each([
+  ["send", "reply"],
+  ["reply_in_subthread", "parent"],
+])(
+  "counts a %s under a message in the thread as the thread's final reply",
+  async (name, field) => {
+    const finished = deferred<unknown>();
+    const { host, deliver, agent, runtime } = setup({
+      wait: () => finished.promise,
+    });
+    const mention = reply("2", "threaded");
+    agent.query.mockImplementation(async (...args: unknown[]) => {
+      const [[filter] = []] = args as { ids?: string[] }[][];
+      return filter?.ids?.includes(mention.id) ? [mention] : [];
+    });
+    const config = { ...DEFAULT_CONFIG, scope: "channel" as const };
+    await deliver({ type: "mention", event: mention }, { config }).run;
+    await deliver({ ...pluginWake(), topLevel: true }, { config }).run;
+    await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(2));
+    for (const [request, entry] of [
+      [mention.id, 1],
+      [`plugin/${WAKE_ID}`, 2],
+    ] as const)
+      runtime.event({
+        agent: self,
+        conversation: CONVERSATION,
+        type: "placed",
+        request,
+        entry,
+      });
+    const call = (tool: string, args: Record<string, unknown>) =>
+      host.processes[0]?.tool({
+        agent: self,
+        conversation: CONVERSATION,
+        context: { channel },
+        name: tool,
+        arguments: { audience: "everyone", final: true, ...args },
+      });
+    const top = await call("send", { text: "Channel reply", channel });
+    expect(top?.result).not.toMatchObject({ isError: true });
+    expect(top?.result).not.toMatchObject({ final: true });
+    const thread = await call(name, {
+      text: "Thread reply",
+      [field]: ` ${mention.id} `,
+    });
+    expect(thread?.result).not.toMatchObject({ isError: true });
+    expect(thread?.result).toMatchObject({ final: true });
+    finished.resolve(undefined);
+  },
+);
+
+it("does not credit the default thread for a subthread under another thread", async () => {
+  const finished = deferred<unknown>();
+  const { host, deliver, agent, runtime, published } = setup({
+    wait: () => finished.promise,
+  });
+  const mention = reply("2", "thread T");
+  const other = message("3", "thread U");
+  agent.query.mockImplementation(async (...args: unknown[]) => {
+    const [[filter] = []] = args as { ids?: string[] }[][];
+    return [root, mention, other].filter((event) =>
+      filter?.ids?.includes(event.id),
+    );
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  await deliver({ type: "mention", event: mention }, { config }).run;
+  await deliver(pluginWake(other.id), { config }).run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(2));
+  for (const [request, entry] of [
+    [mention.id, 1],
+    [`plugin/${WAKE_ID}`, 2],
+  ] as const)
+    runtime.event({
+      agent: self,
+      conversation: CONVERSATION,
+      type: "placed",
+      request,
+      entry,
+    });
+  const call = (name: string, args: Record<string, unknown>) =>
+    host.processes[0]?.tool({
+      agent: self,
+      conversation: CONVERSATION,
+      context: { channel, root: other.id },
+      name,
+      arguments: { audience: "everyone", final: true, ...args },
+    });
+  const nested = await call("reply_in_subthread", {
+    text: "T nested answer",
+    parent: root.id,
+  });
+  const thread = await call("send", {
+    text: "T answer",
+    channel,
+    reply: root.id,
+  });
+  expect(nested?.result).not.toMatchObject({ isError: true });
+  expect(thread?.result).not.toMatchObject({ isError: true });
+  expect(
+    published.every(({ tags }) =>
+      tags.some(([name, id]) => name === "e" && id === root.id),
+    ),
+  ).toBe(true);
+  // U still has no answer.
+  expect(thread?.result).not.toMatchObject({ final: true });
+  finished.resolve(undefined);
+});
+
+it.each([true, false])(
+  "rechecks guarded Pi input after native queue waits (current=%s)",
+  async (valid) => {
+    const waiting = deferred();
+    const ready = deferred();
+    let current = true;
+    const accepted = vi.fn();
+    const f = setup({
+      deliver: async (params, process) => {
+        ready.resolve();
+        await waiting.promise;
+        const response = await process.tool(
+          { agent: self, request: params.request },
+          "prompt",
+        );
+        return response.result
+          ? { submission: 1, conversation: CONVERSATION }
+          : false;
+      },
+    });
+    const turn = f.deliver(pluginWake(root.id), {
+      accepted,
+      current: () => current,
+    });
+    await ready.promise;
+    expect(accepted).not.toHaveBeenCalled();
+    try {
+      current = valid;
+    } finally {
+      waiting.resolve();
+    }
+    await turn.run;
+    expect(accepted).toHaveBeenCalledTimes(valid ? 1 : 0);
+    expect(f.host.requests("deliver")[0]?.params.refresh).toBe(true);
+  },
+);
+
 it("takes a plugin's wake in its thread's conversation as the plugin's, and reports its failure at the thread's root", async () => {
   const { host, deliver, settled, published } = setup({
     wait: () => ({
@@ -767,9 +1780,8 @@ it("takes a plugin's wake in its thread's conversation as the plugin's, and repo
     context: { channel, root: root.id },
     request: `plugin/${WAKE_ID}`,
   });
-  // Only an Attention wake saves its destination and refreshes its prompt.
+  // Only an Attention wake saves its destination.
   expect(delivered?.params).not.toHaveProperty("reply");
-  expect(delivered?.params).not.toHaveProperty("refresh");
   const text = String(delivered?.params.text);
   expect(text).toContain('<plugin-wake plugin="github">');
   expect(text).toContain("neither your owner nor anyone in the channel");
@@ -786,29 +1798,6 @@ it("takes a plugin's wake in its thread's conversation as the plugin's, and repo
     ["p", alice],
   ]);
   expect(JSON.stringify(published)).not.toContain(WAKE_ID);
-});
-
-it("takes a wake with no thread only in a Solo chat", async () => {
-  const { host, deliver, solo } = setup();
-  const stream = deliver(pluginWake());
-  await stream.run;
-  expect(stream.ignored).toHaveBeenCalled();
-  expect(host.requests("deliver")).toEqual([]);
-  solo.add("solo-1");
-  const chat = deliver(pluginWake(undefined, "solo-1"), {
-    channelId: "solo-1",
-  });
-  await chat.run;
-  expect(chat.ignored).not.toHaveBeenCalled();
-  const [delivered] = host.requests("deliver");
-  expect(delivered?.params).toMatchObject({
-    key: "solo-1",
-    context: { channel: "solo-1", topLevel: true },
-  });
-  expect(String(delivered?.params.text)).toContain(
-    '<plugin-wake plugin="github">',
-  );
-  expect(String(delivered?.params.text)).not.toContain(WAKE_ID);
 });
 
 it("hands a Solo chat's Canvas to each turn, and no one else's", async () => {
@@ -856,6 +1845,38 @@ it("stops a mention's run when the owner stops it, and posts nothing", async () 
     conversation: CONVERSATION,
   });
   await expect(settled(turn)).resolves.toEqual({ ok: true, stopped: true });
+  expect(published).toEqual([]);
+});
+
+it("withdraws a mention Pi doesn't have yet when the owner stops it, and stops no run", async () => {
+  const held = deferred<unknown>();
+  let delivers = 0;
+  const { host, deliver, settled, published } = setup({
+    // The second waits in the host, as for a run in the other mode.
+    deliver: () =>
+      ++delivers === 1
+        ? { submission: 1, conversation: CONVERSATION }
+        : held.promise,
+    cancel: () => {
+      held.resolve(false);
+      return {};
+    },
+  });
+  await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+  const turn = deliver(
+    { type: "mention", event: reply("3", "@Pi and this") },
+    { interruptible },
+  );
+  await turn.run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(2));
+  await interruptible.mock.calls[0]?.[0]();
+  const sent = host.requests("deliver")[1]?.params;
+  expect(host.requests("cancel").map((r) => r.params)).toEqual([
+    { agent: self, key: sent?.key, request: sent?.request },
+  ]);
+  expect(host.requests("abort")).toEqual([]);
+  await expect(settled(turn)).resolves.toEqual({ ok: true });
   expect(published).toEqual([]);
 });
 
@@ -1067,6 +2088,276 @@ it("takes on a run an earlier app left before compacting, with no mention since"
   expect(published[0]?.tags).toContainEqual(["e", "other-root", "", "reply"]);
 });
 
+it("runs a conversation given its own folder there and names the agent's workspace, and leaves other conversations in the workspace", async () => {
+  const resolveDirectory = folders();
+  const { deliver, host, storage, published, desktop } = setup();
+  Object.assign(desktop, { resolveDirectory });
+  await assign(storage);
+  await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  await deliver({ type: "mention", event: message("3", "@Pi hi") }).run;
+  const [there, elsewhere] = host
+    .requests("deliver")
+    .map(({ params }) => params);
+  expect(there?.cwd).toBe("/repos/worktree");
+  expect(resolveDirectory).toHaveBeenCalledWith("/repos/worktree", {
+    create: false,
+  });
+  expect(there?.instructions).toContain(
+    "<workspace>\nCurrent working directory: /repos/worktree\n</workspace>",
+  );
+  expect(there?.instructions).toContain(
+    "Your persistent workspace is at `/home/test/.buzz`, not in your working directory",
+  );
+  expect(there?.instructions).toContain("This conversation has its own folder");
+  expect(elsewhere?.cwd).toBe(DEFAULT_CONFIG.workspace);
+  expect(elsewhere?.instructions).not.toContain(
+    "This conversation has its own folder",
+  );
+  expect(published).toEqual([]);
+});
+
+it("refuses a folder once the conversation's first turn started in the workspace", async () => {
+  const { deliver, host, storage } = setup();
+  await deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  expect(host.requests("deliver")).toHaveLength(1);
+  await expect(assign(storage)).rejects.toThrow(
+    "already started in the agent's workspace",
+  );
+});
+
+it("refuses the turn of a conversation whose folder is gone, naming the folder", async () => {
+  const missing = new Set<string>();
+  const { deliver, settled, host, storage, published, desktop } = setup();
+  Object.assign(desktop, { resolveDirectory: folders(missing) });
+  await assign(storage);
+  missing.add("/repos/worktree");
+  const turn = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  expect(await settled(turn)).toMatchObject({
+    ok: false,
+    error: expect.stringContaining(
+      "This conversation's folder /repos/worktree no longer exists",
+    ),
+  });
+  // It never falls back to the workspace.
+  expect(host.requests("deliver")).toEqual([]);
+  expect(published.at(-1)?.content).toContain("/repos/worktree");
+});
+
+/** Reads that wait for Buzz to be back, as `readyOwnerReads` does. */
+function waitingReads(runtime: PiRuntime) {
+  const back = deferred<void>();
+  const readyReads = vi.fn(
+    async (
+      _agent: unknown,
+      _signal: AbortSignal,
+      _channel: string | undefined,
+      _what?: string,
+    ) => {
+      await back.promise;
+      return runtime["reads"](self);
+    },
+  );
+  Object.assign(runtime, { readyReads });
+  return { readyReads, back: () => back.resolve() };
+}
+
+it("starts a turn while Buzz reconnects in its folder, and routes one that comes then once it is back", async () => {
+  const placed = deferred<{ seen: number }>();
+  const { deliver, host, storage, published, desktop, link, runtime } = setup({
+    place: () => placed.promise,
+  });
+  Object.assign(desktop, { resolveDirectory: folders() });
+  await assign(storage);
+  // Taken in while Buzz is connected; it starts while Buzz reconnects.
+  const first = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await vi.waitFor(() => expect(host.requests("place")).toHaveLength(1));
+  const { readyReads, back } = waitingReads(runtime);
+  link.status = "connecting";
+  placed.resolve({ seen: 0 });
+  await first.run;
+  // Where one that comes now answers is not known until Buzz is back.
+  const later = deliver({ type: "mention", event: message("3", "@Pi hi") });
+  await vi.waitFor(() =>
+    expect(readyReads).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      expect.anything(),
+      channel,
+      "This turn",
+    ),
+  );
+  expect(host.requests("deliver")).toHaveLength(1);
+  link.status = "ready";
+  back();
+  await later.run;
+  expect(host.requests("deliver").map(({ params }) => params.cwd)).toEqual([
+    "/repos/worktree",
+    DEFAULT_CONFIG.workspace,
+  ]);
+  expect(published).toEqual([]);
+});
+
+it("answers a Solo chat that writes while Buzz reconnects in its own conversation", async () => {
+  const { deliver, host, storage, desktop, link, runtime, solo } = setup();
+  Object.assign(desktop, { resolveDirectory: folders() });
+  solo.add("solo-1");
+  await assign(storage, "solo-1");
+  const { readyReads, back } = waitingReads(runtime);
+  link.status = "connecting";
+  const turn = deliver(
+    {
+      type: "mention",
+      event: message("2", "@Pi", { tags: [["h", "solo-1"]] }),
+    },
+    { channelId: "solo-1" },
+  );
+  await vi.waitFor(() => expect(readyReads).toHaveBeenCalledOnce());
+  expect(host.requests("deliver")).toEqual([]);
+  link.status = "ready";
+  back();
+  await turn.run;
+  const [delivered] = host.requests("deliver");
+  expect(delivered?.params.key).toBe("solo-1");
+  expect(delivered?.params.cwd).toBe("/repos/worktree");
+});
+
+it("reads a file a tool names from the conversation's folder, also while Buzz reconnects", async () => {
+  const f = setup();
+  const readFile = vi.fn(async () => new TextEncoder().encode("From a file"));
+  Object.assign(f.desktop, { readFile, resolveDirectory: folders() });
+  await assign(f.storage);
+  await f.deliver({ type: "mention", event: reply("2", "@Pi look") }).run;
+  const send = () =>
+    f.runtime.tool({
+      agent: self,
+      conversation: CONVERSATION,
+      context: { channel, root: root.id },
+      name: "send",
+      arguments: { path: "report.md", audience: "everyone" },
+    });
+  expect((await send()).isError).not.toBe(true);
+  f.link.status = "connecting";
+  await send();
+  expect(readFile.mock.calls).toEqual([
+    ["report.md", { cwd: "/repos/worktree" }],
+    ["report.md", { cwd: "/repos/worktree" }],
+  ]);
+});
+
+it("lists a conversation whose first turn is on its way to Pi before it says its sessions are listed", async () => {
+  const taken = deferred<unknown>();
+  // Pi's storage has the conversation once Pi took its first turn.
+  let places: { key: string; conversation: number; seen: number }[] = [];
+  const { runtime, deliver, host, agent } = setup({
+    deliver: () => taken.promise,
+    places: () => ({ places }),
+  });
+  runtime.sync([{ ...agent, config: DEFAULT_CONFIG } as unknown as Agent]);
+  const turn = deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(1));
+  let listed = false;
+  const ready = runtime.listed(self, `${channel}/${root.id}`).then(() => {
+    listed = true;
+  });
+  // Every microtask has run, so only Pi's answer is still waited for.
+  await new Promise((resolve) => setTimeout(resolve));
+  // Pi has not made the conversation yet, so its storage is not read yet:
+  // a folder given now would come too late.
+  expect(listed).toBe(false);
+  expect(host.requests("places")).toEqual([]);
+  places = [
+    { key: `${channel}/${root.id}`, conversation: CONVERSATION, seen: 110 },
+  ];
+  taken.resolve({ submission: 1, conversation: CONVERSATION });
+  await ready;
+  expect(runtime.sessions(self)).toMatchObject([
+    { channelId: channel, root: root.id },
+  ]);
+  await turn.run;
+});
+
+it("says when its sessions are all listed, for an agent that runs here", async () => {
+  const key = `${channel}/${root.id}`;
+  const { runtime, agent } = setup({
+    places: () => ({
+      places: [{ key, conversation: CONVERSATION, seen: 105 }],
+    }),
+  });
+  // Its storage stays closed, so what it holds is unknown.
+  await expect(runtime.listed(self, key)).rejects.toThrow(
+    "The agent is not running",
+  );
+  runtime.sync([{ ...agent, config: DEFAULT_CONFIG } as unknown as Agent]);
+  await runtime.listed(self, key);
+  expect(runtime.sessions(self)).toEqual([
+    { channelId: channel, root: root.id, at: 105_000 },
+  ]);
+});
+
+it("does not wait for a turn that waits for the asking turn, as after a Solo chat became a channel", async () => {
+  const finished = deferred<unknown>();
+  const { runtime, deliver, host, agent, solo, session } = setup({
+    wait: () => finished.promise,
+    places: () => ({ places: [] }),
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "channel" as const };
+  runtime.sync([{ ...agent, config } as unknown as Agent]);
+  solo.add("solo-1");
+  const mention = (id: string) => ({
+    type: "mention" as const,
+    event: message(id, "@Pi look", { tags: [["h", "solo-1"]] }),
+  });
+  await deliver(mention("2"), { config, channelId: "solo-1" }).run;
+  await vi.waitFor(() => expect(host.requests("deliver")).toHaveLength(1));
+  // Converted to a channel, it keeps its conversation but not its posting
+  // policy, so the next turn waits for the running one to settle.
+  const listed = session.channels.list();
+  vi.spyOn(session.channels, "list").mockReturnValue({
+    ...listed,
+    channels: listed.channels.map((item) =>
+      item.id === "solo-1" ? { ...item, channelType: "stream" } : item,
+    ),
+  });
+  await deliver(mention("3"), { config, channelId: "solo-1" }).run;
+  // The running turn's tool asks, for its own conversation and another.
+  await runtime.listed(self, "solo-1");
+  await runtime.listed(self, "other-chat");
+  expect(host.requests("deliver")).toHaveLength(1);
+  finished.resolve(undefined);
+});
+
+it("reads a file a tool names where its run works, not in a folder its chat kept from another scope", async () => {
+  const f = setup();
+  const readFile = vi.fn(async () => new TextEncoder().encode("From a file"));
+  Object.assign(f.desktop, { readFile, resolveDirectory: folders() });
+  await assign(f.storage);
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  const mention = reply("2", "@Pi look");
+  await f.deliver({ type: "mention", event: mention }, { config }).run;
+  await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(1));
+  expect(f.host.requests("deliver")[0]?.params.cwd).toBe(
+    DEFAULT_CONFIG.workspace,
+  );
+  f.runtime.event({
+    agent: self,
+    conversation: CONVERSATION,
+    type: "placed",
+    request: mention.id,
+    entry: 1,
+  });
+  const sent = await f.runtime.tool({
+    agent: self,
+    conversation: CONVERSATION,
+    context: { channel, root: root.id },
+    name: "send",
+    arguments: { path: "report.md", audience: "everyone" },
+  });
+  expect(sent.isError).not.toBe(true);
+  expect(readFile.mock.calls).toEqual([
+    ["report.md", { cwd: DEFAULT_CONFIG.workspace }],
+  ]);
+});
+
 it("lists the agent's sessions from Pi's storage, and whether each works", async () => {
   const answered = deferred<unknown>();
   const key = `${channel}/${root.id}`;
@@ -1186,6 +2477,46 @@ it("reports the failure of a run an earlier app left unfinished in its thread, o
   );
   expect(host.requests("unfinished")).toHaveLength(1);
   expect(runtime.working(self)).not.toContain(left.conversation);
+});
+
+it("reads a file a run an earlier app left names from its folder while Buzz reconnects", async () => {
+  const left = { submission: 41, conversation: 5, request: "d".repeat(64) };
+  const f = setup({
+    unfinished: () => ({
+      submissions: [
+        {
+          ...left,
+          key: `${channel}/${root.id}`,
+          context: { channel, root: root.id },
+        },
+      ],
+    }),
+    wait: () => new Promise(() => {}),
+  });
+  const readFile = vi.fn(async () => new TextEncoder().encode("From a file"));
+  Object.assign(f.desktop, { readFile, resolveDirectory: folders() });
+  await assign(f.storage);
+  // Another thread's delivery continues the run in the folder's thread.
+  await f.deliver({
+    type: "mention",
+    event: message("5", "@Pi elsewhere", {
+      tags: [
+        ["h", channel],
+        ["p", self],
+      ],
+    }),
+  }).run;
+  f.link.status = "connecting";
+  await f.runtime.tool({
+    agent: self,
+    conversation: left.conversation,
+    context: { channel, root: root.id },
+    name: "send",
+    arguments: { path: "report.md", audience: "everyone" },
+  });
+  expect(readFile.mock.calls).toEqual([
+    ["report.md", { cwd: "/repos/worktree" }],
+  ]);
 });
 
 it("reports a run an earlier app left unfinished that fails, and stays silent for one stopped", async () => {
@@ -1872,6 +3203,177 @@ it("runs a standalone turn in a one-off conversation", async () => {
   expect(published).toEqual([]);
 });
 
+/** A standalone turn run for `timer/t1` whose answer comes at `answered`
+ * (by when it started), and the agent's usage since `since` (likewise) after
+ * every saved prompt is dropped. */
+async function standaloneUsage(
+  answered: (started: number) => number,
+  since: (started: number) => number,
+  usageOn = true,
+) {
+  const started = Date.now();
+  const answer = {
+    id: 1,
+    kind: "pi.assistant",
+    model: [
+      {
+        role: "assistant",
+        content: [],
+        timestamp: answered(started),
+        model: "claude-x",
+        responseId: "resp-1",
+        usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 },
+      },
+    ],
+  };
+  const { runtime, runOnce } = setup({
+    wait: () => ({ status: "done", answer: 5, text: "" }),
+    places: () => ({ places: [] }),
+    recorded: () => ({ models: {} }),
+    entries: ({ conversation }) => ({
+      entries: conversation === 99 ? [answer] : [],
+    }),
+  });
+  runtime.usageOn = () => usageOn;
+  const kept = (runtime as unknown as { storage: MemoryStorage }).storage;
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  await runOnce("timer/t1", "Run t1");
+  // Pi keeps no prompt for a one-off turn, so one is kept here as a session
+  // started by the agent would be, for the step below to push out.
+  const prompts = sessionPrompts(kept, "pi", self);
+  await prompts.save("99", [{ label: "", text: "Run t1" }], {
+    at: started,
+    title: "",
+    conversation: null,
+  });
+  expect(prompts.sessions().map(({ id }) => id)).toEqual(["99"]);
+  // Later sessions push every saved prompt out; the turn stays the agent's.
+  for (const key of kept.keys())
+    if (key.startsWith(PROMPTS_PREFIX)) await kept.set(key, null);
+  expect(prompts.sessions()).toEqual([]);
+  return await runtime.usage(
+    self,
+    since(started),
+    new AbortController().signal,
+  );
+}
+
+it("reads a standalone turn's conversation as the agent's usage, with no channel", async () => {
+  const sessions = await standaloneUsage(
+    (started) => started,
+    () => 0,
+  );
+  expect(sessions.map((session) => session.id)).toEqual(["99"]);
+  expect(sessions[0]).not.toHaveProperty("channelId");
+  expect(sessions[0]).not.toHaveProperty("launcherSessionId");
+  expect(sessions[0]?.wake).toBe("timer/t1");
+  expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("exposes launcherSessionId on SessionUsage when places has a valid gateway binding", async () => {
+  const launcherId = "11111111-1111-4111-8111-111111111111";
+  const binding = {
+    v: 1,
+    client_session_id: launcherId,
+    identity: {
+      community_id: "22222222-2222-4222-8222-222222222222",
+      human_pubkey: "a".repeat(64),
+      agent_pubkey: "b".repeat(64),
+    },
+  };
+  const answer = (timestamp: number) => ({
+    id: 2,
+    kind: "pi.assistant",
+    model: [
+      {
+        role: "assistant",
+        content: [],
+        timestamp,
+        model: "claude-x",
+        responseId: `resp-${timestamp}`,
+        usage: { input: 3, output: 4, cacheRead: 0, cacheWrite: 0 },
+      },
+    ],
+  });
+  const { runtime } = setup({
+    places: () => ({
+      places: [
+        { key: "chan/bound", conversation: 10, seen: 20, gateway: binding },
+        { key: "chan/plain", conversation: 11, seen: 19 },
+        {
+          key: "chan/malformed",
+          conversation: 12,
+          seen: 18,
+          gateway: { v: 1, client_session_id: "bad" },
+        },
+      ],
+    }),
+    recorded: () => ({ models: {} }),
+    entries: ({ conversation }) => ({
+      entries: [answer(Number(conversation) * 1000)],
+    }),
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const sessions = await runtime.usage(self, 0, new AbortController().signal);
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  expect(byId.get("10")?.launcherSessionId).toBe(launcherId);
+  expect(byId.get("11")).not.toHaveProperty("launcherSessionId");
+  expect(byId.get("12")).not.toHaveProperty("launcherSessionId");
+});
+
+it("reads a standalone turn run while Usage was off as the agent's, without its timer", async () => {
+  // Kept as on main, so once Usage is on, it counts the turn, under no routine.
+  const sessions = await standaloneUsage(
+    (started) => started,
+    () => 0,
+    false,
+  );
+  expect(sessions.map((session) => session.id)).toEqual(["99"]);
+  expect(sessions[0]).not.toHaveProperty("wake");
+  expect(sessions[0]?.observations).toHaveLength(1);
+});
+
+it("removes what was kept past keeping at a standalone turn while Usage is off", async () => {
+  const old = `${STANDALONE_PREFIX}pi:${self}:0`;
+  const { runtime, runOnce } = setup({
+    wait: () => ({ status: "done", answer: 5, text: "" }),
+  });
+  const kept = (runtime as unknown as { storage: MemoryStorage }).storage;
+  await kept.set(
+    old,
+    JSON.stringify({ version: 1, sessions: [["7", 1, "timer/t1"]] }),
+  );
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  await runOnce("timer/t1", "Run t1");
+  // The old day goes; this turn is kept, without its timer.
+  await vi.waitFor(() =>
+    expect(
+      kept
+        .keys()
+        .filter((key) => key.startsWith(STANDALONE_PREFIX))
+        .flatMap((key) => JSON.parse(kept.get(key) ?? "").sessions),
+    ).toEqual([["99", expect.any(Number)]]),
+  );
+  expect(kept.get(old)).toBeNull();
+});
+
+it("reads a standalone turn begun before the cutoff by when it answered", async () => {
+  // Begun before the cutoff, it answered after it: that answer is counted.
+  const crossing = await standaloneUsage(
+    (started) => started + 2000,
+    (started) => started + 1000,
+  );
+  expect(crossing.map((session) => session.id)).toEqual(["99"]);
+  expect(crossing[0]?.observations).toHaveLength(1);
+  // One that last answered before the cutoff is not.
+  expect(
+    await standaloneUsage(
+      (started) => started,
+      (started) => started + 1000,
+    ),
+  ).toEqual([]);
+});
+
 it("starts no standalone turn once its prompt is no longer wanted", async () => {
   const { host, runOnce } = setup();
   await expect(runOnce("watch/w1", undefined)).resolves.toEqual({ ok: true });
@@ -2138,16 +3640,57 @@ it("keeps mention activity when a watch joins without presentation callbacks", a
       agent: self,
       conversation: CONVERSATION,
       type: "step",
-      tool: "read",
+      tool: "search",
+      origin: "buzz",
     });
     expect(mention.superseded).not.toHaveBeenCalled();
-    expect(mention.step).toHaveBeenCalledWith("read", undefined);
+    // The host marks a `buzz_` tool; the origin reaches the step with it.
+    expect(mention.step).toHaveBeenCalledWith("search", undefined, "buzz");
   } finally {
     f.runtime.dispose();
   }
 });
 
-it("waits for a recovered threaded wake before changing the shared conversation to channel posting", async () => {
+it("waits for a recovered Solo run before a threaded mention in the chat shared since", async () => {
+  const old = deferred<unknown>();
+  const f = setup({
+    unfinished: () => ({
+      submissions: [
+        {
+          submission: 41,
+          conversation: CONVERSATION,
+          request: "e".repeat(64),
+          context: { channel, topLevel: true },
+        },
+      ],
+    }),
+    wait: ({ submission }) =>
+      submission === 41
+        ? old.promise
+        : Promise.resolve({ status: "done", answer: 10, text: "New answer" }),
+  });
+  try {
+    const next = f.deliver(
+      { type: "mention", event: reply("2", "threaded") },
+      { config: { ...DEFAULT_CONFIG, scope: "channel" } },
+    );
+    await vi.waitFor(() =>
+      expect(
+        f.host.requests("wait").map(({ params }) => params.submission),
+      ).toContain(41),
+    );
+    await new Promise<void>((resolve) => setTimeout(resolve, 0));
+    expect(f.host.requests("deliver")).toHaveLength(0);
+    old.resolve({ status: "done", answer: 5, text: "Recovered answer" });
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(1));
+    await next.run;
+  } finally {
+    old.resolve({ status: "unanswered", reason: "aborted" });
+    f.runtime.dispose();
+  }
+});
+
+it("delivers a compatible channel wake while a recovered threaded wake is active", async () => {
   const old = deferred<unknown>();
   const f = setup({
     unfinished: () => ({
@@ -2178,11 +3721,18 @@ it("waits for a recovered threaded wake before changing the shared conversation 
       },
       { config: { ...DEFAULT_CONFIG, scope: "channel" } },
     );
-    await vi.waitFor(() => expect(f.host.requests("wait")).toHaveLength(1));
-    expect(f.host.requests("deliver")).toHaveLength(0);
+    await vi.waitFor(() =>
+      expect(
+        f.host.requests("wait").map(({ params }) => params.submission),
+      ).toContain(41),
+    );
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(1));
+    expect(f.host.requests("deliver")[0]?.params).toMatchObject({
+      key: channel,
+      reply: { channel, topLevel: true },
+    });
     old.resolve({ status: "done", answer: 5, text: "Recovered answer" });
     await next.run;
-    expect(f.host.requests("deliver")).toHaveLength(1);
   } finally {
     old.resolve({ status: "unanswered", reason: "aborted" });
     f.runtime.dispose();
@@ -2510,3 +4060,1789 @@ it.each(["stop", "retire"])(
     expect(check).not.toHaveBeenCalled();
   },
 );
+
+it.each(["mention", "attention", "plugin"] as const)(
+  "offers another channel’s %s as steering while the community session is busy",
+  async (type) => {
+    const finished = deferred<unknown>();
+    const f = setup(
+      {
+        wait: () => finished.promise,
+      },
+      [],
+      { content: "SOURCE_CANVAS" },
+    );
+    const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+
+    f.solo.add(channel);
+    const conversationInstructions = vi.fn((source: string, root?: string) =>
+      source === channel && !root
+        ? { plugin: "acme.tasks", text: "SOURCE_ONLY" }
+        : undefined,
+    );
+    Object.assign(f.agent, { conversationInstructions });
+    const listed = f.session.channels.list();
+    const firstChannel = listed.channels[0];
+    if (!firstChannel) throw new Error("Expected the source channel");
+    vi.spyOn(f.session.channels, "list").mockImplementation(() => ({
+      ...listed,
+      status: "ready",
+      channels: [
+        { ...firstChannel, channelType: "solo" },
+        { ...firstChannel, id: "other", channelType: "stream" },
+      ],
+    }));
+    try {
+      const first = f.deliver(
+        { type: "mention", event: reply("2", "first") },
+        { config },
+      );
+      await first.run;
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(1),
+      );
+      const second = message("3", "second", {
+        tags: [
+          ["h", "other"],
+          ["p", self],
+        ],
+      });
+      const next = f.deliver(
+        type === "mention"
+          ? { type, event: second }
+          : {
+              ...pluginWake(second.id, "other"),
+              ...(type === "attention" ? { type } : { type, plugin: "github" }),
+              text: "second",
+            },
+        { config, channelId: "other" },
+      );
+      await next.run;
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(2),
+      );
+      const requests = f.host.requests("deliver");
+      expect(requests).toHaveLength(2);
+      expect(requests.map((request) => request.params.key)).toEqual([
+        "@community",
+        "@community",
+      ]);
+      expect(requests[1]?.params.context).toMatchObject({ channel: "other" });
+      expect(requests[1]?.params.steer).toContain(
+        "new-message-arrived-while-you-were-working",
+      );
+      expect(requests[1]?.params.steer).toContain("Session scope: community");
+      expect(requests[0]?.params.text).toContain("SOURCE_ONLY");
+      expect(requests[0]?.params.text).toContain("SOURCE_CANVAS");
+      expect(requests[1]?.params.text).toContain(
+        "Disregard any earlier workspace Canvas",
+      );
+      expect(requests[1]?.params.text).toContain(
+        "Disregard any earlier <owner-instructions>",
+      );
+      expect(conversationInstructions).toHaveBeenCalledWith(channel, undefined);
+      finished.resolve({ status: "done", answer: 1, text: "Done" });
+      await Promise.all([f.settled(first), f.settled(next)]);
+    } finally {
+      finished.resolve({ status: "done", answer: 1, text: "Done" });
+      f.runtime.dispose();
+    }
+  },
+);
+
+it("uses the shared community lifetime for an unaddressed wake with no tool destination", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  try {
+    await f.runtime.runOnce({
+      delivery: {
+        agent: f.agent,
+        config: { ...DEFAULT_CONFIG, scope: "community" },
+        current: () => true,
+      },
+      key: "check",
+      signal: new AbortController().signal,
+      prompt: async () => "check",
+    } as unknown as StandaloneTurn);
+    expect(f.host.requests("once")).toEqual([]);
+    expect(f.host.requests("deliver")[0]?.params).toMatchObject({
+      key: "@community",
+      context: {},
+      text: expect.stringContaining("check"),
+    });
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("publishes unaddressed community wakes to mounted session observers", async () => {
+  const answered = deferred<{ status: "done"; answer: number; text: string }>();
+  const f = setup({
+    places: () => ({ places: [] }),
+    deliver: (params, process) => {
+      process.send({
+        method: "event",
+        params: {
+          agent: self,
+          conversation: CONVERSATION,
+          type: "placed",
+          request: params.request,
+          entry: 1,
+        },
+      });
+      return { submission: 1, conversation: CONVERSATION };
+    },
+    wait: () => answered.promise,
+  });
+  f.runtime.sync([
+    { ...f.agent, config: DEFAULT_CONFIG },
+  ] as unknown as Agent[]);
+  f.runtime.sessions(self);
+  await vi.waitFor(() => expect(f.host.requests("places")).toHaveLength(1));
+  const agent = {
+    ...f.agent,
+    config: { ...DEFAULT_CONFIG, scope: "community" },
+  } as unknown as Agent;
+  const states: string[] = [];
+  const off = f.runtime.subscribe(() =>
+    states.push(f.runtime.sessionState(agent, { channelId: channel })),
+  );
+  const done = f.runtime.runOnce({
+    delivery: {
+      agent: f.agent,
+      config: { ...DEFAULT_CONFIG, scope: "community" },
+      current: () => true,
+    },
+    key: "check",
+    signal: new AbortController().signal,
+    prompt: async () => "check",
+  } as unknown as StandaloneTurn);
+  try {
+    await vi.waitFor(() =>
+      expect(f.runtime.working(self)).toContain(CONVERSATION),
+    );
+    await vi.waitFor(() =>
+      expect(f.runtime.sessions(self)).toEqual([
+        expect.objectContaining({ community: true, status: "Working" }),
+      ]),
+    );
+    answered.resolve({ status: "done", answer: 1, text: "done" });
+    await done;
+    await vi.waitFor(() =>
+      expect(f.runtime.sessionState(agent, { channelId: channel })).toBe(
+        "idle",
+      ),
+    );
+    expect(states.at(-1)).toBe("idle");
+  } finally {
+    off();
+    answered.resolve({ status: "done", answer: 1, text: "done" });
+    await done;
+    f.runtime.dispose();
+  }
+});
+
+it("retains the Solo Canvas when a source is invalidated during preparation", async () => {
+  const f = setup(
+    { wait: () => ({ status: "done", answer: 1, text: "Done" }) },
+    [],
+    { content: "RETAINED_CANVAS" },
+  );
+  f.solo.add(channel);
+  f.solo.add("other");
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  const listed = f.session.channels.list();
+  const first = listed.channels[0];
+  if (!first) throw new Error("missing channel");
+  vi.spyOn(f.session.channels, "list").mockReturnValue({
+    ...listed,
+    channels: [
+      { ...first, channelType: "solo" },
+      { ...first, id: "other", channelType: "solo" },
+    ],
+  });
+  let current = true;
+  let release!: () => void;
+  try {
+    const a = f.deliver(
+      { type: "mention", event: reply("2", "first") },
+      { config },
+    );
+    await a.run;
+    await f.settled(a);
+    expect(f.host.requests("deliver")[0]?.params.text).toContain(
+      "RETAINED_CANVAS",
+    );
+    const started = vi.fn();
+    f.session.canvas.read.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          started();
+          release = () => resolve(undefined);
+        }),
+    );
+    const b = f.deliver(
+      { ...pluginWake(undefined, "other"), topLevel: true },
+      { config, channelId: "other", current: () => current },
+    );
+    await vi.waitFor(() => expect(started).toHaveBeenCalled());
+    current = false;
+    release();
+    await b.run;
+    await f.settled(b);
+    expect(f.host.requests("deliver")).toHaveLength(1);
+    f.session.canvas.read.mockRejectedValue(new Error("offline"));
+    const a2 = f.deliver(
+      { type: "mention", event: reply("4", "same Solo") },
+      { config },
+    );
+    await a2.run;
+    await f.settled(a2);
+    expect(f.host.requests("deliver").at(-1)?.params.text).toContain(
+      "RETAINED_CANVAS",
+    );
+  } finally {
+    release?.();
+    f.runtime.dispose();
+  }
+});
+
+it.each(["waiting", "submitting", "scope changed", "thread scope"] as const)(
+  "cancels a community Pi request while %s without losing native ownership",
+  async (phase) => {
+    const firstDone = deferred<unknown>();
+    const admitted = deferred<unknown>();
+    const submitting = vi.fn();
+    let deliveries = 0;
+    const f = setup({
+      wait: () => firstDone.promise,
+      deliver: async () => {
+        if (++deliveries === 2 && phase === "submitting") {
+          submitting();
+          return admitted.promise;
+        }
+        return { submission: 1, conversation: CONVERSATION };
+      },
+    });
+    const listed = f.session.channels.list();
+    const first = listed.channels[0];
+    if (!first) throw new Error("missing channel");
+    vi.spyOn(f.session.channels, "list").mockReturnValue({
+      ...listed,
+      channels: [...listed.channels, { ...first, id: "other" }],
+    });
+    const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+    const interruptible = vi.fn();
+    const queuedPublish = vi.fn((...args: Parameters<typeof f.agent.publish>) =>
+      f.agent.publish(...args),
+    );
+    let stop: Promise<unknown> | undefined;
+    try {
+      const a = f.deliver(
+        { type: "mention", event: reply("2", "first") },
+        { config },
+      );
+      await a.run;
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(1),
+      );
+      if (phase === "scope changed" || phase === "thread scope")
+        f.runtime.sync([
+          {
+            ...f.agent,
+            config: { ...config, scope: "thread" },
+          } as unknown as Agent,
+        ]);
+      const b = f.deliver(
+        {
+          type: "mention",
+          event: message("3", "second", {
+            tags: [
+              ["h", "other"],
+              ["p", self],
+            ],
+          }),
+        },
+        {
+          config:
+            phase === "thread scope" ? { ...config, scope: "thread" } : config,
+          channelId: "other",
+          interruptible,
+          agent: {
+            ...f.agent,
+            publish: queuedPublish,
+          } as unknown as Delivery["agent"],
+        },
+      );
+      await b.run;
+      expect(interruptible).toHaveBeenCalledOnce();
+      if (phase === "submitting") {
+        firstDone.resolve({ status: "done", answer: 1, text: "done" });
+        await f.settled(a);
+        await vi.waitFor(() => expect(submitting).toHaveBeenCalled());
+      }
+      const stopped = vi.fn();
+      stop = interruptible.mock.calls[0]?.[0]().then(stopped);
+      if (phase !== "submitting") {
+        await vi.waitFor(() => expect(stopped).toHaveBeenCalledOnce());
+        await f.runtime.tool({
+          agent: self,
+          conversation: CONVERSATION,
+          context: { channel },
+          name: "send",
+          arguments: { text: "active reply", audience: "everyone" },
+        });
+        expect(queuedPublish).not.toHaveBeenCalled();
+        expect(f.agent.publish).toHaveBeenCalled();
+        expect(f.host.requests("abort")).toHaveLength(0);
+        expect(f.host.requests("deliver")).toHaveLength(1);
+      } else {
+        await Promise.resolve();
+        expect(stopped).not.toHaveBeenCalled();
+        expect(f.host.requests("abort")).toHaveLength(0);
+        admitted.resolve({ submission: 2, conversation: CONVERSATION });
+        await stop;
+        expect(f.host.requests("abort")).toHaveLength(1);
+      }
+      firstDone.resolve({ status: "done", answer: 1, text: "done" });
+      await f.settled(a);
+      const result = await f.settled(b);
+      if (phase === "waiting" || phase === "scope changed")
+        expect(result).toMatchObject({ ok: false });
+      if (phase !== "submitting")
+        expect(f.host.requests("deliver")).toHaveLength(1);
+    } finally {
+      firstDone.resolve({ status: "done", answer: 1, text: "done" });
+      admitted.resolve(false);
+      await stop;
+      f.runtime.dispose();
+    }
+  },
+);
+
+it.each(["thread", "community"] as const)(
+  "notifies mounted controls when an addressed %s policy ends",
+  async (scope) => {
+    const done = deferred<unknown>();
+    const f = setup({ wait: () => done.promise });
+    const config = { ...DEFAULT_CONFIG, scope };
+    const agent = { ...f.agent, config } as unknown as Agent;
+    const place = { channelId: channel, root: root.id };
+    const states: string[] = [];
+    const off = f.runtime.subscribe(() =>
+      states.push(f.runtime.sessionState(agent, place)),
+    );
+    try {
+      const turn = f.deliver(
+        { type: "mention", event: reply("2", "first") },
+        { config },
+      );
+      await turn.run;
+      done.resolve({ status: "done", answer: 1, text: "Done" });
+      await f.settled(turn);
+      await vi.waitFor(() =>
+        expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+      );
+      expect(states.at(-1)).toBe("idle");
+    } finally {
+      off();
+      done.resolve({ status: "done" });
+      f.runtime.dispose();
+    }
+  },
+);
+
+it("persists a community mention's destination separately from the tool context", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  const event = reply("2", "first");
+  const turn = f.deliver(
+    { type: "mention", event },
+    { config: { ...DEFAULT_CONFIG, scope: "community" } },
+  );
+  try {
+    await turn.run;
+    await f.settled(turn);
+    expect(f.host.requests("deliver")[0]?.params).toMatchObject({
+      request: event.id,
+      reply: { channel, root: root.id, topLevel: false },
+    });
+    expect(f.host.requests("wait")[0]?.params).toMatchObject({
+      request: event.id,
+    });
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("uses a recovered community mention's saved destination and skips unknown destinations", async () => {
+  const saved = "4".repeat(64);
+  const legacy = "5".repeat(64);
+  const other = "other";
+  const f = setup({
+    unfinished: () => ({
+      submissions: [
+        {
+          submission: 41,
+          conversation: CONVERSATION,
+          key: "@community",
+          request: saved,
+          context: { channel },
+          reply: { channel: other, root: root.id, topLevel: true },
+        },
+        {
+          submission: 42,
+          conversation: CONVERSATION,
+          key: "@community",
+          request: legacy,
+          context: { channel },
+        },
+      ],
+    }),
+    wait: ({ submission }) =>
+      submission === 41 || submission === 42
+        ? {
+            status: "unanswered",
+            reason: "error",
+            detail: `Failed ${submission}`,
+          }
+        : { status: "done", answer: 1, text: "done" },
+  });
+  try {
+    const next = f.deliver(
+      { type: "mention", event: reply("2", "after restart") },
+      { config: { ...DEFAULT_CONFIG, scope: "community" } },
+    );
+    await next.run;
+    await f.settled(next);
+    expect(
+      f.host.requests("wait").map(({ params }) => params.submission),
+    ).toEqual(expect.arrayContaining([41, 42]));
+    expect(f.published).toEqual([
+      expect.objectContaining({
+        content: expect.stringContaining("Failed 41"),
+        tags: [
+          ["h", other],
+          ["p", alice],
+        ],
+      }),
+    ]);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("drains a recovered destinationless community wake before another turn", async () => {
+  const drained = deferred<unknown>();
+  const f = setup({
+    unfinished: () => ({
+      submissions: [
+        {
+          submission: 41,
+          conversation: CONVERSATION,
+          request: "timer/left",
+          key: "@community",
+          context: {},
+        },
+      ],
+    }),
+    abort: () => drained.promise,
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  const turn = f.deliver(
+    { type: "mention", event: reply("2", "after restart") },
+    { config: { ...DEFAULT_CONFIG, scope: "community" } },
+  );
+  try {
+    await vi.waitFor(() => expect(f.host.requests("drop")).toHaveLength(1));
+    await vi.waitFor(() => expect(f.host.requests("abort")).toHaveLength(1));
+    expect(f.host.requests("deliver")).toHaveLength(0);
+  } finally {
+    drained.resolve({});
+    await turn.run;
+    await f.settled(turn);
+    f.runtime.dispose();
+  }
+});
+
+it("preserves an addressed recovery sharing a destinationless community wake", async () => {
+  const f = setup({
+    unfinished: () => ({
+      submissions: [
+        {
+          submission: 41,
+          conversation: CONVERSATION,
+          request: "timer/left",
+          key: "@community",
+          context: {},
+        },
+        {
+          submission: 42,
+          conversation: CONVERSATION,
+          request: "4".repeat(64),
+          key: "@community",
+          context: { channel },
+        },
+      ],
+    }),
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  try {
+    const turn = f.deliver(
+      { type: "mention", event: reply("2", "after restart") },
+      { config: { ...DEFAULT_CONFIG, scope: "community" } },
+    );
+    await turn.run;
+    await f.settled(turn);
+    expect(f.host.requests("drop")).toHaveLength(0);
+    expect(f.host.requests("abort")).toHaveLength(0);
+    expect(f.host.requests("wait").map((r) => r.params.submission)).toEqual(
+      expect.arrayContaining([41, 42]),
+    );
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("clears source instructions using a queued Pi request's admitted scope", async () => {
+  const finished = deferred<unknown>();
+  const f = setup({ wait: () => finished.promise });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  Object.assign(f.agent, {
+    conversationInstructions: (source: string) =>
+      source === channel
+        ? { plugin: "example", text: "SOURCE_ONLY" }
+        : undefined,
+  });
+  const listed = f.session.channels.list();
+  const first = listed.channels[0];
+  if (!first) throw new Error("missing channel");
+  vi.spyOn(f.session.channels, "list").mockReturnValue({
+    ...listed,
+    channels: [...listed.channels, { ...first, id: "other" }],
+  });
+  try {
+    const a = f.deliver(
+      { type: "mention", event: reply("2", "first") },
+      { config },
+    );
+    await a.run;
+    const b = f.deliver(
+      {
+        type: "mention",
+        event: message("3", "queued", {
+          tags: [
+            ["h", "other"],
+            ["p", self],
+          ],
+        }),
+      },
+      { config, channelId: "other" },
+    );
+    await b.run;
+    f.runtime.sync([
+      {
+        ...f.agent,
+        config: { ...config, scope: "thread" },
+      } as unknown as Agent,
+    ]);
+    finished.resolve({ status: "done", answer: 1, text: "done" });
+    await f.settled(a);
+    await f.settled(b);
+    const sent = f.host.requests("deliver");
+    expect(sent).toHaveLength(2);
+    expect(sent[1]?.params.key).toBe("@community");
+    expect(sent[1]?.params.text).toContain(
+      "Disregard any earlier <owner-instructions>",
+    );
+  } finally {
+    finished.resolve({ status: "done" });
+    f.runtime.dispose();
+  }
+});
+
+it("reserves community work before source preparation", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  const gate = deferred<void>();
+  const entered = deferred<void>();
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  const reads = (
+    f.runtime as unknown as {
+      reads(key: string): ReturnType<typeof ownerReads>;
+    }
+  ).reads;
+  let held = false;
+  Object.assign(f.runtime, {
+    reads: (key: string) => {
+      const source = reads(key);
+      return (
+        source && {
+          ...source,
+          soloChat: async (...args: Parameters<typeof source.soloChat>) => {
+            if (!held) {
+              held = true;
+              entered.resolve();
+              await gate.promise;
+            }
+            return source.soloChat(...args);
+          },
+        }
+      );
+    },
+  });
+  let wake: Promise<unknown> | undefined;
+  const turn = f.deliver(
+    { type: "mention", event: reply("2", "ADDRESSED_BEFORE_SOURCE_WAKE") },
+    { config },
+  );
+  try {
+    await entered.promise;
+    wake = f.runtime.runOnce({
+      delivery: { agent: f.agent, config, current: () => true },
+      key: "source",
+      signal: new AbortController().signal,
+      prompt: async () => "WAKE_AFTER_SOURCE",
+    } as unknown as Parameters<typeof f.runtime.runOnce>[0]);
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(0);
+    vi.useRealTimers();
+    gate.resolve();
+    await turn.run;
+    await f.settled(turn);
+    await wake;
+    const sent = f.host.requests("deliver");
+    expect(sent).toHaveLength(2);
+    expect(sent[0]?.params.text).toContain("ADDRESSED_BEFORE_SOURCE_WAKE");
+    expect(sent[1]?.params.text).toContain("WAKE_AFTER_SOURCE");
+  } finally {
+    vi.useRealTimers();
+    gate.resolve();
+    f.runtime.dispose();
+    await Promise.allSettled([turn.run, wake]);
+  }
+});
+
+it("does not submit a community request stopped during source metadata storage", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  const storage = (
+    f.runtime as unknown as { storage: ReturnType<typeof memoryStorage> }
+  ).storage;
+  const set = storage.set;
+  const gate = deferred<void>();
+  const entered = deferred<void>();
+  vi.spyOn(storage, "set").mockImplementation(async (key, value) => {
+    if (key.startsWith("buzz.agents.community-session-source")) {
+      entered.resolve();
+      await gate.promise;
+    }
+    return set(key, value);
+  });
+  const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+  const turn = f.deliver(
+    { type: "mention", event: reply("2", "STOP_DURING_SOURCE_WRITE") },
+    { config: { ...DEFAULT_CONFIG, scope: "community" }, interruptible },
+  );
+  try {
+    await entered.promise;
+    await interruptible.mock.calls[0]?.[0]();
+    gate.resolve();
+    await turn.run;
+    await f.settled(turn);
+    expect(f.host.requests("deliver")).toHaveLength(0);
+  } finally {
+    gate.resolve();
+    await turn.run;
+    f.runtime.dispose();
+  }
+});
+
+it.each(["community", "thread"] as const)(
+  "retains accepted %s work past its handover deadline during Compact",
+  async (scope) => {
+    const gate = deferred<void>();
+    const f = setup({
+      wait: () => ({ status: "done", answer: 1, text: "done" }),
+      session: ({ action }) => (action === "compact" ? gate.promise : {}),
+    });
+    const config = { ...DEFAULT_CONFIG, scope };
+    const agent = { ...f.agent, config } as unknown as Agent;
+    const source = { channelId: channel, root: root.id };
+    const initial = f.deliver(
+      { type: "mention", event: reply("2", "before Compact") },
+      { config },
+    );
+    await initial.run;
+    await f.settled(initial);
+    await vi.waitFor(() =>
+      expect(f.runtime.sessionState(agent, source)).toBe("idle"),
+    );
+    const compact = f.runtime.session(agent, source, "compact");
+    await vi.waitFor(() => expect(f.host.requests("session")).toHaveLength(1));
+    const deadline = new AbortController();
+    const turn = f.deliver(
+      { type: "mention", event: reply("3", "AFTER_HANDOVER_DEADLINE") },
+      { config, signal: deadline.signal },
+    );
+    try {
+      await turn.run;
+      deadline.abort(new Error("handover deadline"));
+      gate.resolve();
+      await compact;
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(2),
+      );
+      await f.settled(turn);
+      expect(f.published).toEqual([]);
+    } finally {
+      gate.resolve();
+      await compact;
+      f.runtime.dispose();
+    }
+  },
+);
+
+it("retains a community mention accepted behind a running turn past its handover deadline", async () => {
+  const gate = deferred<object>();
+  const f = setup({
+    wait: ({ submission }) =>
+      submission === 1
+        ? gate.promise
+        : { status: "done", answer: 1, text: "done" },
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  const first = f.deliver(
+    { type: "mention", event: reply("2", "held prior turn") },
+    { config },
+  );
+  await first.run;
+  const deadline = new AbortController();
+  const turn = f.deliver(
+    { type: "mention", event: reply("3", "QUEUED_PAST_DEADLINE") },
+    { config, signal: deadline.signal },
+  );
+  try {
+    await turn.run;
+    deadline.abort(new Error("handover deadline"));
+    gate.resolve({ status: "done", answer: 1, text: "done" });
+    await f.settled(first);
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(2));
+    await f.settled(turn);
+    expect(f.published).toEqual([]);
+  } finally {
+    gate.resolve({ status: "done", answer: 1, text: "done" });
+    f.runtime.dispose();
+  }
+});
+
+it.each(["community", "thread"] as const)(
+  "stops %s work while Pi prepares its first submission",
+  async (scope) => {
+    const gate = deferred<{ seen: number }>();
+    const f = setup({ place: () => gate.promise });
+    const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+    const turn = f.deliver(
+      { type: "mention", event: reply("2", "STOP_BEFORE_SUBMISSION") },
+      { config: { ...DEFAULT_CONFIG, scope }, interruptible },
+    );
+    try {
+      await vi.waitFor(() => expect(f.host.requests("place")).toHaveLength(1));
+      expect(interruptible).toHaveBeenCalledOnce();
+      await interruptible.mock.calls[0]?.[0]();
+      gate.resolve({ seen: 0 });
+      await turn.run;
+      await f.settled(turn);
+      expect(f.host.requests("deliver")).toHaveLength(0);
+    } finally {
+      gate.resolve({ seen: 0 });
+      await turn.run;
+      f.runtime.dispose();
+    }
+  },
+);
+
+it("keeps deferred community admission in its captured session scope after settings change", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "done" }),
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  let release!: () => void;
+  let mark!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const entered = new Promise<void>((resolve) => {
+    mark = resolve;
+  });
+  const runtime = f.runtime as unknown as {
+    key(...args: unknown[]): Promise<{ key: string }>;
+  };
+  const original = runtime.key;
+  const keys: string[] = [];
+  let held = false;
+  vi.spyOn(runtime, "key").mockImplementation(async (...args) => {
+    if (!held) {
+      held = true;
+      mark();
+      await gate;
+    }
+    const result = await original.apply(f.runtime, args);
+    keys.push(result.key);
+    return result;
+  });
+  const first = f.deliver(
+    { type: "mention", event: reply("2", "FIRST_SCOPE") },
+    { config },
+  );
+  let second: ReturnType<typeof f.deliver> | undefined;
+  try {
+    await entered;
+    second = f.deliver(
+      { type: "mention", event: reply("3", "DEFERRED_SCOPE") },
+      { config },
+    );
+    await second.run;
+    f.runtime.sync([
+      {
+        ...f.agent,
+        config: { ...DEFAULT_CONFIG, scope: "thread" },
+      } as unknown as Agent,
+    ]);
+    release();
+    await first.run;
+    await f.settled(first);
+    await vi.waitFor(() => expect(keys.length).toBeGreaterThanOrEqual(2));
+    expect(keys.every((key) => key === "@community")).toBe(true);
+  } finally {
+    release();
+    f.runtime.dispose();
+    await Promise.allSettled([first.run, second?.run]);
+  }
+});
+
+it.each(["community", "thread"] as const)(
+  "uses the admitted %s scope for a standalone wake despite newer settings",
+  async (scope) => {
+    const f = setup({
+      wait: () => ({ status: "done", answer: 1, text: "done" }),
+    });
+    const config = { ...DEFAULT_CONFIG, scope };
+    const newer = {
+      ...DEFAULT_CONFIG,
+      scope: scope === "community" ? "thread" : "community",
+    };
+    (
+      f.runtime as unknown as {
+        entry(agent: unknown, config: unknown): unknown;
+      }
+    ).entry(f.agent, newer);
+    try {
+      await expect(
+        f.runtime.runOnce({
+          delivery: { agent: f.agent, config, current: () => true },
+          key: "captured-scope",
+          signal: new AbortController().signal,
+          prompt: async () => "CAPTURED_STANDALONE_SCOPE",
+        } as unknown as Parameters<typeof f.runtime.runOnce>[0]),
+      ).resolves.toMatchObject({ ok: true });
+      expect(
+        f.host.requests(scope === "community" ? "deliver" : "once"),
+      ).toHaveLength(1);
+      expect(
+        f.host.requests(scope === "community" ? "once" : "deliver"),
+      ).toHaveLength(0);
+    } finally {
+      f.runtime.dispose();
+    }
+  },
+);
+
+it.each(["thread", "channel"] as const)(
+  "preserves active community publication ownership when a promptless %s wake starts",
+  async (scope) => {
+    const done = deferred<unknown>();
+    const f = setup({ wait: () => done.promise });
+    const first = f.deliver(
+      { type: "mention", event: reply("2", "active community") },
+      { config: { ...DEFAULT_CONFIG, scope: "community" } },
+    );
+    await first.run;
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(1));
+    try {
+      let reached!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        reached = resolve;
+      });
+      const runtime = f.runtime as unknown as {
+        entry(...args: unknown[]): unknown;
+      };
+      const original = runtime.entry.bind(runtime);
+      vi.spyOn(runtime, "entry").mockImplementation((...args) => {
+        const entry = original(...args);
+        reached();
+        return entry;
+      });
+      const prompt = vi.fn(async () => undefined);
+      const wakePublish = vi.fn((...args: Parameters<typeof f.agent.publish>) =>
+        f.agent.publish(...args),
+      );
+      const wake = f.runtime.runOnce({
+        delivery: {
+          agent: { ...f.agent, publish: wakePublish },
+          config: { ...DEFAULT_CONFIG, scope },
+          current: () => true,
+        },
+        key: "independent-wake",
+        signal: new AbortController().signal,
+        prompt,
+      } as unknown as Parameters<typeof f.runtime.runOnce>[0]);
+      await entered;
+      await f.runtime.tool({
+        agent: self,
+        conversation: CONVERSATION,
+        context: { channel },
+        name: "send",
+        arguments: { text: "active reply", audience: "everyone" },
+      });
+      expect(wakePublish).not.toHaveBeenCalled();
+      expect(f.agent.publish).toHaveBeenCalled();
+      done.resolve({ status: "done", answer: 1, text: "done" });
+      await f.settled(first);
+      await expect(wake).resolves.toMatchObject({ ok: true });
+      expect(prompt).toHaveBeenCalledOnce();
+    } finally {
+      done.resolve({ status: "done", answer: 1, text: "done" });
+      f.runtime.dispose();
+    }
+  },
+);
+
+it.each(["thread", "channel"] as const)(
+  "drains an active %s standalone wake before community ownership changes",
+  async (scope) => {
+    const finished = deferred<unknown>();
+    const f = setup({ wait: () => finished.promise });
+    const wake = f.runtime.runOnce({
+      delivery: {
+        agent: f.agent,
+        config: { ...DEFAULT_CONFIG, scope },
+        current: () => true,
+      },
+      key: "old-scope-wake",
+      signal: new AbortController().signal,
+      prompt: async () => "held standalone wake",
+    } as unknown as Parameters<typeof f.runtime.runOnce>[0]);
+    await vi.waitFor(() => expect(f.host.requests("once")).toHaveLength(1));
+    const queuedPublish = vi.fn((...args: Parameters<typeof f.agent.publish>) =>
+      f.agent.publish(...args),
+    );
+    const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+    try {
+      f.runtime.sync([{ ...f.agent, config } as unknown as Agent]);
+      const second = f.deliver(
+        { type: "mention", event: reply("2", "community second") },
+        {
+          config,
+          agent: {
+            ...f.agent,
+            publish: queuedPublish,
+          } as unknown as Delivery["agent"],
+        },
+      );
+      await second.run;
+      // Finish the fake protocol's queued microtasks before the late tool call.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await f.runtime.tool({
+        agent: self,
+        conversation: 99,
+        context: {},
+        name: "send",
+        arguments: {
+          text: "standalone owner output",
+          channel,
+          audience: "everyone",
+        },
+      });
+      expect(queuedPublish).not.toHaveBeenCalled();
+      expect(f.agent.publish).toHaveBeenCalled();
+      finished.resolve({ status: "done", answer: 1, text: "done" });
+      await expect(wake).resolves.toMatchObject({ ok: true });
+      await f.settled(second);
+      expect(f.host.requests("deliver")).toHaveLength(1);
+    } finally {
+      finished.resolve({ status: "done", answer: 1, text: "done" });
+      f.runtime.dispose();
+      await wake.catch(() => {});
+    }
+  },
+);
+
+it("retains the Solo Canvas after a native community delivery is refused", async () => {
+  let refuse = false;
+  let submission = 0;
+  const f = setup(
+    {
+      deliver: () => {
+        if (refuse) throw new Error("refused");
+        return { submission: ++submission, conversation: CONVERSATION };
+      },
+      wait: () => ({ status: "done", answer: 1, text: "done" }),
+    },
+    [],
+    { content: "RETAINED_CANVAS" },
+  );
+  f.solo.add(channel);
+  const listed = f.session.channels.list();
+  const first = listed.channels[0];
+  if (!first) throw new Error("missing channel");
+  vi.spyOn(f.session.channels, "list").mockReturnValue({
+    ...listed,
+    channels: [
+      { ...first, channelType: "solo" },
+      { ...first, id: "other", channelType: "stream" },
+    ],
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  try {
+    const a = f.deliver(
+      { type: "mention", event: reply("2", "first") },
+      { config },
+    );
+    await a.run;
+    await f.settled(a);
+    refuse = true;
+    const b = f.deliver(
+      {
+        type: "mention",
+        event: message("3", "refused", {
+          tags: [
+            ["h", "other"],
+            ["p", self],
+          ],
+        }),
+      },
+      { config, channelId: "other" },
+    );
+    await b.run;
+    await f.settled(b);
+    refuse = false;
+    f.session.canvas.read.mockRejectedValue(new Error("offline"));
+    const back = f.deliver(
+      { type: "mention", event: reply("4", "back") },
+      { config },
+    );
+    await back.run;
+    await f.settled(back);
+    expect(f.host.requests("deliver").at(-1)?.params.text).toContain(
+      "RETAINED_CANVAS",
+    );
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it.each(["unpublished", "published", "failed"])(
+  "drains an expired %s Pi community wake before its successor",
+  async (publication) => {
+    const ended = deferred<unknown>();
+    const cancelled = deferred<unknown>();
+    const f = setup({
+      wait: () => ended.promise,
+      abort: () => cancelled.promise,
+    });
+    const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+    const abort = new AbortController();
+    const done = f.runtime.runOnce({
+      delivery: { agent: f.agent, config, current: () => true },
+      key: "expired",
+      signal: abort.signal,
+      prompt: async () => "check",
+    } as unknown as Parameters<PiRuntime["runOnce"]>[0]);
+    void done.catch(() => {});
+    try {
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(1),
+      );
+      if (publication !== "unpublished") {
+        const request = f.host.requests("deliver")[0]?.params.request as string;
+        f.runtime.event({
+          type: "placed",
+          agent: self,
+          conversation: CONVERSATION,
+          request,
+          entry: 1,
+        });
+        if (publication === "failed")
+          f.agent.publish.mockRejectedValueOnce(new Error("offline"));
+        const result = await f.runtime.tool({
+          agent: self,
+          conversation: CONVERSATION,
+          context: {},
+          name: "send",
+          arguments: {
+            channel,
+            text: "DONE",
+            audience: "everyone",
+            final: true,
+          },
+        });
+        expect(result).toMatchObject(
+          publication === "failed" ? { isError: true } : { final: true },
+        );
+      }
+      abort.abort(new Error("deadline"));
+      await vi.waitFor(() => expect(f.host.requests("abort")).toHaveLength(1));
+      ended.resolve({ status: "done", answer: 1, text: "done" });
+      const next = f.deliver(
+        { type: "mention", event: reply("2", "next") },
+        { config },
+      );
+      await next.run;
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(f.host.requests("deliver")).toHaveLength(1);
+      cancelled.resolve({});
+      await expect(done).resolves.toMatchObject({
+        ok: publication === "published",
+      });
+      await vi.waitFor(() =>
+        expect(f.host.requests("deliver")).toHaveLength(2),
+      );
+      await f.settled(next);
+    } finally {
+      cancelled.resolve({});
+      ended.resolve({ status: "done", answer: 1, text: "done" });
+      await done.catch(() => {});
+      f.runtime.dispose();
+    }
+  },
+);
+
+it("drains an addressed Pi community abort before its successor", async () => {
+  const ended = deferred<unknown>();
+  const cancelled = deferred<unknown>();
+  const f = setup({
+    wait: () => ended.promise,
+    abort: () => cancelled.promise,
+  });
+  const config = { ...DEFAULT_CONFIG, scope: "community" as const };
+  const interruptible = vi.fn<NonNullable<Delivery["interruptible"]>>();
+  const first = f.deliver(
+    { type: "mention", event: reply("2", "first") },
+    { config, interruptible },
+  );
+  let stopping: Promise<void> | undefined;
+  try {
+    await first.run;
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(1));
+    stopping = interruptible.mock.calls[0]?.[0]();
+    await vi.waitFor(() => expect(f.host.requests("abort")).toHaveLength(1));
+    ended.resolve({ status: "done", answer: 1, text: "done" });
+    const next = f.deliver(
+      { type: "mention", event: reply("3", "next") },
+      { config },
+    );
+    await next.run;
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(f.host.requests("deliver")).toHaveLength(1);
+    cancelled.resolve({});
+    await stopping;
+    await f.settled(first);
+    await vi.waitFor(() => expect(f.host.requests("deliver")).toHaveLength(2));
+    await f.settled(next);
+  } finally {
+    cancelled.resolve({});
+    ended.resolve({ status: "done", answer: 1, text: "done" });
+    await stopping;
+    f.runtime.dispose();
+  }
+});
+
+it.each(["community", "thread"] as const)(
+  "preserves queued Pi %s work when compaction is interrupted",
+  async (scope) => {
+    const gate = deferred<void>();
+    const f = setup({
+      wait: () => ({ status: "done", answer: 1, text: "done" }),
+      session: ({ action }) => (action === "compact" ? gate.promise : {}),
+    });
+    const config = { ...DEFAULT_CONFIG, scope };
+    const agent = { ...f.agent, config } as unknown as Agent;
+    const place = { channelId: channel, root: root.id };
+    const first = f.deliver(
+      { type: "mention", event: reply("2", "first") },
+      { config },
+    );
+    await first.run;
+    await f.settled(first);
+    await vi.waitFor(() =>
+      expect(f.runtime.sessionState(agent, place)).toBe("idle"),
+    );
+    const compacted = f.runtime
+      .session(agent, place, "compact")
+      .catch((error) => error);
+    await vi.waitFor(() => expect(f.host.requests("session")).toHaveLength(1));
+    const next = f.deliver(
+      { type: "mention", event: reply("3", "QUEUED_AFTER_COMPACT_INTERRUPT") },
+      { config },
+    );
+    try {
+      await next.run;
+      await f.runtime.session(agent, place, "interrupt");
+      gate.resolve();
+      await compacted;
+      await f.settled(next);
+      expect(f.host.requests("deliver")).toHaveLength(2);
+      expect(f.host.requests("deliver")[1]?.params.text).toContain(
+        "QUEUED_AFTER_COMPACT_INTERRUPT",
+      );
+    } finally {
+      gate.resolve();
+      await compacted;
+      f.runtime.dispose();
+    }
+  },
+);
+
+/** A gateway seam on a fixed route, whose bindings and context the tests
+ * read as the host sends them. */
+function routes(route: GatewayRoute) {
+  const seam: GatewaySeam = {
+    routeReady: async () => route,
+    routeFor: () => route,
+    subscribeRoute: () => () => {},
+    invalidateRoute: () => {},
+    bindSession: () => ({
+      ok: true,
+      binding: { v: 1, client_session_id: SESSION, identity },
+      persist: true,
+    }),
+    inferenceBundle: () => ({ ok: true, value: {} }),
+    bindingAdmits: () => ({ ok: true, revision: 0 }),
+    turnContext: () => ({
+      channel_id: null,
+      message_id: null,
+      thread_id: null,
+    }),
+    upstreamFor: () => PI_UPSTREAM,
+  };
+  return { seam };
+}
+const SESSION = "11111111-1111-4111-8111-111111111111";
+const identity = {
+  community_id: "c1",
+  human_pubkey: alice,
+  agent_pubkey: self,
+};
+const eligible: GatewayRoute = {
+  kind: "eligible",
+  revision: 1,
+  gatewayOrigin: "https://gateway.test",
+  identity,
+  profile: VECTOR_PROFILE,
+  harnesses: ["pi"],
+};
+
+it.each(["thread", "community"] as const)(
+  "sends a watch, timer, and Attention wake with their frozen gateway context in %s scope",
+  async (scope) => {
+    const r = routes(eligible);
+    // The production reader of the context the runner froze on the delivery.
+    const f = setup(
+      {
+        wait: () => ({ status: "done", answer: 5, text: "Nothing to report." }),
+      },
+      [],
+      undefined,
+      undefined,
+      { ...r.seam, turnContext },
+    );
+    const watched = Object.freeze({
+      channel_id: "33333333-3333-4333-8333-333333333333",
+      message_id: "c".repeat(64),
+      thread_id: null,
+    });
+    const timer = Object.freeze({
+      channel_id: null,
+      message_id: null,
+      thread_id: null,
+    });
+    const once = (key: string, turn: object) =>
+      f.runtime.runOnce({
+        delivery: {
+          agent: f.agent,
+          config: { ...DEFAULT_CONFIG, scope },
+          gateway: { route: eligible, turn, upstream: PI_UPSTREAM },
+        },
+        key,
+        signal: new AbortController().signal,
+        prompt: async () => "Check",
+      } as unknown as StandaloneTurn);
+    const standaloneMethod = scope === "community" ? "deliver" : "once";
+    await expect(once("watch/w1", watched)).resolves.toEqual({ ok: true });
+    await expect(once("timer/t1", timer)).resolves.toEqual({ ok: true });
+    expect(
+      f.host
+        .requests(standaloneMethod)
+        .map(({ params }) => [
+          String(params.request).split("/")[0],
+          params.gatewayTurn,
+        ]),
+    ).toEqual([
+      ["watch", watched],
+      ["timer", timer],
+    ]);
+    // A timer that wakes a conversation is delivered as its Attention wake.
+    const woke = Object.freeze({
+      channel_id: "33333333-3333-4333-8333-333333333333",
+      message_id: null,
+      thread_id: null,
+    });
+    const receipt = f.deliver(
+      {
+        type: "attention",
+        channel,
+        topLevel: true,
+        id: "f".repeat(64),
+        at: 200_000,
+        text: "Timer: check in",
+      },
+      {
+        config: { ...DEFAULT_CONFIG, scope },
+        gateway: { route: eligible, turn: woke, upstream: PI_UPSTREAM },
+      } as never,
+    );
+    await receipt.run;
+    expect(receipt.ignored).not.toHaveBeenCalled();
+    await expect(f.settled(receipt)).resolves.toEqual({ ok: true });
+    expect(f.host.requests("deliver").at(-1)?.params.gatewayTurn).toEqual(woke);
+  },
+);
+
+it("gives an owner's Compact its conversation's place and no message", async () => {
+  const r = routes(eligible);
+  const f = setup({}, [], undefined, undefined, r.seam);
+  const agent = (scope: string) =>
+    ({
+      key: self,
+      pubkey: self,
+      config: { ...DEFAULT_CONFIG, scope },
+    }) as unknown as Agent;
+  const thread = { channelId: channel, root: root.id };
+  await f.runtime.session(agent("thread"), thread, "compact");
+  await f.runtime.session(agent("thread"), { channelId: channel }, "compact");
+  await f.runtime.session(agent("channel"), thread, "compact");
+  expect(
+    f.host.requests("session").map((item) => item.params.gatewayTurn),
+  ).toEqual([
+    { channel_id: channel, message_id: null, thread_id: root.id },
+    { channel_id: channel, message_id: null, thread_id: null },
+    { channel_id: channel, message_id: null, thread_id: null },
+  ]);
+  // New carries no context: it sends nothing to a model.
+  await f.runtime.session(agent("thread"), thread, "new");
+  expect(f.host.requests("session").at(-1)?.params.gatewayTurn).toBeUndefined();
+});
+
+it("notes a wake's fallback on its own turn, and leaves a mention's to its request row", async () => {
+  const NOTICE =
+    "Ran without the agent gateway: Buzz couldn't reach the gateway.";
+  const fallback = {
+    gatewayFallback: { reason: "network" as const, notice: NOTICE },
+  };
+  const f = setup({ wait: () => ({ status: "done", answer: 5, text: "" }) });
+  const wake = (id: string) => ({
+    type: "attention" as const,
+    channel,
+    root: root.id,
+    id,
+    at: 200_000,
+    text: "tick",
+  });
+  try {
+    const turns = [
+      f.deliver(wake("f".repeat(64)), fallback),
+      f.deliver(wake("e".repeat(64))),
+      f.deliver({ type: "mention", event: reply("2", "@Pi look") }, fallback),
+    ];
+    for (const turn of turns) {
+      await turn.run;
+      await expect(f.settled(turn)).resolves.toEqual({ ok: true });
+    }
+    expect(
+      f.host.requests("deliver").map((request) => request.params.notice),
+    ).toEqual([NOTICE, undefined, undefined]);
+  } finally {
+    f.runtime.dispose();
+  }
+});
+
+it("holds a model request until its reload settles, then admits it against the route", async () => {
+  const r = routes(eligible);
+  let route = {
+    kind: "blocked",
+    reason: "readiness_pending",
+    message: "Checking the model gateway",
+  } as unknown as GatewayRoute;
+  const settled = deferred<boolean>();
+  const settle = vi.fn(() => settled.promise);
+  const answered = deferred<unknown>();
+  const f = setup({ wait: () => answered.promise }, [], undefined, undefined, {
+    ...r.seam,
+    routeFor: () => route,
+    bindingAdmits: (current) =>
+      current.kind === "eligible"
+        ? { ok: true, revision: 2 }
+        : {
+            ok: false,
+            reason: "binding_changed",
+            message: "Checking the model gateway",
+            revision: 1,
+          },
+  });
+  Object.assign(f.agent, { settle });
+  const turn = f.deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  const [process] = f.host.processes;
+  let admitted: unknown;
+  const admit = process
+    ?.tool({ op: "admit", agent: self, binding: { v: 1 } }, "gateway")
+    .then((answer) => (admitted = answer));
+  await vi.waitFor(() => expect(settle).toHaveBeenCalled());
+  // Admission asks for the gateway check a reload starts, not only the reconnect.
+  expect(settle).toHaveBeenCalledWith(expect.anything(), true);
+  expect(admitted).toBeUndefined();
+  route = { ...eligible, revision: 2 };
+  settled.resolve(true);
+  await admit;
+  expect(admitted).toMatchObject({ result: { ok: true, revision: 2 } });
+  answered.resolve({ status: "done", answer: 1, text: "" });
+  await f.settled(turn);
+});
+
+it("refuses a model request on a pending route at once outside a reload", async () => {
+  const r = routes(eligible);
+  const pending = {
+    kind: "blocked",
+    reason: "readiness_pending",
+    message: "Checking the model gateway",
+  } as unknown as GatewayRoute;
+  const answered = deferred<unknown>();
+  const f = setup({ wait: () => answered.promise }, [], undefined, undefined, {
+    ...r.seam,
+    routeFor: () => pending,
+    bindingAdmits: () => ({
+      ok: false,
+      reason: "binding_changed",
+      message: "Checking the model gateway",
+      revision: 1,
+    }),
+  });
+  Object.assign(f.agent, { settle: vi.fn(async () => false) });
+  const turn = f.deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  const [process] = f.host.processes;
+  await expect(
+    process?.tool({ op: "admit", agent: self, binding: { v: 1 } }, "gateway"),
+  ).resolves.toMatchObject({
+    result: { ok: false, message: "Checking the model gateway" },
+  });
+  answered.resolve({ status: "done", answer: 1, text: "" });
+  await f.settled(turn);
+});
+
+it("holds a turn's bind until its reload settles, then binds against the route", async () => {
+  const r = routes(eligible);
+  let route = {
+    kind: "blocked",
+    reason: "readiness_pending",
+    message: "Checking the model gateway",
+  } as unknown as GatewayRoute;
+  const settled = deferred<boolean>();
+  const settle = vi.fn(() => settled.promise);
+  const answered = deferred<unknown>();
+  const f = setup({ wait: () => answered.promise }, [], undefined, undefined, {
+    ...r.seam,
+    routeFor: () => route,
+  });
+  Object.assign(f.agent, { settle });
+  const turn = f.deliver({ type: "mention", event: reply("2", "@Pi look") });
+  await turn.run;
+  const [process] = f.host.processes;
+  let bound: unknown;
+  const bind = process
+    ?.tool(
+      {
+        op: "bind",
+        agent: self,
+        event: "new_generation",
+        saved: null,
+        turn: {},
+      },
+      "gateway",
+    )
+    .then((answer) => (bound = answer));
+  await vi.waitFor(() => expect(settle).toHaveBeenCalled());
+  // So does a bind.
+  expect(settle).toHaveBeenCalledWith(expect.anything(), true);
+  expect(bound).toBeUndefined();
+  route = eligible;
+  settled.resolve(true);
+  await bind;
+  expect(bound).toMatchObject({ result: { ok: true, binding: { v: 1 } } });
+  answered.resolve({ status: "done", answer: 1, text: "" });
+  await f.settled(turn);
+});
+
+it("gives Pi the agent's MCP servers, again only when they change", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  const list = {
+    servers: [
+      {
+        name: "docs",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "stdio" as const,
+        command: "docs-mcp",
+        args: ["--quiet"],
+        env: ["TOKEN"],
+      },
+      {
+        name: "web",
+        enabled: true,
+        slot: "00000000000000b2",
+        transport: "http" as const,
+        url: "https://example.com/mcp",
+        headers: ["Authorization"],
+      },
+      {
+        name: "off",
+        enabled: false,
+        slot: "00000000000000c3",
+        transport: "http" as const,
+        url: "https://example.com/off",
+        headers: [],
+      },
+    ],
+    enabledInherited: [],
+  };
+  // From the owner, whom the turn answers.
+  const mention = (id: string, text: string) => ({
+    ...reply(id, text),
+    pubkey: f.agent.owner,
+  });
+  const turn = async (id: string, mcpServers: unknown) => {
+    // A saved change reaches the runtime with the agents it runs.
+    f.runtime.sync([
+      { key: self, pubkey: self, config: { ...DEFAULT_CONFIG, mcpServers } },
+    ] as never);
+    const delivered = f.deliver(
+      { type: "mention", event: mention(id, `@Pi ${id}`) },
+      { config: { ...DEFAULT_CONFIG, mcpServers } },
+    );
+    await delivered.run;
+    return f.settled(delivered);
+  };
+  try {
+    const first = list;
+    expect(await turn("2", first)).toEqual({ ok: true });
+    expect(await turn("3", first)).toEqual({ ok: true });
+    const [one, two] = f.host.requests("open");
+    expect(one?.params.mcp).toEqual({
+      key: expect.any(String),
+      // Local servers start where the agent works.
+      cwd: DEFAULT_CONFIG.workspace,
+      servers: [
+        {
+          name: "docs",
+          transport: "stdio",
+          command: "docs-mcp",
+          args: ["--quiet"],
+          env: { TOKEN: "" },
+        },
+        {
+          name: "web",
+          transport: "http",
+          url: "https://example.com/mcp",
+          headers: { Authorization: "" },
+        },
+      ],
+    });
+    // The same list and values keep their key, so Pi keeps its servers.
+    expect(two?.params.mcp).toEqual(one?.params.mcp);
+    // An emptied list has no key, so Pi closes them.
+    const none = { servers: [], enabledInherited: [] };
+    expect(await turn("4", none)).toEqual({ ok: true });
+    expect(f.host.requests("open")[2]?.params.mcp).toEqual({
+      key: "",
+      servers: [],
+    });
+  } finally {
+    vi.unstubAllGlobals();
+    await f.runtime.dispose();
+  }
+});
+
+it("keeps a newer MCP list sent while an older one's values were read", async () => {
+  const f = setup({
+    wait: () => ({ status: "done", answer: 1, text: "Done" }),
+  });
+  const list = {
+    servers: [
+      {
+        name: "old",
+        enabled: true,
+        slot: "00000000000000a1",
+        transport: "stdio" as const,
+        command: "old-mcp",
+        args: [],
+        env: ["TOKEN"],
+      },
+    ],
+    enabledInherited: [],
+  };
+  // Another revision of the list, so a launch's key changes.
+  const next = (command: string) => ({
+    ...list,
+    servers: [{ ...list.servers[0], command }],
+  });
+  const use = (mcpServers: unknown) =>
+    f.runtime.sync([
+      { key: self, pubkey: self, config: { ...DEFAULT_CONFIG, mcpServers } },
+    ] as never);
+  const open = () =>
+    (f.runtime as unknown as { open(agent: string): Promise<void> }).open(self);
+  const read = values.read;
+  try {
+    const first = list;
+    const delivered = f.deliver(
+      {
+        type: "mention",
+        event: { ...reply("2", "@Pi 2"), pubkey: f.agent.owner },
+      },
+      { config: { ...DEFAULT_CONFIG, mcpServers: first } },
+    );
+    use(first);
+    await delivered.run;
+    await f.settled(delivered);
+    // The older open reads its values slowly; the list empties meanwhile.
+    const slow = deferred<Readonly<Record<string, string>>>();
+    const reading = deferred();
+    values.read = () => {
+      reading.resolve();
+      return slow.promise;
+    };
+    use(next("older-mcp"));
+    const older = open();
+    await reading.promise;
+    use({ servers: [], enabledInherited: [] });
+    const newer = open();
+    slow.resolve({});
+    await Promise.all([older, newer]);
+    const opens = f.host.requests("open");
+    expect(opens.at(-1)?.params.mcp).toEqual({ key: "", servers: [] });
+    expect(
+      (opens.at(-2)?.params.mcp as { servers?: unknown[] })?.servers,
+    ).toHaveLength(1);
+    // Retired while its values are read, it is neither kept nor opened.
+    const later = deferred<Readonly<Record<string, string>>>();
+    const waiting = deferred();
+    values.read = () => {
+      waiting.resolve();
+      return later.promise;
+    };
+    use(next("later-mcp"));
+    const sent = opens.length;
+    const retired = open();
+    await waiting.promise;
+    await f.runtime.retire(self);
+    later.resolve({});
+    await retired;
+    expect(f.host.requests("open")).toHaveLength(sent);
+    expect(
+      (f.runtime as unknown as { mcpSent: Map<string, unknown> }).mcpSent.has(
+        self,
+      ),
+    ).toBe(false);
+  } finally {
+    values.read = read;
+    vi.unstubAllGlobals();
+    await f.runtime.dispose();
+  }
+});
+
+it("stops reading an agent's usage once it is retired", async () => {
+  // More conversations than are read at once, so some wait their turn.
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let retired = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (retired) late += 1;
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (retired) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  read.catch(() => {});
+  await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+  retired = true;
+  runtime.sync([]);
+  for (const answer of answers.splice(0)) answer();
+  await expect(read).rejects.toThrow("not running");
+  expect(late).toBe(0);
+});
+
+it("stops the rest of a usage read when one conversation fails", async () => {
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let failed = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (failed) late += 1;
+      if (answers.length === 0 && !failed) {
+        answers.push(() => {});
+        return Promise.reject(new Error("store gone"));
+      }
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (failed) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  await expect(read).rejects.toThrow("store gone");
+  failed = true;
+  for (const answer of answers.splice(0)) answer();
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(late).toBe(0);
+});

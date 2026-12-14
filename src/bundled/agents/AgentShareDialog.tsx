@@ -235,6 +235,8 @@ export function AgentShareDialog({
     | "failed"
   >();
   const [targets, setTargets] = useState<ShareTarget[]>([]);
+  // Each finished send lists who is still chosen first again.
+  const [sends, setSends] = useState(0);
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   // The read failed; clearing it reads again.
@@ -480,6 +482,9 @@ export function AgentShareDialog({
       notify(`Sent ${agent.name} to ${names(delivered)}.`, "success");
     // What it couldn't reach stays chosen, to try again.
     setTargets(failed);
+    setSends((count) => count + 1);
+    // A search hides Chosen; clear it so who it couldn't reach shows.
+    if (failed.length) setQuery("");
     if (failed.length)
       setError(
         `Couldn’t send to ${names(failed)}. ${reasons.size === 1 ? [...reasons][0] : "Try again."}`,
@@ -491,7 +496,6 @@ export function AgentShareDialog({
   return (
     <Dialog
       open
-      headerGap="compact"
       footerGap="compact"
       title={previewing ? `Export ${agent.name}` : `Share ${agent.name}`}
       description={
@@ -577,7 +581,7 @@ export function AgentShareDialog({
             disabled={busy || !definition}
             onClick={() => void send()}
           >
-            Send
+            {`Send to ${targets.length}`}
           </Button>
         ) : (
           <Button
@@ -651,6 +655,7 @@ export function AgentShareDialog({
             session={session}
             query={query}
             chosen={targets}
+            sends={sends}
             disabled={busy || !definition}
             inputRef={search}
             onQueryChange={setQuery}

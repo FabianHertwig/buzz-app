@@ -209,6 +209,7 @@ fn reads_history_tree_readme_files_and_diffs() {
     let base = read(json!({ "owner": OWNER, "dtag": "repo" })).unwrap();
     let work = tempfile::tempdir().unwrap();
     let snapshot = go(&local_git(work.path()), &url, &base).unwrap();
+    assert_eq!(snapshot["branch"], "main");
     assert_eq!(snapshot["commits"].as_array().unwrap().len(), 2);
     assert_eq!(snapshot["commits"][0]["subject"], "second");
     assert_eq!(snapshot["commits"][0]["author"], "Ada");
@@ -351,7 +352,7 @@ fn empty_repositories_have_no_content_and_no_revisions() {
     let base = read(json!({ "owner": OWNER, "dtag": "repo" })).unwrap();
     assert_eq!(
         go(&local_git(work.path()), &url, &base).unwrap(),
-        json!({ "head": null, "commits": [], "files": [], "readme": null, "file": null, "diff": null })
+        json!({ "head": null, "branch": null, "commits": [], "files": [], "readme": null, "file": null, "diff": null })
     );
     let path = read(json!({ "owner": OWNER, "dtag": "repo", "path": "README.md" })).unwrap();
     assert_eq!(go(&local_git(work.path()), &url, &path), Err(404));

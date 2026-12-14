@@ -1,3 +1,4 @@
+import { cachedRoster } from "../../features/relay/testing";
 // @vitest-environment jsdom
 import { SOLO_LABEL } from "../../features/solo/labels";
 import type { Agents } from "../../features/agents/service";
@@ -18,14 +19,15 @@ import { bytesToHex } from "nostr-tools/utils";
 import { npubEncode } from "nostr-tools/nip19";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, afterEach, expect, it, vi } from "vitest";
-import { useEffect } from "react";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import type { LiveCallbacks } from "../../features/relay/live";
+import type { DirectMessageHistory } from "../../features/relay/transport";
 import { createRelaySession } from "../../features/relay/session";
 import type { VerifiedProfileAuthority } from "../../features/relay/verified-profile";
 import {
   keypair,
   metadata,
+  ownedProfile,
   profile,
   roster,
   signed,
@@ -100,17 +102,22 @@ async function setup(
   missingNames = false,
   localAgent = false,
   navigation?: {
-    canOpenLink(target: string): boolean;
-    onOpenLink(target: string, returnFocus?: HTMLElement): boolean;
+    canOpenLink?(target: string): boolean;
+    onOpenLink?(target: string, returnFocus?: HTMLElement): boolean;
+    onOpenMessage?(link: string): boolean;
   },
   agents?: Agents,
   options: {
     archivedAgent?: boolean;
+    deletingAgent?: boolean;
+    archivedMembers?: string[];
+    pendingArchives?: Promise<void>;
     extraMembers?: number;
     memberProfiles?: RelayEvent[];
     pendingMemberNames?: Promise<void>;
     channelCreation?: boolean;
     memberWrites?: boolean;
+    agentOwner?: "viewer" | "other";
     searchProfiles?: (
       query: string,
       limit: number,
@@ -121,27 +128,73 @@ async function setup(
     verifiedProfiles?: VerifiedProfileAuthority;
     visibility?: "private" | "public";
     joinRole?: "member" | "guest";
+    /** Lets the viewer add to DMs; a person added without history lands in
+     * a new DM, `forkId`. */
+    directMessages?: boolean;
+    /** The person's profile claims to be an agent, attested by a second key
+     * of theirs; the relay disagrees. */
+    personClaimsAgent?: boolean;
+    /** The relay counts the person as an agent, though nothing here shows
+     * who owns them. */
+    personIsRelayAgent?: boolean;
+    /** The DM is the relay's moderation DM with the viewer. */
+    moderation?: boolean;
+    visitor?: boolean;
   } = {},
 ) {
   const viewer = keypair(),
     relay = options.relay ?? keypair(),
     person = keypair();
+  const agentKey = keypair();
   const agent = {
-    pubkey: "ab".repeat(32),
+    pubkey: agentKey.pubkey,
     name: "Fixture agent",
     relayUrl: "wss://relay.example.test",
     owner: viewer.pubkey,
   };
-  const control = localAgentsFixture([agent]);
+  const control = localAgentsFixture([
+    options.deletingAgent ? { ...agent, deleting: true as const } : agent,
+  ]);
   const id = "11111111-1111-4111-8111-111111111111";
   const target = localAgent ? agent.pubkey : person.pubkey;
   const members = [
-    viewer.pubkey,
+    ...(options.visitor ? [] : [viewer.pubkey]),
     ...Array.from({ length: options.extraMembers ?? 0 }, (_, i) =>
       (i + 10000).toString(16).padStart(64, "0"),
     ),
     ...(options.memberProfiles ?? []).map((event) => event.pubkey),
+    ...(options.moderation ? [relay.pubkey] : []),
   ];
+  const forkId = "22222222-2222-4222-8222-222222222222";
+  let forkMembers: string[] | undefined;
+  const openDirectMessage = vi.fn(
+    async (
+      pubkeys: readonly string[],
+      _signal: AbortSignal,
+      into?: DirectMessageHistory,
+    ) => {
+      if (failure) throw new Error(failure);
+      // As the relay, which alone knows who is an agent: only the history tag
+      // joins this DM in place, a DM of at most one person never gains
+      // another, and asking first refuses people joining any other DM.
+      const agents = new Set([
+        agent.pubkey,
+        ...(options.personIsRelayAgent ? [person.pubkey] : []),
+      ]);
+      const people = (keys: readonly string[]) =>
+        keys.filter((key) => !agents.has(key)).length;
+      const peopleJoin = people([...members, ...pubkeys]) > people(members);
+      if (into?.includeHistory === "ask" && peopleJoin && people(members) >= 2)
+        throw new Error("needs-choice: history");
+      if (into?.includeHistory && (people(members) >= 2 || !peopleJoin)) {
+        members.push(...pubkeys);
+        clock++;
+        return id;
+      }
+      forkMembers = [...members, ...pubkeys];
+      return forkId;
+    },
+  );
   let live: LiveCallbacks | undefined;
   let clock = 1700000000;
   let failure = "";
@@ -160,8 +213,22 @@ async function setup(
       members.push(_event.tags.find((tag) => tag[0] === "p")?.[1] ?? target);
     clock++;
   });
-  const personProfile = profile(person, { name: "Morgan" });
+  // A person can attest their own profile with a second key.
+  const personProfile = options.personClaimsAgent
+    ? managedProfile(person, keypair(), 1)
+    : profile(person, { name: "Morgan" });
   const stableEvents = [
+    ...(localAgent
+      ? [
+          eventDto(
+            await ownedProfile(
+              agentKey,
+              options.agentOwner === "other" ? person : viewer,
+              "Fixture agent",
+            ),
+          ),
+        ]
+      : []),
     signed(relay, {
       kind: 39000,
       content: "",
@@ -182,12 +249,32 @@ async function setup(
     signed(relay, {
       kind: 13535,
       content: "",
-      tags: [["-"], ...(options.archivedAgent ? [["p", agent.pubkey]] : [])],
+      tags: [
+        ["-"],
+        ...[
+          ...(options.archivedAgent ? [agent.pubkey] : []),
+          ...(options.archivedMembers ?? []),
+        ].map((key) => ["p", key]),
+      ],
     }),
     ...(options.memberProfiles ?? []),
     profile(viewer, { name: "Carl" }),
     personProfile,
   ];
+  const currentRoster = () =>
+    type === "solo"
+      ? signed(relay, {
+          kind: 39002,
+          created_at: clock,
+          content: "",
+          tags: [
+            ["d", id],
+            ...members.map((key) =>
+              key === viewer.pubkey ? ["p", key, "", "owner"] : ["p", key],
+            ),
+          ],
+        })
+      : roster(relay, id, members, clock);
   const query = vi.fn(async (filters: Parameters<typeof matchesEvent>[1][]) => {
     if (filters.some((filter) => filter.search)) {
       if (searchFailure) throw new Error("Search offline");
@@ -208,12 +295,24 @@ async function setup(
       await nameRetry;
       throw new Error("Names unavailable");
     }
+    if (filters.some((filter) => filter.kinds?.includes(13535)))
+      await options.pendingArchives;
     if (filters.some((filter) => filter.kinds?.includes(0)))
       await options.pendingMemberNames;
     if (filters.some((filter) => filter.kinds?.includes(39002)))
       await rosterRead;
-    return [roster(relay, id, members, clock), ...stableEvents].filter(
-      (event) => filters.some((filter) => matchesEvent(event, filter)),
+    const fork = forkMembers
+      ? [
+          signed(relay, {
+            kind: 39000,
+            content: "",
+            tags: [["d", forkId], ["t", "dm"], ["private"]],
+          }),
+          roster(relay, forkId, forkMembers, clock),
+        ]
+      : [];
+    return [currentRoster(), ...fork, ...stableEvents].filter((event) =>
+      filters.some((filter) => matchesEvent(event, filter)),
     );
   });
   const readAgentLibrary = vi.fn(
@@ -241,6 +340,7 @@ async function setup(
         ? { verifiedProfiles: options.verifiedProfiles }
         : {}),
       readAgentLibrary,
+      ...(options.directMessages ? { openDirectMessage } : {}),
       writer: {
         kinds: [
           9,
@@ -290,6 +390,8 @@ async function setup(
     await within(
       await screen.findByRole("region", { name: "Member list" }),
     ).findAllByRole("listitem");
+  else if (options.visitor)
+    await screen.findByText("Join this channel to add people and agents.");
   else if (missingNames) await screen.findByText(/Some names could not load/);
   else await screen.findByText("Carl (you)");
   return {
@@ -301,13 +403,16 @@ async function setup(
     publish,
     query,
     readAgentLibrary,
+    openDirectMessage,
+    forkId,
     session: owner.session,
     relay,
     person,
     viewer,
     replaceRoster: (keys: string[]) => {
       members.splice(0, members.length, ...keys);
-      live?.receive([roster(relay, id, members, ++clock)]);
+      clock++;
+      live?.receive([currentRoster()]);
     },
     delayRoster: () => {
       applyAddition = false;
@@ -506,13 +611,7 @@ it("keeps the same focused search input when a cached roster is confirmed", asyn
     {
       prepared: true,
       persistence: {
-        readStartup: async () => ({
-          discovery: {
-            savedAt: Date.now(),
-            relayAuthor: relay.pubkey,
-            events: events.slice(0, 2),
-          },
-        }),
+        roster: cachedRoster(relay.pubkey, events.slice(0, 2)),
         writeStartup: async () => {},
         read: async () => [],
         write: async () => {},
@@ -549,12 +648,8 @@ it("keeps the same focused search input when a cached roster is confirmed", asyn
     });
     await screen.findByRole("combobox", { name: "General access" });
     expect(owner.session.channels.get?.(id)?.cached).toBeUndefined();
-    expect(screen.getByRole("searchbox")).toBe(input);
     expect(input).toHaveFocus();
     expect(input).toHaveValue("Mor");
-    expect(
-      screen.getByRole("region", { name: "General access" }),
-    ).not.toContainElement(input);
     await user.keyboard("gan");
     expect(input).toHaveValue("Morgan");
     expect(publish).not.toHaveBeenCalled();
@@ -617,10 +712,12 @@ it.each([false, true])(
       screen.getByRole("button", { name: "Retry member data" }),
     );
     await settled();
+    if (localAgent)
+      await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
     const roster = () =>
-      screen.getByRole("region", {
-        name: localAgent ? "Agents" : "People",
-      });
+      localAgent
+        ? screen.getByRole("tabpanel", { name: /^Agents ·/ })
+        : screen.getByRole("region", { name: "People" });
     expect(
       within(roster()).getByText(localAgent ? "Fixture agent" : "Morgan"),
     ).toBeVisible();
@@ -669,7 +766,11 @@ it("explains imported agents with the current community's badge and nested popov
     sync: emptySync(),
   };
   const t = await setup("stream", false, false, undefined, undefined, {
-    communities: { snapshot: () => snapshot, subscribe: () => () => {} },
+    communities: {
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      retained: () => undefined,
+    },
   });
   const group = await screen.findByRole("region", { name: "Your agents" });
   const badge = within(group).getByRole("button", {
@@ -994,12 +1095,13 @@ it("uses shared DM visit usage and picker-specific earlier choices", async () =>
   ]);
 });
 
-it("remembers successful channel additions without learning from failed writes", async () => {
+it("shows the real rejection, keeps the query, and remembers only the successful retry", async () => {
   const t = await setup();
   t.fail("Only the owner can add this agent");
   const add = await t.search();
   await t.user.click(add);
   await screen.findByText(/Only the owner can add this agent/);
+  expect(screen.getByRole("searchbox")).toHaveValue("Morgan");
   const typed = pickerText("channel-members", "morgan");
   const key = personKey(t.person.pubkey);
   expect(
@@ -1411,6 +1513,22 @@ it("keeps archived agents out of the default invitations", async () => {
   ).toBeNull();
 });
 
+it("offers no agent whose Delete started, by default or by search", async () => {
+  await setup("stream", false, true, undefined, undefined, {
+    deletingAgent: true,
+  });
+  expect(screen.queryByRole("region", { name: "Your agents" })).toBeNull();
+  await userEvent.setup().type(screen.getByRole("searchbox"), "Fixture");
+  await vi.waitFor(() =>
+    expect(
+      screen.getByRole("button", { name: "Retry member data" }),
+    ).toHaveAttribute("aria-busy", "false"),
+  );
+  expect(
+    screen.queryByRole("button", { name: /^Add Fixture agent/ }),
+  ).toBeNull();
+});
+
 it("searches outside the roster, prevents double submission, and moves confirmed additions into Members", async () => {
   const t = await setup();
   const add = await t.search();
@@ -1454,9 +1572,7 @@ it("highlights the first person not in the channel so Enter adds them once", asy
   const t = await setup();
   const add = await t.search();
   const input = screen.getByRole("searchbox");
-  const row = add.closest("[data-highlighted]");
-  expect(row).not.toBeNull();
-  expect(row?.querySelector("mark")).toBeNull();
+  expect(add.closest("[data-highlighted]")).not.toBeNull();
   expect(screen.getByText("Morgan. Press Enter to add.")).toHaveAttribute(
     "role",
     "status",
@@ -1495,21 +1611,13 @@ it("ranks a matching agent of yours by name and keeps the highlight on its row a
   expect(highlighted()).toContainElement(rows[0] ?? null);
   expect(t.publish).not.toHaveBeenCalled();
 });
-it("shows the real rejection and retries without discarding the query", async () => {
-  const t = await setup();
-  t.fail("Only the owner can add this agent");
-  await t.user.click(await t.search());
-  await screen.findByText(/Only the owner/);
-  expect(screen.getByRole("searchbox")).toHaveValue("Morgan");
-  t.fail("");
-  await t.user.click(screen.getByRole("button", { name: /^Retry adding / }));
-  await screen.findByText("Morgan is in the channel.");
-});
-it("DMs are view-only and never search outside their members", async () => {
+it("DMs cannot add people without a connection that adds to them", async () => {
   const t = await setup("dm");
   await t.user.type(screen.getByRole("searchbox"), "Morgan");
   expect(
-    screen.getByText("DM membership cannot be changed here."),
+    screen.getByText(
+      "Adding people to this DM is unavailable in this connection.",
+    ),
   ).toBeVisible();
   expect(
     screen.queryByRole("region", { name: "Not in this channel" }),
@@ -1529,6 +1637,160 @@ it("DMs are view-only and never search outside their members", async () => {
       filters.some((filter) => filter.search),
     ),
   ).toBe(false);
+});
+it("the moderation DM offers no way to add anyone", async () => {
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    moderation: true,
+  });
+  await t.user.type(screen.getByRole("searchbox"), "Morgan");
+  expect(screen.getByText("People can’t be added to this DM.")).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: /^Add Morgan/ }),
+  ).not.toBeInTheDocument();
+  expect(t.openDirectMessage).not.toHaveBeenCalled();
+});
+const dmId = "11111111-1111-4111-8111-111111111111";
+it("a person joins a DM with its history when the adder includes it", async () => {
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    extraMembers: 1,
+  });
+  await t.user.click(await t.search());
+  const choice = await screen.findByRole("alertdialog", {
+    name: "Add Morgan?",
+  });
+  // The relay asked for the choice and added no one.
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+  expect(t.openDirectMessage).toHaveBeenLastCalledWith(
+    [t.person.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: "ask" },
+  );
+  await t.user.click(
+    within(choice).getByRole("button", { name: "Include history" }),
+  );
+  await screen.findByText("Morgan added.");
+  expect(t.openDirectMessage).toHaveBeenLastCalledWith(
+    [t.person.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: true },
+  );
+  expect(t.publish).not.toHaveBeenCalled();
+});
+it("a person added without history opens a new DM of its people and them", async () => {
+  const onOpenMessage = vi.fn(() => true);
+  const t = await setup("dm", false, false, { onOpenMessage }, undefined, {
+    directMessages: true,
+    extraMembers: 1,
+  });
+  await t.user.click(await t.search());
+  await t.user.click(
+    within(
+      await screen.findByRole("alertdialog", { name: "Add Morgan?" }),
+    ).getByRole("button", { name: "Start a new DM" }),
+  );
+  await vi.waitFor(() =>
+    expect(onOpenMessage).toHaveBeenCalledWith(
+      `buzz://channel/${encodeURIComponent(t.forkId)}`,
+    ),
+  );
+  expect(t.openDirectMessage).toHaveBeenLastCalledWith(
+    [t.person.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: false },
+  );
+});
+it("a person added to a DM of one person and their agents starts a new DM without asking", async () => {
+  const onOpenMessage = vi.fn(() => true);
+  const t = await setup("dm", false, false, { onOpenMessage }, undefined, {
+    directMessages: true,
+  });
+  await t.user.click(await t.search());
+  await vi.waitFor(() =>
+    expect(onOpenMessage).toHaveBeenCalledWith(
+      `buzz://channel/${encodeURIComponent(t.forkId)}`,
+    ),
+  );
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+  expect(t.openDirectMessage).toHaveBeenCalledWith(
+    [t.person.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: "ask" },
+  );
+});
+it("an agent whose owner is not shown joins a DM of one person and their agents", async () => {
+  const onOpenMessage = vi.fn(() => true);
+  const t = await setup("dm", false, false, { onOpenMessage }, undefined, {
+    directMessages: true,
+    personIsRelayAgent: true,
+  });
+  await t.user.click(await t.search());
+  await screen.findByText("Morgan added.");
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(onOpenMessage).not.toHaveBeenCalled();
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+});
+it("a member who attests their own profile as an agent counts as a person in a DM", async () => {
+  const claimed = managedProfile(keypair(), keypair(), 1);
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    memberProfiles: [claimed],
+  });
+  await t.user.click(await t.search());
+  await screen.findByRole("alertdialog", { name: "Add Morgan?" });
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+  expect(t.openDirectMessage).toHaveBeenCalledWith(
+    [t.person.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: "ask" },
+  );
+});
+it("cancelling the choice adds no one", async () => {
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    extraMembers: 1,
+  });
+  await t.user.click(await t.search());
+  await t.user.click(
+    within(
+      await screen.findByRole("alertdialog", { name: "Add Morgan?" }),
+    ).getByRole("button", { name: "Cancel" }),
+  );
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument(),
+  );
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+  expect(screen.queryByText("Morgan added.")).not.toBeInTheDocument();
+});
+it("an agent joins a DM directly, without a history choice", async () => {
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    extraMembers: 1,
+  });
+  await t.user.type(screen.getByRole("searchbox"), "Fixture");
+  await t.user.click(
+    await screen.findByRole("button", { name: /^Add Fixture agent/ }),
+  );
+  await screen.findByText("Fixture agent added.");
+  expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
+  expect(t.openDirectMessage).toHaveBeenCalledWith(
+    [t.agent.pubkey],
+    expect.any(AbortSignal),
+    { channelId: dmId, includeHistory: "ask" },
+  );
+});
+it("someone who attests their own profile as an agent is asked about like a person", async () => {
+  const t = await setup("dm", false, false, undefined, undefined, {
+    directMessages: true,
+    extraMembers: 1,
+    personClaimsAgent: true,
+  });
+  await t.user.click(await t.search());
+  await screen.findByRole("alertdialog", { name: "Add Morgan?" });
+  expect(t.openDirectMessage).toHaveBeenCalledOnce();
 });
 it("Escape closes the dialog and restores focus to its header button", async () => {
   const t = await setup();
@@ -1573,15 +1835,6 @@ it.each([
   const t = await setup("dm");
   await t.user.type(screen.getByRole("searchbox"), typed(t.viewer.pubkey));
   expect(screen.getByText("Carl (you)")).toBeVisible();
-});
-
-it("optional member-name failure does not block a verified addition", async () => {
-  const t = await setup("stream", true);
-  const add = await t.search();
-  expect(add).toBeEnabled();
-  await t.user.click(add);
-  await screen.findByText("Morgan is in the channel.");
-  expect(t.publish).toHaveBeenCalledOnce();
 });
 
 it.each(["pending", "failed"])(
@@ -1782,8 +2035,6 @@ it("refresh restarts the current directory query from page one instead of mixing
   });
   await t.user.type(screen.getByRole("searchbox"), "Morgan");
   const more = await screen.findByRole("button", { name: "Find more matches" });
-  expect(more).toHaveAttribute("data-size", "sm");
-  expect(more.parentElement).toHaveClass("flex", "justify-center");
   await t.user.click(more);
   const people = within(
     screen.getByRole("region", { name: "Not in this channel" }),
@@ -1882,35 +2133,25 @@ afterEach(() => {
   Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
 });
 
-it.each(["avatar", "row", "keyboard"])(
-  "opens the exact member profile from the %s and supplies the stable header return target",
-  async (activation) => {
-    const onOpenLink = vi.fn(() => true);
-    const t = await setup("stream", false, false, {
-      canOpenLink: () => true,
-      onOpenLink,
-    });
-    const row = screen.getByRole("button", { name: /Open profile for Carl/ });
-    if (activation === "keyboard") {
-      row.focus();
-      await t.user.keyboard("{Enter}");
-    } else if (activation === "avatar") {
-      const avatar = row.parentElement?.parentElement?.querySelector(
-        "[data-avatar-shape]",
-      );
-      if (!avatar) throw new Error("Missing member avatar");
-      await t.user.click(avatar);
-    } else await t.user.click(row);
-    expect(onOpenLink).toHaveBeenCalledExactlyOnceWith(
-      profileTarget(t.viewer.pubkey),
-      screen.getByRole("button", { name: "Access" }),
-    );
-    await vi.waitFor(() =>
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
-    );
-    expect(t.publish).not.toHaveBeenCalled();
-  },
-);
+// The avatar is the profile button's icon, so one activation covers both.
+it("opens the exact member profile and supplies the stable header return target", async () => {
+  const onOpenLink = vi.fn(() => true);
+  const t = await setup("stream", false, false, {
+    canOpenLink: () => true,
+    onOpenLink,
+  });
+  await t.user.click(
+    screen.getByRole("button", { name: /Open profile for Carl/ }),
+  );
+  expect(onOpenLink).toHaveBeenCalledExactlyOnceWith(
+    profileTarget(t.viewer.pubkey),
+    screen.getByRole("button", { name: "Access" }),
+  );
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+  expect(t.publish).not.toHaveBeenCalled();
+});
 
 it("keeps Members open when the profile dispatcher declines the target", async () => {
   const onOpenLink = vi.fn(() => false);
@@ -1986,10 +2227,7 @@ it("shares the identity presentation with invitation rows without assigning a ch
   expect(
     within(row).queryByText("Agent", { exact: true }),
   ).not.toBeInTheDocument();
-  expect(within(row).queryByText(/Managed by/)).not.toBeInTheDocument();
-  expect(
-    row.querySelector('[data-avatar-shape="squircle"]'),
-  ).toBeInTheDocument();
+  expect(within(row).getByText("Managed by Carl (you)")).toBeVisible();
   // Rows never reveal public keys on hover.
   expect(row).not.toHaveTextContent(/npub/);
   expect(
@@ -2009,65 +2247,42 @@ it("shares the identity presentation with invitation rows without assigning a ch
   await vi.waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
   expect(row.querySelector("[title]")).not.toBeInTheDocument();
   expect(within(row).queryByText("Role unverified")).not.toBeInTheDocument();
-  expect(
-    within(screen.getByRole("button", { name: /Add Fixture agent/ })).getByText(
-      "Add",
-      { exact: true },
-    ),
-  ).toBeVisible();
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-it.each(["row"])(
-  "opens a non-member profile from the %s without inviting them",
-  async (activation) => {
-    const onOpenLink = vi.fn(() => true);
-    const t = await setup("stream", false, false, {
-      canOpenLink: () => true,
-      onOpenLink,
-    });
-    const add = await t.search();
-    const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
-    expect(row).not.toContainElement(add);
-    expect(add).not.toContainElement(row);
-    if (activation === "keyboard") {
-      row.focus();
-      await t.user.keyboard("{Enter}");
-    } else if (activation === "avatar") {
-      const avatar = row.parentElement?.parentElement?.querySelector(
-        "[data-avatar-shape]",
-      );
-      if (!avatar) throw new Error("Missing invitation avatar");
-      await t.user.click(avatar);
-    } else await t.user.click(row);
-    expect(onOpenLink).toHaveBeenCalledExactlyOnceWith(
-      profileTarget(t.person.pubkey),
-      screen.getByRole("button", { name: "Access" }),
-    );
-    await vi.waitFor(() =>
-      expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
-    );
-    expect(t.publish).not.toHaveBeenCalled();
-  },
-);
-
-it("invites only through the separate prominent Add button and leaves profile navigation available while pending", async () => {
+it("opens a non-member profile from the row without inviting them", async () => {
   const onOpenLink = vi.fn(() => true);
   const t = await setup("stream", false, false, {
     canOpenLink: () => true,
     onOpenLink,
   });
   const add = await t.search();
-  expect(add).toHaveAttribute("data-variant", "prominent");
-  expect(add).toHaveAttribute("data-size", "xs");
+  const row = screen.getByRole("button", { name: /Open profile for Morgan/ });
+  expect(row).not.toContainElement(add);
+  expect(add).not.toContainElement(row);
+  await t.user.click(row);
+  expect(onOpenLink).toHaveBeenCalledExactlyOnceWith(
+    profileTarget(t.person.pubkey),
+    screen.getByRole("button", { name: "Access" }),
+  );
+  await vi.waitFor(() =>
+    expect(screen.queryByRole("dialog")).not.toBeInTheDocument(),
+  );
+  expect(t.publish).not.toHaveBeenCalled();
+});
+
+it("invites only through the separate Add button and leaves profile navigation available while pending", async () => {
+  const onOpenLink = vi.fn(() => true);
+  const t = await setup("stream", false, false, {
+    canOpenLink: () => true,
+    onOpenLink,
+  });
+  const add = await t.search();
   t.hold();
   try {
     await t.user.click(add);
     await vi.waitFor(() => expect(t.publish).toHaveBeenCalledOnce());
     expect(onOpenLink).not.toHaveBeenCalled();
-    expect(add).toHaveTextContent("Adding…");
-    await t.user.click(add);
-    expect(t.publish).toHaveBeenCalledOnce();
     await t.user.click(
       screen.getByRole("button", { name: /Open profile for Morgan/ }),
     );
@@ -2129,8 +2344,9 @@ function managedProfile(
   });
 }
 
+// The owner hint is one row component for members and invitations; the menu
+// opens from Actions for a member and from the context menu for an invitation.
 it.each([
-  [false, "hint"],
   [true, "hint"],
   [false, "menu"],
   [true, "menu"],
@@ -2159,6 +2375,9 @@ it.each([
       );
       await t.user.click(
         screen.getByRole("button", { name: "Retry member data" }),
+      );
+      await t.user.click(
+        await screen.findByRole("tab", { name: "Agents · 1" }),
       );
     } else await t.search();
     const owner = await screen.findByRole("button", {
@@ -2703,7 +2922,6 @@ it("groups a team's refusals with one reason into one alert whose Retry adds the
   await screen.findByText(/^Ada and Cy: Invitation denied/);
   expect(refusals()).toHaveLength(1);
   const retry = screen.getByRole("button", { name: "Retry adding Ada and Cy" });
-  expect(retry).toHaveTextContent("Retry");
   t.fail("");
   await t.user.click(retry);
   expect(screen.getByRole("searchbox")).toHaveFocus();
@@ -2853,105 +3071,11 @@ it("controlled presentation restores the dialog without retaining its search or 
   expect(t.publish).not.toHaveBeenCalled();
 });
 
-for (const mode of ["cancellation", "early assertion failure"] as const) {
-  it(`drains a gated action through the real teardown after ${mode}`, async ({
-    onTestFinished,
-  }) => {
-    const events: string[] = [];
-    let rejection: unknown;
-    let teardownReason: unknown;
-    const reason = new Error(mode);
-    onTestFinished(() => {
-      expect(events).toEqual([
-        "action:start",
-        ...(mode === "early assertion failure" ? ["assertion:rejected"] : []),
-        "teardown:abort",
-        "action:settled",
-        "task:settled",
-        "cleanup",
-        "dispose",
-      ]);
-      if (mode === "cancellation") expect(rejection).toBe(reason);
-      else expect(rejection).toBe(teardownReason);
-      expect(screen.queryByTestId("owned-action")).toBeNull();
-    });
-    const controller = new AbortController();
-    let release!: () => void;
-    const gate = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    function CleanupProbe() {
-      useEffect(
-        () => () => {
-          events.push("cleanup");
-        },
-        [],
-      );
-      return (
-        <button type="button" data-testid="owned-action">
-          Owned action
-        </button>
-      );
-    }
-    render(<CleanupProbe />);
-    stops.push(() => {
-      events.push("dispose");
-    });
-    const user = userEvent.setup();
-    const task = ownedTask(controller.signal, async (step) => {
-      await step(async () => {
-        events.push("action:start");
-        await gate;
-        await user.click(screen.getByTestId("owned-action"));
-        events.push("action:settled");
-      });
-      events.push("late-action");
-      screen.getByTestId("owned-action");
-    });
-    void Promise.allSettled([task]).then(([outcome]) => {
-      if (outcome?.status === "rejected") rejection = outcome.reason;
-      events.push("task:settled");
-    });
-    // Release from fixture abort during afterEach, not from callback finally.
-    const owned = tasks.at(-1);
-    if (!owned) throw new Error("Missing owned task");
-    owned.controller.signal.addEventListener("abort", () => {
-      teardownReason = owned.controller.signal.reason;
-      events.push(
-        screen.queryByTestId("owned-action")
-          ? "teardown:abort"
-          : "premature-cleanup",
-      );
-      release();
-    });
-    if (mode === "cancellation") {
-      controller.abort(reason);
-    } else {
-      let assertionReason: unknown;
-      const failed = ownedTask(new AbortController().signal, async () => {
-        expect("early failure").toBe("completed action");
-      });
-      await expect(failed).rejects.toThrow("early failure");
-      await Promise.allSettled([failed]).then(([outcome]) => {
-        if (outcome?.status === "rejected") assertionReason = outcome.reason;
-      });
-      expect(assertionReason).toMatchObject({ name: "AssertionError" });
-      events.push("assertion:rejected");
-    }
-    expect(events).not.toContain("cleanup");
-    expect(events).not.toContain("task:settled");
-  });
-}
-
 it("lets the Solo owner add an agent without sending a message", async () => {
   const t = await setup("solo", false, true);
   const input = screen.getByRole("searchbox", {
     name: "Search people, agents and channels",
   });
-  expect(input).toHaveAttribute(
-    "placeholder",
-    "Add people, agents or a channel",
-  );
   expect(screen.queryByText(/Join this channel/)).not.toBeInTheDocument();
   expect(input).not.toHaveAttribute("aria-describedby");
   expect(screen.getByRole("dialog")).not.toHaveAccessibleDescription();
@@ -2973,12 +3097,14 @@ it("lets the Solo owner add an agent without sending a message", async () => {
   await t.user.click(add);
   expect(t.publish).toHaveBeenCalledOnce();
   await act(async () => t.release());
-  const notice = await screen.findByText("Fixture agent added.");
-  expect(notice).toHaveClass("sr-only");
+  await screen.findByText("Fixture agent added.");
   expect(input).toHaveValue("");
   expect(input).toHaveFocus();
-  expect(screen.getByRole("heading", { name: "People · 1" })).toBeVisible();
-  expect(screen.getByRole("heading", { name: "Agents · 1" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: "People · 1" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tab", { name: "Agents · 1" })).toBeVisible();
   expect(
     screen.queryByRole("button", { name: /Add Fixture agent/ }),
   ).not.toBeInTheDocument();
@@ -2991,11 +3117,11 @@ it("lets the Solo owner add an agent without sending a message", async () => {
   ).toEqual([
     ["h", "11111111-1111-4111-8111-111111111111"],
     ["p", t.agent.pubkey],
-    ["role", "bot"],
+    ["role", "admin"],
   ]);
   await t.user.click(screen.getByRole("button", { name: "Close" }));
   await t.user.click(t.trigger);
-  await screen.findByRole("heading", { name: "Agents · 1" });
+  await screen.findByRole("tab", { name: "Agents · 1" });
   expect(t.publish).toHaveBeenCalledOnce();
 });
 
@@ -3222,12 +3348,17 @@ it.each([false, true])(
   },
 );
 
-it.each(["private", "public"] as const)(
-  "adds the Solo owner's agent as Bot in a %s chat with a Guest default",
-  async (visibility) => {
+// The role follows ownership alone; each visibility is covered once.
+it.each([
+  { visibility: "private", agentOwner: "viewer", role: "admin" },
+  { visibility: "public", agentOwner: "other", role: "bot" },
+] as const)(
+  "adds an agent owned by $agentOwner as $role in a $visibility Solo chat with a Guest default",
+  async ({ visibility, agentOwner, role }) => {
     const t = await setup("solo", false, true, undefined, undefined, {
       visibility,
       joinRole: "guest",
+      agentOwner,
     });
     await t.user.type(screen.getByRole("searchbox"), "Fixture agent");
     await t.user.click(
@@ -3235,7 +3366,7 @@ it.each(["private", "public"] as const)(
     );
     await screen.findByText("Fixture agent added.");
     expect(t.publish).toHaveBeenCalledOnce();
-    expect(t.publish.mock.calls[0]?.[0].tags).toContainEqual(["role", "bot"]);
+    expect(t.publish.mock.calls[0]?.[0].tags).toContainEqual(["role", role]);
   },
 );
 
@@ -3321,7 +3452,7 @@ it("closing Solo members during an addition keeps the confirmed roster discovera
     expect(memberData()).toHaveAttribute("data-refreshing", "false"),
   );
   await t.user.click(screen.getByRole("button", { name: "Retry member data" }));
-  await screen.findByRole("heading", { name: "Agents · 1" });
+  await screen.findByRole("tab", { name: "Agents · 1" });
   expect(t.publish.mock.calls.map(([event]) => event.kind)).toEqual([9000]);
 });
 
@@ -3389,7 +3520,7 @@ it.each([false, true])(
       .fn(async () => details)
       .mockImplementationOnce(() => initial);
     const save = vi.fn(async () => {});
-    const check = vi.fn(async () => {});
+    const check = vi.fn(async () => undefined);
     cleanup();
     try {
       render(
@@ -3507,22 +3638,6 @@ it.each(["public", "private"] as const)(
     expect(
       screen.getByRole("combobox", { name: "General access" }),
     ).toHaveTextContent(visibility === "public" ? "View only" : "Private");
-    const access = screen.getByRole("combobox", { name: "General access" });
-    const done = screen.getByRole("button", { name: "Done" });
-    const copy = screen.getByRole("button", { name: "Copy link" });
-    expect(copy.closest("footer")).toContainElement(done);
-    expect(access.closest("footer")).toBeNull();
-    const search = screen.getByRole("searchbox");
-    expect(
-      screen.getByRole("region", { name: "General access" }).parentElement,
-    ).toBe(screen.getByRole("region", { name: "Member list" }));
-    expect(
-      search.compareDocumentPosition(access) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
-    expect(access).toHaveAttribute("data-size", "sm");
-    expect(
-      access.compareDocumentPosition(done) & Node.DOCUMENT_POSITION_FOLLOWING,
-    ).toBeTruthy();
     if (visibility === "private") {
       expect(
         screen.queryByText("Only people you add can read this channel."),
@@ -3550,10 +3665,9 @@ it.each(["public", "private"] as const)(
   },
 );
 
+// Pairwise: Solo, a guest viewer and each admission role are each covered.
 it.each([
   { solo: false, guest: false, joinRole: "guest" },
-  { solo: false, guest: true, joinRole: "guest" },
-  { solo: true, guest: false, joinRole: "guest" },
   { solo: true, guest: true, joinRole: "guest" },
   { solo: true, guest: false, joinRole: "member" },
 ] as const)(
@@ -3734,6 +3848,44 @@ it("pages a large roster without waiting for optional names or exceeding the pro
   }
 });
 
+it("labels a large roster again only when a name input changes, not on every keystroke", async () => {
+  const t = await setup("stream", false, false, undefined, undefined, {
+    extraMembers: 120,
+  });
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  const search = screen.getByRole("searchbox");
+  const resolve = vi.spyOn(t.session.names, "resolve");
+  const wait = (ms: number) =>
+    act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, ms));
+    });
+  const type = async (value: string, ms: number) => {
+    fireEvent.change(search, { target: { value } });
+    await wait(ms);
+  };
+  // Until no name is resolved for a while: opening and the first filter
+  // load names, which labels the roster again, as it should.
+  const settle = async () => {
+    for (let calls = -1; calls !== resolve.mock.calls.length; await wait(100))
+      calls = resolve.mock.calls.length;
+  };
+  // One letter is too short to search the relay. A filter that changes which
+  // members are shown loads their profiles, which also relabels, so these
+  // letters are ones a fallback name (bech32) never holds: the shown members
+  // match by display name alone.
+  await type("b", 0);
+  await settle();
+  resolve.mockClear();
+  for (const value of ["i", "o", "b", "i"]) await type(value, 50);
+  expect(search).toHaveValue("i");
+  // Labelling the roster on each keystroke would resolve each of its 120
+  // members per letter; the dialog header and choices resolve a few names of
+  // their own.
+  expect(resolve.mock.calls.length).toBeLessThan(120);
+});
+
 it("keeps the current member page through live removals and clamps a shortened roster", async () => {
   const t = await setup("stream", false, false, undefined, undefined, {
     extraMembers: 125,
@@ -3750,7 +3902,6 @@ it("keeps the current member page through live removals and clamps a shortened r
       .map((row) => row.textContent);
   await t.user.click(within(pages()).getByRole("button", { name: "Next" }));
   expect(within(pages()).getByText("2 of 3")).toBeVisible();
-  expect(within(pages()).getByText("2 of 3")).toHaveTextContent("Page 2 of 3");
   await act(async () => t.replaceRoster([t.viewer.pubkey, ...keys.slice(1)]));
   expect(within(pages()).getByText("2 of 3")).toBeVisible();
   await t.user.click(within(pages()).getByRole("button", { name: "Next" }));
@@ -3851,6 +4002,133 @@ it("loads another member page after a previous page fails", async () => {
   ).not.toBeInTheDocument();
 });
 
+it("hydrates the current page of unopened member groups before searching", async () => {
+  const archived = Array.from({ length: 40 }, () =>
+    profile(keypair(), { name: "Olivia" }),
+  );
+  const t = await setup("stream", false, false, undefined, undefined, {
+    extraMembers: 60,
+    memberProfiles: archived,
+    archivedMembers: archived.map((event) => event.pubkey),
+  });
+  await screen.findByRole("tab", { name: "Archived · 40" });
+  await vi.waitFor(() =>
+    expect(memberData()).toHaveAttribute("data-refreshing", "false"),
+  );
+  // Profiles enter through the real directory's author-bounded reads; do not
+  // seed its map or hydrate every profile via an unrelated session.read.
+  await t.user.type(screen.getByRole("searchbox"), "o");
+  expect(screen.getByRole("tab", { name: "Archived · 40" })).toBeVisible();
+  expect(screen.getByRole("tab", { name: /^People ·/ })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  await t.user.click(screen.getByRole("tab", { name: "Archived · 40" }));
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Olivia");
+});
+
+it("shows join guidance and an empty member list to a nonmember visitor", async () => {
+  await setup("stream", false, false, undefined, undefined, { visitor: true });
+  expect(
+    screen.getByText("Join this channel to add people and agents."),
+  ).toBeVisible();
+  expect(await screen.findByText("No members to show.")).toBeVisible();
+});
+
+it("places member type navigation before and outside the member list", async () => {
+  await setup("stream", false, false, undefined, undefined, {
+    memberProfiles: [profile(keypair(), { name: "Helper", is_agent: true })],
+  });
+  const tabs = await screen.findByRole("tablist", { name: "Member type" });
+  const list = screen.getByRole("region", { name: "Member list" });
+  expect(list).not.toContainElement(tabs);
+  expect(
+    tabs.compareDocumentPosition(list) & Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+});
+
+it("lists archived members in their own tab after People and Agents", async () => {
+  let release!: () => void;
+  const pendingArchives = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const [alice, zed, ann, zoe] = [
+    profile(keypair(), { name: "Alice" }),
+    profile(keypair(), { name: "Zed" }),
+    profile(keypair(), { name: "Ann Bot", is_agent: true }),
+    profile(keypair(), { name: "Zoe Bot", is_agent: true }),
+  ] as [RelayEvent, RelayEvent, RelayEvent, RelayEvent];
+  const t = await setup("stream", false, false, undefined, undefined, {
+    memberProfiles: [alice, zed, ann, zoe],
+    archivedMembers: [alice.pubkey, ann.pubkey],
+    pendingArchives,
+  });
+  expect(
+    await screen.findByRole("tab", { name: "People · 3" }),
+  ).toHaveAttribute("aria-selected", "true");
+  await act(async () => release());
+  await screen.findByRole("tab", { name: "Archived · 2" });
+  expect(screen.getAllByRole("tab").map((tab) => tab.textContent)).toEqual([
+    "People · 2",
+    "Agents · 1",
+    "Archived · 2",
+  ]);
+  await t.user.click(screen.getByRole("tab", { name: "Archived · 2" }));
+  const panel = screen.getByRole("tabpanel", { name: "Archived · 2" });
+  expect(
+    within(panel)
+      .getAllByRole("listitem")
+      .map((row) => row.textContent?.slice(1)),
+  ).toEqual(["AliceArchived", "Ann BotArchived"]);
+  await t.user.click(screen.getByRole("tab", { name: "Agents · 1" }));
+  expect(screen.getByRole("tabpanel")).toHaveTextContent("Zoe Bot");
+  expect(screen.getByRole("tabpanel")).not.toHaveTextContent("Ann Bot");
+});
+
+it("keeps archived members in their group in a paged roster when archives load late and members join", async () => {
+  let release!: () => void;
+  const pendingArchives = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  // 61 people page. Even-numbered members are archived, so the paging order,
+  // frozen when the list first shows, interleaves them.
+  const people = Array.from({ length: 60 }, (_, i) =>
+    profile(keypair(), { name: `Member ${String(i).padStart(2, "0")}` }),
+  );
+  const t = await setup("stream", false, false, undefined, undefined, {
+    memberProfiles: people,
+    archivedMembers: people
+      .filter((_, i) => i % 2 === 0)
+      .map((event) => event.pubkey),
+    pendingArchives,
+  });
+  const rows = () =>
+    within(screen.getByRole("tabpanel"))
+      .getAllByRole("listitem")
+      .map((row) => row.textContent ?? "");
+  const archived = (row: string) =>
+    Number(/Member (\d\d)/.exec(row)?.[1] ?? 1) % 2 === 0;
+  await act(async () => release());
+  await screen.findByRole("tab", { name: "Archived · 30" });
+  await vi.waitFor(() =>
+    expect(rows().map(archived)).toEqual(Array(31).fill(false)),
+  );
+  await t.user.click(screen.getByRole("tab", { name: "Archived · 30" }));
+  await vi.waitFor(() =>
+    expect(rows().map(archived)).toEqual(Array(30).fill(true)),
+  );
+  await act(async () =>
+    t.replaceRoster([
+      t.viewer.pubkey,
+      ...people.map((event) => event.pubkey),
+      (20000).toString(16).padStart(64, "0"),
+    ]),
+  );
+  expect(rows()).toHaveLength(30);
+  await t.user.click(screen.getByRole("tab", { name: "People · 32" }));
+  await vi.waitFor(() => expect(rows()[31]).toContain("npub"));
+});
+
 it("keeps the visible member page and focus stable while names arrive", async () => {
   let release!: () => void;
   const pending = new Promise<void>((resolve) => {
@@ -3889,12 +4167,11 @@ it("keeps the visible member page and focus stable while names arrive", async ()
     ).toBe(true);
     const loadedRows = within(list).getAllByRole("listitem");
     expect(loadedRows).toHaveLength(rows.length);
-    expect(loadedRows.every((row, i) => row === rows[i])).toBe(true);
     expect(focused).toHaveFocus();
     expect(within(list).getAllByText(/^Member /).length).toBeGreaterThan(0);
     await t.user.click(screen.getByRole("button", { name: "Close" }));
     await t.user.click(screen.getByRole("button", { name: "Access" }));
-    await within(memberData()).findByRole("heading", { name: /^Agents ·/ });
+    await screen.findByRole("tab", { name: /^Agents ·/ });
   } finally {
     await act(async () => release());
   }

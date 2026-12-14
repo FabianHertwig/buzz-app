@@ -39,6 +39,9 @@ test("bold toolbar and shortcut share selection, continued typing, history and d
   await expect(input.locator("strong")).toHaveCount(0);
   await input.press("ControlOrMeta+Shift+z");
   await expect(input.locator("strong")).toHaveText("one");
+  // Redo restores the selection the change was made with.
+  await expect(input).toHaveJSProperty("selectionStart", 0);
+  await expect(input).toHaveJSProperty("selectionEnd", 3);
   await input.press("ControlOrMeta+b");
   await expect(input.locator("strong")).toHaveCount(0);
   await input.press("ControlOrMeta+b");

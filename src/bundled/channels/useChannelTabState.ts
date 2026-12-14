@@ -1,6 +1,6 @@
 import type { Navigation } from "../../features/navigation/controller";
 import { retainTabVisits } from "../../features/messages/tab-visit-lifetime";
-import { threadPlacementPreference } from "../../features/messages/thread-preferences";
+import { threadTabPane } from "../../features/messages/thread-preferences";
 import {
   useCallback,
   useLayoutEffect,
@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import type { RelaySession } from "../../features/relay/session";
+import { readView, writeView } from "../../shared/view-state";
 import type { PanelOpening } from "../../features/panels/service";
 import type { ChannelDrawerOpening } from "./useChannelPanels";
 import {
@@ -42,6 +43,8 @@ export type ConversationTab =
       revealRequest?: number | undefined;
       /** Transient visual cue when an opening reuses this tab. */
       attentionRequest?: number | undefined;
+      /** Each opening that names a read time asks for its divider anew. */
+      unreadRequest?: { readThrough: number } | undefined;
       /** Threads live in the side pane unless moved or opened into main. */
       pane?: TabPane | undefined;
       /** The reader's verified root, which may differ from a link's hint. */
@@ -81,7 +84,9 @@ type State = {
   left?: boolean;
   paneOpen: boolean;
   thread: { channelId: string; messageId: string } | undefined;
-  settings: { id: string; channelId: string | undefined } | undefined;
+  settings:
+    | { id: string; channelId: string | undefined; focusRequest?: string }
+    | undefined;
   /** A launcher's side panel shows in the pane; the page owns that panel. */
   sidePanel?: boolean;
   /** The launcher side panel left open here, shown again on return until closed. */
@@ -121,9 +126,19 @@ const empty: State = {
   thread: undefined,
   settings: undefined,
 };
+/** Specialized readers opt into native profile history without changing catch-all panels. */
+export const profileContentPanel = (entry: PanelOpening) =>
+  entry.panel.key === "buzz.profiles/profile" ||
+  ((
+    entry.panel.component as typeof entry.panel.component & {
+      profileHistory?: boolean;
+    }
+  )?.profileHistory === true &&
+    !!(profilePanelKey(entry.target) ?? profileActivityViewKey(entry.target)));
+
 /** A version inspector changes the address within one profile, not its tab. */
 export const panelContentTarget = (entry: PanelOpening) =>
-  entry.panel.key === "buzz.profiles/profile" &&
+  profileContentPanel(entry) &&
   profileHistoryActive(entry.target) &&
   profilePanelKey(entry.target)
     ? (entry.target.split("#")[0] as string)
@@ -139,6 +154,43 @@ const sideEntries = (state: State) =>
   state.entries.filter(
     (entry) => entryPane(state.mainEntries, entry) === "side",
   );
+// A side pane with nothing in it stays closed when a tab lands there unasked;
+// its toggle offers the new tab.
+const sideEmpty = (state: State) =>
+  !state.sidePanel &&
+  !state.sideDrawer &&
+  !state.settings &&
+  !sideEntries(state).length &&
+  !state.tabs.some((tab) => tabPane(tab) === "side");
+/** What the person has chosen to see in a channel's panes. */
+export type TabSelection = Readonly<{
+  side: string;
+  /** The side tab shown, which may stand in for a selection that is gone. */
+  sideShown: string;
+  main: string | undefined;
+  /** Whether the side pane shows anything: open, and with something in it. */
+  paneShown: boolean;
+  sidePanel: boolean;
+  sideDrawer: ChannelDrawerOpening | undefined;
+}>;
+const selectionOf = (state: State): TabSelection => ({
+  side: state.selected,
+  sideShown: sideSelection(state) || state.selected,
+  main: state.mainSelected,
+  paneShown: state.paneOpen && !sideEmpty(state),
+  sidePanel: !!state.sidePanel,
+  sideDrawer: state.sideDrawer,
+});
+/** Whether the person chose something else to see since `from`: another
+ * tab, the side pane shown or hidden, or a side launcher. A selection that
+ * settles on the tab already shown in its place, as when a tab opens into a
+ * pane whose selection was gone, is no choice. */
+export const choseSince = (from: TabSelection, now: TabSelection) =>
+  (now.side !== from.side && now.side !== from.sideShown) ||
+  now.main !== from.main ||
+  now.paneShown !== from.paneShown ||
+  now.sidePanel !== from.sidePanel ||
+  now.sideDrawer !== from.sideDrawer;
 export const selectedTabId = (selected: string, ids: readonly string[]) =>
   ids.includes(selected) ? selected : (ids[0] ?? "");
 const sideSelection = (state: State) =>
@@ -177,6 +229,8 @@ function withThread(
   intent: ThreadIntent | undefined,
   pane: TabPane,
   attention = false,
+  relocate = false,
+  unreadSince?: number,
 ): State {
   const existing = threadTab(state.tabs, channelId, rootId);
   const baseId = `thread:${channelId}:${rootId}`;
@@ -207,14 +261,19 @@ function withThread(
       intent === "focus" || (attention && intent === undefined)
         ? (prior?.focusRequest ?? 0) + 1
         : prior?.focusRequest,
+    // An opening at a read time asks for its line, not an earlier reveal.
     revealRequest:
       intent === "reveal"
         ? (prior?.revealRequest ?? 0) + 1
-        : prior?.revealRequest,
-    // An already-open thread stays wherever it was placed.
-    pane: prior ? tabPane(prior) : pane,
+        : unreadSince === undefined
+          ? prior?.revealRequest
+          : undefined,
+    // Detail visits need the source thread in the other pane.
+    pane: prior && !relocate ? tabPane(prior) : pane,
     rootId: prior?.rootId,
     name: prior?.name,
+    unreadRequest:
+      unreadSince === undefined ? undefined : { readThrough: unreadSince },
   };
   const tabs = existing
     ? state.tabs.map((tab) => (tab.id === id ? next : tab))
@@ -234,6 +293,100 @@ const visitOwners = new Map<string, { channels: Record<string, Retirement> }>();
 const forgetVisits = (scope: string) => {
   visitOwners.delete(scope);
 };
+// A thread tab's name lasts until the tab is closed, across channel switches
+// and restarts, unlike the layout: a thread's tab takes its name again when
+// it reopens. One record per account/community keeps the 256 newest names,
+// keyed `<channel>:<root>`, "" for a cleared one, oldest first. Leaving the
+// community clears it with its other view state.
+type ThreadTab = Extract<ConversationTab, { kind: "thread" }>;
+const NAMES = "tab-names";
+const MAX_NAMES = 256;
+const nameKey = (tab: ThreadTab) => `${tab.channelId}:${rootOfTab(tab)}`;
+const savedNames = (scope: string) => {
+  const names = readView<unknown>(scope, NAMES, undefined);
+  return new Map(
+    names && typeof names === "object" && !Array.isArray(names)
+      ? Object.entries(names)
+      : [],
+  );
+};
+/** A thread's saved name, "" once cleared, or undefined if never named. */
+const readThreadTabName = (scope: string, key: string) => {
+  const name = savedNames(scope).get(key);
+  return typeof name === "string" ? name : undefined;
+};
+/** Saves a name as the newest; undefined forgets it. */
+const saveThreadTabName = (
+  scope: string,
+  key: string,
+  name: string | undefined,
+) => {
+  const names = savedNames(scope);
+  const existed = names.delete(key);
+  if (name !== undefined) names.set(key, name);
+  if (existed || name !== undefined)
+    writeView(scope, NAMES, Object.fromEntries([...names].slice(-MAX_NAMES)));
+};
+function withSavedNames(
+  scope: string,
+  previous: State,
+  next: State,
+  /** The session's other workspaces' tabs, read only when a thread leaves. */
+  elsewhere: () => readonly ConversationTab[],
+): State {
+  if (next.tabs === previous.tabs) return next;
+  let restored = false;
+  const tabs = next.tabs.map((tab) => {
+    if (tab.kind !== "thread") return tab;
+    const prior = previous.tabs.find(
+      (item): item is ThreadTab => item.kind === "thread" && item.id === tab.id,
+    );
+    const key = nameKey(tab);
+    if (prior && nameKey(prior) === key) {
+      // A cleared name is kept as "" so a stale provisional name cannot
+      // replace it later.
+      if (prior.name !== tab.name)
+        saveThreadTabName(scope, key, tab.name ?? "");
+      return tab;
+    }
+    if (tab.name) {
+      // A provisional tab's name moves to the root its reader verified,
+      // unless that root has its own name or clear, as when it merges into
+      // its tab. Another copy's newer name or clear of the provisional root
+      // wins over this tab's.
+      if (prior) {
+        const saved = readThreadTabName(scope, key);
+        const name =
+          saved ?? readThreadTabName(scope, nameKey(prior)) ?? tab.name;
+        if (saved === undefined) saveThreadTabName(scope, key, name);
+        if (name !== tab.name) {
+          restored = true;
+          return { ...tab, name: name || undefined };
+        }
+      }
+      return tab;
+    }
+    const name = readThreadTabName(scope, key);
+    if (!name) return tab;
+    restored = true;
+    return { ...tab, name };
+  });
+  // A thread no tab shows any more forgets its name: a closed tab, a
+  // provisional tab merged into its root's tab or retargeted to its root.
+  // Another tab of the same thread, in any workspace, keeps it.
+  const held = (tabs: readonly ConversationTab[]) =>
+    new Set(
+      tabs.flatMap((tab) => (tab.kind === "thread" ? [nameKey(tab)] : [])),
+    );
+  const kept = held(next.tabs);
+  const released = [...held(previous.tabs)].filter((key) => !kept.has(key));
+  if (released.length) {
+    const open = held(elsewhere());
+    for (const key of released)
+      if (!open.has(key)) saveThreadTabName(scope, key, undefined);
+  }
+  return restored ? { ...next, tabs } : next;
+}
 function createTabStore(scope?: string) {
   const owner = { channels: (scope && visitOwners.get(scope)?.channels) || {} };
   let channels: Record<string, State> = Object.fromEntries(
@@ -288,6 +441,9 @@ function createTabStore(scope?: string) {
           }));
       }
     },
+    /** A thread's saved name, "" once cleared, or undefined if never named. */
+    savedName: (tab: ThreadTab) =>
+      scope ? readThreadTabName(scope, nameKey(tab)) : undefined,
     snapshot: () => channels,
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -298,8 +454,15 @@ function createTabStore(scope?: string) {
     /** Changes one page's channel workspace. */
     update(key: string, change: (previous: State) => State) {
       const previous = channels[key] ?? empty;
-      const next = change(previous);
-      if (next === previous) return;
+      const changed = change(previous);
+      if (changed === previous) return;
+      const next = scope
+        ? withSavedNames(scope, previous, changed, () =>
+            Object.entries(channels).flatMap(([other, state]) =>
+              other === key ? [] : state.tabs,
+            ),
+          )
+        : changed;
       channels = { ...channels, [key]: next };
       // A stale session may still update its own store, but cannot overwrite
       // the successor's retirement metadata. Records are copy-on-write.
@@ -367,6 +530,18 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
   return {
     list: (channelId: string) =>
       threads(channelId).map(({ tab: _, ...thread }) => thread),
+    /** The channel's existing details tab, opened after navigation permits entry. */
+    openSettings(channelId: string, focusRequest: string) {
+      store.update(keyOf("messages", channelId), (state) => ({
+        ...state,
+        settings: {
+          ...(state.settings ?? { id: crypto.randomUUID(), channelId }),
+          focusRequest,
+        },
+        selected: "settings",
+        paneOpen: true,
+      }));
+    },
     /** Opens thread `rootId` of `channelId` in its workspace; false when it
      * already has a tab there. */
     open(channelId: string, rootId: string) {
@@ -384,8 +559,7 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
         return false;
       store.update(keyOf("messages", channelId), (state) => {
         // Solo chats have no main tab workspace.
-        const pane =
-          channel.channelType === "solo" ? "side" : threadPlacementPreference();
+        const pane = channel.channelType === "solo" ? "side" : threadTabPane();
         const opened = withThread(
           state,
           channelId,
@@ -394,18 +568,12 @@ export function channelTabs(session: RelaySession, navigation?: Navigation) {
           undefined,
           pane,
         );
-        // An empty side pane stays closed; its toggle offers the new tab.
-        const sideEmpty =
-          !state.sidePanel &&
-          !state.sideDrawer &&
-          !state.settings &&
-          !sideEntries(state).length &&
-          !state.tabs.some((tab) => tabPane(tab) === "side");
         return {
           ...opened,
           selected: sideSelection(state) || state.selected,
           mainSelected: state.mainSelected,
-          paneOpen: pane === "side" && sideEmpty ? false : state.paneOpen,
+          paneOpen:
+            pane === "side" && sideEmpty(state) ? false : state.paneOpen,
         };
       });
       return true;
@@ -502,10 +670,21 @@ export function useChannelTabState(
       messageId: string,
       rootId: string,
       intent?: ThreadIntent,
-      pane: TabPane = threadPlacementPreference(),
+      pane: TabPane = threadTabPane(),
+      unreadSince?: number,
     ) =>
       update((state) =>
-        withThread(state, channelId, messageId, rootId, intent, pane, true),
+        withThread(
+          state,
+          channelId,
+          messageId,
+          rootId,
+          intent,
+          pane,
+          true,
+          false,
+          unreadSince,
+        ),
       ),
     [update],
   );
@@ -552,7 +731,10 @@ export function useChannelTabState(
     [update],
   );
   // Apply one history visit once. Thread visits select their thread; other
-  // visits restore the tabs they last had. Nothing is ever closed.
+  // visits restore the tabs they last had. Nothing is ever closed. A layer
+  // read over a thread tab the visit doesn't name selects that `host` last,
+  // in the pane it is in, reopening it if gone. The host is never recorded
+  // as the visit's thread, so closing its tab retires no visit.
   const enterVisit = useCallback(
     (
       visit: string,
@@ -561,10 +743,13 @@ export function useChannelTabState(
         messageId: string;
         rootId: string;
         pane?: TabPane | undefined;
+        /** Open its tab behind the selection the person has since chosen. */
+        behind?: boolean | undefined;
       },
       /** A new visit keeps the current selection instead of the conversation. */
       keep = false,
       detail?: { channelId: string; target: string },
+      host?: { channelId: string; messageId: string; rootId: string },
     ) =>
       update((state) => {
         if (state.visit === visit) return state;
@@ -602,21 +787,45 @@ export function useChannelTabState(
                 }
               : state.routedVisits,
         };
-        if (thread)
-          return withThread(
-            next,
-            thread.channelId,
-            thread.messageId,
-            thread.rootId,
-            "select",
-            thread.pane ?? threadPlacementPreference(),
-          );
         const saved = visits?.[visit];
-        return saved
-          ? { ...next, ...saved }
-          : keep
-            ? next
-            : { ...next, mainSelected: undefined };
+        const entered = thread
+          ? withThread(
+              next,
+              thread.channelId,
+              thread.messageId,
+              thread.rootId,
+              "select",
+              thread.pane ?? threadTabPane(),
+              false,
+              !!detail && thread.pane === "main",
+            )
+          : saved
+            ? { ...next, ...saved }
+            : keep || host
+              ? next
+              : { ...next, mainSelected: undefined };
+        if (routed?.behind)
+          return {
+            ...entered,
+            // The side tab shown now, which may be a fallback for a selection
+            // that is gone.
+            selected: sideSelection(state) || state.selected,
+            mainSelected: state.mainSelected,
+            paneOpen:
+              (thread?.pane ?? threadTabPane()) === "side" && sideEmpty(state)
+                ? false
+                : state.paneOpen,
+          };
+        return host
+          ? withThread(
+              entered,
+              host.channelId,
+              host.messageId,
+              host.rootId,
+              "select",
+              threadTabPane(),
+            )
+          : entered;
       }),
     [update],
   );
@@ -741,8 +950,12 @@ export function useChannelTabState(
         // or retargets another reader after the user has left this provisional tab.
         const foreground =
           selected && (tabPane(tab) === "main" || state.paneOpen);
-        // A name given to the provisional tab survives an unnamed owner.
-        const name = owner.name ?? tab.name;
+        // A name given to the provisional tab, or saved for it since by
+        // another copy, survives an owner never named.
+        const saved = store.savedName(owner);
+        const name =
+          owner.name ??
+          ((saved ?? store.savedName(tab) ?? tab.name) || undefined);
         const merged = foreground
           ? { ...owner, messageId: tab.messageId, rootId, name }
           : { ...owner, name };
@@ -774,7 +987,7 @@ export function useChannelTabState(
                 : {}),
             };
       }),
-    [update],
+    [store, update],
   );
   const selectMain = useCallback(
     (mainSelected: string | undefined) =>
@@ -847,6 +1060,18 @@ export function useChannelTabState(
     (paneOpen: boolean) => update((s) => ({ ...s, paneOpen })),
     [update],
   );
+  // Select an open thread's tab in the pane it is in, asking nothing of it.
+  const selectThread = useCallback(
+    (channelId: string, rootId: string) =>
+      update((s) => {
+        const tab = threadTab(s.tabs, channelId, rootId);
+        if (!tab) return s;
+        return tabPane(tab) === "main"
+          ? { ...s, mainSelected: tab.id }
+          : { ...s, selected: tab.id, paneOpen: true };
+      }),
+    [update],
+  );
   // Only visits whose address selected this thread are retired. A channel
   // visit that happened to keep its tab visible remains a real destination.
   const threadVisits = useCallback(
@@ -903,14 +1128,20 @@ export function useChannelTabState(
     () => snapshot()[key]?.mainSelected,
     [key, snapshot],
   );
+  const getSelection = useCallback(
+    () => selectionOf(snapshot()[key] ?? empty),
+    [key, snapshot],
+  );
   // Workspace callbacks list this object as a dependency; a fresh object per
   // render would recreate them and re-render every memoized message row.
   return useMemo(
     () => ({
       ...state,
+      selection: selectionOf(state),
       // Synchronous actions need the selection before React rerenders.
       getSelected,
       getMainSelected,
+      getSelection,
       threadVisits,
       detailVisits,
       setEntries,
@@ -927,6 +1158,7 @@ export function useChannelTabState(
       setThread,
       setSettings,
       setPaneOpen,
+      selectThread,
       setSidePanel,
       setSideDrawer,
       renameTab,
@@ -936,6 +1168,7 @@ export function useChannelTabState(
       state,
       getSelected,
       getMainSelected,
+      getSelection,
       threadVisits,
       detailVisits,
       setEntries,
@@ -952,6 +1185,7 @@ export function useChannelTabState(
       setThread,
       setSettings,
       setPaneOpen,
+      selectThread,
       setSidePanel,
       setSideDrawer,
       renameTab,

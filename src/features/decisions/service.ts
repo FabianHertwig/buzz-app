@@ -71,6 +71,7 @@ export type DecisionFailure =
   | "invalid_request"
   | "input_limit"
   | "timeout"
+  | "cancelled"
   | "service_error"
   | "invalid_response";
 const FAILURES: readonly DecisionFailure[] = [
@@ -80,6 +81,7 @@ const FAILURES: readonly DecisionFailure[] = [
   "invalid_request",
   "input_limit",
   "timeout",
+  "cancelled",
   "service_error",
   "invalid_response",
 ];
@@ -142,14 +144,19 @@ export type DecisionProvider = Readonly<{
   ): Promise<DecisionReply>;
   /** Its settings, shown under Settings > Decisions API while it is
    * selected. */
-  Settings?: ComponentType<{ active(): boolean }>;
+  Settings?: ComponentType<{ active(): boolean; grouped?: boolean }>;
+  /** Whether Settings adds a heading above the contribution. Defaults to true. */
+  showSettingsHeading?: boolean;
   /** Lower comes first in Settings. Default 0. */
   order?: number;
 }>;
 
 /** What plugins get as `ctx.decisions`. `decide` never rejects. */
 export interface Decisions {
-  decide(request: DecisionRequest): Promise<DecisionResult>;
+  decide(
+    request: DecisionRequest,
+    options?: Readonly<{ signal?: AbortSignal }>,
+  ): Promise<DecisionResult>;
   /** The key of the provider that answers this device's decisions, or
    * undefined when none is registered. */
   backend(): string | undefined;
@@ -160,10 +167,27 @@ export interface Decisions {
    * function removes it. `Decisions` exposes no way to choose the provider;
    * the user does in Settings. */
   registerProvider(provider: DecisionProvider): () => void;
+  /** Clears a saved choice for a retired provider owned by this plugin.
+   * The host then uses its default providers. Other choices stay in effect. */
+  retireProvider(id: string): void;
 }
+/** Provided while decisions can be answered on this device, and withdrawn
+ * while they can't: while the provider decisions go to (`backend`) is
+ * registered and not `needs-setup`. One still `checking` a sign-in or key, or
+ * `unconfirmed`, counts, so a flaky sign-in doesn't flap it. Read it as
+ * "worth asking", not as "a provider is registered": a decision can still
+ * fail while it is present. */
+export type DecisionsAnswerable = Readonly<{ version: 1 }>;
+const ANSWERABLE: DecisionsAnswerable = Object.freeze({ version: 1 });
+
 declare module "@deepseek-ai/cordis" {
   interface Context {
     decisions: Decisions;
+    /** Optional: a plugin that only works with decisions registers its
+     * contributions inside `ctx.inject(["decisionsAnswerable"], …)`, so they
+     * come and go with it. Never in a module's top-level `inject`, where a
+     * device without a provider would fail its startup. */
+    decisionsAnswerable?: DecisionsAnswerable;
   }
 }
 
@@ -235,6 +259,21 @@ export class DecisionsService extends Service implements Decisions {
       // Unreadable storage means no choice.
     }
     let stops: (() => void)[] = [];
+    let withdraw: (() => void) | undefined;
+    let live = false;
+    // Follows every change `notify` reports: providers, their status and
+    // the user's choice.
+    const answerable = () => {
+      const route = live ? this.route() : undefined;
+      const can = !!route && route.status !== "needs-setup";
+      if (can && !withdraw)
+        withdraw = ctx.provide("decisionsAnswerable", ANSWERABLE);
+      else if (!can && withdraw) {
+        withdraw();
+        withdraw = undefined;
+      }
+    };
+    this.listeners.add(answerable);
     const watch = () => {
       for (const stop of stops) stop();
       this.sorted = Object.freeze([...this.registry.snapshot()].sort(byOrder));
@@ -248,12 +287,15 @@ export class DecisionsService extends Service implements Decisions {
       this.notify();
     };
     ctx.effect(() => {
+      live = true;
       const stop = this.registry.subscribe(watch);
       watch();
       return () => {
+        live = false;
         stop();
         for (const each of stops) each();
         stops = [];
+        answerable();
       };
     });
   }
@@ -261,6 +303,17 @@ export class DecisionsService extends Service implements Decisions {
     // Registered under the calling plugin's scope, which `this.ctx` is when
     // a plugin calls through its injected `ctx.decisions`.
     return this.registry.register(this.ctx, provider);
+  }
+  retireProvider(id: string): void {
+    const owner = this.ctx.pluginOwner;
+    if (!owner)
+      throw new Error("Only an installed plugin can retire a provider");
+    if (!id || id.includes("/"))
+      throw new Error("Invalid decision provider ID");
+    if (this.chosen !== `${owner.id}/${id}`) return;
+    this.storage?.removeItem(DECISION_BACKEND_KEY);
+    this.chosen = undefined;
+    this.notify();
   }
   /** Host-only: every registered provider, in Settings order. */
   providers = (): readonly RegisteredProvider[] => this.sorted;
@@ -340,11 +393,16 @@ export class DecisionsService extends Service implements Decisions {
     this.listeners.add(listener);
     return () => void this.listeners.delete(listener);
   };
-  async decide(request: DecisionRequest): Promise<DecisionResult> {
+  async decide(
+    request: DecisionRequest,
+    options?: Readonly<{ signal?: AbortSignal }>,
+  ): Promise<DecisionResult> {
     let provider = this.current();
     let backend = provider?.key;
     const failed = (reason: DecisionFailure): DecisionResult =>
       Object.freeze({ outcome: "failed", backend, reason });
+    const caller = options?.signal;
+    if (caller?.aborted) return failed("cancelled");
     if (!provider) return failed("unavailable");
     const invalid = checkRequest(request);
     if (invalid) return failed(invalid);
@@ -358,34 +416,56 @@ export class DecisionsService extends Service implements Decisions {
       ),
     );
     const abort = new AbortController();
+    const signal = caller
+      ? AbortSignal.any([abort.signal, caller])
+      : abort.signal;
     let stopTimer = () => {};
+    let stopAbort = () => {};
     const deadline = new Promise<"timeout">((resolve) => {
       stopTimer = this.setTimer(() => resolve("timeout"), timeoutMs);
     });
+    const cancelled = caller
+      ? new Promise<"cancelled">((resolve) => {
+          if (caller.aborted) return resolve("cancelled");
+          const onAbort = () => resolve("cancelled");
+          caller.addEventListener("abort", onAbort, { once: true });
+          stopAbort = () => caller.removeEventListener("abort", onAbort);
+        })
+      : undefined;
     let reply: unknown;
     try {
+      const work = this.known(signal).then(
+        (): DecisionReply | Promise<DecisionReply> => {
+          // Past the deadline or cancelled: never send the request anywhere.
+          if (caller?.aborted)
+            return { outcome: "failed", reason: "cancelled" };
+          if (abort.signal.aborted)
+            return { outcome: "failed", reason: "timeout" };
+          provider = this.current();
+          backend = provider?.key;
+          if (!provider) return { outcome: "failed", reason: "unavailable" };
+          return provider.decide(Object.freeze({ ...request, timeoutMs }), {
+            signal,
+          });
+        },
+      );
+      void work.catch(() => {});
       reply = await Promise.race([
         // A provider still checking its setup may stop answering, or a
         // default may start to: route once it knows, within the deadline.
-        this.known(abort.signal).then(
-          (): DecisionReply | Promise<DecisionReply> => {
-            // Past the deadline: never send the request anywhere.
-            if (abort.signal.aborted)
-              return { outcome: "failed", reason: "timeout" };
-            provider = this.current();
-            backend = provider?.key;
-            if (!provider) return { outcome: "failed", reason: "unavailable" };
-            return provider.decide(Object.freeze({ ...request, timeoutMs }), {
-              signal: abort.signal,
-            });
-          },
-        ),
+        work,
         deadline,
+        ...(cancelled ? [cancelled] : []),
       ]);
     } catch {
-      return failed("service_error");
+      return failed(caller?.aborted ? "cancelled" : "service_error");
     } finally {
       stopTimer();
+      stopAbort();
+    }
+    if (reply === "cancelled" || caller?.aborted) {
+      abort.abort();
+      return failed("cancelled");
     }
     if (reply === "timeout") {
       abort.abort();

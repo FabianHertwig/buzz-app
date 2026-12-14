@@ -2,9 +2,17 @@
 // reads through its Agents handle, files are read as its plugin reads them, and
 // memory is read back through the owner's own session, to whom it is
 // encrypted.
-import type { BuzzClient, Memories } from "./client";
+import type { BuzzClient, Memories, PublishOptions, Template } from "./client";
+import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
-import type { AgentHandle, AgentHandoff } from "../features/agents/service";
+import { imageType } from "../features/relay/attachment-limits";
+import type {
+  AgentAttention,
+  AgentHandle,
+  AgentHandoff,
+  WorkspaceAudience,
+  WorkspaceChat,
+} from "../features/agents/service";
 import type {
   HostProcess,
   HostProcessOptions,
@@ -16,6 +24,14 @@ type Spawn = (id: string, options?: HostProcessOptions) => Promise<HostProcess>;
 export const READ_LIMIT = 50 * 1024 * 1024;
 const READ_TIMEOUT_MS = 60_000;
 
+/** A connected host's relay key: `null` when the relay advertises none,
+ * undefined when there is no connection to ask. */
+export function relayKeyOf(
+  source: { workflowAuthority(): string | undefined } | undefined,
+) {
+  return source && (source.workflowAuthority() ?? null);
+}
+
 export function appClient(
   agent: AgentHandle,
   options: Readonly<{
@@ -23,21 +39,54 @@ export function appClient(
      * directory. */
     read(path: string): Promise<Uint8Array>;
     relayAuthor?: string | undefined;
-    signingAuthority?: string | undefined;
-    memories(slug?: string): Promise<Memories>;
+    /** As `BuzzClient.verifiedProfileAuthority`; the agent's community's by
+     * default. */
+    verifiedProfileAuthority?: BuzzClient["verifiedProfileAuthority"];
+    /** As `BuzzClient.signingAuthority`; undefined when unknown. */
+    signingAuthority?: string | null | undefined;
+    /** Whether the relay advertises `buzz-search-from`; undefined when unknown. */
+    searchFrom?: boolean | undefined;
+    memories(slug?: string, strong?: boolean): Promise<Memories>;
     /** Forget a read that may have started before a successful memory write. */
     remembered?(): void;
     /** Reject operations after the owning turn or community has ended. */
     check?(): void;
     signal?: AbortSignal;
+    /** Exact request cancellation exposed to added tools. */
+    callSignal?: AbortSignal;
     protectionContext?(): Promise<unknown>;
+    /** Retain a file-backed native snapshot until the exact tool check settles. */
+    captureProtectionContext?(): Promise<{ value: unknown; release(): void }>;
     /** The runtime reviews each tool call itself before Buzz dispatches it. */
     nativeToolGate?: boolean;
+    /** False when this client's `read` returns bytes from somewhere other than
+     * this desktop. Default true preserves existing local-reader behaviour.
+     * When false, publish drops managedAttachments hints before forwarding so
+     * a remote source cannot trigger local managed cleanup. Remote sends still
+     * publish normally; this option does not add remote deletion authority. */
+    localAttachments?: boolean;
+    /** Set only by the native runtime for an active tool request. */
+    nativeCall?: () => void;
+    /** The calling session's context size, as `BuzzClient.contextTokens`. */
+    contextTokens?: () => number | undefined;
   }>,
 ): BuzzClient {
   const check = () => {
     options.signal?.throwIfAborted();
     options.check?.();
+  };
+  const publish = (
+    event: Template,
+    publishOptions?: PublishOptions,
+    checkPublish: () => void = check,
+  ) => {
+    checkPublish();
+    // A remote source cannot trigger local managed cleanup.
+    const forwarded =
+      options.localAttachments === false ? undefined : publishOptions;
+    return forwarded
+      ? agent.publish(event, checkPublish, forwarded)
+      : agent.publish(event, checkPublish);
   };
   const tabs = () => {
     check();
@@ -45,46 +94,173 @@ export function appClient(
     if (!found) throw new Error("Your community is not connected.");
     return found;
   };
+  const bestie = () => {
+    check();
+    const found = agent.bestie?.();
+    if (!found) throw new Error("Your community is not connected.");
+    return found;
+  };
   const handoff = agent.handoff;
+  const threadsApart = agent.threadsApart;
+  const isTaskThread = agent.isTaskThread;
   const plugins = agent.plugins;
-  const { settings } = agent;
-  return {
+  const { settings, workspaces } = agent;
+  const signal = options.callSignal ?? options.signal;
+  const readArtifactSummaries = agent.artifactSummaries;
+  const client: BuzzClient = {
+    ...(signal ? { signal } : {}),
+    ...(options.contextTokens ? { contextTokens: options.contextTokens } : {}),
+    ...(agent.settle
+      ? {
+          settle: async () => {
+            await agent.settle?.(signal ?? new AbortController().signal);
+          },
+        }
+      : {}),
     ...(agent.protection
       ? {
           protect: async (
             action: import("../features/agent-protection/service").ProtectionAction,
           ) => {
             check();
-            if (
-              action.kind === "tool" &&
-              agent.protection?.phases?.tool !== false
-            ) {
-              if (!options.protectionContext)
-                throw new Error(
-                  "The protected tool has no native conversation context",
-                );
-              action = {
-                ...action,
-                content: {
-                  ...(action.content as object),
-                  conversation: await options.protectionContext(),
-                },
-              };
+            let release = () => {};
+            try {
+              if (
+                action.kind === "tool" &&
+                agent.protection?.phases?.tool !== false
+              ) {
+                if (
+                  !options.protectionContext &&
+                  !options.captureProtectionContext
+                )
+                  throw new Error(
+                    "The protected tool has no native conversation context",
+                  );
+                const context = options.captureProtectionContext
+                  ? await options.captureProtectionContext()
+                  : {
+                      value: await options.protectionContext?.(),
+                      release: () => {},
+                    };
+                release = context.release;
+                action = {
+                  ...action,
+                  content: {
+                    ...(action.content as object),
+                    conversation: context.value,
+                  },
+                };
+              }
+              await agent.protection?.check(
+                action,
+                options.signal ?? new AbortController().signal,
+              );
+              check();
+            } finally {
+              release();
             }
-            await agent.protection?.check(
-              action,
-              options.signal ?? new AbortController().signal,
-            );
-            check();
           },
           ...(options.nativeToolGate ? { nativeToolGate: true as const } : {}),
         }
       : {}),
+    ...(workspaces && {
+      workspaces: {
+        list: async () => {
+          check();
+          const result = await workspaces.list(options.signal);
+          check();
+          return result;
+        },
+        conversations: async (workspace: string, includeArchived: boolean) => {
+          check();
+          const result = await workspaces.conversations(
+            workspace,
+            includeArchived,
+            signal,
+          );
+          check();
+          return result;
+        },
+        locate: async (channel: string) => {
+          check();
+          const result = await workspaces.locate(channel, signal);
+          check();
+          return result;
+        },
+        defaults: async (workspace: string, chat: WorkspaceChat) => {
+          check();
+          const result = await workspaces.defaults(
+            workspace,
+            chat,
+            options.signal,
+          );
+          check();
+          return result;
+        },
+        prepare: async (
+          workspace: string,
+          audience: WorkspaceAudience,
+          channelId: string,
+        ) => {
+          check();
+          const file = await workspaces.prepare(
+            workspace,
+            audience,
+            channelId,
+            options.signal,
+          );
+          check();
+          return async (id: string) => {
+            check();
+            const result = await file(id);
+            check();
+            return result;
+          };
+        },
+        move: async (id: string, workspace?: string) => {
+          check();
+          const result = await workspaces.move(id, workspace, options.signal);
+          check();
+          return result;
+        },
+        create: async (name: string) => {
+          check();
+          const result = await workspaces.create(name, options.signal);
+          check();
+          return result;
+        },
+        rename: async (workspace: string, name: string) => {
+          check();
+          await workspaces.rename(workspace, name, options.signal);
+          check();
+        },
+        remove: async (workspace: string) => {
+          check();
+          await workspaces.remove(workspace, options.signal);
+          check();
+        },
+        order: async (keys?: readonly string[]) => {
+          check();
+          const result = await workspaces.order(keys, options.signal);
+          check();
+          return result;
+        },
+      },
+    }),
     pubkey: agent.pubkey,
     key: agent.key,
     owner: agent.owner,
     relayAuthor: options.relayAuthor,
-    signingAuthority: options.signingAuthority,
+    verifiedProfileAuthority:
+      options.verifiedProfileAuthority ??
+      (() => agent.verifiedProfileAuthority?.()),
+    // Absent when the host can't learn the relay's key.
+    ...(options.signingAuthority !== undefined
+      ? { signingAuthority: options.signingAuthority }
+      : {}),
+    ...(options.searchFrom !== undefined
+      ? { searchFrom: options.searchFrom }
+      : {}),
     attention: agent.attention && {
       enabled: () => {
         check();
@@ -102,6 +278,14 @@ export function appClient(
         check();
         return agent.attention.watches(filter);
       },
+      wakes: (filter) => {
+        check();
+        return agent.attention.wakes(filter);
+      },
+      cancelWake: (id, interest) => {
+        check();
+        return agent.attention.cancelWake(id, interest);
+      },
       show: async (slug, interest) => {
         check();
         const result = await agent.attention.show(slug, interest);
@@ -114,23 +298,71 @@ export function appClient(
         check();
         return result;
       },
+      ...(agent.attention.spend && {
+        spend: async () => {
+          check();
+          const result = await (
+            agent.attention.spend as NonNullable<AgentAttention["spend"]>
+          )();
+          check();
+          return result;
+        },
+      }),
     },
+    ...(readArtifactSummaries
+      ? {
+          artifactSummaries: async (filter, signal, priority) => {
+            check();
+            const summaries = await readArtifactSummaries(
+              filter,
+              signal,
+              priority,
+            );
+            check();
+            return summaries;
+          },
+        }
+      : {}),
     query: async (filters) => {
       check();
       const events = await agent.query(filters);
       check();
       return events;
     },
+    effectiveEdit: async (id, channel) => {
+      check();
+      const event = await agent.effectiveEdit(id, channel);
+      check();
+      return event;
+    },
     searchProfiles: (query, limit) => {
       check();
       return agent.searchProfiles(query, limit);
     },
-    publish: (event) => {
+    publish: (event, publishOptions) => publish(event, publishOptions),
+    publishChecked: async (event, isCurrent, publishOptions) =>
+      publish(event, publishOptions, () => {
+        check();
+        const current = isCurrent();
+        if (current !== true) {
+          // Observe accidental async failures without accepting an async approval.
+          void Promise.resolve(current).catch(() => undefined);
+          throw new Error("Publication is no longer current");
+        }
+        check();
+      }),
+    upload: async (data, mime) => {
       check();
-      return agent.publish(event, check);
-    },
-    upload: (data, mime) => {
-      check();
+      // An image loses its metadata as the composer's attachments do.
+      if (imageType(data)) {
+        const image = await prepareAttachment(
+          new File([new Uint8Array(data)], "file", { type: mime }),
+          options.signal ?? new AbortController().signal,
+        );
+        data = new Uint8Array(await image.arrayBuffer());
+        mime = image.type;
+        check();
+      }
       return agent.upload(toBase64(data), mime);
     },
     uploadPicture: async (data, mime) => {
@@ -169,9 +401,9 @@ export function appClient(
       agent.protection?.assertAvailable();
       return bytes;
     },
-    memories: async (slug) => {
+    memories: async (slug, strong) => {
       check();
-      const result = await options.memories(slug);
+      const result = await options.memories(slug, strong);
       check();
       return result;
     },
@@ -249,6 +481,22 @@ export function appClient(
           },
         }
       : {}),
+    ...(threadsApart
+      ? {
+          threadsApart: (channel: string) => {
+            check();
+            return threadsApart(channel);
+          },
+        }
+      : {}),
+    ...(isTaskThread
+      ? {
+          isTaskThread: (channel: string, root: string) => {
+            check();
+            return isTaskThread(channel, root);
+          },
+        }
+      : {}),
     templates: async () => {
       check();
       return agent.templates();
@@ -278,7 +526,25 @@ export function appClient(
           },
         }
       : {}),
+    ...(agent.bestie && {
+      bestie: {
+        read: () => bestie().read(),
+        set: (pubkey: string) => bestie().set(pubkey, check),
+        clear: () => bestie().clear(),
+      },
+    }),
   };
+  if (options.nativeCall && options.callSignal) {
+    nativeToolClient(client, {
+      signal: options.callSignal,
+      check: () => {
+        check();
+        options.nativeCall?.();
+        agent.attention.enabled();
+      },
+    });
+  }
+  return client;
 }
 
 /** Reads a file with the plugin's declared `read` process (`base64 -i`),

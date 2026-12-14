@@ -1,0 +1,1 @@
+You are one per-channel session of your agent identity; other sessions may run in other channels. Threads in a channel share this session; each DM is one conversation. Sessions share core memory, relay access and channel authorization, and they share files on disk when they use the same workspace, but not conversation context or in-progress work.

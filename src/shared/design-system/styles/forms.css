@@ -139,6 +139,7 @@
     background: transparent;
     border-radius: var(--radius-container);
   }
+  .buzz-input[data-surface="panel"],
   .buzz-textarea[data-surface="panel"],
   .buzz-input-group[data-surface="panel"] {
     background: var(--surface-panel);
@@ -170,10 +171,10 @@
   }
   /* Borderless titles have no perimeter to stroke; their message carries
      validation. Keyboard focus still draws its cue. */
-  .buzz-input:is([data-appearance="title"], [data-appearance="heading"]):is(
-    [data-invalid],
-    [aria-invalid="true"]
-  ) {
+  :is(.buzz-input, .buzz-textarea):is(
+    [data-appearance="title"],
+    [data-appearance="heading"]
+  ):is([data-invalid], [aria-invalid="true"]) {
     --border: transparent;
   }
   .buzz-input:disabled,
@@ -183,11 +184,13 @@
     background: var(--affordance-disabled);
     cursor: not-allowed;
   }
-  .buzz-radio-group {
+  .buzz-radio-group,
+  .buzz-checkbox-group {
     display: grid;
     gap: var(--space-3);
   }
-  .buzz-radio-group[data-size="sm"] {
+  .buzz-radio-group[data-size="sm"],
+  .buzz-checkbox-group[data-size="sm"] {
     gap: 0;
   }
   .buzz-choice {
@@ -272,7 +275,21 @@
     position: relative;
     justify-content: center;
   }
-  .buzz-radio[data-variant="tile"] {
+  .buzz-choice[data-variant="row"] {
+    position: relative;
+    padding: var(--space-2) var(--space-3);
+    padding-inline-end: var(--size-control);
+    border-radius: var(--radius-control);
+  }
+  .buzz-choice[data-variant="row"]:has([data-checked]) {
+    background: var(--interaction-selected);
+    color: var(--interaction-selected-text);
+  }
+  .buzz-choice[data-variant="row"]:not(:has([data-disabled])):hover {
+    background: var(--interaction-hover);
+  }
+  .buzz-radio[data-variant="tile"],
+  .buzz-radio[data-variant="row"] {
     position: absolute;
     inset: 0;
     width: 100%;
@@ -280,6 +297,12 @@
     border: 0;
     border-radius: inherit;
     background: transparent;
+  }
+  .buzz-radio-check {
+    position: absolute;
+    inset-inline-end: var(--space-3);
+    display: flex;
+    color: var(--interaction-selected-text);
   }
   html[data-keyboard-navigation]
     :is(
@@ -294,6 +317,10 @@
 }
 
 @layer components {
+  /* A field beside its label, as a select's trigger is, keeps its own width. */
+  .buzz-select > input.buzz-input {
+    width: auto;
+  }
   .buzz-select[data-variant="field"] {
     display: grid;
     gap: var(--space-2);
@@ -379,9 +406,11 @@
     .buzz-button:is(:disabled, [data-disabled]):not([data-loading]) {
     color: var(--text-unavailable);
   }
+  /* A compact select shows a choice, not an action: regular weight. */
   .buzz-select[data-variant="compact"] .buzz-button-label {
     min-width: 0;
     width: 100%;
+    font-weight: var(--type-weight-normal);
   }
   .buzz-select[data-variant="compact"] .buzz-select-value {
     overflow: hidden;
@@ -398,6 +427,12 @@
       calc(100vw - var(--space-6))
     );
     overflow-wrap: anywhere;
+  }
+  /* Options with descriptions wrap within a menu's width, as menus do. */
+  .buzz-select-popup[data-variant="compact"]:has(
+    .buzz-select-option-description
+  ) {
+    max-width: min(20rem, var(--available-width), calc(100vw - var(--space-4)));
   }
   .buzz-select-indicator {
     flex-shrink: 0;
@@ -573,7 +608,7 @@
     border-radius: 0;
     background: transparent;
   }
-  .buzz-input[data-appearance="heading"] {
+  :is(.buzz-input, .buzz-textarea)[data-appearance="heading"] {
     display: block;
     @apply text-heading;
     min-height: 0;
@@ -589,14 +624,17 @@
   .buzz-input:where(
     :not([data-appearance="title"], [data-appearance="heading"])
   ):where(:focus, [data-popup-open]),
-  .buzz-textarea:where(:focus),
+  .buzz-textarea:where(:not([data-appearance="heading"])):where(:focus),
   .buzz-input-group:where(:focus-within) {
     --border: var(--interaction-border);
   }
   /* Title edits stay visually inline on pointer/autofocus entry. Keep a
      perimeter cue when navigating these borderless inputs with the keyboard. */
   html[data-keyboard-navigation]
-  .buzz-input:is([data-appearance="title"], [data-appearance="heading"]):focus {
+  :is(.buzz-input, .buzz-textarea):is(
+    [data-appearance="title"],
+    [data-appearance="heading"]
+  ):focus {
     --border: var(--interaction-border);
   }
   html[data-keyboard-navigation]
@@ -680,5 +718,26 @@
   .buzz-calendar button:disabled {
     color: var(--text-unavailable);
     cursor: not-allowed;
+  }
+  .buzz-date-time-picker {
+    display: grid;
+    gap: var(--space-2);
+    justify-items: stretch;
+  }
+  /* The calendar spans the picker, so its edges line up with the fields and
+   * text around it. */
+  .buzz-date-time-picker > .buzz-calendar {
+    width: auto;
+    padding: 0;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-month_grid {
+    width: 100%;
+  }
+  .buzz-date-time-picker > .buzz-calendar .rdp-day_button {
+    margin-inline: auto;
+  }
+  .buzz-date-time-options {
+    max-height: min(18rem, calc(var(--available-height) - var(--space-4)));
+    overflow-y: auto;
   }
 }

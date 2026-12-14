@@ -24,6 +24,46 @@ export function pngChunks(bytes: Uint8Array): Chunk[] {
   }
   throw invalid();
 }
+/** Canvas size from the leading PNG IHDR or WebP VP8X/VP8L/VP8 chunk, without
+ * decoding. Undefined when that chunk is missing or malformed, or a side is 0. */
+export function headerDimensions(
+  type: "image/png" | "image/webp",
+  chunks: Chunk[],
+): { width: number; height: number } | undefined {
+  const size = leadingSize(type, chunks);
+  return size?.width && size.height ? size : undefined;
+}
+function leadingSize(type: "image/png" | "image/webp", chunks: Chunk[]) {
+  const first = chunks[0];
+  if (!first) return undefined;
+  const b = first.payload;
+  const u24 = (i: number) =>
+    (b[i] ?? 0) | ((b[i + 1] ?? 0) << 8) | ((b[i + 2] ?? 0) << 16);
+  if (type === "image/png")
+    return first.kind === "IHDR" && b.length === 13
+      ? { width: view(b).getUint32(0), height: view(b).getUint32(4) }
+      : undefined;
+  if (first.kind === "VP8X" && b.length >= 10)
+    return { width: u24(4) + 1, height: u24(7) + 1 };
+  if (first.kind === "VP8L" && b.length >= 5 && b[0] === 0x2f) {
+    const bits = view(b).getUint32(1, true);
+    return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 };
+  }
+  // A VP8 keyframe: frame tag bit 0 clear, then the 9d 01 2a start code.
+  if (
+    first.kind === "VP8 " &&
+    b.length >= 10 &&
+    !((b[0] ?? 1) & 1) &&
+    b[3] === 0x9d &&
+    b[4] === 0x01 &&
+    b[5] === 0x2a
+  )
+    return {
+      width: view(b).getUint16(6, true) & 0x3fff,
+      height: view(b).getUint16(8, true) & 0x3fff,
+    };
+  return undefined;
+}
 export function snapshotChunk(chunks: Chunk[]): Uint8Array | undefined {
   return chunks.find(
     ({ kind, payload }) =>

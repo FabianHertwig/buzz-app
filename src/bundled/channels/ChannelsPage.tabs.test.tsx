@@ -28,8 +28,9 @@ import {
 } from "../../features/relay/session";
 import type { RelayData } from "../../features/relay/service";
 import { matchesEvent } from "../../features/relay/projection";
-import type { RelayEvent } from "../../features/relay/events";
+import type { ReadFilter, RelayEvent } from "../../features/relay/events";
 import {
+  bounds,
   keypair,
   metadata,
   roster,
@@ -42,14 +43,56 @@ import { setThreadPlacementPreference } from "../../features/messages/thread-pre
 import { SOLO_LABEL } from "../../features/solo/labels";
 import { composerDOMFixture } from "../../features/messages/composer-testing";
 import { ChannelsPage } from "./ChannelsPage";
+import { createConversationFocus } from "./conversation-focus";
+import type { FocusPublisher } from "./useConversationFocus";
 import type { CommunityMembership } from "../moderation/membership";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { BrowserHostView } from "../../features/browser/BrowserHostView";
+import { UploadError } from "../../features/relay/attachments";
 import { BrowserSessions } from "../../features/browser/sessions";
 import type { BrowserPlatform } from "../../features/browser/platform";
 
+const highlighted = vi.hoisted(() => ({
+  root: undefined as string | undefined,
+}));
+// Observe the page → timeline boundary; jsdom does not lay out virtual rows.
+vi.mock("./ChannelBody", async (original) => {
+  const actual = await original<typeof import("./ChannelBody")>();
+  return {
+    ...actual,
+    ChannelBody(
+      props: import("react").ComponentProps<typeof actual.ChannelBody>,
+    ) {
+      highlighted.root = props.openThreadRootId;
+      return <actual.ChannelBody {...props} />;
+    },
+  };
+});
+
 composerDOMFixture();
 
+/** The relay's answer: matching events, and each history page's bounds. */
+function relayQuery(
+  authority: ReturnType<typeof keypair>,
+  events: readonly RelayEvent[],
+  filters: readonly ReadFilter[],
+) {
+  return [
+    ...events.filter((event) =>
+      filters.some((filter) => matchesEvent(event, filter)),
+    ),
+    ...filters.flatMap((filter) =>
+      filter.top_level
+        ? (filter["#h"] ?? []).map((channel) =>
+            bounds(authority, channel, "head", {
+              has_more: false,
+              next_cursor: null,
+            }),
+          )
+        : [],
+    ),
+  ];
+}
 const owners: ReturnType<typeof createRelaySession>[] = [];
 const visitSnapshot = { entry: { id: "visit" }, attempt: {} };
 const threadVisitSnapshot = { entry: { id: "thread-visit" }, attempt: {} };
@@ -82,7 +125,11 @@ async function page(
   navigator?: Navigation,
   routed = false,
   appComponent?: RegisteredPanel["component"],
-  soloPreferences?: RelaySession["soloPreferences"],
+  sidebarPreferences?: RelaySession["sidebarPreferences"],
+  uploadAttachment?: (file: File) => Promise<never>,
+  linkedPanel?: Partial<RegisteredPanel>,
+  menuPanel = false,
+  focus?: FocusPublisher,
 ) {
   const viewer = keypair(),
     authority = keypair();
@@ -112,10 +159,8 @@ async function page(
       viewer: viewer.pubkey,
       relayAuthor: authority.pubkey,
       media: () => undefined,
-      query: async (filters) =>
-        events.filter((event) =>
-          filters.some((filter) => matchesEvent(event, filter)),
-        ),
+      ...(uploadAttachment && { uploadAttachment }),
+      query: async (filters) => relayQuery(authority, events, filters),
       writer: {
         sign: async (template) => signed(viewer, template),
         publish: async () => {},
@@ -138,26 +183,38 @@ async function page(
   await vi.waitFor(() =>
     expect(owner.session.channels.list().status).toBe("ready"),
   );
+  let channelListOverride:
+    | ReturnType<RelaySession["channels"]["list"]>
+    | undefined;
+  const menuSession = menuPanel
+    ? (Object.defineProperty(Object.create(owner.session), "channels", {
+        value: {
+          ...owner.session.channels,
+          list: () => channelListOverride ?? owner.session.channels.list(),
+        },
+      }) as RelaySession)
+    : undefined;
   const snapshot = {
     status: "ready" as const,
     generation: 1,
     scope,
     viewer: viewer.pubkey,
     // The real session and its stores are frozen; a test may replace one.
-    session: soloPreferences
+    session: sidebarPreferences
       ? (Object.defineProperty(
           Object.create(owner.session),
-          "soloPreferences",
+          "sidebarPreferences",
           {
-            value: soloPreferences,
+            value: sidebarPreferences,
           },
         ) as typeof owner.session)
-      : owner.session,
+      : (menuSession ?? owner.session),
   };
   const relay: RelayData = {
     snapshot: () => snapshot,
     subscribe: () => () => {},
     retry() {},
+    tryAgain() {},
     disconnect() {},
     clearCache: async () => {},
   };
@@ -169,6 +226,9 @@ async function page(
     title: "Notes",
     matches: () => false,
     channelPlacement: "tab",
+    ...(menuPanel && {
+      channelMenu: { label: "View notes", eligible: () => true },
+    }),
     channelLauncher: ({ context, toggle }) => (
       <button type="button" onClick={() => toggle(context.channelId)}>
         Open notes
@@ -185,10 +245,12 @@ async function page(
     keepOpen: true,
     matches: (target) => target === "https://app.example/",
     component: appComponent ?? (() => <p>App content</p>),
+    ...linkedPanel,
   };
   const available = [panel, app];
   let handleOpen: ((request: PanelOpenRequest) => boolean) | undefined;
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => available,
     subscribe: () => () => {},
     resolve: (target) => available.find((entry) => entry.matches(target)),
@@ -204,6 +266,7 @@ async function page(
   const navigation: PageNavigation | undefined = root
     ? {
         entryId: "thread-visit",
+        openingId: "thread-visit",
         target: {
           version: 1,
           kind: "conversation",
@@ -226,7 +289,7 @@ async function page(
         passThrough: () => () => {},
       }
     : undefined;
-  render(
+  const view = (navigation: PageNavigation | undefined) => (
     <ToastProvider>
       <ChannelsPage
         relay={relay}
@@ -236,9 +299,11 @@ async function page(
           createNavigationController(createMemoryHistory()).navigation
         }
         navigation={navigation}
+        focus={focus}
       />
-    </ToastProvider>,
+    </ToastProvider>
   );
+  const mounted = render(view(navigation));
   const user = userEvent.setup();
   const composer = await screen.findByRole("textbox", {
     name: type === "solo" ? "Message your agents" : "Message #Alpha",
@@ -255,8 +320,579 @@ async function page(
     viewer: viewer.pubkey,
     panels,
     root: root?.id,
+    navigation,
+    events,
+    setChannelList: (list: ReturnType<RelaySession["channels"]["list"]>) => {
+      channelListOverride = list;
+    },
+    present: (request: PageNavigation) => mounted.rerender(view(request)),
   };
 }
+
+it.each([
+  "legacy roster",
+  "joined without peers",
+  "denied with retained peers",
+])(
+  "opens Channels menu panels using live viewer authority: %s",
+  async (membership) => {
+    const h = await page(
+      "stream",
+      undefined,
+      false,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      true,
+    );
+    await h.user.click(screen.getByRole("button", { name: "Channel actions" }));
+    const action = await screen.findByRole("menuitem", { name: "View notes" });
+    const list = h.session.channels.list();
+    const channel = list.channels.find((item) => item.id === "alpha");
+    if (!channel) throw new Error("Fixture needs Alpha");
+    if (membership !== "legacy roster") {
+      const { members: _peers, ...withoutPeers } = channel;
+      const updated = {
+        ...(membership === "joined without peers" ? withoutPeers : channel),
+        viewerMembership: {
+          pubkey: h.viewer,
+          joined: membership === "joined without peers",
+        },
+      };
+      h.setChannelList({
+        ...list,
+        channels: list.channels.map((item) =>
+          item.id !== channel.id ? item : updated,
+        ),
+      });
+    }
+    await h.user.click(action);
+    if (membership === "denied with retained peers")
+      expect(screen.queryByRole("textbox", { name: "Notes draft" })).toBeNull();
+    else
+      expect(
+        await screen.findByRole("textbox", { name: "Notes draft" }),
+      ).toBeVisible();
+  },
+);
+
+it("passes only the visible side thread's root to the timeline and clears it when hidden or moved", async () => {
+  // A routed thread opens inline under the default; this is about its tab.
+  setThreadPlacementPreference("side");
+  const h = await page("stream", undefined, true);
+  await screen.findByRole("tab", { name: "Initiating thread" });
+  const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
+  expect(highlighted.root).toBe(h.root);
+  const id = tabs.result.current.tabs.find((tab) => tab.kind === "thread")?.id;
+  if (!id || !h.root) throw new Error("Missing thread tab");
+  const root = h.root;
+
+  act(() => tabs.result.current.setPaneOpen(false));
+  expect(highlighted.root).toBeUndefined();
+  act(() => tabs.result.current.setPaneOpen(true));
+  expect(highlighted.root).toBe(h.root);
+
+  await h.open();
+  expect(highlighted.root).toBeUndefined();
+  act(() => tabs.result.current.select(id));
+  expect(highlighted.root).toBe(h.root);
+
+  act(() => tabs.result.current.moveTab(id, "main", 0));
+  expect(highlighted.root).toBeUndefined();
+  act(() => tabs.result.current.moveTab(id, "side", 0));
+  expect(highlighted.root).toBe(h.root);
+
+  // Retained tabs belonging to another conversation never mark this one.
+  act(() => tabs.result.current.openThreadTab("beta", root, root));
+  expect(highlighted.root).toBeUndefined();
+  act(() => tabs.result.current.select(id));
+  expect(highlighted.root).toBe(h.root);
+  act(() => tabs.result.current.setTabs(() => []));
+  expect(highlighted.root).toBeUndefined();
+});
+
+it.each([
+  { owner: "example.documents", addressable: true, panel: true },
+  { owner: "example.documents", addressable: undefined, panel: false },
+  { owner: "another.plugin", addressable: true, panel: false },
+])(
+  "keeps a plugin page beside the conversation only for its addressable owner: %o",
+  async ({ owner, addressable, panel }) => {
+    const host = createNavigationController(createMemoryHistory());
+    const url =
+      "buzz://plugin?id=example.documents&page=documents&route.id=plan";
+    const open = vi.fn(host.navigation.open);
+    const h = await page(
+      "stream",
+      { ...host.navigation, open },
+      false,
+      undefined,
+      undefined,
+      undefined,
+      {
+        pluginId: owner,
+        ...(addressable ? { addressable: true as const } : {}),
+        matches: (target) => target === url,
+      },
+    );
+    act(() => {
+      expect(h.panels.requestOpen({ channelId: "alpha", target: url })).toBe(
+        true,
+      );
+    });
+    if (panel) {
+      expect(screen.getByText("App content")).toBeVisible();
+      expect(open).not.toHaveBeenCalled();
+    } else {
+      expect(open.mock.calls.at(-1)?.[0]).toMatchObject({
+        kind: "plugin",
+        pluginId: "example.documents",
+        pageId: "documents",
+      });
+      expect(screen.queryByText("App content")).not.toBeInTheDocument();
+    }
+  },
+);
+
+it.each([
+  { link: "channel", direction: "Back" },
+  { link: "message", direction: "Back" },
+  { link: "channel", direction: "Forward" },
+  { link: "message", direction: "Forward" },
+])(
+  "$direction preserves the selected thread after following a $link link to another channel",
+  async ({ link, direction }) => {
+    setThreadPlacementPreference("side");
+    const host = createNavigationController(createMemoryHistory());
+    const h = await page("stream", host.navigation, true);
+    if (!h.navigation || !h.root) throw new Error("Thread visit unavailable");
+    const initial = h.navigation;
+    const target = (channelId: string, messageId?: string): OpenTarget => ({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer: h.viewer, communityOrigin: "https://relay.test" },
+      channelId,
+      ...(messageId && { messageId, threadRootId: messageId }),
+    });
+    const present = () => {
+      const { attempt } = host.navigation.snapshot();
+      h.present({
+        ...initial,
+        entryId: attempt.entry.id,
+        openingId: attempt.id,
+        target: attempt.entry.target,
+        signal: attempt.signal,
+        ...(attempt.traversal && { traversal: attempt.traversal }),
+        complete: (result) => host.complete(attempt, result),
+        resolve: (target) => host.resolve(attempt, target),
+      });
+    };
+    const second = signed(keypair(), {
+      kind: 9,
+      tags: [["h", "alpha"]],
+      content: "Second thread",
+    });
+    const destination = signed(keypair(), {
+      kind: 9,
+      tags: [["h", "beta"]],
+      content: "Destination thread",
+    });
+    h.events.push(second, destination);
+    act(() => void host.navigation.open(target("beta")));
+    present();
+    act(
+      () =>
+        void host.navigation.open(
+          target("alpha", direction === "Back" ? h.root : undefined),
+        ),
+    );
+    present();
+    await screen.findByRole("tab", { name: "Initiating thread" });
+    const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
+    act(() => {
+      if (direction === "Back") tabs.result.current.leaveVisit();
+      tabs.result.current.openThreadTab("alpha", second.id, second.id);
+      if (direction === "Back")
+        void host.navigation.open(target("alpha", second.id));
+    });
+    present();
+    const selected = `thread:alpha:${second.id}`;
+    expect(tabs.result.current.selected).toBe(selected);
+    act(() => {
+      expect(
+        h.panels.requestOpen({
+          channelId: "alpha",
+          target:
+            link === "channel"
+              ? "buzz://channel/beta"
+              : `buzz://message?channel=beta&id=${destination.id}&thread=${destination.id}`,
+        }),
+      ).toBe(true);
+    });
+    present();
+    await screen.findByRole("textbox", { name: "Message #Beta" });
+    for (let visit = 0; visit < 2; visit++) {
+      act(() => host.navigation.back());
+      present();
+      if (direction === "Forward") {
+        act(() => host.navigation.back());
+        present();
+        act(() => host.navigation.forward());
+        present();
+      }
+      expect(tabs.result.current.selected).toBe(selected);
+      expect(
+        document.querySelector(`[role="tab"][data-tab-value="${selected}"]`),
+      ).toHaveAttribute("aria-selected", "true");
+      expect(tabs.result.current.tabs).toHaveLength(2);
+      act(() => host.navigation.forward());
+      present();
+      expect(host.navigation.snapshot().entry.target).toEqual({
+        ...target("beta", link === "message" ? destination.id : undefined),
+        ...(link === "message" && { messageLink: true }),
+      });
+    }
+    host.dispose();
+  },
+);
+
+it("reads a linked thread of another joined channel over the conversation, and goes to a channel not joined", async () => {
+  setThreadPlacementPreference("inline");
+  const host = createNavigationController(createMemoryHistory());
+  const h = await page("stream", host.navigation);
+  const alpha: OpenTarget = {
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: h.viewer, communityOrigin: "https://relay.test" },
+    channelId: "alpha",
+  };
+  // The page shows the visit the navigator is on.
+  const present = () => {
+    const { attempt } = host.navigation.snapshot();
+    h.present({
+      entryId: attempt.entry.id,
+      openingId: attempt.id,
+      target: attempt.entry.target,
+      signal: attempt.signal,
+      position: () => undefined,
+      savePosition() {},
+      forSession() {
+        return this;
+      },
+      passThrough: () => () => {},
+      complete: (result) => host.complete(attempt, result),
+      resolve: (target) => host.resolve(attempt, target),
+    });
+  };
+  act(() => void host.navigation.open(alpha));
+  present();
+  const root = "b".repeat(64);
+  const reply = "c".repeat(64);
+  const follow = (channel: string) => {
+    act(() => {
+      expect(
+        h.panels.requestOpen({
+          channelId: "alpha",
+          target: `buzz://message?channel=${channel}&id=${reply}&thread=${root}`,
+        }),
+      ).toBe(true);
+    });
+    const { target } = host.navigation.snapshot().attempt.entry;
+    present();
+    return target;
+  };
+  // The reader stays in #Alpha, with #Beta's thread named over it.
+  expect(follow("beta")).toEqual({
+    ...alpha,
+    inline: root,
+    inlineMessage: reply,
+    inlineChannel: "beta",
+  });
+  // A channel the viewer hasn't joined owns its preview and its notice.
+  expect(follow("delta")).toMatchObject({
+    channelId: "delta",
+    messageId: reply,
+    threadRootId: root,
+  });
+  host.dispose();
+});
+
+// A panel read over a thread of another channel, and a second target whose
+// tab is already open, so the panel's own navigation leaves the dialog.
+const first = "https://app.example/first";
+const next = "https://app.example/next";
+const linkPanel: Partial<RegisteredPanel> = {
+  keepOpen: false,
+  addressable: true,
+  matches: (target) => target.startsWith("https://app.example/"),
+};
+// Shows where the panel acts: the conversation and thread it was opened in.
+const Origin: RegisteredPanel["component"] = ({ target, context }) => (
+  <>
+    <p>{`${target} in ${context?.channelId}/${context?.rootId?.slice(0, 8)}`}</p>
+    <button type="button" onClick={() => context?.open(next)}>
+      Open next
+    </button>
+  </>
+);
+async function linkPanels(panel = linkPanel) {
+  setThreadPlacementPreference("inline");
+  const host = createNavigationController(createMemoryHistory());
+  const h = await page(
+    "stream",
+    host.navigation,
+    false,
+    Origin,
+    undefined,
+    undefined,
+    panel,
+  );
+  const root = signed(keypair(), {
+    kind: 9,
+    tags: [["h", "beta"]],
+    content: "Beta thread",
+  });
+  h.events.push(root);
+  const alpha: Extract<OpenTarget, { kind: "conversation" }> = {
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: h.viewer, communityOrigin: "https://relay.test" },
+    channelId: "alpha",
+  };
+  // The page shows the visit the navigator is on.
+  const present = () => {
+    const { attempt } = host.navigation.snapshot();
+    h.present({
+      entryId: attempt.entry.id,
+      openingId: attempt.id,
+      target: attempt.entry.target,
+      signal: attempt.signal,
+      ...(attempt.traversal && { traversal: attempt.traversal }),
+      position: () => undefined,
+      savePosition() {},
+      forSession() {
+        return this;
+      },
+      passThrough: () => () => {},
+      complete: (result) => host.complete(attempt, result),
+      resolve: (target) => host.resolve(attempt, target),
+    });
+  };
+  const visit = (target: OpenTarget) => {
+    act(() => void host.navigation.open(target));
+    present();
+  };
+  const shown = () => host.navigation.snapshot().attempt.entry.target;
+  const acts = (target: string, channel: string) =>
+    `${target} in ${channel}/${channel === "beta" ? root.id.slice(0, 8) : undefined}`;
+  visit(alpha);
+  return { h, host, root, alpha, present, visit, shown, acts };
+}
+
+it.each([
+  // Read inline over #Alpha: its panels stay beside #Alpha, and act in #Beta.
+  { view: "sheet", lands: "alpha" },
+  // A tab beside #Alpha: its panels go to #Beta, as its links do.
+  { view: "tab", lands: "beta" },
+])(
+  "a panel that leaves its dialog over another channel's thread $view opens in $lands, acting in the thread",
+  async ({ view, lands }) => {
+    const { h, host, root, alpha, present, visit, shown, acts } =
+      await linkPanels();
+    // The second target has its tab, beside #Alpha.
+    act(() => {
+      expect(h.panels.requestOpen({ channelId: "alpha", target: next })).toBe(
+        true,
+      );
+    });
+    present();
+    await screen.findByText(acts(next, "alpha"));
+    const reading: OpenTarget = {
+      ...alpha,
+      ...(view === "sheet" && { inline: root.id, inlineChannel: "beta" }),
+      layer: {
+        target: first,
+        threadId: root.id,
+        channelId: "beta",
+        rootId: root.id,
+      },
+    };
+    visit(reading);
+    const dialog = await screen.findByRole("dialog", { name: "App" });
+    expect(within(dialog).getByText(acts(first, "beta"))).toBeVisible();
+    const detail = (target: string) => ({
+      ...alpha,
+      channelId: lands,
+      detail: {
+        target,
+        rootId: root.id,
+        ...(lands === "alpha" && { channelId: "beta" }),
+      },
+    });
+    // The panel's own navigation: the open tab takes the thread's context.
+    fireEvent.click(within(dialog).getByRole("button", { name: "Open next" }));
+    expect(shown()).toEqual(detail(next));
+    present();
+    await screen.findByRole("textbox", {
+      name: lands === "alpha" ? "Message #Alpha" : "Message #Beta",
+    });
+    expect(await screen.findByText(acts(next, "beta"))).toBeVisible();
+    // The dialog again, then Move to side panel.
+    visit(reading);
+    fireEvent.click(
+      within(await screen.findByRole("dialog", { name: "App" })).getByRole(
+        "button",
+        { name: "Move to side panel" },
+      ),
+    );
+    expect(shown()).toEqual(detail(first));
+    present();
+    await screen.findByRole("textbox", {
+      name: lands === "alpha" ? "Message #Alpha" : "Message #Beta",
+    });
+    expect(await screen.findByText(acts(first, "beta"))).toBeVisible();
+    host.dispose();
+  },
+);
+
+it("a panel moved out of a linked thread retargets the open tab it opens to that thread", async () => {
+  // Kept open, so the second target's tab outlives the move.
+  const { h, host, root, alpha, present, visit, shown, acts } =
+    await linkPanels({ ...linkPanel, keepOpen: true });
+  // The second target has its tab, acting in #Alpha.
+  act(() => {
+    expect(h.panels.requestOpen({ channelId: "alpha", target: next })).toBe(
+      true,
+    );
+  });
+  present();
+  await screen.findByText(acts(next, "alpha"));
+  // A panel read over #Beta's thread, inline over #Alpha, moves beside it.
+  visit({
+    ...alpha,
+    inline: root.id,
+    inlineChannel: "beta",
+    layer: {
+      target: first,
+      threadId: root.id,
+      channelId: "beta",
+      rootId: root.id,
+    },
+  });
+  fireEvent.click(
+    within(await screen.findByRole("dialog", { name: "App" })).getByRole(
+      "button",
+      { name: "Move to side panel" },
+    ),
+  );
+  present();
+  const moved = await screen.findByText(acts(first, "beta"));
+  // Its own navigation opens the open tab in the thread it acts in.
+  fireEvent.click(
+    within(moved.parentElement as HTMLElement).getByRole("button", {
+      name: "Open next",
+    }),
+  );
+  expect(shown()).toEqual({
+    ...alpha,
+    detail: { target: next, rootId: root.id, channelId: "beta" },
+  });
+  present();
+  expect(await screen.findByText(acts(next, "beta"))).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Message #Alpha" })).toBeVisible();
+  host.dispose();
+});
+
+it("restores a panel moved beside the conversation in the channel and thread it was opened in", async () => {
+  const { root, alpha, visit, shown, acts } = await linkPanels();
+  // The address alone, as a reload or Back to it applies it.
+  const moved = {
+    ...alpha,
+    detail: { target: first, rootId: root.id, channelId: "beta" },
+  };
+  visit(moved);
+  expect(await screen.findByText(acts(first, "beta"))).toBeVisible();
+  expect(screen.getByRole("textbox", { name: "Message #Alpha" })).toBeVisible();
+  expect(shown()).toEqual(moved);
+});
+
+it("keeps a panel's tab open when a link selects the tab that already shows its thread", async () => {
+  const { h, root, present, shown, acts } = await linkPanels();
+  act(() => {
+    expect(h.panels.requestOpen({ channelId: "alpha", target: first })).toBe(
+      true,
+    );
+  });
+  present();
+  await screen.findByText(acts(first, "alpha"));
+  const panel = shown();
+  const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
+  act(() => tabs.result.current.openThreadTab("beta", root.id, root.id));
+  // The panel is in front again, so the link has a tab to select.
+  act(() => tabs.result.current.select(`fixture:app:${first}`));
+  expect(tabs.result.current.selected).toBe(`fixture:app:${first}`);
+  act(() => {
+    expect(
+      h.panels.requestOpen({
+        channelId: "alpha",
+        target: `buzz://message?channel=beta&id=${root.id}&thread=${root.id}`,
+      }),
+    ).toBe(true);
+  });
+  // The thread's tab is selected; no visit starts and nothing closes.
+  expect(tabs.result.current.selected).toBe(`thread:beta:${root.id}`);
+  expect(shown()).toEqual(panel);
+  expect(screen.getByText(acts(first, "alpha"))).toBeInTheDocument();
+});
+
+it("X on a thread tab retires its visits from before a reload", async () => {
+  setThreadPlacementPreference("side");
+  const host = createNavigationController(createMemoryHistory());
+  const h = await page("stream", host.navigation, true);
+  if (!h.navigation || !h.root) throw new Error("Thread visit unavailable");
+  const initial = h.navigation;
+  const target = (channelId: string, messageId?: string): OpenTarget => ({
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: h.viewer, communityOrigin: "https://relay.test" },
+    channelId,
+    ...(messageId && { messageId, threadRootId: messageId }),
+  });
+  // History restores visits this page never entered, as after a reload: the
+  // thread, Beta and Alpha. The page enters only the thread's latest visit.
+  for (const visit of [
+    target("alpha", h.root),
+    target("beta"),
+    target("alpha"),
+    target("alpha", h.root),
+  ])
+    act(() => void host.navigation.open(visit));
+  const { attempt } = host.navigation.snapshot();
+  h.present({
+    ...initial,
+    entryId: attempt.entry.id,
+    openingId: attempt.id,
+    target: attempt.entry.target,
+    signal: attempt.signal,
+    complete: (result) => host.complete(attempt, result),
+    resolve: (target) => host.resolve(attempt, target),
+  });
+  await h.user.click(
+    await screen.findByRole("button", { name: "Close Initiating thread tab" }),
+  );
+  const walk = [host.navigation.snapshot().entry.target];
+  while (host.navigation.snapshot().canGoBack) {
+    act(() => host.navigation.back());
+    walk.push(host.navigation.snapshot().entry.target);
+  }
+  expect(walk).toEqual([
+    target("alpha"),
+    target("beta"),
+    { version: 1, kind: "home" },
+  ]);
+  host.dispose();
+});
 
 it.each(["side", "main"] as const)(
   "agent-opened apps preserve their routed %s thread",
@@ -320,10 +956,7 @@ function workspace(
       viewer: viewer.pubkey,
       relayAuthor: authority.pubkey,
       media: () => undefined,
-      query: async (filters) =>
-        events.filter((event) =>
-          filters.some((filter) => matchesEvent(event, filter)),
-        ),
+      query: async (filters) => relayQuery(authority, events, filters),
       writer: {
         sign: async (template) => signed(viewer, template),
         publish: async () => {},
@@ -349,11 +982,13 @@ function workspace(
     snapshot: () => snapshot,
     subscribe: () => () => {},
     retry() {},
+    tryAgain() {},
     disconnect() {},
     clearCache: async () => {},
   };
   const none: RegisteredPanel[] = [];
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => none,
     subscribe: () => () => {},
     resolve: () => undefined,
@@ -382,6 +1017,7 @@ function workspace(
       page(
         target && {
           entryId: "visit",
+          openingId: "visit",
           target,
           signal: new AbortController().signal,
           position: () => undefined,
@@ -462,7 +1098,9 @@ it("hands the community roster to Channel settings and follows the republished f
   await user.click(control);
   await vi.waitFor(() => expect(control).toBeChecked());
   expect(control).not.toHaveAttribute("aria-busy");
-  expect(control.closest("dd")?.querySelector("[role=alert]")).toBeNull();
+  expect(control).toHaveAccessibleDescription(
+    "New community members are added to this channel automatically.",
+  );
 });
 
 it("selects a default channel the relay adds after the page opened", async () => {
@@ -779,36 +1417,70 @@ it.each(["stream", "solo"] as const)(
   },
 );
 
-it("an empty tab menu returns keyboard focus to the conversation identity", async () => {
-  const h = await page();
-  const channel = screen.getByRole("button", {
-    name: "Manage members of Alpha",
-  });
-  channel.focus();
-  await h.user.keyboard("{Shift>}{F10}{/Shift}");
-  const action = await screen.findByRole("menuitem", {
-    name: "Close all tabs",
-  });
-  action.focus();
-  await h.user.keyboard("{Enter}");
-  expect(
-    await screen.findByRole("button", { name: "Manage members of Alpha" }),
-  ).toHaveFocus();
-  expect(screen.queryAllByRole("tab")).toHaveLength(0);
-});
-
-it("the conversation identity menu clears the page's side tabs too", async () => {
+it("right-clicking the conversation identity opens the channel menu", async () => {
   const h = await page();
   await h.open();
-  const channel = screen.getByRole("button", {
-    name: "Manage members of Alpha",
+  await h.user.pointer({
+    target: screen.getByRole("button", { name: "Manage members of Alpha" }),
+    keys: "[MouseRight]",
   });
-  await h.user.pointer({ target: channel, keys: "[MouseRight]" });
-  await h.user.click(
-    await screen.findByRole("menuitem", { name: "Close all tabs" }),
+  expect(
+    await screen.findByRole("menuitem", { name: "View channel details" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("menuitem", { name: "Close all tabs" }),
+  ).not.toBeInTheDocument();
+});
+
+it("holds the notice for a type the relay refuses while another main tab covers the channel composer", async () => {
+  let refuse = (_reason: Error) => {};
+  const upload = vi.fn(
+    () =>
+      new Promise<never>((_resolve, reject) => {
+        refuse = reject;
+      }),
   );
-  expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
-  expect(channel).toHaveFocus();
+  const h = await page(
+    "stream",
+    undefined,
+    false,
+    undefined,
+    undefined,
+    upload,
+  );
+  fireEvent.paste(h.composer, {
+    clipboardData: {
+      items: [{ kind: "file", getAsFile: () => new File(["MZ"], "setup.exe") }],
+      getData: () => "",
+    },
+  });
+  await vi.waitFor(() => expect(upload).toHaveBeenCalledOnce());
+  // The channel's composer stays mounted, uploading, under the thread's tab.
+  const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
+  const root = "d".repeat(64);
+  act(() =>
+    tabs.result.current.openThreadTab("alpha", root, root, undefined, "main"),
+  );
+  const [conversation, thread] = within(
+    screen.getByRole("tablist", { name: "Channel tabs" }),
+  ).getAllByRole("tab");
+  if (!conversation || !thread) throw new Error("missing main-pane tabs");
+  expect(thread).toHaveAttribute("aria-selected", "true");
+  await act(async () => refuse(new UploadError("type")));
+  // The covered chip has the refusal, so the notice could have been raised.
+  await vi.waitFor(() =>
+    expect(
+      screen.getByText(/This file type isn’t supported/),
+    ).toBeInTheDocument(),
+  );
+  expect(screen.queryByRole("dialog", { name: "Could not attach file" })).toBe(
+    null,
+  );
+  await h.user.click(conversation);
+  expect(conversation).toHaveAttribute("aria-selected", "true");
+  expect(
+    await screen.findByRole("dialog", { name: "Could not attach file" }),
+  ).toHaveAccessibleDescription("setup.exe isn’t a supported file type.");
 });
 
 it("close-all works while a main-pane thread covers the channel conversation", async () => {
@@ -948,7 +1620,7 @@ it("keeps a side tab's failed move recoverable after switching tabs", async () =
       starred: [],
       muted: [],
     },
-  } as unknown as ReturnType<RelaySession["soloPreferences"]["snapshot"]>;
+  } as unknown as ReturnType<RelaySession["sidebarPreferences"]["snapshot"]>;
   let current = base;
   const listeners = new Set<() => void>();
   const publish = (next: typeof current) => {
@@ -989,7 +1661,7 @@ it("keeps a side tab's failed move recoverable after switching tabs", async () =
         throw new Error("Relay unavailable");
       }),
       retryMove,
-    } as unknown as RelaySession["soloPreferences"],
+    } as unknown as RelaySession["sidebarPreferences"],
   );
   const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
   act(() =>
@@ -1036,7 +1708,7 @@ it("keeps a newer header move recoverable after an earlier one succeeds", async 
       starred: [],
       muted: [],
     },
-  } as unknown as ReturnType<RelaySession["soloPreferences"]["snapshot"]>;
+  } as unknown as ReturnType<RelaySession["sidebarPreferences"]["snapshot"]>;
   let current = base;
   const listeners = new Set<() => void>();
   const publish = (next: typeof current) => {
@@ -1082,7 +1754,7 @@ it("keeps a newer header move recoverable after an earlier one succeeds", async 
       },
       assign,
       retryMove: vi.fn(() => new Promise<never>(() => {})),
-    } as unknown as RelaySession["soloPreferences"],
+    } as unknown as RelaySession["sidebarPreferences"],
   );
   const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
   act(() =>
@@ -1118,6 +1790,51 @@ it("keeps a newer header move recoverable after an earlier one succeeds", async 
   });
   expect(await screen.findByText("Chat wasn’t moved")).toBeVisible();
   expect(screen.getByRole("button", { name: "Retry move" })).toBeVisible();
+});
+
+// Sidebar visibility is not access: an archived channel leaves the sidebar
+// but stays joined, so the tabs opened for it still resolve it.
+it("keeps another channel's tabs resolved after that channel is archived", async () => {
+  const viewer = keypair(),
+    authority = keypair();
+  const beta = (at: number, extra: string[][] = []) =>
+    metadata(authority, "beta", "Beta", at, [["t", "stream"], ...extra]);
+  const events = [
+    roster(authority, "alpha", [viewer.pubkey]),
+    metadata(authority, "alpha", "Alpha", undefined, [["t", "stream"]]),
+    roster(authority, "beta", [viewer.pubkey]),
+    beta(1_700_000_000),
+  ];
+  const { owner } = workspace(events, viewer, authority);
+  await screen.findByRole("textbox", { name: "Message #Alpha" });
+  const tabs = renderHook(() => useChannelTabState(owner.session, "alpha"));
+  const root = "d".repeat(64);
+  act(() => {
+    tabs.result.current.setTabs((items) => [
+      ...items,
+      { id: "conversation:beta", kind: "conversation", channelId: "beta" },
+    ]);
+    tabs.result.current.openThreadTab("beta", root, root, undefined, "side");
+  });
+  await screen.findByRole("tab", { name: "Thread · Beta" });
+  await screen.findByRole("tab", { name: "Beta" });
+
+  events.push(beta(1_700_000_100, [["archived", "true"]]));
+  act(() => owner.session.channels.refreshList?.());
+  // Its composer cannot post there now, and the tab says why.
+  await userEvent
+    .setup()
+    .click(
+      await screen.findByRole("tab", { name: "Unavailable conversation" }),
+    );
+  expect(
+    await screen.findByText("This conversation is archived."),
+  ).toBeVisible();
+  // The thread is still read, under its channel's name.
+  expect(screen.getByRole("tab", { name: "Thread · Beta" })).toBeVisible();
+  expect(
+    screen.queryByText("This conversation is no longer available."),
+  ).not.toBeInTheDocument();
 });
 
 it("opens another conversation's tab in its channel, but not the current channel's threads", async () => {
@@ -1189,8 +1906,184 @@ it("opens another conversation's tab in its channel, but not the current channel
       scope,
       channelId: "beta",
       messageId: other,
-      threadRootId: other,
       context: "channel",
     }),
   );
+});
+
+it("tells plugins the conversation in view, following side tabs, and opens one beside it", async () => {
+  const focus = createConversationFocus();
+  const h = await page(
+    "stream",
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    focus.publish,
+  );
+  const scope = {
+    viewer: h.viewer,
+    communityOrigin: h.scope.slice(0, -(h.viewer.length + 1)),
+  };
+  const main = { scope, channelId: "alpha", pane: "main" };
+  const side = { scope, channelId: "beta", pane: "side" };
+  await vi.waitFor(() => expect(focus.service.snapshot()).toEqual(main));
+  const changed = vi.fn();
+  focus.service.subscribe(changed);
+  // Another community's chat is not this page's to open.
+  expect(
+    focus.service.openInSide({
+      scope: { ...scope, communityOrigin: "https://other.test" },
+      channelId: "beta",
+    }),
+  ).toBe(false);
+  expect(changed).not.toHaveBeenCalled();
+  act(() => {
+    expect(focus.service.openInSide({ scope, channelId: "beta" })).toBe(true);
+  });
+  expect(
+    await screen.findByRole("tab", { name: "Beta", selected: true }),
+  ).toBeVisible();
+  expect(focus.service.snapshot()).toEqual(side);
+  // Working in the main conversation brings it back into view.
+  await h.user.click(h.composer);
+  expect(focus.service.snapshot()).toEqual(main);
+  await h.user.click(screen.getByRole("tab", { name: "Beta" }));
+  expect(focus.service.snapshot()).toEqual(side);
+  // Opening the main conversation adds no tab.
+  act(() => {
+    expect(focus.service.openInSide({ scope, channelId: "alpha" })).toBe(true);
+  });
+  expect(focus.service.snapshot()).toEqual(main);
+  expect(screen.getAllByRole("tab", { name: "Beta" })).toHaveLength(1);
+  expect(changed).toHaveBeenCalledTimes(4);
+  // Leaving Channels takes it out of view.
+  cleanup();
+  expect(focus.service.snapshot()).toBeUndefined();
+  expect(focus.service.openInSide({ scope, channelId: "beta" })).toBe(false);
+});
+
+it("reports a Solo chat in view again once focus returns from its side tab", async () => {
+  const focus = createConversationFocus();
+  const h = await page(
+    "solo",
+    undefined,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    focus.publish,
+  );
+  const scope = {
+    viewer: h.viewer,
+    communityOrigin: h.scope.slice(0, -(h.viewer.length + 1)),
+  };
+  act(() => {
+    focus.service.openInSide({ scope, channelId: "beta" });
+  });
+  await h.user.click(
+    await screen.findByRole("tab", { name: "Beta", selected: true }),
+  );
+  expect(focus.service.snapshot()).toEqual({
+    scope,
+    channelId: "beta",
+    pane: "side",
+  });
+  await h.user.click(h.composer);
+  expect(focus.service.snapshot()).toEqual({
+    scope,
+    channelId: "alpha",
+    pane: "main",
+  });
+});
+
+it("announces only what is on screen: one new side tab, the conversation over a main thread, nothing behind Settings", async () => {
+  const focus = createConversationFocus();
+  const listeners = new Set<() => void>();
+  let target: OpenTarget = {
+    version: 1,
+    kind: "conversation",
+    scope: { viewer: "v", communityOrigin: "https://relay.test" },
+    channelId: "alpha",
+  };
+  let snapshot: { attempt: object; entry: { id: string; target: OpenTarget } } =
+    { ...visitSnapshot, entry: { id: "visit", target } };
+  const navigator = {
+    open: vi.fn(async () => ({ status: "opened" as const })),
+    // A stable snapshot per target, as the controller's is.
+    snapshot: () => {
+      if (snapshot.entry.target !== target)
+        snapshot = { ...visitSnapshot, entry: { id: "visit", target } };
+      return snapshot;
+    },
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+  } as unknown as Navigation;
+  const h = await page(
+    "stream",
+    navigator,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    focus.publish,
+  );
+  const scope = {
+    viewer: h.viewer,
+    communityOrigin: h.scope.slice(0, -(h.viewer.length + 1)),
+  };
+  const main = { scope, channelId: "alpha", pane: "main" };
+  await vi.waitFor(() => expect(focus.service.snapshot()).toEqual(main));
+  const tabs = renderHook(() => useChannelTabState(h.session, "alpha"));
+  act(() =>
+    tabs.result.current.setTabs((items) => [
+      ...items,
+      { id: "conversation:gamma", kind: "conversation", channelId: "gamma" },
+    ]),
+  );
+  act(() => tabs.result.current.select("conversation:gamma"));
+  await screen.findByRole("tab", { name: "Gamma", selected: true });
+  await h.user.click(h.composer);
+  expect(focus.service.snapshot()).toEqual(main);
+  const seen: unknown[] = [];
+  focus.service.subscribe(() => seen.push(focus.service.snapshot()));
+  // An earlier side tab is never announced on the way to the new one.
+  act(() => {
+    focus.service.openInSide({ scope, channelId: "beta" });
+  });
+  await screen.findByRole("tab", { name: "Beta", selected: true });
+  expect(seen).toEqual([{ scope, channelId: "beta", pane: "side" }]);
+  // A thread moved to main gives way to the conversation asked for.
+  const root = "d".repeat(64);
+  act(() =>
+    tabs.result.current.openThreadTab("alpha", root, root, undefined, "main"),
+  );
+  expect(tabs.result.current.mainSelected).toBeDefined();
+  act(() => {
+    focus.service.openInSide({ scope, channelId: "alpha" });
+  });
+  await vi.waitFor(() => expect(focus.service.snapshot()).toEqual(main));
+  expect(tabs.result.current.mainSelected).toBeUndefined();
+  // Settings over the page hides it until it closes.
+  const shown = target;
+  target = { version: 1, kind: "settings" };
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(focus.service.snapshot()).toBeUndefined();
+  expect(focus.service.openInSide({ scope, channelId: "beta" })).toBe(false);
+  target = shown;
+  act(() => {
+    for (const listener of listeners) listener();
+  });
+  expect(focus.service.snapshot()).toEqual(main);
 });

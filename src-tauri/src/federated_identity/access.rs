@@ -41,6 +41,10 @@ pub(crate) struct Request {
     timeout_ms: Option<u64>,
     /// An Apps deploy: this archive, POSTed as a multipart form.
     upload: Option<Upload>,
+    /// With the session of the sign-in server for this community
+    /// (`server_for`) instead of the build's Builderlab: the bundled
+    /// Builderlab and Webhooks plugins' API calls only, never Apps.
+    relay: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -53,9 +57,14 @@ pub(crate) struct Upload {
     name: String,
     content_type: String,
 }
-/// The plugin whose Apps tools may reach the Apps Platform. Its id is
-/// reserved, so no installed plugin can claim it.
+/// The plugin whose Apps tools may reach the Apps Platform, and whose API
+/// calls may name a community's sign-in server. Its id is reserved, so no
+/// installed plugin can claim it.
 const APPS_PLUGIN: (&str, &str) = ("block.builderlab", "bundled");
+/// The bundled Webhooks plugin, whose two granted routes may also name a
+/// community's sign-in server: an integration's source agent belongs to the
+/// server of the community it posts in. Its id is reserved too.
+const WEBHOOKS_PLUGIN: (&str, &str) = ("buzz.webhooks", "bundled");
 fn method() -> String {
     "GET".into()
 }
@@ -165,31 +174,83 @@ pub(crate) async fn federated_identity_request(
     if grant.authority != config.id {
         return Err("Plugin authority mismatch".into());
     }
-    let destination = if request.apps {
-        apps_destination(config, (&id, &revision), &request)?
-    } else {
-        validate(config, &grant, &request)?
+    let (server, destination) = match &request.relay {
+        None if request.apps => (
+            host.inner().clone(),
+            apps_destination(config, (&id, &revision), &request)?,
+        ),
+        None => (host.inner().clone(), validate(config, &grant, &request)?),
+        Some(relay) => {
+            community_destination(host.inner(), (&id, &revision), relay, &grant, &request)?
+        }
     };
     if !live() {
         return Err("Plugin registration retired".into());
     }
     // Only the account the caller started under may answer: a session
     // replaced since then refuses instead of acting for the new account.
-    let token = host
-        .with_session(|token, current, _| (current == session).then(|| token.clone()))
-        .ok_or("Sign in to your community first")?
-        .ok_or("Federated session changed")?;
+    let (auth, current) = server
+        .authorization()
+        .ok_or("Sign in to your community first")?;
+    if current != session {
+        return Err("Federated session changed".into());
+    }
     // A refusal here (including 401) belongs to this call only. Only the
     // adapter's session and assertion routes decide that the session ended,
     // so a 401 asks the session route once.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    let response = forward(destination, &token, request, home.as_deref()).await?;
+    let home = dirs::home_dir();
+    let response = if auth.key.is_some() {
+        forward_bound(destination, &auth, request).await?
+    } else {
+        forward(destination, &auth.token, request, home.as_deref()).await?
+    };
     // Only the adapter's session route ends the session; an Apps refusal is
     // checked there too.
     if response.status == 401 {
-        host.recheck(&session).await;
+        server.recheck(&session).await;
     }
     Ok(response)
+}
+async fn forward_bound(
+    destination: url::Url,
+    auth: &super::SessionAuthorization,
+    request: Request,
+) -> Result<crate::host_request::HostResponse, String> {
+    let base = auth.config.api_base_path.trim_end_matches('/');
+    let allowed = match request.method.as_str() {
+        "GET" => destination.path() == format!("{base}/v1/auth/me"),
+        "POST" => {
+            ["current", "challenge", "verify", "delete"]
+                .iter()
+                .any(|action| {
+                    destination.path() == format!("{base}/v1/buzz/nostr-identities/{action}")
+                })
+                || destination.path() == format!("{base}/v1/buzz/nsec-backups/status")
+        }
+        _ => false,
+    };
+    if !allowed || request.apps || request.upload.is_some() {
+        return Err("This operation does not support a device-bound session".into());
+    }
+    let method =
+        reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| "Invalid API method")?;
+    let mut native = super::protocol::client()?.request(method.clone(), destination.clone());
+    for (name, value) in &request.headers {
+        native = native.header(name, value);
+    }
+    let signed = auth
+        .authorize(native, method.as_str(), &destination)
+        .await?
+        .build()
+        .map_err(|_| "Invalid API request")?;
+    crate::host_request::send_request(
+        destination,
+        method,
+        signed.headers().clone(),
+        request.body,
+        crate::host_request::request_deadline(request.timeout_ms)?,
+    )
+    .await
 }
 async fn forward(
     destination: url::Url,
@@ -288,6 +349,42 @@ fn apps_destination(
     check_headers(request)?;
     Ok(destination)
 }
+/// A Builderlab API call with the session of the sign-in server for `relay`:
+/// the same granted routes, under that server's API base path.
+fn community_destination(
+    host: &FederatedIdentity,
+    plugin: (&str, &str),
+    relay: &str,
+    grant: &buzzodz_plugins::FederatedIdentityGrant,
+    request: &Request,
+) -> Result<(FederatedIdentity, url::Url), String> {
+    let first = host
+        .config()
+        .ok_or("Federated identity is not configured")?;
+    if (plugin != APPS_PLUGIN && plugin != WEBHOOKS_PLUGIN) || request.apps {
+        return Err("Authenticated operation is not granted".into());
+    }
+    let server = host.server_for(&super::config::canonical_relay(relay)?)?;
+    let config = server
+        .config()
+        .ok_or("Federated identity is not configured")?;
+    let grant = buzzodz_plugins::FederatedIdentityGrant {
+        authority: config.id.clone(),
+        operations: grant
+            .operations
+            .iter()
+            .filter_map(|op| {
+                let route = op.path.strip_prefix(&first.api_base_path)?;
+                Some(buzzodz_plugins::AuthenticatedOperation {
+                    method: op.method.clone(),
+                    path: format!("{}{route}", config.api_base_path),
+                })
+            })
+            .collect(),
+    };
+    let destination = validate(config, &grant, request)?;
+    Ok((server, destination))
+}
 fn validate(
     config: &super::config::Config,
     grant: &buzzodz_plugins::FederatedIdentityGrant,
@@ -349,6 +446,7 @@ fn check_headers(request: &Request) -> Result<(), String> {
         if matches!(
             name.as_str(),
             "authorization"
+                | "dpop"
                 | "nostr-authorization"
                 | "nostr-federated-identity"
                 | "x-bb-session-credential"
@@ -383,6 +481,8 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
         std::fs::write(source.join("manifest.json"), r#"{"id":"example.fi","name":"Example","apiVersion":1,"host":{"networkOrigins":["https://identity.example"],"federatedIdentity":{"authority":"test","operations":[{"method":"GET","path":"/api/list"}]}}}"#).unwrap();
+        buzzodz_plugins::sign_release(&source, &nostr::key::SecretKey::generate().to_secret_hex())
+            .unwrap();
         let revision = manager
             .install(&source)
             .unwrap()
@@ -487,6 +587,8 @@ mod tests {
         std::fs::create_dir(&source).unwrap();
         std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
         std::fs::write(source.join("manifest.json"), r#"{"id":"example.fi","name":"Example","apiVersion":1,"host":{"federatedIdentity":{"authority":"test","operations":[{"method":"GET","path":"/api/list"}]}}}"#).unwrap();
+        buzzodz_plugins::sign_release(&source, &nostr::key::SecretKey::generate().to_secret_hex())
+            .unwrap();
         let revision = manager
             .install(&source)
             .unwrap()
@@ -580,9 +682,10 @@ mod tests {
                 .unwrap();
             text
         });
+        let token = uuid::Uuid::new_v4().to_string();
         let response = forward(
             url::Url::parse(&format!("http://{address}/api/v1/buzz/communities/list")).unwrap(),
-            "fixture-session-token",
+            &token,
             Request {
                 path: "/api/v1/buzz/communities/list".into(),
                 method: "POST".into(),
@@ -598,11 +701,109 @@ mod tests {
         assert_eq!(serde_json::to_value(&response).unwrap()["status"], 401);
         let sent = server.join().unwrap();
         assert!(sent.starts_with("post /api/v1/buzz/communities/list "));
-        let token = "fixture-session-token";
         assert!(sent.contains(&format!("authorization: bearer {token}")));
         assert!(!sent.contains("cookie") && !sent.contains("x-bb-"));
     }
 
+    #[test]
+    fn community_calls_use_that_communitys_server_from_its_two_plugins_only() {
+        use super::super::config::Config;
+        let first = Config::parse(r#"{"version":1,"id":"test","identityOrigin":"https://identity.example","adapterBase":"https://identity.example","apiBasePath":"/api/","communityHosts":["relay.example"]}"#).unwrap();
+        let peer = Config::parse(r#"{"version":1,"id":"peer","identityOrigin":"https://peer.example","adapterBase":"https://peer.example/goose","apiBasePath":"/goose/","communityHosts":["*.peer.example"]}"#).unwrap();
+        let peer = FederatedIdentity::with_store(
+            Some(peer),
+            String::new(),
+            String::new(),
+            std::sync::Arc::new(super::super::tests::Memory::default()),
+        );
+        let host = super::super::tests::with_customers(first, vec![peer], false);
+        let grant = buzzodz_plugins::FederatedIdentityGrant {
+            authority: "test".into(),
+            operations: vec![buzzodz_plugins::AuthenticatedOperation {
+                method: "GET".into(),
+                path: "/api/list".into(),
+            }],
+        };
+        let call = |plugin, relay: &str, path: &str, apps: bool| {
+            let request = Request {
+                path: path.into(),
+                method: "GET".into(),
+                apps,
+                relay: Some(relay.into()),
+                ..Request::default()
+            };
+            community_destination(&host, plugin, relay, &grant, &request).map(
+                |(server, destination)| {
+                    (server.config().unwrap().id.clone(), destination.to_string())
+                },
+            )
+        };
+        // The granted route, under the peer's API base path, with its session.
+        assert_eq!(
+            call(APPS_PLUGIN, "wss://team.peer.example", "/goose/list", false).unwrap(),
+            ("peer".into(), "https://peer.example/goose/list".into())
+        );
+        assert_eq!(
+            call(
+                WEBHOOKS_PLUGIN,
+                "wss://team.peer.example",
+                "/goose/list",
+                false
+            )
+            .unwrap(),
+            ("peer".into(), "https://peer.example/goose/list".into())
+        );
+        // A community no other server covers stays with the build's.
+        assert_eq!(
+            call(APPS_PLUGIN, "wss://other.example", "/api/list", false).unwrap(),
+            ("test".into(), "https://identity.example/api/list".into())
+        );
+        for (plugin, relay, path, apps) in [
+            // Only the granted routes, rebased: not the first server's path.
+            (APPS_PLUGIN, "wss://team.peer.example", "/api/list", false),
+            (
+                APPS_PLUGIN,
+                "wss://team.peer.example",
+                "/goose/other",
+                false,
+            ),
+            // Never another plugin, nor Apps.
+            (
+                ("example.fi", "bundled"),
+                "wss://team.peer.example",
+                "/goose/list",
+                false,
+            ),
+            (
+                APPS_PLUGIN,
+                "wss://team.peer.example",
+                "/v1/agent/contract",
+                true,
+            ),
+            (
+                WEBHOOKS_PLUGIN,
+                "wss://team.peer.example",
+                "/goose/other",
+                false,
+            ),
+            (
+                ("buzz.webhooks", "installed"),
+                "wss://team.peer.example",
+                "/goose/list",
+                false,
+            ),
+            (
+                WEBHOOKS_PLUGIN,
+                "wss://team.peer.example",
+                "/v1/agent/contract",
+                true,
+            ),
+            // Only a secure community origin.
+            (APPS_PLUGIN, "ws://team.peer.example", "/goose/list", false),
+        ] {
+            assert!(call(plugin, relay, path, apps).is_err(), "{relay}{path}");
+        }
+    }
     fn apps_request(path: &str) -> Request {
         Request {
             path: path.into(),
@@ -701,7 +902,7 @@ mod tests {
             String::from_utf8_lossy(&seen).into_owned()
         });
         let home = tempfile::tempdir().unwrap();
-        let home = home.path().canonicalize().unwrap();
+        let home = dunce::canonicalize(home.path()).unwrap();
         let archive = home.join("artifact.tar.gz");
         std::fs::write(&archive, b"archive-bytes").unwrap();
         let mut request = apps_request("/v1/agent/apps/a1/deploy");

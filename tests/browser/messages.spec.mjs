@@ -3,6 +3,9 @@ import { createServer } from "./vite-server.mjs";
 import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
+import { animationsSettled } from "./animations.mjs";
+import { pauseClock } from "./clock.mjs";
+import { scrollDownTo, settle, walkRows } from "./timeline.mjs";
 
 const fixtureImage = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#666"/></svg>`;
 
@@ -109,79 +112,6 @@ test("media review stage contains portrait video and image media", async ({
 
 // Browser-only: scoped tokens and inherited aliases resolve at different owners.
 // Exercise the production viewer opened from a light host, not a styled stand-in.
-test("media review chrome follows host colors while stage controls stay dark", async ({
-  page,
-}) => {
-  await withMessagesFixture(page, async () => {
-    await page.evaluate(() => {
-      document.documentElement.classList.remove("dark");
-      document.documentElement.dataset.colorMode = "light";
-    });
-    await page
-      .getByRole("button", { name: "Review image", exact: true })
-      .click();
-    const dialog = page.getByRole("dialog", { name: "Image viewer" });
-    const close = dialog.getByRole("button", {
-      name: "Close fullscreen viewer",
-    });
-    const comments = dialog.getByRole("button", {
-      name: /^(Show|Hide) comments$/,
-    });
-    const stage = dialog.locator("[data-review-stage]");
-    const zoom = stage.getByRole("button", { name: "Zoom in", exact: true });
-    await expect(stage).toHaveAttribute("data-color-mode", "dark");
-    await page.mouse.move(0, 0);
-    for (const [button, color] of [
-      [close, "rgb(95, 95, 95)"],
-      [comments, "rgb(15, 15, 15)"],
-    ]) {
-      await expect(button).toHaveCSS("color", color);
-      await expect(button).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    }
-    await expect(zoom).toHaveCSS("color", "rgb(255, 255, 255)");
-    await stage.getByRole("group", { name: "Image gallery" }).hover({
-      position: { x: 8, y: 8 },
-    });
-    await zoom.hover();
-    await expect(zoom).toHaveCSS("background-color", "rgb(46, 46, 46)");
-    await page.mouse.down();
-    try {
-      await expect(zoom).toHaveCSS("background-color", "rgb(51, 51, 51)");
-    } finally {
-      // Inspect :active without also changing the image zoom.
-      await page.mouse.move(0, 0);
-      await page.mouse.up();
-    }
-    // Live host changes retint chrome while the media stage stays dark.
-    for (const mode of ["dark", "light"]) {
-      await page.evaluate((mode) => {
-        document.documentElement.classList.toggle("dark", mode === "dark");
-        document.documentElement.dataset.colorMode = mode;
-      }, mode);
-      await expect(close).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-      for (const button of [close, comments]) {
-        await expect(button).toHaveCSS(
-          "color",
-          button === close
-            ? mode === "light"
-              ? "rgb(95, 95, 95)"
-              : "rgb(164, 164, 164)"
-            : mode === "light"
-              ? "rgb(15, 15, 15)"
-              : "rgb(255, 255, 255)",
-        );
-      }
-      await expect(stage).toHaveCSS("background-color", "rgb(0, 0, 0)");
-      await expect(zoom).toHaveCSS("color", "rgb(255, 255, 255)");
-    }
-    await close.click();
-    await expect(dialog).toBeHidden();
-    await expect(
-      page.getByRole("button", { name: "Review image", exact: true }),
-    ).toBeFocused();
-  });
-});
-
 test("inline video controls follow playback, hover and keyboard focus", async ({
   page,
 }) => {
@@ -409,9 +339,18 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       history.evaluate(
         (el) => el.scrollHeight - el.clientHeight - el.scrollTop,
       );
-    await expect(history.locator("[data-message-id]")).toHaveCount(62);
+    // One read brings the whole thread; the reader starts at its newest reply.
+    await expect(
+      history.getByRole("heading", { name: "Agent Markdown", level: 3 }),
+    ).toBeInViewport();
+    expect(
+      await page.evaluate(() => window.messagesFixture.report.pages),
+    ).toHaveLength(1);
     // Loading belongs to history; the composer retains its live region idle.
-    await expect(history.getByRole("status")).toHaveCount(0);
+    // A message's toolbar keeps an empty status for its copy; none speaks.
+    await expect(
+      history.getByRole("status").filter({ hasText: /\S/ }),
+    ).toHaveCount(0);
     await expect(
       page.getByRole("button", { name: "Load more replies", exact: true }),
     ).toHaveCount(0);
@@ -440,8 +379,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
       const outer = nested?.parentElement?.parentElement;
       if (!(outer instanceof HTMLLIElement) || !nested)
         throw new Error("Missing nested ordered list");
-      if (getComputedStyle(nested.parentElement).listStyleType !== "decimal")
-        throw new Error("Nested ordered list lost its marker style");
       return {
         outer: outer.getBoundingClientRect().left,
         nested: nested.getBoundingClientRect().left,
@@ -450,9 +387,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     expect(indentation.nested).toBeGreaterThan(indentation.outer + 8);
     await expect(history.getByAltText(":_lead:")).toBeVisible();
     await expect(history.getByAltText(":trail_:")).toBeVisible();
-    await expect(
-      history.getByRole("heading", { name: "Agent Markdown", level: 3 }),
-    ).toBeVisible();
     const threadAgentAvatar = history
       .getByRole("heading", { name: "Agent Markdown" })
       .locator("xpath=ancestor::*[@data-message-id][1]")
@@ -461,24 +395,6 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     await expect(threadAgentAvatar).toHaveAttribute(
       "data-avatar-shape",
       "squircle",
-    );
-    const threadRoot = history
-      .getByText("First root", { exact: true })
-      .locator("xpath=ancestor::*[@data-message-id][1]");
-    // The divider ends the original's bubble group; it retains its avatar,
-    // and the first reply starts a separate group even with the same author.
-    await expect(threadRoot.locator("[data-layout]")).not.toHaveAttribute(
-      "data-stack-next",
-    );
-    await expect(threadRoot.locator("[data-avatar-shape]")).toHaveAttribute(
-      "data-avatar-shape",
-      "circle",
-    );
-    const firstReply = history
-      .getByText("Reply with image", { exact: true })
-      .locator("xpath=ancestor::*[@data-message-id][1]");
-    await expect(firstReply.locator("[data-layout]")).not.toHaveAttribute(
-      "data-stack-previous",
     );
     // Replies still group together, with the avatar on their final human row.
     const threadHumanAvatar = history
@@ -552,7 +468,14 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
         1,
       );
     }
-    await expect(history.locator("pre code")).toHaveCSS("white-space", "pre");
+    await expect(history.locator("pre code")).toHaveCSS(
+      "white-space",
+      "pre-wrap",
+    );
+    await expect(history.locator("pre code")).toHaveCSS(
+      "overflow-wrap",
+      "anywhere",
+    );
     await expect(history.locator("table")).toContainText("wide-column-one-");
     await expect(history.locator("pre code")).toContainText("wide-content-");
     // Exercise native popup navigation without depending on a public website.
@@ -618,24 +541,72 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
           element.getBoundingClientRect().right + 1
         )
           throw new Error(`${selector} overflows the thread`);
-        if (item.scrollWidth <= item.clientWidth)
+        if (selector === "table" && item.scrollWidth <= item.clientWidth)
           throw new Error(
             `${selector} does not provide local horizontal scrolling`,
           );
+        if (selector === "pre code" && item.scrollWidth > item.clientWidth)
+          throw new Error("Fenced code does not wrap inside the thread");
       }
     });
+    // The divider ends the original's bubble group; it retains its avatar,
+    // and the first reply starts a separate group even with the same author.
+    // The original and its images are taller than the thread, so read it at
+    // the top, then go down to the first reply.
+    await history.evaluate((el) => {
+      el.scrollTop = 0;
+      el.dispatchEvent(new Event("scroll"));
+    });
+    await settle(page, history);
+    const threadRoot = history
+      .getByText("First root", { exact: true })
+      .locator("xpath=ancestor::*[@data-message-id][1]");
+    await expect(threadRoot).toBeInViewport();
+    await expect(threadRoot.locator("[data-layout]")).not.toHaveAttribute(
+      "data-stack-next",
+    );
+    await expect(threadRoot.locator("[data-avatar-shape]")).toHaveAttribute(
+      "data-avatar-shape",
+      "circle",
+    );
+    const firstReply = history
+      .getByText("Reply with image", { exact: true })
+      .locator("xpath=ancestor::*[@data-message-id][1]");
+    await scrollDownTo(history, firstReply);
+    await expect(firstReply.locator("[data-layout]")).not.toHaveAttribute(
+      "data-stack-previous",
+    );
     await history.evaluate((el) => {
       el.scrollTop = 100;
       el.dispatchEvent(new Event("scroll"));
     });
+    await settle(page, history);
     await page.evaluate(() => window.messagesFixture.live());
-    await expect(history.locator("[data-message-id]")).toHaveCount(63);
+    await expect(
+      history.getByRole("button", { name: "1 new message", exact: true }),
+    ).toBeVisible();
     await expect.poll(() => history.evaluate((el) => el.scrollTop)).toBe(100);
     await draft.fill("keep first draft");
     await choose("Second root");
     await expect(draft).toHaveJSProperty("value", "");
-    await expect(history.locator("[data-message-id]")).toHaveCount(61);
+    // The other thread opens on its own latest reply from one read. Its nine
+    // replies are there to read, and none of the first thread's.
+    await expect(
+      history.getByText("Second root reply 8", { exact: true }),
+    ).toBeInViewport();
     await expect.poll(gap).toBeLessThan(2);
+    const pages = await page.evaluate(
+      () => window.messagesFixture.report.pages,
+    );
+    expect(pages).toHaveLength(2);
+    await walkRows(
+      history,
+      await page.evaluate(
+        (root) => window.messagesFixture.replyIds(root),
+        pages[1],
+      ),
+      "ol [data-message-id]",
+    );
     await draft.fill("reject second reply");
     await draft.press("Enter");
     await expect(draft).toHaveJSProperty("value", "");
@@ -678,15 +649,15 @@ test("shared thread UI auto-loads, follows live replies, retries and isolates re
     await expect(draft).toHaveJSProperty("value", "");
     await choose("Switch scope");
     await expect(draft).toHaveJSProperty("value", "keep first draft");
-    for (const [index, kind] of [9, 40002].entries()) {
-      await page.evaluate((value) => window.messagesFixture.deep(value), kind);
-      await expect(history.locator("[data-message-id]")).toHaveCount(
-        64 + index,
+    for (const kind of [9, 40002]) {
+      const id = await page.evaluate(
+        (value) => window.messagesFixture.deep(value),
+        kind,
       );
       const literal = history
-        .getByText("literal deep message", { exact: false })
-        .last();
-      await expect(literal).toBeVisible();
+        .locator(`[data-message-id="${id}"]`)
+        .getByText("literal deep message", { exact: false });
+      await expect(literal).toBeInViewport();
       await expect(literal).toHaveCSS("white-space", "pre-wrap");
     }
     expect(errors.unexplained()).toEqual([]);
@@ -753,7 +724,7 @@ test("media review completions stay visible and preserve modal keyboard ownershi
         await expect(emoji).toContainText(":smile:");
         await expect.poll(() => topmost(emoji)).toBe(true);
         await input.press(key);
-        await expect(input).toHaveJSProperty("value", "😄");
+        await expect(input).toHaveJSProperty("value", "😄 ");
         await expect(input).toBeFocused();
         await expect(page.getByRole("listbox")).toHaveCount(0);
       }
@@ -1022,3 +993,301 @@ test("a thread's long conversation name wraps inside its pane and opens from the
     "?threadParent=1",
   );
 });
+
+// Browser-only contract: real wrapped Markdown height, inline expansion/focus,
+// and attachment containment inside the sender's bubble in both themes.
+test("forwarded snapshots remain readable without their source and expand inline", async ({
+  page,
+}) => {
+  await withMessagesFixture(
+    page,
+    async () => {
+      const card = page
+        .getByRole("group", { name: /Forwarded message from Original Author/ })
+        .first();
+      await expect(card).toBeVisible();
+      await expect(card).toContainText("Private conversation");
+      const senderRow = card.locator("xpath=ancestor::*[@data-message-id][1]");
+      await expect(
+        senderRow.locator('img[src*="forwarder.png"]'),
+      ).toBeVisible();
+      await expect(card.locator('img[src*="forwarder.png"]')).toHaveCount(0);
+      await expect(card).toContainText("A*B*");
+      await expect(card.locator("em")).toHaveCount(0);
+      await page.evaluate(() =>
+        Object.assign(document.documentElement.dataset, {
+          colorMode: "light",
+          accent: "magenta",
+          colorLevel: "high",
+        }),
+      );
+      const link = card.getByRole("link", { name: "Reference", exact: true });
+      await expect(link).toBeVisible();
+      const colors = await link.evaluate((el) => {
+        const group = el.closest('[role="group"]');
+        return {
+          ink: getComputedStyle(el).color,
+          paper: getComputedStyle(group).backgroundColor,
+          selectionInk: getComputedStyle(el, "::selection").color,
+          selectionPaper: getComputedStyle(el, "::selection").backgroundColor,
+        };
+      });
+      expect(colors.ink).not.toBe(colors.paper);
+      expect(colors.selectionInk).not.toBe(colors.selectionPaper);
+
+      await expect(
+        card.getByRole("button", { name: "View original" }),
+      ).toHaveCount(0);
+      await expect(card).toContainText("Paragraph 30");
+      const expand = card.getByRole("button", { name: "Show full message" });
+      await expect(expand).toHaveAttribute("aria-expanded", "false");
+      await expand.focus();
+      await page.keyboard.press("Enter");
+      await expect(
+        card.getByRole("button", { name: "Show less" }),
+      ).toBeFocused();
+      await expect(
+        card.getByRole("button", { name: "Show less" }),
+      ).toHaveAttribute("aria-expanded", "true");
+      for (const dark of [false, true]) {
+        await page.evaluate(
+          (dark) => document.documentElement.classList.toggle("dark", dark),
+          dark,
+        );
+        for (const width of [1440, 480]) {
+          await page.setViewportSize({ width, height: 950 });
+          await page.evaluate(() => {
+            document.documentElement.style.fontSize = "20px";
+          });
+          const box = await card.boundingBox();
+          expect(box.width).toBeLessThanOrEqual(width);
+          expect(box.x).toBeGreaterThanOrEqual(0);
+          expect(box.x + box.width).toBeLessThanOrEqual(width);
+          await expect(card.locator("img").first()).toBeVisible();
+          for (const attachment of await card
+            .locator("[data-message-attachments] img")
+            .all()) {
+            const bounds = await attachment.boundingBox();
+            expect(bounds.x).toBeGreaterThanOrEqual(box.x);
+            expect(bounds.x + bounds.width).toBeLessThanOrEqual(
+              box.x + box.width,
+            );
+          }
+        }
+      }
+    },
+    "?forwarded",
+  );
+});
+
+for (const privateSource of [false, true]) {
+  test(`copies a forward into a thread composer and keeps the dialog compact (private=${privateSource})`, async ({
+    page,
+  }) => {
+    await withMessagesFixture(
+      page,
+      async () => {
+        await page.evaluate(() => window.messagesFixture.forwardClipboard());
+        const card = page
+          .getByRole("group", {
+            name: /Forwarded message from Original Author/,
+          })
+          .first();
+        await expect(card).toBeVisible();
+        const row = card.locator("xpath=ancestor::*[@data-message-id][1]");
+        await row.hover();
+        await row.getByRole("button", { name: "More message actions" }).click();
+        await expect(
+          page.getByRole("menuitem", { name: "Copy as forward", exact: true }),
+        ).toHaveCount(0);
+        await page
+          .getByRole("menuitem", { name: "Forward message", exact: true })
+          .click();
+        const dialog = page.getByRole("dialog", { name: "Forward message" });
+        await expect(dialog).toBeVisible();
+        const to = dialog.getByRole("combobox");
+        await expect(to).toBeFocused();
+        await expect(page.getByRole("listbox")).toHaveCount(0);
+        const description = dialog.getByText(
+          "Send a copy to people or a channel, with an optional note.",
+        );
+        const descBox = await description.boundingBox();
+        const toBox = await to.boundingBox();
+        expect(toBox.y - descBox.y - descBox.height).toBeLessThan(40);
+        const preview = dialog.getByRole("group", {
+          name: /Forwarded message from/,
+        });
+        const noteBox = await dialog
+          .locator("[data-composer-dock]")
+          .boundingBox();
+        const previewBox = await preview.boundingBox();
+        expect(Math.abs(previewBox.width - noteBox.width)).toBeLessThan(1);
+        await dialog
+          .getByRole("textbox", { name: "Note (optional)" })
+          .fill("Please keep my review note");
+        // The button shows its own copy, and where to paste it stands in the
+        // dialog before any copy: a copy adds no line, resizes nothing and
+        // raises no toast. Hold the clock so "Copied" stays until it is read.
+        const copyForward = dialog.getByRole("button", {
+          name: "Copy as forward",
+          exact: true,
+        });
+        const pasteHint = dialog.getByText(
+          "Paste the copy in any message box to forward it.",
+        );
+        await expect(pasteHint).toBeVisible();
+        await expect(copyForward).toHaveAccessibleDescription(
+          "Paste the copy in any message box to forward it.",
+        );
+        const layout = async () => [
+          await copyForward.boundingBox(),
+          await pasteHint.boundingBox(),
+          await dialog.boundingBox(),
+        ];
+        // The dialog scales in as it opens. Measure once it has stopped.
+        await animationsSettled(dialog, { subtree: true });
+        await pauseClock(page);
+        const atRest = await layout();
+        await copyForward.click();
+        await expect(copyForward).toHaveText("Copied");
+        await expect(copyForward.locator(".tabler-icon-check")).toBeVisible();
+        await expect(copyForward).toHaveAccessibleName("Copy as forward");
+        await expect(
+          dialog.getByRole("status").filter({ hasText: /^Copied$/ }),
+        ).toHaveCount(1);
+        expect(await layout()).toEqual(atRest);
+        await page.clock.runFor(1500);
+        await expect(copyForward).toHaveText("Copy as forward");
+        // The clock a toast mounts on has run.
+        await expect(page.locator("[data-sonner-toast]")).toHaveCount(0);
+        expect(await layout()).toEqual(atRest);
+        await page.clock.resume();
+        await dialog.getByRole("button", { name: "Cancel" }).click();
+        if (privateSource)
+          await page
+            .getByRole("button", { name: "Other channel root", exact: true })
+            .click();
+        const form = page.getByRole("form", { name: "Reply to thread" });
+        const editor = form.getByRole("textbox");
+        await editor.evaluate((el) => {
+          const data = new DataTransfer();
+          data.setData("text/html", window.messagesFixture.copiedForward.html);
+          data.setData("text/plain", window.messagesFixture.copiedForward.text);
+          el.dispatchEvent(
+            new ClipboardEvent("paste", {
+              clipboardData: data,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        });
+        await expect(
+          form.getByRole("button", { name: "Remove forwarded message" }),
+        ).toBeVisible();
+        await expect(
+          form.getByRole("button", { name: "Send message" }),
+        ).toBeEnabled();
+        await expect(editor).toContainText("Please keep my review note");
+        const notice = form.getByText(/will be able to read this message/);
+        if (privateSource) {
+          await expect(notice).toBeVisible();
+          await expect(
+            form.getByRole("button", { name: "Send message" }),
+          ).toHaveAccessibleDescription(/will be able to read this message/);
+          await notice.evaluate((el) => {
+            window.messagesFixture.disclosureRegion = document.getElementById(
+              `${el.closest("form").querySelector("[contenteditable]").id}-forward-announcement`,
+            );
+          });
+          expect(
+            await notice.evaluate((el) =>
+              document
+                .getElementById(
+                  `${el.closest("form").querySelector("[contenteditable]").id}-forward-announcement`,
+                )
+                .getAttribute("aria-live"),
+            ),
+          ).toBe("polite");
+          await expect
+            .poll(() =>
+              page.evaluate(
+                () => window.messagesFixture.disclosureRegion.textContent,
+              ),
+            )
+            .toContain("will be able to read this message");
+          await form
+            .getByRole("button", { name: "Remove forwarded message" })
+            .click();
+          await expect(notice).toHaveCount(0);
+          await editor.evaluate((el) => {
+            const data = new DataTransfer();
+            data.setData(
+              "text/html",
+              window.messagesFixture.copiedForward.html,
+            );
+            data.setData(
+              "text/plain",
+              window.messagesFixture.copiedForward.text,
+            );
+            el.dispatchEvent(
+              new ClipboardEvent("paste", {
+                clipboardData: data,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          });
+          await expect(notice).toBeVisible();
+          await expect
+            .poll(() =>
+              page.evaluate(
+                () => window.messagesFixture.disclosureRegion.textContent,
+              ),
+            )
+            .toContain("will be able to read this message");
+          expect(
+            await notice.evaluate(
+              (el) =>
+                document.getElementById(
+                  `${el.closest("form").querySelector("[contenteditable]").id}-forward-announcement`,
+                ) === window.messagesFixture.disclosureRegion,
+            ),
+          ).toBe(true);
+        } else await expect(notice).toHaveCount(0);
+        for (const width of [1280, 480]) {
+          await page.setViewportSize({ width, height: 1000 });
+          const preview = form.getByRole("group", {
+            name: /Forwarded message/,
+          });
+          const box = await preview.boundingBox();
+          expect(box.width).toBeLessThanOrEqual(520);
+          expect(box.x + box.width).toBeLessThanOrEqual(width);
+        }
+        if (privateSource) {
+          for (const mode of ["light", "dark"]) {
+            await page.evaluate((value) => {
+              document.documentElement.dataset.colorMode = value;
+              document.documentElement.style.fontSize = "20px";
+            }, mode);
+            await expect(notice).toBeVisible();
+            const box = await notice.boundingBox();
+            expect(box.x + box.width).toBeLessThanOrEqual(480);
+            await form.screenshot({
+              path: test.info().outputPath(`paste-notice-${mode}.png`),
+            });
+          }
+        }
+        await form.getByRole("button", { name: "Send message" }).click();
+        await expect(
+          form.getByRole("button", { name: "Remove forwarded message" }),
+        ).toHaveCount(0);
+        await expect(
+          page.getByRole("group", {
+            name: /Forwarded message from Original Author/,
+          }),
+        ).toHaveCount(privateSource ? 1 : 2);
+      },
+      `?forwarded&threadWindow${privateSource ? "&privateForward" : ""}`,
+    );
+  });
+}

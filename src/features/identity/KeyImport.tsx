@@ -1,5 +1,5 @@
 import { OnboardingBack } from "./OnboardingBack";
-import { useId, useRef, useState } from "react";
+import { type ReactNode, useId, useRef, useState } from "react";
 import { npubEncode } from "nostr-tools/nip19";
 import { useFileDrop } from "../messages/use-file-drop";
 import { Button } from "../../shared/design-system/ui/Button";
@@ -30,6 +30,10 @@ export function KeyImport({
   onBack,
   onLost,
   onImport,
+  onFindLegacy,
+  onRecoverySignIn,
+  recoverySignInLabel = "Sign in with Builderlab",
+  next,
 }: {
   /** The hex key linked to the signed-in account, when the lane has one. */
   expectedPubkey?: string | undefined;
@@ -39,11 +43,36 @@ export function KeyImport({
   onLost?: (() => void) | undefined;
   /** Rejects with the native refusal, shown under the field. */
   onImport: (nsec: string) => Promise<void>;
+  onFindLegacy?: (() => Promise<void>) | undefined;
+  onRecoverySignIn?: (() => void) | undefined;
+  recoverySignInLabel?: string;
+  /** What first run does after the import, shown above the actions. */
+  next?: ReactNode;
 }) {
   const [text, setText] = useState("");
   const [revealed, setRevealed] = useState(false);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<string>();
+  const [legacyFailure, setLegacyFailure] = useState<string>();
+  const [findingLegacy, setFindingLegacy] = useState(false);
+  const findLegacy = async () => {
+    if (busy || !onFindLegacy) return;
+    setBusy(true);
+    setFindingLegacy(true);
+    setLegacyFailure(undefined);
+    try {
+      await onFindLegacy();
+    } catch (error) {
+      setLegacyFailure(
+        error instanceof Error
+          ? error.message
+          : "Couldn’t check this Mac. Try again.",
+      );
+    } finally {
+      setBusy(false);
+      setFindingLegacy(false);
+    }
+  };
   const form = useRef<HTMLFormElement>(null);
   const formId = useId();
   const picker = useRef<HTMLInputElement>(null);
@@ -100,10 +129,15 @@ export function KeyImport({
   return (
     <OnboardingScreen
       labelledBy="welcome-title"
+      next={next}
       intro={
         busy ? (
           <div className={`${styles.importContent} items-center`}>
-            <SetupProgress label="Importing your key…" />
+            <SetupProgress
+              label={
+                findingLegacy ? "Finding your identity…" : "Importing your key…"
+              }
+            />
           </div>
         ) : (
           <>
@@ -199,6 +233,39 @@ export function KeyImport({
                   </p>
                 )}
               </div>
+              {onFindLegacy && (
+                <div className="flex flex-col gap-2">
+                  <Button
+                    type="button"
+                    variant="link"
+                    onClick={() => void findLegacy()}
+                  >
+                    {legacyFailure
+                      ? "Try again"
+                      : "Don’t have it? Find it on this Mac"}
+                  </Button>
+                  <p className="m-0 text-body-sm text-subtle">
+                    Buzz can check for your old identity and use it to sign you
+                    in. Your Mac may ask you to allow access.
+                  </p>
+                  {legacyFailure && (
+                    <>
+                      <p role="alert" className="m-0 text-body-sm text-danger">
+                        {legacyFailure}
+                      </p>
+                      {onRecoverySignIn && (
+                        <Button
+                          type="button"
+                          variant="link"
+                          onClick={onRecoverySignIn}
+                        >
+                          {recoverySignInLabel}
+                        </Button>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
               {onLost && (
                 <div className="flex justify-start">
                   <Button variant="link" onClick={onLost}>

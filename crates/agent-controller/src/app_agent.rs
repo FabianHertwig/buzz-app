@@ -15,13 +15,13 @@ use std::path::{Path, PathBuf};
 /// (9), a channel member change (9000, 9001), edit (9002), creation (9007),
 /// deletion (9008), join (9021) or leave (9022), typing (20002), an edit of its
 /// own message (40003), a shared note (30023), a channel canvas (40100), a
-/// request to open a DM (41010), a repository announcement (30617) or an
-/// artifact revision (45010). The relay decides which channel changes and
-/// artifact edits it may make. Its profile (0) is the app's, and
-/// its memory (30174) is written by `memory`.
-const KINDS: [u16; 17] = [
-    5, 7, 9, 9000, 9001, 9002, 9007, 9008, 9021, 9022, 20002, 30023, 30617, 40003, 40100, 41010,
-    45010,
+/// pin or unpin (40010, 40011), a request to open a DM (41010), a repository
+/// announcement (30617) or an artifact revision (45010). The relay decides
+/// which channel changes, pins and artifact edits it may make. Its profile (0)
+/// is the app's, and its memory (30174) is written by `memory`.
+const KINDS: [u16; 19] = [
+    5, 7, 9, 9000, 9001, 9002, 9007, 9008, 9021, 9022, 20002, 30023, 30617, 40003, 40010, 40011,
+    40100, 41010, 45010,
 ];
 
 /// Content of a live channel Canvas (40100), in UTF-8 bytes. Mirrors
@@ -30,15 +30,27 @@ pub const LIVE_CANVAS_BYTES: usize = 256 * 1024;
 /// The largest complete signed Canvas event: the relay's 512 KiB frame less
 /// the `["EVENT",…]` wrapper. Mirrors `CANVAS_MAX_EVENT_BYTES`.
 pub const CANVAS_MAX_EVENT_BYTES: usize = 512 * 1024 - 16;
+/// Maximum UTF-8 content for a NIP-AR revision.
+pub const ARTIFACT_CONTENT_BYTES: usize = 256 * 1024;
+/// The corresponding signed NIP-AR artifact limit.
+pub const ARTIFACT_MAX_EVENT_BYTES: usize = 512 * 1024 - 16;
+
+pub fn signing_limit(kind: u16) -> usize {
+    match kind {
+        40100 => CANVAS_MAX_EVENT_BYTES,
+        45010 => ARTIFACT_MAX_EVENT_BYTES,
+        _ => 64 * 1024,
+    }
+}
 
 /// Whether an event of `kind` with `content` and `tags` is within the bounds
-/// an agent's or a paired tool's events are signed under: Canvas content up to [`LIVE_CANVAS_BYTES`], other
+/// an agent's or a paired tool's events are signed under: Canvas and artifact content up to 256 KiB, other
 /// content up to 64 KiB, and at most 256 tags of 4 KiB.
 pub fn bounded(kind: u16, content: &str, tags: &[Vec<String>]) -> Result<()> {
-    let content_limit = if kind == 40100 {
-        LIVE_CANVAS_BYTES
-    } else {
-        64 * 1024
+    let content_limit = match kind {
+        40100 => LIVE_CANVAS_BYTES,
+        45010 => ARTIFACT_CONTENT_BYTES,
+        _ => 64 * 1024,
     };
     if content.len() > content_limit
         || tags.len() > 256
@@ -51,14 +63,14 @@ pub fn bounded(kind: u16, content: &str, tags: &[Vec<String>]) -> Result<()> {
     Ok(())
 }
 
-/// Escaping can carry Canvas content within its limit past the relay's
+/// Escaping can carry content within its limit past the relay's
 /// frame, so check the complete event once every tag is present.
 pub fn framed(kind: u16, event: serde_json::Value) -> Result<serde_json::Value> {
-    if kind == 40100
+    if matches!(kind, 40100 | 45010)
         && serde_json::to_vec(&event)
             .map_err(|_| "Invalid agent event")?
             .len()
-            > CANVAS_MAX_EVENT_BYTES
+            > signing_limit(kind)
     {
         return Err("Event is too large".into());
     }
@@ -243,6 +255,12 @@ impl AppAgent {
         self.profile.as_ref().is_some_and(|last| {
             last.name == self.name && last.picture == self.picture && last.about == self.about
         })
+    }
+    /// Whether to publish its profile: when it changed, or when `force` asks
+    /// to republish the same one, for example so the relay's latest profile
+    /// carries the saved owner proof again before an owner archives it.
+    pub fn profile_due(&self, force: bool) -> bool {
+        force || !self.profile_is_current()
     }
     /// Its profile as this row describes it, replacing the last one accepted.
     pub fn profile_event(&self, key: &Secret) -> Result<serde_json::Value> {
@@ -1267,9 +1285,7 @@ impl AppAgents {
             return Ok(());
         };
         // Under the keys lock, a joining row is no Join under way.
-        let last = !rows
-            .iter()
-            .any(|other| other.relay != relay && other.live(pubkey, &other.relay));
+        let last = last_membership(&rows, pubkey, relay);
         let unfinished: Vec<&AppAgent> = rows
             .iter()
             .filter(|other| {
@@ -1298,6 +1314,12 @@ impl AppAgents {
             Ok(())
         })
     }
+    /// Whether removing it from the community at `relay` leaves it in none:
+    /// as `remove` decides, so unfinished joins elsewhere don't count.
+    pub fn is_last_membership(&self, pubkey: &str, relay: &str) -> Result<bool> {
+        let relay = canonical_relay(relay)?;
+        Ok(last_membership(&self.list()?, pubkey, &relay))
+    }
     /// Deletes every key it still has, as an erase that removes agents does
     /// before the rows go with app data. Absence is success, so it repeats safely.
     pub fn delete_keys(&self, credentials: &dyn Credentials) -> Result<()> {
@@ -1316,6 +1338,12 @@ impl AppAgents {
             Ok(())
         })
     }
+}
+
+fn last_membership(rows: &[AppAgent], pubkey: &str, relay: &str) -> bool {
+    !rows
+        .iter()
+        .any(|other| other.relay != relay && other.live(pubkey, &other.relay))
 }
 
 /// One copy of the app taking an agent out of a community: see

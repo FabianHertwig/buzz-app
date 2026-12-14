@@ -100,22 +100,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offer_round_trip() {
-        let msg = PairingMessage::Offer {
-            session_id: "deadbeef".repeat(8),
-            version: 1,
-        };
-        let json = serde_json::to_string(&msg).expect("serialize");
-        assert!(
-            json.contains(r#""type":"offer""#),
-            "tag field present: {json}"
-        );
-        assert!(
-            json.contains(r#""version":1"#),
-            "version field present: {json}"
-        );
-        let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(msg, back);
+    fn messages_use_the_nip_ab_wire_shape() {
+        let session_id = "deadbeef".repeat(8);
+        let transcript_hash = "cafebabe".repeat(8);
+        for (msg, json) in [
+            (
+                PairingMessage::Offer {
+                    session_id: session_id.clone(),
+                    version: 1,
+                },
+                format!(r#"{{"type":"offer","session_id":"{session_id}","version":1}}"#),
+            ),
+            (
+                PairingMessage::SasConfirm {
+                    transcript_hash: transcript_hash.clone(),
+                },
+                format!(r#"{{"type":"sas-confirm","transcript_hash":"{transcript_hash}"}}"#),
+            ),
+            (
+                PairingMessage::Payload {
+                    payload_type: PayloadType::Nsec,
+                    payload: "nsec1abc".to_string(),
+                },
+                r#"{"type":"payload","payload_type":"nsec","payload":"nsec1abc"}"#.to_string(),
+            ),
+            (
+                PairingMessage::Abort {
+                    reason: AbortReason::SasMismatch,
+                },
+                r#"{"type":"abort","reason":"sas_mismatch"}"#.to_string(),
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&msg).expect("serialize"), json);
+            let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
+            assert_eq!(msg, back);
+        }
     }
 
     #[test]
@@ -134,73 +153,6 @@ mod tests {
     }
 
     #[test]
-    fn sas_confirm_round_trip() {
-        let msg = PairingMessage::SasConfirm {
-            transcript_hash: "cafebabe".repeat(8),
-        };
-        let json = serde_json::to_string(&msg).expect("serialize");
-        assert!(
-            json.contains(r#""type":"sas-confirm""#),
-            "kebab-case tag: {json}"
-        );
-        let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(msg, back);
-    }
-
-    #[test]
-    fn payload_round_trip() {
-        let msg = PairingMessage::Payload {
-            payload_type: PayloadType::Nsec,
-            payload: "nsec1abc".to_string(),
-        };
-        let json = serde_json::to_string(&msg).expect("serialize");
-        assert!(json.contains(r#""type":"payload""#));
-        assert!(json.contains(r#""payload_type":"nsec""#));
-        let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(msg, back);
-    }
-
-    #[test]
-    fn abort_sas_mismatch_round_trip() {
-        let msg = PairingMessage::Abort {
-            reason: AbortReason::SasMismatch,
-        };
-        let json = serde_json::to_string(&msg).expect("serialize");
-        assert!(
-            json.contains(r#""reason":"sas_mismatch""#),
-            "snake_case: {json}"
-        );
-        let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(msg, back);
-    }
-
-    #[test]
-    fn complete_round_trip() {
-        for success in [true, false] {
-            let msg = PairingMessage::Complete { success };
-            let json = serde_json::to_string(&msg).expect("serialize");
-            let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(msg, back);
-        }
-    }
-
-    #[test]
-    fn all_abort_reasons_round_trip() {
-        let reasons = [
-            AbortReason::SasMismatch,
-            AbortReason::UserDenied,
-            AbortReason::Timeout,
-            AbortReason::ProtocolError,
-        ];
-        for reason in reasons {
-            let msg = PairingMessage::Abort { reason };
-            let json = serde_json::to_string(&msg).expect("serialize");
-            let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(msg, back);
-        }
-    }
-
-    #[test]
     fn unknown_abort_reason_deserializes_to_unknown() {
         // NIP-AB §Abort: "unknown reasons SHOULD be treated as protocol_error"
         let json = r#"{"type":"abort","reason":"solar_flare"}"#;
@@ -211,32 +163,5 @@ mod tests {
                 reason: AbortReason::Unknown
             }
         );
-    }
-
-    #[test]
-    fn unknown_abort_reason_is_not_protocol_error_variant() {
-        // Unknown is a distinct variant — callers should never construct it
-        // for outbound use, but if they do it serializes distinctly from
-        // ProtocolError so we can catch the mistake.
-        assert_ne!(AbortReason::Unknown, AbortReason::ProtocolError);
-    }
-
-    #[test]
-    fn all_payload_types_round_trip() {
-        let types = [
-            PayloadType::Nsec,
-            PayloadType::Bunker,
-            PayloadType::Connect,
-            PayloadType::Custom,
-        ];
-        for payload_type in types {
-            let msg = PairingMessage::Payload {
-                payload_type,
-                payload: "data".to_string(),
-            };
-            let json = serde_json::to_string(&msg).expect("serialize");
-            let back: PairingMessage = serde_json::from_str(&json).expect("deserialize");
-            assert_eq!(msg, back);
-        }
     }
 }

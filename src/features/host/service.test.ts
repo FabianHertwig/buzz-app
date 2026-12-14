@@ -1,7 +1,9 @@
 import { Context } from "@deepseek-ai/cordis";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { HostService, type Host } from "./service";
+import { bundledFileWrites, HostService, type Host } from "./service";
+import { bundledOwner } from "../../plugins/provenance";
+import { runtimePerformance } from "../developer/runtime-performance";
 
 vi.mock("@tauri-apps/api/core", () => ({
   isTauri: vi.fn(),
@@ -164,6 +166,18 @@ it.each(["different owner", "nonempty conditions", "malformed signature"])(
   },
 );
 
+it("copies a plugin's text through Buzz's clipboard, natively on macOS", async () => {
+  const { plugin } = pluginContext();
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  await plugin.host.writeClipboardText?.("x²");
+  expect(invoke).toHaveBeenCalledWith("clipboard_write_text", { text: "x²" });
+  const writeText = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("navigator", { platform: "Win32", clipboard: { writeText } });
+  await plugin.host.writeClipboardText?.("y");
+  expect(writeText).toHaveBeenCalledWith("y");
+  expect(invoke).toHaveBeenCalledTimes(1);
+});
+
 it("uses the calling plugin identity and preserves bounded command output", async () => {
   const { plugin } = pluginContext();
   vi.mocked(invoke).mockResolvedValue("ready \n");
@@ -279,10 +293,69 @@ it("reads files and resolves directories as the calling plugin", async () => {
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /No such file/,
   );
+  vi.mocked(invoke).mockResolvedValueOnce("/home/me/work");
+  await expect(
+    plugin.host.resolveDirectory?.("~/work", { create: false }),
+  ).resolves.toBe("/home/me/work");
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_resolve_directory", {
+    id: "example.plugin",
+    revision: "abc",
+    path: "~/work",
+    create: false,
+  });
   vi.mocked(isTauri).mockReturnValue(false);
   await expect(plugin.host.readFile?.("/notes.md")).rejects.toThrow(
     /desktop plugin/,
   );
+});
+
+it("lists the binding's configured repositories folder as the calling plugin, never a path it names", async () => {
+  const viewer = "a".repeat(64);
+  const stored = new Map<string, string>();
+  vi.stubGlobal("localStorage", {
+    getItem: (key: string) => stored.get(key) ?? null,
+  });
+  const { root, plugin } = pluginContext();
+  const binding = {
+    scope: `https://one.example:${viewer}`,
+    viewer,
+    incarnation: "1",
+  };
+  const rows = [
+    { name: "app", path: "/home/me/code/app", displayPath: "~/code/app" },
+  ];
+  const { signal } = new AbortController();
+  vi.mocked(invoke).mockResolvedValue(rows);
+  await expect(plugin.host.repositoryFolders?.(binding, signal)).resolves.toBe(
+    rows,
+  );
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_repository_folders", {
+    id: "example.plugin",
+    revision: "abc",
+    path: "~/.buzz/REPOS",
+  });
+  stored.set(
+    `buzz-community-repositories.v1:${JSON.stringify(["https://one.example", viewer])}`,
+    "~/code",
+  );
+  await plugin.host.repositoryFolders?.(binding, signal);
+  expect(invoke).toHaveBeenLastCalledWith("plugin_host_repository_folders", {
+    id: "example.plugin",
+    revision: "abc",
+    path: "~/code",
+  });
+  vi.mocked(invoke).mockClear();
+  await expect(
+    plugin.host.repositoryFolders?.({ ...binding, scope: "none" }, signal),
+  ).rejects.toThrow(/community and account/);
+  await expect(root.host.repositoryFolders?.(binding, signal)).rejects.toThrow(
+    /desktop plugin/,
+  );
+  vi.mocked(isTauri).mockReturnValue(false);
+  await expect(
+    plugin.host.repositoryFolders?.(binding, signal),
+  ).rejects.toThrow(/desktop plugin/);
+  expect(invoke).not.toHaveBeenCalled();
 });
 
 it("starts a declared process as the calling plugin and streams it", async () => {
@@ -552,6 +625,64 @@ it.each([false, true])(
     await expect(server?.closed).resolves.toBeUndefined();
   },
 );
+
+it("counts actual plugin MCP reply encoding without retaining its contents", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal(
+    "document",
+    Object.assign(new EventTarget(), {
+      hidden: false,
+      visibilityState: "visible",
+    }),
+  );
+  const lifetime = new AbortController();
+  try {
+    const { plugin } = pluginContext();
+    vi.mocked(invoke).mockResolvedValue({
+      handle: 4,
+      url: "http://127.0.0.1:5000/mcp",
+      token: "secret",
+    });
+    const reply = {
+      jsonrpc: "2.0",
+      id: 9,
+      result: { private: "private message" },
+    };
+    const server = await plugin.host.serveMcp?.(async () => reply);
+    const [, serve] = vi.mocked(invoke).mock.calls[0] as [
+      string,
+      { onEvent: { onmessage(event: unknown): void } },
+    ];
+    const pending = runtimePerformance.capture(1000, () => () => {}, [
+      lifetime.signal,
+    ]);
+    serve.onEvent.onmessage({
+      type: "message",
+      request: 1,
+      body: '{"jsonrpc":"2.0","id":9,"method":"ping"}',
+    });
+    await vi.waitFor(() =>
+      expect(invoke).toHaveBeenCalledWith("plugin_host_mcp_reply", {
+        id: "example.plugin",
+        handle: 4,
+        request: 1,
+        body: JSON.stringify(reply),
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(1000);
+    const encoded = JSON.stringify(await pending);
+    expect(JSON.parse(encoded).mcpReplies).toMatchObject({
+      count: 1,
+      codeUnits: 63,
+      failed: 0,
+    });
+    expect(encoded).not.toContain("private message");
+    await server?.close();
+  } finally {
+    lifetime.abort();
+    vi.useRealTimers();
+  }
+});
 
 it("answers a failed MCP request with a JSON-RPC error", async () => {
   const { plugin } = pluginContext();
@@ -1003,6 +1134,34 @@ it("returns a non-text body view without a clone, accepts empty bodies and never
   }
 });
 
+it("reads a public page's preview through its own command and validates the timeout first", async () => {
+  const { fiber, host } = await oncePlugin();
+  const page = { status: 200, preview: { title: "Example" } };
+  vi.mocked(invoke).mockResolvedValueOnce(page);
+  try {
+    await expect(
+      host.readPage?.("https://example.test/", { timeoutMs: 5000 }),
+    ).resolves.toEqual(page);
+    expect(vi.mocked(invoke).mock.calls).toEqual([
+      [
+        "plugin_host_read_page",
+        {
+          id: "example.plugin",
+          revision: "abc",
+          url: "https://example.test/",
+          timeoutMs: 5000,
+        },
+      ],
+    ]);
+    for (const timeoutMs of [0, 1.5, 30001])
+      await expect(
+        host.readPage?.("https://example.test/", { timeoutMs }),
+      ).rejects.toThrow("Invalid page request");
+    expect(invoke).toHaveBeenCalledTimes(1);
+  } finally {
+    await fiber.dispose();
+  }
+});
 it("refuses fallback arrays and corrupted frames before returning any bytes", async () => {
   const { fiber, host } = await oncePlugin();
   const wrongLength = byteFrame();
@@ -1616,4 +1775,435 @@ it("preserves requestOnce owner-first errors and matches upload owner wording", 
     }),
   ).rejects.toThrow(ownerError);
   expect(invoke).not.toHaveBeenCalled();
+});
+
+it("keeps an asynchronous streamed message together with queued writes", async () => {
+  const { plugin } = pluginContext();
+  vi.mocked(invoke).mockResolvedValueOnce(7);
+  const process = await plugin.host.spawn?.("agent");
+  if (!process?.writeStream) throw new Error("Missing streaming process");
+  const pieces: string[] = [];
+  vi.mocked(invoke).mockImplementation(async (_command, args) => {
+    pieces.push((args as { data: string }).data);
+  });
+  let release!: () => void;
+  const held = new Promise<void>((r) => {
+    release = r;
+  });
+  const stream = process.writeStream(
+    (async function* () {
+      yield "first";
+      await held;
+      yield "last\n";
+    })(),
+  );
+  const next = process.write("next\n");
+  await vi.waitFor(() => expect(pieces).toEqual(["first"]));
+  release();
+  await Promise.all([stream, next]);
+  expect(pieces).toEqual(["first", "last\n", "next\n"]);
+});
+
+it("stops a process after a failed streamed frame and rejects queued writes", async () => {
+  const { plugin } = pluginContext();
+  vi.mocked(invoke).mockResolvedValueOnce(7);
+  const process = await plugin.host.spawn?.("agent");
+  if (!process?.writeStream) throw new Error("Missing streaming process");
+  const pieces: string[] = [];
+  vi.mocked(invoke).mockImplementation(async (command, args) => {
+    if (command === "plugin_host_process_write")
+      pieces.push((args as { data: string }).data);
+  });
+  const failed = process.writeStream(
+    (async function* () {
+      yield "partial";
+      throw new Error("read failed");
+    })(),
+  );
+  const next = process.write("next\n");
+  await expect(failed).rejects.toThrow("read failed");
+  await expect(next).rejects.toThrow("read failed");
+  expect(pieces).toEqual(["partial"]);
+  expect(invoke).toHaveBeenCalledWith(
+    "plugin_host_process_kill",
+    expect.objectContaining({ handle: 7 }),
+  );
+});
+
+it("requires native acknowledgement for release-after-send saves without retry", async () => {
+  const { fiber, host } = await oncePlugin();
+  try {
+    const input = { sha256: byteHash, releaseAfterSend: true };
+    vi.mocked(invoke).mockResolvedValueOnce(byteSaved);
+    await expect(host.saveBytes?.(new Uint8Array(3), input)).rejects.toThrow(
+      "possibly saved",
+    );
+    expect(invoke).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(invoke).mock.calls[0]?.[2]?.headers).toMatchObject({
+      "x-buzz-release-after-send": "1",
+    });
+    vi.mocked(invoke).mockResolvedValueOnce({
+      ...byteSaved,
+      releaseAfterSend: true,
+    });
+    await expect(
+      host.saveBytes?.(new Uint8Array(3), input),
+    ).resolves.toMatchObject({ releaseAfterSend: true });
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+it("validates the release flag before IPC and omits false", async () => {
+  const { fiber, host } = await oncePlugin();
+  try {
+    for (const flag of [null, 1, "true", {}]) {
+      const input = { sha256: byteHash, releaseAfterSend: flag as boolean };
+      await expect(host.saveBytes?.(new Uint8Array(3), input)).rejects.toThrow(
+        "Invalid",
+      );
+    }
+    expect(invoke).not.toHaveBeenCalled();
+    vi.mocked(invoke).mockResolvedValueOnce(byteSaved);
+    await host.saveBytes?.(new Uint8Array(3), {
+      sha256: byteHash,
+      releaseAfterSend: false,
+    });
+    expect(vi.mocked(invoke).mock.calls[0]?.[2]?.headers).not.toHaveProperty(
+      "x-buzz-release-after-send",
+    );
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+it.each([undefined, false, "true", 1])(
+  "rejects %s release acknowledgement without fallback or retry",
+  async (ack) => {
+    const { host, fiber } = await oncePlugin();
+    try {
+      vi.mocked(invoke).mockResolvedValueOnce({
+        ...byteSaved,
+        releaseAfterSend: ack,
+      });
+      await expect(
+        host.saveBytes?.(new Uint8Array(3), {
+          sha256: byteHash,
+          releaseAfterSend: true,
+        }),
+      ).rejects.toThrow("possibly saved");
+      expect(invoke).toHaveBeenCalledOnce();
+    } finally {
+      await fiber.dispose();
+    }
+  },
+);
+
+it("renderer disposal suppresses an opted-in acknowledgement without claiming native cancellation", async () => {
+  const { host, fiber } = await oncePlugin();
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockImplementation(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const pending = host.saveBytes?.(new Uint8Array(3), {
+    sha256: byteHash,
+    releaseAfterSend: true,
+  });
+  await fiber.dispose();
+  finish({ ...byteSaved, releaseAfterSend: true });
+  await expect(pending).rejects.toThrow("inactive");
+  expect(invoke).toHaveBeenCalledExactlyOnceWith(
+    "plugin_host_save_bytes",
+    expect.any(Uint8Array),
+    expect.anything(),
+  );
+});
+
+function gatewayContext(
+  webhookGateway: boolean,
+  memberships = ["https://relay.example.com"],
+) {
+  const root = new Context();
+  new HostService(root);
+  root.provide("communityReader", {
+    snapshot: () => ({ memberships: memberships.map((id) => ({ id })) }),
+  } as unknown as Context["communityReader"]);
+  return root.extend({
+    pluginOwner: { id: "example.plugin", revision: "abc", webhookGateway },
+  });
+}
+
+function grantedGateway() {
+  const gateway = gatewayContext(true).host.webhookGateway;
+  if (!gateway) throw new Error("Expected the webhook gateway");
+  return gateway;
+}
+
+it("offers the webhook gateway only to a granted plugin on desktop", () => {
+  expect(gatewayContext(true).host.webhookGateway).toBeDefined();
+  expect(gatewayContext(false).host.webhookGateway).toBeUndefined();
+  expect(pluginContext().plugin.host.webhookGateway).toBeUndefined();
+  vi.mocked(isTauri).mockReturnValue(false);
+  expect(gatewayContext(true).host.webhookGateway).toBeUndefined();
+});
+
+it("calls the native webhook gateway with the plugin's identity and no URL", async () => {
+  const gateway = grantedGateway();
+  vi.mocked(invoke)
+    .mockResolvedValueOnce("https://hooks.example.com")
+    .mockResolvedValueOnce({
+      id: "assigned",
+      delivery_url: "https://hooks.example.com/webhooks/assigned",
+    })
+    .mockResolvedValueOnce({
+      delivery_url: "https://hooks.example.com/webhooks/x",
+    })
+    .mockResolvedValueOnce({ has_secret: true, revision: 2 });
+  expect(await gateway.discover("https://relay.example.com")).toBe(
+    "https://hooks.example.com",
+  );
+  const body = { provider: "pagerduty", revision: 1 };
+  expect(
+    await gateway.createIntegration("https://relay.example.com", body),
+  ).toEqual({
+    id: "assigned",
+    delivery_url: "https://hooks.example.com/webhooks/assigned",
+  });
+  expect(
+    await gateway.putIntegration("https://relay.example.com", "an-id", body),
+  ).toEqual({ delivery_url: "https://hooks.example.com/webhooks/x" });
+  const secret = { operation_id: "op", revision: 2, secret: "s3cret" };
+  expect(
+    await gateway.putIntegrationSecret(
+      "https://relay.example.com",
+      "an-id",
+      secret,
+    ),
+  ).toEqual({ has_secret: true, revision: 2 });
+  const grant = { id: "example.plugin", revision: "abc" };
+  expect(invoke).toHaveBeenNthCalledWith(1, "webhook_gateway_discover", {
+    ...grant,
+    relay: "https://relay.example.com",
+  });
+  expect(invoke).toHaveBeenNthCalledWith(
+    2,
+    "webhook_gateway_create_integration",
+    {
+      ...grant,
+      relay: "https://relay.example.com",
+      body,
+    },
+  );
+  expect(invoke).toHaveBeenNthCalledWith(3, "webhook_gateway_put_integration", {
+    ...grant,
+    relay: "https://relay.example.com",
+    integrationId: "an-id",
+    body,
+  });
+  expect(invoke).toHaveBeenNthCalledWith(
+    4,
+    "webhook_gateway_put_integration_secret",
+    {
+      ...grant,
+      relay: "https://relay.example.com",
+      integrationId: "an-id",
+      body: secret,
+    },
+  );
+});
+
+it("rejects a webhook gateway failure with its status and error code", async () => {
+  const gateway = grantedGateway();
+  vi.mocked(invoke)
+    .mockRejectedValueOnce({
+      status: 403,
+      code: "not_owner",
+      message: "The webhook gateway rejected the request",
+    })
+    .mockRejectedValueOnce({
+      status: 409,
+      code: "stale_revision",
+      current: 4,
+      message: "The webhook gateway rejected the request",
+    })
+    .mockRejectedValueOnce({ status: null, code: null, message: "No gateway" })
+    .mockRejectedValueOnce("Plugin was disabled");
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "The webhook gateway rejected the request",
+    status: 403,
+    code: "not_owner",
+    current: null,
+  });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({ status: 409, code: "stale_revision", current: 4 });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "No gateway",
+    status: null,
+    code: null,
+    current: null,
+  });
+  await expect(
+    gateway.putIntegration("https://relay.example.com", "an-id", {}),
+  ).rejects.toMatchObject({
+    message: "Plugin was disabled",
+    status: null,
+    code: null,
+  });
+});
+
+it("refuses a relay that isn't one of the user's communities before any native call", async () => {
+  const gateway = gatewayContext(true, [
+    "wss://relay.example.com",
+    "https://other.example.com",
+  ]).host.webhookGateway;
+  if (!gateway) throw new Error("Expected the webhook gateway");
+  vi.mocked(invoke).mockResolvedValue(null);
+  for (const relay of [
+    "https://attacker.example",
+    "https://relay.example.com/path",
+    "https://user@relay.example.com",
+    "http://relay.example.com",
+    "relay.example.com",
+  ]) {
+    await expect(gateway.discover(relay)).rejects.toMatchObject({
+      status: null,
+      code: null,
+      current: null,
+    });
+    await expect(
+      gateway.putIntegration(relay, "an-id", {}),
+    ).rejects.toMatchObject({ status: null, code: null });
+    await expect(
+      gateway.putIntegrationSecret(relay, "an-id", { secret: "s3cret" }),
+    ).rejects.toMatchObject({ status: null, code: null });
+  }
+  expect(invoke).not.toHaveBeenCalled();
+  await gateway.discover("wss://RELAY.example.com/");
+  expect(invoke).toHaveBeenCalledWith("webhook_gateway_discover", {
+    id: "example.plugin",
+    revision: "abc",
+    relay: "https://relay.example.com",
+  });
+});
+
+it("posts an immutable raw byte snapshot and decodes the binary response frame", async () => {
+  const { fiber, host } = await oncePlugin();
+  const payload = new Uint8Array([0x00, 0x0a, 0xff, 0xfe]);
+  const postInput = {
+    url: "https://api.example.test/ingest",
+    headers: { "Content-Type": "application/x-protobuf", "X-Note": "café" },
+    timeoutMs: 15_000,
+  };
+  const frame = byteFrame(new Uint8Array([0x08, 0x96, 0x01, 0xff]), {
+    status: 202,
+    headers: { "content-type": "application/x-protobuf" },
+  });
+  vi.mocked(invoke)
+    .mockResolvedValueOnce(frame)
+    .mockResolvedValueOnce(
+      byteFrame(new Uint8Array(), { status: 204, headers: {} }),
+    );
+  try {
+    const pending = host.postBytes?.(payload, postInput);
+    payload.fill(1);
+    const result = await pending;
+    expect(result).toMatchObject({
+      status: 202,
+      headers: { "content-type": "application/x-protobuf" },
+    });
+    expect(result?.body).toEqual(new Uint8Array([0x08, 0x96, 0x01, 0xff]));
+    expect(result?.body.buffer).toBe(frame);
+    const [command, body, options] = vi.mocked(invoke).mock.calls[0] ?? [];
+    expect(command).toBe("plugin_host_post_bytes");
+    expect(body).toEqual(new Uint8Array([0x00, 0x0a, 0xff, 0xfe]));
+    const header = new Headers(options?.headers).get("x-buzz-post-bytes");
+    expect(header).toMatch(/^[\x20-\x7e]+$/);
+    expect(JSON.parse(header ?? "")).toEqual({
+      id: "example.plugin",
+      revision: "abc",
+      request: postInput,
+    });
+    // Accepts an empty request body and empty response body.
+    const empty = await host.postBytes?.(new Uint8Array(), {
+      url: "https://api.example.test/ingest",
+    });
+    expect(empty?.status).toBe(204);
+    expect(empty?.body.length).toBe(0);
+  } finally {
+    await fiber.dispose();
+  }
+});
+
+it("validates postBytes inputs, desktop ownership, and disposal before/after IPC", async () => {
+  const { root, plugin } = pluginContext();
+  const input = { url: "https://api.example.test/ingest" };
+  await expect(
+    root.host.postBytes?.(new Uint8Array([1]), input),
+  ).rejects.toThrow("Byte requests require an installed desktop plugin");
+  vi.mocked(isTauri).mockReturnValueOnce(false);
+  await expect(
+    plugin.host.postBytes?.(new Uint8Array([1]), input),
+  ).rejects.toThrow("Byte requests require an installed desktop plugin");
+  for (const badBytes of [new Uint8Array(1024 * 1024 + 1), [1, 2]]) {
+    await expect(
+      plugin.host.postBytes?.(badBytes as Uint8Array, input),
+    ).rejects.toThrow("Invalid byte post request");
+  }
+  for (const timeoutMs of [0, 1.5, 180_001]) {
+    await expect(
+      plugin.host.postBytes?.(new Uint8Array([1]), { ...input, timeoutMs }),
+    ).rejects.toThrow("Invalid byte post request");
+  }
+  await expect(
+    plugin.host.postBytes?.(new Uint8Array([1]), {
+      url: "https://api.example.test/ingest",
+      headers: { "X-Big": "x".repeat(16 * 1024) },
+    }),
+  ).rejects.toThrow("Byte post metadata is too large");
+  expect(invoke).not.toHaveBeenCalled();
+
+  const { fiber, host } = await oncePlugin();
+  let finish!: (value: unknown) => void;
+  vi.mocked(invoke).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  const pending = host.postBytes?.(new Uint8Array([1]), input);
+  await fiber.dispose();
+  finish(byteFrame());
+  await expect(pending).rejects.toThrow("inactive");
+});
+
+it("gives a plugin's own host its file writes, and nothing else any", async () => {
+  const root = new Context();
+  new HostService(root);
+  let host!: Host;
+  await root
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.codex", revision: "bundled" }),
+    })
+    .plugin({
+      inject: ["host"],
+      apply: (ctx: Context) => {
+        host = ctx.host;
+      },
+    });
+  vi.mocked(invoke).mockResolvedValue(undefined);
+  await bundledFileWrites(host)?.removeFile("/a");
+  expect(invoke).toHaveBeenCalledWith("plugin_host_remove_file", {
+    id: "buzz.codex",
+    revision: "bundled",
+    path: "/a",
+  });
+  expect(bundledFileWrites({ ...host })).toBeUndefined();
 });

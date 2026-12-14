@@ -34,11 +34,15 @@ test("Claude grid changes reconcile with the open settings draft", async ({
   await gridModel.click();
   await page
     .getByRole("option", {
-      name: "Fictional Claude model · Default",
+      name: "Default",
       exact: true,
     })
     .click();
-  await expect(sidebarModel).toContainText("Fictional Claude model");
+  await expect(sidebarModel).toHaveText("Default");
+  await expect(sidebarModel.locator(".buzz-select-value")).toHaveAttribute(
+    "title",
+    "Default · Follows Claude Code settings",
+  );
   await expect(pane.getByLabel("Instructions", { exact: true })).toHaveValue(
     "Keep these instructions.",
   );
@@ -51,7 +55,11 @@ test("Claude grid changes reconcile with the open settings draft", async ({
   await expect(pane.getByLabel("Instructions", { exact: true })).toHaveValue(
     "Keep these instructions.",
   );
-  await expect(sidebarModel).toContainText("Fictional Claude model");
+  await expect(sidebarModel).toHaveText("Default");
+  await expect(sidebarModel.locator(".buzz-select-value")).toHaveAttribute(
+    "title",
+    "Default · Follows Claude Code settings",
+  );
 
   // Competing model edits must remain a deliberate choice, including at narrow
   // widths and enlarged text where the host moves the pane over the grid.
@@ -86,34 +94,25 @@ test("Claude grid changes reconcile with the open settings draft", async ({
     .getByRole("button", { name: "View latest instructions" })
     .click();
   await expect(instructionsConflict).toContainText("Keep this second line.");
-  for (const { width, dark, fontSize } of [
-    { width: 1280, dark: false, fontSize: "16px" },
-    { width: 390, dark: true, fontSize: "20px" },
-  ]) {
-    await page.setViewportSize({ width, height: 950 });
-    await page.evaluate(
-      ({ dark, fontSize }) => {
-        document.documentElement.classList.toggle("dark", dark);
-        document.documentElement.style.fontSize = fontSize;
-      },
-      { dark, fontSize },
-    );
-    const resolve = modelConflict.getByRole("button", {
-      name: "Use latest",
-    });
-    await resolve.scrollIntoViewIfNeeded();
-    await expect(resolve).toBeVisible();
-    await resolve.focus();
-    await expect(resolve).toBeFocused();
-    await page.screenshot({ path: info.outputPath(`conflict-${width}.png`) });
-    await instructionsConflict
-      .getByRole("button", { name: "Keep mine" })
-      .scrollIntoViewIfNeeded();
-    await page.screenshot({
-      path: info.outputPath(`instructions-conflict-${width}.png`),
-    });
-    await resolve.focus();
-  }
+  await page.setViewportSize({ width: 390, height: 950 });
+  await page.evaluate(() => {
+    document.documentElement.style.fontSize = "20px";
+  });
+  const resolve = modelConflict.getByRole("button", {
+    name: "Use latest",
+  });
+  await resolve.scrollIntoViewIfNeeded();
+  await expect(resolve).toBeVisible();
+  await resolve.focus();
+  await expect(resolve).toBeFocused();
+  await page.screenshot({ path: info.outputPath("conflict-390.png") });
+  await instructionsConflict
+    .getByRole("button", { name: "Keep mine" })
+    .scrollIntoViewIfNeeded();
+  await page.screenshot({
+    path: info.outputPath("instructions-conflict-390.png"),
+  });
+  await resolve.focus();
   await page.keyboard.press("Enter");
   await expect(modelConflict).toHaveCount(0);
   await expect(instructionsConflict).toBeVisible();

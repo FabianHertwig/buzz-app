@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createRelayReader } from "./reader";
+import { ACTIVE_READS, createRelayReader } from "./reader";
 import { flush, scriptedTransport } from "./testing";
 
 const owners: ReturnType<typeof createRelayReader>[] = [];
@@ -121,8 +121,6 @@ it("supports the desktop's ID, reference, address, and application-data reads wi
       kinds: [40002, 9],
       "#e": ["root"],
       depth_limit: 10,
-      thread_cursor: 100,
-      thread_cursor_id: "reply",
       limit: 80,
     },
     {
@@ -174,17 +172,18 @@ it("preserves ordered bridge extensions and distinguishes their request identity
 it("fresh reads retain scheduler bounds but never join older or simultaneous equal work", async () => {
   const h = setup();
   const old = h.read(filter("c"));
-  const one = h.read(filter("c"), { fresh: true });
-  const two = h.read(filter("c"), { fresh: true });
-  const three = h.read(filter("c"), { fresh: true });
-  expect(h.pending).toHaveLength(3);
+  const fresh = Array.from({ length: ACTIVE_READS }, () =>
+    h.read(filter("c"), { fresh: true }),
+  );
+  expect(h.pending).toHaveLength(ACTIVE_READS);
   h.next().respond([]);
   await flush();
-  expect(h.pending).toHaveLength(3);
-  h.next().respond([]);
-  h.next().respond([]);
-  h.next().respond([]);
-  await Promise.all([old, one, two, three]);
+  expect(h.pending).toHaveLength(ACTIVE_READS);
+  while (h.pending.length) {
+    h.next().respond([]);
+    await flush();
+  }
+  await Promise.all([old, ...fresh]);
 });
 
 /** Real owner wiring; tests dispatch lifecycle events, never toggle a private gate. */
@@ -463,4 +462,21 @@ it("gives large reads their own deadline; a joining read keeps it", async () => 
   await vi.advanceTimersByTimeAsync(899);
   await failures;
   expect(wire.signal?.aborted).toBe(true);
+});
+
+it("refuses filters past the 64 KiB request budget in UTF-8 bytes", async () => {
+  const { read, next } = setup();
+  const filters = (search: string) => [{ kinds: [9], search, limit: 10 }];
+  const overhead = JSON.stringify(filters("")).length;
+  // Three bytes per character: the most that fit, then one more.
+  const fits = Math.floor((64 * 1024 - overhead) / 3);
+  const accepted = read(filters("€".repeat(fits)));
+  next().respond([]);
+  expect(await accepted).toEqual([]);
+  await expect(read(filters("€".repeat(fits + 1)))).rejects.toThrow(
+    "request budget",
+  );
+  await expect(
+    read(filters("a".repeat(64 * 1024 - overhead + 1))),
+  ).rejects.toThrow("request budget");
 });

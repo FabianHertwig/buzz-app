@@ -1,9 +1,12 @@
+import { viewerMember } from "../relay/membership";
 import {
-  BellIcon,
-  BellSlashIcon,
+  BellMinusIcon,
+  BellPlusIcon,
   EnvelopeIcon,
   EnvelopeOpenIcon,
   PencilSimpleIcon,
+  PinIcon,
+  PinOffIcon,
   TrashIcon,
 } from "../../shared/design-system/icons";
 import {
@@ -24,13 +27,18 @@ import { useConversationPresentation } from "../conversation/ConversationPresent
 import { useAgentOwnerEvidence } from "../profiles/useAgentOwnerEvidence";
 import type { ChannelMessage } from "../relay/contracts";
 import { useListedChannel } from "../relay/listed-channel";
+import { headReadPending } from "../relay/live-recovery";
 import type { RelaySession } from "../relay/session";
 import type { MessageAttention } from "../relay/unread";
 import type { AgentOwnerAuthorization } from "../relay/messages";
 import type { OutgoingEvent } from "../relay/outbox";
+import { PIN_KIND, refusedPinCommand, UNPIN_KIND } from "../relay/pins";
+import { RefusedPin } from "./RefusedPin";
+import { followUpQueue } from "./follow-up-queue";
+import { usePinnedMessages } from "./use-pins";
 import { MessageEditScope, useMessageEditScope } from "./MessageEditScope";
 import { useAfterMessageMenuClose } from "./MessageActionBar";
-import { lastEditableMessage } from "./useMessageEdit";
+import { lastEditableMessage, useCloseAfterPaint } from "./useMessageEdit";
 import { readingDocumentActive } from "./use-reading";
 import styles from "./Messages.module.css";
 
@@ -108,13 +116,11 @@ type MessageVisit = Readonly<{
   session: RelaySession;
   channelId: string | undefined;
   token: object;
-  entryMessageIds: ReadonlySet<string>;
+  /** Unset when the window showed no verified page: the first one defines them. */
+  entryMessageIds: ReadonlySet<string> | undefined;
   entryHistoryComplete: boolean;
   entryReadRevision: number;
-  entryAttention: ReadonlyMap<
-    string,
-    Pick<MessageAttention, "unread" | "forced"> | null
-  >;
+  entryAttention: ReadonlyMap<string, Pick<MessageAttention, "unread"> | null>;
   active: boolean;
   ready: boolean;
   failed: boolean;
@@ -152,19 +158,7 @@ export function useMessageKeyActions(session: RelaySession) {
   const editor = useMessageEditScope();
   return useMemo(() => {
     if (!management) return undefined;
-    const joined = (row: ChannelMessage) => {
-      const channel = session.channels
-        .list()
-        .channels.find((item) => item.id === row.channelId);
-      return channel &&
-        !channel.cached &&
-        (!channel.readOnly || channel.viewerRole === "guest") &&
-        !row.membership &&
-        !row.diff &&
-        (!row.delivery || ["accepted", "seen"].includes(row.delivery))
-        ? channel
-        : undefined;
-    };
+    const joined = (row: ChannelMessage) => joinedChannel(row, session);
     return {
       canDelete(row: ChannelMessage) {
         const channel = joined(row);
@@ -181,15 +175,17 @@ export function useMessageKeyActions(session: RelaySession) {
         management.remove(row, undefined, () => editor?.focusTarget() ?? null);
       },
       canMarkUnread(row: ChannelMessage) {
-        // Coordination between agents is never unread, so it has no read state.
-        if (!joined(row) || row.audience === "agents") return false;
-        const attention = session.unread.attention(row.channelId, row.id);
-        return !attention.unread && !attention.forced;
+        if (!canMarkMessageUnread(row, session)) return false;
+        return !session.unread.attention(row.channelId, row.id).unread;
       },
       markUnread(row: ChannelMessage) {
         management.report(undefined);
         void session.unread
-          .markMessageUnread(row.channelId, row.id)
+          .markUnreadLocal({
+            kind: "message",
+            channelId: row.channelId,
+            messageId: row.id,
+          })
           .catch((cause) =>
             management.report(
               cause instanceof Error
@@ -201,6 +197,52 @@ export function useMessageKeyActions(session: RelaySession) {
     };
   }, [management, editor, session]);
 }
+
+/** Your own messages and coordination between agents are never unread, so
+ * they have no read state. A workflow you own posts as you but isn't you, so
+ * its output keeps read state like anyone else's. */
+const readable = (row: ChannelMessage, session: RelaySession) =>
+  row.audience !== "agents" &&
+  (row.authorId !== session.viewer || !!row.workflowOwnerId);
+
+/** The listed channel of a delivered message the viewer can manage there. */
+function joinedChannel(row: ChannelMessage, session: RelaySession) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === row.channelId);
+  return channel &&
+    !channel.cached &&
+    (!channel.readOnly || channel.viewerRole === "guest") &&
+    !row.membership &&
+    !row.diff &&
+    (!row.delivery || ["accepted", "seen"].includes(row.delivery))
+    ? channel
+    : undefined;
+}
+
+/** Whether the viewer can mark `row` unread, whatever its read state now:
+ * someone else's delivered message in a channel they have joined. */
+export const canMarkMessageUnread = (
+  row: ChannelMessage,
+  session: RelaySession,
+) => readable(row, session) && !!joinedChannel(row, session);
+
+/** A failed or unconfirmed send is still this device's outbox intent. */
+const unsent = (row: ChannelMessage) =>
+  row.delivery === "failed" || row.delivery === "unknown";
+
+/** An unconfirmed send may be discarded here only when no caller still owns its
+ * recovery: a Solo follow-up's queue releases it once its record is gone. */
+const discardable = (
+  session: RelaySession,
+  row: ChannelMessage,
+  item: OutgoingEvent | undefined,
+) =>
+  item?.event.id === row.id &&
+  item.delivery === row.delivery &&
+  (row.delivery === "failed" ||
+    !item.recovery ||
+    followUpQueue(session).discardable(item));
 
 /** Recovery stays outside virtualized rows; each conversation has one edit destination. */
 export function MessageManagement({
@@ -216,34 +258,11 @@ export function MessageManagement({
 }) {
   const presented = useConversationPresentation();
   const [selection, setSelection] = useState<Deletion>();
-  const completions = useRef(new Map<string, () => void>());
   if (!presented && selection) setSelection(undefined);
   const operations = useSyncExternalStore(
     session.outbox?.subscribe ?? noop,
     session.outbox?.snapshot ?? empty,
   );
-  // Receipt/verified echo owns success; journal dismissal is not acceptance.
-  useEffect(() => {
-    const pending = completions.current;
-    const stop = session.outbox?.observeSend((event) =>
-      event.kind === 5
-        ? () => {
-            const done = pending.get(event.id);
-            pending.delete(event.id);
-            done?.();
-          }
-        : undefined,
-    );
-    return () => {
-      stop?.();
-      pending.clear();
-    };
-  }, [session]);
-  useEffect(() => {
-    for (const id of completions.current.keys())
-      if (!operations.some((item) => item.event.id === id))
-        completions.current.delete(id);
-  }, [operations]);
   const deletable = useListedChannel(
     session.channels,
     selection?.row.channelId,
@@ -256,7 +275,7 @@ export function MessageManagement({
   const available =
     !selection ||
     ((!channelId || channelId === selection.row.channelId) &&
-      (selection.row.delivery === "failed" || deletable));
+      (unsent(selection.row) || deletable));
   useEffect(() => {
     if (!available) setSelection(undefined);
   }, [available]);
@@ -268,7 +287,7 @@ export function MessageManagement({
       channel &&
       !channel.cached &&
       session.viewer &&
-      channel.members?.includes(session.viewer)
+      viewerMember(channel, session.viewer)
         ? channel.id
         : undefined,
   );
@@ -278,9 +297,12 @@ export function MessageManagement({
   const captureVisit = () => {
     const window = channelId ? session.channels.window(channelId) : undefined;
     const rows = window?.rows ?? [];
+    // An older page can mark the window verified while the catch-up head read
+    // is still queued or in flight: those rows are not yet the head.
+    const headPending = !!channelId && headReadPending(session.live, channelId);
     const entryAttention = new Map<
       string,
-      Pick<MessageAttention, "unread" | "forced"> | null
+      Pick<MessageAttention, "unread"> | null
     >();
     if (channelId)
       for (const row of rows) {
@@ -289,18 +311,28 @@ export function MessageManagement({
           row.id,
           attention.status === "unknown" || attention.pending
             ? null
-            : { unread: attention.unread, forced: attention.forced },
+            : { unread: attention.unread },
         );
       }
     return {
       session,
       channelId,
       visitChannelId,
-      entryMessageIds: new Set(rows.map((row) => row.id)),
+      // A window first opened this session or evicted since has no rows yet,
+      // and one restored from disk, or whose stream dropped, shows rows its
+      // head read has not verified. Either set would rule out every message
+      // that arrived while the channel was not being followed.
+      entryMessageIds:
+        window?.status === "ready" &&
+        window.freshness === "verified" &&
+        !headPending
+          ? new Set(rows.map((row) => row.id))
+          : undefined,
       entryHistoryComplete:
         window?.status === "ready" &&
         window.freshness === "verified" &&
         !window.refreshing &&
+        !headPending &&
         !window.loadingOlder &&
         !window.hasMore &&
         !window.historyLimited,
@@ -424,17 +456,14 @@ export function MessageManagement({
           session={session}
           selection={selection}
           operations={operations}
-          dispatched={(id, dialog) => {
-            const done = selection.done;
-            if (done && !completions.current.has(id))
-              completions.current.set(id, () =>
-                done(
-                  document.activeElement === document.body ||
-                    !!selection.focus?.()?.contains(document.activeElement) ||
-                    !!dialog?.contains(document.activeElement),
-                ),
-              );
-          }}
+          dispatched={(dialog) =>
+            // The row hides now; MessageManagementStatus owns a failed delete.
+            selection.done?.(
+              document.activeElement === document.body ||
+                !!selection.focus?.()?.contains(document.activeElement) ||
+                !!dialog?.contains(document.activeElement),
+            )
+          }
           close={() => setSelection(undefined)}
         />
       )}
@@ -479,10 +508,8 @@ export function MessageReadStateItem({
     (listener) => session.unread.subscribe(target, listener),
     () => session.unread.snapshot(target),
   );
-  // Coordination between agents is never unread, so it has no read state.
-  if (!management || row.audience === "agents") return null;
-  const attention = session.unread.attention(row.channelId, row.id);
-  const unread = attention.unread || attention.forced;
+  if (!management || !readable(row, session)) return null;
+  const { unread } = session.unread.attention(row.channelId, row.id);
   return (
     <MenuItem
       onClick={() => {
@@ -490,7 +517,7 @@ export function MessageReadStateItem({
         void (
           unread
             ? session.unread.markMessageRead(row.channelId, row.id)
-            : session.unread.markMessageUnread(row.channelId, row.id)
+            : session.unread.markUnreadLocal(target)
         ).catch((cause) =>
           management.report(
             cause instanceof Error
@@ -501,27 +528,36 @@ export function MessageReadStateItem({
       }}
     >
       <MenuIcon>{unread ? <EnvelopeOpenIcon /> : <EnvelopeIcon />}</MenuIcon>
-      {unread ? "Mark read" : "Mark unread"}
+      {unread ? "Mark as read" : "Mark as unread"}
     </MenuItem>
   );
 }
 
+/** A message's management items for one group of its menu: follow, then pin,
+ * in `more`; edit and delete in `edit`. */
 export function MessageManagementItems({
-  row,
-  session,
+  group,
+  ...props
 }: {
   row: ChannelMessage;
   session: RelaySession;
+  group: "more" | "edit";
 }) {
-  return row.delivery === "failed" ? (
-    <UnsentMessageItems row={row} session={session} />
+  if (unsent(props.row))
+    return group === "edit" ? <UnsentMessageItems {...props} /> : null;
+  return group === "more" ? (
+    <>
+      <FollowThreadItem {...props} />
+      <PinMessageItem {...props} />
+    </>
   ) : (
-    <ManagedMessageItems row={row} session={session} />
+    <EditMessageItems {...props} />
   );
 }
 
-/** The relay never stored a failed send, so Delete, which discards it from this
- * device, is its only item, and channel state does not gate it. */
+/** Removing an unsent message discards it from this device, so it is the only
+ * item and channel state does not gate it. An unconfirmed send may have reached
+ * the relay; a caller that owns its recovery confirms it instead. */
 function UnsentMessageItems({
   row,
   session,
@@ -536,7 +572,13 @@ function UnsentMessageItems({
     !management ||
     row.authorId !== session.viewer ||
     row.membership ||
-    row.diff
+    row.diff ||
+    (row.delivery === "unknown" &&
+      !discardable(
+        session,
+        row,
+        management.operations.find((item) => item.event.id === row.id),
+      ))
   )
     return null;
   const remove = () =>
@@ -546,12 +588,14 @@ function UnsentMessageItems({
       <MenuIcon>
         <TrashIcon size={14} />
       </MenuIcon>
-      Delete message
+      {row.delivery === "unknown"
+        ? "Remove from this device"
+        : "Delete message"}
     </MenuItem>
   );
 }
 
-function ManagedMessageItems({
+function FollowThreadItem({
   row,
   session,
 }: {
@@ -559,8 +603,45 @@ function ManagedMessageItems({
   session: RelaySession;
 }) {
   const management = useManagedMessage(row, session);
-  const editor = useMessageEditScope();
-  const afterClose = useAfterMessageMenuClose();
+  const dm = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => channel?.channelType === "dm",
+  );
+  const threadRootId = row.threadRootId ?? row.id;
+  const following = useSyncExternalStore(session.unread.subscribeSync, () =>
+    session.unread.following(row.channelId, threadRootId),
+  );
+  if (!management || dm) return null;
+  return (
+    <MenuItem
+      onClick={() => {
+        management.report(undefined);
+        session.unread
+          .follow(row.channelId, threadRootId, !following)
+          .catch((cause: unknown) =>
+            management.report(
+              cause instanceof Error
+                ? cause.message
+                : "Could not save thread follow. Try again.",
+            ),
+          );
+      }}
+    >
+      <MenuIcon>{following ? <BellMinusIcon /> : <BellPlusIcon />}</MenuIcon>
+      {following ? "Unfollow thread" : "Follow thread"}
+    </MenuItem>
+  );
+}
+
+function PinMessageItem({
+  row,
+  session,
+}: {
+  row: ChannelMessage;
+  session: RelaySession;
+}) {
+  const management = useManagedMessage(row, session);
   const archived = useListedChannel(
     session.channels,
     row.channelId,
@@ -576,9 +657,66 @@ function ManagedMessageItems({
     row.channelId,
     (channel) => !!channel && !channel.readOnly && !channel.cached,
   );
-  const threadRootId = row.threadRootId ?? row.id;
-  const following = useSyncExternalStore(session.unread.subscribeSync, () =>
-    session.unread.following(row.channelId, threadRootId),
+  // A Solo chat has one person, so it offers no pins.
+  const solo = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => channel?.channelType === "solo",
+  );
+  const canPin =
+    !!management &&
+    writable &&
+    !archived &&
+    !solo &&
+    !!session.outbox?.supports(PIN_KIND);
+  const pins = usePinnedMessages(session, canPin ? row.channelId : undefined);
+  if (!management || !canPin || pins.status !== "ready") return null;
+  return (
+    <MenuItem
+      disabled={management.operations.some(
+        (item) =>
+          ["sending", "accepted"].includes(item.delivery) &&
+          [PIN_KIND, UNPIN_KIND].includes(item.event.kind) &&
+          item.event.tags.some(([name, id]) => name === "e" && id === row.id),
+      )}
+      onClick={() => {
+        management.report(undefined);
+        try {
+          session.messages.pin(row.channelId, row.id, !pins.set.has(row.id));
+        } catch (cause) {
+          management.report(
+            cause instanceof Error
+              ? cause.message
+              : "Could not update the pin. Try again.",
+          );
+        }
+      }}
+    >
+      <MenuIcon>{pins.set.has(row.id) ? <PinOffIcon /> : <PinIcon />}</MenuIcon>
+      {`${pins.set.has(row.id) ? "Unpin from" : "Pin to"} ${dm ? "DM" : "channel"}`}
+    </MenuItem>
+  );
+}
+
+function EditMessageItems({
+  row,
+  session,
+}: {
+  row: ChannelMessage;
+  session: RelaySession;
+}) {
+  const management = useManagedMessage(row, session);
+  const editor = useMessageEditScope();
+  const afterClose = useAfterMessageMenuClose();
+  const archived = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => !!channel?.archived,
+  );
+  const writable = useListedChannel(
+    session.channels,
+    row.channelId,
+    (channel) => !!channel && !channel.readOnly && !channel.cached,
   );
   const ownership = useAgentOwnerEvidence(
     session,
@@ -658,25 +796,6 @@ function ManagedMessageItems({
           Delete message
         </MenuItem>
       )}
-      {!dm && (
-        <MenuItem
-          onClick={() => {
-            management.report(undefined);
-            try {
-              session.unread.follow(row.channelId, threadRootId, !following);
-            } catch (cause) {
-              management.report(
-                cause instanceof Error
-                  ? cause.message
-                  : "Could not save thread follow. Try again.",
-              );
-            }
-          }}
-        >
-          <MenuIcon>{following ? <BellSlashIcon /> : <BellIcon />}</MenuIcon>
-          {following ? "Unfollow thread" : "Follow thread"}
-        </MenuItem>
-      )}
     </>
   );
 }
@@ -691,7 +810,7 @@ function DeleteMessageDialog({
   session: RelaySession;
   selection: Deletion;
   operations: readonly OutgoingEvent[];
-  dispatched(id: string, dialog: Element | null): void;
+  dispatched(dialog: Element | null): void;
   close(): void;
 }) {
   const { row, authorization } = selection;
@@ -705,29 +824,23 @@ function DeleteMessageDialog({
   );
   const cancelAction = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState<string>();
-  // The relay never stored a failed send; deleting it discards the outbox intent.
-  const unsent = row.delivery === "failed";
+  // Deleting an unsent message discards only its outbox intent. An unconfirmed
+  // one may already be on the relay; discarding it never retracts that copy.
+  const local = unsent(row);
+  const unconfirmed = row.delivery === "unknown";
   const [discarding, setDiscarding] = useState(false);
   const operation = operations.find((item) => item.event.id === operationId);
   const pending = operation?.delivery === "sending" || discarding;
   const retryable =
     operation?.delivery === "failed" || operation?.delivery === "unknown";
-  useEffect(() => {
-    if (
-      operationId &&
-      (!operation ||
-        operation.delivery === "seen" ||
-        operation.delivery === "accepted")
-    ) {
-      close();
-    }
-  }, [operationId, operation, close]);
+  // The row hides optimistically; MessageManagementStatus owns failures.
+  useCloseAfterPaint(!!operationId && !retryable, close);
   const run = async (event: MouseEvent<HTMLButtonElement>) => {
     const dialog = event.currentTarget.closest('[role="alertdialog"]');
     setError(undefined);
     try {
       if (
-        !unsent &&
+        !local &&
         !session.channels
           .list()
           .channels.some(
@@ -742,28 +855,27 @@ function DeleteMessageDialog({
         throw new Error(
           "This conversation is no longer available for changes.",
         );
-      if (unsent) {
+      if (local) {
         // dismiss() leaves a send that is retrying alone, without an error.
-        if (
-          !session.outbox
-            ?.snapshot()
-            .some(
-              (item) => item.event.id === row.id && item.delivery === "failed",
-            )
-        )
+        const item = session.outbox
+          ?.snapshot()
+          .find((item) => item.event.id === row.id);
+        if (!session.outbox || !discardable(session, row, item))
           throw new Error(
             "This message’s delivery changed. Cancel to see its current status.",
           );
         setDiscarding(true);
-        await session.outbox.dismiss(row.id);
+        await (unconfirmed && item?.recovery
+          ? followUpQueue(session).discard(row.id)
+          : session.outbox.dismiss(row.id));
         close();
       } else if (operationId) {
         session.outbox?.retry(operationId);
-        dispatched(operationId, dialog);
+        dispatched(dialog);
       } else {
         const id = session.messages.remove([row.id], authorization);
         setOperationId(id);
-        dispatched(id, dialog);
+        dispatched(dialog);
       }
     } catch (cause) {
       setDiscarding(false);
@@ -776,12 +888,16 @@ function DeleteMessageDialog({
   };
   return (
     <AlertDialog
-      title="Delete message?"
+      title={
+        unconfirmed ? "Remove message from this device?" : "Delete message?"
+      }
       initialFocus={cancelAction}
       description={
-        unsent
-          ? "This message wasn’t sent. Deleting it removes it from this device. This cannot be undone."
-          : "This requests removal of this message from Buzz’s relay. People may still have copies. This cannot be undone."
+        unconfirmed
+          ? "Buzz couldn’t confirm whether this message was delivered. Removing it stops this device from sending it. If it was delivered, it stays in the conversation. This cannot be undone."
+          : local
+            ? "This message wasn’t sent. Deleting it removes it from this device. This cannot be undone."
+            : "This requests removal of this message from Buzz’s relay. People may still have copies. This cannot be undone."
       }
       pending={pending}
       finalFocus={() =>
@@ -794,7 +910,15 @@ function DeleteMessageDialog({
             {operationId ? "Close" : "Cancel"}
           </Button>
           <Button variant="destructive" disabled={pending} onClick={run}>
-            {pending ? "Deleting…" : retryable ? "Retry" : "Delete"}
+            {pending
+              ? unconfirmed
+                ? "Removing…"
+                : "Deleting…"
+              : retryable
+                ? "Retry"
+                : unconfirmed
+                  ? "Remove"
+                  : "Delete"}
           </Button>
         </>
       }
@@ -819,6 +943,8 @@ export function MessageManagementStatus() {
   const pending = operations.filter(
     (item) =>
       (item.event.kind === 40003 ||
+        item.event.kind === PIN_KIND ||
+        item.event.kind === UNPIN_KIND ||
         (item.event.kind === 5 &&
           item.event.tags.some(
             ([name, kind]) =>
@@ -836,17 +962,31 @@ export function MessageManagementStatus() {
           role="status"
         >
           <p>
-            {item.event.kind === 40003 ? "Message edit" : "Message deletion"}:{" "}
-            {item.error ?? "Delivery could not be confirmed."}
+            {item.event.kind === 40003
+              ? "Message edit"
+              : item.event.kind === PIN_KIND
+                ? "Pin"
+                : item.event.kind === UNPIN_KIND
+                  ? "Unpin"
+                  : "Message deletion"}
+            : {item.error ?? "Delivery could not be confirmed."}
           </p>
           {item.event.kind === 40003 && <p>{item.event.content}</p>}
-          {item.delivery === "unknown" && (
+          {refusedPinCommand(item) ? (
             <p>
-              This may already have reached the conversation. Retry sends the
-              same operation; dismissing does not undo it.
+              <RefusedPin source={session} item={item} />
             </p>
+          ) : (
+            <>
+              {item.delivery === "unknown" && (
+                <p>
+                  This may already have reached the conversation. Retry sends
+                  the same operation; dismissing does not undo it.
+                </p>
+              )}
+              <RetryMessageUpdate session={session} event={item.event} />
+            </>
           )}
-          <RetryMessageUpdate session={session} event={item.event} />
           <Button
             onClick={async () => {
               try {

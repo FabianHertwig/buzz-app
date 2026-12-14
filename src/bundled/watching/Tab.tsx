@@ -11,7 +11,6 @@ import { Button } from "../../shared/design-system/ui/Button";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
 import { AttentionStatus } from "./AttentionStatus";
-import { Switch as SharedSwitch } from "../../shared/design-system/ui/Switch";
 import type { Context } from "../../plugins/author";
 import type { Agent } from "./model";
 import type { RelaySession } from "../../features/relay/session";
@@ -33,41 +32,18 @@ const skippedWatches = (agent: Agent, id: string) =>
       (object.value as { interest_id?: unknown } | null)?.interest_id === id,
   );
 /** Uses the host’s controls and surface roles. */
-export function createAttentionComponents({
+function createAttentionComponents({
   agents,
   relay,
   navigation,
 }: Pick<Context, "agents" | "relay" | "navigation">) {
-  const { Subscription, Destination, Message, Entry } = createWatchComponents({
+  const { Subscription } = createWatchComponents({
     agents,
     navigation,
   });
   const none = () => () => {};
   const noChannels: { channels: readonly Channel[] } = { channels: [] };
   const emptyChannels = () => noChannels;
-  function Switch({
-    label,
-    tooltip,
-    checked,
-    disabled,
-    onClick,
-  }: {
-    label: string;
-    tooltip?: string;
-    checked: boolean;
-    disabled: boolean;
-    onClick(): void;
-  }) {
-    return (
-      <SharedSwitch
-        aria-label={label}
-        title={tooltip || label}
-        checked={checked}
-        disabled={disabled}
-        onCheckedChange={onClick}
-      />
-    );
-  }
   function InterestStatus({
     agent,
     slug,
@@ -354,6 +330,11 @@ export function createAttentionComponents({
             />
           </section>
         </SettingsGroup>
+        {agent.attentionProblem && (
+          <p role="status" className="text-body-sm text-subtle">
+            {agent.attentionProblem}
+          </p>
+        )}
         {problem(action.error)}
         {skipped.map((object) => (
           <section key={object.slug} className="attention-card">
@@ -514,18 +495,7 @@ export function createAttentionComponents({
       </section>
     );
   }
-  return {
-    WatchingTab,
-    AgentPanel,
-    Interest,
-    Instructions,
-    Subscription,
-    Destination,
-    Message,
-    Entry,
-    InterestStatus,
-    Switch,
-  };
+  return { WatchingTab };
 }
 
 export function createTab(

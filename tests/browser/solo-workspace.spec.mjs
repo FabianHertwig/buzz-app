@@ -15,11 +15,25 @@ const id = "33333333-3333-4333-8333-333333333333";
 const other = "44444444-4444-4444-8444-444444444444";
 test.use({
   productionBroker: true,
+  pluginFixtures: true,
   channelIds: [id, other, "gamma"],
   channelNames: { [id]: "Alpha", [other]: "Beta", gamma: "Gamma" },
   soloChannels: [id, other],
   ownSoloChannels: [id, other],
   historyCounts: { [id]: 2, [other]: 1, gamma: 1 },
+});
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    const key = "buzzodz.plugins.v1";
+    const choices = JSON.parse(localStorage.getItem(key) ?? "null") ?? {
+      version: 3,
+      enabled: { "buzz.reminders": false, "buzz.workflows": false },
+    };
+    // The Solo source fixture is needed here. Its companion panel fixture
+    // deliberately matches everything, taking priority over Profile details.
+    choices.enabled["fixture.notes"] = false;
+    localStorage.setItem(key, JSON.stringify(choices));
+  });
 });
 // Activity opens the agent's profile, where its type's Activity tab lives.
 const agentProfile = (page) =>
@@ -32,7 +46,7 @@ async function showSharedMark(page, app, row) {
   const person = app.serveProfile(generateSecretKey(), {
     name: "Shared teammate",
   });
-  await page.route("**/api/relay/**/query", async (route) => {
+  await page.route("**/api/relay/primary/query", async (route) => {
     const filters = route.request().postDataJSON();
     if (!filters.some((filter) => filter.kinds?.includes(39002)))
       return route.continue();
@@ -67,13 +81,137 @@ async function showSharedMark(page, app, row) {
   ).toBeVisible();
   await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await expect(dialog).toHaveCount(0);
-  const outer = page.locator(`[data-solo-menu-id="${id}"]`);
+  const outer = row.locator(
+    "xpath=ancestor::*[@data-solo-menu-id or @data-channel-sidebar-row][1]",
+  );
   const shared = outer.locator("[data-solo-shared]");
   await expect(row).toHaveAccessibleDescription("Shared");
   // Callers check visibility: a working row hides Shared on pointer devices.
   await expect(shared).toBeAttached();
   return shared;
 }
+
+test("a unified Solo row shows Shared as its one trailing mark", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await newChat(page);
+  const row = page.locator(`[data-solo-destination-id="${id}"]`);
+  const shared = await showSharedMark(page, app, row);
+  // Shared marks the row; sharing opens from the row's menu instead.
+  await expect(shared).not.toHaveAttribute("role", /./);
+  await expect(shared.locator("button")).toHaveCount(0);
+  const outer = page.locator("[data-channel-sidebar-row]").filter({ has: row });
+  const action = outer.locator("[data-solo-row-action]");
+
+  const geometry = () =>
+    outer.evaluate((element) => {
+      const rect = (selector) =>
+        element.querySelector(selector).getBoundingClientRect();
+      const root = parseFloat(
+        getComputedStyle(document.documentElement).fontSize,
+      );
+      // The trailing slot centres a 1rem glyph on the row inset (0.75rem) in
+      // its 1.75rem action slot, so the slot ends 0.375rem inside the row.
+      const endGap = (selector) =>
+        Math.round(
+          ((element.getBoundingClientRect().right - rect(selector).right) /
+            root) *
+            64,
+        ) / 64;
+      return {
+        sharedEndGap: endGap("[data-solo-shared]"),
+        actionEndGap: endGap("[data-solo-row-action]"),
+        titleWidth: rect(".navigation-item-label").width,
+      };
+    });
+  for (const [mode, width, scale] of [
+    ["light", 1440, 1],
+    ["dark", 900, 2],
+  ]) {
+    await page.setViewportSize({ width, height: 950 });
+    await page.evaluate(
+      ({ mode, scale }) => {
+        localStorage.setItem("buzz-appearance.v1", mode);
+        localStorage.setItem("buzz-font-scale.v1", String(scale));
+        window.dispatchEvent(
+          new StorageEvent("storage", { key: null, storageArea: localStorage }),
+        );
+      },
+      { mode, scale },
+    );
+    await expect(page.locator("html")).toHaveAttribute("data-color-mode", mode);
+    await expect(page.locator("html")).toHaveCSS(
+      "--buzz-text-scale",
+      String(scale),
+    );
+    await page.mouse.move(0, 0);
+    // Closing the share dialog returns focus to the row; rest means no focus.
+    await page.evaluate(() => document.activeElement?.blur());
+    await expect(action).toHaveCSS("opacity", "0");
+    await expect(shared).toBeVisible();
+
+    await expect.poll(geometry).toMatchObject({ sharedEndGap: 0.375 });
+    // The default sidebar keeps the title, even at 200% text.
+    const { titleWidth } = await geometry();
+    expect(titleWidth).toBeGreaterThan(0);
+    // The revealed menu covers Shared's slot, so the title keeps its width.
+    await row.hover();
+    await action.hover();
+    await expect(action).toHaveCSS("opacity", "1");
+    await expect(shared).toBeHidden();
+    await expect
+      .poll(geometry)
+      .toMatchObject({ actionEndGap: 0.375, titleWidth });
+
+    await page.mouse.move(0, 0);
+    await row.focus();
+    await page.keyboard.press("Tab");
+    await expect(action).toBeFocused();
+    await expect(action).toHaveCSS("opacity", "1");
+    await expect(shared).toBeHidden();
+    await expect
+      .poll(geometry)
+      .toMatchObject({ actionEndGap: 0.375, titleWidth });
+  }
+
+  // Working takes Shared's place, and the title still fits at 200%.
+  await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
+  app.observer(
+    {
+      kind: "turn_liveness",
+      seq: 1,
+      timestamp: new Date().toISOString(),
+      channelId: id,
+      sessionId: "S",
+      turnId: id,
+    },
+    generateSecretKey(),
+  );
+  const badge = outer.locator("[data-channel-working]");
+  await page.mouse.move(0, 0);
+  await page.evaluate(() => document.activeElement?.blur());
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
+  expect((await geometry()).titleWidth).toBeGreaterThan(0);
+  await row.hover();
+  await action.hover();
+  await expect(action).toHaveCSS("opacity", "1");
+  await expect
+    .poll(() =>
+      outer.evaluate(
+        (element) =>
+          element
+            .querySelector("[data-solo-row-action]")
+            .getBoundingClientRect().left -
+          element
+            .querySelector("[data-channel-working]")
+            .getBoundingClientRect().right,
+      ),
+    )
+    .toBeGreaterThanOrEqual(0);
+});
 // The row owns status/action geometry. Compare painted centers on desktop;
 // on touch, status flows immediately before the actual actions (Shared or menu).
 async function expectTrailingAlignment(row, status, touch = false) {
@@ -92,7 +230,7 @@ async function expectTrailingAlignment(row, status, touch = false) {
           const style = getComputedStyle(button);
           return {
             menu: rect(menu),
-            // Shared keeps the trailing slot and the menu opens beside it.
+            // Shared and the menu share the trailing slot.
             glyph: rect(
               (shared ?? menu).querySelector("svg") ?? shared ?? menu,
             ),
@@ -162,8 +300,8 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
 }) => {
   await page.goto(app.origin);
   await newChat(page);
-  const sidebar = page.getByRole("navigation", { name: "Solo conversations" });
-  await sidebar.locator(`[data-solo-channel-id="${id}"]`).click();
+  const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
+  await sidebar.locator(`[data-solo-destination-id="${id}"]`).click();
   const composer = page.getByRole("textbox", {
     name: "Message your agents",
     exact: true,
@@ -204,7 +342,7 @@ test("Solo chat Activity opens the agent's profile locally, restores per convers
   await expect(panel).toBeVisible();
   await sidebar.getByRole("button", { name: "Beta", exact: true }).click();
   await expect(panel).toHaveCount(0);
-  await sidebar.locator(`[data-solo-channel-id="${id}"]`).click();
+  await sidebar.locator(`[data-solo-destination-id="${id}"]`).click();
   await expect(panel).toBeVisible();
   await expect(composer).toHaveText("Keep my Solo draft");
   await closeProfile(page).click();
@@ -240,10 +378,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
 }, info) => {
   // Install before app timers exist so hover cleanup never mixes real/fake IDs.
   await page.clock.install();
-  await page.goto(app.origin);
+  await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
   await newChat(page);
-  const sidebar = page.getByRole("navigation", { name: "Solo conversations" });
-  const alpha = sidebar.locator(`[data-solo-channel-id="${id}"]`);
+  const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
+  const alpha = sidebar.locator(`[data-solo-destination-id="${id}"]`);
   await sidebar.getByRole("button", { name: "Beta", exact: true }).click();
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
   const key = generateSecretKey();
@@ -295,9 +433,7 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   const shared = await showSharedMark(page, app, alpha);
   await page.mouse.move(0, 0);
   await expectTrailingAlignment(alpha, badge);
-  // Pointer rows show one trailing status; working outranks Shared, and the
-  // hidden mark takes no clicks.
-  await expect(shared).toHaveCSS("opacity", "0");
+  // Pointer rows show one trailing status; working outranks Shared.
   await expect(shared).toBeHidden();
   await alpha.press("Enter");
   await expect(alpha).toHaveAttribute("aria-current", "page");
@@ -315,16 +451,14 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
   await page
     .locator(`[data-solo-menu-id="${id}"]`)
     .screenshot({ path: info.outputPath("solo-working-selected.png") });
-  // This point belongs to the visible status at rest and the action on hover.
-  // It must stay actionable rather than becoming a clipped/dead trailing area.
-  const marker = await badge.boundingBox();
-  const x = marker.x + marker.width / 2,
-    y = marker.y + marker.height / 2;
-  await page.mouse.move(x, y);
   const action = page.locator(
     `[data-solo-menu-id="${id}"] [data-solo-row-action]`,
   );
+  await alpha.hover({ position: { x: 24, y: 14 } });
+  await action.hover();
   await expect(action).toHaveCSS("opacity", "1");
+  await expect(badge).toBeVisible();
+  await expect(shared).toBeHidden();
   // Bare row actions keep standard artwork, unlike glyph-state toggles.
   await expect(action.locator("svg")).toHaveCSS("width", "16px");
   await expect(action.locator("svg")).toHaveCSS("height", "16px");
@@ -340,11 +474,10 @@ test("Solo sidebar shares working activity, keyboard preview and local panel nav
     return color;
   });
   await expect(alpha).toHaveCSS("color", selectedInk);
-  // This shared row keeps Shared in the status slot on hover; the menu opens
-  // from the slot beside it.
+  // The revealed menu takes the trailing slot; Shared stays hidden.
   await expect(
     page.locator(`[data-solo-menu-id="${id}"] [data-solo-shared]`),
-  ).toBeVisible();
+  ).toBeHidden();
   await action.click();
   // Base UI focuses the menu on the next frame. Escape before then leaves
   // focus on the trigger, and the menu keeps focus where it already is.
@@ -441,9 +574,28 @@ test("Solo row status rules keep :has() out of minified :is() lists", async ({
 });
 
 // Reading needs real focus inside the chat; a pointer selection leaves it on the row.
+// The session reads activity for saved sorts; Solo's unsaved Recent default
+// must ask for it too, or a cold load orders Solo chats without it.
+test("Solo's default Recent sort reads channel activity on a cold load", async ({
+  page,
+  app,
+}) => {
+  const activity = page.waitForRequest("**/channel-activity");
+  await page.goto(app.origin);
+  await activity;
+});
+
 test.describe("reading", () => {
   test.use({ readState: true });
-  const bold = (row) => row.locator('[data-channel-unread-title="true"]');
+  const bold = (row) =>
+    row
+      .locator(
+        "xpath=ancestor::*[@data-channel-sidebar-row and @data-ordinary]",
+      )
+      // The visible title; its screen-reader copy repeats the name.
+      .locator("[data-solo-chat-title] > [aria-hidden]", {
+        hasText: /^(Alpha|Beta)$/,
+      });
   test("Solo chat reads a chat opened from the sidebar, so it stays unbolded after leaving", async ({
     page,
     app,
@@ -451,10 +603,10 @@ test.describe("reading", () => {
     await page.goto(app.origin);
     await newChat(page);
     const sidebar = page.getByRole("navigation", {
-      name: "Solo conversations",
+      name: "Subscribed channels",
     });
-    const alpha = sidebar.locator(`[data-solo-channel-id="${id}"]`);
-    const beta = sidebar.locator(`[data-solo-channel-id="${other}"]`);
+    const alpha = sidebar.locator(`[data-solo-destination-id="${id}"]`);
+    const beta = sidebar.locator(`[data-solo-destination-id="${other}"]`);
     // Startup shows Alpha in Messages first, so read Beta, which only Solo shows.
     await expect(bold(beta)).toHaveCount(1);
     // The marker must paint: weight is Solo's only unread cue.
@@ -491,10 +643,10 @@ test.describe("reading", () => {
     await page.goto(app.origin);
     await newChat(page);
     const sidebar = page.getByRole("navigation", {
-      name: "Solo conversations",
+      name: "Subscribed channels",
     });
-    const alpha = sidebar.locator(`[data-solo-channel-id="${id}"]`);
-    const beta = sidebar.locator(`[data-solo-channel-id="${other}"]`);
+    const alpha = sidebar.locator(`[data-solo-destination-id="${id}"]`);
+    const beta = sidebar.locator(`[data-solo-destination-id="${other}"]`);
     await alpha.click();
     // Leaving the draft retires its "New chat" row, which lifts Beta under the
     // still pointer. Hover starts on pointer entry, so leave and re-enter.
@@ -554,7 +706,7 @@ test.describe("personal recipients", () => {
       releaseHead = resolve;
     });
     let readHead = false;
-    await page.route("**/api/relay/**/query", async (route) => {
+    await page.route("**/api/relay/primary/query", async (route) => {
       if (
         !route
           .request()
@@ -593,7 +745,7 @@ test.describe("personal recipients", () => {
       ).toBeVisible();
       await newChat(page);
       await page
-        .getByRole("navigation", { name: "Solo conversations" })
+        .getByRole("navigation", { name: "Subscribed channels" })
         .getByRole("button", { name: "Beta", exact: true })
         .click();
       const workspace = page.getByRole("main");
@@ -638,7 +790,7 @@ test.describe("personal recipients", () => {
       await page
         .locator(`[data-message-id="${link.id}"]`)
         .getByRole("link", {
-          name: "Open Chat: Beta",
+          name: "Open Beta",
           exact: true,
         })
         .click();
@@ -677,7 +829,7 @@ test.describe("touch sidebar activity", () => {
     page,
     app,
   }, info) => {
-    await page.goto(app.origin);
+    await page.goto(`${app.origin}/?solo-region-fixture&compose-workspaces`);
     await newChat(page);
     await expect
       .poll(() => app.relay.hasRoute("primary", "observer"))
@@ -692,7 +844,7 @@ test.describe("touch sidebar activity", () => {
       turnId: "touch",
     });
     app.observer(event("turn_liveness"), key);
-    const row = page.locator(`[data-solo-channel-id="${id}"]`);
+    const row = page.locator(`[data-solo-destination-id="${id}"]`);
     const indicator = row.locator("[data-solo-working-indicator]");
     await expect(
       row.getByRole("img", { name: /working in Alpha$/ }),
@@ -767,8 +919,8 @@ test("Solo sidebar opens a captured trigger in the canonical message reader", as
 }) => {
   await page.goto(app.origin);
   await newChat(page);
-  const sidebar = page.getByRole("navigation", { name: "Solo conversations" });
-  const alpha = sidebar.locator(`[data-solo-channel-id="${id}"]`);
+  const sidebar = page.getByRole("navigation", { name: "Subscribed channels" });
+  const alpha = sidebar.locator(`[data-solo-destination-id="${id}"]`);
   await expect.poll(() => app.relay.hasRoute("primary", "observer")).toBe(true);
   const key = generateSecretKey();
   const target = app.histories.get(`primary/${id}`)[0];
@@ -806,5 +958,9 @@ test("Solo sidebar opens a captured trigger in the canonical message reader", as
       channelId: id,
       messageId: target.id,
     });
-  await expect(page.locator(`[data-message-id="${target.id}"]`)).toBeVisible();
+  await expect(
+    page.locator(
+      `[data-channel-timeline] [data-message-id="${target.id}"][aria-current="true"]`,
+    ),
+  ).toBeVisible();
 });

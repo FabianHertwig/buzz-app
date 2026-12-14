@@ -4,7 +4,7 @@ import {
 } from "./message-actions.mjs";
 import { test, expect } from "./source-fixture.mjs";
 import { watchPageErrors } from "./page-errors.mjs";
-import { animationsSettled } from "./animations.mjs";
+import { chooseDefaultSkinTone } from "./skin-tone.mjs";
 
 test("reaction plus opens a visible emoji-only picker, restores focus and publishes custom emoji", async ({
   page,
@@ -16,6 +16,7 @@ test("reaction plus opens a visible emoji-only picker, restores focus and publis
       body: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="10" fill="purple"/></svg>',
     }),
   );
+  await chooseDefaultSkinTone(page);
   await page.goto("/tests/fixtures/emoji.html?reactions");
   const root = page
     .locator("[data-message-id]")
@@ -58,7 +59,11 @@ test("reaction plus opens a visible emoji-only picker, restores focus and publis
       const { x, y, width, height } = node.getBoundingClientRect();
       return { x, y, width, height };
     });
-  await animationsSettled(actions);
+  // Hover reveals the bar in a later render; with reduced motion it opens at
+  // its final size.
+  await expect
+    .poll(() => actions.evaluate((bar) => bar.matches(":popover-open")))
+    .toBe(true);
   const actionsBefore = await bounds(actions);
   const plusBefore = await bounds(plus);
   await plus.click();
@@ -235,7 +240,11 @@ test("reaction plus opens a visible emoji-only picker, restores focus and publis
   await chooseReaction();
   const firstRetry = emptyRow.getByRole("button", { name: "Retry reaction" });
   await expect(firstRetry).toBeVisible();
-  await expect(emptyRow.getByRole("status")).toHaveCSS("overflow", "visible");
+  await expect(
+    emptyRow
+      .getByRole("status")
+      .filter({ hasText: "Couldn’t update reaction." }),
+  ).toHaveCSS("overflow", "visible");
   await firstRetry.click();
   const sole = emptyRow.getByRole("button", {
     name: `${chosen}: You`,

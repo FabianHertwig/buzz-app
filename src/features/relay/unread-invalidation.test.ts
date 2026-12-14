@@ -1,9 +1,24 @@
+import { lifecycleOffer } from "./channel-lifecycle-protocol";
+import { createInboxReactions } from "./inbox-reactions";
+import { matchesEvent } from "./projection";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import type { ProfileQueries } from "./profile-directory";
 import { createReadState } from "./read-state";
-import { readJournal, type ReadJournal } from "./read-state-storage";
-import { keypair, message, signed } from "./testing";
+import {
+  newReadJournal,
+  readJournal,
+  type ReadJournal,
+} from "./read-state-storage";
+import {
+  keypair,
+  message,
+  metadata,
+  roster as rosterEvent,
+  signed,
+  type Key,
+} from "./testing";
+import { DiscoveryState } from "./discovery";
 import { createUnread } from "./unread";
 
 const owners: ReturnType<typeof createUnread>[] = [];
@@ -17,16 +32,27 @@ function at<T>(values: readonly T[], index: number): T {
   return value;
 }
 
-async function setup(count = 3, profiles?: ProfileQueries) {
+async function setup(
+  count = 3,
+  profiles?: ProfileQueries,
+  project: (channel: ChannelSummary, viewer: string) => ChannelSummary = (
+    channel,
+  ) => channel,
+  initial?: ReadJournal,
+) {
   const viewer = keypair(),
     peer = keypair();
   const roster: readonly ChannelSummary[] = Array.from(
     { length: count },
-    (_, i) => ({
-      id: `c${i}`,
-      name: `Channel ${i}`,
-      members: [viewer.pubkey],
-    }),
+    (_, i) =>
+      project(
+        {
+          id: `c${i}`,
+          name: `Channel ${i}`,
+          members: [viewer.pubkey],
+        },
+        viewer.pubkey,
+      ),
   );
   const channels: ChannelQueries = {
     list: () => ({ status: "ready" as const, channels: roster }),
@@ -43,7 +69,7 @@ async function setup(count = 3, profiles?: ProfileQueries) {
     ensure() {},
     loadOlder() {},
   };
-  let journal: ReadJournal | undefined;
+  let journal = initial;
   const reader = { read: vi.fn(async () => []) };
   const reads = createReadState({
     floor: () => 0,
@@ -59,7 +85,6 @@ async function setup(count = 3, profiles?: ProfileQueries) {
       close() {},
     },
   });
-  await reads.ready;
   const state = vi.spyOn(reads, "state");
   const owner = createUnread({
     reads,
@@ -69,6 +94,7 @@ async function setup(count = 3, profiles?: ProfileQueries) {
     ...(profiles && { profiles }),
   });
   owners.push(owner);
+  await reads.ready;
   const targets = roster.map(({ id }) => ({
     kind: "channel" as const,
     channelId: id,
@@ -93,6 +119,47 @@ async function setup(count = 3, profiles?: ProfileQueries) {
     reads,
     reset,
   };
+}
+
+async function reactionItems(channel: ChannelSummary, viewer: Key) {
+  const target = message(viewer, channel.id, "My message", 20);
+  const reaction = signed(keypair(), {
+    kind: 7,
+    content: "+",
+    created_at: 21,
+    tags: [
+      ["e", target.id],
+      ["p", viewer.pubkey],
+      ["h", channel.id],
+    ],
+  });
+  const feed = createInboxReactions({
+    viewer: viewer.pubkey,
+    channels: {
+      list: () => ({ status: "ready", channels: [channel] }),
+      subscribeList: () => () => {},
+      window: () => {
+        throw new Error("Reaction feed must not read windows");
+      },
+      subscribeWindow: () => () => {},
+      ensureList() {},
+      ensure() {},
+      loadOlder() {},
+    },
+    reader: {
+      read: async (filters) =>
+        [target, reaction].filter((event) =>
+          filters.some((filter) => matchesEvent(event, filter)),
+        ),
+    },
+    notify: (listener) => listener(),
+  });
+  try {
+    await feed.ensure();
+    return feed.snapshot().items;
+  } finally {
+    feed.dispose();
+  }
 }
 
 it("does not trust workflow-owner metadata without a configured relay identity", async () => {
@@ -219,6 +286,15 @@ it("keeps read-state and freshness invalidation global", async () => {
   expect(h.unread.snapshot(at(h.targets, 1))).toBe(before[1]);
   expect(h.unread.activity("c0")).toBe(activity);
   expect(activityChanges).not.toHaveBeenCalled();
+  // A save that changes no read state, like most of a publication pass, and
+  // a sync health change recompute nothing and notify only health listeners.
+  readChanges.mockClear();
+  h.reset();
+  await h.reads.learnHomes({});
+  expect(readChanges).not.toHaveBeenCalled();
+  h.reads.stale();
+  expect(readChanges).toHaveBeenCalledOnce();
+  expect(h.state).not.toHaveBeenCalled();
   h.owner.stale();
   expect(
     h.targets.map((target) => h.unread.snapshot(target).freshness),
@@ -240,6 +316,25 @@ it("keeps read-state and freshness invalidation global", async () => {
   expect(
     h.targets.map((target) => h.unread.snapshot(target).freshness),
   ).toEqual(["observed", "observed", "observed"]);
+});
+
+it("rechecks a legacy thread reminder when sync health changes after its root arrives", async () => {
+  const root = message(keypair(), "c0", "late root", 12);
+  const target = { kind: "thread", channelId: "c0", rootId: root.id } as const;
+  // The channel was read after a reminder saved without its channel or baseline.
+  const h = await setup(1, undefined, undefined, {
+    ...newReadJournal(),
+    state: { frontiers: { c0: 20 }, overrides: {} },
+    localUnread: { [`thread:${root.id}`]: 1 },
+    revision: 2,
+    acceptedRevision: 2,
+  });
+  h.owner.accept([root]);
+  expect(h.unread.snapshot(target).manual).toBe("local-only");
+
+  h.reads.stale();
+
+  await expect.poll(() => h.unread.snapshot(target).manual).toBe("none");
 });
 
 it.each([5, 9005])(
@@ -274,5 +369,93 @@ it.each([5, 9005])(
     expect(seen).toEqual([[0, 0]]);
     expect(h.state).toHaveBeenCalledTimes(3); // two subscribed + one lazy reentrant read
     expect(h.listeners[2]).not.toHaveBeenCalled();
+  },
+);
+
+it("counts unread for a joined Guest with unloaded peers, while stale and foreign authority cannot admit it", async () => {
+  const h = await setup(1, undefined, (channel, viewer) => {
+    const { members: _peers, ...rest } = channel;
+    return {
+      ...rest,
+      viewerMembership: { pubkey: viewer, joined: true },
+      viewerRole: "guest",
+      readOnly: true,
+    };
+  });
+  expect(h.unread.snapshot(at(h.targets, 0)).observedCount).toBe(1);
+  const guest: ChannelSummary = {
+    id: "11111111-1111-4111-8111-111111111111",
+    name: "Guest",
+    channelType: "stream",
+    owners: [],
+    viewerRole: "guest",
+    readOnly: true,
+    viewerMembership: { pubkey: h.viewer.pubkey, joined: true },
+  };
+  expect(lifecycleOffer(guest, h.viewer.pubkey, false)?.canLeave).toBe(true);
+  expect(await reactionItems(guest, h.viewer)).toHaveLength(1);
+  for (const state of ["denied", "cached", "foreign"] as const) {
+    const h = await setup(1, undefined, (channel, viewer) => ({
+      ...channel,
+      viewerMembership: {
+        pubkey: state === "foreign" ? "another-viewer" : viewer,
+        joined: state !== "denied",
+      },
+      ...(state === "cached" ? { cached: true as const } : {}),
+    }));
+    expect(h.unread.snapshot(at(h.targets, 0)).observedCount).toBeNull();
+  }
+});
+
+it.each(["deny", "omit", "all"] as const)(
+  "keeps a restored public preview out of unread after %s despite its retained roster",
+  async (loss) => {
+    const relay = keypair();
+    let projected: ChannelSummary | undefined;
+    const h = await setup(1, undefined, (channel, viewer) => {
+      const discovery = new DiscoveryState(viewer, relay.pubkey);
+      const details = metadata(relay, channel.id, channel.name, 10, [
+        ["public"],
+        ["t", "stream"],
+      ]);
+      discovery.accept(details);
+      discovery.accept(rosterEvent(relay, channel.id, [viewer], 10));
+      expect(discovery.get(channel.id)?.viewerMembership?.joined).toBe(true);
+      if (loss === "deny") discovery.deny(channel.id);
+      else if (loss === "omit")
+        discovery.retain(new Set(), discovery.rosterVersions());
+      else discovery.denyAll();
+      expect(discovery.canAccess(channel.id)).toBe(false);
+      discovery.resume(channel.id, details);
+      const preview = discovery.get(channel.id);
+      assert(preview);
+      expect(preview.members).toContain(viewer);
+      projected = preview;
+      expect(discovery.canAccess(channel.id)).toBe(true);
+      expect(discovery.canParticipate(channel.id)).toBe(false);
+      return preview;
+    });
+    expect(h.unread.snapshot(at(h.targets, 0)).observedCount).toBeNull();
+    expect(h.unread.inbox().items).toEqual([]);
+    assert(projected);
+    expect(
+      lifecycleOffer(
+        {
+          ...projected,
+          id: "11111111-1111-4111-8111-111111111111",
+          channelType: "stream",
+          owners: [],
+          viewerRole: "guest",
+          readOnly: true,
+        },
+        h.viewer.pubkey,
+        false,
+      ),
+    ).toBeUndefined();
+    expect(await reactionItems(projected, h.viewer)).toEqual([]);
+    expect(projected?.viewerMembership).toEqual({
+      pubkey: h.viewer.pubkey,
+      joined: false,
+    });
   },
 );

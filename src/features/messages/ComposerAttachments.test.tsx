@@ -20,6 +20,22 @@ import { UPLOAD_FAILURES } from "../relay/attachments";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(async () => null) }));
 
+function voiceRenderers() {
+  let renderer!: AttachmentRenderer;
+  installVoiceNotes({
+    conversation: {
+      registerTool: () => {},
+      registerAttachment: (value: AttachmentRenderer) => {
+        renderer = value;
+      },
+    },
+  } as unknown as Parameters<NonNullable<typeof installVoiceNotes>>[0]);
+  const entries = [
+    { ...renderer, key: "voice/player", pluginId: "voice", revision: "1" },
+  ];
+  return { snapshot: () => entries, subscribe: () => () => {} };
+}
+
 it.each([false, true])(
   "never enables saving for an uploaded voice draft, including disabled=%s",
   async (disabled) => {
@@ -30,19 +46,7 @@ it.each([false, true])(
         disconnect() {}
       },
     );
-    let renderer!: AttachmentRenderer;
-    installVoiceNotes({
-      conversation: {
-        registerTool: () => {},
-        registerAttachment: (value: AttachmentRenderer) => {
-          renderer = value;
-        },
-      },
-    } as unknown as Parameters<NonNullable<typeof installVoiceNotes>>[0]);
-    const entries = [
-      { ...renderer, key: "voice/player", pluginId: "voice", revision: "1" },
-    ];
-    const registry = { snapshot: () => entries, subscribe: () => () => {} };
+    const registry = voiceRenderers();
     const url = `https://relay.test/media/${"a".repeat(64)}.wav`;
     const source = `buzz-media://localhost/${encodeURIComponent(url)}`;
     const item: DraftAttachment = {
@@ -318,6 +322,80 @@ it("does not fall back to an untrusted original when canonical media cannot be r
   expect(create).not.toHaveBeenCalled();
 });
 
+it("hands retry focus to an audio draft's player and falls back when it cannot play", async () => {
+  const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
+  const props = {
+    disabled: false,
+    retry: vi.fn(),
+    remove: vi.fn(),
+    media: () => undefined,
+  };
+  const { container, rerender } = render(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "error", error: "Upload failed." }]}
+    />,
+  );
+  const retryButton = screen.getByRole("button", { name: "Retry Take.mp3" });
+  act(() => retryButton.focus());
+  fireEvent.click(retryButton);
+  rerender(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "queued" }]}
+    />,
+  );
+  await waitFor(() =>
+    expect(document.activeElement).toBe(
+      screen.getByRole("button", { name: "Play Take.mp3" }),
+    ),
+  );
+  const audio = container.querySelector("audio");
+  assert(audio);
+  fireEvent.error(audio);
+  expect(screen.queryByRole("button", { name: "Play Take.mp3" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Preview Take.mp3" })).toBeTruthy();
+});
+
+it("keeps an audio draft playing its local file when the upload lands", () => {
+  const file = new File(["mp3"], "Take.mp3", { type: "audio/mpeg" });
+  const props = {
+    disabled: false,
+    retry: vi.fn(),
+    remove: vi.fn(),
+    media: (url: string) => `buzz-media://localhost/${encodeURIComponent(url)}`,
+  };
+  const { container, rerender } = render(
+    <ComposerAttachments
+      {...props}
+      items={[{ id: "take", file, status: "uploading" }]}
+    />,
+  );
+  const local = container.querySelector("audio")?.getAttribute("src");
+  expect(local).toBeTruthy();
+  rerender(
+    <ComposerAttachments
+      {...props}
+      items={[
+        {
+          id: "take",
+          file,
+          status: "ready",
+          uploaded: {
+            url: `https://relay.test/media/${"b".repeat(64)}.mp4`,
+            name: "Take.m4a",
+            type: "video/mp4",
+            size: 3,
+            sha256: "b".repeat(64),
+          },
+        },
+      ]}
+    />,
+  );
+  expect(container.querySelector("audio")?.getAttribute("src")).toBe(local);
+  expect(screen.getByRole("button", { name: "Play Take.mp3" })).toBeTruthy();
+});
+
 it.each([
   ["report.pdf", "application/pdf"],
   ["photo.png", "image/png"],
@@ -401,6 +479,79 @@ it.each([
   expect(
     screen.queryByText("Upload failed. Retry or remove it to send."),
   ).toBeNull();
+});
+
+it.each([
+  [undefined, true],
+  [true as const, false],
+])(
+  "offers a failed voice note Retry unless the relay refused its type: unsupported=%s",
+  async (unsupported, retryable) => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        observe() {}
+        disconnect() {}
+      },
+    );
+    render(
+      <ComposerAttachments
+        items={[
+          {
+            id: "voice",
+            file: new File(["sample"], "voice-note-sample.wav", {
+              type: "audio/wav",
+            }),
+            status: "error",
+            error: "The relay refused this voice note.",
+            voice: { duration: 1, waveform: [0.5] },
+            unsupported,
+          },
+        ]}
+        disabled={false}
+        remove={() => {}}
+        retry={() => {}}
+        media={() => undefined}
+        renderers={voiceRenderers()}
+      />,
+    );
+    await act(async () => {});
+    expect(screen.getByRole("alert").textContent).toBe(
+      unsupported
+        ? "The relay refused this voice note. Remove it to send."
+        : "The relay refused this voice note.",
+    );
+    expect(
+      !!screen.queryByRole("button", { name: "Retry voice note upload" }),
+    ).toBe(retryable);
+  },
+);
+
+it("offers only Remove for a file whose type the relay refused", () => {
+  const remove = vi.fn();
+  render(
+    <ComposerAttachments
+      items={[
+        {
+          id: "refused",
+          file: new File(["MZ"], "setup.exe"),
+          status: "error",
+          error: UPLOAD_FAILURES.type,
+          unsupported: true,
+        },
+      ]}
+      disabled={false}
+      remove={remove}
+      retry={() => {}}
+      media={() => undefined}
+    />,
+  );
+  expect(screen.getByRole("alert").textContent).toBe(
+    "setup.exe: This file type isn’t supported. Remove it to send.",
+  );
+  expect(screen.queryByRole("button", { name: "Retry setup.exe" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Remove setup.exe" }));
+  expect(remove).toHaveBeenCalledExactlyOnceWith("refused");
 });
 
 it("explains errors without service details and disables both recovery actions", () => {

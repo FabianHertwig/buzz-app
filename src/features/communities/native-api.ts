@@ -1,6 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { communityDestination } from "./destination";
-import { avatarPictureError } from "../profiles/avatar-upload";
+import { profilePictureError } from "../profiles/avatar-upload";
 import {
   connectNativeTransport,
   nativeRelayInfo,
@@ -9,12 +9,28 @@ import {
 } from "../relay/native";
 import { joinPolicy as readJoinPolicy } from "./join-policy";
 import { leaveRefusal, leaveRequestTemplate } from "./leave-protocol";
-import { adminReason, memberCommand } from "./admin-protocol";
+import {
+  adminReason,
+  inviteListPath,
+  inviteRequest,
+  memberCommand,
+  revokeRequest,
+} from "./admin-protocol";
 import { readRelayLibrary } from "../agents/relay-library";
 import { eventDto } from "../relay/events";
+import { RefusalError, refusalStatus } from "../relay/errors";
 import { readApiFailure } from "../relay/http-admission";
 import { admitSignedRequest } from "../relay/transport";
 import type { PersonalProfile } from "./service";
+
+/** A kind:0's signing time: now, or just after the one it replaces, so the
+ * replacement never ties with it and loses on the lower event id. */
+function signedAfter(after: unknown) {
+  const now = Math.floor(Date.now() / 1000);
+  return Number.isSafeInteger(after)
+    ? Math.max(now, (after as number) + 1)
+    : now;
+}
 
 export async function nativeCommunityRequest(
   community: string,
@@ -135,51 +151,66 @@ export async function nativeCommunityRequest(
     });
   }
   if (route === "invite") {
-    const input = body as
-      | { ttl_secs?: unknown; max_uses?: unknown }
-      | undefined;
-    const ttl = input?.ttl_secs;
-    const uses = input?.max_uses ?? null;
-    if (
-      !Number.isSafeInteger(ttl) ||
-      (ttl as number) < 60 ||
-      (ttl as number) > 2_592_000
-    )
-      throw new Error("Invalid invite expiry");
-    if (
-      uses !== null &&
-      (!Number.isSafeInteger(uses) ||
-        (uses as number) < 1 ||
-        (uses as number) > 10_000)
-    )
-      throw new Error("Invalid invite use limit");
     return readResponse(
       await nativeRelayRequest(
         community,
         "/api/invites",
-        { ttl_secs: ttl, max_uses: uses },
+        inviteRequest(body),
         signal,
       ),
+      adminReason,
+    );
+  }
+  if (route === "invites") {
+    // The native host signs this owner/admin read; the cursor is the relay's.
+    return readResponse(
+      await nativeRelayRequest(
+        community,
+        inviteListPath(body),
+        undefined,
+        signal,
+      ),
+      adminReason,
+    );
+  }
+  if (route === "invite-revoke") {
+    return readResponse(
+      await nativeRelayRequest(
+        community,
+        "/api/invites/revoke",
+        revokeRequest(body),
+        signal,
+      ),
+      adminReason,
     );
   }
   if (route === "profile") {
     const profile = body as PersonalProfile & {
       existing?: Record<string, unknown>;
+      handle?: unknown;
+      after?: unknown;
+      protected?: unknown;
     };
     if (
       !profile ||
       typeof profile.name !== "string" ||
       !profile.name.trim() ||
       profile.name.length > 100 ||
+      (profile.handle !== undefined &&
+        (typeof profile.handle !== "string" ||
+          !profile.handle.trim() ||
+          profile.handle.length > 100)) ||
       typeof profile.picture !== "string" ||
-      avatarPictureError(profile.picture) ||
+      profilePictureError(profile.picture) ||
       (profile.about !== undefined &&
         (typeof profile.about !== "string" || profile.about.length > 500))
     )
-      throw new Error("Check your profile name, picture and description");
+      throw new RefusalError(
+        "Check your profile name, picture and description",
+      );
     const content = JSON.stringify({
       ...profile.existing,
-      name: profile.name.trim(),
+      name: ((profile.handle as string | undefined) ?? profile.name).trim(),
       display_name: profile.name.trim(),
       picture: profile.picture,
       about: (
@@ -190,18 +221,28 @@ export async function nativeCommunityRequest(
       ).trim(),
     });
     if (new TextEncoder().encode(content).length > 16000)
-      throw new Error("Profile too large");
+      throw new RefusalError("Profile too large");
     const event = await nativeRelaySigner(community).signEvent({
       kind: 0,
-      created_at: Math.floor(Date.now() / 1000),
-      tags: [],
+      created_at: signedAfter(profile.after),
+      tags: profile.protected === true ? [["-"]] : [],
       content,
     });
-    const result = await readResponse(
-      await nativeRelayRequest(community, "/events", event, signal),
+    const response = await nativeRelayRequest(
+      community,
+      "/events",
+      event,
+      signal,
     );
+    const result = await readResponse(response).catch((error: unknown) => {
+      throw response.ok || !refusalStatus(response.status)
+        ? error
+        : new RefusalError(
+            error instanceof Error ? error.message : String(error),
+          );
+    });
     if (result.event_id !== event.id || result.accepted !== true)
-      throw new Error("Profile publication was not confirmed");
+      throw new RefusalError("Profile publication was not confirmed");
     return result;
   }
   if (route === "member") {

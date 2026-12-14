@@ -12,12 +12,11 @@ Create agents that run Codex on your computer and answer you in Buzz. Each agent
 
 # Codex for Agents
 
-A bundled desktop plugin, on by default on macOS and Linux. Agents owns identity,
+A bundled desktop plugin, on by default on macOS, Linux and Windows. Agents owns identity,
 admission, configuration and signing; this plugin runs one `codex app-server`
 shared by all agents, with a separate Codex thread per Buzz conversation.
 It exposes the [shared session tools](../../buzz-mcp/session-tools.ts) in the
-`buzz` dynamic-tool namespace. See [Agents](../../../docs/agents.md) for the
-shared agent behavior and settings.
+`buzz` dynamic-tool namespace.
 
 ## Sessions
 
@@ -27,19 +26,23 @@ provides Compact session and Start a new session when idle, and Interrupt while
 working. There are no special chat commands.
 
 Thread scope is the default; channel scope shares a session across threads.
-DMs, huddle rooms and the owner's Solo chat each share one conversation. Workspace or tool-schema
+Community scope uses one session across all of the agent's conversations in its
+community, including DMs, Solo chats, huddles and unaddressed Attention turns.
+Other scopes keep DMs, huddle rooms and Solo chats as separate conversations. Workspace or tool-schema
 changes start a fresh session, as does a missing saved thread. Bindings persist
 locally per community and agent. Switching communities does not stop work;
 removing an agent, leaving its community or disabling the plugin does.
 
-To inspect a conversation, see [View a Codex session](../../../docs/view-codex-session.md).
+To inspect a conversation, see [Inspect an agent session](../../../docs/session-debugging.md).
 
 ## Huddle voice
 
 An eligible voice seat uses the room's existing Codex thread with automatic
 WebRTC handoffs. The adapter carries 48 kHz mono PCM through the existing huddle
 capture worklet; Codex controls speech and interruption. Delegated work enters
-the ordinary active-turn and Buzz-tool path, and room mentions steer that work.
+the ordinary active-turn and Buzz-tool path. Room mentions can steer that work.
+With community scope, messages in other conversations can steer it too when
+they use the running turn's model and reasoning effort.
 The seat retains its resolved opening settings and thread subscription until
 close finishes. Protected agents and devices without WebRTC are refused.
 Final realtime transcripts go through the host's transcript policy.
@@ -51,9 +54,16 @@ lock them:
 
 - macOS: `~/Library/Application Support/Buzz/codex-home`
 - Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/buzz/codex-home`
+- Windows: `%LOCALAPPDATA%\Buzz\codex-home`
 
-[`codex.sh`](codex.sh) links `config.toml`, `auth.json`, `AGENTS.md`, `rules` and
-`skills` from the shared home (`CODEX_HOME`, default `~/.codex`). It also keeps
+[`launcher.ts`](launcher.ts) links `config.toml`, `auth.json`, `AGENTS.md`, `rules` and
+`skills` from the shared home (`CODEX_HOME`, default `~/.codex`). Windows links
+only folders, so there `config.toml` and `AGENTS.md` are copied in when the shared
+ones are newer, and `auth.json` is copied both ways at startup and every few
+seconds while Codex runs: whichever side changed since the last copy wins, and a
+copy never overwrites a refresh written meanwhile, short of one landing in
+the instant between the final check and the replace, which only Codex taking
+Buzz's lock could close. It also keeps
 SQLite storage in Buzz's home. Files conflicting with those links stop setup.
 Older conversations continue from a copy of the original rollout, leaving the
 original untouched; a missing rollout starts a new thread.
@@ -76,8 +86,7 @@ instructions, skills and memories, so no Codex settings, instructions, skills or
 memories reach a review.
 
 Signing in through Buzz runs `codex login` in the review home, records the
-ChatGPT workspace there, and then hands the sign-in to the shared one. Once
-Codex is ready, **Sign in again** in its harness defaults does the same. It
+ChatGPT workspace there, and then hands the sign-in to the shared one. It
 first removes the review home's link, so Codex's sign-out before a sign-in
 revokes nothing and a cancelled sign-in leaves the shared one working; the
 replaced sign-in is left to expire. With
@@ -99,22 +108,35 @@ See the launcher for home recovery when a desktop build inherits Buzz's
 Buzz runs its own Codex, never the executable on PATH. The launcher installs
 releases under Buzz's app data `codex/<version>/bin/codex`, checks OpenAI's
 published checksum and tests the release before switching. A failed update
-leaves the previous copy in use.
+leaves the previous copy in use. If its test instead finds a rejected sign-in,
+setup offers **Sign in** using the downloaded copy, then retests it before
+switching. Cancelling leaves that copy available to retry while Buzz stays open.
 
 Buzz checks for updates when agents load and every six hours. The first download
-(about 130 MB) waits until a Codex agent is running or **Install Codex** is clicked.
+(about 130 MB) waits until a Codex agent is running or **Install integration** is clicked.
 Mentions wait for installation; a failed first download is retried on the next mention.
 
 ## Checks
 
 ```sh
 bin/pnpm exec vitest run src/bundled/codex
+bin/node src/bundled/codex/resume-live.mjs
 bin/node src/bundled/codex/isolation-live.mjs
+bin/node src/bundled/codex/signin-live.mjs
 bin/node src/bundled/codex/live.mjs
 ```
 
-The isolation check uses disposable homes, synthetic sign-in and a loopback model;
-it makes no external model or relay requests. The opt-in live check uses the
+The resume check uses disposable homes, synthetic sign-in and a loopback model;
+it makes no external model or relay requests. It prints which developer instructions a resumed thread runs on: with
+Codex 0.169.0, always the ones the thread started with. So Buzz sends a
+resumed thread its current instructions and changed base sections with each
+turn. The isolation check, on macOS and Linux, starts the installed Codex through
+Buzz's launcher on disposable homes with the same loopback model, and checks that
+Buzz's conversations stay out of the user's Codex history and back. The sign-in
+check starts Buzz's installed Codex with a synthetic workspace sign-in that a
+loopback OpenAI revokes, and checks that setup offers **Sign in** for the error
+it reports. A personal-plan sign-in doesn't fail this way: Codex still lists its
+models. The opt-in live check uses the
 installed Codex account with a disposable workspace and simulated relay. It sends
 no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
 
@@ -131,7 +153,11 @@ no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
   developer instructions, preserving Codex's native coding prompt.
 - Codex runs with sandbox `danger-full-access` and approval policy `never`: it
   can write outside its workspace, access the network and use git and `gh`.
-  Web search, inherited MCP servers, Apps and plugins are disabled.
+  Web search and inherited MCP servers are disabled. Apps and plugins are
+  disabled unless the agent's **Codex apps and plugins** setting is on for
+  this device; then Codex's own configuration decides, and the agent gets the Apps
+  connected to its ChatGPT sign-in. Protected agents and security reviews never
+  get them.
 - The Activity tab shows conversation status and the latest command/output;
   shared Agent Activity integration is deferred. Assistant text is not posted
   automatically. Final Buzz sends finish normally, consume pending steering and
@@ -141,5 +167,7 @@ no Buzz messages. Set `BUZZ_CODEX_TEST_MODEL` to override its model.
   current turns; the next mention reopens it.
 - Dynamic tools, model discovery, application context and terminal cleanup use
   experimental app-server APIs. Linux native behavior, packaged builds, full relay
-  signing and human acceptance need separate validation. Windows is unsupported.
+  signing and human acceptance need separate validation. On Windows, Buzz copies the shared
+  sign-in and settings in instead of linking them, and security reviews are
+  unavailable.
   Forced native kills depend on the host's descendant-cleanup support.

@@ -29,6 +29,12 @@ export interface WorkflowView<T> {
     status: "idle" | "loading" | "ready" | "error" | "unavailable";
     data: T;
     error?: string;
+    /** With `error`, a read that can recover without the user: the stream
+     * dropped or the read was cancelled (`interrupted`), relay admission asked
+     * for a delay (`paused`), or a channel stopped being readable (`access`). */
+    cause?: "interrupted" | "paused" | "access";
+    /** With `paused`: the earliest the same read can be admitted. */
+    retryAfterMs?: number;
   }>;
   subscribe(listener: () => void): () => void;
   refresh(options?: { ifStale?: boolean }): Promise<void>;
@@ -95,6 +101,8 @@ export interface WorkflowCapability {
   definitions(
     channelId: string | readonly string[],
   ): WorkflowView<WorkflowDefinitions>;
+  /** The live stream is back after a drop, so interrupted reads can resume. */
+  onReconnect(listener: () => void): () => void;
   runs(
     workflow: WorkflowReference,
     cursor?: WorkflowRunCursor,

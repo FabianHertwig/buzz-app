@@ -15,6 +15,11 @@ import type { RelayEvent } from "../../features/relay/events";
 import { createOutbox, type OutgoingEvent } from "../../features/relay/outbox";
 import { keypair, signed } from "../../features/relay/testing";
 import { ConversationTab } from "./ConversationTab";
+import {
+  HeldReplies,
+  ReplyHold,
+  useReplyHold,
+} from "../../features/messages/reply-hold";
 import type { ConversationTab as Tab } from "./useChannelTabState";
 
 // Exercise the real tab recovery owner and durable outbox without mounting the
@@ -22,12 +27,20 @@ import type { ConversationTab as Tab } from "./useChannelTabState";
 vi.mock("../../features/messages/ThreadPanel", () => ({
   ThreadPanel: ({
     active,
+    messageId,
+    subthreadId,
+    sourceThreadId,
+    shown,
     replyRequest,
     focusRequest,
     revealSelected,
     revealRequest,
   }: {
     active: boolean;
+    messageId: string;
+    subthreadId?: string;
+    sourceThreadId?: string;
+    shown?: boolean;
     replyRequest?: number;
     focusRequest?: number;
     revealSelected?: boolean;
@@ -35,6 +48,10 @@ vi.mock("../../features/messages/ThreadPanel", () => ({
   }) => (
     <aside
       data-active={active}
+      data-message={messageId}
+      data-subthread={subthreadId}
+      data-source-thread={sourceThreadId}
+      data-shown={shown}
       data-reply-request={replyRequest}
       data-focus-request={focusRequest}
       data-reveal-selected={revealSelected}
@@ -51,13 +68,17 @@ vi.mock("./ChannelBody", () => ({
   ChannelBody: ({
     holding,
     inlineTarget,
+    intro,
     marksRead,
     onOpenThread,
+    trailing,
   }: {
     holding?: boolean;
+    intro?: import("react").ReactNode;
     inlineTarget?: { messageId: string };
     marksRead?: boolean;
     onOpenThread(id: string, root: string, intent?: "reply"): void;
+    trailing?: { content(state: object): import("react").ReactNode };
   }) => {
     threadOpeners.push(onOpenThread);
     return (
@@ -66,24 +87,40 @@ vi.mock("./ChannelBody", () => ({
         data-target={inlineTarget?.messageId}
         data-marks-read={marksRead}
       >
+        {intro}
         Conversation content
+        {trailing?.content({ expanded: false, toggle() {} })}
       </div>
     );
   },
 }));
-vi.mock("../../features/messages/MessageComposer", () => ({
-  MessageComposer: ({
-    focusRequest,
-    shown,
-  }: {
-    focusRequest?: number;
-    shown?: boolean;
-  }) => (
-    <div data-focus-request={focusRequest} data-shown={shown}>
-      Composer content
-    </div>
-  ),
-}));
+vi.mock("../../features/messages/MessageComposer", async () => {
+  const { useReplyHold } = await vi.importActual<
+    typeof import("../../features/messages/reply-hold")
+  >("../../features/messages/reply-hold");
+  return {
+    MessageComposer: ({
+      focusRequest,
+      shown,
+    }: {
+      focusRequest?: number;
+      shown?: boolean;
+    }) => {
+      const hold = useReplyHold();
+      return (
+        <div
+          data-focus-request={focusRequest}
+          data-shown={shown}
+          data-held={hold.held}
+          data-draft={hold.draftKey}
+          data-release={hold.release}
+        >
+          Composer content
+        </div>
+      );
+    },
+  };
+});
 const unreadEvidence = {
   setChannelActive: vi.fn(),
   revision: () => 0,
@@ -237,21 +274,32 @@ it.each(["thread", "conversation"] as const)(
     const mounted = render(<ConversationTab {...props} active={false} />);
     const content = screen.getByLabelText("Conversation in Beta");
     expect(enterChannel).not.toHaveBeenCalled();
-    if (kind === "thread")
+    // A thread's composer follows the tab, as a conversation's does.
+    if (kind === "thread") {
       expect(screen.getByText("Thread content")).toHaveAttribute(
         "data-active",
         "false",
       );
+      expect(screen.getByText("Thread content")).toHaveAttribute(
+        "data-shown",
+        "false",
+      );
+    }
     mounted.rerender(<ConversationTab {...props} active />);
     expect(enterChannel).toHaveBeenCalledExactlyOnceWith(
       "beta",
       document.hasFocus(),
     );
-    if (kind === "thread")
+    if (kind === "thread") {
       expect(screen.getByText("Thread content")).toHaveAttribute(
         "data-active",
         "true",
       );
+      expect(screen.getByText("Thread content")).toHaveAttribute(
+        "data-shown",
+        "true",
+      );
+    }
     mounted.rerender(<ConversationTab {...props} active={false} />);
     expect(leaveChannel).toHaveBeenCalledExactlyOnceWith("beta");
     expect(screen.getByLabelText("Conversation in Beta")).toBe(content);
@@ -575,6 +623,54 @@ it("a conversation tab opens at its message once the reader finds it", () => {
   expect(body).toHaveAttribute("data-marks-read", "true");
 });
 
+it("a released composer stays held until the reader shows it is the target's", () => {
+  const c = openingAt([{ id: "post" }]);
+  const tab = {
+    id: "conversation:beta",
+    kind: "conversation" as const,
+    channelId: "beta",
+    messageId: "post",
+    revealRequest: 1,
+  };
+  // Page content beside the reader, such as a plugin's own composer.
+  function Intro() {
+    const hold = useReplyHold();
+    return (
+      <p data-held={hold.held} data-draft={hold.draftKey}>
+        Intro
+      </p>
+    );
+  }
+  const view = (held: boolean) => (
+    <ReplyHold
+      id="sought-target"
+      target="beta"
+      held={held}
+      session={c.props.session}
+      channelId="beta"
+    >
+      <HeldReplies>
+        <ConversationTab {...c.props} tab={tab} intro={<Intro />} />
+      </HeldReplies>
+    </ReplyHold>
+  );
+  const mounted = render(view(true));
+  const composer = screen.getByText("Composer content");
+  const intro = screen.getByText("Intro");
+  expect(composer).toHaveAttribute("data-draft", "reply-hold:sought-target");
+  expect(intro).toHaveAttribute("data-held", "true");
+  expect(intro).not.toHaveAttribute("data-draft");
+  mounted.rerender(view(false));
+  // A reply would open its thread instead, whose composer takes the text.
+  expect(composer).toHaveAttribute("data-held", "true");
+  expect(composer).toHaveAttribute("data-draft", "reply-hold:sought-target");
+  expect(composer).not.toHaveAttribute("data-release");
+  expect(intro).toHaveAttribute("data-held", "false");
+  c.settle();
+  expect(composer).toHaveAttribute("data-held", "false");
+  expect(composer).toHaveAttribute("data-release");
+});
+
 it("a retained conversation tab gives its rows one thread opener that reaches the latest handler", () => {
   const c = openingAt([]);
   const tab = {
@@ -595,6 +691,20 @@ it("a retained conversation tab gives its rows one thread opener that reaches th
   threadOpeners[0]?.("reply", "root", "reply");
   expect(latest).toHaveBeenCalledWith("reply", "root", "reply");
   expect(first).not.toHaveBeenCalled();
+});
+
+it("a conversation tab names where it lives, opening it there", () => {
+  const c = openingAt([]);
+  const open = vi.fn();
+  render(
+    <ConversationTab
+      {...c.props}
+      tab={{ id: "conversation:beta", kind: "conversation", channelId: "beta" }}
+      parent={{ label: "DM · Alice", open }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "DM · Alice" }));
+  expect(open).toHaveBeenCalledOnce();
 });
 
 it("a conversation tab opens a reply at its message as the thread", () => {
@@ -642,6 +752,29 @@ it("a thread tab asks its reader to reveal for each open at a message, not on re
   );
   expect(thread).toHaveAttribute("data-reveal-selected", "true");
   expect(thread).toHaveAttribute("data-reveal-request", "2");
+});
+
+it("opens the selected reply within the requested workspace branch", () => {
+  const c = openingAt([]);
+  render(
+    <ConversationTab
+      {...c.props}
+      subthreadId="invocation"
+      tab={{
+        id: "conversation",
+        kind: "thread",
+        channelId: "beta",
+        rootId: "source",
+        messageId: "reply",
+        revealRequest: 1,
+      }}
+    />,
+  );
+  const thread = screen.getByText("Thread content");
+  expect(thread).toHaveAttribute("data-message", "reply");
+  expect(thread).toHaveAttribute("data-subthread", "invocation");
+  expect(thread).toHaveAttribute("data-source-thread", "source");
+  expect(thread).toHaveAttribute("data-reveal-selected", "true");
 });
 
 it("markRead false reaches the reader, and a restored tab does not reveal again", () => {

@@ -55,6 +55,7 @@ it.each(["bottom", "side"] as const)(
     };
     const available = [panel];
     const panels: Panels = {
+      ui: { Workspace: () => null, useSplit: vi.fn() },
       snapshot: () => available,
       subscribe: () => () => {},
       register: () => {},
@@ -160,6 +161,7 @@ it("keeps a side panel with its channel until closed, while bottom drawers close
   let available = [huddle, terminal];
   const listeners = new Set<() => void>();
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => available,
     subscribe: (listener) => {
       listeners.add(listener);
@@ -275,6 +277,7 @@ it("opens the host member picker only while the launcher binding is current", as
   } satisfies RegisteredPanel;
   const available = [panel];
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => available,
     subscribe: () => () => {},
     register: () => {},
@@ -353,6 +356,7 @@ it.each(["bottom", "side"] as const)(
     };
     const available = [panel];
     const panels: Panels = {
+      ui: { Workspace: () => null, useSplit: vi.fn() },
       snapshot: () => available,
       subscribe: () => () => {},
       register: () => {},
@@ -381,7 +385,11 @@ it.each(["bottom", "side"] as const)(
     expect(open).toHaveBeenLastCalledWith("todo:launcher");
     await user.click(screen.getByRole("button", { name: "Todos" }));
     await user.click(screen.getByRole("button", { name: "Open todo" }));
-    expect(open).toHaveBeenLastCalledWith("todo:one");
+    // A panel in the side column says so; its links open from the side pane.
+    expect(open).toHaveBeenLastCalledWith(
+      "todo:one",
+      ...(placement === "side" ? ["side"] : []),
+    );
     // Closing the drawer retires that opening's commands.
     await user.click(screen.getByRole("button", { name: "Todos" }));
     expect(
@@ -393,9 +401,10 @@ it.each(["bottom", "side"] as const)(
   },
 );
 
-it("keeps the huddle last, with the linked PR just before it, regardless of registration order", () => {
+it("keeps Canvas last and the linked PR beside the huddle regardless of registration order", () => {
   const available = [
     "buzz.huddles/huddles",
+    "buzz.channels/canvas",
     "other/tool",
     "buzz.github/object",
   ].map((key) => ({
@@ -409,6 +418,7 @@ it("keeps the huddle last, with the linked PR just before it, regardless of regi
     channelLauncher: () => <button type="button">{key}</button>,
   }));
   const panels: Panels = {
+    ui: { Workspace: () => null, useSplit: vi.fn() },
     snapshot: () => available,
     subscribe: () => () => {},
     register: () => {},
@@ -420,13 +430,18 @@ it("keeps the huddle last, with the linked PR just before it, regardless of regi
     return useChannelPanels(panels, {
       scope: "scope",
       viewer: "viewer",
-      channelId: "solo",
-      channelName: "Solo",
+      channelId: "alpha",
+      channelName: "Alpha",
       relayUrl: "wss://example.com",
     }).launchers;
   }
   render(<Harness />);
   expect(
     screen.getAllByRole("button").map((button) => button.textContent),
-  ).toEqual(["other/tool", "buzz.github/object", "buzz.huddles/huddles"]);
+  ).toEqual([
+    "other/tool",
+    "buzz.github/object",
+    "buzz.huddles/huddles",
+    "buzz.channels/canvas",
+  ]);
 });

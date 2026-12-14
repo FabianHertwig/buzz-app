@@ -8,6 +8,19 @@
   background: var(--surface-panel);
   container-type: inline-size;
 }
+/* Over a conversation the profile is its sheet: no card of its own, and its
+   colours run to the sheet's edges, under the sheet's header. Its tab keeps
+   the card. */
+[data-details-sheet-surface] .root {
+  padding-top: 0;
+  background: transparent;
+}
+[data-details-sheet-surface] .root .hero {
+  margin: 0 calc(-1 * var(--space-5));
+  padding-top: calc(var(--sheet-header-height) + var(--space-8));
+  border-radius: 0;
+  background: transparent;
+}
 .identity {
   display: flex;
   flex-direction: column;
@@ -47,6 +60,13 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
+.agentIcon {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-inline-end: var(--space-1);
+  vertical-align: -0.125em;
+}
 .root p {
   margin: 0;
 }
@@ -57,12 +77,6 @@
 .status {
   overflow-wrap: anywhere;
 }
-.publicKey {
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-2);
-  min-width: 0;
-}
 .keyValue {
   display: block;
   overflow-wrap: anywhere;
@@ -72,13 +86,6 @@
   line-height: var(--text-mono--line-height);
   letter-spacing: var(--text-mono--letter-spacing);
 }
-.feedback {
-  color: var(--text-subtle);
-}
-.feedback:empty {
-  display: none;
-}
-
 .tabContent {
   display: flex;
   flex-direction: column;

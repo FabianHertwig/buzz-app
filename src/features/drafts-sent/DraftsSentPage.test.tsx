@@ -15,7 +15,9 @@ import { DraftsSentPage } from "./DraftsSentPage";
 import { DraftsSentBadge } from "./DraftsSentBadge";
 import type { RelayData } from "../relay/service";
 import type { Navigation } from "../navigation/controller";
-import { dayLabel, type ReadEvent } from "./model";
+import { setClockPreference } from "../../shared/clock-preference";
+import { formatDayGroupLabel } from "../../shared/datetime";
+import type { ReadEvent } from "./model";
 
 const emptyPanels: never[] = [];
 const panels = {
@@ -67,7 +69,7 @@ type FakeView = {
   dispose: ReturnType<typeof vi.fn>;
 };
 
-function harness() {
+function harness({ dmParticipants = [friend] } = {}) {
   let list: {
     status: string;
     channels: import("../relay/contracts").ChannelSummary[];
@@ -81,7 +83,12 @@ function harness() {
         channelType: "solo",
         members: [viewer, scout],
       },
-      { id: "dm", name: "DM", channelType: "dm", participants: [friend] },
+      {
+        id: "dm",
+        name: "DM",
+        channelType: "dm",
+        participants: dmParticipants,
+      },
       { id: "room", name: "Huddle", channelType: "stream", huddle: true },
     ],
   };
@@ -162,7 +169,7 @@ function harness() {
     profiles: {
       snapshot: () => profiles,
       subscribe: () => () => {},
-      ensure: vi.fn(async () => {}),
+      ensure: vi.fn(async (_keys: readonly string[]) => {}),
     },
     names: {
       snapshot: () => 0,
@@ -316,6 +323,78 @@ it("lists drafts first and opens a thread draft from its preview at its root", a
   expect(screen.getByText("Finish launch reply")).toBeInTheDocument();
 });
 
+it("continues a new message's draft, which has no channel yet, on New message", async () => {
+  saved(`direct-message:draft:${scout}.${friend}`, "Kickoff agenda");
+  const h = harness();
+  const Page = h.page.component;
+  render(<Page />);
+  fireEvent.click(
+    screen.getByRole("button", {
+      name: "Continue draft in Sam Okafor: Kickoff agenda",
+    }),
+  );
+  await waitFor(() =>
+    expect(h.open).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "page",
+        pageId: "channels",
+        scope: { viewer, communityOrigin: origin },
+        route: {
+          version: 1,
+          params: {
+            kind: "new-message",
+            to: [scout, friend],
+            at: expect.any(Number),
+          },
+        },
+      }),
+    ),
+  );
+});
+
+it("reads everyone in a selected DM thread, whose link sorts all their names", async () => {
+  const people = [friend, ..."123".split("").map((digit) => digit.repeat(64))];
+  saved(`draft:dm:thread:${root}`, { text: "Group reply" });
+  const h = harness({ dmParticipants: people });
+  const Page = h.page.component;
+  render(<Page />);
+  const requested = () =>
+    new Set(h.session.profiles.ensure.mock.calls.flatMap(([keys]) => keys));
+  const row = screen.getByRole("button", {
+    name: /Continue draft in .*thread/,
+  });
+  // A thread's row names the people in it, not everyone in the DM.
+  expect(people.filter((key) => requested().has(key))).toEqual([]);
+  fireEvent.click(row);
+  await waitFor(() =>
+    expect(people.filter((key) => requested().has(key))).toEqual(
+      people.slice(1),
+    ),
+  );
+});
+
+it("reads only its row's people for a selected DM draft outside a thread", async () => {
+  const people = [friend, ..."1234".split("").map((digit) => digit.repeat(64))];
+  saved("draft:dm", "Group note");
+  const h = harness({ dmParticipants: people });
+  const Page = h.page.component;
+  render(<Page />);
+  const requested = () => {
+    const keys = new Set(
+      h.session.profiles.ensure.mock.calls.flatMap(([keys]) => keys),
+    );
+    return people.filter((key) => keys.has(key));
+  };
+  // Its row's activity names four people; those without a profile are read.
+  await waitFor(() => expect(requested()).toEqual(people.slice(1, 4)));
+  fireEvent.click(
+    screen.getByRole("button", { name: /Continue draft.*Group note/ }),
+  );
+  await screen.findByRole("region", { name: /^Draft for / });
+  // Only a DM thread's link sorts everyone's names: the fifth stays unread.
+  expect(requested()).toEqual(people.slice(1, 4));
+});
+
 it("clears only the chosen draft from the keyboard, without opening it", async () => {
   const user = userEvent.setup();
   saved("draft:team", "Channel note");
@@ -430,8 +509,19 @@ it("sent groups by day, updates live, and opens the exact message", async () => 
   expect(h.view.refresh).toHaveBeenCalled();
   expect(await screen.findByText("Recently shipped")).toBeInTheDocument();
   expect(
-    screen.getByRole("region", { name: dayLabel(NOW / 1000 - 600, NOW) }),
+    screen.getByRole("region", {
+      name: formatDayGroupLabel(NOW / 1000 - 600, NOW / 1000),
+    }),
   ).toBeInTheDocument();
+  // Row times follow the clock settings as they change.
+  const time = () =>
+    screen
+      .getByRole("button", { name: /Recently shipped/ })
+      .querySelector("time")?.textContent;
+  expect(time()).not.toMatch(/:\d\d:\d\d/);
+  act(() => setClockPreference({ seconds: true }));
+  expect(time()).toMatch(/:\d\d:\d\d/);
+  act(() => setClockPreference({ seconds: false }));
   act(() =>
     h.emit([
       event({
@@ -867,7 +957,7 @@ it("settles a post you answered in its thread: its reply count stays, but it isn
   expect(screen.queryByText(/with replies after yours/)).toBeNull();
 });
 
-it("stops counting a reply you deleted in its post's thread", () => {
+it("stops counting a reply you or its author deleted in its post's thread", () => {
   vi.useFakeTimers({ now: NOW, toFake: ["Date"] });
   const h = harness();
   const Page = h.page.component;
@@ -886,6 +976,13 @@ it("stops counting a reply you deleted in its post's thread", () => {
     content: "Question",
     tags: [team, ["e", post, "", "reply"]],
   });
+  const later = event({
+    id: "5".repeat(64),
+    pubkey: friend,
+    created_at: t - 400,
+    content: "Follow-up",
+    tags: [team, ["e", post, "", "reply"]],
+  });
   const launch = event({
     id: post,
     content: "Launch post",
@@ -893,12 +990,12 @@ it("stops counting a reply you deleted in its post's thread", () => {
     tags: [team],
   });
   h.emit([mine, launch]);
-  h.replies([reply, mine]);
+  h.replies([reply, later, mine]);
   render(<Page />);
   fireEvent.click(screen.getByRole("tab", { name: "Sent" }));
   expect(
     within(screen.getByRole("button", { name: /Launch post/ })).getByText(
-      "2 replies",
+      "3 replies",
     ),
   ).toBeInTheDocument();
   act(() =>
@@ -915,6 +1012,21 @@ it("stops counting a reply you deleted in its post's thread", () => {
     ]),
   );
   expect(screen.queryByRole("button", { name: /Oops/ })).toBeNull();
+  expect(
+    within(screen.getByRole("button", { name: /Launch post/ })).getByText(
+      "2 replies",
+    ),
+  ).toBeInTheDocument();
+  // Someone else's deletion arrives on a read of its own.
+  const removal = event({
+    id: "6".repeat(64),
+    pubkey: friend,
+    kind: 5,
+    created_at: t - 40,
+    content: "",
+    tags: [team, ["e", reply.id], ["k", "9"]],
+  });
+  act(() => h.replies([reply, later, mine, removal]));
   expect(
     within(screen.getByRole("button", { name: /Launch post/ })).getByText(
       "1 reply",

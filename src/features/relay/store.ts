@@ -1,9 +1,15 @@
 import { retryRead } from "./read-retry";
-import { channelRowKind, rowProfileIds, messagePreview } from "./membership";
+import {
+  channelRowKind,
+  rowProfileIds,
+  messagePreview,
+  viewerMember,
+} from "./membership";
 import type { Outbox } from "./outbox";
 import { MessageProjection } from "./message-projection";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import { isTransientFailure, ReadError, readErrorKind } from "./errors";
+import { refusalOfError } from "./http-admission";
 import type {
   ChannelReference,
   ChannelList,
@@ -27,7 +33,15 @@ import {
   compareChannelAge,
 } from "./channel-labels";
 import { foldMessages } from "./fold";
-import { eventDto, hasTag, newer, tag, type RelayEvent } from "./events";
+import {
+  eventDto,
+  hasEventProof,
+  hasTag,
+  newer,
+  tag,
+  type RelayEvent,
+} from "./events";
+import { USER_STATUS_KIND } from "./user-status-policy";
 import {
   LARGE_READ_DEADLINE_MS,
   type RelayReader,
@@ -35,28 +49,53 @@ import {
   type Priority,
 } from "./reader";
 import type { ProfileDirectory } from "./profile-directory";
+import { VERIFIED_PROFILE_KIND } from "./verified-profile";
 import type { ReadTransport } from "./transport";
 import {
   NOTICE_PAGE_SIZE,
   noticeFilter,
   parseWindow,
   WINDOW_KINDS,
+  WINDOW_PAGE_SIZE,
   windowFilter,
   type WindowCursor,
 } from "./window";
 import { ByteLru, byteSize, listByteSize, PROFILE_CACHE_BASE } from "./budget";
 import type { HeadPersistence, SavedHead } from "./persistence";
+import type {
+  CompleteRoster,
+  RosterRemoval,
+} from "./channel-roster-persistence";
 import { createMediaPreparation, saveData } from "./media";
 import { relayDebug } from "./debug";
 import { clientMetrics } from "../developer/client-metrics";
-import { MessageClock } from "./message-order";
+import { compareIds, MessageClock } from "./message-order";
 import { yieldToHost } from "./yield";
 import { locate, SEEK_PAGE, type SeekRead } from "./history-seek";
 import type { WindowPage } from "./window";
 import { MatchRank, matchRank } from "../search/match";
 import { RESUME_READ_AGE } from "./live";
+import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 type Listener = () => void;
+// Windows replace their event arrays and never edit one in place, so an index
+// per array stays right for as long as that array is held.
+const eventIndexes = new WeakMap<
+  readonly RelayEvent[],
+  ReadonlyMap<string, RelayEvent>
+>();
+function eventIndex(events: readonly RelayEvent[]) {
+  const index = eventIndexes.get(events);
+  if (!index) {
+    // A repeated ID keeps its first row, as a linear search would.
+    const built = new Map<string, RelayEvent>();
+    for (const event of events)
+      if (!built.has(event.id)) built.set(event.id, event);
+    eventIndexes.set(events, built);
+    return built;
+  }
+  return index;
+}
 type WindowState = {
   projection: MessageProjection;
   traffic: Map<string, RelayEvent>;
@@ -114,17 +153,47 @@ type WindowState = {
   /** A head read asked for the newest notices again. */
   noticeHead?: boolean | undefined;
   noticeRead?: { controller: AbortController; generation: number } | undefined;
+  /** Older pages shown without their aux closure: the rows each still needs
+   * it for, read down from `cursor` to no older than `floor` (unix seconds). */
+  auxPages: {
+    cursor: WindowCursor;
+    floor: number;
+    rows: ReadonlySet<string>;
+    /** Rows a read takes, below `AUX_PAGE` once a response ran too large. */
+    limit?: number;
+    /** Read ahead of the reader: its closure trims, never slides. */
+    ahead?: boolean;
+  }[];
+  /** A read-ahead page met the budget: no more until the reader pages. */
+  aheadFull?: boolean | undefined;
+  auxRead?:
+    | { controller: AbortController; generation: number; dropped?: boolean }
+    | undefined;
+  /** Aux work waits while a head read may replace its rows (`reattach`). */
+  auxPaused?: boolean | undefined;
+  /** A refused aux read's retry hint: no aux read before it, one at it. */
+  auxRetryAt?: number;
+  auxRetry?: ReturnType<typeof setTimeout>;
 };
 type Head = {
   rows: readonly ChannelMessage[];
   cursor: WindowCursor | null;
   hasMore: boolean;
   events: readonly RelayEvent[];
+  /** The newest membership notices among its rows, shown with them. */
+  notices?: readonly RelayEvent[];
+  /** Its own read also read the newest notices, so `notices` are current.
+   * Never saved. */
+  noticesRead?: true;
   savedAt: number;
   /** When the relay read that produced it started; none for a saved head. */
   readAt?: number;
   cached: boolean;
   restored?: true;
+};
+export type ChannelMedia = {
+  forget(channelIds: readonly string[]): Promise<void>;
+  retain(channelIds: readonly string[]): Promise<void>;
 };
 export type ChannelStoreOptions = {
   profiling?: RelayProfiler;
@@ -137,7 +206,12 @@ export type ChannelStoreOptions = {
   initialChannelId?: string | undefined;
   /** Warm every roster channel's head in the background before it is opened. */
   warm?: boolean;
+  /** A reload: skips the saved startup roster, so nothing saved authorizes
+   * a channel before the relay does. */
+  revalidate?: boolean;
   persistence?: HeadPersistence;
+  /** Images saved from channels, forgotten with the channels' saved heads. */
+  channelMedia?: ChannelMedia | undefined;
   maxDiscoveryBytes?: number;
   maxHeadBytes?: number;
   maxHeads?: number;
@@ -154,6 +228,9 @@ export type ChannelStoreOptions = {
   notifyListener?: (listener: () => void) => void;
 };
 const EMPTY_ROWS: readonly ChannelMessage[] = Object.freeze([]);
+const noOpenDirectory: ReturnType<
+  NonNullable<ChannelQueries["openDirectory"]>
+> = Object.freeze([]);
 
 const sameKeys = (a?: readonly string[], b?: readonly string[]) =>
   a === b ||
@@ -165,6 +242,11 @@ const DISCOVERY_LIMIT = 500;
  * of twice this, the relay's maximum, leaves room for strays; a filter that
  * reaches it proves only the channels whose creation arrived. */
 const CREATION_READ_CHANNELS = 250;
+/** Backoff before a background creator-proof read retries after finding no
+ * receipt or failing: doubling from a minute to an hour, jittered up to half
+ * again so clients that missed together retry apart. */
+const CREATION_RETRY_MS = 60_000;
+const CREATION_RETRY_MAX_MS = 3_600_000;
 // Public channel metadata for name search, read a page at a time up to a
 // bound; matches resolve exactly.
 const PUBLIC_CHANNEL_PAGE = 500;
@@ -196,6 +278,9 @@ const UNAVAILABLE: ChannelList = Object.freeze({
 });
 const describe = (error: unknown) =>
   error instanceof Error ? error.message : String(error);
+/** Rows per aux read: the relay's aux closure costs about a tenth of a second
+ * a row, so a larger read risks its read timeout. */
+const AUX_PAGE = 50;
 const isAbort = (error: unknown) => readErrorKind(error) === "cancelled";
 /** An open channel name's match rank: the joined-channel rule (`matchRank`),
  * so "buzz community" finds "buzz-community"; an exact lookup names one. */
@@ -205,23 +290,66 @@ const publicRank = (name: string, needle: string, exact?: boolean) =>
       ? MatchRank.exact
       : undefined
     : matchRank(name, needle);
-const FRESH_FOR = 60_000;
+/** How long a completed read answers a repeated trigger without asking again. */
+export const FRESH_FOR = 60_000;
 /** Pages a reconnect catch-up reads back from the head before it gives up on
  * reaching the rows the reader kept across the disconnect. */
 const CATCH_UP_PAGES = 5;
 /** Membership notices a window reads below its head. Past it, older pages show
  * without their notices. */
 const MAX_NOTICES = 2000;
+/** `events` with an id in `ids`, and the non-row events about them: edits and
+ * reactions of kept rows, and the deletions of those. */
+function retainAbout(events: readonly RelayEvent[], ids: ReadonlySet<string>) {
+  const about = new Map<string, RelayEvent[]>();
+  for (const event of events)
+    if (!channelRowKind(event.kind))
+      for (const [name, id] of event.tags)
+        if (name === "e" && id) {
+          const list = about.get(id);
+          if (list) list.push(event);
+          else about.set(id, [event]);
+        }
+  const kept = new Set(ids);
+  for (const id of kept)
+    for (const event of about.get(id) ?? []) kept.add(event.id);
+  return events.filter((event) => kept.has(event.id));
+}
+/** Whether more than `limit` of `events` are row kinds. */
+function rowEventsOver(events: readonly RelayEvent[], limit: number) {
+  let count = 0;
+  for (const event of events)
+    if (channelRowKind(event.kind) && ++count > limit) return true;
+  return false;
+}
 /** Relay query order: time descending, then ID ascending at ties. */
 const newestFirst = (a: RelayEvent, b: RelayEvent) =>
-  b.created_at - a.created_at || a.id.localeCompare(b.id);
-/** Rows a page read can reach again, which notices are not. */
-const rowIds = (state: WindowState) =>
-  new Set(
+  b.created_at - a.created_at || compareIds(a.id, b.id);
+/** Whether `event` sorts below `cursor` in relay order: unread by its page. */
+const belowCursor = (event: RelayEvent, cursor: WindowCursor) =>
+  event.created_at < cursor.createdAt ||
+  (event.created_at === cursor.createdAt && event.id > cursor.eventId);
+/** Where the read after a page of notices starts: null when it was the last. */
+const noticeCursor = (events: readonly RelayEvent[]): WindowCursor | null => {
+  const last = [...events].sort(newestFirst).at(-1);
+  return last && events.length >= NOTICE_PAGE_SIZE
+    ? { createdAt: last.created_at, eventId: last.id }
+    : null;
+};
+/** Rows a page read can reach again, which notices are not. Rows the window
+ * holds back (read before its first page, or below its floor) were never
+ * shown, so a catch-up has no need to reach them. */
+const rowIds = (state: WindowState) => {
+  const floor = state.floor ?? (state.snapshot.hasMore ? Infinity : -Infinity);
+  return new Set(
     state.events
-      .filter((event) => WINDOW_KINDS.includes(event.kind))
+      .filter(
+        (event) =>
+          WINDOW_KINDS.includes(event.kind) && event.created_at >= floor,
+      )
       .map((event) => event.id),
   );
+};
 
 /** Session-owned read model. Broad byte-bounded heads are separate from the small history LRU.
  * Preparing a head never mounts a timeline or evicts a subscribed history window. */
@@ -233,8 +361,20 @@ export function createChannelStore(
         /** Explicit NIP-11 self; only it may attribute messages to others. */
         archiveAuthority?: string | undefined;
         media(url: string, size?: "small"): string | undefined;
+        /** Statuses kept with the profiles: shown beside the same bylines and
+         * saved with the profile copy. */
+        statuses?: {
+          /** The display URL of an author's status image, if it has one. */
+          image(author: string): string | undefined;
+          saved(): readonly RelayEvent[];
+          restore(events: readonly RelayEvent[]): void;
+          subscribe(listener: () => void): () => void;
+        };
         /** `ids` names the channels that lost access when known; omitted means any. */
         revokeAccess(commit: () => void, ids?: readonly string[]): void;
+        /** Discard evidence of an abandoned pending chat before publishing the list. */
+        abandonAccess?(commit: () => void): void;
+        previewAccessRestored?(): void;
         /** A complete roster read applied. A replica can lag, so a channel it
          * left out may still list the viewer; `unlisted` asks the writer. */
         rosterComplete?(): void;
@@ -244,6 +384,10 @@ export function createChannelStore(
         verifyStored?: ReadTransport["verifyStored"];
         /** Returns true when session post-subscribe catch-up owns this demand. */
         demand?(channelId: string): boolean;
+        /** Where the relay advertises a scheduled-send release window, how
+         * much later than its created_at it may store an event (the live
+         * replay overlap); a catch-up reads that far below its kept rows. */
+        liveLag?: number;
         rosterChanged?(strong?: boolean): void;
         /** The relay advertises NIP-CL; label lookups are refused without it. */
         channelIdentity?: true | undefined;
@@ -262,11 +406,45 @@ export function createChannelStore(
     readonly ChannelMessage[],
     ReadonlyMap<string, string | undefined>
   >();
+  // What each fold read, so a fold of the same events returns its rows again.
+  const foldInputs = new WeakMap<
+    readonly ChannelMessage[],
+    Readonly<{
+      channelId: string;
+      author: string;
+      events: readonly import("./events").EventData[];
+    }>
+  >();
+  // A read returns new objects for the events it read before. The same id
+  // with a checked hash is the same signed content.
+  const sameEvent = (
+    a: import("./events").EventData | undefined,
+    b: import("./events").EventData,
+  ) => a === b || (a?.id === b.id && hasEventProof(a) && hasEventProof(b));
+  const sameEvents = (
+    a: readonly import("./events").EventData[],
+    b: readonly import("./events").EventData[],
+  ) =>
+    a.length === b.length &&
+    b.every((event, index) => sameEvent(a[index], event));
+  /** Fold a channel's events. `previous` rows, from an earlier fold, come
+   * back as they are when that fold read the same events in the same order
+   * and no owner answer it used has changed. */
   const foldChannelMessages = (
     channelId: string,
     author: string,
     events: readonly import("./events").EventData[],
-  ) => {
+    previous?: readonly ChannelMessage[],
+  ): readonly ChannelMessage[] => {
+    const input = previous && foldInputs.get(previous);
+    if (
+      previous &&
+      input?.channelId === channelId &&
+      input.author === author &&
+      sameEvents(input.events, events) &&
+      !ownersChanged(foldOwners.get(previous))
+    )
+      return previous;
     const started = performance.now();
     const owners = new Map<string, string | undefined>();
     const rows = foldMessages(channelId, author, events, {
@@ -278,6 +456,7 @@ export function createChannelStore(
       },
     });
     foldOwners.set(rows, owners);
+    foldInputs.set(rows, { channelId, author, events });
     clientMetrics.cpu("fold", performance.now() - started, events.length);
     return rows;
   };
@@ -288,6 +467,24 @@ export function createChannelStore(
     [...owners].some(
       ([pubkey, owner]) => directory.queries.owner?.(pubkey) !== owner,
     );
+  // What each tail preview fold depended on: its owner answers and which head
+  // events it included. Marks, not the events, so a tail does not keep an
+  // evicted head alive.
+  const previewFolds = new WeakMap<
+    object,
+    {
+      owners: ReadonlyMap<string, string | undefined> | undefined;
+      head: number | undefined;
+    }
+  >();
+  const headMarks = new WeakMap<readonly RelayEvent[], number>();
+  let headMark = 0;
+  const markHead = (events: readonly RelayEvent[] | undefined) => {
+    if (!events) return;
+    const mark = headMarks.get(events) ?? ++headMark;
+    headMarks.set(events, mark);
+    return mark;
+  };
   const {
     maxWindows = 3,
     unavailableReason,
@@ -337,7 +534,7 @@ export function createChannelStore(
   }>;
   let rosterRefresh: RosterRefresh = Object.freeze({ state: "idle" });
   let list: ChannelList = transport
-    ? Object.freeze({ status: "idle", channels: Object.freeze([]) })
+    ? Object.freeze({ status: "idle", channels: freezeArray([]) })
     : unavailableReason
       ? Object.freeze({ ...UNAVAILABLE, error: unavailableReason })
       : UNAVAILABLE;
@@ -350,6 +547,7 @@ export function createChannelStore(
         options.maxDiscoveryBytes,
       )
     : null;
+  let publishedDiscoveryRevision = discovery?.revision ?? 0;
   // Restored metadata needs confirmation independently of roster progress/retries.
   const pendingMetadata = new Set<string>();
   /** A `confirmMetadata` read is in flight; one that failed left its
@@ -357,8 +555,27 @@ export function createChannelStore(
   let confirmingMetadata = false,
     metadataOwed = false;
   const checkedMetadata = new Set<string>();
-  const heads = new ByteLru<Head>(maxHeads, maxHeadBytes);
+  // `byteSize` of a head, without serializing its retained events and rows
+  // again: each list is sized once per member.
+  const heads = new ByteLru<Head>(
+    maxHeads,
+    maxHeadBytes,
+    undefined,
+    (head) =>
+      byteSize({
+        ...head,
+        rows: [],
+        events: [],
+        ...(head.notices ? { notices: [] } : {}),
+      }) -
+      (head.notices ? 6 : 4) +
+      listByteSize(head.rows) +
+      listByteSize(head.events) +
+      (head.notices ? listByteSize(head.notices) : 0),
+  );
   const windows = new Map<string, WindowState>();
+  let retainedRevision = 0;
+  let retainedSeen = new Map<string, readonly RelayEvent[]>();
   const tails = new ByteLru<{
     events: readonly RelayEvent[];
     preview?: string | undefined;
@@ -389,14 +606,22 @@ export function createChannelStore(
   });
   let startup: Promise<void> | undefined;
   let discoveryObserved = false;
-  // Catch-up bursts rewrite the whole startup record; save at most once per 500ms.
+  // Coalesce ordinary roster changes. A loss of access flushes immediately.
   let discoverySave: ReturnType<typeof setTimeout> | undefined;
+  let pendingCompleteRoster: CompleteRoster | undefined;
+  let completeRosterRevision = 0;
+  let pendingRosterRemovals = new Map<string, RosterRemoval>();
   // Directory bursts rewrite the whole profile mirror; save at most once per second.
   let profileSave: ReturnType<typeof setTimeout> | undefined;
   // Never mirror before restore has read the saved profiles.
   let profilesRestored = false;
   // Event ids last written to the mirror; undefined when the disk copy is unknown.
   let mirrored: string | undefined;
+  // Verified heads last mirrored, kept while this session has no
+  // verified-profile authority to hold newer ones.
+  let savedVerified: readonly RelayEvent[] = [];
+  // The authority last saved for cached sessions; undefined when unknown.
+  let savedAuthority: string | undefined;
   let preparing = false;
   let warming = false;
   const notify = (listeners: Iterable<Listener> | undefined) => {
@@ -422,6 +647,35 @@ export function createChannelStore(
   function savedMetadata(id: string) {
     return pendingMetadata.has(id) ? (true as const) : undefined;
   }
+  function previewOf(id: string) {
+    return (
+      windows.get(id)?.preview ??
+      tails.peek(id)?.preview ??
+      messagePreview(heads.peek(id)?.rows)
+    );
+  }
+  /** Live traffic moves only the previews of the channels it reaches. Patch
+   * those rows rather than rebuild the list for each message. A changed
+   * roster still rebuilds it. */
+  function setPreviews(ids: ReadonlySet<string>) {
+    if ((discovery?.revision ?? 0) !== publishedDiscoveryRevision)
+      return setList(list);
+    const patched = new Map<string, ChannelSummary>();
+    for (const channel of list.channels) {
+      if (!ids.has(channel.id)) continue;
+      const preview = previewOf(channel.id);
+      if (preview !== channel.preview)
+        patched.set(channel.id, Object.freeze({ ...channel, preview }));
+    }
+    if (!patched.size) return;
+    list = Object.freeze({
+      ...list,
+      channels: publishStable(
+        list.channels.map((channel) => patched.get(channel.id) ?? channel),
+      ),
+    });
+    notify(listListeners);
+  }
   function setList(next: ChannelList, discoveryChanged = false) {
     const previous = new Map(
       list.channels.map((channel) => [channel.id, channel]),
@@ -432,10 +686,7 @@ export function createChannelStore(
     const channels = next.channels.map((channel) => {
       const pending = metadataPending(channel.id);
       const metadataCached = savedMetadata(channel.id);
-      const preview =
-        windows.get(channel.id)?.preview ??
-        tails.peek(channel.id)?.preview ??
-        messagePreview(heads.peek(channel.id)?.rows);
+      const preview = previewOf(channel.id);
       const old = previous.get(channel.id);
       return old &&
         old.name === channel.name &&
@@ -444,6 +695,8 @@ export function createChannelStore(
         old.metadataCached === metadataCached &&
         old.visibility === channel.visibility &&
         old.joinRole === channel.joinRole &&
+        old.viewerMembership?.pubkey === channel.viewerMembership?.pubkey &&
+        old.viewerMembership?.joined === channel.viewerMembership?.joined &&
         old.viewerRole === channel.viewerRole &&
         old.preview === preview &&
         old.hidden === channel.hidden &&
@@ -472,23 +725,26 @@ export function createChannelStore(
     const sameChannels =
       channels.length === list.channels.length &&
       channels.every((channel, index) => channel === list.channels[index]);
+    const discoveryRevision = discovery?.revision ?? 0;
     if (
       !discoveryChanged &&
+      discoveryRevision === publishedDiscoveryRevision &&
       sameChannels &&
       next.status === list.status &&
       next.coverage === list.coverage &&
       next.error === list.error &&
-      next.asOf === list.asOf
+      next.rosterAsOf === list.rosterAsOf
     )
       return;
     list = Object.freeze({
       ...next,
-      channels: sameChannels ? list.channels : Object.freeze(channels),
+      channels: sameChannels ? list.channels : publishStable(channels),
     });
     if (!sameChannels)
       directory.protect(
         list.channels.flatMap((channel) => channel.participants ?? []),
       );
+    publishedDiscoveryRevision = discoveryRevision;
     notify(listListeners);
   }
   /** A head read replaces a detached segment: its rows and floor go with it.
@@ -519,19 +775,25 @@ export function createChannelStore(
       // viewer's own confirmed sends can carry rows from before the loaded
       // history. Showing one leaves a gap that a later page fills mid-list,
       // where the timeline can neither anchor the reader nor tell it from new
-      // arrivals. That page shows them instead.
+      // arrivals. That page shows them instead. Until a page sets the floor,
+      // history's extent is unknown, not unbounded: every row, read (a Huddle
+      // card, say), live or replayed, waits for the first page, so the view
+      // loads in one piece.
       const more = patch.hasMore ?? state.snapshot.hasMore;
-      const shown =
-        (floor: number | undefined) => (event: import("./events").EventData) =>
-          !channelRowKind(event.kind) ||
-          ((floor === undefined || event.created_at >= floor) &&
-            (state.ceiling === undefined || event.created_at < state.ceiling));
-      const combined = new Map(
-        [...state.events, ...state.notices.values(), ...state.traffic.values()]
-          .filter(shown(more ? state.floor : undefined))
-          .map((event) => [event.id, event as import("./events").EventData]),
-      );
-      const ids = new Set(combined.keys());
+      const floor = more ? (state.floor ?? Infinity) : undefined;
+      const shown = (event: import("./events").EventData) =>
+        !channelRowKind(event.kind) ||
+        ((floor === undefined || event.created_at >= floor) &&
+          (state.ceiling === undefined || event.created_at < state.ceiling));
+      // Notices read beside a head wait for a page to land (see `adoptHead`).
+      const notices = state.floor === undefined ? [] : state.notices.values();
+      const combined = new Map<string, import("./events").EventData>();
+      for (const source of [state.events, notices, state.traffic.values()])
+        for (const event of source)
+          if (shown(event))
+            combined.set(event.id, event as import("./events").EventData);
+      const ownIds = new Set<string>();
+      const known = (id: string) => combined.has(id) || ownIds.has(id);
       const outbox = local?.snapshot() ?? [];
       // An unconfirmed send's row is the only place that offers Retry. Only
       // rows the outbox still holds need the exemption.
@@ -544,12 +806,9 @@ export function createChannelStore(
           )
           .map(({ event }) => event.id),
       );
-      // Until a page sets the floor, history's extent is unknown, not
-      // unbounded: a confirmed send waits for the page that holds it.
+      // Likewise a confirmed send waits for the page that holds it.
       const own = outbox.filter(
-        ({ event }) =>
-          state.sent.has(event.id) ||
-          shown(more ? (state.floor ?? Infinity) : undefined)(event),
+        ({ event }) => state.sent.has(event.id) || shown(event),
       );
       for (const item of own)
         if (
@@ -558,12 +817,12 @@ export function createChannelStore(
             (tag) => tag[0] === "h" && tag[1] === state.channelId,
           )
         )
-          ids.add(item.event.id);
+          ownIds.add(item.event.id);
       const operations = own.filter((item) =>
         item.event.tags.some(
           (tag) =>
             (tag[0] === "h" && tag[1] === state.channelId) ||
-            (tag[0] === "e" && ids.has(tag[1] ?? "")),
+            (tag[0] === "e" && known(tag[1] ?? "")),
         ),
       );
       for (const item of operations) {
@@ -630,19 +889,24 @@ export function createChannelStore(
   }
   function evict(state: WindowState) {
     windows.delete(state.channelId);
+    clearTimeout(state.auxRetry);
     state.generation++;
     state.controller?.abort();
     state.noticeRead?.controller.abort();
+    dropAux(state);
     state.events = [];
     state.notices.clear();
     state.floor = undefined;
     state.snapshot = idleWindow(state.channelId);
     notify(windowListeners.get(state.channelId));
   }
-  function trim() {
+  function trim(protectedWindow?: WindowState) {
     while (windows.size > maxWindows) {
       const oldest = [...windows.values()].find(
-        (state) => !prepared || !windowListeners.get(state.channelId)?.size,
+        (state) =>
+          !prepared ||
+          (state !== protectedWindow &&
+            !windowListeners.get(state.channelId)?.size),
       );
       if (!oldest) break; // Never discard a mounted reader's anchor for speculation.
       evict(oldest);
@@ -672,12 +936,15 @@ export function createChannelStore(
       cursor: null,
       events: [],
       notices: new Map(),
+      auxPages: [],
       atHead: true,
       sent: new Set(),
       generation: 0,
     };
     windows.set(channelId, state);
-    trim();
+    // A reader can ensure its window before attaching its listener. Keep the
+    // new window through insertion so live demand can find it.
+    trim(state);
     return state;
   }
   const authorized = (id: string) => discovery?.canAccess(id) ?? false;
@@ -696,32 +963,41 @@ export function createChannelStore(
     if (previous >= 0) mediaIntents.splice(previous, 1);
     mediaIntents.unshift(channelId);
     mediaIntents.length = Math.min(3, mediaIntents.length);
-    const urls = mediaIntents.flatMap(avatarUrlsFor);
+    const urls = mediaIntents.flatMap(mediaUrlsFor);
     relayDebug("media prepare", channelId.slice(0, 8), `${urls.length} urls`);
     media.prepare(urls);
   }
   /** Background head reads warm request-level avatars without displacing the
    * focused channel's intent window. */
   function prepareWarmMedia(channelId: string) {
-    media.warm(avatarUrlsFor(channelId));
+    media.warm(mediaUrlsFor(channelId));
   }
-  function avatarUrlsFor(id: string): string[] {
+  function mediaUrlsFor(id: string): string[] {
     const rows = heads.peek(id)?.rows ?? windows.get(id)?.snapshot.rows ?? [];
     const authors = rows.slice(-12).reverse().flatMap(rowProfileIds);
-    return authors.flatMap((author) => {
+    const avatars = authors.flatMap((author) => {
       const picture = directory.queries.snapshot().get(author)?.picture;
       const url = picture && transport?.media(picture, "small");
       return url ? [url] : [];
     });
+    const statuses = authors.flatMap((author) => {
+      const url = transport?.statuses?.image(author);
+      return url ? [url] : [];
+    });
+    return [...avatars, ...statuses];
   }
   async function fetchProfiles(
     rows: readonly ChannelMessage[],
     warmChannelId?: string,
+    liveDelivered = false,
   ) {
     try {
       const ids = rows.flatMap(rowProfileIds);
       relayDebug("profiles warm", ids.length, "ids");
-      await directory.ensure(ids, "background");
+      await directory.queries.ensure(ids, "background", {
+        withStatuses: true,
+        live: liveDelivered,
+      });
       if (!disposed && intent) prepareMedia(intent);
       // Profiles are the prerequisite for resolving a channel's avatar URLs.
       if (!disposed && warmChannelId) prepareWarmMedia(warmChannelId);
@@ -741,9 +1017,18 @@ export function createChannelStore(
   /** Show a head as the window's rows. Read while the stream is down, they
    * are what its catch-up must reach: the replay that precedes it is newer
    * than any gap, not overlap with it. The head replaces the rows, so it
-   * replaces the snapshot too (a cached head adopted on revisit is re-read). */
-  function adoptHead(state: WindowState, head: Head) {
+   * replaces the snapshot too (a cached head adopted on revisit is re-read).
+   * `noticeHead` is false when its newest notices are already being read. */
+  function adoptHead(state: WindowState, head: Head, noticeHead = true) {
     state.events = head.events;
+    state.aheadFull = undefined;
+    // A head read with its newest notices needs no second read of them.
+    if (head.noticesRead && state.ceiling === undefined) {
+      takeNotices(state, head.notices ?? [], null);
+      state.noticeHead = false;
+      noticeHead = false;
+    }
+    for (const event of head.notices ?? []) state.notices.set(event.id, event);
     attached(state);
     moveCursor(state, head.cursor);
     state.atHead = true;
@@ -755,7 +1040,46 @@ export function createChannelStore(
     }
     if (state.grantKept) state.grantKept = rowIds(state);
     setWindow(state, patchFromHead(head));
-    void fillNotices(state, true);
+    // Notices that landed before the head show with it, and so do their names.
+    keepNotices(state);
+    nameNotices(state);
+    void fillNotices(state, noticeHead);
+  }
+  /** Read the names of a window's shown notice rows, then save its head with
+   * them. */
+  function nameNotices(
+    state: WindowState,
+    rows = state.snapshot.rows.filter((row) => row.membership),
+  ) {
+    if (!rows.length) return;
+    const head = heads.peek(state.channelId);
+    const named = head && profileSignature(state.channelId, head);
+    void fetchProfiles(rows).then(() => {
+      const current = heads.peek(state.channelId);
+      if (current?.notices?.length && windows.get(state.channelId) === state)
+        save(state.channelId, current, current === head ? named : undefined);
+    });
+  }
+  /** Keep the newest notices among a window's head rows with the head, so a
+   * later adoption shows them with its rows. */
+  function keepNotices(state: WindowState) {
+    const head = heads.peek(state.channelId);
+    // Notices are signed and immutable: those in the head's range belong to
+    // it, whichever read put the window's rows there.
+    if (!head || state.ceiling !== undefined) return;
+    const floor = head.hasMore ? (head.cursor?.createdAt ?? 0) : 0;
+    const notices = [...state.notices.values()]
+      .filter((event) => event.created_at >= floor)
+      .sort(newestFirst)
+      .slice(0, NOTICE_PAGE_SIZE);
+    if (
+      notices.length === (head.notices?.length ?? 0) &&
+      notices.every((event, index) => event === head.notices?.[index])
+    )
+      return;
+    const kept = { ...head, notices };
+    heads.set(state.channelId, kept);
+    save(state.channelId, kept);
   }
   /** Read a window's membership notices newest first, down to the oldest page
    * read. Pages leave notices out (see `WINDOW_KINDS`), so the messages show
@@ -763,6 +1087,44 @@ export function createChannelStore(
    * notices again; when those do not meet the notices held, the descent starts
    * over from them. A failed read only leaves notices out until the next page
    * or head read. */
+  /** Hold one page of a window's notices read from `cursor` (null: the
+   * newest), and move `noticeCursor` to where the next older read starts. */
+  function takeNotices(
+    state: WindowState,
+    events: readonly RelayEvent[],
+    cursor: WindowCursor | null,
+  ) {
+    if (
+      events.some(
+        (event) =>
+          event.kind !== 40099 ||
+          event.pubkey !== transport?.relayAuthor ||
+          !hasTag(event, "h", state.channelId),
+      )
+    )
+      throw new Error("Membership notices are outside their channel");
+    let known: RelayEvent | undefined;
+    for (const event of state.notices.values())
+      if (!known || newestFirst(event, known) < 0) known = event;
+    for (const event of events) state.notices.set(event.id, event);
+    const last = [...events].sort(newestFirst).at(-1);
+    const next = noticeCursor(events);
+    if (
+      cursor &&
+      next &&
+      (next.createdAt > cursor.createdAt ||
+        (next.createdAt === cursor.createdAt && next.eventId <= cursor.eventId))
+    )
+      throw new Error("Membership notices did not advance");
+    // A head read that reaches the notices held continues their descent.
+    const met =
+      known !== undefined &&
+      last !== undefined &&
+      (last.created_at < known.created_at ||
+        events.some((event) => event.id === known?.id));
+    if (cursor || !next || !met || state.noticeCursor === undefined)
+      state.noticeCursor = next;
+  }
   async function fillNotices(state: WindowState, head: boolean) {
     // Notices are read down from the head; a detached segment shows none.
     if (state.ceiling !== undefined) return;
@@ -805,44 +1167,15 @@ export function createChannelStore(
           controller.signal,
         );
         if (!live(state, generation) || controller.signal.aborted) return;
-        if (
-          events.some(
-            (event) =>
-              event.kind !== 40099 ||
-              event.pubkey !== source.relayAuthor ||
-              !hasTag(event, "h", channelId),
-          )
-        )
-          throw new Error("Membership notices are outside their channel");
-        let known: RelayEvent | undefined;
-        for (const event of state.notices.values())
-          if (!known || newestFirst(event, known) < 0) known = event;
-        for (const event of events) state.notices.set(event.id, event);
-        const last = [...events].sort(newestFirst).at(-1);
-        const next =
-          last && events.length >= NOTICE_PAGE_SIZE
-            ? { createdAt: last.created_at, eventId: last.id }
-            : null;
-        if (
-          cursor &&
-          next &&
-          (next.createdAt > cursor.createdAt ||
-            (next.createdAt === cursor.createdAt &&
-              next.eventId <= cursor.eventId))
-        )
-          throw new Error("Membership notices did not advance");
-        // A head read that reaches the notices held continues their descent.
-        const met =
-          known !== undefined &&
-          last !== undefined &&
-          (last.created_at < known.created_at ||
-            events.some((event) => event.id === known?.id));
-        if (!top || !next || !met || state.noticeCursor === undefined)
-          state.noticeCursor = next;
+        takeNotices(state, events, cursor);
+        if (top) keepNotices(state);
+        // Read beside the head, notices wait for its rows (see `adoptHead`).
+        if (state.floor === undefined) continue;
         setWindow(state, {});
         // The page's name read ran before these rows existed.
         const added = new Set(events.map((event) => event.id));
-        void fetchProfiles(
+        nameNotices(
+          state,
           state.snapshot.rows.filter((row) => added.has(row.id)),
         );
       }
@@ -860,6 +1193,202 @@ export function createChannelStore(
       if (state.noticeRead === current) state.noticeRead = undefined;
     }
   }
+  /** End aux work for rows the window is replacing or dropping. */
+  function dropAux(state: WindowState) {
+    if (state.auxRead) {
+      state.auxRead.dropped = true;
+      state.auxRead.controller.abort();
+    }
+    state.auxPages = [];
+  }
+  /** Add the aux closure to older pages shown without it, one read at a time. */
+  async function fillAux(state: WindowState) {
+    const reading = state.auxRead;
+    if (
+      reading?.generation === state.generation &&
+      !reading.controller.signal.aborted
+    )
+      return;
+    if (!transport || !state.auxPages.length || state.auxPaused) return;
+    // Only the open channel reads aux; another channel's wait for its
+    // revisit (see `ensure`).
+    if (current !== state.channelId) return;
+    if (performance.now() < (state.auxRetryAt ?? 0)) return;
+    const source = transport;
+    const { channelId, generation } = state;
+    const controller = new AbortController();
+    const mine: NonNullable<WindowState["auxRead"]> = {
+      controller,
+      generation,
+    };
+    state.auxRead = mine;
+    // A read lost to anything but dropAux is read again with the next fill.
+    const keep = (page: WindowState["auxPages"][number]) => {
+      if (!mine.dropped) state.auxPages.unshift(page);
+    };
+    controllers.add(controller);
+    // Pages that failed in this fill: the drain reads each other page once
+    // before it stops on them.
+    const failed = new Set<WindowState["auxPages"][number]>();
+    let failure: unknown;
+    try {
+      while (live(state, generation) && canReadRemote(channelId)) {
+        const next = state.auxPages.shift();
+        if (!next) break;
+        if (failed.has(next)) {
+          state.auxPages.unshift(next);
+          break;
+        }
+        // A page whose rows the window has since dropped needs no aux.
+        const held = rowIds(state);
+        if (![...next.rows].some((id) => held.has(id))) continue;
+        const page = next;
+        const { cursor } = page;
+        const chunk = Math.min(page.rows.size, page.limit ?? AUX_PAGE);
+        let events: readonly RelayEvent[];
+        try {
+          // Foreground on purpose: a window reads one aux part and one older
+          // page at a time, and only the open window starts them. A read the
+          // reader scrolled into survives a switch, so read-ahead can hold a
+          // few of the reader's slots, which its cap leaves room for. The
+          // rows' thread summaries came with them.
+          events = await retryRead(
+            (signal) =>
+              source.read(
+                [windowFilter(channelId, cursor, chunk, true, false)],
+                { signal },
+              ),
+            controller.signal,
+          );
+        } catch (error) {
+          // A closure past the response budget reads again in smaller parts.
+          if (
+            readErrorKind(error) === "invalid-response" &&
+            chunk > 1 &&
+            live(state, generation)
+          ) {
+            keep({ ...page, limit: Math.ceil(chunk / 2) });
+            continue;
+          }
+          // A failure with no retry hint goes behind the other pages, so it
+          // does not hold their aux back.
+          if (
+            isAbort(error) ||
+            (error instanceof ReadError && error.retryAfterMs !== undefined)
+          ) {
+            keep(page);
+            throw error;
+          }
+          if (mine.dropped) throw error;
+          failed.add(page);
+          state.auxPages.push(page);
+          failure = error;
+          continue;
+        }
+        if (!live(state, generation) || controller.signal.aborted)
+          return keep(page);
+        const read = parseWindow(channelId, cursor, source.relayAuthor, events);
+        // A row written into the range since the page was read takes a place
+        // in this limited read: continue until every row of the page is read.
+        const seen = new Set(read.events.map((event) => event.id));
+        const rest = new Set([...page.rows].filter((id) => !seen.has(id)));
+        if (read.cursor && rest.size && read.cursor.createdAt >= page.floor)
+          state.auxPages.unshift({ ...page, cursor: read.cursor, rows: rest });
+        // Only aux about rows the window still holds: a row it has since
+        // dropped stays dropped. The closure spans the events held too, so a
+        // held edit's deletion arrives.
+        const ids = new Set(state.events.map((event) => event.id));
+        const added = retainAbout(read.events, rowIds(state)).filter(
+          (event) => !ids.has(event.id),
+        );
+        if (!added.length) continue;
+        const fold = (events: readonly RelayEvent[]) =>
+          freezeArray(
+            foldChannelMessages(channelId, source.relayAuthor, events),
+          );
+        let merged: readonly RelayEvent[] = [...state.events, ...added];
+        let rows = fold(merged);
+        let slide = false;
+        // A read-ahead page's closure keeps the window at the head: past the
+        // budget it drops the oldest rows instead.
+        if (page.ahead && state.ceiling === undefined) {
+          // As the live trim: the viewer's own sends are not counted.
+          const own = new Set(
+            (local?.snapshot() ?? []).map((item) => item.event.id),
+          );
+          const trimmed = trimOldest(state, merged, own);
+          if (trimmed !== merged) {
+            merged = trimmed;
+            rows = fold(merged);
+            slide = true;
+          }
+        }
+        // Past the byte budget the closure slides the window down to the
+        // rows paged to, as an older page does. One that leaves no row to
+        // show, or is larger than the whole budget, applies as is.
+        else if (listByteSize(merged) > maxHistoryBytes) {
+          const slid = slideOlder(
+            state,
+            added,
+            (events) => listByteSize(events) <= maxHistoryBytes,
+          );
+          const floor = state.floor ?? -Infinity;
+          const slidRows = slid && fold(slid.events);
+          if (slid && slidRows?.some((row) => row.createdAt >= floor)) {
+            merged = slid.events;
+            rows = slidRows;
+            state.ceiling = slid.ceiling;
+            state.atHead = false;
+            slide = true;
+          }
+        }
+        state.events = merged;
+        if (slide) dropStrayTraffic(state);
+        setWindow(state, { rows });
+      }
+      if (failure !== undefined) throw failure;
+    } catch (error) {
+      if (error instanceof ReadError && error.retryAfterMs !== undefined) {
+        state.auxRetryAt = performance.now() + error.retryAfterMs;
+        clearTimeout(state.auxRetry);
+        state.auxRetry = setTimeout(() => {
+          // Timers can fire a fraction of a millisecond before the hint.
+          delete state.auxRetryAt;
+          if (windows.get(channelId) === state) void fillAux(state);
+        }, error.retryAfterMs);
+      }
+      if (!isAbort(error))
+        relayDebug("aux failed", channelId.slice(0, 8), readErrorKind(error));
+    } finally {
+      controllers.delete(controller);
+      if (state.auxRead === mine) state.auxRead = undefined;
+      // A generation change the window survives (an access purge) ends this
+      // fill but not its work.
+      if (
+        !mine.dropped &&
+        state.generation !== generation &&
+        windows.get(channelId) === state
+      )
+        void fillAux(state);
+    }
+  }
+  /** The known profiles of a head's row and notice authors. */
+  function headProfiles(channelId: string, head: Head) {
+    const notices =
+      head.notices && transport
+        ? foldChannelMessages(channelId, transport.relayAuthor, head.notices)
+        : [];
+    const authors = new Set([...head.rows, ...notices].flatMap(rowProfileIds));
+    return [...authors].flatMap((id) => {
+      const event = directory.event(id);
+      return event ? [event] : [];
+    });
+  }
+  function profileSignature(channelId: string, head: Head) {
+    return headProfiles(channelId, head)
+      .map((event) => event.id)
+      .join(":");
+  }
   function save(channelId: string, head: Head, previousProfiles?: string) {
     if (
       !persistence ||
@@ -868,17 +1397,14 @@ export function createChannelStore(
       heads.peek(channelId) !== head
     )
       return;
-    const authors = new Set(head.rows.flatMap(rowProfileIds));
-    const profiles = [...authors].flatMap((id) => {
-      const event = directory.event(id);
-      return event ? [event] : [];
-    });
+    const profiles = headProfiles(channelId, head);
     const signature = profiles.map((event) => event.id).join(":");
     if (signature === previousProfiles) return signature;
     const record: SavedHead = {
       channelId,
       savedAt: head.savedAt,
       events: [...head.events],
+      ...(head.notices ? { notices: [...head.notices] } : {}),
       profiles,
     };
     void persistence.write(record).catch(() => {});
@@ -915,70 +1441,105 @@ export function createChannelStore(
   /** Denies the previews a multi-batch pass found omitted, once it ends, so
    * their revocation does not cancel it. A membership grant or newer
    * metadata that arrived in a later batch keeps the channel. */
-  function denyOmitted(omitted: ReadonlyMap<string, RelayEvent | undefined>) {
-    for (const [id, version] of omitted)
+  type OmittedPreview = { version: RelayEvent | undefined; observedAt: number };
+  function denyOmitted(omitted: ReadonlyMap<string, OmittedPreview>) {
+    for (const [id, { version, observedAt }] of omitted)
       if (!discovery?.authorized(id) && unchangedPreview(id, version))
-        denyChannel(id, new Error("Conversation is unavailable"));
+        denyChannel(id, new Error("Conversation is unavailable"), observedAt);
   }
-  function denyChannel(channelId: string, error: unknown) {
+  /** Ends a window's reads and leaves it showing only the refusal. */
+  function closeWindow(state: WindowState, error: unknown) {
+    state.generation++;
+    state.controller?.abort();
+    state.noticeRead?.controller.abort();
+    dropAux(state);
+    state.events = [];
+    state.notices.clear();
+    state.noticeCursor = undefined;
+    state.floor = undefined;
+    state.traffic.clear();
+    setWindow(state, {
+      status: "error",
+      rows: EMPTY_ROWS,
+      error: describe(error),
+      loadingOlder: false,
+      refreshing: undefined,
+    });
+  }
+  function denyChannel(channelId: string, error: unknown, observedAt = now()) {
     // A chat still starting is not there to deny yet; only a refused or
     // missing create ends it (see channelWrites.start).
     if (discovery?.isPending(channelId)) return;
+    // The community refused the account, not this channel. Its owner (the
+    // relay service's deny) ends the session and decides what saved data
+    // survives: it keeps it for an ended sign-in. Until then, stop showing
+    // this channel's rows and preview, but keep its access and saved copy.
+    if (refusalOfError(error)) {
+      heads.delete(channelId);
+      tails.delete(channelId);
+      const state = windows.get(channelId);
+      if (state) closeWindow(state, error);
+      setList(list);
+      return;
+    }
     accessVersions.set(channelId, (accessVersions.get(channelId) ?? 0) + 1);
-    discovery?.deny(channelId);
+    discovery?.revoke(channelId);
     allowed?.delete(channelId);
     transport?.revokeAccess(() => {
       heads.delete(channelId);
       tails.delete(channelId);
       const state = windows.get(channelId);
-      if (state) {
-        state.generation++;
-        state.controller?.abort();
-        state.noticeRead?.controller.abort();
-        state.events = [];
-        state.notices.clear();
-        state.noticeCursor = undefined;
-        state.floor = undefined;
-        state.traffic.clear();
-        setWindow(state, {
-          status: "error",
-          rows: EMPTY_ROWS,
-          error: describe(error),
-          loadingOlder: false,
-        });
-      }
+      if (state) closeWindow(state, error);
       setList(
         {
           ...list,
-          channels: Object.freeze(
+          channels: freezeArray(
             list.channels.filter((channel) => channel.id !== channelId),
           ),
         },
         true,
       );
       void persistence?.remove(channelId).catch(() => {});
-      saveDiscovery();
+      void options.channelMedia?.forget([channelId]).catch(() => {});
+      saveDiscovery(new Map([[channelId, { observedAt }]]));
     }, [channelId]);
   }
+  /** A window page. A head read also asks, in the same request, for the
+   * channel's newest membership notices, so that the head shows with them. */
   async function readPage(
     channelId: string,
     cursor: WindowCursor | null,
     settings: ReadOptions,
+    withNotices = false,
+    limit?: number,
+    full = true,
   ) {
     if (!transport) throw new Error("Relay is unavailable");
     const source = transport;
+    const filters = [windowFilter(channelId, cursor, limit, full, true)];
+    if (withNotices && !cursor)
+      filters.push(noticeFilter(channelId, source.relayAuthor, null));
     const read = (signal?: AbortSignal) =>
-      source.read([windowFilter(channelId, cursor)], {
+      source.read(filters, {
         ...settings,
         ...(signal ? { signal } : {}),
       });
     // Head reads belong to session recovery; only manual pagination needs a
     // finite retry owner here.
-    const events = cursor
+    const received = cursor
       ? await retryRead(read, settings.signal ?? new AbortController().signal)
       : await read();
+    // Pages never hold notices (see `WINDOW_KINDS`): any are the second filter's.
+    const notices =
+      filters.length > 1
+        ? received.filter((event) => event.kind === 40099)
+        : undefined;
+    const events = notices
+      ? received.filter((event) => event.kind !== 40099)
+      : received;
     return {
       events,
+      notices,
       page: parseWindow(channelId, cursor, transport.relayAuthor, events),
     };
   }
@@ -995,10 +1556,13 @@ export function createChannelStore(
     try {
       if (disposed || !transport || !canReadRemote(channelId))
         throw new DOMException("Stale request", "AbortError");
-      const { events, page } = await readPage(channelId, null, {
-        signal: controller.signal,
-        priority,
-      });
+      const source = transport;
+      const { events, notices, page } = await readPage(
+        channelId,
+        null,
+        { signal: controller.signal, priority },
+        true,
+      );
       if (
         disposed ||
         generation !== epoch ||
@@ -1008,20 +1572,55 @@ export function createChannelStore(
         throw new DOMException("Stale request", "AbortError");
       const retained = heads.peek(channelId);
       if (retained?.events === events) return retained;
-      head = {
-        rows: Object.freeze(
-          foldChannelMessages(channelId, transport.relayAuthor, page.events),
+      const rows = freezeArray(
+        foldChannelMessages(
+          channelId,
+          transport.relayAuthor,
+          page.events,
+          retained?.rows,
         ),
+      );
+      // The reused rows share text with the events they came from. Keep those
+      // events and take the new signed bounds for the current cursor.
+      const retainedPage =
+        retained && rows === retained.rows
+          ? retained.events.filter((event) => event.kind !== 39006)
+          : undefined;
+      let retainedIndex = 0;
+      head = {
+        rows,
         cursor: page.cursor,
         hasMore: page.hasMore,
-        events,
+        events: retainedPage
+          ? events.map((event) =>
+              event.kind === 39006
+                ? event
+                : (retainedPage[retainedIndex++] ?? event),
+            )
+          : events,
+        // Notices outside the channel are left to the window's own read,
+        // which rejects them (see `fillNotices`).
+        ...(notices?.every(
+          (event) =>
+            event.pubkey === source.relayAuthor &&
+            hasTag(event, "h", channelId),
+        )
+          ? // Those below its rows wait for the page that reaches them.
+            {
+              notices: notices.sort(newestFirst),
+              noticesRead: true as const,
+            }
+          : // Until a notice read replaces them, the last head's notices stand.
+            retained?.notices
+            ? { notices: retained.notices }
+            : {}),
         savedAt: now(),
         readAt: startedAt,
         cached: false,
       };
       if (
         head.rows.length > maxHistoryRows ||
-        byteSize(head.rows) > maxHistoryBytes
+        listByteSize(head.rows) > maxHistoryBytes
       )
         throw new Error("Channel head exceeds the read budget");
     } catch (error) {
@@ -1032,7 +1631,7 @@ export function createChannelStore(
         accessVersion === (accessVersions.get(channelId) ?? 0) &&
         readErrorKind(error) === "denied"
       )
-        denyChannel(channelId, error);
+        denyChannel(channelId, error, startedAt);
       throw error;
     } finally {
       controllers.delete(controller);
@@ -1058,38 +1657,116 @@ export function createChannelStore(
     if (intent === channelId) prepareMedia(channelId);
     return head;
   }
-  async function loadPage(state: WindowState, cursor: WindowCursor | null) {
+  async function loadPage(
+    state: WindowState,
+    cursor: WindowCursor | null,
+    limit?: number,
+    ahead = false,
+  ) {
     if (!transport || !canReadRemote(state.channelId)) return;
+    const startedAt = now();
     const generation = state.generation;
     const controller = new AbortController();
     state.controller = controller;
     // Shown rows wait on this head read; a seek must not treat it as the end.
     if (!cursor && state.snapshot.status === "ready")
       setWindow(state, { refreshing: true });
+    // The newest notices are read beside the head rather than after it.
+    const besideHead = !cursor && state.ceiling === undefined;
     try {
       if (prepared && !cursor) {
         const head = await requestHead(state.channelId, "foreground");
         if (!live(state, generation)) return;
+        // A reader paged back from the head keeps its older rows when the
+        // newer head meets them; past a gap the head replaces them. Only rows
+        // read prove continuity: the stream may have missed rows before one
+        // it delivered.
+        const ids = rowIds(state);
+        if (
+          !state.atHead &&
+          besideHead &&
+          (!head.hasMore ||
+            head.events.some(
+              (event) => ids.has(event.id) && !state.traffic.has(event.id),
+            ))
+        ) {
+          accept(head.events);
+          // Its newest notices came with it, or need their own read.
+          if (head.noticesRead) {
+            takeNotices(state, head.notices ?? [], null);
+            state.noticeHead = false;
+          } else void fillNotices(state, true);
+          state.restored = false;
+          state.readAt = head.readAt;
+          setWindow(state, { freshness: head.cached ? "cached" : "verified" });
+          return;
+        }
+        // The head replaces the window: the paged floor and live rows below
+        // the head go with the rows they belonged to.
+        const below = head.cursor;
+        state.floor = undefined;
+        if (below)
+          for (const [id, event] of state.traffic)
+            if (belowCursor(event, below)) state.traffic.delete(id);
         adoptHead(state, head);
         return;
       }
-      const { page } = await readPage(state.channelId, cursor, {
-        signal: controller.signal,
-      });
+      // An older page's aux closure costs the relay far more than its rows
+      // (seconds against a tenth of one): rows show first, aux follows.
+      const reading = readPage(
+        state.channelId,
+        cursor,
+        { signal: controller.signal },
+        false,
+        limit,
+        !cursor,
+      );
+      if (besideHead) void fillNotices(state, true);
+      const { page } = await reading;
       // A settled catch-up aborts an older read that has already resolved.
       if (!live(state, generation) || controller.signal.aborted) return;
       const combined = new Map(
         (cursor ? state.events : []).map((event) => [event.id, event]),
       );
       for (const event of page.events) combined.set(event.id, event);
-      const retained = [...combined.values()];
-      const rows = Object.freeze(
-        foldChannelMessages(state.channelId, transport.relayAuthor, retained),
-      );
+      let retained = [...combined.values()];
+      const fold = (events: readonly RelayEvent[]) =>
+        freezeArray(
+          foldChannelMessages(state.channelId, transport.relayAuthor, events),
+        );
+      // A fold makes at most one row per row event, so a slide's trial
+      // windows fold only when their row events pass the row limit.
+      const over = (
+        events: readonly RelayEvent[],
+        folded?: readonly ChannelMessage[],
+      ) =>
+        listByteSize(events) > maxHistoryBytes ||
+        (rowEventsOver(events, maxHistoryRows) &&
+          (folded ?? fold(events)).length > maxHistoryRows);
+      let rows = fold(retained);
+      // An older page past the budget slides the window down to it.
+      let ceiling: number | undefined;
+      // A read-ahead page past the budget is dropped: the reader at the head
+      // keeps its rows, and read-ahead stops until the reader pages.
       if (
-        rows.length > maxHistoryRows ||
-        listByteSize(retained) > maxHistoryBytes
+        cursor &&
+        ahead &&
+        state.ceiling === undefined &&
+        over(retained, rows)
       ) {
+        state.aheadFull = true;
+        setWindow(state, { loadingOlder: false });
+        return;
+      }
+      if (cursor && over(retained, rows)) {
+        const slid = slideOlder(state, page.events, (events) => !over(events));
+        if (slid) {
+          retained = slid.events;
+          rows = fold(retained);
+          ceiling = slid.ceiling;
+        }
+      }
+      if (over(retained, rows)) {
         setWindow(state, {
           loadingOlder: false,
           historyLimited: true,
@@ -1098,6 +1775,11 @@ export function createChannelStore(
         return;
       }
       state.events = retained;
+      if (!ahead) state.aheadFull = undefined;
+      if (ceiling !== undefined) {
+        state.ceiling = ceiling;
+        dropStrayTraffic(state);
+      }
       state.atHead = !cursor;
       if (!cursor) attached(state);
       moveCursor(state, page.cursor);
@@ -1115,16 +1797,44 @@ export function createChannelStore(
         error: undefined,
         freshness: "verified",
       });
-      void fillNotices(state, !cursor);
+      void fillNotices(state, !cursor && !besideHead);
+      if (cursor) {
+        const pageRows = page.events.filter((event) =>
+          WINDOW_KINDS.includes(event.kind),
+        );
+        if (pageRows.length)
+          state.auxPages.push({
+            cursor,
+            floor: Math.min(...pageRows.map((event) => event.created_at)),
+            rows: new Set(pageRows.map((event) => event.id)),
+            ...(ahead ? { ahead } : {}),
+          });
+        void fillAux(state);
+      }
       void fetchProfiles(rows);
     } catch (error) {
-      if (isAbort(error) || !live(state, generation)) return;
+      if (!live(state, generation)) return;
+      if (isAbort(error)) {
+        // A read cancelled under the window (a stream drop) ends its page.
+        if (cursor && !controller.signal.aborted)
+          setWindow(state, { loadingOlder: false });
+        return;
+      }
       // A denied revalidation must not keep exposing a cached head.
       const denied = readErrorKind(error) === "denied";
       if (denied) {
-        denyChannel(state.channelId, error);
+        denyChannel(state.channelId, error, startedAt);
         return;
       }
+      // A large page can pass the reader's response budget where the same
+      // range in default pages fits.
+      if (
+        cursor &&
+        limit !== undefined &&
+        limit > WINDOW_PAGE_SIZE &&
+        readErrorKind(error) === "invalid-response"
+      )
+        return loadPage(state, cursor, WINDOW_PAGE_SIZE);
       setWindow(
         state,
         cursor || state.snapshot.rows.length
@@ -1174,6 +1884,10 @@ export function createChannelStore(
   function reattach(state: WindowState) {
     state.controller?.abort();
     state.controller = undefined;
+    // The segment's aux work waits for the head: it ends with the rows the
+    // head replaces, or continues past a failed read.
+    state.auxPaused = true;
+    state.auxRead?.controller.abort();
     const above = new Map<string, RelayEvent>();
     state.above = above;
     state.generation++;
@@ -1181,6 +1895,9 @@ export function createChannelStore(
     // A failed read leaves the segment; the next head read has these rows.
     return loadPage(state, null).finally(() => {
       if (state.above === above) state.above = undefined;
+      state.auxPaused = undefined;
+      if (state.ceiling === undefined) dropAux(state);
+      else if (windows.get(state.channelId) === state) void fillAux(state);
     });
   }
   /** Replace the window with a seek page; a null ceiling is the head page. */
@@ -1190,6 +1907,7 @@ export function createChannelStore(
     ceiling: number | null,
   ) {
     state.controller?.abort();
+    dropAux(state);
     state.controller = undefined;
     state.generation++;
     state.events = page.events;
@@ -1212,34 +1930,84 @@ export function createChannelStore(
     });
     void fetchProfiles(state.snapshot.rows);
   }
-  /** Keep a detached window within the history budget by dropping its oldest
-   * rows: the next older page continues from the oldest row kept. */
-  function trimOldest(state: WindowState, events: readonly RelayEvent[]) {
+  /** An older page past the history budget: keep its rows and the oldest
+   * held rows that `fit` with them, and detach below the newest rows dropped.
+   * No kept row shares the ceiling's second, so a newer read resumes there
+   * without a gap or a repeat. Undefined when no rows fit. */
+  function slideOlder(
+    state: WindowState,
+    page: readonly RelayEvent[],
+    fits: (events: readonly RelayEvent[]) => boolean,
+  ) {
+    const held = new Set(state.events.map((event) => event.id));
+    const events = [
+      ...state.events,
+      ...page.filter((event) => !held.has(event.id)),
+    ];
     const rows = events
       .filter((event) => channelRowKind(event.kind))
-      .sort(newestFirst);
-    if (
-      rows.length <= maxHistoryRows &&
-      listByteSize(events) <= maxHistoryBytes
-    )
+      .sort(newestFirst)
+      .reverse();
+    const take = (count: number) =>
+      retainAbout(events, new Set(rows.slice(0, count).map((row) => row.id)));
+    // The most rows that fit: binary search, as more rows never fit better.
+    let low = 0;
+    let high = rows.length;
+    while (low < high) {
+      const mid = Math.ceil((low + high) / 2);
+      if (fits(take(mid))) low = mid;
+      else high = mid - 1;
+    }
+    const above = rows[low];
+    while (low && rows[low - 1]?.created_at === above?.created_at) low--;
+    if (!low || !above) return undefined;
+    return { events: take(low), ceiling: above.created_at };
+  }
+  /** Forget live rows a slide dropped from the window: kept, they would
+   * outlive both budgets and show again once it returns to the head. */
+  function dropStrayTraffic(state: WindowState) {
+    const ids = new Set(state.events.map((event) => event.id));
+    for (const id of state.traffic.keys())
+      if (!ids.has(id)) state.traffic.delete(id);
+  }
+  /** Keep a window within the history budget by dropping its oldest rows,
+   * besides the uncounted `own` ones: the next older page continues from the
+   * oldest row kept. */
+  function trimOldest(
+    state: WindowState,
+    events: readonly RelayEvent[],
+    own: ReadonlySet<string> = new Set(),
+  ) {
+    let counted = 0;
+    for (const event of events)
+      if (channelRowKind(event.kind) && !own.has(event.id)) counted++;
+    if (counted <= maxHistoryRows && listByteSize(events) <= maxHistoryBytes)
       return events;
+    const rows = events
+      .filter((event) => channelRowKind(event.kind) && !own.has(event.id))
+      .sort(newestFirst);
+    const retain = (kept: readonly RelayEvent[]) =>
+      retainAbout(events, new Set([...own, ...kept.map((event) => event.id)]));
     let kept = rows.slice(0, maxHistoryRows);
-    const retain = (ids: ReadonlySet<string>) =>
-      events.filter(
-        (event) =>
-          ids.has(event.id) ||
-          (!channelRowKind(event.kind) &&
-            event.tags.some((tag) => tag[0] === "e" && ids.has(tag[1] ?? ""))),
-      );
-    let retained = retain(new Set(kept.map((event) => event.id)));
+    let retained = retain(kept);
     while (kept.length > 1 && listByteSize(retained) > maxHistoryBytes) {
       kept = kept.slice(0, -Math.max(1, Math.ceil(kept.length / 4)));
-      retained = retain(new Set(kept.map((event) => event.id)));
+      retained = retain(kept);
     }
+    // Only dropping rows paging read moves the next older read; a kept live
+    // row below the cursor (a late send) must not skip the rows under it.
+    // Paged rows sit at or above the cursor in the relay's order.
+    const { cursor } = state;
+    const paged = (event: RelayEvent) => !cursor || !belowCursor(event, cursor);
+    const keptIds = new Set(kept.map((event) => event.id));
     const oldest = kept.at(-1);
-    state.floor = undefined;
-    if (oldest)
+    if (
+      oldest &&
+      rows.some((event) => paged(event) && !keptIds.has(event.id))
+    ) {
+      state.floor = undefined;
       moveCursor(state, { createdAt: oldest.created_at, eventId: oldest.id });
+    }
     return retained;
   }
   async function hydrate() {
@@ -1256,10 +2024,13 @@ export function createChannelStore(
       !records.some((record) => record.channelId === options.initialChannelId)
     )
       reveal?.();
+    let full = false;
     while (records.length) {
       const priorityIndex = records.findIndex(
         (record) => record.channelId === intent,
       );
+      // Once the cache is full, only a channel opened meanwhile still restores.
+      if (full && priorityIndex < 0) break;
       const [record] = records.splice(
         priorityIndex >= 0 ? priorityIndex : 0,
         1,
@@ -1284,16 +2055,31 @@ export function createChannelStore(
         // cached verification symbol. Reconstruct only wire fields before verification.
         const verifySaved = (value: unknown) =>
           eventDto(JSON.parse(JSON.stringify(value)));
-        const events: RelayEvent[] = [];
-        for (let index = 0; index < record.events.length; index += 8) {
+        const saved = [
+          ...record.events,
+          ...(Array.isArray(record.notices) ? record.notices : []),
+        ];
+        // The host still validates every event; unavailable hosts use the JS path.
+        const nativeEvents = await transport
+          .verifyStored?.(saved)
+          .catch(() => {});
+        if (
+          disposed ||
+          generation !== epoch ||
+          accessVersion !== (accessVersions.get(record.channelId) ?? 0) ||
+          !allowed?.has(record.channelId)
+        )
+          return;
+        const verified: RelayEvent[] = nativeEvents ?? [];
+        for (let index = 0; !nativeEvents && index < saved.length; index += 8) {
           const started = performance.now();
-          const batch = record.events.slice(index, index + 8).map(verifySaved);
+          const batch = saved.slice(index, index + 8).map(verifySaved);
           clientMetrics.cpu(
             "verify.restore",
             performance.now() - started,
             batch.length,
           );
-          events.push(...batch);
+          verified.push(...batch);
           await yieldToHost();
           if (
             disposed ||
@@ -1304,6 +2090,15 @@ export function createChannelStore(
             return;
         }
         if (heads.peek(record.channelId)) continue;
+        const events = verified.slice(0, record.events.length);
+        const notices = transport
+          .visible(verified.slice(record.events.length))
+          .filter(
+            (event) =>
+              event.kind === 40099 &&
+              event.pubkey === transport?.relayAuthor &&
+              hasTag(event, "h", record.channelId),
+          );
         const accessibleEvents = transport.visible(events);
         const page = parseWindow(
           record.channelId,
@@ -1311,7 +2106,7 @@ export function createChannelStore(
           transport.relayAuthor,
           accessibleEvents,
         );
-        const rows = Object.freeze(
+        const rows = freezeArray(
           foldChannelMessages(
             record.channelId,
             transport.relayAuthor,
@@ -1321,25 +2116,42 @@ export function createChannelStore(
         const head: Head = {
           rows,
           events: accessibleEvents,
+          ...(notices.length ? { notices } : {}),
           cursor: page.cursor,
           hasMore: page.hasMore,
           savedAt: record.savedAt,
           cached: true,
           restored: true,
         };
-        const verifiedProfiles: RelayEvent[] = [];
-        for (let index = 0; index < record.profiles.length; index += 8) {
-          for (const value of record.profiles.slice(index, index + 8)) {
-            const candidate = value as { pubkey?: string; id?: string };
-            const existing =
-              candidate?.pubkey && directory.event(candidate.pubkey);
-            // Reuse an already verified object, never the raw record that merely claims its ID.
-            verifiedProfiles.push(
-              existing && existing.id === candidate.id
-                ? existing
-                : verifySaved(value),
-            );
-          }
+        const reusedProfile = (value: unknown) => {
+          const candidate = value as { pubkey?: string; id?: string };
+          const existing =
+            candidate?.pubkey && directory.event(candidate.pubkey);
+          // Reuse the verified object, never raw bytes that merely claim its ID.
+          return existing && existing.id === candidate.id
+            ? existing
+            : undefined;
+        };
+        const nativeProfiles = await transport
+          .verifyStored?.(
+            record.profiles.map((value) => reusedProfile(value) ?? value),
+          )
+          .catch(() => {});
+        if (
+          disposed ||
+          generation !== epoch ||
+          accessVersion !== (accessVersions.get(record.channelId) ?? 0) ||
+          !allowed?.has(record.channelId)
+        )
+          return;
+        const verifiedProfiles: RelayEvent[] = nativeProfiles ?? [];
+        for (
+          let index = 0;
+          !nativeProfiles && index < record.profiles.length;
+          index += 8
+        ) {
+          for (const value of record.profiles.slice(index, index + 8))
+            verifiedProfiles.push(reusedProfile(value) ?? verifySaved(value));
           await yieldToHost();
           if (
             disposed ||
@@ -1358,7 +2170,14 @@ export function createChannelStore(
         // Evidence subscribers can synchronously revoke access or clear caches too.
         if (disposed || generation !== epoch || !authorized(record.channelId))
           return;
-        heads.set(record.channelId, head);
+        // Records arrive newest first, so each is less recent than every head
+        // already held. Stopping at the first that does not fit keeps the
+        // newest, and skips verifying records that would be evicted.
+        if (record.channelId === intent) heads.set(record.channelId, head);
+        else if (!heads.setOldest(record.channelId, head)) {
+          full = true;
+          continue;
+        }
         const state = windows.get(record.channelId);
         if (
           state &&
@@ -1374,36 +2193,101 @@ export function createChannelStore(
       await yieldToHost();
     }
   }
-  function saveDiscovery() {
+  function queueRosterRemoval(id: string, removal: RosterRemoval) {
+    const prior = pendingRosterRemovals.get(id);
+    if (!prior) {
+      pendingRosterRemovals.set(id, removal);
+      return;
+    }
+    const signed =
+      removal.version &&
+      newer(prior.version, removal.version) === removal.version
+        ? removal
+        : prior.version
+          ? prior
+          : undefined;
+    const through = Math.max(
+      prior.through ?? (prior.version ? 0 : prior.observedAt),
+      removal.through ?? (removal.version ? 0 : removal.observedAt),
+    );
+    pendingRosterRemovals.set(
+      id,
+      signed
+        ? { ...signed, ...(through ? { through } : {}) }
+        : { observedAt: through },
+    );
+  }
+  function saveDiscovery(removed?: ReadonlyMap<string, RosterRemoval>) {
     clearTimeout(discoverySave);
     discoverySave = undefined;
-    if (!persistence?.writeStartup || !discovery || !transport || disposed)
-      return;
-    void persistence
-      .writeStartup({
-        discovery: {
-          savedAt: now(),
-          relayAuthor: transport.relayAuthor,
-          events: discovery.savedEvents(),
-        },
-      })
-      .catch(() => {});
+    if (!persistence?.roster || !discovery || !transport || disposed) return;
+    for (const [id, removal] of removed ?? []) queueRosterRemoval(id, removal);
+    const removals = pendingRosterRemovals;
+    pendingRosterRemovals = new Map();
+    const complete = pendingCompleteRoster;
+    pendingCompleteRoster = undefined;
+    const changes = discovery.takeSavedChannelChanges();
+    if (!changes.size && !removals.size && !complete) return;
+    const generation = cleared;
+    const completeRevision = completeRosterRevision;
+    void persistence.roster
+      .write(
+        { relayAuthor: transport.relayAuthor, savedAt: now() },
+        changes,
+        removals,
+        complete,
+        (ids) => discovery.savedChannels(ids),
+      )
+      .catch(() => {
+        if (disposed || generation !== cleared) return;
+        discovery.retrySavedChannels(changes.keys());
+        // A newer scan supersedes this proof even if its own write is in flight.
+        if (complete && completeRevision === completeRosterRevision)
+          pendingCompleteRoster = complete;
+      });
   }
   /** Mirror the most recently used profiles so the next session starts with
    * their names. Like the directory, only a full cache clear empties it. */
   function saveProfiles() {
     clearTimeout(profileSave);
     profileSave = undefined;
-    if (!persistence?.writeProfiles || !profilesRestored || disposed) return;
-    const events = directory.recent(PROFILE_CACHE_BASE);
+    if (!persistence || disposed) return;
+    // Saved even when the mirror could not be read, so a disable still lands.
+    const authority = directory.queries.verifiedAuthority?.();
+    const observed = JSON.stringify(authority ?? null);
+    if (observed !== savedAuthority && persistence.writeStartup) {
+      savedAuthority = observed;
+      void persistence
+        .writeStartup({ verifiedProfiles: authority ?? null })
+        .catch(() => {
+          savedAuthority = undefined;
+        });
+    }
+    if (!persistence.writeProfiles || !profilesRestored) return;
+    const held = directory.verifiedHeads(PROFILE_CACHE_BASE);
+    if (authority) savedVerified = held;
+    else if (held.length) {
+      // Heads kept after a disable are newer than the saved copy of theirs.
+      const address = (event: RelayEvent) =>
+        `${event.pubkey}:${event.tags.find(([name]) => name === "d")?.[1]}`;
+      const kept = new Set(held.map(address));
+      savedVerified = [
+        ...savedVerified.filter((event) => !kept.has(address(event))),
+        ...held,
+      ].slice(-PROFILE_CACHE_BASE);
+    }
+    const events = [...directory.recent(PROFILE_CACHE_BASE), ...savedVerified];
+    // Statuses are optional: they take the room the store leaves, least
+    // recently changed giving way first.
+    const statuses = transport?.statuses?.saved() ?? [];
     // Sorted, so reads that only reorder the LRU never rewrite the mirror.
-    const signature = events
+    const signature = [...events, ...statuses]
       .map((event) => event.id)
       .sort()
       .join(":");
     if (signature === mirrored) return;
     mirrored = signature;
-    void persistence.writeProfiles(events).catch(() => {
+    void persistence.writeProfiles(events, statuses).catch(() => {
       mirrored = undefined;
     });
   }
@@ -1419,19 +2303,19 @@ export function createChannelStore(
       return;
     }
     try {
-      if (!Array.isArray(saved) || saved.length > PROFILE_CACHE_BASE) return;
+      // Names, verified names and statuses each hold up to the base count.
+      if (!Array.isArray(saved) || saved.length > 3 * PROFILE_CACHE_BASE)
+        return;
       const profiles: RelayEvent[] = [];
       // Any host failure or bad record falls back to checking one by one.
       const verified = await transport?.verifyStored?.(saved).catch(() => {});
       if (disposed || generation !== cleared) return;
-      if (verified)
-        profiles.push(...verified.filter((event) => event.kind === 0));
+      if (verified) profiles.push(...verified);
       else
         for (let index = 0; index < saved.length; index += 12) {
           for (const value of saved.slice(index, index + 12)) {
             try {
-              const event = eventDto(JSON.parse(JSON.stringify(value)));
-              if (event.kind === 0) profiles.push(event);
+              profiles.push(eventDto(JSON.parse(JSON.stringify(value))));
             } catch {
               /* One bad record cannot discard the other names. */
             }
@@ -1439,11 +2323,20 @@ export function createChannelStore(
           await yieldToHost();
           if (disposed || generation !== cleared) return;
         }
-      directory.accept(profiles);
-      if (!options.cachedOnly && profiles.length)
+      // Verified names first, so restored kind 0 names publish with them.
+      savedVerified = profiles
+        .filter((event) => event.kind === VERIFIED_PROFILE_KIND)
+        .slice(-PROFILE_CACHE_BASE);
+      directory.restoreVerified(savedVerified);
+      const names = profiles.filter((event) => event.kind === 0);
+      directory.accept(names);
+      transport?.statuses?.restore(
+        profiles.filter((event) => event.kind === USER_STATUS_KIND),
+      );
+      if (!options.cachedOnly && names.length)
         void directory
           .ensure(
-            profiles.map((event) => event.pubkey),
+            names.map((event) => event.pubkey),
             "background",
             true,
           )
@@ -1459,26 +2352,24 @@ export function createChannelStore(
     }
   }
   async function restoreStartup() {
-    if (!persistence?.readStartup || !transport || !discovery) return;
+    if (!persistence || !transport || !discovery) return;
     const generation = epoch;
     // Names do not depend on the saved roster: restore them alongside it.
     const profiles = restoreProfiles();
     try {
-      const saved = (await persistence.readStartup())?.discovery;
-      if (
-        !saved ||
-        saved.relayAuthor !== transport.relayAuthor ||
-        !Number.isFinite(saved.savedAt) ||
-        saved.savedAt > now() ||
-        now() - saved.savedAt > 86_400_000 ||
-        !Array.isArray(saved.events) ||
-        byteSize(saved) > 8 * 1024 * 1024
-      )
-        return;
-      const events: RelayEvent[] = [];
-      for (let index = 0; index < saved.events.length; index += 12) {
+      const stored = await persistence.roster?.read(
+        transport.relayAuthor,
+        now(),
+      );
+      if (!stored) return;
+      const nativeEvents = await transport
+        .verifyStored?.(stored)
+        .catch(() => {});
+      if (disposed || generation !== epoch || discoveryObserved) return;
+      const events: RelayEvent[] = nativeEvents ?? [];
+      for (let index = 0; !nativeEvents && index < stored.length; index += 12) {
         events.push(
-          ...saved.events
+          ...stored
             .slice(index, index + 12)
             .map((value) => eventDto(JSON.parse(JSON.stringify(value)))),
         );
@@ -1486,17 +2377,41 @@ export function createChannelStore(
         if (disposed || generation !== epoch || discoveryObserved) return;
       }
       if (disposed || generation !== epoch || discoveryObserved) return;
-      applyDiscovery(events, undefined, undefined, true);
+      applyDiscovery(events, { cached: true });
       await (options.initialChannelId ? initialHydration : hydration);
     } catch {
+      // Live evidence must be able to replace a corrupt copy with the same IDs.
+      persistence.roster?.forgetBaseline();
       // Missing, corrupt or unavailable device storage never blocks fresh reads.
     } finally {
       await profiles;
     }
   }
-  // Background reads deduplicate metadata versions; strong resolution revisits proof.
-  type CreationRead = { version: string; complete: boolean };
+  // A channel's creator and creation receipt never change, so background reads
+  // are per channel, not per metadata version: every membership change
+  // republishes 39000 to each online member. A receipt is final. A miss may be
+  // replica lag, so a later version retries once its backoff (`retryAt`,
+  // monotonic ms) passes. Strong resolution revisits proof.
+  type CreationRead = { complete: boolean; misses: number; retryAt?: number };
   const creationReads = new Map<string, CreationRead>();
+  /** Whether a background read may run now: none ran, or a miss backed off. */
+  function retries(id: string) {
+    const read = creationReads.get(id);
+    return (
+      !read || (read.retryAt !== undefined && performance.now() >= read.retryAt)
+    );
+  }
+  function missed(read: CreationRead) {
+    read.complete = true;
+    read.misses++;
+    read.retryAt =
+      performance.now() +
+      Math.min(
+        CREATION_RETRY_MS * 2 ** (read.misses - 1),
+        CREATION_RETRY_MAX_MS,
+      ) *
+        (1 + Math.random() / 2);
+  }
   async function readCreations(
     events: readonly RelayEvent[],
     settings?: ChannelReadOptions,
@@ -1514,11 +2429,13 @@ export function createChannelStore(
         discovery.metadataVersion(id)?.id !== event.id ||
         discovery.get(id)?.parentChannelId ||
         !identity.creator ||
-        (settings?.consistency !== "strong" &&
-          creationReads.get(id)?.version === event.id)
+        (settings?.consistency !== "strong" && !retries(id))
       )
         return [];
-      const read = { version: event.id, complete: false };
+      const read: CreationRead = {
+        complete: false,
+        misses: creationReads.get(id)?.misses ?? 0,
+      };
       creationReads.set(id, read);
       pending.set(id, read);
       return [{ id, creator: identity.creator }];
@@ -1586,9 +2503,10 @@ export function createChannelStore(
               read &&
               creationReads.get(id) === read &&
               (!cut || proved.has(id))
-            )
-              read.complete = true;
-            else if (read && creationReads.get(id) === read)
+            ) {
+              if (proved.has(id)) read.complete = true;
+              else missed(read);
+            } else if (read && creationReads.get(id) === read)
               creationReads.delete(id);
           }
         }
@@ -1597,24 +2515,55 @@ export function createChannelStore(
     })()
       .catch((error) => {
         // Unavailable proof leaves an ordinary channel. A later metadata refresh
-        // may retry; never turn a failed proof read into loss of channel access.
+        // may retry after backing off; never turn a failed proof read into loss
+        // of channel access. A cancelled read proved and cost nothing.
         for (const [id, read] of pending)
-          if (!read.complete && creationReads.get(id) === read)
-            creationReads.delete(id);
+          if (!read.complete && creationReads.get(id) === read) {
+            if (isAbort(error)) creationReads.delete(id);
+            else missed(read);
+          }
         throw error;
       })
       .finally(() => controllers.delete(controller));
   }
   function applyDiscovery(
     events: readonly RelayEvent[],
-    complete?: ReadonlySet<string>,
-    started?: ReadonlyMap<string, RelayEvent>,
-    cached = false,
-    readProof = true,
+    {
+      complete,
+      started,
+      cached = false,
+      readProof = true,
+      deferPreviewAccessRestored = false,
+      observedAt = now(),
+      scanObservations,
+    }: {
+      complete?: ReadonlySet<string> | undefined;
+      started?: ReadonlyMap<string, RelayEvent>;
+      cached?: boolean;
+      readProof?: boolean;
+      deferPreviewAccessRestored?: boolean;
+      observedAt?: number;
+      scanObservations?: Set<string>;
+    } = {},
   ) {
     if (disposed || !transport || !discovery) return;
+    const unreadable = new Set<string>();
+    if (
+      !cached &&
+      !deferPreviewAccessRestored &&
+      transport.previewAccessRestored
+    )
+      for (const event of events) {
+        if (
+          event.pubkey !== transport.relayAuthor ||
+          (event.kind !== 39000 && event.kind !== 39002)
+        )
+          continue;
+        const id = tag(event, "d");
+        if (id && !authorized(id)) unreadable.add(id);
+      }
     if (!cached) discoveryObserved = true;
-    started ??= discovery.rosterVersions();
+    if (complete) started ??= discovery.rosterVersions();
     const accessRevision = discovery.accessRevision;
     const overflowRevision = discovery.overflowRevision;
     if (cached) discovery.restrictToKnown();
@@ -1622,8 +2571,38 @@ export function createChannelStore(
       discovery.isPending(id),
     );
     let discoveryChanged = false;
+    const receivedAt = now();
+    const removals = new Map<string, RosterRemoval>();
     for (const event of events) {
-      discoveryChanged = discovery.accept(event, cached) || discoveryChanged;
+      if (
+        persistence?.roster &&
+        !cached &&
+        event.kind === 39002 &&
+        event.pubkey === transport.relayAuthor &&
+        !hasTag(event, "p", transport.viewer)
+      ) {
+        const id = tag(event, "d");
+        const previous = id ? discovery.rosterVersion(id) : undefined;
+        if (
+          id &&
+          previous?.id !== event.id &&
+          newer(previous, event) === event
+        ) {
+          const { id: eventId, created_at } = event;
+          removals.set(id, {
+            observedAt,
+            version: { id: eventId, created_at },
+          });
+        }
+      }
+      discoveryChanged =
+        discovery.accept(
+          event,
+          cached,
+          observedAt,
+          receivedAt,
+          scanObservations,
+        ) || discoveryChanged;
       if (event.kind === 39000) {
         const id = tag(event, "d");
         if (id && discovery.metadataVersion(id)?.id === event.id) {
@@ -1637,7 +2616,7 @@ export function createChannelStore(
       complete = undefined;
     }
     // Only a complete viewer-scoped roster read proves absence; capped reads and live traffic never revoke by omission.
-    if (complete) {
+    if (complete && started) {
       discovery.retain(complete, started);
       coverage = undefined;
     }
@@ -1648,7 +2627,7 @@ export function createChannelStore(
         discovery.canAccess(channel.id),
     );
     const readable = discovery.readable();
-    const channels = Object.freeze(discovery.channels(readable));
+    const channels = freezeArray(discovery.channels(readable));
     // A system channel never lists but stays readable: its saved history is
     // kept and restored like any other channel's.
     const nextAllowed = new Set(readable.map((channel) => channel.id));
@@ -1658,13 +2637,13 @@ export function createChannelStore(
       ...heads.keys(),
       ...tails.keys(),
     ]);
-    let revoked = false;
-    for (const id of known)
-      if (!authorized(id)) {
-        revoked = true;
-        accessVersions.set(id, (accessVersions.get(id) ?? 0) + 1);
-        void persistence?.remove(id).catch(() => {});
-      }
+    const lost = [...known].filter((id) => !authorized(id));
+    const revoked = lost.length > 0;
+    for (const id of lost) {
+      accessVersions.set(id, (accessVersions.get(id) ?? 0) + 1);
+      void persistence?.remove(id).catch(() => {});
+    }
+    if (revoked) void options.channelMedia?.forget(lost).catch(() => {});
     allowed = nextAllowed;
     let appliedEpoch = epoch;
     const commit = () => {
@@ -1672,16 +2651,25 @@ export function createChannelStore(
         if (!authorized(state.channelId)) evict(state);
       for (const id of heads.keys()) if (!authorized(id)) heads.delete(id);
       for (const id of tails.keys()) if (!authorized(id)) tails.delete(id);
-      if (complete) void persistence?.retain([...nextAllowed]).catch(() => {});
+      if (complete) {
+        void persistence?.retain([...nextAllowed]).catch(() => {});
+        void options.channelMedia?.retain([...nextAllowed]).catch(() => {});
+      }
       appliedEpoch = epoch;
+      const asOf = now();
+      const rosterAsOf = complete ? asOf : list.rosterAsOf;
       setList(
         {
           status: "ready",
           channels,
           ...(coverage ? { coverage } : {}),
-          asOf: now(),
+          asOf,
+          ...(rosterAsOf !== undefined ? { rosterAsOf } : {}),
         },
-        discoveryChanged,
+        // Subscribers take a new `asOf` as a discovery revision. A lookup that
+        // changed nothing, as searches and catch-up repeat for open channels
+        // the viewer has not joined, publishes nothing.
+        discoveryChanged || !!complete || cached || revoked,
       );
     };
     // Commit the final channel list before any projection subscriber runs.
@@ -1691,7 +2679,10 @@ export function createChannelStore(
     else commit();
     // Discovery authorizes disk reuse, not speculative reads of the roster.
     // Network heads belong to explicit demand/intent and retained live catch-up.
-    if (prepared && !hydration) {
+    // Only a whole roster, saved or complete, can authorize the saved heads: a
+    // lookup for one channel would skip the rest, and the roster completing
+    // after the restore began would then discard every saved head.
+    if (prepared && !hydration && (cached || complete)) {
       const reveal = revealHydration;
       hydration = hydrate().finally(() => reveal?.());
     }
@@ -1705,8 +2696,19 @@ export function createChannelStore(
     if (!cached) {
       // Catch-up delivers many batches: coalesce them into one snapshot write,
       // except revocation, which must not leave denied content on disk.
-      if (revoked) saveDiscovery();
-      else discoverySave ??= setTimeout(saveDiscovery, 500);
+      if (persistence?.roster) {
+        if (complete) {
+          completeRosterRevision++;
+          pendingCompleteRoster = { ids: complete, startedAt: observedAt };
+        }
+        for (const [id, removal] of removals) queueRosterRemoval(id, removal);
+        if (revoked) {
+          for (const id of lost)
+            if (!removals.has(id) && (!complete || complete.has(id)))
+              queueRosterRemoval(id, { observedAt });
+          saveDiscovery();
+        } else discoverySave ??= setTimeout(saveDiscovery, 500);
+      }
       for (const channel of confirmed) {
         // Disk rows were display-only during hydration. Fresh membership now
         // makes that verified evidence usable for explicit read intent too.
@@ -1717,6 +2719,13 @@ export function createChannelStore(
     }
     if (!cached && !disposed && readProof)
       void readCreations(events).catch(() => {});
+    if (!disposed && appliedEpoch === epoch) {
+      for (const id of unreadable) {
+        if (!authorized(id)) continue;
+        transport.previewAccessRestored?.();
+        break;
+      }
+    }
     return !disposed && appliedEpoch === epoch;
   }
   /** The viewer's signed rosters among `batch`, at most DISCOVERY_CONFIRM_LIMIT
@@ -1807,8 +2816,17 @@ export function createChannelStore(
       return;
     }
     coverage = "partial";
+    // A retry after a failed read keeps the last complete read's stamp: the
+    // channels are kept too, and nothing since has revoked by omission.
     if (list.status !== "ready")
-      setList({ status: "loading", channels: list.channels, coverage });
+      setList({
+        status: "loading",
+        channels: list.channels,
+        coverage,
+        ...(list.rosterAsOf !== undefined
+          ? { rosterAsOf: list.rosterAsOf }
+          : {}),
+      });
     if (disposed) {
       listBusy = false;
       return;
@@ -1817,13 +2835,16 @@ export function createChannelStore(
     let controller = new AbortController();
     controllers.add(controller);
     const started = discovery.rosterVersions();
+    const scanObservations = new Set<string>();
+    const scanGeneration = cleared;
+    const observedAt = now();
     const overflowRevision = discovery.overflowRevision;
     let readingRoster = true;
     let denyAllOnFailure = true;
     let outcome: RosterRefresh = { state: "deferred" };
     /** Previews the pass's metadata reads omitted (see `denyOmitted`),
      * denied only once every batch has been read. */
-    const omittedPreviews = new Map<string, RelayEvent | undefined>();
+    const omittedPreviews = new Map<string, OmittedPreview>();
     let metadataRead = false;
     try {
       const ids = new Set<string>();
@@ -1877,7 +2898,7 @@ export function createChannelStore(
                 tag(event, "d"),
             )
             .sort(
-              (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+              (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
             );
           const last = members.at(-1);
           if (
@@ -1934,7 +2955,7 @@ export function createChannelStore(
               tag(event, "d"),
           )
           .sort(
-            (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+            (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
           );
         for (const event of members) {
           const id = tag(event, "d");
@@ -1957,11 +2978,12 @@ export function createChannelStore(
         const evidence = system.length ? [...system, ...rosters] : rosters;
         system = [];
         if (
-          !applyDiscovery(
-            evidence,
-            pageComplete && !paged ? pageComplete : undefined,
+          !applyDiscovery(evidence, {
+            complete: !paged ? pageComplete : undefined,
             started,
-          )
+            observedAt,
+            scanObservations,
+          })
         )
           return;
         const overflowed = discovery.overflowRevision !== overflowRevision;
@@ -2009,14 +3031,18 @@ export function createChannelStore(
             const id = tag(event, "d");
             if (id) complete.add(id);
           }
-          applyDiscovery(confirmations);
+          applyDiscovery(confirmations, { observedAt, scanObservations });
           if (disposed || generation !== epoch) return;
         }
         if (discovery.overflowRevision !== overflowRevision)
           complete = undefined;
-        if (complete && !applyDiscovery([], complete, started)) return;
+        if (complete && !applyDiscovery([], { complete, started, observedAt }))
+          return;
       }
-      if (complete) transport.rosterComplete?.();
+      if (complete) {
+        scanObservations.clear();
+        transport.rosterComplete?.();
+      }
       // Saved metadata of a channel the viewer has not joined, as a public
       // preview's, is read again here too: the roster read never returns it.
       const outsideRoster = [...pendingMetadata].filter(
@@ -2044,6 +3070,7 @@ export function createChannelStore(
         const versions = new Map(
           batch.map((id) => [id, discovery.metadataVersion(id)]),
         );
+        const observedAt = now();
         const metadata = await transport.read(
           [
             {
@@ -2064,7 +3091,7 @@ export function createChannelStore(
             !discovery.authorized(id) &&
             omittedPreview(id, metadata, versions)
           )
-            omittedPreviews.set(id, versions.get(id));
+            omittedPreviews.set(id, { version: versions.get(id), observedAt });
         if (disposed || generation !== epoch) return;
       }
       metadataRead = true;
@@ -2083,7 +3110,12 @@ export function createChannelStore(
           };
       if (error instanceof ReadError && error.retryAfterMs !== undefined)
         listRetryAt = performance.now() + error.retryAfterMs;
-      if (denyAllOnFailure && readErrorKind(error) === "denied") {
+      if (
+        denyAllOnFailure &&
+        readErrorKind(error) === "denied" &&
+        // A community-wide refusal belongs to the relay service (see denyChannel).
+        !refusalOfError(error)
+      ) {
         discovery.denyAll();
         transport.revokeAccess(() => {
           for (const id of allowed ?? [])
@@ -2094,13 +3126,18 @@ export function createChannelStore(
           tails.clear();
           clearTimeout(discoverySave);
           discoverySave = undefined;
+          pendingCompleteRoster = undefined;
+          pendingRosterRemovals.clear();
+          cleared++;
           // The kept directory is saved again after the clear.
           mirrored = undefined;
+          savedAuthority = undefined;
           profileSave ??= setTimeout(saveProfiles, 1000);
           void persistence?.clear().catch(() => {});
+          void options.channelMedia?.retain([]).catch(() => {});
           setList({
             status: "error",
-            channels: Object.freeze([]),
+            channels: freezeArray([]),
             coverage: "partial",
             error: describe(error),
           });
@@ -2121,6 +3158,15 @@ export function createChannelStore(
         strongListAgain = true;
       controllers.delete(controller);
       if (!disposed && readingRoster) {
+        // A partial pass can refresh only the channels it actually observed.
+        if (
+          scanGeneration === cleared &&
+          scanObservations.size &&
+          persistence?.roster
+        ) {
+          discovery.retrySavedChannels(scanObservations);
+          discoverySave ??= setTimeout(saveDiscovery, 500);
+        }
         coverage = "partial";
         setList({ ...list, coverage });
       }
@@ -2191,6 +3237,7 @@ export function createChannelStore(
       ids.map((id) => [id, discovery.metadataVersion(id)]),
     );
     const cachedRosters = discovery.rosterVersions();
+    const observedAt = now();
     let events: readonly RelayEvent[];
     try {
       events = await transport.read(
@@ -2228,7 +3275,7 @@ export function createChannelStore(
         discovery.get(id)?.cached &&
         readErrorKind(error) === "denied"
       )
-        denyChannel(id, error);
+        denyChannel(id, error, observedAt);
       throw error;
     }
     settings?.signal?.throwIfAborted();
@@ -2241,9 +3288,12 @@ export function createChannelStore(
       )
     )
       throw new Error("Channel discovery exceeded its read budget");
+    // Capture access immediately before applying the response. A preview can
+    // become readable again through new metadata as well as a CLOSED recovery.
+    const unreadable = ids.filter((id) => !authorized(id));
     // Successful verified lookup may restore the same public version after CLOSED.
     // Missing/failed evidence leaves a suspension recoverable rather than granting access.
-    let resumed = false;
+    const resumed: string[] = [];
     for (const id of ids) {
       if (
         events.some(
@@ -2253,8 +3303,8 @@ export function createChannelStore(
             (event.kind === 39000 ||
               (event.kind === 39002 && hasTag(event, "p", transport.viewer))),
         )
-      )
-        resumed =
+      ) {
+        if (
           discovery.resume(
             id,
             events.find(
@@ -2263,7 +3313,10 @@ export function createChannelStore(
                 event.pubkey === transport.relayAuthor &&
                 tag(event, "d") === id,
             ),
-          ) || resumed;
+          )
+        )
+          resumed.push(id);
+      }
     }
     for (const id of ids) checkedMetadata.add(id);
     // A bounded exact roster fills omissions from capped discovery. Apply grants
@@ -2273,12 +3326,14 @@ export function createChannelStore(
         ...events.filter((event) => event.kind === 39002),
         ...events.filter((event) => event.kind !== 39002),
       ],
-      undefined,
-      undefined,
-      false,
-      settings?.consistency !== "strong",
+      {
+        readProof: settings?.consistency !== "strong",
+        // Exact-read omissions can deny access below.
+        deferPreviewAccessRestored: true,
+        observedAt,
+      },
     );
-    if (resumed) setList(list, true);
+    if (resumed.length) setList(list, true);
     // Exact viewer-scoped omission is complete for this ID, unlike a capped
     // global roster. Cached membership cannot fall back to public metadata.
     for (const id of ids) {
@@ -2293,7 +3348,7 @@ export function createChannelStore(
             hasTag(event, "p", transport.viewer),
         )
       )
-        denyChannel(id, new Error("Conversation is unavailable"));
+        denyChannel(id, new Error("Conversation is unavailable"), observedAt);
       if (
         !events.some(
           (event) =>
@@ -2303,10 +3358,11 @@ export function createChannelStore(
         )
       ) {
         if (omittedPreview(id, events, started))
-          denyChannel(id, new Error("Conversation is unavailable"));
+          denyChannel(id, new Error("Conversation is unavailable"), observedAt);
       } else if (!discovery.named(id))
         throw new Error("Channel metadata capacity unavailable");
     }
+    if (unreadable.some(authorized)) transport.previewAccessRestored?.();
     if (settings?.viewerLookup) transport.resolved?.(ids);
     if (settings?.consistency === "strong")
       await readCreations(
@@ -2350,9 +3406,6 @@ export function createChannelStore(
         pages?: ReturnType<NonNullable<ChannelQueries["openDirectory"]>>;
       }
     | undefined;
-  const noOpenDirectory: ReturnType<
-    NonNullable<ChannelQueries["openDirectory"]>
-  > = Object.freeze([]);
   function latestPublicMetadata(
     events: readonly RelayEvent[],
     previous?: ReadonlyMap<string, RelayEvent>,
@@ -2383,7 +3436,7 @@ export function createChannelStore(
     });
   }
   function openDirectoryChannels(events: readonly RelayEvent[]) {
-    return Object.freeze(
+    return freezeArray(
       [...latestPublicMetadata(events).entries()].flatMap(([id, event]) => {
         const channel = directoryChannel(id, event);
         return channel ? [channel] : [];
@@ -2407,7 +3460,7 @@ export function createChannelStore(
         channels.set(id, directoryChannel(id, next));
       }
       folded = events.length;
-      return Object.freeze(
+      return freezeArray(
         [...channels.values()].filter(
           (channel): channel is DirectoryChannel => !!channel,
         ),
@@ -2452,7 +3505,7 @@ export function createChannelStore(
       landed();
       // Relay query order is time descending, then ID ascending (also at ties).
       const last = [...page]
-        .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
         .at(-1);
       if (
         !last ||
@@ -3085,6 +4138,7 @@ export function createChannelStore(
       throw new Error("Channel list is not ready for a roster refresh");
     if (!discovery.authorized(channelId)) return false;
     const generation = epoch;
+    const observedAt = now();
     const events = await transport.read(
       [
         {
@@ -3119,7 +4173,7 @@ export function createChannelStore(
         "invalid-response",
         "Channel roster refresh exceeded its read budget",
       );
-    if (events.length) applyDiscovery(events);
+    if (events.length) applyDiscovery(events, { observedAt });
     const roster = events[0];
     return (
       !!roster &&
@@ -3183,10 +4237,14 @@ export function createChannelStore(
     resetReferences();
     clearTimeout(discoverySave);
     discoverySave = undefined;
+    pendingCompleteRoster = undefined;
+    pendingRosterRemovals.clear();
     clearTimeout(profileSave);
     profileSave = undefined;
     mirrored = undefined;
-    await persistence?.clear().catch(() => {});
+    savedVerified = [];
+    savedAuthority = undefined;
+    await persistence?.clear();
   }
   /** One background head read at a time; warm never competes with demand reads
    * for foreground slots and is dropped wholesale when the session resets. */
@@ -3277,7 +4335,7 @@ export function createChannelStore(
   function describeReference(id: string): ChannelReference {
     const channel = discovery?.get(id);
     if (channel) {
-      const joined = !!discovery && channel.members?.includes(discovery.viewer);
+      const joined = !!discovery && viewerMember(channel, discovery.viewer);
       return {
         state: "found",
         name: channel.name,
@@ -3310,6 +4368,7 @@ export function createChannelStore(
         archived: hasTag(event, "archived", "true"),
         joined: false,
         readable: false,
+        ...(state.withheld.has(id) ? { answered: true as const } : {}),
         ...(looking ? { looking: true as const } : {}),
       };
     }
@@ -3429,12 +4488,15 @@ export function createChannelStore(
     };
   }
   function restore() {
-    if (!prepared || !persistence?.readStartup) return Promise.resolve();
-    startup ??= restoreStartup();
+    if (!prepared || !persistence) return Promise.resolve();
+    // A reload skips the saved roster but keeps the profile mirror, which
+    // only a restore lets it write.
+    startup ??= options.revalidate ? restoreProfiles() : restoreStartup();
     return startup;
   }
   const queries: ChannelQueries = Object.freeze({
     list: () => list,
+    discoveryRevision: () => publishedDiscoveryRevision,
     get: (id: string) => {
       const channel = discovery?.get(id);
       const metadataCached = savedMetadata(id);
@@ -3453,7 +4515,7 @@ export function createChannelStore(
         id: channel.id,
         name: channel.name,
         channelType: "solo",
-        members: Object.freeze(
+        members: publishStable(
           [...new Set([transport.viewer, ...channel.members])].sort(),
         ),
         labels: channel.labels,
@@ -3467,14 +4529,22 @@ export function createChannelStore(
       setList({ ...list, channels: discovery.channels() }, true);
     },
     abandon(channelId: string) {
+      const wasAuthorized = authorized(channelId);
       if (!discovery?.abandon(channelId)) return;
-      const state = windows.get(channelId);
-      if (state && !authorized(channelId)) evict(state);
-      setList({ ...list, channels: discovery.channels() }, true);
+      const commit = () => {
+        const state = windows.get(channelId);
+        if (state && !authorized(channelId)) evict(state);
+        setList({ ...list, channels: discovery.channels() }, true);
+      };
+      if (wasAuthorized && !authorized(channelId) && transport?.abandonAccess)
+        transport.abandonAccess(commit);
+      else commit();
     },
     resolve,
     searchPublic,
     findLabeled,
+    channelIdentity: () =>
+      transport ? transport.channelIdentity === true : undefined,
     matchPublic,
     readDirectory,
     anyChannel,
@@ -3493,6 +4563,7 @@ export function createChannelStore(
     subscribeDirectory: (listener: Listener) =>
       subscribe(directoryListeners, listener),
     describe: describeReference,
+    revoked: (channelId: string) => discovery?.revoked(channelId) ?? false,
     // A cached-only store reads nothing: it says so, and offers no lookup.
     ...(options.cachedOnly
       ? { cachedOnly: true as const }
@@ -3542,6 +4613,10 @@ export function createChannelStore(
       if (disposed || !transport || !authorized(channelId)) return;
       intent = channelId;
       current = channelId;
+      // Another channel's aux reads wait for its revisit; the opened channel
+      // reads first.
+      for (const other of windows.values())
+        if (other.channelId !== channelId) other.auxRead?.controller.abort();
       const state = touch(channelId);
       const retained = prepared ? heads.peek(channelId) : undefined;
       if (retained && ["idle", "error"].includes(state.snapshot.status))
@@ -3569,14 +4644,16 @@ export function createChannelStore(
         state.snapshot.status !== "idle" &&
         state.snapshot.status !== "error"
       ) {
+        // Aux work a failed read left over resumes on revisit.
+        void fillAux(state);
         if (prepared) {
           prepareMedia(channelId);
           const previous = heads.peek(channelId);
-          // Revalidate a retained head on revisit after its freshness lease. Do not
-          // replace a paged history reader with a new head merely because time passed.
+          // Revalidate a retained head on revisit after its freshness lease. A
+          // detached segment is old history, not what the head refreshes.
           if (
             previous &&
-            state.atHead &&
+            state.ceiling === undefined &&
             !state.controller &&
             (previous.cached || now() - previous.savedAt >= FRESH_FOR)
           )
@@ -3653,7 +4730,7 @@ export function createChannelStore(
         setWindow(state, { status: "loading", error: undefined });
       void loadPage(state, null);
     },
-    loadOlder(channelId: string) {
+    loadOlder(channelId: string, rows = WINDOW_PAGE_SIZE, ahead = false) {
       if (disposed || !transport) return;
       if (!canReadRemote(channelId)) {
         revalidateCached(channelId);
@@ -3666,11 +4743,19 @@ export function createChannelStore(
         state.snapshot.loadingOlder ||
         state.snapshot.historyLimited ||
         !state.cursor ||
-        state.controller
+        state.controller ||
+        (ahead && state.aheadFull)
       )
         return;
       setWindow(state, { loadingOlder: true, error: undefined });
-      void loadPage(state, state.cursor);
+      void loadPage(state, state.cursor, rows, ahead);
+    },
+    cancelOlder(channelId: string) {
+      const state = windows.get(channelId);
+      if (!state?.snapshot.loadingOlder) return;
+      state.controller?.abort();
+      state.controller = undefined;
+      setWindow(state, { loadingOlder: false });
     },
     async seek(channelId: string, from: number, signal: AbortSignal) {
       const state = windows.get(channelId);
@@ -3771,6 +4856,14 @@ export function createChannelStore(
             state.controller = undefined;
             state.above = undefined;
           }
+          // A read cancelled under the window (a stream drop) ends its page.
+          if (
+            !state.controller &&
+            state.snapshot.loadingNewer &&
+            !disposed &&
+            windows.get(channelId) === state
+          )
+            setWindow(state, { loadingNewer: undefined });
         }
       })();
     },
@@ -3783,31 +4876,16 @@ export function createChannelStore(
   let previousLocal = new Map(
     (local?.snapshot() ?? []).map((item) => [item.event.id, item]),
   );
-  // What each tail preview this listener computed depended on: its fold's
-  // owner answers and which head events it included. Marks, not the events,
-  // so a tail does not keep an evicted head alive.
-  const previewFolds = new WeakMap<
-    object,
-    {
-      owners: ReadonlyMap<string, string | undefined> | undefined;
-      head: number | undefined;
-    }
-  >();
-  const headMarks = new WeakMap<readonly RelayEvent[], number>();
-  let headMark = 0;
-  const markHead = (events: readonly RelayEvent[] | undefined) => {
-    if (!events) return;
-    const mark = headMarks.get(events) ?? ++headMark;
-    headMarks.set(events, mark);
-    return mark;
-  };
+  const unsubscribeStatuses = transport?.statuses?.subscribe(() => {
+    profileSave ??= setTimeout(saveProfiles, 1000);
+  });
   const unsubscribeProfiles = directory.queries.subscribe(() => {
     if (disposed || !transport) return;
     for (const [id, head] of heads.entries())
       if (ownersChanged(foldOwners.get(head.rows)))
         heads.replace(id, {
           ...head,
-          rows: Object.freeze(
+          rows: freezeArray(
             foldChannelMessages(id, transport.relayAuthor, head.events),
           ),
         });
@@ -3886,7 +4964,7 @@ export function createChannelStore(
     }
   });
   /** Verified traffic shares the same fold as reads and local intent. Window bounds remain read-owned. */
-  function accept(events: readonly RelayEvent[]) {
+  function accept(events: readonly RelayEvent[], liveDelivered = false) {
     if (disposed || !transport) return;
     const generation = epoch;
     const changedChannels = new Set(
@@ -3905,33 +4983,45 @@ export function createChannelStore(
         if (event.tags.some((tag) => tag[0] === "h" && tag[1] === channelId))
           merged.set(event.id, event);
       const retained = [...merged.values()]
-        .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
         .slice(0, 256);
-      const preview = windows.has(channelId)
-        ? tails.peek(channelId)?.preview
-        : messagePreview(
-            foldChannelMessages(channelId, transport.relayAuthor, [
-              ...new Map(
-                [...(heads.peek(channelId)?.events ?? []), ...retained].map(
-                  (event) => [event.id, event],
-                ),
-              ).values(),
-            ]),
-          );
+      const previous = tails.peek(channelId);
+      const head = heads.peek(channelId)?.events;
+      const folded = previous && previewFolds.get(previous);
+      // Events seen before leave the preview as their last fold found it.
+      let inputs =
+        folded &&
+        folded.head === markHead(head) &&
+        !ownersChanged(folded.owners) &&
+        sameEvents(previous.events, retained)
+          ? folded
+          : undefined;
+      let preview = previous?.preview;
+      if (!windows.has(channelId) && !inputs) {
+        const rows = foldChannelMessages(channelId, transport.relayAuthor, [
+          ...new Map(
+            [...(head ?? []), ...retained].map((event) => [event.id, event]),
+          ).values(),
+        ]);
+        preview = messagePreview(rows);
+        inputs = { owners: foldOwners.get(rows), head: markHead(head) };
+      }
       const tail = { events: retained, preview };
+      if (inputs) previewFolds.set(tail, inputs);
       tails.set(channelId, tail, tailBytes(tail));
     }
     for (const state of windows.values()) {
       if (disposed || generation !== epoch) return;
       if (!authorized(state.channelId)) continue;
       const ids = new Set(state.events.map((event) => event.id));
-      const incomingIds = new Set(ids);
+      const incomingIds = new Set<string>();
       const incoming: RelayEvent[] = [];
       let changed = true;
-      while (changed && incomingIds.size < ids.size + events.length) {
+      while (changed && incomingIds.size < events.length) {
         changed = false;
         for (const event of events) {
           if (
+            ids.has(event.id) ||
             incomingIds.has(event.id) ||
             !(
               channelRowKind(event.kind) ||
@@ -3943,7 +5033,8 @@ export function createChannelStore(
             !event.tags.some(
               (tag) =>
                 (tag[0] === "h" && tag[1] === state.channelId) ||
-                (tag[0] === "e" && incomingIds.has(tag[1] ?? "")),
+                (tag[0] === "e" &&
+                  (ids.has(tag[1] ?? "") || incomingIds.has(tag[1] ?? ""))),
             )
           )
             continue;
@@ -3965,45 +5056,38 @@ export function createChannelStore(
       const localIds = new Set(
         (local?.snapshot() ?? []).map((item) => item.event.id),
       );
-      let retained = [...state.events, ...incoming];
-      let limited = false;
-      if (
-        listByteSize(retained) > maxHistoryBytes ||
-        retained.filter(
-          (event) => channelRowKind(event.kind) && !localIds.has(event.id),
-        ).length > maxHistoryRows
-      ) {
-        limited = true;
-        const newest = retained
-          .filter(
-            (event) => channelRowKind(event.kind) && !localIds.has(event.id),
-          )
-          .sort(
-            (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
-          )
-          .slice(0, maxHistoryRows);
-        const keep = new Set([...newest.map((event) => event.id), ...localIds]);
-        retained = retained.filter(
-          (event) =>
-            keep.has(event.id) ||
-            (!channelRowKind(event.kind) &&
-              event.tags.some(
-                (tag) => tag[0] === "e" && keep.has(tag[1] ?? ""),
-              )),
-        );
-        while (retained.length && listByteSize(retained) > maxHistoryBytes)
-          retained.splice(0, Math.max(1, Math.ceil(retained.length / 4)));
-        const retainedIds = new Set(retained.map((event) => event.id));
+      const merged = [...state.events, ...incoming];
+      // A full window drops its oldest rows; older pages read them again. An
+      // older page in flight lands below the rows held and slides the window
+      // within its budget then: trimming under it would cancel it each time.
+      const retained = state.snapshot.loadingOlder
+        ? merged
+        : trimOldest(state, merged, localIds);
+      const trimmed = retained.length < merged.length;
+      const retainedIds = trimmed
+        ? new Set(retained.map((event) => event.id))
+        : undefined;
+      if (retainedIds) {
         for (const id of state.traffic.keys())
           if (!retainedIds.has(id)) state.traffic.delete(id);
       }
-      const retainedIds = new Set(retained.map((event) => event.id));
       for (const event of incoming)
-        if (retainedIds.has(event.id)) state.traffic.set(event.id, event);
+        if (!retainedIds || retainedIds.has(event.id))
+          state.traffic.set(event.id, event);
       state.events = retained;
-      setWindow(state, limited ? { historyLimited: true } : {});
+      setWindow(
+        state,
+        trimmed
+          ? { hasMore: true, historyLimited: false, loadingOlder: false }
+          : {},
+      );
       if (disposed || generation !== epoch) return;
-      void fetchProfiles(state.snapshot.rows.slice(-12));
+      // Live events reach everyone at once. Spread the resulting profile reads.
+      void fetchProfiles(
+        state.snapshot.rows.slice(-12),
+        undefined,
+        liveDelivered,
+      );
     }
     for (const channelId of changedChannels) {
       const tail = tails.peek(channelId);
@@ -4023,7 +5107,7 @@ export function createChannelStore(
         tails.set(channelId, next, tailBytes(next));
       }
     }
-    setList(list);
+    setPreviews(changedChannels);
   }
   /** Re-evaluate retained channel inputs at the session's access boundary, not
    * only the revoked channel: an auxiliary may reference several channels. */
@@ -4058,7 +5142,7 @@ export function createChannelStore(
         heads.set(id, {
           ...head,
           events,
-          rows: Object.freeze(
+          rows: freezeArray(
             foldChannelMessages(id, transport.relayAuthor, events),
           ),
         });
@@ -4103,9 +5187,13 @@ export function createChannelStore(
         visible([...state.notices.values()]).map((event) => [event.id, event]),
       );
       state.traffic.clear();
+      // Before its first page a window shows none of its rows (see
+      // `setWindow`): ready would leave it blank with no read owed. It goes
+      // idle so its next ensure() reads the page, and an open one reads it now.
+      const paged = state.floor !== undefined || !state.snapshot.hasMore;
       setWindow(state, {
         loadingOlder: false,
-        status: state.events.length ? "ready" : "idle",
+        status: paged && state.events.length ? "ready" : "idle",
       });
     }
     // Disk heads also carry profile and cross-channel auxiliary evidence. Drop
@@ -4113,6 +5201,9 @@ export function createChannelStore(
     if (hadHydration) void persistence?.retain([]).catch(() => {});
     setList(list);
     resetReferences();
+    const open = current ? windows.get(current) : undefined;
+    if (open?.snapshot.status === "idle" && authorized(open.channelId))
+      queries.ensure(open.channelId);
   }
   function dispose() {
     disposed = true;
@@ -4122,6 +5213,7 @@ export function createChannelStore(
     referenceWake = undefined;
     unsubscribeLocal?.();
     unsubscribeProfiles();
+    unsubscribeStatuses?.();
     epoch++;
     creationReads.clear();
     media.dispose();
@@ -4129,6 +5221,7 @@ export function createChannelStore(
     for (const state of windows.values()) {
       state.generation++;
       state.controller?.abort();
+      clearTimeout(state.auxRetry);
     }
     windows.clear();
     heads.clear();
@@ -4160,6 +5253,8 @@ export function createChannelStore(
     canAccess: authorized,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
+    /** A reader has this conversation's timeline mounted. */
+    watched: (id: string) => !!windowListeners.get(id)?.size,
     unlisted,
     purgeAccess,
     denyChannel,
@@ -4213,13 +5308,14 @@ export function createChannelStore(
       controllers.add(controller);
       confirmingMetadata = true;
       let finished = false;
-      const omittedPreviews = new Map<string, RelayEvent | undefined>();
+      const omittedPreviews = new Map<string, OmittedPreview>();
       try {
         for (let offset = 0; offset < ids.length; offset += DISCOVERY_LIMIT) {
           const batch = ids.slice(offset, offset + DISCOVERY_LIMIT);
           const versions = new Map(
             batch.map((id) => [id, discovery.metadataVersion(id)]),
           );
+          const observedAt = now();
           const metadata = await transport.read(
             [
               {
@@ -4238,7 +5334,10 @@ export function createChannelStore(
               !discovery.authorized(id) &&
               omittedPreview(id, metadata, versions)
             )
-              omittedPreviews.set(id, versions.get(id));
+              omittedPreviews.set(id, {
+                version: versions.get(id),
+                observedAt,
+              });
         }
         finished = true;
         denyOmitted(omittedPreviews);
@@ -4323,6 +5422,7 @@ export function createChannelStore(
       }
       const kept = retained.kept ?? rowIds(retained);
       const dropsAtStart = streamDrops;
+      const startedAt = now();
       /** What the reader keeps once this fill has settled continuity: nothing,
        * or every row when the stream dropped meanwhile (staleHeads() ran before
        * the page was observed, with this fill still open). */
@@ -4359,6 +5459,12 @@ export function createChannelStore(
         const head = await requestHead(channelId, priority);
         if (!valid())
           throw new DOMException("Stale live catch-up", "AbortError");
+        // Live replay covers minutes; notices from a longer drop come with the
+        // head, or by their own read when it had none.
+        if (head.noticesRead) {
+          takeNotices(retained, head.notices ?? [], null);
+          retained.noticeHead = false;
+        } else void fillNotices(retained, true);
         retained.restored = false;
         retained.readAt = head.readAt;
         accept(head.events);
@@ -4385,12 +5491,52 @@ export function createChannelStore(
           accept(page.events);
           contiguous = reached(page);
         }
+        // A late event (a scheduled send released within its window) keeps an
+        // older created_at, so it can sit below the kept row reached, where no
+        // older page goes. Read on through the overlap below the newest kept
+        // row, within the kept rows; the window's cursor stays where it was.
+        // Continuity is already settled, so its own page bound only stops it.
+        const keptAt = retained.events
+          .filter((event) => kept.has(event.id))
+          .map((event) => event.created_at);
+        const lag = transport?.liveLag;
+        if (contiguous && keptAt.length && lag !== undefined) {
+          const floor = Math.max(
+            Math.max(...keptAt) - lag,
+            Math.min(...keptAt),
+          );
+          let gap: Page = page;
+          let oldest = Math.min(...gap.events.map((event) => event.created_at));
+          for (
+            let pages = 0;
+            gap.hasMore &&
+            gap.cursor &&
+            oldest > floor &&
+            pages < CATCH_UP_PAGES;
+            pages++
+          ) {
+            gap = (
+              await readPage(channelId, gap.cursor, {
+                signal: controller.signal,
+                priority,
+              })
+            ).page;
+            if (!valid())
+              throw new DOMException("Stale live catch-up", "AbortError");
+            accept(gap.events);
+            oldest = Math.min(
+              oldest,
+              ...gap.events.map((event) => event.created_at),
+            );
+          }
+        }
         if (!valid())
           throw new DOMException("Stale live catch-up", "AbortError");
         if (retained.atHead) moveCursor(retained, page.cursor);
         retained.kept = keptAfter();
-        // Live replay covers minutes; notices from a longer drop come by read.
-        void fillNotices(retained, true);
+        // The descent below the newest notices waits for the floor set here.
+        void fillNotices(retained, false);
+        void fillAux(retained);
         // A drop mid-fill has marked the window cached; the stream is retrying.
         setWindow(retained, {
           ...(retained.atHead ? { hasMore: page.hasMore } : {}),
@@ -4398,13 +5544,16 @@ export function createChannelStore(
           freshness: streamDrops === dropsAtStart ? "verified" : "cached",
           error: undefined,
         });
+        // Notices that landed before the head show with it (see `adoptHead`).
+        keepNotices(retained);
+        nameNotices(retained);
         return true;
       } catch (error) {
         if (!valid())
           throw new DOMException("Stale live catch-up", "AbortError");
         // A denied head has purged in requestHead; a page denied after it must too.
         if (readErrorKind(error) === "denied") {
-          denyChannel(channelId, error);
+          denyChannel(channelId, error, startedAt);
           throw error;
         }
         // An interrupted fill would show its open hole as history until the
@@ -4456,7 +5605,9 @@ export function createChannelStore(
       setWindow(state, { freshness: "verified", error: undefined });
       // The replay holds only the outage's notices: finish a notice read that
       // failed or was cut before the drop. It reads nothing when none is owed.
+      // So for an aux read.
       void fillNotices(state, false);
+      void fillAux(state);
       return true;
     },
     /** A grant for the channel reached the session. The relay may have left
@@ -4470,10 +5621,28 @@ export function createChannelStore(
       state.grantKept ??= rowIds(state);
     },
     retainedChannels: () => [...windows.keys()],
+    /** Changes whenever a window's retained events may differ from the last
+     * call: windows replace their event arrays, so array identity is enough. */
+    retainedRevision() {
+      let changed = retainedSeen.size !== windows.size;
+      if (!changed)
+        for (const [id, state] of windows)
+          if (retainedSeen.get(id) !== state.events) {
+            changed = true;
+            break;
+          }
+      if (changed) {
+        retainedRevision++;
+        retainedSeen = new Map(
+          [...windows].map(([id, state]) => [id, state.events]),
+        );
+      }
+      return retainedRevision;
+    },
     retainedEvent(id: string) {
       for (const state of windows.values()) {
         if (!authorized(state.channelId)) continue;
-        const event = state.events.find((candidate) => candidate.id === id);
+        const event = eventIndex(state.events).get(id);
         if (event) return event;
       }
     },

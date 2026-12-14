@@ -1,5 +1,5 @@
 import type { ComposerInputElement } from "../messages/composer-dom";
-import { useLayoutEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useState, type RefObject } from "react";
 
 /** Portal positioning belongs to the host, not provider previews. The available
  * visual viewport bounds the menu even inside clipped/narrow conversation panels. */
@@ -16,10 +16,9 @@ export function useCompletionPosition(
     maxWidth?: number;
   } = {},
 ) {
-  const popup = useRef<HTMLElement>(null);
+  const [menu, setMenu] = useState<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const element = input.current;
-    const menu = popup.current;
     if (!element || !menu) return;
     const window = element.ownerDocument.defaultView;
     if (!window) return;
@@ -55,6 +54,7 @@ export function useCompletionPosition(
     position();
     const resize = new ResizeObserver(position);
     resize.observe(anchor);
+    resize.observe(menu);
     // Capture scroll from any containing pane; menu's own scrolling needs no reposition.
     const scroll = (event: Event) => {
       if (!(event.target instanceof Node) || !menu.contains(event.target))
@@ -71,6 +71,6 @@ export function useCompletionPosition(
       viewport?.removeEventListener("resize", position);
       viewport?.removeEventListener("scroll", position);
     };
-  });
-  return popup;
+  }, [input, menu, widthRatio, preferAbove, gap, maxWidth]);
+  return setMenu;
 }

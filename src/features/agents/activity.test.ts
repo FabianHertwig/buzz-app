@@ -7,12 +7,16 @@ import {
 } from "./activity";
 import type { LiveSnapshot } from "../relay/live";
 import { requestWork } from "./request-work";
+import { isStableArray, publishStable } from "../../shared/freeze-array";
 const agent = "a".repeat(64);
 const connected: LiveSnapshot = {
   status: "connected",
   routes: [{ id: "observer", status: "live", replay: "unknown" }],
 };
-function fixture(findMessage?: Parameters<typeof createAgentActivity>[4]) {
+function fixture(
+  findMessage?: Parameters<typeof createAgentActivity>[4],
+  local?: Parameters<typeof createAgentActivity>[5],
+) {
   vi.useFakeTimers();
   vi.setSystemTime(1800000000000);
   const observe = vi.fn();
@@ -23,6 +27,7 @@ function fixture(findMessage?: Parameters<typeof createAgentActivity>[4]) {
     (channel) => !(denied && channel === "a"),
     undefined,
     findMessage,
+    local,
   );
   const release = activity.queries.activate();
   activity.state(connected);
@@ -60,7 +65,22 @@ function fixture(findMessage?: Parameters<typeof createAgentActivity>[4]) {
     },
   };
 }
-afterEach(() => vi.useRealTimers());
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+it("publishes a channel's records and turns as stable arrays in a production build", () => {
+  vi.stubEnv("DEV", false);
+  const f = fixture();
+  f.send(f.item("turn_started"));
+  const channel = f.activity.queries.snapshot("a");
+  expect(channel.records).toHaveLength(1);
+  expect(channel.turns).toHaveLength(1);
+  expect(Object.isFrozen(channel.records)).toBe(false);
+  expect(isStableArray(channel.records)).toBe(true);
+  expect(isStableArray(channel.turns)).toBe(true);
+  f.activity.dispose();
+});
 it("does not settle an aggregate after its other linked lifecycle turn was evicted", () => {
   const f = fixture();
   const request = "1".repeat(64);
@@ -282,9 +302,50 @@ it("indexes every recognized channel in a raw batch without rewriting or assigni
   f.send(f.item("acp_read", "unscoped", { channelId: null }));
   expect(f.snapshot().records[0]?.channelIds).toEqual(["b", "a"]);
   expect(f.snapshot().records[0]?.plaintext).toBe(JSON.stringify(raw));
-  expect(Object.isFrozen(f.snapshot().records[0]?.channelIds)).toBe(true);
   expect(f.snapshot().records[1]?.channelIds).toEqual([]);
+  const batch = f.snapshot().records[0];
+  f.send(f.item("acp_read", "second"));
+  expect(f.activity.queries.snapshot("a").records).toEqual([
+    batch,
+    f.snapshot().records[2],
+  ]);
+  expect(f.activity.queries.snapshot("b").records).toEqual([batch]);
   f.activity.dispose();
+});
+
+it("skips idle ticks and publishes turn expiry only to its channel", async () => {
+  const work = vi.fn(() => []);
+  const f = fixture(undefined, {
+    scope: "test",
+    source: { work, subscribeWork: () => () => {} },
+  });
+  try {
+    f.send(f.item("turn_started"));
+    const expired = vi.fn();
+    const other = vi.fn();
+    const all = vi.fn();
+    f.activity.queries.subscribe(expired, "a");
+    f.activity.queries.subscribe(other, "b");
+    f.activity.queries.subscribe(all);
+    work.mockClear();
+
+    await vi.advanceTimersByTimeAsync(30000);
+    expect(f.snapshot().turns[0]?.state).toBe("working");
+    expect(work).not.toHaveBeenCalled();
+    expect(all).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(f.activity.queries.snapshot("a").turns[0]?.state).toBe("unknown");
+    expect(all).toHaveBeenCalledTimes(1);
+    expect(expired).toHaveBeenCalledTimes(1);
+    expect(other).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(work).toHaveBeenCalledTimes(1);
+    expect(all).toHaveBeenCalledTimes(1);
+  } finally {
+    f.activity.dispose();
+  }
 });
 
 const typingEvent = (root?: string, extra = {}) => ({
@@ -363,6 +424,37 @@ it("messages clear only their typing scope and suppress delayed typing, while fr
   await vi.advanceTimersByTimeAsync(3000);
   f.activity.channelEvents([typingEvent(root)]);
   expect(f.snapshot().typing).toHaveLength(2);
+  f.activity.dispose();
+});
+it("a thread reply also clears and briefly suppresses the agent's channel-level typing, but not other threads", async () => {
+  const f = fixture();
+  const root = "b".repeat(64),
+    sibling = "c".repeat(64);
+  f.send(f.item("turn_liveness"));
+  f.activity.channelEvents([typingEvent(), typingEvent(sibling)]);
+  f.activity.channelEvents([{ ...typingEvent(root), kind: 9 }]);
+  expect(f.snapshot().typing.map((entry) => entry.threadRootId)).toEqual([
+    sibling,
+  ]);
+  // A channel-level pulse stamped before the reply but delivered after it.
+  await vi.advanceTimersByTimeAsync(1000);
+  f.activity.channelEvents([
+    typingEvent(undefined, { created_at: Date.now() / 1000 - 1 }),
+  ]);
+  expect(f.snapshot().typing.map((entry) => entry.threadRootId)).toEqual([
+    sibling,
+  ]);
+  await vi.advanceTimersByTimeAsync(2000);
+  f.activity.channelEvents([typingEvent()]);
+  expect(f.snapshot().typing.map((entry) => entry.threadRootId)).toEqual([
+    sibling,
+    undefined,
+  ]);
+  // A channel-level message clears only channel-level typing.
+  f.activity.channelEvents([{ ...typingEvent(), kind: 9 }]);
+  expect(f.snapshot().typing.map((entry) => entry.threadRootId)).toEqual([
+    sibling,
+  ]);
   f.activity.dispose();
 });
 it("invalid, stale, unknown-agent and ambiguous channel/thread typing cannot create a channel fallback", () => {
@@ -480,6 +572,10 @@ it("does not notify snapshot subscribers when typing pulses only refresh an unch
   ]);
   const listener = vi.fn();
   const unsubscribe = f.activity.queries.subscribe(listener);
+  const a = vi.fn();
+  const b = vi.fn();
+  f.activity.queries.subscribe(a, "a");
+  f.activity.queries.subscribe(b, "b");
   const before = f.snapshot();
   for (const id of ["a", "b", "a"]) {
     await vi.advanceTimersByTimeAsync(3000);
@@ -487,9 +583,14 @@ it("does not notify snapshot subscribers when typing pulses only refresh an unch
   }
   expect(listener).not.toHaveBeenCalled();
   expect(f.snapshot().typing).toBe(before.typing);
-  await vi.advanceTimersByTimeAsync(8000);
+  await vi.advanceTimersByTimeAsync(5000);
+  expect(a).not.toHaveBeenCalled();
+  expect(b).toHaveBeenCalledTimes(1);
+  await vi.advanceTimersByTimeAsync(3000);
   expect(f.snapshot().typing).toEqual([]);
   expect(listener).toHaveBeenCalledTimes(2); // Each scope expires on its own.
+  expect(a).toHaveBeenCalledTimes(1);
+  expect(b).toHaveBeenCalledTimes(1);
   unsubscribe();
   f.release();
 });
@@ -811,3 +912,47 @@ it.each(["turn_liveness", "turn_steered"])(
     f.activity.dispose();
   },
 );
+
+it("picks a request's local run in snapshot order, among many runs", () => {
+  const run = (index: number, messageId: string, channelId = "a") => ({
+    scope: "scope",
+    agent: `agent-${index % 2}`,
+    channelId,
+    messageId,
+    threadRootId: messageId,
+    state: "waiting" as const,
+    startedAt: index,
+    detail: `run ${index}`,
+  });
+  const local = publishStable(
+    Array.from({ length: 900 }, (_, index) =>
+      run(index, `message-${index % 300}`, index % 7 === 0 ? "b" : "a"),
+    ),
+  );
+  const snapshot = {
+    status: "listening" as const,
+    records: [],
+    turns: [],
+    local,
+    typing: [],
+    trimmed: 0,
+  };
+  // The id set lists the later run's message first; the earlier run still wins.
+  const ids = ["message-251", "message-3", "message-251"];
+  const matching = local.filter(
+    (entry) => entry.channelId === "a" && ids.includes(entry.messageId),
+  );
+  // Asking again about the same snapshot must answer the same.
+  const asked = requestWork(snapshot, "a", ids);
+  const work = requestWork(snapshot, "a", ids);
+  expect(work).toEqual(asked);
+  expect(work.map((entry) => entry.agent)).toEqual(
+    [...new Set(matching.map((entry) => entry.agent))].sort(),
+  );
+  for (const entry of work)
+    expect(entry.detail).toBe(
+      matching.find((run) => run.agent === entry.agent)?.detail,
+    );
+  expect(requestWork(snapshot, "a", "message-900")).toEqual([]);
+  expect(requestWork(snapshot, "c", ids)).toEqual([]);
+});

@@ -1,0 +1,1 @@
+Your persistent workspace is in your working directory: `RESEARCH/`, `PLANS/`, `GUIDES/`, `WORK_LOGS/` (session logs), `OUTBOX/` (drafts pending review or send), `REPOS/` (clone only when no local checkout exists), `.scratch/` (disposable). Name knowledge files `ALL_CAPS_WITH_UNDERSCORES.md`; its `AGENTS.md` has the conventions. Start there, not in `$HOME` or `/`.

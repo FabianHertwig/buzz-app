@@ -4,6 +4,7 @@ import { reactionTarget } from "./reaction-target";
 import { channelSourceKind } from "./channel-kinds";
 
 const AUXILIARY = new Set([5, 7, 9005, 40003, 39005]);
+export const usesTargetVisibility = (kind: number) => AUXILIARY.has(kind);
 /** Visibility, not a second membership model. Reference-only auxiliaries need
  * retained target evidence; never guess that an orphan belongs to a public entity.
  * Resolve the whole batch before filtering, independently of arrival order. */
@@ -24,7 +25,7 @@ export function eventVisibility(
       homesById.set(event.id, channel);
       return channel;
     }
-    if (!AUXILIARY.has(event.kind)) return undefined;
+    if (!usesTargetVisibility(event.kind)) return undefined;
     const targets =
       event.kind === 7
         ? [reactionTarget(event)]
@@ -40,10 +41,18 @@ export function eventVisibility(
     return channel;
   }
   function visible(event: EventData): boolean {
-    if (channelRowKind(event.kind) && !channelRowChannel(event)) return false;
+    const isRow = channelRowKind(event.kind);
+    const rowChannel = isRow ? channelRowChannel(event) : undefined;
+    if (isRow && !rowChannel) return false;
     const cached = memo.get(event.id);
     if (cached !== undefined) return cached;
     if (visiting.has(event.id) || visiting.size >= 32) return false;
+    // Row membership already checked every tag and found exactly one home.
+    if (rowChannel) {
+      const allowed = canAccess(rowChannel);
+      memo.set(event.id, allowed);
+      return allowed;
+    }
     visiting.add(event.id);
     // The relay stores kind 0 globally and ignores a stray h tag
     // (is_global_only_kind), so a profile is never a channel's evidence.
@@ -53,12 +62,13 @@ export function eventVisibility(
         : event.tags.flatMap(([name, value]) =>
             name === "h" && value ? [value] : [],
           );
-    if ([39000, 39001, 39002].includes(event.kind)) {
+    // Relay-signed per-channel state names its channel in d, not h.
+    if ([39000, 39001, 39002, 30623].includes(event.kind)) {
       const channel = event.tags.find((tag) => tag[0] === "d")?.[1];
       if (channel) channels.push(channel);
     }
     let allowed = channels.every(canAccess);
-    if (allowed && AUXILIARY.has(event.kind)) {
+    if (allowed && usesTargetVisibility(event.kind)) {
       const targets = event.tags.flatMap(([name, value]) =>
         name === "e" && value ? [value] : [],
       );

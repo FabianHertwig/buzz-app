@@ -13,6 +13,10 @@ import {
   signed,
   flush,
 } from "../relay/testing";
+import { eventDto } from "../relay/events";
+import { createHash } from "node:crypto";
+import { schnorr } from "@noble/curves/secp256k1.js";
+import { bytesToHex } from "nostr-tools/utils";
 import { cleanups, setup } from "./messages-testing";
 
 afterEach(async () => {
@@ -270,7 +274,7 @@ it.each([9, 40002])(
     const original = h.make;
     h.make = (text, age = 0, author = h.peer) =>
       signed(author, { ...original(text, age, author), kind });
-    const historic = h.make("finite");
+    const historic = h.make("finite", 121);
     h.query.mockResolvedValueOnce([historic]);
     await h.owner.session.read([{ ids: [historic.id], limit: 1 }]);
     h.emit([historic], "live");
@@ -402,6 +406,15 @@ it("community switching stops new production but keeps prior scoped click intent
   h.emit([h.make("unselected")], "live");
   await flush();
   expect(h.show).toHaveBeenCalledTimes(1);
+});
+it("revalidates the plugin Dock count on access and selected-session changes", async () => {
+  const h = await setup();
+  const revalidate = vi.spyOn(h.notifications, "revalidateDockBadge");
+  h.emit([roster(h.relay, "room", [], Math.floor(Date.now() / 1000) + 1)]);
+  await vi.waitFor(() => expect(revalidate).toHaveBeenCalled());
+  revalidate.mockClear();
+  h.deselect();
+  expect(revalidate).toHaveBeenCalled();
 });
 it("authorized deletions in the same live batch cannot generate an alert", async () => {
   const h = await setup();
@@ -540,8 +553,11 @@ it("live message wiring supplies the signed author and body, resolving names at 
     title: "Pinky mentioned you in #Room",
     body: "Hello Wes",
   });
+  // The one profile read is the sender check (person or whose agent); names
+  // add none.
   expect(h.query.mock.calls.map(([filters]) => filters)).toEqual([
     [{ authors: [h.viewer.pubkey], kinds: [30175, 30177], limit: 200 }],
+    [{ authors: [h.peer.pubkey], kinds: [0], limit: 500 }],
   ]);
 });
 
@@ -595,6 +611,13 @@ it.each([
           : "Pinky replied in #Room",
       body: "A new reply",
     });
+    // A page may claim the thread a reply's alert opens, as it may a link.
+    h.click();
+    expect(h.navigation.navigation.snapshot().entry.target).toMatchObject(
+      category === "thread"
+        ? { messageId: row.id, threadRootId: root.id, messageLink: "thread" }
+        : { messageId: row.id },
+    );
   },
 );
 
@@ -941,6 +964,64 @@ it.each([true, false])(
 );
 
 it.each([true, false])(
+  "a saved preferences copy holds ordinary alerts until the mute read confirms (saved muted=%s)",
+  async (saved) => {
+    vi.spyOn(Date, "now").mockReturnValue(1_780_000_000_000);
+    const preferences = (muted: boolean) => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: muted ? ["room"] : [],
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    // Another device changed the mute after this device saved its copy.
+    const decode = vi.fn<SidebarDecoder>(async () => {
+      await held;
+      return preferences(!saved);
+    });
+    const h = await setup(Promise.resolve(), undefined, undefined, {
+      decode,
+      saved: preferences(saved),
+    });
+    try {
+      await vi.waitFor(() => {
+        expect(decode).toHaveBeenCalledOnce();
+        expect(h.owner.session.sidebarPreferences.snapshot()).toMatchObject({
+          status: "loading",
+          cached: true,
+          data: { muted: saved ? ["room"] : [] },
+        });
+      });
+      const root = message(h.viewer, "room", "root", 1_779_999_999);
+      h.emit([root], "replay");
+      const reply = message(h.peer, "room", "waiting", 1_780_000_000, [
+        ["e", root.id, "", "reply"],
+      ]);
+      h.emit([reply], "live");
+      // Mention is an observable presentation barrier behind the reply.
+      h.emit([h.make("mention")], "live");
+      await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+      expect(h.show.mock.calls[0]?.[0].body).toBe("mention");
+    } finally {
+      release();
+    }
+    await vi.waitFor(() =>
+      expect(h.owner.session.sidebarPreferences.snapshot().status).toBe(
+        "ready",
+      ),
+    );
+    if (!saved) h.emit([h.make("second mention")], "live");
+    await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(2));
+    expect(h.show.mock.calls[1]?.[0].body).toBe(
+      saved ? "waiting" : "second mention",
+    );
+  },
+);
+
+it.each([true, false])(
   "a live reply whose parent is outside the window waits for its conversation lookup (viewer's parent=%s)",
   async (own) => {
     vi.spyOn(Date, "now").mockReturnValue(1_780_000_000_000);
@@ -1121,5 +1202,95 @@ it("cancels a pending thread notification when metadata marks its room as a Hudd
     release("granted");
   }
   await flush();
+  expect(h.show).not.toHaveBeenCalled();
+});
+
+/** A kind 0 for `agent` with a NIP-OA auth tag; `signer` defaults to `owner`. */
+function agentProfile(
+  agent: ReturnType<typeof keypair>,
+  owner: ReturnType<typeof keypair>,
+  name: string,
+  signer = owner,
+) {
+  const sig = bytesToHex(
+    schnorr.sign(
+      createHash("sha256").update(`nostr:agent-auth:${agent.pubkey}:`).digest(),
+      signer.secret,
+    ),
+  );
+  // eventDto verifies the signature, as a relay read does, so the profile
+  // directory checks its owner.
+  return eventDto(
+    signed(agent, {
+      kind: 0,
+      content: JSON.stringify({ name, is_agent: true }),
+      tags: [["auth", owner.pubkey, "", sig]],
+    }),
+  );
+}
+
+it("alerts for people and the viewer's agents, never for other people's agents", async () => {
+  const h = await setup();
+  const person = keypair();
+  const mine = keypair();
+  h.emit([
+    profile(h.peer, { name: "Bot", is_agent: true }),
+    agentProfile(mine, h.viewer, "Mine"),
+    profile(person, { name: "Pat" }),
+  ]);
+  await flush();
+  h.emit([h.make("@you other agent")], "live");
+  h.emit([h.make("@you own agent", 0, mine)], "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(1));
+  expect(h.show.mock.calls[0]?.[0].title).toContain("Mine mentioned you");
+  h.notifications.updatePreferences({
+    categories: {
+      ...h.notifications.snapshot().preferences.categories,
+      "own-agent-messages": false,
+    },
+  });
+  h.emit([h.make("@you own agent, setting off", 0, mine)], "live");
+  h.emit([h.make("@you person", 0, person)], "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(2));
+  expect(h.show.mock.calls[1]?.[0].title).toContain("Pat mentioned you");
+  // An author with no profile is read once, then alerts: never silence a person.
+  const unknown = keypair();
+  h.emit([h.make("@you unknown", 0, unknown)], "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(3));
+  expect(
+    h.query.mock.calls.some(([filters]) =>
+      filters.some(
+        (filter) =>
+          filter.kinds?.includes(0) && filter.authors?.includes(unknown.pubkey),
+      ),
+    ),
+  ).toBe(true);
+  await flush();
+  expect(h.show).toHaveBeenCalledTimes(3);
+});
+
+it("does not treat an agent whose owner claim fails verification as the viewer's", async () => {
+  const h = await setup();
+  const forger = keypair();
+  h.emit([agentProfile(h.peer, h.viewer, "Claims you", forger)]);
+  await flush();
+  h.emit([h.make("@you forged owner")], "live");
+  await flush();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(h.show).not.toHaveBeenCalled();
+});
+
+it("drops a waiting alert once its sender's profile says another person's agent", async () => {
+  const h = await setup();
+  let release!: (events: ReturnType<typeof profile>[]) => void;
+  h.query.mockImplementationOnce(
+    () => new Promise<never[]>((resolve) => (release = resolve as never)),
+  );
+  h.emit([h.make("@you from a late-loading agent")], "live");
+  await vi.waitFor(() => expect(release).toBeDefined());
+  expect(h.show).not.toHaveBeenCalled();
+  release([profile(h.peer, { name: "Bot", is_agent: true })]);
+  await flush();
+  await new Promise((resolve) => setTimeout(resolve, 50));
   expect(h.show).not.toHaveBeenCalled();
 });

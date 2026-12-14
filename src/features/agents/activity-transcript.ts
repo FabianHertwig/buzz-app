@@ -1,6 +1,8 @@
+import { isStableArray } from "../../shared/freeze-array.ts";
 /** Owner-only display projection of observer telemetry into turns and items.
  * Raw session retention is unchanged; this reads allowlisted ACP fields only. */
 import { isMessageTool } from "../../buzz-mcp/message-tools";
+import { namedToolTitle } from "../../buzz-mcp/tool-titles";
 import { readEventBody } from "../agent-harness/turn-records";
 import { terminalOutcome } from "./observer";
 import { freshTurnTriggers, turnTriggerIds } from "./turn-triggers";
@@ -21,7 +23,8 @@ type Base = { id: string; at: number };
 export type ToolDiff = { path: string; oldText?: string; newText: string };
 /** Tool names and inputs are adapter-specific, so they are shown as sent;
  * only ACP's standard `kind`, `status`, `locations` and content are read.
- * The exception is a Buzz message tool, recognized by a title of
+ * One exception is a Buzz tool, which is labeled with its title
+ * (`buzzToolTitle`). The other is a Buzz message tool, recognized by a title of
  * `buzz__<tool>` or `mcp__buzz__<tool>`: when it completes with a
  * `rawInput.text` and no `rawOutput.isError`, it is shown as the agent's
  * posted message instead of as a tool. Renaming those titles or fields in an
@@ -39,8 +42,10 @@ export type ToolItem = Base & {
   completedAt?: number;
   truncated: boolean;
   permission?: { options: string[]; outcome?: string };
-  /** Calls recorded while this script was executing, in recorded order. */
+  /** Calls recorded while this tool was executing, in recorded order. */
   children?: TranscriptItem[];
+  /** Heading above `children`; defaults to `"Calls recorded during this script"`. */
+  childrenLabel?: string;
 };
 export type TranscriptItem =
   | (Base & { type: "system"; sections: PromptSection[] })
@@ -101,6 +106,13 @@ const postsMessage = (title: string) => {
   const name = /^(?:mcp__)?buzz__(\w+)$/.exec(title.trim())?.[1];
   return !!name && isMessageTool(name);
 };
+/** The title of the Buzz tool a call's title names, for a call whose `kind`
+ * is not one of ACP's own. Only an exact Buzz tool name has one: any other
+ * tool keeps the title its adapter sent, and is never given a readable one. */
+export const buzzToolTitle = (tool: Pick<ToolItem, "title" | "kind">) => {
+  if (tool.kind && tool.kind !== "other") return undefined;
+  return namedToolTitle(tool.title);
+};
 const number = (value: unknown) =>
   typeof value === "number" && Number.isFinite(value) ? value : undefined;
 const eventId = (value: unknown) =>
@@ -138,7 +150,11 @@ export const sectionTitle = (tag: string) => TITLES.get(tag) ?? tag;
 
 /** A steer's section holds its event, or before exact records, a whole turn. */
 export const STEER = "new-message-arrived-while-you-were-working";
-const EVENT_TAGS = new Set(["buzz-event", STEER]);
+/** Sections whose body can be an event record. */
+export const EVENT_TAGS = new Set(["buzz-event", STEER]);
+
+/** Wrappers inside a base section's text: part of that text, not framing. */
+const INLINE = new Set(["owner-section", "plugin-section"]);
 
 /** Split top-level `<tag attrs>` … `</tag>` prompt framing; other text is kept. */
 export function promptSections(text: string): PromptSection[] {
@@ -154,7 +170,8 @@ export function promptSections(text: string): PromptSection[] {
       continue;
     }
     const start = /^<([a-z][a-z0-9-]*)(?:\s[^<>]*)?>$/.exec(line);
-    if (start?.[1]) open = { tag: start[1], lines: [] };
+    if (start?.[1] && !INLINE.has(start[1]))
+      open = { tag: start[1], lines: [] };
     else loose.push(line);
   }
   // An unterminated section is ordinary text, not a silently dropped body.
@@ -221,6 +238,36 @@ export function promptMessage(
   };
 }
 
+/** The ids of the Buzz events a tool result reports sending, as Buzz's
+ * message tools answer, `sent <event-id> · <link>`. */
+export const sentEventIds = (output: string) =>
+  [...output.matchAll(/\bsent ([0-9a-f]{64})\b/g)].flatMap(
+    (match) => match[1] ?? [],
+  );
+/** A sent message once its result reports success: posted, as the event the
+ * result names, so a reply can be found by its id. */
+export const postedAs = (output: string) => {
+  const [messageId] = sentEventIds(output);
+  return { posted: true, ...(messageId ? { messageId } : {}) };
+};
+
+/** The ids of the Buzz events a prompt was for: an exact record's first line,
+ * or an older turn's escaped event. */
+export function promptEventIds(sections: readonly PromptSection[]) {
+  return sections.flatMap(({ tag, body }) => {
+    if (!EVENT_TAGS.has(tag)) return [];
+    for (const json of [body.split("\n", 1)[0], body]) {
+      try {
+        const id = eventId(object(JSON.parse(json ?? ""))?.id);
+        if (id) return [id];
+      } catch {
+        // Not an event record.
+      }
+    }
+    return [];
+  });
+}
+
 /** Thread evidence from the prompt's `<context>`: root, channel, or unknown. */
 function promptThread(sections: PromptSection[]) {
   const context = sections.find((section) => section.tag === "context")?.body;
@@ -228,6 +275,20 @@ function promptThread(sections: PromptSection[]) {
   const root = eventId(/^Thread root: (\S+)$/m.exec(context)?.[1]);
   if (root) return root;
   return /^Scope: (?:channel|dm)$/m.test(context) ? null : undefined;
+}
+
+/** The channel a prompt's `<context>` names: a `Channel: name (#id)` line, or
+ * the `channel_id` of Codex's JSON record. */
+export function promptChannel(sections: readonly PromptSection[]) {
+  const context = sections.find((section) => section.tag === "context")?.body;
+  if (!context) return undefined;
+  const line = /^Channel: (?:.* \(#([^)\s]+)\)|(\S+))$/m.exec(context);
+  if (line) return line[1] ?? line[2];
+  try {
+    return str(object(JSON.parse(context))?.channel_id) || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Older harnesses supplied thread scope only in the captured ACP prompt. */
@@ -295,30 +356,56 @@ function configLabels(options: unknown) {
   });
 }
 
-// Snapshot record arrays are frozen and replaced on change, while indicators,
-// stop controls and previews read the same agent/channel on every tick.
-const transcripts = new WeakMap<object, Map<string, Transcript>>();
+// Snapshot record arrays are published through publishStable and replaced on
+// change, while indicators, stop controls and previews read the same
+// agent/channel on every tick. A `name` resolver is part of the key by
+// identity, so an author's label never outlives the resolver that gave it.
+const transcripts = new WeakMap<
+  object,
+  WeakMap<object, Map<string, Transcript>>
+>();
+const unnamed = {};
 
 export function activityTranscript(
   records: readonly Source[],
   scope: TranscriptScope,
-  /** Names an exact-record prompt's author, if known. */
+  /** Names an exact-record prompt's author, if known. Keep it the same
+   * function while its answers hold: a new one rebuilds the transcript. */
   name?: (pubkey: string) => string | undefined,
 ): Transcript {
-  // The cache is per records, agent and channel, not per `name`.
-  if (name || !Object.isFrozen(records))
-    return buildTranscript(records, scope, name);
-  let byScope = transcripts.get(records);
+  let byName = transcripts.get(records);
+  if (!byName) {
+    if (!isStableArray(records)) return buildTranscript(records, scope, name);
+    byName = new WeakMap();
+    transcripts.set(records, byName);
+  }
+  let byScope = byName.get(name ?? unnamed);
   if (!byScope) {
     byScope = new Map();
-    transcripts.set(records, byScope);
+    byName.set(name ?? unnamed, byScope);
   }
   const key = `${scope.agent}\n${scope.channelId ?? ""}`;
   const cached = byScope.get(key);
   if (cached) return cached;
-  const transcript = buildTranscript(records, scope);
+  const transcript = buildTranscript(records, scope, name);
   byScope.set(key, transcript);
   return transcript;
+}
+
+// Each new record replaces the array, so a transcript is rebuilt from every
+// retained record. Frozen records never change: parse each one once.
+const unparsable = Symbol("unparsable");
+const parsedPlaintext = new WeakMap<object, unknown>();
+function parsed(record: Source) {
+  if (parsedPlaintext.has(record)) return parsedPlaintext.get(record);
+  let raw: unknown;
+  try {
+    raw = JSON.parse(record.plaintext);
+  } catch {
+    raw = unparsable;
+  }
+  if (Object.isFrozen(record)) parsedPlaintext.set(record, raw);
+  return raw;
 }
 
 function buildTranscript(
@@ -329,12 +416,8 @@ function buildTranscript(
   const events: { id: string; at: number; order: number; event: Json }[] = [];
   for (const record of records) {
     if (record.agent !== scope.agent) continue;
-    let raw: unknown;
-    try {
-      raw = JSON.parse(record.plaintext);
-    } catch {
-      continue;
-    }
+    const raw = parsed(record);
+    if (raw === unparsable) continue;
     const envelope = object(raw);
     const children =
       envelope?.kind === "batch" ? object(envelope.payload)?.events : [raw];
@@ -365,6 +448,11 @@ function buildTranscript(
     sent: Map<string, string>;
     /** Calls whose result reported an error, whatever their status says. */
     errored: Set<string>;
+    /** First message or thought item of each explicit message ID. */
+    keyed: Map<
+      string,
+      Extract<TranscriptItem, { type: "message" | "thought" }>
+    >;
     plan?: Extract<TranscriptItem, { type: "plan" }>;
     piStartup?: string;
     payloadThread?: string;
@@ -412,20 +500,25 @@ function buildTranscript(
         : undefined;
     const last = same(turn.items.at(-1));
     // Explicit message IDs join across tools; unkeyed chunks join only adjacent.
+    const key = `${type}\n${messageId}`;
     const target = messageId
-      ? turn.items.map(same).find((item) => item?.messageId === messageId)
+      ? turn.keyed.get(key)
       : last && !last.messageId
         ? last
         : undefined;
     if (target) target.text += text;
-    else
-      turn.items.push({
+    else {
+      const item: Extract<TranscriptItem, { type: "message" | "thought" }> = {
         id,
         at,
         type,
         text,
         ...(messageId ? { messageId } : {}),
-      });
+      };
+      turn.items.push(item);
+      // Items are only ever appended, so the first one per key stays the match.
+      if (messageId) turn.keyed.set(key, item);
+    }
   };
 
   for (const { id, at, event } of events) {
@@ -447,6 +540,7 @@ function buildTranscript(
         tools: new Map(),
         sent: new Map(),
         errored: new Set(),
+        keyed: new Map(),
       };
       turns.set(turnId, turn);
     }
@@ -688,6 +782,7 @@ function buildTranscript(
         tools: _tools,
         sent,
         errored,
+        keyed: _keyed,
         plan: _plan,
         piStartup: _piStartup,
         payloadThread,
@@ -699,16 +794,56 @@ function buildTranscript(
       // stays a tool, with its error.
       turn.items = turn.items.map((item) => {
         const text = item.type === "tool" && sent.get(item.toolCallId);
-        return text &&
-          item.status === "completed" &&
-          !errored.has(item.toolCallId) &&
-          postsMessage(item.title)
-          ? { id: item.id, at: item.at, type: "message", text, posted: true }
-          : item;
+        if (
+          !text ||
+          item.type !== "tool" ||
+          item.status !== "completed" ||
+          errored.has(item.toolCallId) ||
+          !postsMessage(item.title)
+        )
+          return item;
+        return {
+          id: item.id,
+          at: item.at,
+          type: "message",
+          text,
+          ...postedAs(item.output),
+        };
       });
       // Older harnesses omit threadRootEventId; the prompt context still names it.
       turn.threadRootId = payloadThread ?? prompt;
       return turn;
     }),
   };
+}
+
+/** `turns` with each notice right after the prompt it was kept for, by the
+ * prompt's id. A notice whose message the harness never took matches no
+ * prompt, so it shows nowhere rather than on another turn. */
+export function withNotices(
+  turns: readonly TranscriptTurn[],
+  notices: ReadonlyMap<string, string>,
+): TranscriptTurn[] {
+  return turns.map((turn) =>
+    turn.items.some((item) => item.type === "prompt" && notices.has(item.id))
+      ? {
+          ...turn,
+          items: turn.items.flatMap((item): TranscriptItem[] => {
+            const text =
+              item.type === "prompt" ? notices.get(item.id) : undefined;
+            return text
+              ? [
+                  item,
+                  {
+                    id: `${item.id}:notice`,
+                    at: item.at,
+                    type: "status",
+                    text,
+                  },
+                ]
+              : [item];
+          }),
+        }
+      : turn,
+  );
 }

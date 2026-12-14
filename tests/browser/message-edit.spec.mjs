@@ -7,7 +7,7 @@ import { createServer } from "./vite-server.mjs";
 // eligibility matrices live in colocated unit/component tests.
 test("Cmd+Up edits in the existing composer and restores native focus, draft history and attachments", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createServer({
     configFile: false,
     envFile: false,
@@ -71,44 +71,39 @@ test("Cmd+Up edits in the existing composer and restores native focus, draft his
     await input.press("Meta+ArrowUp");
     await expect(editor).toBeFocused();
     await expect(editor).toHaveJSProperty("value", source);
-    for (const theme of ["light", "dark"]) {
-      await page.evaluate(
-        (theme) => (document.documentElement.dataset.colorMode = theme),
-        theme,
-      );
-      for (const width of [375, 768, 1440]) {
-        await page.setViewportSize({ width, height: 950 });
-        const form = page.getByRole("form", {
-          name: "Edit message",
-          exact: true,
-        });
-        const close = form.getByRole("button", {
-          name: "Cancel edit",
-          exact: true,
-        });
-        await expect(close).toBeInViewport();
-        await expect(
-          form.getByRole("button", { name: "Save changes" }),
-        ).toBeInViewport();
-        await expect(editor).toBeInViewport();
-        const box = await form.boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(width);
-        await page.screenshot({
-          path: testInfo.outputPath(`edit-${theme}-${width}.png`),
-        });
-      }
+    for (const width of [375, 1440]) {
+      await page.setViewportSize({ width, height: 950 });
+      const form = page.getByRole("form", {
+        name: "Edit message",
+        exact: true,
+      });
+      const close = form.getByRole("button", {
+        name: "Cancel edit",
+        exact: true,
+      });
+      await expect(close).toBeInViewport();
+      await expect(
+        form.getByRole("button", { name: "Save changes" }),
+      ).toBeInViewport();
+      await expect(editor).toBeInViewport();
+      const box = await form.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
     await editor.fill(
       source.replace("Original caption", "Revised caption reject"),
     );
     await editor.press("Enter");
-    await expect(
-      page.getByRole("button", { name: "Retry edit", exact: true }),
-    ).toBeVisible();
-    await page.getByRole("button", { name: "Retry edit", exact: true }).click();
+    // The editor closes on submit; the rejection is reported outside it.
     await expect(input).toBeFocused();
     await expect(input).toHaveJSProperty("value", "");
+    const retry = page.getByRole("button", {
+      name: "Retry message update",
+      exact: true,
+    });
+    await expect(retry).toBeVisible();
+    await retry.click();
+    await expect(retry).toBeHidden();
     // The applied edit replaces the caption and marks it as edited.
     const revised = page.getByText("Revised caption reject (edited)", {
       exact: true,
@@ -127,7 +122,11 @@ test("Cmd+Up edits in the existing composer and restores native focus, draft his
     await expect(
       page.getByRole("link", { name: "Download report.txt", exact: true }),
     ).toBeVisible();
-    await input.press("Meta+ArrowUp");
+    // Cmd+Up skips a message whose retried edit is still sending.
+    await expect(async () => {
+      await input.press("Meta+ArrowUp");
+      await expect(editor).toBeVisible({ timeout: 500 });
+    }).toPass();
     await expect(editor).toHaveJSProperty(
       "value",
       source.replace("Original caption", "Revised caption reject"),

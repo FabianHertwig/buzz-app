@@ -23,6 +23,7 @@ import { type Config, DEFAULT_CONFIG, type Place } from "./runtime";
 import { type Provider, type Providers, PiSetup } from "./setup";
 import { PiStopped } from "./pi";
 import { createTabs } from "./tabs";
+import { deferred } from "./pi-testing";
 import { piTurns } from "./transcript";
 
 beforeEach(() => {
@@ -60,6 +61,7 @@ function fakePi(
     model: "claude-x",
   },
 ) {
+  let workspaceModels = MODELS.anthropic;
   const providers: Provider[] = [
     {
       id: "anthropic",
@@ -80,6 +82,8 @@ function fakePi(
           providers: providers.map((item) => ({ ...item })),
           defaults,
         };
+      if (method === "models" && params.provider === "databricks")
+        return workspaceModels;
       if (method === "models") return MODELS[params.provider ?? ""] ?? [];
       if (method === "login") {
         const index = providers.findIndex(
@@ -94,8 +98,53 @@ function fakePi(
       throw new Error(`Unexpected ${method}`);
     },
   );
-  type Request = ConstructorParameters<typeof PiSetup>[0]["request"];
-  return { request: request as unknown as Request, calls: request };
+  type Host = ConstructorParameters<typeof PiSetup>[0];
+  /** Copilot's sign-in, as Pi's asks it: a question, the browser, then a
+   * secret, until `finish`. */
+  const finish = deferred();
+  const answers: string[] = [];
+  const signIn: Host["signIn"] = async (provider, interaction) => {
+    answers.push(
+      await interaction.prompt(
+        {
+          type: "text",
+          message: "Enterprise domain",
+          placeholder: "github.com",
+        },
+        interaction.signal,
+      ),
+    );
+    interaction.notify({ type: "auth_url", url: "https://example.com/login" });
+    answers.push(
+      await interaction.prompt(
+        { type: "secret", message: "Token" },
+        interaction.signal,
+      ),
+    );
+    interaction.notify({
+      type: "info",
+      message: "Signed in.",
+      links: [{ url: "https://example.com/help", label: "Help" }],
+    });
+    await new Promise((resolve, reject) => {
+      void finish.promise.then(resolve);
+      interaction.signal.addEventListener("abort", () =>
+        reject(interaction.signal.reason),
+      );
+    });
+    if (provider === "databricks") workspaceModels = MODELS.openai;
+    const index = providers.findIndex((item) => item.id === provider);
+    const found = providers[index];
+    if (found) providers[index] = { ...found, configured: "auth.json" };
+  };
+  return {
+    request: request as unknown as Host["request"],
+    signIn: vi.fn(signIn),
+    providers,
+    calls: request,
+    finish,
+    answers,
+  };
 }
 
 /** The runtime's conversations: a thread Pi works in, in a channel the
@@ -121,6 +170,7 @@ function fakeRuntime() {
     working: () => working,
     subscribe: () => () => {},
     channelLabel: (_agent: string, channelId: string) => labels.get(channelId),
+    readablePlaces: <T,>(_agent: string, rows: readonly T[]) => [...rows],
     subscribeChannels: (_agent: string, listener: () => void) => {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -195,9 +245,21 @@ function created(pi = fakePi(), modelAppearance?: "glass-ghost") {
 
 async function choose(label: string, option: string) {
   const user = userEvent.setup();
-  await user.click(screen.getByRole("combobox", { name: label }));
-  await user.click(await screen.findByRole("option", { name: option }));
+  if (label !== "Model") {
+    await user.click(screen.getByRole("combobox", { name: label }));
+    await user.click(await screen.findByRole("option", { name: option }));
+    return;
+  }
+  // Models are grouped by family, each in its own submenu.
+  await user.click(modelPicker());
+  const family = option.startsWith("GPT") ? "OpenAI" : "Claude";
+  (await screen.findByRole("menuitem", { name: family })).focus();
+  await user.keyboard("{ArrowRight}");
+  await user.click(await screen.findByRole("menuitemradio", { name: option }));
 }
+
+const modelPicker = (within_: ReturnType<typeof within> = screen) =>
+  within_.getByRole("button", { name: /^Model: / });
 
 const modelButton = () =>
   screen.getByRole("button", { name: /^Model: (Pi default|Choose a|GPT X)/ });
@@ -289,8 +351,9 @@ it("saves a provider's key with Pi's login, needs a model for it, and tests it",
   expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
 });
 
-it("sends a provider that signs in without a key to the pi command", async () => {
-  created();
+it("signs in to a provider in Pi's own sign-in, answering its questions here", async () => {
+  const { pi } = created();
+  const user = userEvent.setup();
   const dialog = await openChoices();
   await waitFor(() =>
     expect(
@@ -298,10 +361,164 @@ it("sends a provider that signs in without a key to the pi command", async () =>
     ).toBeEnabled(),
   );
   await choose("Provider", "GitHub Copilot");
-  expect(
-    within(dialog).getByText(/GitHub Copilot signs in through Pi/),
-  ).toBeVisible();
   expect(within(dialog).queryByLabelText("API key")).toBeNull();
+  await user.click(
+    within(dialog).getByRole("button", { name: "Sign in to GitHub Copilot" }),
+  );
+  await user.type(
+    await within(dialog).findByLabelText("Enterprise domain"),
+    "  ghe.example.com {Enter}",
+  );
+  expect(
+    await within(dialog).findByRole("link", { name: "Open the sign-in page" }),
+  ).toHaveAttribute("href", "https://example.com/login");
+  await user.type(within(dialog).getByLabelText("Token"), " s3cret {Enter}");
+  expect(
+    await within(dialog).findByRole("link", { name: "Help" }),
+  ).toHaveAttribute("href", "https://example.com/help");
+  // A secret is sent as typed; other answers are trimmed.
+  expect(pi.answers).toEqual(["ghe.example.com", " s3cret "]);
+  pi.finish.resolve();
+  expect(
+    await within(dialog).findByText("GitHub Copilot is set up in Pi."),
+  ).toBeVisible();
+  expect(pi.signIn).toHaveBeenCalledWith("copilot", expect.anything());
+});
+
+it.each(["first sign-in", "workspace change"])(
+  "refreshes the open model picker after a Databricks %s",
+  async (scenario) => {
+    const fail: Record<string, string> = {};
+    const pi = fakePi(fail);
+    pi.providers.push({
+      id: "databricks",
+      name: "Databricks",
+      ...(scenario === "workspace change" ? { configured: "auth.json" } : {}),
+      key: false,
+      signsIn: true,
+    });
+    created(pi);
+    const user = userEvent.setup();
+    const dialog = await openChoices();
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("combobox", { name: "Provider" }),
+      ).toBeEnabled(),
+    );
+    await choose("Provider", "Databricks");
+    if (scenario === "workspace change") {
+      await choose("Model", "Claude X");
+      await user.click(within(dialog).getByRole("button", { name: "Change" }));
+    }
+    await user.click(
+      within(dialog).getByRole("button", { name: "Sign in to Databricks" }),
+    );
+    await user.type(
+      await within(dialog).findByLabelText("Enterprise domain"),
+      "example.org{Enter}",
+    );
+    await user.type(
+      await within(dialog).findByLabelText("Token"),
+      "fixture{Enter}",
+    );
+    pi.finish.resolve();
+    await within(dialog).findByText("Databricks is set up in Pi.");
+    await choose("Model", "GPT X");
+    expect(modelPicker(within(dialog))).toHaveTextContent("GPT X");
+    // Returning to an unchanged sign-in keeps the loaded models, even offline.
+    fail.models = "offline";
+    await act(async () => {
+      fireEvent.focus(window);
+    });
+    await choose("Model", "GPT X");
+  },
+);
+
+it("cancels a sign-in, and offers it again", async () => {
+  const { pi } = created();
+  const user = userEvent.setup();
+  const dialog = await openChoices();
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("combobox", { name: "Provider" }),
+    ).toBeEnabled(),
+  );
+  await choose("Provider", "GitHub Copilot");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Sign in to GitHub Copilot" }),
+  );
+  await within(dialog).findByLabelText("Enterprise domain");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Cancel sign-in" }),
+  );
+  expect(
+    await within(dialog).findByRole("button", {
+      name: "Sign in to GitHub Copilot",
+    }),
+  ).toBeVisible();
+  expect(within(dialog).queryByLabelText("Enterprise domain")).toBeNull();
+  expect(within(dialog).queryByRole("alert")).toBeNull();
+  const [, interaction] = pi.signIn.mock.calls[0] ?? [];
+  expect(interaction?.signal.aborted).toBe(true);
+});
+
+it("links and opens only a sign-in's web pages", async () => {
+  const pi = fakePi();
+  pi.signIn.mockImplementation(async (_provider, interaction) => {
+    interaction.notify({ type: "auth_url", url: "javascript:alert(1)" });
+    interaction.notify({
+      type: "info",
+      message: "Signed in.",
+      links: [
+        { url: "file:///etc/passwd", label: "File" },
+        { url: "http://example.com/help", label: "Plain" },
+        { url: "http://127.0.0.1:8020/done", label: "Here" },
+      ],
+    });
+    await new Promise(() => {});
+  });
+  created(pi);
+  const user = userEvent.setup();
+  const dialog = await openChoices();
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("combobox", { name: "Provider" }),
+    ).toBeEnabled(),
+  );
+  await choose("Provider", "GitHub Copilot");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Sign in to GitHub Copilot" }),
+  );
+  expect(
+    await within(dialog).findByRole("link", { name: "Here" }),
+  ).toHaveAttribute("href", "http://127.0.0.1:8020/done");
+  expect(within(dialog).getByText("File")).toBeVisible();
+  for (const name of ["File", "Plain"])
+    expect(within(dialog).queryByRole("link", { name })).toBeNull();
+});
+
+it("refuses a sign-in's question once it is cancelled", async () => {
+  const pi = fakePi();
+  let asked: Promise<string> | undefined;
+  pi.signIn.mockImplementation(async (_provider, interaction) => {
+    const cancelled = AbortSignal.abort(new Error("gone"));
+    asked = interaction.prompt({ type: "text", message: "Late" }, cancelled);
+    await asked;
+  });
+  created(pi);
+  const user = userEvent.setup();
+  const dialog = await openChoices();
+  await waitFor(() =>
+    expect(
+      within(dialog).getByRole("combobox", { name: "Provider" }),
+    ).toBeEnabled(),
+  );
+  await choose("Provider", "GitHub Copilot");
+  await user.click(
+    within(dialog).getByRole("button", { name: "Sign in to GitHub Copilot" }),
+  );
+  await expect(asked).rejects.toThrow("gone");
+  expect(within(dialog).queryByLabelText("Late")).toBeNull();
 });
 
 it("says why Pi could not start, and tries again", async () => {
@@ -436,6 +653,7 @@ it("guards an invalid Pi provider draft through an agent tab switch", async () =
           subscribe: () => () => {},
           memberships: () => [],
           configHistory: () => undefined,
+          memoryEditable: () => false,
           addedTabs: () => [],
           registerTab: () => {},
           controlAttention: () => {},
@@ -728,3 +946,47 @@ it.each([
     );
   },
 );
+
+it("describes the inherited Pi model without nesting a Pi default label", async () => {
+  created();
+  const dialog = await openChoices();
+  const picker = modelPicker(within(dialog));
+  await waitFor(() => expect(picker).toHaveTextContent("Claude X · Default"));
+  await userEvent.setup().click(picker);
+  const option = await screen.findByRole("menuitemradio", { name: "Default" });
+  expect(option).toHaveAccessibleDescription("Currently Claude X");
+  expect(option).not.toHaveTextContent("Pi default");
+});
+
+it("blocks an unsupported proposal effort and lets the owner clear it", async () => {
+  const { SettingsTab } = createTabs({
+    setup: new PiSetup(fakePi()),
+    runtime: fakeRuntime(),
+  });
+  const save = vi.fn(async () => {});
+  const user = userEvent.setup();
+  render(
+    <SettingsTab
+      agent={{
+        ...AGENT,
+        config: { ...AGENT.config, model: "claude-x", effort: "max" },
+      }}
+      save={save}
+      settingsHost={{ proposedModelOrEffort: true, pendingSave: save }}
+    />,
+  );
+  await waitFor(() => expect(modelPicker()).toHaveTextContent("Claude X"));
+  const submit = screen.getByRole("button", { name: "Save" });
+  await user.click(submit);
+  expect(
+    await screen.findByText(/Choose a thinking level this Pi model supports/),
+  ).toBeVisible();
+  expect(save).not.toHaveBeenCalled();
+  await user.click(
+    screen.getByRole("button", { name: "Clear model and thinking overrides" }),
+  );
+  await user.click(submit);
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({ model: "", effort: "" }),
+  );
+});

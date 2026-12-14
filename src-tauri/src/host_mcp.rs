@@ -8,17 +8,19 @@
 //!   per server authorizes every request as `Authorization: Bearer <token>`.
 //!   `Host` must name the bound address, and a request that sends `Origin`
 //!   (a web page) is refused. Nothing is logged.
-//! - The token admits one MCP session. The agent's `initialize` is answered
-//!   with a random `Mcp-Session-Id`, and every later request must send it. An
-//!   agent may save its server's token to disk (goose does), so a token read
-//!   from there is useless once the agent connected. Before then, only
-//!   `initialize`, `server/discover` and `ping` are answered. A second
-//!   `initialize` means two clients hold the token, so the server stops: the
-//!   one that claimed the session may not be the agent.
-//! - A plugin can explicitly opt into a shared session for cooperating clients.
-//!   Every client holding the token can initialize and obtain the same session
-//!   ID. This forfeits stolen-token replay protection; use only when the handler
-//!   fixes the identity and all clients intentionally share its authority.
+//! - By default the token admits one MCP session. The agent's `initialize` is
+//!   answered with a random `Mcp-Session-Id`, and every later request must send
+//!   it. An agent may save its server's token to disk (goose does), so under
+//!   single-claim a token read from there is useless once the agent connected.
+//!   Before then, only `initialize`, `server/discover` and `ping` are answered.
+//!   A second `initialize` means two clients hold the token, so the server
+//!   stops: the one that claimed the session may not be the agent.
+//! - A plugin can explicitly opt into a shared session for cooperating clients
+//!   (such as Goose subagents when enabled on this device). Every client holding
+//!   the token can initialize and obtain the same session ID. This forfeits
+//!   stolen-token replay protection—including for tokens persisted in Goose's
+//!   session store—so use only when the handler fixes the identity and all
+//!   clients intentionally share its authority.
 //! - A refused request gets 404, never 401 or 403: MCP clients answer those
 //!   by starting an OAuth sign-in.
 //! - It answers in JSON, never SSE. `POST /mcp` carries one message: a request
@@ -400,7 +402,9 @@ fn join(shared: &Shared, named: bool, body: &str) -> Result<Join, StatusCode> {
             shared.stop.cancel();
             Err(StatusCode::NOT_FOUND)
         }
-        Some("server/discover" | "ping") if state != CLAIMED => Ok(Join::Outside),
+        Some("server/discover" | "ping") if shared.shared_session || state != CLAIMED => {
+            Ok(Join::Outside)
+        }
         _ => Err(StatusCode::NOT_FOUND),
     }
 }

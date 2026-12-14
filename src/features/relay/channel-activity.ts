@@ -1,3 +1,5 @@
+import { agentAudience } from "./audience";
+import { isTransientFailure } from "./errors";
 import type { RelayEvent } from "./events";
 
 export const CHANNEL_ACTIVITY_KINDS = [9, 40002, 40008, 45001, 45003] as const;
@@ -13,7 +15,8 @@ const channelOf = (event: RelayEvent) => {
 };
 
 /** One roster-scoped activity projection. Authoritative reads may clear unchanged
- * values; verified live activity can only advance them. */
+ * values; verified live activity can only advance them. Agents-audience
+ * messages are quiet, as in unread state, so they never advance a value. */
 export function createChannelActivity(
   read: ChannelActivityReader | undefined,
   notify = (listener: () => void) => listener(),
@@ -25,6 +28,8 @@ export function createChannelActivity(
   let status: "idle" | "loading" | "ready" | "error" | "unavailable" = read
     ? "idle"
     : "unavailable";
+  /** The last failure can clear without anyone acting; see isTransientFailure. */
+  let transient = false;
   let active: AbortController | undefined;
   const listeners = new Set<() => void>();
   const publish = () => {
@@ -35,7 +40,11 @@ export function createChannelActivity(
     if (closed) return;
     let changed = false;
     for (const event of events) {
-      if (!CHANNEL_ACTIVITY_KINDS.includes(event.kind as never)) continue;
+      if (
+        !CHANNEL_ACTIVITY_KINDS.includes(event.kind as never) ||
+        agentAudience(event)
+      )
+        continue;
       const channelId = channelOf(event);
       if (!channelId || event.created_at <= (values.get(channelId) ?? -1))
         continue;
@@ -46,6 +55,7 @@ export function createChannelActivity(
   };
   return {
     status: () => status,
+    transient: () => status === "error" && transient,
     last: (channelId: string) => values.get(channelId) ?? undefined,
     known: (channelId: string) => values.has(channelId),
     revision: () => revision,
@@ -66,6 +76,8 @@ export function createChannelActivity(
       status = "loading";
       publish();
       const refreshed = new Map<string, number>();
+      /** Newest read event is agents-only; the read can't see the activity behind it. */
+      const quiet = new Set<string>();
       const merge = (channelIds: readonly string[]) => {
         const next = new Map(values);
         for (const id of channelIds) {
@@ -73,9 +85,12 @@ export function createChannelActivity(
           const started = atStart.get(id) ?? undefined;
           const result = refreshed.get(id);
           const changedDuringRead = displayed !== started;
+          // An agents-only read keeps any known value, including absence.
           if (
-            displayed !== undefined &&
-            (result !== undefined ? displayed > result : changedDuringRead)
+            quiet.has(id)
+              ? values.has(id)
+              : displayed !== undefined &&
+                (result !== undefined ? displayed > result : changedDuringRead)
           )
             continue;
           // Retain authoritative absence through later refreshes and failures.
@@ -99,8 +114,11 @@ export function createChannelActivity(
               batch.includes(channelId) &&
               CHANNEL_ACTIVITY_KINDS.includes(event.kind as never) &&
               event.created_at > (refreshed.get(channelId) ?? -1)
-            )
+            ) {
               refreshed.set(channelId, event.created_at);
+              if (agentAudience(event)) quiet.add(channelId);
+              else quiet.delete(channelId);
+            }
           }
         }
       } catch (error) {
@@ -108,6 +126,7 @@ export function createChannelActivity(
         // Batches that landed before the failure still apply.
         values = merge(ids.slice(0, offset));
         status = "error";
+        transient = isTransientFailure(error);
         publish();
         throw error;
       } finally {

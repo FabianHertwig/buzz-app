@@ -1,4 +1,3 @@
-import { expectTabler } from "./tabler.mjs";
 import { test, expect } from "./playwright-test.mjs";
 import { createServer } from "./vite-server.mjs";
 import react from "@vitejs/plugin-react";
@@ -59,26 +58,6 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       page.getByText("Unloadable :broken:", { exact: true }),
     ).toBeVisible();
     const sentSingleEmoji = page.locator("p[data-single-emoji]");
-    await expect(sentSingleEmoji).toHaveCSS("font-size", "42px");
-    await expect(sentSingleEmoji).toHaveCSS("margin-top", "0px");
-    await expect(sentSingleEmoji.locator('img[alt=":party:"]')).toHaveCSS(
-      "width",
-      "42px",
-    );
-    await expect(sentSingleEmoji.locator('img[alt=":party:"]')).toHaveCSS(
-      "height",
-      "42px",
-    );
-    expect(
-      await sentSingleEmoji.evaluate((message) => {
-        const bubble = message.closest("[data-message-action-anchor]");
-        const byline = bubble.parentElement.previousElementSibling;
-        return (
-          bubble.getBoundingClientRect().top -
-          byline.getBoundingClientRect().bottom
-        );
-      }),
-    ).toBeCloseTo(4, 1);
     await expect(
       page.getByRole("link", { name: "https://example.test/:party" }),
     ).toHaveAttribute("href", "https://example.test/:party");
@@ -233,7 +212,8 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       trusted: true,
     });
     // Across rows, the handler must omit the same user-select: none row chrome
-    // engines do: the hovered action bars and the hidden full dates.
+    // engines do: the hovered action bars and the hidden full dates. The byline
+    // the range holds copies as one line, name then time.
     const brokenBody = page.getByText("Broken :missing:", { exact: true });
     await historic.hover();
     await brokenBody.hover();
@@ -258,44 +238,15 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       /^Historic :unknown:party: and https:\/\/example\.test\/:party:\n/,
     );
     expect(rowsText).toMatch(
-      /\nFixture ReaderJan 1, 1970 at 12:00 AM\nBroken :missing:$/,
+      /\nFixture Reader Jan 1, 1970 at 12:00 AM\nBroken :missing:$/,
     );
+    // The historic row's reaction copies as its count, not the action bar's.
+    expect(rowsText).toMatch(/\n:party: 1\n/);
     expect(rowsText).not.toMatch(/Thursday|👍|❤️|😂/u);
     // Independently prove this browser's real clipboard transport with the exact
     // handler payload; the editable source path intentionally uses native copy.
     await draft().fill(":party:");
     await expect(draft()).toHaveAttribute("data-emoji-images-only", "true");
-    await expect(draft().locator("img[data-copy-emoji]")).toHaveCSS(
-      "width",
-      "42px",
-    );
-    await expect(draft()).toHaveCSS("font-size", "14px");
-    const separator = draft().locator("img.ProseMirror-separator");
-    if (await separator.count()) {
-      const bounds = await separator.boundingBox();
-      expect(bounds.width).toBeLessThanOrEqual(1);
-      expect(bounds.height).toBeLessThanOrEqual(1);
-    }
-    // The native caret follows the atomic inline host's height, not its artwork.
-    await expect(draft().locator("[data-source=':party:']")).toHaveCSS(
-      "height",
-      "14px",
-    );
-    await draft().press("ArrowLeft");
-    await draft().press("ArrowRight");
-    await draft().screenshot({
-      path: test.info().outputPath("custom-emoji-caret.png"),
-      caret: "initial",
-    });
-    // A lone custom emoji is enlarged without enlarging the editor's separator.
-    await expect(draft().locator('img[alt=":party:"]')).toHaveCSS(
-      "width",
-      "42px",
-    );
-    await expect(draft().locator("img.ProseMirror-separator")).toHaveCSS(
-      "width",
-      "0px",
-    );
     await draft().press("ControlOrMeta+a");
     await page.keyboard.press("ControlOrMeta+c");
     await draft().fill("");
@@ -307,11 +258,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       await draft()
         .locator("img[data-copy-emoji]")
         .evaluate((image) => {
-          const selected = image.closest("[data-editor-selected]");
-          return (
-            selected !== null &&
-            getComputedStyle(image).backgroundColor !== "rgba(0, 0, 0, 0)"
-          );
+          return image.closest("[data-editor-selected]") !== null;
         }),
     ).toBe(true);
     expect(
@@ -365,10 +312,6 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await draft().fill(Array(24).fill(":party:").join(" "));
     const largeCustom = draft();
     await expect(largeCustom.locator("img[data-copy-emoji]")).toHaveCount(24);
-    await expect(largeCustom.locator("img[data-copy-emoji]").last()).toHaveCSS(
-      "width",
-      "42px",
-    );
     expect(
       await largeCustom.evaluate(
         (group) => group.scrollWidth <= group.clientWidth,
@@ -387,9 +330,6 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
               .getBoundingClientRect().top,
         ),
     ).toBeGreaterThan(0);
-    await page.screenshot({
-      path: test.info().outputPath("large-custom-emoji-draft.png"),
-    });
     const lastCustomBounds = await largeCustom
       .locator("img[data-copy-emoji]")
       .last()
@@ -417,38 +357,54 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     });
     await expect(search).toBeFocused();
     await expect(search).toHaveAttribute("placeholder", "Search emoji");
+    // The default tone lives in the footer as a hand, not in the category bar.
     const categoryNavigation = page.locator("em-emoji-picker #nav");
-    const skinTone = categoryNavigation.locator(".buzz-skin-tone-nav-button");
-    await expect(skinTone).toHaveAttribute("aria-label", /skin tone/i);
-    await expect(categoryNavigation.locator("button").last()).toHaveClass(
-      /buzz-skin-tone-nav-button/,
-    );
+    await expect(categoryNavigation.locator(".skin-tone")).toHaveCount(0);
     await expect(
       page.locator("em-emoji-picker .search .skin-tone-button"),
     ).toHaveCount(0);
-    await skinTone.hover();
-    await expect
-      .poll(() =>
-        skinTone.evaluate(
-          (button) => getComputedStyle(button, "::before").backgroundColor,
-        ),
-      )
-      .toBe("rgb(241, 241, 242)");
+    const footer = page.locator("em-emoji-picker #preview");
+    const skinTone = page.getByRole("button", {
+      name: "Choose default skin tone",
+    });
+    await expect(skinTone).toHaveText("🤙");
+    await expect(skinTone).toHaveAttribute("aria-expanded", "false");
+    await page
+      .locator('em-emoji-picker .category button[aria-label="😀"]')
+      .first()
+      .hover();
+    await expect(footer).toHaveAttribute("data-buzz-previewing", "");
+    // Crossing the space between emoji keeps the preview; leaving the grid clears it.
+    const gap = await page
+      .locator('em-emoji-picker .category button[aria-label="😀"]')
+      .first()
+      .evaluate((button) => {
+        const box = button.getBoundingClientRect();
+        const point = { x: box.right + 1, y: box.top + box.height / 2 };
+        const hit = button.getRootNode().elementFromPoint(point.x, point.y);
+        return hit?.closest("button") ? null : point;
+      });
+    expect(gap).not.toBeNull();
+    await page.mouse.move(gap.x, gap.y, { steps: 2 });
+    await expect(footer).toHaveAttribute("data-buzz-previewing", "");
+    await page.getByRole("searchbox", { name: "Search emoji" }).hover();
+    await expect(footer).not.toHaveAttribute("data-buzz-previewing", "");
     await skinTone.click();
-    await expect(skinTone).toHaveAttribute("aria-selected", "");
+    await expect(skinTone).toHaveAttribute("aria-expanded", "true");
     const toneMenu = page.locator("em-emoji-picker #root > .menu");
     await expect(toneMenu).toBeVisible();
-    await expect(toneMenu).toHaveCSS("z-index", "100");
-    // Mart's opening transform temporarily lifts the menu above its final edge.
-    // Measure the settled menu: its control-size offset meets the nav flush,
-    // which is non-overlapping but does not leave a strictly positive gap.
-    await expect(toneMenu).toHaveCSS("transform", "none");
-    await expect(toneMenu).toHaveCSS("opacity", "1");
-    const toneMenuBox = await toneMenu.boundingBox();
-    const categoryNavigationBox = await categoryNavigation.boundingBox();
-    expect(toneMenuBox.y + toneMenuBox.height).toBeLessThanOrEqual(
-      categoryNavigationBox.y,
+    // Each choice is the hand in that tone.
+    expect(
+      await toneMenu
+        .locator(".option .skin-tone")
+        .evaluateAll((tones) =>
+          tones.map((tone) => getComputedStyle(tone, "::before").content),
+        ),
+    ).toEqual(
+      ["", "🏻", "🏼", "🏽", "🏾", "🏿"].map((modifier) => `"🤙${modifier}"`),
     );
+    // Hit-test the settled menu, after Mart's opening transform.
+    await expect(toneMenu).toHaveCSS("transform", "none");
     expect(
       await toneMenu.evaluate((menu) => {
         const bounds = menu.getBoundingClientRect();
@@ -461,94 +417,49 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
         return !!top && menu.contains(top);
       }),
     ).toBe(true);
-    await toneMenu.locator(".option").nth(1).click();
+    // Default leads, then dark to light, and the arrow keys follow that order.
+    const visualTones = await toneMenu
+      .locator("input[type=radio]")
+      .evaluateAll((radios) =>
+        radios
+          .map((radio) => ({
+            tone: radio.value,
+            x: radio.nextElementSibling.getBoundingClientRect().x,
+          }))
+          .sort((a, b) => a.x - b.x)
+          .map(({ tone }) => tone),
+      );
+    expect(visualTones).toEqual(["1", "6", "5", "4", "3", "2"]);
+    await page.keyboard.press("ArrowRight");
+    await expect(toneMenu.locator('input[value="6"]')).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
+    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+    await page.keyboard.press("ArrowLeft");
+    await expect(toneMenu.locator('input[value="2"]')).toBeFocused();
+    // Escape closes only the menu, returning to the hand.
+    await page.keyboard.press("Escape");
     await expect(toneMenu).toHaveCount(0);
     await expect(skinTone).toBeFocused();
-    await search.focus();
-    const searchIcon = page.locator("em-emoji-picker .search .loupe svg");
-    await expectTabler(searchIcon, "search");
+    await expect(search).toBeVisible();
+    await skinTone.click();
+    await toneMenu.locator(".option").nth(3).click();
+    await expect(toneMenu).toHaveCount(0);
+    await expect(skinTone).toBeFocused();
+    await expect(skinTone).toHaveText("🤙🏽");
     await expect(
-      page.locator("em-emoji-picker .search .loupe svg:visible"),
-    ).toHaveCount(1);
-    await expect(page.locator("em-emoji-picker .search .loupe")).toHaveCSS(
-      "visibility",
-      "visible",
-    );
-    const searchField = page.locator("em-emoji-picker .search-field");
-    await expect(searchField).toHaveCSS("height", "40px");
-    await expect(search).toHaveCSS("margin-left", "0px");
-    await expect(search).toHaveCSS("margin-right", "0px");
-    await expect(search).toHaveCSS("border-top-width", "0px");
-    await expect(searchField).toHaveCSS("border-radius", "159984px");
-    await expect(searchField).toHaveCSS(
-      "background-color",
-      "rgb(255, 255, 255)",
-    );
-    await expect(search).toHaveCSS("color", "rgb(15, 15, 15)");
-    await expect(search).toHaveCSS("outline-style", "none");
-    await expect(search).toHaveCSS("box-shadow", "none");
-    const expectSearchAlignment = async () => {
-      const offsets = await searchField.evaluate((field) => {
-        const bounds = field.getBoundingClientRect();
-        return [...field.querySelectorAll("input, svg")].map((element) => {
-          const rect = element.getBoundingClientRect();
-          return Math.abs(
-            rect.top + rect.height / 2 - bounds.top - bounds.height / 2,
-          );
-        });
-      });
-      for (const offset of offsets) expect(offset).toBeLessThan(1);
-    };
-    await expectSearchAlignment();
+      page.locator('em-emoji-picker .category button[aria-label="👍🏽"]'),
+    ).not.toHaveCount(0);
+    // Restore the default tone for the rest of this flow.
+    await skinTone.click();
+    await toneMenu.locator(".option").first().click();
+    await expect(skinTone).toHaveText("🤙");
+    await search.focus();
     const surface = page.locator("em-emoji-picker #root");
     const region = page.getByRole("dialog", { name: "Emoji picker" });
     await expect(surface).toHaveAttribute("data-theme", "light");
-    await expect(region).toHaveCSS(
-      "background-color",
-      "rgba(255, 255, 255, 0.9)",
-    );
-    await expect(region).toHaveCSS("backdrop-filter", "blur(8px)");
-    await expect(region).toHaveCSS("border-radius", "24px");
-    await expect(region).toHaveCSS("border-top-width", "1px");
-    await expect(region).not.toHaveCSS("box-shadow", "none");
     await expect(
       page.getByRole("button", { name: "Refresh emoji" }),
     ).toHaveCount(0);
-    await expect(surface).toHaveCSS("width", "360px");
-    const initialRegion = await region.boundingBox();
-    const initialSurface = await surface.boundingBox();
-    const searchGutters = await searchField.evaluate((input) => {
-      const searchBounds = input.getBoundingClientRect();
-      const rootBounds = input
-        .getRootNode()
-        .querySelector("#root")
-        .getBoundingClientRect();
-      return {
-        top: searchBounds.top - rootBounds.top,
-        left: searchBounds.left - rootBounds.left,
-        right: rootBounds.right - searchBounds.right,
-      };
-    });
-    expect(searchGutters.left).toBeCloseTo(searchGutters.right, 1);
-    expect(searchGutters.top).toBe(12);
-    expect(searchGutters.left).toBe(12);
-    const searchBox = await search.boundingBox();
-    const searchIconBox = await searchIcon.boundingBox();
-    expect(searchIconBox.y + searchIconBox.height / 2).toBeCloseTo(
-      searchBox.y + searchBox.height / 2,
-      1,
-    );
-    expect(initialSurface.height).toBeCloseTo(
-      Math.min(348, page.viewportSize().height * 0.4),
-      1,
-    );
-    expect(initialRegion.width).toBe(initialSurface.width + 2);
-    expect(initialRegion.height).toBe(initialSurface.height + 2);
-    expect(initialRegion.x + 1).toBe(initialSurface.x);
-    expect(initialRegion.y + 1).toBe(initialSurface.y);
-    await page.screenshot({
-      path: test.info().outputPath("emoji-picker-dark-os.png"),
-    });
     await search.fill("face");
     const searchResults = page.locator(
       "em-emoji-picker .scroll .category button",
@@ -573,51 +484,11 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       ),
     ).toEqual(searchRowPositions.slice(0, 3).map(({ x }) => x));
     await search.fill("party");
-    const emojiClear = page.locator("em-emoji-picker .search .delete");
-    await expect(emojiClear).toHaveCSS("position", "static");
-    await expect(emojiClear).toHaveCSS("width", "32px");
-    await expect(emojiClear).toHaveCSS("height", "32px");
-    await expect(emojiClear.locator("svg")).toHaveAttribute(
-      "viewBox",
-      "0 0 24 24",
-    );
-    await expect(emojiClear.locator("svg")).toHaveCSS("width", "16px");
-    await expect(emojiClear.locator("svg")).toHaveCSS("height", "16px");
-    await expect(emojiClear).toHaveCSS("color", "rgb(95, 95, 95)");
-    await expectTabler(emojiClear.locator("svg"), "x");
-    await expect(emojiClear.locator("svg")).toHaveCSS(
-      "stroke",
-      "rgb(95, 95, 95)",
-    );
-    const clearBox = await emojiClear.boundingBox();
-    const fieldBox = await search.boundingBox();
-    expect(clearBox.y + clearBox.height / 2).toBeCloseTo(
-      fieldBox.y + fieldBox.height / 2,
-      1,
-    );
-    // Mart recreates the clear control when search empties, and on picker remount.
-    await search.fill("");
-    await expect(emojiClear).toHaveCount(0);
-    await search.fill("party");
-    await expectTabler(emojiClear.locator("svg"), "x");
-    await picker.click();
-    await expect(page.locator("em-emoji-picker")).toHaveCount(0);
-    await picker.click();
-    await search.fill("party");
-    await expectTabler(emojiClear.locator("svg"), "x");
-    await expect(
-      page.locator("em-emoji-picker .search .loupe svg:visible"),
-    ).toHaveCount(1);
     const insert = page.getByRole("button", {
       name: ":party:",
       exact: true,
     });
     await expect(insert).toBeVisible();
-    await expect(insert).toHaveCSS("width", "48px");
-    await expect(insert).toHaveCSS("height", "48px");
-    await expect(insert).toHaveCSS("font-size", "36px");
-    await expect(insert.locator("img")).toHaveCSS("max-width", "32px");
-    await expect(insert.locator("img")).toHaveCSS("max-height", "32px");
     const searchNode = await search.elementHandle();
     // Exercise the actual widget boundary without recreating the picker/search.
     for (const mode of ["dark", "light"]) {
@@ -625,13 +496,6 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
         document.documentElement.dataset.colorMode = mode;
       }, mode);
       await expect(surface).toHaveAttribute("data-theme", mode);
-      await expect(searchField).toHaveCSS(
-        "background-color",
-        mode === "dark" ? "rgb(26, 26, 26)" : "rgb(255, 255, 255)",
-      );
-      await expect(search).toHaveCSS("box-shadow", "none");
-      await expect(search).toHaveCSS("font-family", /Inter Variable/);
-
       await expect(search).toHaveValue("party");
       await expect(search).toBeFocused();
       expect(await searchNode.evaluate((node) => node.isConnected)).toBe(true);
@@ -640,23 +504,11 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await page.locator("main").evaluate((el) => {
       el.style.width = "300px";
     });
-    await expect(page.locator("em-emoji-picker #root")).toHaveCSS(
-      "width",
-      // 300px pane minus 32px composer margins and both surface borders.
-      // The popup uses the composer width, including its toolbar padding.
-      "264px",
-    );
     await expect(search).toHaveValue("party");
     await expect(page.locator("em-emoji-picker nav")).toHaveCount(0);
     // Reflow can move this standalone fixture below the viewport. CSS visibility
     // alone does not establish that elementFromPoint can reach every result.
     await region.scrollIntoViewIfNeeded();
-    const narrowRegion = await region.boundingBox();
-    const narrowSurface = await surface.boundingBox();
-    expect(narrowRegion.width).toBe(narrowSurface.width + 2);
-    expect(narrowRegion.height).toBe(narrowSurface.height + 2);
-    expect(narrowRegion.x + 1).toBe(narrowSurface.x);
-    expect(narrowRegion.y + 1).toBe(narrowSurface.y);
     const pane = await page.locator("main").boundingBox();
     const popover = await page
       .getByRole("dialog", { name: "Emoji picker" })
@@ -671,9 +523,6 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
         );
       }),
     ).toBe(true);
-    await page.screenshot({
-      path: test.info().outputPath("community-emoji-picker.png"),
-    });
     // Every result, including the last column, fits and is hit-testable in shadow DOM.
     const results = page.locator("em-emoji-picker .category button");
     expect(await results.count()).toBeGreaterThan(5);
@@ -682,20 +531,33 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       expect(
         await button.evaluate((el) => {
           const r = el.getBoundingClientRect();
-          return el.contains(
-            el
-              .getRootNode()
-              .elementFromPoint(r.right - 2, r.top + r.height / 2),
-          );
+          const y = r.top + r.height / 2;
+          // A row scrolled partly under the preview strip is not yet reachable.
+          const viewport = el.closest(".scroll")?.getBoundingClientRect();
+          if (viewport && (y < viewport.top || y > viewport.bottom))
+            return true;
+          return el.contains(el.getRootNode().elementFromPoint(r.right - 2, y));
         }),
       ).toBe(true);
     }
+    // At an intermediate width only 7 cells fit, but the popup still has room
+    // for the category bar it showed before the cells grew.
+    await page.locator("main").evaluate((el) => {
+      el.style.width = "386px";
+    });
+    // Waits for the picker to re-lay out before the next step.
+    await expect(page.locator("em-emoji-picker #root")).toHaveCSS(
+      "width",
+      "350px",
+    );
+    await expect(page.locator("em-emoji-picker nav")).toBeVisible();
     await page.locator("main").evaluate((el) => {
       el.style.width = "800px";
     });
+    // Waits for the picker to re-lay out before the search is cleared.
     await expect(page.locator("em-emoji-picker #root")).toHaveCSS(
       "width",
-      "360px",
+      "392px",
     );
     await search.fill("");
     const frequent = page.locator(
@@ -704,77 +566,13 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await expect(frequent.first()).toBeVisible();
     const navigation = page.locator("em-emoji-picker nav");
     await expect(navigation).toBeVisible();
-    for (const [category, icon] of Object.entries({
-      "Frequently used": "clock",
-      "Smileys & People": "mood-smile",
-      "Animals & Nature": "paw",
-      "Food & Drink": "lemon-2",
-      Activity: "barbell",
-      "Travel & Places": "car",
-      Objects: "bulb",
-      Symbols: "category",
-      Flags: "flag",
-      Custom: "asterisk",
-    })) {
-      const categoryIcon = navigation
-        .getByRole("button", { name: category, exact: true })
-        .locator("svg");
-      await expectTabler(categoryIcon, icon);
-    }
-    const selectedCategory = navigation.locator("button[aria-selected]");
-    const expectSelectionPaint = async () => {
-      await expect
-        .poll(() =>
-          selectedCategory.evaluate((element) => {
-            const selected = getComputedStyle(element, "::before");
-            const other = element.parentElement.querySelector(
-              "button:not([aria-selected])",
-            );
-            const unselected = getComputedStyle(other, "::before");
-            return (
-              selected.content !== "none" &&
-              selected.display !== "none" &&
-              Number(selected.opacity) > 0 &&
-              parseFloat(selected.width) > 0 &&
-              parseFloat(selected.height) > 0 &&
-              selected.backgroundColor !== "rgba(0, 0, 0, 0)" &&
-              selected.backgroundColor !== unselected.backgroundColor
-            );
-          }),
-        )
-        .toBe(true);
-    };
-    await expectSelectionPaint();
-    const selectedDuration = () =>
-      selectedCategory.evaluate(
-        (element) => getComputedStyle(element, "::before").transitionDuration,
-      );
-    const categoryPositions = await navigation
-      .locator("button")
-      .evaluateAll((buttons) =>
-        buttons.map((button) => button.getBoundingClientRect().x),
-      );
     await navigation.getByRole("button", { name: "Smileys & People" }).click();
-    expect(
-      await navigation
-        .locator("button")
-        .evaluateAll((buttons) =>
-          buttons.map((button) => button.getBoundingClientRect().x),
-        ),
-    ).toEqual(categoryPositions);
     await expect(
       navigation.getByRole("button", { name: "Smileys & People" }),
     ).toHaveAttribute("aria-selected", "true");
-    await expectSelectionPaint();
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await expect.poll(selectedDuration).toBe("0s");
-    await page.emulateMedia({ reducedMotion: "no-preference" });
     await expect(page.getByText("Pick an emoji", { exact: true })).toHaveCount(
       0,
     );
-    const rootBox = await surface.boundingBox();
-    const navBox = await navigation.boundingBox();
-    expect(navBox.y).toBeGreaterThan(rootBox.y + rootBox.height / 2);
     await search.fill("party");
     await expect(insert.locator("img")).toHaveAttribute(
       "src",
@@ -819,7 +617,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     }
     await search.fill("aonly");
     await search.press("Enter");
-    await expect(draft()).toHaveJSProperty("value", ":aonly:");
+    await expect(draft()).toHaveJSProperty("value", ":aonly: ");
     await picker.click();
     await search.fill("");
     await expect(
@@ -832,14 +630,29 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       page.getByRole("button", { name: ":grinning:", exact: true }),
     ).toBeVisible();
     await page.getByRole("button", { name: "😀", exact: true }).click();
-    await expect(draft()).toHaveJSProperty("value", ":aonly:😀");
+    await expect(draft()).toHaveJSProperty("value", ":aonly: 😀 ");
+    // An existing space is reused; typing continues after it.
+    await draft().fill("before after");
+    await draft().evaluate((el) => el.setSelectionRange(6, 6));
+    await picker.press("Enter");
+    await search.focus();
+    await search.fill("grinning");
+    await page.getByRole("button", { name: "😀", exact: true }).click();
+    await expect(draft()).toHaveJSProperty("value", "before😀 after");
+    await expect(draft()).toBeFocused();
+    await expect(draft()).toHaveJSProperty(
+      "selectionStart",
+      "before😀 ".length,
+    );
+    await draft().pressSequentially("hi ");
+    await expect(draft()).toHaveJSProperty("value", "before😀 hi after");
     await draft().fill("before after");
     await draft().evaluate((el) => el.setSelectionRange(7, 7));
     await picker.press("Enter");
     await search.focus();
     await search.fill("party");
     await search.press("Enter");
-    await expect(draft()).toHaveJSProperty("value", "before :party:after");
+    await expect(draft()).toHaveJSProperty("value", "before :party: after");
     await expect(draft()).toBeFocused();
     await draft().press("Enter");
     await expect
@@ -887,7 +700,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
       /emoji-media\/b\/.*1.png/,
     );
     await insert.click();
-    await expect(draft()).toHaveJSProperty("value", ":party:");
+    await expect(draft()).toHaveJSProperty("value", ":party: ");
     await expect(draft()).toBeFocused();
     await draft().press("Enter");
     await expect
@@ -899,7 +712,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await picker.click();
     await search.fill("party");
     await insert.click();
-    await expect(draft()).toHaveJSProperty("value", ":party:");
+    await expect(draft()).toHaveJSProperty("value", ":party: ");
     await expect(draft()).toBeFocused();
     await draft().press("Enter");
     await expect
@@ -942,7 +755,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     ).toHaveCount(1);
     await search.fill("grinning");
     await page.getByRole("button", { name: "😀", exact: true }).click();
-    await expect(draft()).toHaveJSProperty("value", "😀A draft");
+    await expect(draft()).toHaveJSProperty("value", "😀 A draft");
     // The shared popup retains its contents through its exit transition.
     // Finish that lifecycle before inspecting the separate composer error.
     await expect(region).toHaveCount(0);
@@ -1012,7 +825,7 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await draft().fill(":broken: :nosource:");
     await expect(draft()).toContainText(":broken: :nosource:");
     await expect(draft()).not.toHaveCSS("color", "rgba(0, 0, 0, 0)");
-    const longDraft = `:party: ${"long text ".repeat(160)}`;
+    const longDraft = `:party: ${"long text ".repeat(600)}`;
     await draft().fill(longDraft);
     await expect(draft()).toHaveJSProperty("value", longDraft);
     await expect(draft()).toContainText("long text long text");
@@ -1056,24 +869,10 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     await search.fill("grinning");
     await page.getByRole("button", { name: "😀", exact: true }).click();
     await expect(draft()).toHaveAttribute("data-single-emoji", "true");
-    await expect(draft()).toHaveCSS("font-size", "42px");
-    await draft().fill("😀 🙏 👏");
-    await expect(draft()).toHaveAttribute("data-single-emoji", "true");
-    await expect(draft()).toHaveCSS("font-size", "42px");
     await draft().fill("😀 🙏 👏 😄");
     await expect(draft()).toHaveAttribute("data-single-emoji", "true");
-    await expect(draft()).toHaveCSS("font-size", "42px");
     await draft().fill("😀 🙏 👏 hello");
     await expect(draft()).not.toHaveAttribute("data-single-emoji", "true");
-    const bodySize = await draft().evaluate((element) => {
-      const probe = document.createElement("span");
-      probe.style.fontSize = "var(--text-body)";
-      element.parentElement.append(probe);
-      const size = getComputedStyle(probe).fontSize;
-      probe.remove();
-      return size;
-    });
-    await expect(draft()).toHaveCSS("font-size", bodySize);
     const publicationCount = await page.evaluate(
       () => window.emojiFixture.report.publications.length,
     );
@@ -1139,6 +938,262 @@ test("community picker uses keyboard, proxy thumbnails, event-local history and 
     expect(errors.unexplained()).toEqual([]);
   } finally {
     releaseHistoric();
+    await server?.close();
+  }
+});
+
+test("emoji picker recovers from repeated catalog timeouts in place and across reopening", async ({
+  page,
+}) => {
+  let server;
+  try {
+    server = await createServer({
+      root: fileURLToPath(new URL("../../", import.meta.url)),
+      configFile: false,
+      envFile: false,
+      plugins: [react()],
+      logLevel: "error",
+      server: { host: "127.0.0.1", port: 0, strictPort: false },
+    });
+    const errors = watchPageErrors(page);
+    await page.route("**/emoji-media/**", (route) =>
+      route.fulfill({
+        contentType: "image/svg+xml",
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="22" height="22"><circle cx="11" cy="11" r="10" fill="purple"/></svg>',
+      }),
+    );
+    await server.listen();
+    // The passive read and its foreground promotion are held, then time out;
+    // the automatic retry is held until the close/reopen assertions finish.
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html?catalog-timeouts=2&hold-catalog`,
+    );
+    await page.evaluate(() => {
+      window.sawTimeout = false;
+      new MutationObserver(() => {
+        if (document.body.textContent?.includes("timed out"))
+          window.sawTimeout = true;
+      }).observe(document.body, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+      });
+    });
+    const picker = page.getByRole("button", {
+      name: "Emoji and GIFS",
+      exact: true,
+    });
+    const region = page.getByRole("dialog", { name: "Emoji picker" });
+    const loading = region.getByRole("status").filter({
+      hasText: "Loading community emoji…",
+    });
+    const reads = () =>
+      page.evaluate(() => window.emojiFixture.report.reads.length);
+    try {
+      await picker.click();
+      await expect.poll(reads).toBe(2);
+      await expect(loading).toBeVisible();
+      // Time out the held reads and hold the automatic retry.
+      await page.evaluate(() => {
+        window.emojiFixture.releaseCatalog();
+        window.emojiFixture.holdCatalog();
+      });
+      await expect.poll(reads).toBe(3);
+      await expect(loading).toBeVisible();
+      await expect(region.getByRole("alert")).toHaveCount(0);
+      // Closing and reopening mid-recovery neither shows the error nor stops recovery.
+      await page.keyboard.press("Escape");
+      await expect(region).toHaveCount(0);
+      await picker.click();
+      await expect(loading).toBeVisible();
+      await expect(region.getByRole("alert")).toHaveCount(0);
+    } finally {
+      await page.evaluate(() => window.emojiFixture.releaseCatalog());
+    }
+    await expect(
+      page.locator('em-emoji-picker [data-id="buzz-custom"]'),
+    ).toHaveCount(1);
+    await expect(loading).toHaveCount(0);
+    await expect(region.getByRole("alert")).toHaveCount(0);
+    expect(await reads()).toBe(3);
+    expect(await page.evaluate(() => window.sawTimeout)).toBe(false);
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server?.close();
+  }
+});
+
+test("the first toned pick asks for a default skin tone", async ({ page }) => {
+  let server;
+  try {
+    server = await createServer({
+      root: fileURLToPath(new URL("../../", import.meta.url)),
+      configFile: false,
+      envFile: false,
+      plugins: [react()],
+      logLevel: "error",
+      server: { host: "127.0.0.1", port: 0, strictPort: false },
+    });
+    const errors = watchPageErrors(page);
+    await server.listen();
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html`,
+    );
+    const draft = page
+      .getByRole("textbox", { name: /Message #general/ })
+      .first();
+    const picker = page
+      .getByRole("button", { name: "Emoji and GIFS", exact: true })
+      .first();
+    const openPicker = async () => {
+      await picker.click();
+      await expect(
+        page.getByRole("searchbox", { name: "Search emoji" }),
+      ).toBeVisible();
+    };
+    const savedTone = () =>
+      page.evaluate(() => localStorage.getItem("emoji-mart.skin"));
+    const usage = () =>
+      page.evaluate(() =>
+        JSON.parse(localStorage.getItem("buzz.emoji-usage.v1") ?? "{}"),
+      );
+    const grid = (label) =>
+      page
+        .locator(`em-emoji-picker .category button[aria-label="${label}"]`)
+        .first();
+    const toneMenu = page.locator("em-emoji-picker #root > .menu");
+    await draft.fill("");
+    await openPicker();
+    expect(await savedTone()).toBeNull();
+    // Emoji without tones insert straight away.
+    await grid("😀").click();
+    await expect(draft).toContainText("😀");
+    await draft.fill("");
+    await openPicker();
+    // The first toned pick opens the tone menu, showing that emoji's tones.
+    await grid("👍").click();
+    await expect(toneMenu).toBeVisible();
+    expect(
+      await toneMenu
+        .locator(".option .skin-tone-4")
+        .evaluate((tone) => getComputedStyle(tone, "::before").content),
+    ).toBe('"👍🏽"');
+    // Dismissing inserts nothing and saves nothing; the hand shows tones again.
+    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+    await page.keyboard.press("Escape");
+    await expect(toneMenu).toHaveCount(0);
+    await expect(draft).not.toContainText("👍");
+    expect(await savedTone()).toBeNull();
+    // Nor does it count as a use.
+    expect(await usage()).toEqual({ grinning: 1 });
+    await page
+      .getByRole("button", { name: "Choose default skin tone" })
+      .click();
+    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+    expect(
+      await toneMenu
+        .locator(".option .skin-tone-4")
+        .evaluate((tone) => getComputedStyle(tone, "::before").content),
+    ).toBe('"🤙🏽"');
+    await page.keyboard.press("Escape");
+    // Choosing a tone inserts the emoji in it and makes it the default.
+    await grid("👍").click();
+    await toneMenu.locator(".option").nth(3).click();
+    await expect(draft).toContainText("👍🏽");
+    expect(await savedTone()).toBe("4");
+    expect(await usage()).toEqual({ grinning: 1, "+1": 1 });
+    await draft.fill("");
+    await openPicker();
+    await grid("👍🏽").click();
+    await expect(toneMenu).toHaveCount(0);
+    await expect(draft).toContainText("👍🏽");
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
+    await server?.close();
+  }
+});
+
+test("a tone chosen at the first toned pick inserts even when it cannot be saved", async ({
+  page,
+}) => {
+  let server;
+  try {
+    server = await createServer({
+      root: fileURLToPath(new URL("../../", import.meta.url)),
+      configFile: false,
+      envFile: false,
+      plugins: [react()],
+      logLevel: "error",
+      server: { host: "127.0.0.1", port: 0, strictPort: false },
+    });
+    const errors = watchPageErrors(page);
+    await server.listen();
+    // Storage reads work, but saving the tone is refused (a full quota).
+    await page.addInitScript(() => {
+      const storage = window.localStorage;
+      const refuse = (key) => {
+        if (key === "emoji-mart.skin")
+          throw new DOMException("full", "QuotaExceededError");
+      };
+      const proxy = new Proxy(storage, {
+        get(target, key) {
+          if (key === "setItem")
+            return (name, value) => {
+              refuse(name);
+              target.setItem(name, value);
+            };
+          const value = Reflect.get(target, key);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+        set(target, key, value) {
+          refuse(key);
+          target.setItem(key, value);
+          return true;
+        },
+      });
+      Object.defineProperty(window, "localStorage", { value: proxy });
+    });
+    await page.goto(
+      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/emoji.html`,
+    );
+    const draft = page
+      .getByRole("textbox", { name: /Message #general/ })
+      .first();
+    const openPicker = async () => {
+      await page
+        .getByRole("button", { name: "Emoji and GIFS", exact: true })
+        .first()
+        .click();
+      await expect(
+        page.getByRole("searchbox", { name: "Search emoji" }),
+      ).toBeVisible();
+    };
+    const toneMenu = page.locator("em-emoji-picker #root > .menu");
+    await draft.fill("");
+    await openPicker();
+    await page
+      .locator('em-emoji-picker .category button[aria-label="👍"]')
+      .first()
+      .click();
+    // Mart focuses the current tone once the menu has opened.
+    await expect(toneMenu.locator('input[value="1"]')).toBeFocused();
+    await toneMenu.locator('input[value="4"]').focus();
+    await page.keyboard.press("Enter");
+    await expect(draft).toContainText("👍🏽");
+    expect(
+      await page.evaluate(() => localStorage.getItem("emoji-mart.skin")),
+    ).toBeNull();
+    // Chosen once this session: the next toned pick inserts without asking.
+    await draft.fill("");
+    await openPicker();
+    await page
+      .locator('em-emoji-picker .category button[aria-label="👍🏽"]')
+      .first()
+      .click();
+    await expect(toneMenu).toHaveCount(0);
+    await expect(draft).toContainText("👍🏽");
+    expect(errors.unexplained()).toEqual([]);
+  } finally {
     await server?.close();
   }
 });

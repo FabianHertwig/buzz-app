@@ -1,6 +1,7 @@
 import { SettingsGroup } from "../shared/design-system/ui/SettingsGroup";
 import { Field } from "../shared/design-system/ui/Field";
 import { Input } from "../shared/design-system/ui/Input";
+import { Checkbox, CheckboxGroup } from "../shared/design-system/ui/Checkbox";
 import { Radio, RadioGroup } from "../shared/design-system/ui/RadioGroup";
 import { Switch } from "../shared/design-system/ui/Switch";
 import { Button } from "../shared/design-system/ui/Button";
@@ -12,6 +13,8 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
+  useMemo,
+  useSyncExternalStore,
   useRef,
   useState,
 } from "react";
@@ -19,14 +22,23 @@ import { createPortal } from "react-dom";
 import { FolderOpenIcon } from "../shared/design-system/icons/index";
 import {
   PluginAccessReview,
-  pluginAccessIncreases,
+  PluginBatchAccessReview,
 } from "./PluginAccessReview";
+import {
+  sharedPluginUpdateChecks,
+  pluginUpdateCheck,
+  type PluginUpdateChecks,
+} from "../plugins/update-checks";
+import { gitScope } from "../plugins/git-scope";
 import type { PluginManager } from "../plugins/manager";
+import { samePluginRelease } from "../plugins/same-release";
 import type { Catalog, ImportPreview, PluginInfo } from "../plugins/types";
+
+type ImportCandidate = ImportPreview["candidates"][number];
 import {
   pluginUpdateSource,
   updateSourceKey,
-  type GitUpdateSource,
+  type PluginUpdateSource,
 } from "../plugins/updates";
 import type { GitPluginSource } from "../features/navigation/targets";
 
@@ -42,10 +54,64 @@ const shortCommit = (commit: string) => commit.slice(0, 12);
 const sourceLabel = (repository: string, path: string) =>
   path === "." ? repository : `${repository} · ${path}`;
 const trimSlash = (value: string) => value.replace(/\/+$/, "");
+const folderText = (path: string | undefined) =>
+  !path || path === "." ? "" : path;
 const requester = ({ id, name }: PluginInstallRequest["origin"]) =>
   name === id ? id : `${name} (${id})`;
+const gitReferenceDescription =
+  "Copy a plugin listing’s Ref into this field. Leave blank to scan the repository’s default branch.";
+// These exact refusal strings are produced by crates/plugin-manager/src/imports.rs.
+const gitSizeRecoveryHints = new Map([
+  [
+    "Git output exceeds the import size limit",
+    "Try another branch or tag. If the same output limit persists, ask the publisher for a ref or repository that Buzz can read.",
+  ],
+  [
+    "Repository exceeds the 256 MiB import limit",
+    "Try another branch or tag with a smaller plugin source. If it still exceeds the limit, ask the publisher for a smaller plugin-focused repository.",
+  ],
+  [
+    "Repository has more than 20,000 files; enter the folder to import from",
+    "Choose Back, enter the plugin folder in Folder, then try again.",
+  ],
+  [
+    "Repository exceeds the import entry limit",
+    "Try another branch or tag with fewer repository entries. If it still exceeds the limit, ask the publisher for a plugin-focused repository.",
+  ],
+  [
+    "File exceeds its size limit",
+    "Try another branch or tag with a smaller plugin file. If it still exceeds the limit, ask the publisher to provide a smaller file.",
+  ],
+]);
+const scopedFileCountRefusalSuffix =
+  " has more than 20,000 files; choose a smaller folder";
 
-function importLocation(
+type PluginImportError = {
+  message: string;
+  recoveryHint?: string;
+  closeOnDismiss?: boolean;
+};
+
+function errorMessage(reason: unknown) {
+  return reason instanceof Error ? reason.message : String(reason);
+}
+
+function gitSizeRecoveryHint(message: string) {
+  const hintMessage = message.replace(
+    / \(repository access rule .+, agent socket .+\)$/,
+    "",
+  );
+  const exactHint = gitSizeRecoveryHints.get(hintMessage);
+  if (exactHint) return exactHint;
+  if (
+    hintMessage.length > scopedFileCountRefusalSuffix.length &&
+    hintMessage.endsWith(scopedFileCountRefusalSuffix)
+  ) {
+    return "Choose Back, enter a smaller folder path in Folder, then try again.";
+  }
+}
+
+export function importLocation(
   preview: Pick<ImportPreview, "source" | "commit">,
   path: string | undefined,
 ) {
@@ -74,6 +140,7 @@ export function PluginImport({
   updateAction,
   requestSignal,
   initialUpdateAvailable = false,
+  updateChecks,
   plugins,
   catalog,
   busy,
@@ -83,7 +150,6 @@ export function PluginImport({
   updateId,
   onClosed,
   onOpenInstalled,
-  onUpdateAvailableChange,
   reviewRequested = false,
   onReviewHandled,
   returnFocus,
@@ -93,11 +159,19 @@ export function PluginImport({
   onRequestConfirmed,
   onRequestEnded,
   holdReview,
+  queuedUpdate,
 }: {
   initialGit?: GitPluginSource | undefined;
-  updateAction?: { source: GitUpdateSource; apply: boolean } | undefined;
+  updateAction?:
+    | {
+        source: PluginUpdateSource;
+        candidateRevision?: string;
+        candidatePublisher?: string | null;
+      }
+    | undefined;
   requestSignal?: AbortSignal | undefined;
   initialUpdateAvailable?: boolean;
+  updateChecks?: PluginUpdateChecks | undefined;
   plugins: PluginManager;
   catalog: Catalog;
   busy: boolean;
@@ -106,7 +180,6 @@ export function PluginImport({
   updateId?: string;
   onClosed?: () => void;
   onOpenInstalled?: (id: string) => void;
-  onUpdateAvailableChange?: (available: boolean) => void;
   reviewRequested?: boolean;
   onReviewHandled?: () => void;
   returnFocus?: () => HTMLElement | null;
@@ -121,6 +194,15 @@ export function PluginImport({
   onRequestEnded?: ((id: number) => void) | undefined;
   /** Marks a review dialog as open so a plugin request cannot open a second one. */
   holdReview?: (() => () => void) | undefined;
+  queuedUpdate?:
+    | {
+        origin?: string | undefined;
+        validate(): string | { message: string; transient: true } | undefined;
+        confirmed(): (() => void) | undefined;
+        settled(outcome: PluginInstallOutcome): void;
+        ended(error?: string): void;
+      }
+    | undefined;
   /** Signs in to the selected community's Buzz git; null for other repositories. */
   authorizeGit?: (
     repository: string,
@@ -138,6 +220,15 @@ export function PluginImport({
   // A URL install is pinned to one artifact; it updates through its recommendation.
   const savedSource =
     recordedSource && "url" in recordedSource ? undefined : recordedSource;
+  const checks = useMemo(
+    () => updateChecks ?? sharedPluginUpdateChecks(imports),
+    [updateChecks, imports],
+  );
+  const checkSnapshot = useSyncExternalStore(checks.subscribe, checks.snapshot);
+  const sourceCheck = pluginUpdateCheck(checkSnapshot, currentPlugin);
+  const checkedRelease = sourceCheck?.release;
+  const checking = !!sourceCheck?.checking;
+  const checkError = sourceCheck?.error;
   const [repository, setRepository] = useState(
     initialGit?.repository ??
       (savedSource && "repository" in savedSource
@@ -148,6 +239,7 @@ export function PluginImport({
     initialGit?.reference ??
       (savedSource && "reference" in savedSource ? savedSource.reference : ""),
   );
+  const [folder, setFolder] = useState("");
   // A link is newer than a plugin's request, so it replaces it rather than
   // inheriting the request's pinned commit and folder.
   const dropRequestForLink = useEffectEvent(() => {
@@ -160,13 +252,101 @@ export function PluginImport({
     setReference(initialGit.reference);
     setOpen(true);
   }, [initialGit, requestSignal]);
+  const [preview, setPreview] = useState<ImportPreview | null>(null);
+  const [discarding, setDiscarding] = useState(false);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [reviewing, setReviewing] = useState(false);
   // Snapshot at review entry: our own install catalog refresh must not turn a
   // new install into an update while its enable operation is still pending.
-  const [existing, setExisting] = useState<PluginInfo>();
+  const [reviewExisting, setReviewExisting] = useState<Map<string, PluginInfo>>(
+    () => new Map(),
+  );
+  const [installProgress, setInstallProgress] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
   const [loading, setLoading] = useState(false);
   const [abandonable, setAbandonable] = useState(false);
   const mounted = useRef(true);
   const [bound, setBound] = useState<GitPluginInstallRequest>();
+  const catalogById = useMemo(
+    () => new Map(catalog.plugins.map((item) => [item.manifest.id, item])),
+    [catalog.plugins],
+  );
+  const distinctCandidateIds = useMemo(
+    () =>
+      new Set(preview?.candidates.map((item) => item.manifest.id) ?? []).size,
+    [preview],
+  );
+  const multiSelect =
+    !updateId && !bound && !!preview && distinctCandidateIds > 1;
+  const selectedSet = useMemo(() => new Set(selected), [selected]);
+  const selectedCandidates = useMemo(
+    () =>
+      preview
+        ? preview.candidates.filter((item) => selectedSet.has(item.path))
+        : [],
+    [preview, selectedSet],
+  );
+  const installableIds = useMemo(() => {
+    if (!preview) return [];
+    const seen = new Set<string>();
+    const ids: string[] = [];
+    for (const item of preview.candidates) {
+      if (catalogById.has(item.manifest.id) || seen.has(item.manifest.id))
+        continue;
+      seen.add(item.manifest.id);
+      ids.push(item.manifest.id);
+    }
+    return ids;
+  }, [preview, catalogById]);
+  const selectedIds = useMemo(
+    () => new Set(selectedCandidates.map((item) => item.manifest.id)),
+    [selectedCandidates],
+  );
+  const allInstallableSelected =
+    installableIds.length > 0 &&
+    installableIds.every((id) => selectedIds.has(id));
+  const batchReview = reviewing && selectedCandidates.length > 1;
+  const batchTargets = batchReview
+    ? selectedCandidates.filter((item) => !reviewExisting.has(item.manifest.id))
+    : [];
+  const batchExisting = batchReview
+    ? selectedCandidates.filter((item) => reviewExisting.has(item.manifest.id))
+    : [];
+  const batchAllExisting = batchReview && batchTargets.length === 0;
+  const candidate =
+    selectedCandidates.length === 1 ? selectedCandidates[0] : undefined;
+  const existing = candidate
+    ? reviewExisting.get(candidate.manifest.id)
+    : undefined;
+  const singleReviewTarget = batchReview
+    ? batchTargets.length === 1
+      ? batchTargets[0]
+      : undefined
+    : candidate;
+  const installTargets = batchReview
+    ? batchTargets
+    : candidate
+      ? [candidate]
+      : [];
+  function updateMultiSelection(nextPaths: string[]) {
+    if (!preview) return;
+    const added = nextPaths.find((path) => !selectedSet.has(path));
+    const addedId = added
+      ? preview.candidates.find((item) => item.path === added)?.manifest.id
+      : undefined;
+    const nextSet = new Set(nextPaths);
+    setSelected(
+      preview.candidates
+        .filter(
+          (item) =>
+            nextSet.has(item.path) &&
+            (!addedId || item.path === added || item.manifest.id !== addedId),
+        )
+        .map((item) => item.path),
+    );
+  }
   // A link pinned to a commit and folder names one immutable plugin, so like a plugin's
   // request it may update an imported plugin from the same source instead of being a duplicate.
   const pinnedLink =
@@ -187,14 +367,6 @@ export function PluginImport({
     trackedReference !== undefined &&
     requestedReference !== undefined &&
     requestedReference !== trackedReference;
-  const [preview, setPreview] = useState<ImportPreview | null>(null);
-  const [checkedRevision, setCheckedRevision] = useState<string>();
-  const [checking, setChecking] = useState(false);
-  const checkPending = useRef(false);
-
-  const [discarding, setDiscarding] = useState(false);
-  const [selected, setSelected] = useState("");
-  const [reviewing, setReviewing] = useState(false);
   const [showUnchanged, setShowUnchanged] = useState(false);
   const unchangedTrigger = useRef<HTMLButtonElement>(null);
   const unchangedBack = useRef<HTMLButtonElement>(null);
@@ -202,7 +374,7 @@ export function PluginImport({
     (showUnchanged ? unchangedBack.current : unchangedTrigger.current)?.focus();
   }, [showUnchanged]);
   const previewRegion = useRef<HTMLElement>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<PluginImportError | null>(null);
   const browse = useRef<HTMLButtonElement>(null);
   const errorBack = useRef<HTMLButtonElement>(null);
   const previewBack = useRef<HTMLButtonElement>(null);
@@ -214,7 +386,7 @@ export function PluginImport({
     if (preview) {
       const checked = !reviewing
         ? previewRegion.current?.querySelector<HTMLElement>(
-            '[role="radio"][aria-checked="true"], input[type="radio"]:checked',
+            '[role="radio"][aria-checked="true"], input[type="radio"]:checked, [role="checkbox"][aria-checked="true"]',
           )
         : null;
       (
@@ -244,12 +416,25 @@ export function PluginImport({
   }, [error, busy, loading, discarding]);
   // Pending operations disable their control, so callers capture the return
   // target before starting rather than reading focus when the failure arrives.
-  function showError(reason: unknown, returnTo: Element | null) {
+  function showError(
+    reason: unknown,
+    returnTo: Element | null,
+    transient = false,
+    fromGit = false,
+  ) {
     if (!error) {
       errorTrigger.current = returnTo as HTMLElement | null;
       errorReturnsToBack.current = returnTo === previewBack.current;
     }
-    setError(String(reason));
+    if (!transient) rememberQueuedUpdateFailure(String(reason));
+    recordError(reason, fromGit);
+  }
+  function recordError(reason: unknown, fromGit = false) {
+    const message = String(reason);
+    const recoveryHint = fromGit
+      ? gitSizeRecoveryHint(errorMessage(reason))
+      : undefined;
+    setError(recoveryHint ? { message, recoveryHint } : { message });
   }
   const [enableOnInstall, setEnableOnInstall] = useState(true);
   const lifetime = useRef({ active: true, token: "", installing: false });
@@ -258,9 +443,18 @@ export function PluginImport({
   const boundId = useRef<number>(undefined);
   const settleRequest = useRef(onRequestSettled);
   const endRequest = useRef(onRequestEnded);
+  const queuedUpdateRef = useRef(queuedUpdate);
+  const queuedUpdateEnded = useRef(false);
+  const hadQueuedUpdate = useRef(false);
+  const lastQueuedUpdateFailure = useRef<string | undefined>(undefined);
+  const queuedUpdateError = useRef<string | undefined>(undefined);
   useEffect(() => {
     settleRequest.current = onRequestSettled;
     endRequest.current = onRequestEnded;
+    queuedUpdateRef.current = queuedUpdate;
+    if (queuedUpdate && !hadQueuedUpdate.current)
+      queuedUpdateEnded.current = false;
+    hadQueuedUpdate.current = !!queuedUpdate;
   });
   useEffect(() => {
     mounted.current = true;
@@ -268,9 +462,20 @@ export function PluginImport({
       mounted.current = false;
       queueMicrotask(() => {
         const id = boundId.current;
-        if (mounted.current || id === undefined) return;
-        if (endRequest.current) endRequest.current(id);
-        else settleRequest.current?.(id, "cancelled");
+        if (mounted.current) return;
+        if (id !== undefined) {
+          if (endRequest.current) endRequest.current(id);
+          else settleRequest.current?.(id, "cancelled");
+        } else if (
+          !lifetime.current.installing &&
+          queuedUpdateRef.current &&
+          !queuedUpdateEnded.current
+        ) {
+          queuedUpdateEnded.current = true;
+          queuedUpdateRef.current.ended(
+            lastQueuedUpdateFailure.current ?? queuedUpdateError.current,
+          );
+        }
       });
     };
   }, []);
@@ -305,43 +510,18 @@ export function PluginImport({
     setRepository("");
     setReference("");
   }
-  async function checkSource(operation: () => Promise<string>) {
-    if (checkPending.current) return;
-    checkPending.current = true;
-    const current = lifetime.current;
-    setChecking(true);
-    try {
-      const revision = await operation();
-      if (current.active) {
-        setCheckedRevision(revision);
-        setError(null);
-      }
-    } catch (reason) {
-      if (current.active) setError(String(reason));
-    } finally {
-      checkPending.current = false;
-      if (current.active) setChecking(false);
-    }
+  function rememberQueuedUpdateFailure(failure: string) {
+    if (!updateAction || !queuedUpdate) return;
+    lastQueuedUpdateFailure.current = failure;
   }
-  const startSavedFolder = useEffectEvent(() => {
-    if (
-      imports &&
-      savedSource &&
-      "root" in savedSource &&
-      updateId &&
-      !open &&
-      !busy &&
-      document.visibilityState !== "hidden"
-    )
-      void checkSource(() => imports.checkFolder(updateId));
-  });
+  function settleQueuedUpdate(outcome: PluginInstallOutcome) {
+    if (!queuedUpdate || queuedUpdateEnded.current) return;
+    queuedUpdateEnded.current = true;
+    queuedUpdate.settled(outcome);
+  }
   useEffect(() => {
     const current = { active: true, token: "", installing: false };
     lifetime.current = current;
-    // Defer until effects settle so Strict Mode's retired mount never acquires.
-    queueMicrotask(() => {
-      if (current.active) startSavedFolder();
-    });
     return () => {
       current.active = false;
       if (current.token && !current.installing)
@@ -349,21 +529,6 @@ export function PluginImport({
     };
   }, [imports]);
 
-  const localFolder = !!savedSource && "root" in savedSource;
-  useEffect(() => {
-    if (!localFolder) return;
-    const timer = setInterval(() => startSavedFolder(), 5_000);
-    const resume = () => startSavedFolder();
-    document.addEventListener("visibilitychange", resume);
-    window.addEventListener("focus", resume);
-    return () => {
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", resume);
-      window.removeEventListener("focus", resume);
-    };
-  }, [localFolder]);
-
-  const candidate = preview?.candidates.find((p) => p.path === selected);
   const updating = !!existing;
   const installedSource = existing?.updateSource;
   const conflict =
@@ -387,8 +552,12 @@ export function PluginImport({
                 : "an unknown source"
         }; remove it first to install it from ${sourceLabel(preview.source, candidate.path)}.`
       : null;
-  const constraint =
-    updateAction?.source ?? (bound ? bound.source : initialGit);
+  // A folder update reads its saved folder; only Git updates are pinned.
+  const updateGit =
+    updateAction && "repository" in updateAction.source
+      ? updateAction.source
+      : undefined;
+  const constraint = updateGit ?? (bound ? bound.source : initialGit);
   const linkConstrained = !bound && !!(constraint?.commit || constraint?.path);
   const pinned = bound
     ? requested
@@ -399,6 +568,24 @@ export function PluginImport({
     pinned && preview && preview.commit?.toLowerCase() !== pinned
       ? "This repository is not at the commit that was requested. Nothing was installed."
       : null;
+  const candidateDriftError = (
+    reviewedCandidate = candidate,
+  ): string | null => {
+    if (!updateAction || !reviewedCandidate) return null;
+    if (
+      updateAction.candidateRevision !== undefined &&
+      reviewedCandidate.revision !== updateAction.candidateRevision
+    )
+      return "The update candidate changed after it was checked. Check for updates again before reviewing it.";
+    if (
+      updateAction.candidatePublisher !== undefined &&
+      (reviewedCandidate.publisher ?? null) !== updateAction.candidatePublisher
+    )
+      return "The update publisher changed after it was checked. Check for updates again before reviewing it.";
+    return null;
+  };
+  const updateError = pinError ?? candidateDriftError();
+  queuedUpdateError.current = updateError ?? undefined;
   const duplicate = updating && !updateId && (!requested || !!conflict);
   const updateTarget = updateId
     ? currentPlugin
@@ -408,39 +595,38 @@ export function PluginImport({
   const upToDate =
     !conflict &&
     !pinError &&
+    !changesReference &&
     // An identical package can still establish a missing source. Native keeps
     // its enabled state and existing rollback target for the same revision.
     !(updateId && !savedSource) &&
     !!existing &&
-    candidate?.revision ===
-      (updateId
-        ? catalog.plugins.find((item) => item.manifest.id === updateId)
-            ?.revision
-        : existing.revision);
+    samePluginRelease(candidate, updateId ? currentPlugin : existing);
   const updateAvailable =
     !error &&
+    !(checkError && !preview) &&
     (preview
       ? !upToDate
-      : checkedRevision !== undefined
-        ? checkedRevision !== currentPlugin?.revision
+      : checkedRelease !== undefined
+        ? !samePluginRelease(checkedRelease, currentPlugin)
         : initialUpdateAvailable);
-  const notifyUpdateAvailable = useEffectEvent((available: boolean) =>
-    onUpdateAvailableChange?.(available),
-  );
-  useEffect(() => {
-    if (error || preview || checkedRevision !== undefined)
-      notifyUpdateAvailable(updateAvailable);
-  }, [updateAvailable, checkedRevision, preview, error]);
   useEffect(() => {
     if (!reviewRequested || loading) return;
     if (error) {
       onReviewHandled?.();
       return;
     }
-    if (!preview) return;
+    if (!preview || (updateAction && !candidate)) return;
     setOpen(true);
     onReviewHandled?.();
-  }, [reviewRequested, loading, preview, error, onReviewHandled]);
+  }, [
+    reviewRequested,
+    loading,
+    preview,
+    error,
+    updateAction,
+    candidate,
+    onReviewHandled,
+  ]);
 
   const startRequestedReview = useEffectEvent(() => {
     if (!savedSource) {
@@ -448,15 +634,15 @@ export function PluginImport({
       onReviewHandled?.();
       return;
     }
-    if (!preview && !pending.current) prepareReview();
+    if (!preview && !pending.current && !error) prepareReview();
   });
   useEffect(() => {
-    if (!reviewRequested) return;
+    if (!reviewRequested || busy) return;
     const current = lifetime.current;
     queueMicrotask(() => {
       if (current.active) startRequestedReview();
     });
-  }, [reviewRequested]);
+  }, [reviewRequested, busy]);
 
   const linkedRequest = useRef<AbortSignal | GitPluginSource>(undefined);
   const startLinkedGit = useEffectEvent(() => {
@@ -501,8 +687,13 @@ export function PluginImport({
   async function load(
     operation: () => Promise<ImportPreview | null>,
     linked = false,
+    fromGit = false,
   ) {
     if (!imports || pending.current || blocked) return;
+    const observe =
+      currentPlugin && savedSource
+        ? checks.observe(currentPlugin, updateAction?.source)
+        : undefined;
     const returnTo = document.activeElement as HTMLElement | null;
     sourceTrigger.current = returnTo;
     pending.current = true;
@@ -539,6 +730,15 @@ export function PluginImport({
         result && updateId
           ? {
               ...result,
+              warnings: savedSource
+                ? result.warnings.filter((warning) =>
+                    warning.startsWith(
+                      savedSource.path === "."
+                        ? "Selected folder:"
+                        : `${savedSource.path}:`,
+                    ),
+                  )
+                : result.warnings,
               candidates: result.candidates.filter(
                 (item) =>
                   item.manifest.id === updateId &&
@@ -562,31 +762,37 @@ export function PluginImport({
           const warning = next.warnings.find((warning) =>
             warning.startsWith(prefix),
           );
-          throw new Error(
+          const failure =
             warning ??
-              (savedSource
-                ? "The saved folder or repository no longer contains this plugin at its installed path."
-                : "This source does not contain the installed plugin. Choose a source with the same plugin ID."),
-          );
+            (savedSource
+              ? "The saved folder or repository no longer contains this plugin at its installed path."
+              : "This source does not contain the installed plugin. Choose a source with the same plugin ID.");
+          rememberQueuedUpdateFailure(failure);
+          throw new Error(failure);
         }
       }
+      if (next?.candidates.length === 1 && next.candidates[0])
+        observe?.(next.candidates[0], null, next.candidates[0]);
+      lastQueuedUpdateFailure.current = undefined;
       setError(null);
-      if (updateId && next?.candidates.length === 1)
-        setCheckedRevision(next.candidates[0]?.revision);
       setPreview(next);
-      setReviewing(next?.candidates.length === 1);
-      setExisting(
-        next?.candidates.length === 1
-          ? catalog.plugins.find(
-              (item) => item.manifest.id === next.candidates[0]?.manifest.id,
-            )
-          : undefined,
+      const single =
+        next?.candidates.length === 1 ? next.candidates[0] : undefined;
+      const singleExisting = single
+        ? catalogById.get(single.manifest.id)
+        : undefined;
+      setReviewing(!!single);
+      setReviewExisting(
+        single && singleExisting
+          ? new Map([[single.manifest.id, singleExisting]])
+          : new Map(),
       );
-      setSelected(
-        next?.candidates.length === 1 ? (next.candidates[0]?.path ?? "") : "",
-      );
+      setSelected(single ? [single.path] : []);
     } catch (reason) {
-      if (current.active) showError(reason, returnTo);
+      if (current.active) {
+        observe?.(undefined, String(reason));
+        showError(reason, returnTo, false, fromGit);
+      }
     } finally {
       pending.current = false;
       if (current.active) {
@@ -601,20 +807,28 @@ export function PluginImport({
   ) {
     if (!imports) return;
     const { commit, path } = (linked ? initialGit : constraint) ?? {};
-    await load(async () => {
-      const signed = await authorizeGit?.(repository);
-      const result = signed
-        ? await imports.git(
-            signed.repository,
-            reference,
-            signed.token,
-            ...(commit ? [commit] : []),
-          )
-        : commit
-          ? await imports.git(repository, reference, undefined, commit)
-          : await imports.git(repository, reference);
-      return requestedFolder(result, path);
-    }, linked);
+    const scope = gitScope(
+      commit,
+      path ?? (folder.trim().replace(/\/+$/, "") || undefined),
+    );
+    await load(
+      async () => {
+        const signed = await authorizeGit?.(repository);
+        const result = signed
+          ? await imports.git(
+              signed.repository,
+              reference,
+              signed.token,
+              ...scope,
+            )
+          : scope.length
+            ? await imports.git(repository, reference, undefined, ...scope)
+            : await imports.git(repository, reference);
+        return requestedFolder(result, path);
+      },
+      linked,
+      true,
+    );
   }
   async function requestedFolder(
     result: ImportPreview | null,
@@ -624,9 +838,9 @@ export function PluginImport({
     const candidates = result.candidates.filter((item) => item.path === path);
     if (candidates.length) return { ...result, candidates };
     await imports?.discard(result.token).catch(() => {});
-    throw new Error(
-      `This repository has no plugin at ${path}. Nothing was installed.`,
-    );
+    const failure = `This repository has no plugin at ${path}. Nothing was installed.`;
+    rememberQueuedUpdateFailure(failure);
+    throw new Error(failure);
   }
   async function dismiss() {
     if (blocked || pending.current || !preview) return;
@@ -636,6 +850,8 @@ export function PluginImport({
       await imports?.discard(preview.token);
       lifetime.current.token = "";
       setPreview(null);
+      setSelected([]);
+      setReviewExisting(new Map());
       setShowUnchanged(false);
     } catch (reason) {
       showError(reason, previewBack.current);
@@ -665,6 +881,8 @@ export function PluginImport({
         return false;
       }
       setPreview(null);
+      setSelected([]);
+      setReviewExisting(new Map());
       errorTrigger.current = null;
       setError(null);
       setDragging(false);
@@ -686,62 +904,47 @@ export function PluginImport({
     if (!imports) return;
     setOpen(true);
     if (savedSource && "root" in savedSource && updateId) {
-      void load(() => imports.previewFolder(updateId));
+      void load(() => imports.previewFolder(updateId), !!updateAction);
       return;
     }
-    checkSavedGit(false);
+    checkSavedSource(false);
   }
-  function checkSavedGit(checkOnly = true) {
+  function checkSavedSource(checkOnly = true) {
     const source = savedSource;
-    if (!imports || !source || !("repository" in source)) return;
+    if (!imports || !source) return;
+    if (checkOnly) {
+      if (currentPlugin) void checks.check(currentPlugin, authorizeGit);
+      return;
+    }
+    if (!("repository" in source)) return;
     const acquire = async () => {
-      if (!checkOnly && lifetime.current.token) {
+      if (lifetime.current.token) {
         await imports.discard(lifetime.current.token);
         lifetime.current.token = "";
       }
       const signed = await authorizeGit?.(source.repository);
-      return (checkOnly ? imports.checkGit : imports.git)(
+      return imports.git(
         signed?.repository ?? source.repository,
         source.reference,
         signed?.token,
-        ...(!checkOnly && updateAction?.source.commit
-          ? [updateAction.source.commit]
-          : []),
+        ...gitScope(updateGit?.commit, source.path),
       );
     };
-    if (!checkOnly) {
-      void load(acquire, !!updateAction);
-      return;
-    }
-    void checkSource(async () => {
-      const result = await acquire();
-      if (!result) throw new Error("No update source found");
-      const candidate = result.candidates.find(
-        (item) => item.manifest.id === updateId && item.path === source.path,
-      );
-      if (!candidate)
-        throw new Error(
-          result.warnings.find((warning) =>
-            warning.startsWith(
-              `${source.path === "." ? "Selected folder" : source.path}:`,
-            ),
-          ) ??
-            "The saved repository no longer contains this plugin at its installed path.",
-        );
-      return candidate.revision;
-    });
+    void load(acquire, !!updateAction, true);
   }
   async function installCandidate() {
     if (
       !imports ||
       !preview ||
-      !candidate ||
+      !installTargets.length ||
       blocked ||
       retired ||
       pending.current ||
       pinError
     )
       return;
+    const targets = installTargets;
+    lastQueuedUpdateFailure.current = undefined;
     if (requested && existing) {
       const snapshot = plugins.snapshot();
       const live =
@@ -756,10 +959,9 @@ export function PluginImport({
         JSON.stringify(live.updateSource) !==
           JSON.stringify(existing.updateSource)
       ) {
-        showError(
-          "The installed plugin changed. Close this review and check again.",
-          installButton.current,
-        );
+        const message =
+          "The installed plugin changed. Close this review and check again.";
+        showError(message, installButton.current);
         return;
       }
     }
@@ -769,12 +971,37 @@ export function PluginImport({
         !source ||
         updateSourceKey(source) !== updateSourceKey(updateAction.source)
       ) {
-        showError(
-          "The plugin source changed. Close this review and check again.",
-          installButton.current,
-        );
+        const message =
+          "The plugin source changed. Close this review and check again.";
+        showError(message, installButton.current);
         return;
       }
+    }
+    if (candidate) {
+      const candidateError = candidateDriftError(candidate);
+      if (candidateError) {
+        showError(candidateError, installButton.current);
+        return;
+      }
+    }
+    const validationError = queuedUpdate?.validate();
+    if (validationError) {
+      showError(
+        typeof validationError === "string"
+          ? validationError
+          : validationError.message,
+        installButton.current,
+        typeof validationError !== "string" && validationError.transient,
+      );
+      return;
+    }
+    const requestId = bound?.id;
+    const unconfirmQueue = queuedUpdate?.confirmed();
+    if (queuedUpdate && !unconfirmQueue) {
+      const message =
+        "This update review is no longer active. Check for updates again before reviewing it.";
+      showError(message, installButton.current);
+      return;
     }
     const current = lifetime.current;
     current.installing = true;
@@ -786,104 +1013,152 @@ export function PluginImport({
     pending.current = true;
     setLoading(true);
     setError(null);
-    const requestId = bound?.id;
-    const unconfirm =
+    const unconfirmRequest =
       requestId === undefined ? undefined : onRequestConfirmed?.(requestId);
+    const installed: ImportCandidate[] = [];
+    let currentTarget: ImportCandidate | undefined;
+    const enableFailures: { name: string; reason: string }[] = [];
+    const trimPeriod = (text: string) => text.replace(/\.+$/, "");
+    const formatEnableSummary = () =>
+      enableFailures
+        .map(({ name, reason }) => `${name}: ${trimPeriod(reason)}`)
+        .join("; ");
+    const formatBatchFailure = (
+      target: ImportCandidate | undefined,
+      reason: string,
+    ) => {
+      if (targets.length <= 1 || !target) return reason;
+      const enableNote = enableFailures.length
+        ? ` Could not enable ${formatEnableSummary()}.`
+        : "";
+      if (!installed.length)
+        return `Could not install ${target.manifest.name}: ${reason}`;
+      return `Could not install ${target.manifest.name}: ${reason} (${installed.length} earlier ${installed.length === 1 ? "plugin" : "plugins"} installed).${enableNote}`;
+    };
+    const clearInstalledFromSelection = () => {
+      if (!installed.length) return;
+      const installedPaths = new Set(installed.map((item) => item.path));
+      setSelected((prev) => prev.filter((path) => !installedPaths.has(path)));
+    };
     try {
-      const success = await plugins.installImport(
-        preview.token,
-        candidate.path,
-      );
-      if (!success) {
-        if (!current.active) return;
-        showError(
-          plugins.snapshot().error ??
-            "Plugin installation wasn’t confirmed. Check the preview and try again.",
-          installButton.current,
-        );
-        return;
+      for (const [index, target] of targets.entries()) {
+        if (!current.active && index > 0) return;
+        currentTarget = target;
+        if (targets.length > 1 && current.active) {
+          setInstallProgress({ done: index, total: targets.length });
+        }
+        const success = await plugins.installImport(preview.token, target.path);
+        if (!success) {
+          const reason =
+            plugins.snapshot().error ??
+            "Plugin installation wasn’t confirmed. Check the preview and try again.";
+          const failure = formatBatchFailure(target, reason);
+          lastQueuedUpdateFailure.current = failure;
+          if (current.active) {
+            clearInstalledFromSelection();
+            showError(failure, installButton.current);
+          }
+          return;
+        }
+        installed.push(target);
+        if (targets.length > 1 && enableOnInstall) {
+          try {
+            const enabled = await plugins.change("enable", target.manifest.id);
+            if (!enabled) {
+              enableFailures.push({
+                name: target.manifest.name,
+                reason: plugins.snapshot().error ?? "Could not enable plugin",
+              });
+            }
+          } catch (reason) {
+            enableFailures.push({
+              name: target.manifest.name,
+              reason: reason instanceof Error ? reason.message : String(reason),
+            });
+          }
+        }
       }
       // Native keeps the prepared preview after install.
       current.token = "";
       await imports.discard(preview.token).catch(() => {});
-      if (!existing && enableOnInstall)
-        await plugins.change("enable", candidate.manifest.id);
+      if (targets.length === 1 && !existing && enableOnInstall && targets[0])
+        await plugins.change("enable", targets[0].manifest.id);
       if (!current.active) {
         if (requestId !== undefined)
           settleRequest.current?.(
             requestId,
             existing ? "updated" : "installed",
           );
+        else settleQueuedUpdate(existing ? "updated" : "installed");
         onClosed?.();
         return;
       }
-      if (!updateId) setPreview(null);
-      else if (existing)
-        setExisting({
-          ...existing,
-          revision: candidate.revision,
-        });
+      if (!updateId) {
+        setPreview(null);
+        setSelected([]);
+        setReviewExisting(new Map());
+      } else if (existing && candidate) {
+        setReviewExisting(
+          new Map([
+            [
+              existing.manifest.id,
+              {
+                ...existing,
+                revision: candidate.revision,
+              },
+            ],
+          ]),
+        );
+      }
       releaseRequest(existing ? "updated" : "installed");
+      if (requestId === undefined)
+        settleQueuedUpdate(existing ? "updated" : "installed");
+      if (enableFailures.length) {
+        const first = enableFailures[0];
+        const message =
+          enableFailures.length === 1 && first
+            ? `Installed ${installed.length} plugins, but ${first.name} could not be enabled: ${trimPeriod(first.reason)}. It remains disabled.`
+            : `Installed ${installed.length} plugins, but ${enableFailures.length} could not be enabled and remain disabled: ${formatEnableSummary()}.`;
+        errorTrigger.current = null;
+        setError({ message, closeOnDismiss: true });
+        return;
+      }
       setOpen(false);
       onClosed?.();
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason);
+      const failure = formatBatchFailure(currentTarget, message);
+      lastQueuedUpdateFailure.current = failure;
+      if (current.active) {
+        clearInstalledFromSelection();
+        showError(failure, installButton.current);
+      }
     } finally {
-      unconfirm?.();
+      unconfirmRequest?.();
+      unconfirmQueue?.();
       current.installing = false;
+      if (
+        !current.active &&
+        queuedUpdateRef.current &&
+        !queuedUpdateEnded.current
+      ) {
+        queuedUpdateEnded.current = true;
+        queuedUpdateRef.current.ended(
+          lastQueuedUpdateFailure.current ?? queuedUpdateError.current,
+        );
+      }
       if (!current.active && current.token) {
         await imports.discard(current.token).catch(() => {});
         current.token = "";
       }
       release();
       pending.current = false;
-      if (current.active) setLoading(false);
+      if (current.active) {
+        setLoading(false);
+        setInstallProgress(null);
+      }
     }
   }
-  const automaticToken = useRef("");
-  const applyFreshUpdate = useEffectEvent(() => {
-    if (
-      !updateAction?.apply ||
-      !preview ||
-      !candidate ||
-      loading ||
-      error ||
-      upToDate ||
-      automaticToken.current === preview.token
-    )
-      return;
-    automaticToken.current = preview.token;
-    const snapshot = plugins.snapshot();
-    const live =
-      snapshot.configuration.status === "ready"
-        ? snapshot.configuration.catalog.plugins.find(
-            (item) => item.manifest.id === updateId,
-          )
-        : undefined;
-    if (
-      !live ||
-      pluginAccessIncreases(candidate.manifest, live.manifest) ||
-      (candidate.publisher ?? null) !== (live.publisher ?? null) ||
-      importRollbackWarning(candidate, live)
-    )
-      return;
-    void installCandidate();
-  });
-  useEffect(() => {
-    if (preview && !loading && !error && !upToDate) applyFreshUpdate();
-  }, [preview, loading, error, upToDate]);
-  const automaticUpdate =
-    !!updateAction?.apply &&
-    !error &&
-    !pinError &&
-    !conflict &&
-    !upToDate &&
-    (!preview ||
-      (!!candidate &&
-        !!currentPlugin &&
-        !pluginAccessIncreases(candidate.manifest, currentPlugin.manifest) &&
-        (candidate.publisher ?? null) === (currentPlugin.publisher ?? null) &&
-        !importRollbackWarning(candidate, currentPlugin) &&
-        (automaticToken.current !== preview.token ||
-          lifetime.current.installing)));
   if (!imports) return null;
   const addButton = (
     <Button
@@ -916,14 +1191,15 @@ export function PluginImport({
   );
   const updateActions = (
     <>
-      {!savedSource && !preview && addButton}
-      {savedSource && "repository" in savedSource && (
+      {!savedSource && !preview && !updateAvailable && addButton}
+      {savedSource && (
         <Button
           ref={checkAgain}
           variant="subtle"
           size="sm"
           disabled={blocked || checking}
-          onClick={() => checkSavedGit()}
+          focusableWhenDisabled
+          onClick={() => checkSavedSource()}
         >
           Check for updates
         </Button>
@@ -933,7 +1209,7 @@ export function PluginImport({
           ref={trigger}
           variant="prominent"
           size="sm"
-          disabled={blocked || checking}
+          disabled={blocked}
           onClick={() => {
             prepareReview();
           }}
@@ -975,18 +1251,19 @@ export function PluginImport({
           >
             {null}
           </LoadingRegion>
-          {error && !open ? (
+          {(error || checkError) && !open ? (
             <p role="alert">
               Source{" "}
               {savedSource && "repository" in savedSource
                 ? "repository"
                 : "folder"}{" "}
-              unavailable. {error}
+              unavailable. {error?.message ?? checkError}
             </p>
           ) : null}
-          {(preview || checkedRevision !== undefined) &&
+          {(preview || checkedRelease !== undefined) &&
           !open &&
           !error &&
+          !checkError &&
           !updateAvailable ? (
             statusTarget ? (
               createPortal(<span role="status">Up to date</span>, statusTarget)
@@ -1005,10 +1282,10 @@ export function PluginImport({
           if (!next) void close();
         }}
         title={
-          automaticUpdate ? (
-            `Updating ${currentPlugin?.manifest.name ?? "plugin"}`
-          ) : showUnchanged ? (
+          showUnchanged ? (
             "Unchanged declarations"
+          ) : error?.closeOnDismiss ? (
+            "Plugins installed"
           ) : error || !preview ? (
             updateId ? (
               "Update plugin"
@@ -1016,19 +1293,29 @@ export function PluginImport({
               "Add a plugin"
             )
           ) : reviewing ? (
-            duplicate ? (
+            duplicate || batchAllExisting ? (
               "Already installed"
             ) : existing ? (
               `Update ${existing.manifest.name}`
+            ) : batchTargets.length > 1 ? (
+              <>
+                Review access for <strong>{batchTargets.length} plugins</strong>
+              </>
             ) : (
               <>
                 Review{" "}
-                <strong>{candidate?.manifest.name ?? "Unknown"} Plugin</strong>{" "}
+                <strong>
+                  {singleReviewTarget?.manifest.name ?? "Unknown"} Plugin
+                </strong>{" "}
                 access
               </>
             )
           ) : preview.candidates.length ? (
-            "Choose a plugin"
+            multiSelect ? (
+              "Choose plugins"
+            ) : (
+              "Choose a plugin"
+            )
           ) : (
             "No plugins found"
           )
@@ -1040,20 +1327,21 @@ export function PluginImport({
               ? undefined
               : preview
                 ? reviewing
-                  ? updating
+                  ? updating || batchAllExisting
                     ? undefined
                     : "Only install code you trust."
                   : preview.candidates.length
-                    ? "Select a plugin to review before installing."
+                    ? multiSelect
+                      ? "Select one or more plugins to review before installing."
+                      : "Select a plugin to review before installing."
                     : "Try another folder or repository."
                 : "Load built plugins containing manifest.json and plugin.js. Buzz doesn’t build source code or run install scripts."
         }
         size={
-          automaticUpdate || error || (reviewing && updating)
+          error || (reviewing && (updating || batchAllExisting))
             ? "compact"
             : "wide"
         }
-        headerGap={reviewing && updating ? "compact" : "default"}
         footerGap={reviewing && updating ? "compact" : "default"}
         leadingActions={
           !error &&
@@ -1066,12 +1354,14 @@ export function PluginImport({
               This plugin will stay disabled.
             </p>
           ) : reviewing &&
-            candidate &&
+            installTargets.length > 0 &&
             !updateId &&
             (!existing || loading) &&
             !error ? (
             <Switch
-              label="Enable plugin"
+              label={
+                installTargets.length > 1 ? "Enable plugins" : "Enable plugin"
+              }
               checked={enableOnInstall}
               disabled={blocked}
               onCheckedChange={setEnableOnInstall}
@@ -1079,18 +1369,23 @@ export function PluginImport({
           ) : undefined
         }
         actions={
-          automaticUpdate ? undefined : error ? (
+          error ? (
             <Button
               ref={errorBack}
               type="button"
               disabled={busy || discarding}
               loading={loading}
               onClick={() => {
-                if (!preview && savedSource) prepareReview();
+                if (error.closeOnDismiss) void close();
+                else if (!preview && savedSource) prepareReview();
                 else setError(null);
               }}
             >
-              {!preview && savedSource ? "Try again" : "Back"}
+              {error.closeOnDismiss
+                ? "Done"
+                : !preview && savedSource
+                  ? "Try again"
+                  : "Back"}
             </Button>
           ) : showUnchanged ? (
             <Button ref={unchangedBack} onClick={() => setShowUnchanged(false)}>
@@ -1116,7 +1411,7 @@ export function PluginImport({
                   Back
                 </Button>
               )}
-              {reviewing && duplicate && onOpenInstalled && (
+              {reviewing && duplicate && existing && onOpenInstalled && (
                 <Button
                   variant="prominent"
                   disabled={blocked}
@@ -1128,20 +1423,38 @@ export function PluginImport({
                   Open in Buzz
                 </Button>
               )}
-              {reviewing && (duplicate ? !onOpenInstalled : upToDate) && (
-                <Button disabled={blocked} onClick={() => void close()}>
-                  Done
-                </Button>
-              )}
+              {reviewing &&
+                (batchAllExisting ||
+                  (duplicate ? !onOpenInstalled : upToDate)) && (
+                  <Button disabled={blocked} onClick={() => void close()}>
+                    Done
+                  </Button>
+                )}
               {!reviewing && preview.candidates.length > 1 && (
                 <Button
                   variant="prominent"
                   type="button"
-                  disabled={blocked || !candidate}
+                  disabled={blocked || selectedCandidates.length === 0}
                   onClick={() => {
-                    setExisting(
-                      catalog.plugins.find(
-                        (item) => item.manifest.id === candidate?.manifest.id,
+                    if (currentPlugin && savedSource && candidate)
+                      checks.observe(currentPlugin, updateAction?.source)(
+                        candidate,
+                        null,
+                        candidate,
+                      );
+                    setReviewExisting(
+                      new Map(
+                        selectedCandidates
+                          .map((item) => {
+                            const match = catalogById.get(item.manifest.id);
+                            return match
+                              ? ([item.manifest.id, match] as const)
+                              : null;
+                          })
+                          .filter(
+                            (entry): entry is readonly [string, PluginInfo] =>
+                              entry !== null,
+                          ),
                       ),
                     );
                     setReviewing(true);
@@ -1151,10 +1464,10 @@ export function PluginImport({
                 </Button>
               )}
               {reviewing &&
-                candidate &&
+                installTargets.length > 0 &&
                 !upToDate &&
                 !conflict &&
-                !pinError &&
+                !updateError &&
                 (!existing || !!updateId || requested) && (
                   <Button
                     ref={installButton}
@@ -1165,7 +1478,11 @@ export function PluginImport({
                     }
                     onClick={() => void installCandidate()}
                   >
-                    {updating ? "Update" : "Install plugin"}
+                    {updating
+                      ? "Update"
+                      : installTargets.length > 1
+                        ? `Install ${installTargets.length} plugins`
+                        : "Install plugin"}
                   </Button>
                 )}
             </>
@@ -1184,7 +1501,16 @@ export function PluginImport({
       >
         {error && (
           <p role="alert" className="error break-words">
-            {error}
+            <span>{error.message}</span>
+            {error.recoveryHint &&
+              !bound &&
+              !linkConstrained &&
+              !savedSource && (
+                <>
+                  <br />
+                  <span>{error.recoveryHint}</span>
+                </>
+              )}
           </p>
         )}
         {showUnchanged && candidate && (
@@ -1194,8 +1520,7 @@ export function PluginImport({
             unchangedOnly
           />
         )}
-        {automaticUpdate && <p role="status">Updating plugin…</p>}
-        <div hidden={automaticUpdate || !!error || showUnchanged}>
+        <div hidden={!!error || showUnchanged}>
           <div hidden={!!preview || (!!updateId && !!savedSource)}>
             {(!updateId || !savedSource) && (
               <div className={styles.columns}>
@@ -1271,16 +1596,45 @@ export function PluginImport({
                         disabled={blocked}
                         readOnly={!!bound || linkConstrained}
                         placeholder="https://github.com/owner/repository"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         onChange={(event) => setRepository(event.target.value)}
                       />
                     </Field>
-                    <Field label="Branch or tag (optional)">
+                    <Field
+                      label="Branch or tag (optional)"
+                      description={
+                        !bound && !linkConstrained
+                          ? gitReferenceDescription
+                          : undefined
+                      }
+                    >
                       <Input
                         value={reference}
                         disabled={blocked}
                         readOnly={!!bound || linkConstrained}
                         placeholder="Repository default"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
                         onChange={(event) => setReference(event.target.value)}
+                      />
+                    </Field>
+                    <Field label="Folder (optional)">
+                      <Input
+                        value={
+                          bound || linkConstrained
+                            ? folderText(constraint?.path)
+                            : folder
+                        }
+                        disabled={blocked}
+                        readOnly={!!bound || linkConstrained}
+                        placeholder="Whole repository"
+                        autoCorrect="off"
+                        autoCapitalize="none"
+                        spellCheck={false}
+                        onChange={(event) => setFolder(event.target.value)}
                       />
                     </Field>
                     {(bound || linkConstrained) && (
@@ -1289,10 +1643,10 @@ export function PluginImport({
                           ? `Opened from ${requester(bound.origin)}. `
                           : "Opened from a link. "}
                         {constraint?.commit
-                          ? `Pinned to commit ${shortCommit(constraint.commit)}. Nothing is installed unless the fetched repository matches it. `
+                          ? `Pinned to commit ${shortCommit(constraint.commit)} on ${constraint.reference || "the repository default branch"}. Nothing is installed unless that commit is verified to be on it. `
                           : ""}
-                        {constraint?.path
-                          ? `Plugin folder: ${constraint.path}. `
+                        {constraint?.path && constraint.path !== "."
+                          ? `Plugin folder: ${constraint.path}. Only this folder is read. `
                           : ""}
                         {bound
                           ? "Review the source, then choose Find to read it. Nothing is installed until you confirm."
@@ -1327,7 +1681,11 @@ export function PluginImport({
           )}
           {loading && preview && (
             <p role="status">
-              {updating ? "Updating plugin…" : "Installing plugin…"}
+              {updating
+                ? "Updating plugin…"
+                : installProgress
+                  ? `Installing plugins (${installProgress.done + 1} of ${installProgress.total})…`
+                  : "Installing plugin…"}
             </p>
           )}
           {preview && (
@@ -1358,34 +1716,119 @@ export function PluginImport({
                     artifacts.
                   </p>
                 ) : !reviewing && preview.candidates.length > 1 ? (
-                  <Field label="Choose a plugin" labelVisibility="hidden">
-                    <RadioGroup
-                      name="plugin-folder"
-                      aria-label="Choose a plugin"
-                      value={selected}
-                      disabled={busy}
-                      onValueChange={(value) => {
-                        setSelected(value);
-                      }}
-                    >
-                      {preview.candidates.map((item) => (
-                        <Radio
-                          key={item.path}
-                          value={item.path}
-                          variant="card"
-                          label={item.manifest.name}
-                          description={
-                            <span className="block break-all text-caption text-muted">
-                              <code className={styles.sourcePath}>
-                                {importLocation(preview, item.path)}
-                              </code>{" "}
-                              · {item.manifest.id}
-                            </span>
+                  multiSelect ? (
+                    <div className="flex flex-col gap-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-caption text-muted">
+                          {selectedCandidates.length} of{" "}
+                          {preview.candidates.length} selected
+                        </span>
+                        <Button
+                          variant="subtle"
+                          size="sm"
+                          disabled={
+                            busy ||
+                            (!allInstallableSelected &&
+                              selectedCandidates.length === 0 &&
+                              installableIds.length === 0)
                           }
-                        />
-                      ))}
-                    </RadioGroup>
-                  </Field>
+                          onClick={() => {
+                            if (
+                              allInstallableSelected ||
+                              (installableIds.length === 0 &&
+                                selectedCandidates.length > 0)
+                            ) {
+                              setSelected([]);
+                            } else {
+                              const covered = new Set(selectedIds);
+                              const next = new Set(selectedSet);
+                              for (const item of preview.candidates) {
+                                if (
+                                  catalogById.has(item.manifest.id) ||
+                                  covered.has(item.manifest.id)
+                                )
+                                  continue;
+                                covered.add(item.manifest.id);
+                                next.add(item.path);
+                              }
+                              setSelected(
+                                preview.candidates
+                                  .filter((item) => next.has(item.path))
+                                  .map((item) => item.path),
+                              );
+                            }
+                          }}
+                        >
+                          {allInstallableSelected ||
+                          (installableIds.length === 0 &&
+                            selectedCandidates.length > 0)
+                            ? "Deselect all"
+                            : "Select all"}
+                        </Button>
+                      </div>
+                      <Field label="Choose plugins" labelVisibility="hidden">
+                        <CheckboxGroup
+                          aria-label="Choose plugins"
+                          value={selected}
+                          disabled={busy}
+                          onValueChange={updateMultiSelection}
+                        >
+                          {preview.candidates.map((item) => {
+                            const installed = catalogById.get(item.manifest.id);
+                            return (
+                              <Checkbox
+                                key={item.path}
+                                value={item.path}
+                                variant="card"
+                                label={item.manifest.name}
+                                description={
+                                  <span className="block break-all text-caption text-muted">
+                                    <code className={styles.sourcePath}>
+                                      {importLocation(preview, item.path)}
+                                    </code>{" "}
+                                    · {item.manifest.id}
+                                    {installed &&
+                                      (installed.source === "bundled"
+                                        ? " · Included with Buzz"
+                                        : " · Already installed")}
+                                  </span>
+                                }
+                              />
+                            );
+                          })}
+                        </CheckboxGroup>
+                      </Field>
+                    </div>
+                  ) : (
+                    <Field label="Choose a plugin" labelVisibility="hidden">
+                      <RadioGroup
+                        name="plugin-folder"
+                        aria-label="Choose a plugin"
+                        value={selected[0] ?? ""}
+                        disabled={busy}
+                        onValueChange={(value) => {
+                          setSelected(value ? [value] : []);
+                        }}
+                      >
+                        {preview.candidates.map((item) => (
+                          <Radio
+                            key={item.path}
+                            value={item.path}
+                            variant="card"
+                            label={item.manifest.name}
+                            description={
+                              <span className="block break-all text-caption text-muted">
+                                <code className={styles.sourcePath}>
+                                  {importLocation(preview, item.path)}
+                                </code>{" "}
+                                · {item.manifest.id}
+                              </span>
+                            }
+                          />
+                        ))}
+                      </RadioGroup>
+                    </Field>
+                  )
                 ) : null}
                 {preview.warnings.length > 0 &&
                   (!reviewing || preview.candidates.length === 1) && (
@@ -1436,17 +1879,20 @@ export function PluginImport({
                     </code>
                   </section>
                 )}
-                {reviewing && bound && (
+                {reviewing && (bound || queuedUpdate?.origin) && (
                   <p className="m-0 text-caption text-muted">
-                    Opened from {requester(bound.origin)}.
+                    Opened from{" "}
+                    {bound ? requester(bound.origin) : queuedUpdate?.origin}.
                   </p>
                 )}
-                {reviewing && pinError && <p className="m-0">{pinError}</p>}
+                {reviewing && updateError && error?.message !== updateError && (
+                  <p className="m-0">{updateError}</p>
+                )}
                 {reviewing && (requested || pinned) && preview.commit && (
                   <p className="m-0 break-all text-caption text-muted">
                     Commit {shortCommit(preview.commit)}
                     {pinned && !pinError
-                      ? " (matches the requested commit)"
+                      ? ` (matches the requested commit, verified on ${constraint?.reference || "the repository default branch"})`
                       : ""}
                   </p>
                 )}
@@ -1457,13 +1903,35 @@ export function PluginImport({
                     it.
                   </p>
                 )}
+                {batchAllExisting && (
+                  <p className="m-0">
+                    These plugins are already installed. Open their details to
+                    manage them.
+                  </p>
+                )}
+                {batchReview &&
+                  batchTargets.length > 0 &&
+                  batchExisting.length > 0 && (
+                    <p className="m-0 text-body-sm text-muted">
+                      Already installed (will be skipped):{" "}
+                      {batchExisting
+                        .map((item) => item.manifest.name)
+                        .join(", ")}
+                      .
+                    </p>
+                  )}
+                {batchReview && batchTargets.length > 1 && (
+                  <PluginBatchAccessReview
+                    manifests={batchTargets.map((item) => item.manifest)}
+                  />
+                )}
                 {reviewing &&
-                  candidate &&
+                  singleReviewTarget &&
                   (existing?.source !== "bundled" || loading) &&
                   !conflict &&
                   (!existing || !!updateId || requested) && (
                     <PluginAccessReview
-                      manifest={candidate.manifest}
+                      manifest={singleReviewTarget.manifest}
                       previousManifest={existing?.manifest}
                       unchangedTrigger={unchangedTrigger}
                       onShowUnchanged={() => setShowUnchanged(true)}

@@ -11,7 +11,7 @@ use crate::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use buzz_nsec_backup::{Client, Recovery};
-use secp256k1::{PublicKey, Secp256k1, SecretKey, XOnlyPublicKey};
+use secp256k1::{PublicKey, SecretKey, XOnlyPublicKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -27,6 +27,8 @@ use zeroize::Zeroizing;
 
 const RETRY: &str = "Could not restore your identity. Try again.";
 const CANCELED: &str = "Restore was canceled. Try again.";
+/// Builderlab didn't answer: a network or connection failure, not a refusal.
+const OFFLINE: &str = "Couldn't reach Builderlab. Check your connection and try again.";
 // The renderer matches these two to offer manual key entry instead of a retry
 // (`recoveryOff` in `src/features/identity/service.ts`).
 const UNAVAILABLE: &str = "Backup recovery is unavailable.";
@@ -67,6 +69,7 @@ struct Restore {
     candidates: Vec<Candidate>,
     current: Option<String>,
     credential: Option<Zeroizing<String>>,
+    authorization: Option<crate::federated_identity::SessionAuthorization>,
     subject: Option<String>,
     installing: bool,
 }
@@ -129,6 +132,7 @@ enum Waiting {
 enum Failure {
     Busy,
     SignedOut,
+    ReauthenticationRequired,
     NotOffered,
     OtherKeyLinked,
     InvalidService,
@@ -177,6 +181,8 @@ enum ReadError {
     /// Buzz user capability or the account its USER role (kgoose's
     /// `unauthorized`), which no retry or new sign-in changes.
     NotOffered,
+    /// The request never got an answer (network, DNS, TLS).
+    Unreachable,
     Other,
 }
 impl From<&str> for ReadError {
@@ -193,6 +199,7 @@ impl From<ReadError> for String {
     fn from(error: ReadError) -> Self {
         match error {
             ReadError::NotOffered => REFUSED,
+            ReadError::Unreachable => OFFLINE,
             // A new sign-in may clear a rejected session.
             ReadError::SignedOut | ReadError::Other => RETRY,
         }
@@ -204,7 +211,7 @@ impl From<ReadError> for Stop {
         Self::Failed(match error {
             ReadError::SignedOut => Failure::SignedOut,
             ReadError::NotOffered => Failure::NotOffered,
-            ReadError::Other => Failure::Unreachable,
+            ReadError::Unreachable | ReadError::Other => Failure::Unreachable,
         })
     }
 }
@@ -212,6 +219,8 @@ impl From<ReadError> for Stop {
 fn classify(error: buzz_nsec_backup::Error, upload: bool) -> Failure {
     use buzz_nsec_backup::Error::*;
     match error {
+        FreshAuthenticationRequired => Failure::ReauthenticationRequired,
+        InvalidProof => Failure::Refused,
         HttpStatus(401) => Failure::SignedOut,
         HttpStatus(403) if upload => Failure::OtherKeyLinked,
         HttpStatus(403 | 404) => Failure::NotOffered,
@@ -372,12 +381,13 @@ impl NsecBackupHost {
     async fn initialize_management(&self, identity: &IdentityHost) -> Result<()> {
         let epoch = self.state.lock().map_err(|_| RETRY)?.epoch;
         let pubkey = identity.saved_viewer().await?;
+        let receipt = pubkey.as_deref().is_some_and(|pubkey| self.receipt(pubkey));
         let mut state = self.state.lock().map_err(|_| RETRY)?;
         if state.closed || state.epoch != epoch {
             return Err(CANCELED.into());
         }
         if let Some(pubkey) = pubkey {
-            self.management_for(&mut state, &pubkey);
+            self.management_for(&mut state, &pubkey, receipt);
         } else {
             state.management = None;
         }
@@ -385,7 +395,18 @@ impl NsecBackupHost {
         self.publish(&mut state, progress);
         Ok(())
     }
-    fn management_for(&self, state: &mut State, pubkey: &str) {
+    /// Whether this device holds a confirmed backup receipt for `pubkey`, under
+    /// any account. It needs no network, so a launch offline or signed out
+    /// still shows a backed-up key as backed up.
+    fn receipt(&self, pubkey: &str) -> bool {
+        match (self.config.as_ref(), self.root.as_ref()) {
+            (Some(config), Some(root)) => persistence::confirmed(root, config, pubkey),
+            _ => false,
+        }
+    }
+    /// Starts `pubkey`'s presentation from `receipt`, the device's durable
+    /// evidence; a pass for the signed-in account then confirms or clears it.
+    fn management_for(&self, state: &mut State, pubkey: &str, receipt: bool) {
         if state
             .management
             .as_ref()
@@ -400,7 +421,7 @@ impl NsecBackupHost {
             } else {
                 "self-managed"
             },
-            initial_backup_confirmed: false,
+            initial_backup_confirmed: receipt,
         });
     }
     fn snapshot(&self, state: &State) -> BackupStatus {
@@ -457,6 +478,16 @@ impl NsecBackupHost {
         {
             return Err("Invalid backup session".into());
         }
+        // Read the receipt outside the lock; it applies only if the key is
+        // still the one it was read for.
+        let shown = self
+            .state
+            .lock()
+            .map_err(|_| "Backup unavailable")?
+            .management
+            .as_ref()
+            .map(|management| management.pubkey.clone());
+        let receipt = shown.as_deref().is_some_and(|pubkey| self.receipt(pubkey));
         let mut state = self.state.lock().map_err(|_| "Backup unavailable")?;
         if state.closed || state.generation.is_some_and(|seen| generation <= seen) {
             return Ok(None);
@@ -468,11 +499,14 @@ impl NsecBackupHost {
         }
         state.retire();
         state.session = federated;
-        // A new account must prove its own scoped receipt. Signing out
-        // keeps the already-confirmed presentation.
+        // A new account starts again from the device's receipts: what an
+        // earlier account's pass cleared or confirmed no longer applies, and
+        // its own pass confirms or clears the key. Signing out keeps the
+        // presentation.
         if state.session.is_some() {
             if let Some(management) = &mut state.management {
-                management.initial_backup_confirmed = false;
+                management.initial_backup_confirmed =
+                    receipt && shown.as_deref() == Some(management.pubkey.as_str());
             }
         }
         drop(state);
@@ -488,28 +522,29 @@ impl NsecBackupHost {
         }
     }
     fn federated_current(&self, revision: &str) -> bool {
+        self.federated.as_ref().is_some_and(|fi| {
+            fi.authorization()
+                .is_some_and(|(_, current)| current == revision)
+        })
+    }
+    fn authorization(
+        &self,
+        revision: &str,
+    ) -> std::result::Result<crate::federated_identity::SessionAuthorization, Stop> {
         self.federated
             .as_ref()
-            .is_some_and(|fi| fi.with_session(|_, current, _| current == revision) == Some(true))
-    }
-    /// The session's FI token, resolved now; `None` once the revision retired.
-    fn token(&self, revision: &str) -> Option<Zeroizing<String>> {
-        self.federated
-            .as_ref()?
-            .with_session(|token, current, _| (current == revision).then(|| token.clone()))
-            .flatten()
+            .and_then(|fi| fi.authorization())
+            .filter(|(_, current)| current == revision)
+            .map(|(auth, _)| auth)
+            .ok_or(Stop::Failed(Failure::SignedOut))
     }
     fn api(&self, revision: &str, root: &str) -> std::result::Result<Api, Stop> {
-        let token = self
-            .token(revision)
-            .ok_or(Stop::Failed(Failure::SignedOut))?;
-        Api::bearer(root, &token).map_err(|_| Stop::Failed(Failure::Unreachable))
+        Api::authorized(root, self.authorization(revision)?)
+            .map_err(|_| Stop::Failed(Failure::Unreachable))
     }
     fn client(&self, revision: &str, root: &str) -> std::result::Result<Client, Stop> {
-        let token = self
-            .token(revision)
-            .ok_or(Stop::Failed(Failure::SignedOut))?;
-        Client::bearer(root, &token).map_err(|error| Stop::Failed(classify(error, false)))
+        backup_client(root, self.authorization(revision)?)
+            .map_err(|error| Stop::Failed(classify(error, false)))
     }
     fn retry(&self, identity: IdentityHost) -> Option<u64> {
         // Only a handed-over session can be retried.
@@ -584,8 +619,30 @@ impl NsecBackupHost {
                         }
                         Progress::Complete
                     }
-                    Ok(Outcome::Waiting(reason)) => Progress::Waiting { reason },
-                    Err(Stop::Failed(kind)) => Progress::Failed { kind },
+                    Ok(Outcome::Waiting(reason)) => {
+                        // The signed-in account has no key linked, so it holds
+                        // no backup of this one, whatever a receipt says. This
+                        // is in memory only: the receipt still proves a backup
+                        // exists on some account, so the next launch or
+                        // handoff shows it again until a pass answers.
+                        if reason == Waiting::NotLinked {
+                            if let Some(management) = &mut state.management {
+                                management.initial_backup_confirmed = false;
+                            }
+                        }
+                        Progress::Waiting { reason }
+                    }
+                    Err(Stop::Failed(kind)) => {
+                        // Another key is linked: this one is not backed up
+                        // with this account. Any other failure is a re-check
+                        // that did not finish, not a missing backup.
+                        if kind == Failure::OtherKeyLinked {
+                            if let Some(management) = &mut state.management {
+                                management.initial_backup_confirmed = false;
+                            }
+                        }
+                        Progress::Failed { kind }
+                    }
                     Ok(Outcome::Idle) | Err(Stop::Canceled) => Progress::Idle,
                 };
                 host.publish(&mut state, progress);
@@ -616,12 +673,13 @@ impl NsecBackupHost {
             // A denied, busy or locked store is not an absent key.
             Err(_) => return Err(Stop::Failed(Failure::Storage)),
         };
+        let receipt = self.receipt(&pubkey);
         {
             let mut state = self.state.lock().map_err(|_| RETRY)?;
             if state.closed || state.epoch != epoch {
                 return Err(Stop::Canceled);
             }
-            self.management_for(&mut state, &pubkey);
+            self.management_for(&mut state, &pubkey, receipt);
         }
         // Hold consent's shared lease until this pass ends, including persisted retries.
         let Some(_consent) = crate::nsec_backup_choice::admit(
@@ -755,6 +813,14 @@ impl NsecBackupHost {
         getrandom::fill(random.as_mut()).map_err(|_| RETRY)?;
         let verifier = Zeroizing::new(URL_SAFE_NO_PAD.encode(random.as_ref()));
         let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
+        let bound = self
+            .federated
+            .as_ref()
+            .map(|fi| fi.recovery_login(&config.service_url));
+        let bound = match bound {
+            Some(bound) => bound.await.map_err(|_| RETRY)?,
+            None => None,
+        };
         let mut login =
             url::Url::parse(&format!("{}/v1/auth/login", config.service_url)).map_err(|_| RETRY)?;
         login
@@ -763,6 +829,9 @@ impl NsecBackupHost {
             .append_pair("product", "buzz")
             .append_pair("code_challenge", &challenge)
             .append_pair("code_challenge_method", "S256");
+        if let Some(bound) = &bound {
+            login = bound.start(&challenge);
+        }
         let mut state = self.state.lock().map_err(|_| RETRY)?;
         if state.closed || state.restore_epoch != epoch {
             return Err(CANCELED.into());
@@ -770,19 +839,24 @@ impl NsecBackupHost {
         if state.restore.is_some() {
             return Err("A restore is already in progress".into());
         }
-        let oauth = callback.begin(
-            RESTORE_CALLBACK_OWNER,
-            OAuthRequest {
-                authorization_url: login.into(),
-                callback_path: format!("/callback/{}", uuid::Uuid::new_v4()),
-                use_state: true,
-            },
-            |url| {
-                app.opener()
-                    .open_url(url, None::<&str>)
-                    .map_err(|_| RETRY.to_owned())
-            },
-        )?;
+        let open = |url: &str| {
+            app.opener()
+                .open_url(url, None::<&str>)
+                .map_err(|_| RETRY.to_owned())
+        };
+        let oauth = if bound.is_some() {
+            callback.begin_federated(RESTORE_CALLBACK_OWNER, login.to_string(), open, None)?
+        } else {
+            callback.begin(
+                RESTORE_CALLBACK_OWNER,
+                OAuthRequest {
+                    authorization_url: login.into(),
+                    callback_path: format!("/callback/{}", uuid::Uuid::new_v4()),
+                    use_state: true,
+                },
+                open,
+            )?
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let (send, receive) = oneshot::channel();
         let admission = Arc::new(Mutex::new(true));
@@ -799,6 +873,7 @@ impl NsecBackupHost {
                     oauth_id,
                     oauth.callback_url,
                     verifier,
+                    bound,
                 )
                 .await;
             let _ = send.send(result);
@@ -813,11 +888,13 @@ impl NsecBackupHost {
             candidates: Vec::new(),
             current: None,
             credential: None,
+            authorization: None,
             subject: None,
             installing: false,
         });
         Ok(RestoreStarted { attempt: id })
     }
+    #[allow(clippy::too_many_arguments)]
     async fn recover(
         &self,
         epoch: u64,
@@ -826,15 +903,28 @@ impl NsecBackupHost {
         oauth_id: String,
         redirect: String,
         verifier: Zeroizing<String>,
+        bound: Option<crate::federated_identity::RecoveryLogin>,
     ) -> Result<RestoreResult> {
-        let parameters = callback.wait(&oauth_id).await.map_err(|_| RETRY)?;
+        let parameters = callback.wait(&oauth_id).await.map_err(|error| {
+            if error == crate::oauth_callback::TIMED_OUT {
+                crate::oauth_callback::TIMED_OUT
+            } else {
+                RETRY
+            }
+        })?;
         self.valid_restore(epoch)?;
-        if parameters
+        if let Some((_, error)) = parameters
             .parameters
             .iter()
-            .any(|(name, _)| name == "error")
+            .find(|(name, _)| name == "error")
         {
-            return Err(RETRY.into());
+            // RFC 6749 4.1.2.1: the user declined or closed the sign-in page.
+            return Err(if error == "access_denied" {
+                CANCELED
+            } else {
+                RETRY
+            }
+            .into());
         }
         let mut codes = parameters
             .parameters
@@ -845,16 +935,41 @@ impl NsecBackupHost {
             return Err(RETRY.into());
         }
         let config = self.config.as_ref().as_ref().ok_or(UNAVAILABLE)?;
-        let credential = Api::exchange(&config.service_url, code, &verifier, &redirect).await?;
-        let api = Api::new(&config.service_url, &credential)?;
+        let authorization = match bound {
+            Some(bound) => Some(bound.exchange(code, &verifier).await.map_err(|error| {
+                if error == "fresh-authentication-required" {
+                    "Sign in again to restore your identity."
+                } else {
+                    RETRY
+                }
+            })?),
+            None => None,
+        };
+        let credential = if authorization.is_some() {
+            None
+        } else {
+            Some(Api::exchange(&config.service_url, code, &verifier, &redirect).await?)
+        };
+        let api = match &authorization {
+            Some(auth) => Api::authorized(&config.service_url, auth.clone())?,
+            None => Api::new(&config.service_url, credential.as_ref().ok_or(RETRY)?)?,
+        };
         let account = api.me().await?;
         self.valid_restore(epoch)?;
         let current = api.current().await?;
-        let client = Client::new(&config.service_url, &credential).map_err(|_| RETRY)?;
+        let client = match &authorization {
+            Some(auth) => backup_client(&config.service_url, auth.clone()),
+            None => Client::new(&config.service_url, credential.as_ref().ok_or(RETRY)?),
+        }
+        .map_err(|_| RETRY)?;
         let recovered = client.recover().await.map_err(|error| match error {
+            buzz_nsec_backup::Error::FreshAuthenticationRequired => {
+                "Sign in again to restore your identity.".to_owned()
+            }
             buzz_nsec_backup::Error::HttpStatus(404) => UNAVAILABLE.to_owned(),
             // Not a private org, or no Buzz user role: no retry changes it.
             buzz_nsec_backup::Error::HttpStatus(403) => REFUSED.to_owned(),
+            buzz_nsec_backup::Error::Transport => OFFLINE.to_owned(),
             _ => RETRY.to_owned(),
         })?;
         let (candidates, failed_count) = candidates(recovered);
@@ -880,7 +995,8 @@ impl NsecBackupHost {
             .ok_or(CANCELED)?;
         attempt.candidates = candidates;
         attempt.current = current;
-        attempt.credential = Some(credential);
+        attempt.credential = credential;
+        attempt.authorization = authorization;
         attempt.subject = Some(account.subject);
         Ok(summary)
     }
@@ -907,7 +1023,7 @@ impl NsecBackupHost {
         }
     }
     async fn install(&self, identity: IdentityHost, id: &str, handle: &str) -> Result<String> {
-        let (pubkey, backup_id, credential, subject, current, admission, epoch) = {
+        let (pubkey, backup_id, credential, authorization, subject, current, admission, epoch) = {
             let mut state = self.state.lock().map_err(|_| CANCELED)?;
             if state.closed {
                 return Err(CANCELED.into());
@@ -923,13 +1039,18 @@ impl NsecBackupHost {
                 .iter()
                 .find(|key| key.handle == handle)
                 .ok_or("Choose an identity to restore")?;
-            let credential = attempt.credential.clone().ok_or(CANCELED)?;
+            let credential = attempt.credential.clone();
+            let authorization = attempt.authorization.clone();
+            if credential.is_none() && authorization.is_none() {
+                return Err(CANCELED.into());
+            }
             let subject = attempt.subject.clone().ok_or(CANCELED)?;
             attempt.installing = true;
             (
                 key.pubkey.clone(),
                 key.backup_id.clone(),
                 credential,
+                authorization,
                 subject,
                 attempt.current.clone(),
                 attempt.admission.clone(),
@@ -938,7 +1059,10 @@ impl NsecBackupHost {
         };
         let result = async {
             let config = self.config.as_ref().as_ref().ok_or(UNAVAILABLE)?;
-            let api = Api::new(&config.service_url, &credential)?;
+            let api = match authorization {
+                Some(auth) => Api::authorized(&config.service_url, auth)?,
+                None => Api::new(&config.service_url, credential.as_ref().ok_or(CANCELED)?)?,
+            };
             if api.current().await? != current {
                 return Err("Your account identity changed. Sign in again.".into());
             }
@@ -1047,8 +1171,9 @@ fn candidates(recovered: Recovery) -> (Vec<Candidate>, usize) {
             {
                 return Err(RETRY.into());
             }
-            let mut scalar = SecretKey::from_byte_array(*backup.secret_key()).map_err(|_| RETRY)?;
-            let derived = PublicKey::from_secret_key(&Secp256k1::signing_only(), &scalar)
+            let mut scalar =
+                SecretKey::from_secret_bytes(*backup.secret_key()).map_err(|_| RETRY)?;
+            let derived = PublicKey::from_secret_key(&scalar)
                 .x_only_public_key()
                 .0
                 .to_string();
@@ -1091,11 +1216,42 @@ fn credential<'de, D: serde::Deserializer<'de>>(
     }
     Ok(value)
 }
+fn backup_client(
+    root: &str,
+    auth: crate::federated_identity::SessionAuthorization,
+) -> std::result::Result<Client, buzz_nsec_backup::Error> {
+    if let Some(token) = auth.bearer_token() {
+        return Client::bearer(root, token);
+    }
+    Client::authorized(
+        root,
+        Arc::new(move |request, method, url| {
+            let auth = auth.clone();
+            Box::pin(async move {
+                auth.authorize(request, method, &url)
+                    .await
+                    .map_err(|_| buzz_nsec_backup::Error::InvalidProof)
+            })
+        }),
+    )
+}
+/// Whether a 401 body says the session itself ended, rather than that a proof
+/// or request was refused. The code is `{"error":"…"}` or `{"error":{"code":"…"}}`.
+fn session_ended(body: &[u8]) -> bool {
+    let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
+    let code = value.get("error").and_then(|error| {
+        error
+            .as_str()
+            .or_else(|| error.get("code").and_then(|code| code.as_str()))
+    });
+    matches!(code, Some("session_required" | "session_expired"))
+}
 struct Api {
     http: reqwest::Client,
     root: String,
     header: reqwest::header::HeaderName,
     credential: reqwest::header::HeaderValue,
+    authorization: Option<crate::federated_identity::SessionAuthorization>,
 }
 impl Api {
     fn new(root: &str, credential: &str) -> Result<Self> {
@@ -1113,6 +1269,17 @@ impl Api {
             &Zeroizing::new(format!("Bearer {token}")),
         )
     }
+    fn authorized(
+        root: &str,
+        auth: crate::federated_identity::SessionAuthorization,
+    ) -> Result<Self> {
+        if let Some(token) = auth.bearer_token() {
+            return Self::bearer(root, token);
+        }
+        let mut api = Self::bearer(root, "unused")?;
+        api.authorization = Some(auth);
+        Ok(api)
+    }
     fn build(root: &str, header: reqwest::header::HeaderName, credential: &str) -> Result<Self> {
         let mut value = reqwest::header::HeaderValue::from_str(credential).map_err(|_| RETRY)?;
         value.set_sensitive(true);
@@ -1121,6 +1288,7 @@ impl Api {
             root: root.to_owned(),
             header,
             credential: value,
+            authorization: None,
         })
     }
     fn http(root: &str) -> Result<reqwest::Client> {
@@ -1159,7 +1327,7 @@ impl Api {
             .body(bytes::Bytes::from_owner(body))
             .send()
             .await
-            .map_err(|_| RETRY)?;
+            .map_err(|_| OFFLINE)?;
         let value: Exchange =
             serde_json::from_slice(&Self::body(response).await?).map_err(|_| RETRY)?;
         Ok(value.session_credential)
@@ -1169,22 +1337,40 @@ impl Api {
         path: &str,
         post: bool,
     ) -> std::result::Result<Zeroizing<Vec<u8>>, ReadError> {
-        let url = format!("{}{path}", self.root);
+        let url = url::Url::parse(&format!("{}{path}", self.root)).map_err(|_| RETRY)?;
         let request = if post {
             self.http
-                .post(url)
+                .post(url.clone())
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body("{}")
         } else {
-            self.http.get(url)
+            self.http.get(url.clone())
         };
-        let response = request
-            .header(&self.header, &self.credential)
-            .send()
-            .await
-            .map_err(|_| RETRY)?;
+        let request = match &self.authorization {
+            Some(auth) => auth
+                .authorize(request, if post { "POST" } else { "GET" }, &url)
+                .await
+                .map_err(|_| RETRY)?,
+            None => request.header(&self.header, &self.credential),
+        };
+        let response = request.send().await.map_err(|_| ReadError::Unreachable)?;
         match response.status() {
-            reqwest::StatusCode::UNAUTHORIZED => return Err(ReadError::SignedOut),
+            reqwest::StatusCode::UNAUTHORIZED => {
+                if self.authorization.is_some() {
+                    let mut response = response;
+                    let mut bytes = Vec::new();
+                    while let Some(chunk) = response.chunk().await.map_err(|_| RETRY)? {
+                        if chunk.len() > 4096 - bytes.len() {
+                            return Err(ReadError::Other);
+                        }
+                        bytes.extend_from_slice(&chunk);
+                    }
+                    if !session_ended(&bytes) {
+                        return Err(ReadError::Other);
+                    }
+                }
+                return Err(ReadError::SignedOut);
+            }
             reqwest::StatusCode::FORBIDDEN => return Err(ReadError::NotOffered),
             _ => {}
         }
@@ -1266,10 +1452,7 @@ pub(crate) fn nsec_backup_confirmed(
     host: tauri::State<'_, NsecBackupHost>,
     pubkey: String,
 ) -> bool {
-    match (host.config.as_ref(), host.root.as_ref()) {
-        (Some(config), Some(root)) => persistence::confirmed(root, config, &pubkey),
-        _ => false,
-    }
+    host.receipt(&pubkey)
 }
 /// The ticket of the pass this handoff starts, if any.
 #[tauri::command]

@@ -55,7 +55,14 @@ import type {
   RegisteredAccountAction,
 } from "../../features/account-actions/service";
 import type { Communities } from "../../features/communities/service";
+import type { EventData } from "../../features/relay/events";
 import styles from "./ProfileButton.module.css";
+import * as communityApi from "../../features/communities/api";
+import {
+  deviceTimeZone,
+  reconcileProfile,
+} from "../../features/profiles/share-time-zone";
+import { TimeZoneChangePrompt } from "../../features/profiles/TimeZoneChangePrompt";
 
 const noSubscription = () => () => {};
 // The parent row retains the icon for the saved appearance preference.
@@ -73,6 +80,7 @@ export function ProfileButton({
   accountActions,
   appearance,
   settingsSelected,
+  settingsOpen = false,
   pluginRecommendations = 0,
   onSettings,
 }: {
@@ -80,6 +88,8 @@ export function ProfileButton({
   accountActions: AccountActionsService;
   appearance: Appearance;
   settingsSelected: boolean;
+  /** Settings is open over the shell, where a toast would cover its controls. */
+  settingsOpen?: boolean;
   pluginRecommendations?: number;
   /** Opens Settings, optionally at one of its own sections. */
   onSettings(section?: "profile" | "plugins"): void;
@@ -109,8 +119,11 @@ export function ProfileButton({
     online: "Online",
     away: "Away",
     offline: "Offline",
-    unknown: "Status unavailable",
+    unknown: "Availability unknown",
   }[observed];
+  // The unknown label already names the control.
+  const availabilityName =
+    observed === "unknown" ? label : `Availability: ${label}`;
   const [statusChange, setStatusChange] = useState<{
     target: "online" | "away" | "offline";
     session: typeof session;
@@ -167,27 +180,108 @@ export function ProfileButton({
     readLiveStatus,
     readLiveStatus,
   );
-  useEffect(() => {
+  const reconcilable =
+    !!profiles &&
+    !!viewer &&
+    !!selected &&
+    connection.status === "ready" &&
+    roster?.state === "verified" &&
+    (liveStatus === "connected" || liveStatus === "unavailable");
+  const readFederated = () => session?.live.snapshot()?.federated === true;
+  // Re-renders when the socket's admission changes; each check reads it live,
+  // so a renewal that clears it stops a write already queued.
+  useSyncExternalStore(
+    session?.live.subscribe ?? noSubscription,
+    readFederated,
+    readFederated,
+  );
+  // The viewer's verified profile only once checked under the current
+  // authority, and only on a community that admitted this device through its
+  // own federated authorization: a head restored from disk, or a relay's
+  // say-so alone, never renames anyone.
+  const checkedVerified = () => {
     if (
-      !profiles ||
       !viewer ||
-      connection.status !== "ready" ||
-      roster?.state !== "verified" ||
-      (liveStatus !== "connected" && liveStatus !== "unavailable")
+      !selected ||
+      !readFederated() ||
+      !profiles?.verifiedEvidence?.()?.checked.has(viewer)
     )
-      return;
+      return undefined;
+    const verified = profiles.snapshot().get(viewer)?.verified;
+    return verified?.status === "checked" ? verified : undefined;
+  };
+  // What the reconciler compares: the retained kind:0 and the checked names.
+  const readReconcileKey = () => {
+    const verified = checkedVerified();
+    return JSON.stringify([
+      viewer && profiles?.event?.(viewer)?.id,
+      verified?.displayName,
+      verified?.fullName,
+      verified?.username,
+    ]);
+  };
+  const reconcileKey = useSyncExternalStore(
+    profiles?.subscribe ?? noSubscription,
+    readReconcileKey,
+    readReconcileKey,
+  );
+  const reconcile = useEffectEvent(
+    (read: Promise<readonly EventData[]>, signal: AbortSignal) => {
+      if (!selected || !viewer || !session) return;
+      void reconcileProfile({
+        community: selected,
+        viewer,
+        communities,
+        read,
+        inspect: () => communityApi.inspectProfile(selected, session),
+        signal,
+        zone: deviceTimeZone(),
+        verified: checkedVerified,
+        publish: (profile, existing, handle, after, protect) =>
+          communityApi.publishProfile(
+            selected,
+            profile,
+            existing,
+            handle,
+            after,
+            protect,
+          ),
+      });
+    },
+  );
+  useEffect(() => {
+    if (!reconcilable || !profiles || !viewer || !session) return;
+    // Each roster change re-reads at this authority boundary.
+    void roster;
+    // The reconciler compares against the viewer's own verified profile, so
+    // it is always read and followed.
+    void profiles.ensure([viewer], "background").catch(() => {});
     // Roster setup can cancel earlier reads, and disk hydration can hold an old
     // profile. Refresh once at this authority boundary through the same session.
     const controller = new AbortController();
-    void session
-      .read([{ kinds: [0], authors: [viewer], limit: 5 }], {
-        priority: "background",
-        fresh: true,
-        signal: controller.signal,
-      })
-      .catch(() => {});
+    const read = session.read([{ kinds: [0], authors: [viewer], limit: 5 }], {
+      priority: "background",
+      fresh: true,
+      signal: controller.signal,
+    });
+    read.catch(() => {});
+    // This fresh read triggers the background profile reconciler; a strong
+    // read just before publishing supplies what is published.
+    reconcile(read, controller.signal);
     return () => controller.abort();
-  }, [profiles, viewer, connection.status, session, roster, liveStatus]);
+  }, [reconcilable, profiles, viewer, session, roster]);
+  // A changed kind:0 (another device, a save) or a newly checked verified
+  // name reconciles again from what is retained in memory.
+  useEffect(() => {
+    if (!reconcilable || !profiles || !viewer) return;
+    void reconcileKey;
+    const event = profiles.event?.(viewer);
+    // Finding no profile is the fresh read's to conclude.
+    if (!event) return;
+    const controller = new AbortController();
+    reconcile(Promise.resolve([event]), controller.signal);
+    return () => controller.abort();
+  }, [reconcilable, reconcileKey, profiles, viewer]);
   const profile = selected ? communityProfile : localProfile;
   const displayName = profile?.name.trim();
   const name =
@@ -225,6 +319,12 @@ export function ProfileButton({
   const ActionDialog = actions.find(
     (action) => action === selectedAction,
   )?.component;
+  const renderAction = (action: RegisteredAccountAction) => (
+    <MenuItem key={action.key} onClick={() => setSelectedAction(action)}>
+      <MenuIcon>{action.icon ?? <PlugIcon size={17} />}</MenuIcon>
+      {action.title}
+    </MenuItem>
+  );
   const accountLabel = useId();
   const statusUnavailable = useId();
   const avatar = (
@@ -282,7 +382,7 @@ export function ProfileButton({
                   aria-label={
                     viewer
                       ? observed === "unknown"
-                        ? "Your status is unavailable"
+                        ? "Your availability is unknown"
                         : `Your status: ${label}`
                       : "Your avatar"
                   }
@@ -330,7 +430,7 @@ export function ProfileButton({
                 <MenuRoot modal={false}>
                   <span className={styles.availability} data-status={observed}>
                     <MenuTrigger
-                      aria-label={`Availability: ${label}${pending ? `, updating to ${currentChange.target}` : ""}`}
+                      aria-label={`${availabilityName}${pending ? `, updating to ${currentChange.target}` : ""}`}
                       render={
                         <Button variant="subtle" size="xs">
                           {pending && (
@@ -396,7 +496,7 @@ export function ProfileButton({
               role="alert"
               className="mx-3 my-2 max-w-56 text-body-sm text-danger"
             >
-              Could not confirm your status. Try again.
+              Could not confirm your availability. Try again.
             </p>
           )}
           {presence.error && (
@@ -504,11 +604,15 @@ export function ProfileButton({
           </MenuSubmenu>
           <PluginUpdatesMenu
             recommendations={pluginRecommendations}
+            returnFocus={() => profileTrigger.current}
             onManage={() => {
               handoff.current = true;
               onSettings("plugins");
             }}
           />
+          {actions
+            .filter((action) => action.placement === "before-settings")
+            .map(renderAction)}
           <MenuItem
             aria-current={settingsSelected ? "page" : undefined}
             onClick={() => {
@@ -526,18 +630,40 @@ export function ProfileButton({
               </MenuTrailing>
             )}
           </MenuItem>
-          {actions.length > 0 && <MenuSeparator />}
-          {actions.map((action) => (
-            <MenuItem
-              key={action.key}
-              onClick={() => setSelectedAction(action)}
-            >
-              <MenuIcon>{action.icon ?? <PlugIcon size={17} />}</MenuIcon>
-              {action.title}
-            </MenuItem>
-          ))}
+          {actions.some((action) => action.placement !== "before-settings") && (
+            <MenuSeparator />
+          )}
+          {actions
+            .filter((action) => action.placement !== "before-settings")
+            .map(renderAction)}
         </MenuPopup>
       </MenuRoot>
+      {profiles &&
+        selected &&
+        viewer &&
+        connection.scope &&
+        connection.status === "ready" && (
+          <TimeZoneChangePrompt
+            key={connection.scope}
+            communities={communities}
+            community={selected}
+            viewer={viewer}
+            scope={connection.scope}
+            saved={communityProfile?.tz}
+            hidden={settingsOpen}
+            inspect={() => communityApi.inspectProfile(selected, session)}
+            publish={(profile, existing, handle, after, protect) =>
+              communityApi.publishProfile(
+                selected,
+                profile,
+                existing,
+                handle,
+                after,
+                protect,
+              )
+            }
+          />
+        )}
       {ActionDialog && (
         <ActionDialog
           open

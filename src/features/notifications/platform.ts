@@ -12,8 +12,13 @@ export type NotificationPresentation = Readonly<{
 export interface NotificationPlatform {
   readonly label: string;
   readonly systemManaged?: boolean;
+  /** The system prompt needs no user gesture, so Buzz may send it once on
+   * its own. */
+  readonly requestsAutomatically?: boolean;
   permission(): Promise<NotificationPermissionState>;
   requestPermission(): Promise<NotificationPermissionState>;
+  /** Opens this app's notification settings, where a denial can be undone. */
+  openSettings?(): Promise<void>;
   show(
     item: NotificationPresentation,
     activate: () => void,
@@ -41,6 +46,7 @@ export function createNotifications(): NotificationPlatform {
   return {
     label: "Desktop notifications",
     systemManaged: !macOS,
+    requestsAutomatically: macOS,
     // macOS uses Dock's UNUserNotificationCenter authorization source. Other
     // desktop backends have no permission query in this bridge.
     permission: () =>
@@ -51,6 +57,9 @@ export function createNotifications(): NotificationPlatform {
       macOS
         ? invoke<NotificationPermission>("request_notification_access")
         : Promise.resolve("unknown"),
+    ...(macOS && {
+      openSettings: () => invoke<void>("open_notification_settings"),
+    }),
     async show(item, activate, failed) {
       if (disposed) throw new Error("Desktop notifications have stopped");
       // Native admission explicitly returns the ID it withdrew. Match that ID,

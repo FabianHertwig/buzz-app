@@ -1,3 +1,4 @@
+import { isStableArray } from "../../shared/freeze-array.ts";
 import { scopeKeys, type NamingIdentity } from "./policy";
 import type { NameProvider, NameSource, NamingPolicy } from "./service";
 import type { LocalAgents } from "../agents/local";
@@ -11,8 +12,9 @@ function sameCommunity(left: string, right: string) {
   }
 }
 
-// A frozen candidate array, such as a channel's member list, cannot change, so
-// its normalized scope is kept instead of sorting and joining it per lookup.
+// A stable candidate array (frozen or published through publishStable), such as
+// a channel's member list, never changes, so its normalized scope is kept
+// instead of sorting and joining it per lookup.
 const normalized = new WeakMap<
   readonly string[],
   { selected: ReadonlySet<string>; selection: readonly string[]; id: string }
@@ -23,7 +25,7 @@ function normalize(candidates: readonly string[]) {
     const selected = new Set(candidates.map((key) => key.toLowerCase()));
     const selection = [...selected].sort();
     scope = { selected, selection, id: selection.join(":") };
-    if (Object.isFrozen(candidates)) normalized.set(candidates, scope);
+    if (isStableArray(candidates)) normalized.set(candidates, scope);
   }
   return scope;
 }
@@ -57,6 +59,9 @@ export function createNameProvider(
               string,
               ReturnType<ReturnType<NamingPolicy["resolve"]>["get"]>
             >;
+            // The scope's keys with a name: those without one cannot label
+            // or collide, so an outside lookup does not pay for them.
+            named?: readonly string[];
           }
         >;
       }
@@ -218,11 +223,23 @@ export function createNameProvider(
             outsiders.delete(outsiders.keys().next().value);
         }
         outsiders.set(id, scoped);
-        if (!scoped.labels.has(key))
+        if (!scoped.labels.has(key)) {
+          if (!scoped.named) {
+            const { identities } = current(source);
+            const shown = new Set(
+              displayFacts?.map((fact) => fact.pubkey.toLowerCase()),
+            );
+            scoped.named = [...selected].filter(
+              (member) => identities.has(member) || shown.has(member),
+            );
+          }
           scoped.labels.set(
             key,
-            resolveLabels(source, [...selected, key], displayFacts).get(key),
+            resolveLabels(source, [...scoped.named, key], displayFacts).get(
+              key,
+            ),
           );
+        }
         return scoped.labels.get(key);
       };
       return (pubkey) => {

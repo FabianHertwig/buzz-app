@@ -58,9 +58,11 @@ export type BrowserStatus = Readonly<{
   error: string | null;
   /** A step to take elsewhere, such as approving an app in the web browser. */
   notice?: string | null;
+  /** The page asked to open a page in the web browser, which `open` opens. */
+  held?: boolean;
 }>;
 
-export type BrowserAction = "back" | "forward" | "reload";
+export type BrowserAction = "back" | "forward" | "reload" | "open";
 
 export interface BrowserPlatform {
   readonly available: boolean;
@@ -92,7 +94,11 @@ export interface BrowserPlatform {
 }
 
 /** A page the browser view shows in place of the website when attach fails. */
-export type BrowserViewerPage = "denied" | "unavailable";
+export type BrowserViewerPage =
+  | "denied"
+  | "unavailable"
+  | "sign-in"
+  | "device-bound";
 
 /** An attach failure. `page` names a panel page to show instead of the error bar. */
 export class BrowserAttachError extends Error {
@@ -105,7 +111,12 @@ export class BrowserAttachError extends Error {
   }
 }
 
-const VIEWER_PAGES: readonly string[] = ["denied", "unavailable"];
+const VIEWER_PAGES: readonly string[] = [
+  "denied",
+  "unavailable",
+  "sign-in",
+  "device-bound",
+];
 
 // Native attach rejects with `{ message, page? }`; older paths reject with a string.
 function attachError(error: unknown): unknown {

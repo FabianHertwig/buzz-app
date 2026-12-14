@@ -42,14 +42,18 @@ function segment(
   return `M${x},${y + height}V${y + r}Q${x},${y} ${x + r},${y}H${x + width - r}Q${x + width},${y} ${x + width},${y + r}V${y + height}Z`;
 }
 
-/** Cost per day, stacked by series, with each day's breakdown on hover. */
+/** Cost per day, or per week, stacked by series, with each one's breakdown
+ * on hover. */
 export function DailyCostChart({
   days,
+  weekly = false,
   series,
 }: {
   days: readonly Day[];
+  weekly?: boolean;
   series: readonly Series[];
 }) {
+  const unit = weekly ? "Weekly" : "Daily";
   const frame = useRef<HTMLDivElement>(null);
   const [width, setWidth] = useState(0);
   const [hovered, setHovered] = useState<number>();
@@ -115,7 +119,12 @@ export function DailyCostChart({
       )}
       <div ref={frame} className={styles.plot} style={{ blockSize: HEIGHT }}>
         {width > 0 && (
-          <svg width={width} height={HEIGHT} role="img" aria-label="Daily cost">
+          <svg
+            width={width}
+            height={HEIGHT}
+            role="img"
+            aria-label={`${unit} cost`}
+          >
             {y.ticks(4).map((tick) => (
               <g key={tick}>
                 <line
@@ -240,16 +249,16 @@ export function DailyCostChart({
           aria-controls={table}
           onClick={() => setFigures((shown) => !shown)}
         >
-          {figures ? "Hide daily figures" : "Show daily figures"}
+          {figures ? "Hide" : "Show"} {unit.toLowerCase()} figures
           <CaretDownIcon aria-hidden="true" />
         </Button>
       </div>
       {/* Screen readers have the table either way. */}
       <table id={table} className={figures ? styles.figures : "sr-only"}>
-        <caption className="sr-only">Daily cost</caption>
+        <caption className="sr-only">{unit} cost</caption>
         <thead>
           <tr>
-            <th scope="col">Day</th>
+            <th scope="col">{weekly ? "Week" : "Day"}</th>
             {stacked &&
               series.map((line) => (
                 <th key={line.key} scope="col">

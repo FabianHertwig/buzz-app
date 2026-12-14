@@ -1,4 +1,4 @@
-import { useEffect, useRef, useSyncExternalStore } from "react";
+import { type ReactNode, useEffect, useRef, useSyncExternalStore } from "react";
 import { Button } from "../../shared/design-system/ui/Button";
 import type { Recovery } from "./builderlab-account";
 import { OnboardingBack } from "./OnboardingBack";
@@ -14,6 +14,7 @@ export function KeyRestore({
   onLost,
   onImport,
   onInstalled,
+  next,
 }: {
   recovery: Recovery;
   expectedPubkey: string;
@@ -22,6 +23,8 @@ export function KeyRestore({
   onLost?: (() => void) | undefined;
   onImport: () => void;
   onInstalled: () => void;
+  /** What first run does after the restore, shown above the actions. */
+  next?: ReactNode;
 }) {
   const state = useSyncExternalStore(recovery.subscribe, recovery.snapshot);
   const candidate =
@@ -57,8 +60,9 @@ export function KeyRestore({
         ? state.candidates.length === 0
           ? "We couldn’t find a key backup in this Builderlab account. If you have a copy of your private key, you can enter it instead."
           : "We found backups, but none contains the key linked to your account. Enter your private key to continue."
-        : failed
-          ? "Try again, or enter your private key if you have a copy."
+        : state?.status === "error"
+          ? // Native names the cause: canceled, timed out, offline or a retry.
+            `${state.error} Or enter your private key if you have a copy.`
           : saving
             ? "Restoring your key…"
             : canceling
@@ -67,6 +71,7 @@ export function KeyRestore({
   return (
     <OnboardingScreen
       labelledBy="welcome-title"
+      next={next}
       intro={
         <>
           <h1

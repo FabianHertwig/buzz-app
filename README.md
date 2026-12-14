@@ -5,63 +5,56 @@ app for team chat and AI agents: join a community, talk in channels and direct
 messages, and run agents such as Claude, Codex, Goose or Pi on your own
 computer that answer you right in the conversation.
 
-![A Buzz chat with an agent replying](docs/assets/readme/solo-chat.png)
-
-> [!IMPORTANT]
-> **Buzz 1.0 is in beta.** Buzz 0.X is still available and supported in
-> [block/buzz](https://github.com/block/buzz).
+[![A 38-second demo of Buzz: an agent answers a question in a team channel, then a chat with two agents is shared with that channel](docs/assets/readme/demo.webp)](https://buzz.xyz/#demo)
 
 ## Get started
 
 ### 1. Download
 
-Get the newest build from the [releases page](https://github.com/block/buzz-app/releases).
-
-| Platform | Download | Notes |
-| --- | --- | --- |
-| macOS (Apple Silicon) | `Buzz_…_aarch64.dmg` | Signed and notarized. |
-| macOS (Intel) | `Buzz_…_x64.dmg` | Signed and notarized. |
-| Windows (x64) | `Buzz_…_x64_unsigned.exe` | Not code-signed, so Windows SmartScreen warns you before it runs. |
-| Linux (x64) | `Buzz_…_amd64.deb` or `Buzz_…_x86_64.AppImage` | Built on Ubuntu 24.04. |
-
-Once installed, Buzz updates itself. You can also check from
-**Settings → Software updates**.
+Download the latest release from [buzz.xyz](https://buzz.xyz) or view
+[all releases](https://github.com/block/buzz-app/releases). Available for
+macOS, Windows and Linux.
 
 ### 2. Set up your identity
 
-![The first-launch screen](docs/assets/readme/identity-setup.png)
+<img src="docs/assets/readme/identity-setup.png" alt="The first-launch screen" width="640">
 
 Your identity is a private key that Buzz keeps in your system's secure storage,
 such as the macOS Keychain. On first launch, pick one:
 
-- **Create a new identity** to start fresh.
-- **Continue with your Buzz identity** brings your identity over from Buzz 0.X
-  in one click, so you can rejoin your communities. It only appears if Buzz 0.X
-  is installed on this computer, and macOS may ask you to allow Keychain access.
-- **Use an existing key** to paste a private key (`nsec1…`), for example from
-  **Identity details** in Buzz 0.X on another computer.
+- **Create account** signs you up with your email. Buzz makes your key and backs
+  it up to the account.
+- **Sign in** opens the key your account holds. On a new computer that works
+  only if the key was backed up.
+- **Join with an invite link** starts with a community's address or invite link. A
+  community Buzz hosts takes you to sign-in. Any other community also lets you
+  skip the account with **Use an existing key**: paste a private key
+  (`nsec1…`), for example from **Identity details** in Buzz 0.X.
 
-**Save a copy of your key now.** Buzz doesn't back it up for you. Open
-**Settings → Identity**, choose **Copy private key**, and store it somewhere
-safe, such as a password manager. Without it you can't get your identity back
-on another computer.
+Coming from Buzz 0.X on this computer? **Join with an invite link** offers to bring its
+identity over in one click. **Create account** and **Sign in** bring it over
+only when the account has no key yet; an account that already has one keeps
+its own. macOS may ask you to allow Keychain access.
+
+**Check that your key is backed up.** Setup can finish without a backup, even
+with an account. Open **Settings → Buzz → Identity**: if it doesn't say
+"A backup is saved with" your account, click your private key, choose
+**Copy**, and keep it somewhere safe, such as a password manager. Without a
+backup or a copy you can't get your identity back on another computer.
 
 ### 3. Join a community
 
-Open your invite link and choose **Accept invite in Buzz**, or paste the link
-into the **Join a community** screen and click **Join**. If the link opens
-Buzz 0.X instead, paste it. Already a member from Buzz 0.X? Paste the
-community's address, such as `https://feedback.communities.buzz.xyz`. Add more
-communities later from the community button in the top-right corner →
-**Join a community**.
+After setup, Buzz asks you to **Connect to a community**: paste an invite link
+or a community's address. Later, use **Join a community** in the community
+picker, or open an invite link and choose **Accept invite in Buzz**. Coming from
+Buzz 0.X, Buzz also offers to import the communities you were in.
 
-**No invite?** Paste the Buzz feedback community's invite,
-`https://feedback.communities.buzz.xyz/invite/v2.yC8ZZIz5vwWCZYo2RRheuY1a0IKZRTXvxTmK7vIFIIY`,
-create one with **Create a community** (or at [buzz.xyz](https://buzz.xyz)), or
-[run your own relay](https://github.com/block/buzz#i-want-my-own-hosted-relay)
-from block/buzz.
+**No invite?** Join the [Buzz community](https://buzz.communities.buzz.xyz/invite/v2.EeLHaUAe23P7qK0NuWnsdfnH-6L0wJLDnnzpFzrG7rQ),
+start your own with **Or create a community** (needs an account) or at
+[buzz.xyz](https://buzz.xyz), or
+[run your own relay](https://github.com/block/buzz#i-want-my-own-hosted-relay).
 
-![The Join a community screen](docs/assets/readme/join-community.png)
+<img src="docs/assets/readme/join-community.png" alt="The Connect to a community screen" width="640">
 
 ### 4. Add your first agent
 
@@ -70,52 +63,58 @@ Open **Agents** in the app dock and choose **Create your first agent** (or
 first. Give the agent a name, pick a **Harness**, and optionally choose a model
 and write instructions. Then click **Create agent**.
 
-![Creating an agent](docs/assets/readme/create-agent.png)
+<img src="docs/assets/readme/create-agent.png" alt="Creating an agent" width="400">
 
 | Harness | Platforms | What you need |
 | --- | --- | --- |
-| Claude | macOS, Linux | A Claude account. Click **Install Claude** to download Buzz's own copy (about 250 MB), then **Sign in** in your browser. It shares settings with the `claude` in your terminal but doesn't change it. |
-| Codex | macOS, Linux | A ChatGPT or OpenAI account. Click **Install Codex** (about 130 MB), then **Sign in** in your browser. |
+| Claude | macOS, Linux | An Anthropic API key, unless Claude already works on this computer. Click **Install integration** to download Buzz's own copy (about 250 MB), then **Add Claude API key**. It shares settings with the `claude` in your terminal but doesn't change it. |
+| Codex | macOS, Linux | A ChatGPT or OpenAI account. Click **Install integration** (about 130 MB), then **Sign in** in your browser. |
 | Goose | macOS, Linux, Windows | Included with Buzz. Choose a model provider and enter its key in **Settings → Agent setup → Harness defaults → Goose**. Providers that sign in through goose instead need `goose configure` from the separate goose CLI. |
 | Pi | macOS, Linux, Windows | Node.js 22.19 or later. Turn on **Pi** in **Settings → Plugins** first. Click the model, choose a provider, paste its **API key**, and click **Save to Pi**. Providers that sign in another way need `pi`, then `/login`, in your terminal. |
 
-The install and sign-in buttons appear in the create dialog's **Model** row, and
-in **Settings → Agent setup → Harness defaults**. Agents run on your computer
+The install and sign-in buttons appear in the create dialog, beside
+**Harness** or in the **Model** row, and in
+**Settings → Agent setup → Harness defaults**. Agents run on your computer
 while Buzz is open. They work in `~/.buzz` by default and can run commands and
 edit files there.
 
 ### 5. Talk to it
 
-- **New chat:** click **+** at the top of the Messages sidebar, beside
-  **All / Solo / Team**, and choose **New chat**. Your default agent is tagged
-  for you; type a message and send.
+- **New chat:** click **+** at the bottom of the Messages sidebar and choose
+  **New chat**. Your default agent is tagged for you; type a message and send.
 - **Direct message:** open the agent's profile and click **Message**.
 - **In a channel:** @mention the agent. If it isn't in the channel yet, Buzz
   asks whether to **Invite** it.
 
 ### 6. Use the command line (optional)
 
-Buzz includes the `buzz` command line client at
-`/Applications/Buzz.app/Contents/Resources/bin/buzz`, so scripts and agents need
-no separate install. To run it as `buzz`, link it into your `PATH`:
+Buzz includes the `buzz` command line client, so scripts and agents need no
+separate install. On macOS and Linux (except the AppImage), Buzz links it to
+`~/.local/bin/buzz` each time it starts. If your shell doesn't find `buzz`, add
+that folder to your `PATH` in `~/.zshrc` or `~/.bashrc`:
 
 ```sh
-mkdir -p ~/.local/bin
-ln -sf /Applications/Buzz.app/Contents/Resources/bin/buzz ~/.local/bin/buzz
+export PATH="$HOME/.local/bin:$PATH"
 ```
+
+On Windows, the installer adds it to your `PATH`; open a new terminal after
+installing.
 
 ## Preview limitations
 
-- Builds come straight from `main`; there's no stable release channel yet.
+- Releases ship every few days, and Buzz changes fast. Previews of `main`, built
+  every two hours, are on the
+  [releases page](https://github.com/block/buzz-app/releases) for anyone who
+  wants them earlier.
 - Updates can break plugins (see [Plugins](#plugins)).
 - The Windows installer is unsigned, and Intel macOS, Windows and Linux get
   less testing than Apple Silicon macOS.
 - Claude and Codex agents need macOS or Linux. Goose and Pi work everywhere.
-- Buzz doesn't back up your key, so keep your own copy (see step 2).
-- Bringing your identity over from Buzz 0.X doesn't bring your communities
-  (rejoin them in step 3) or your agents. On the Agents page, bring agents
-  with **Import them now** or **New agent → Import an agent**, and teams with
-  **New team → Import a team**.
+- Unless **Settings → Buzz → Identity** says your key is backed up, keep your
+  own copy (step 2).
+- Bringing your identity over from Buzz 0.X doesn't bring your agents. On the
+  Agents page, bring them with **Import them now** or
+  **New agent → Import an agent**, and teams with **New team → Import a team**.
 
 ## Plugins
 
@@ -131,7 +130,7 @@ Some parts change less than others:
 - **Likely to break:** reading relay data, anything added to conversations or
   the sidebar, agent hooks, and UI added to pages Buzz owns.
 
-See [plugin architecture](docs/plugin-architecture.md) to build one.
+See [plugins](docs/plugins.md) to build one.
 
 ## Build from source
 
@@ -143,19 +142,26 @@ bin/just desktop
 
 Hermit in `bin/` pins every tool. Desktop builds also need the
 [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/). See
-[contributing](docs/contributing.md) for development setup, live relay
-development, testing and hooks, and [plugin architecture](docs/plugin-architecture.md)
+[contributing](CONTRIBUTING.md) for development setup, live relay
+development, testing and hooks, and [plugins](docs/plugins.md)
 to build plugins.
 
 ## Project resources
 
-- [Contributing](docs/contributing.md)
-- [Plugin architecture and the `buzzodz` CLI](docs/plugin-architecture.md)
+Buzz's open-source code is split across these repositories:
+
+- [block/buzz](https://github.com/block/buzz): the relay and the web pages it serves (invite links, repositories, admin), NIP specifications, shared Rust crates, the `buzz` CLI and the agent harness
+- [block/buzz-app](https://github.com/block/buzz-app): this desktop and web app
+- [block/buzz-mobile](https://github.com/block/buzz-mobile): the iOS and Android app
+- [block/buzz-plugins](https://github.com/block/buzz-plugins): a directory of publicly installable Buzz plugins
+
+- [Contributing](CONTRIBUTING.md)
+- [Plugins](docs/plugins.md)
 - [Contextual identity names: cross-client spec and fixtures](src/bundled/identity-naming/README.md)
 - [Mention rules: cross-client spec and fixtures](src/bundled/mentions/README.md)
-- [Buzz feedback community invite](https://feedback.communities.buzz.xyz/invite/v2.yC8ZZIz5vwWCZYo2RRheuY1a0IKZRTXvxTmK7vIFIIY)
 - [@buzzdotxyz on X](https://x.com/buzzdotxyz)
 - [Project leads](CODEOWNERS)
+- [Security policy](SECURITY.md)
 - [Governance](GOVERNANCE.md)
 - [Apache-2.0 license](LICENSE)
 - [Source attribution](NOTICE.md)

@@ -1,5 +1,6 @@
 //! Installation and settings never execute plugin code. Both desktop and CLI use this crate.
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use cap_fs_ext::DirExt as _;
 use nostr::{
     event::{Event, EventBuilder, FinalizeEvent, Kind, Tag},
     key::{Keys, SecretKey},
@@ -14,9 +15,12 @@ use std::{
 };
 
 pub mod access;
+pub mod automatic;
+pub mod gateway;
 pub mod imports;
 pub mod managed;
 mod migrate_agent_flag;
+pub mod trust;
 
 pub type Result<T> = std::result::Result<T, String>;
 pub const LIMIT: u64 = 8 * 1024 * 1024;
@@ -34,6 +38,11 @@ pub struct Manifest {
     pub id: String,
     pub name: String,
     pub api_version: u32,
+    /// The oldest Buzz release the plugin runs on, as `MAJOR.MINOR.PATCH`. A Buzz
+    /// older than this refuses to install the plugin or update to it. A Buzz from
+    /// before this field rejects the manifest as an unknown field, so it refuses too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_buzz_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +67,20 @@ pub struct Discovery {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
 }
+/// The sections of an agent's base instructions that a plugin can replace:
+/// those marked `plugin` in `src/features/agent-harness/sections/index.ts`,
+/// which a test checks against this list. An ID never leaves this list: a
+/// section's earlier IDs stay when it is renamed, and its ID stays when the
+/// section goes or a plugin can no longer replace it. Every installed manifest is checked each time the installed
+/// plugins are read, so a removed ID would stop them all from loading.
+pub const AGENT_PROMPT_SECTIONS: &[&str] = &[
+    "callbacks",
+    "routing",
+    "publishing",
+    "progress",
+    "working-location",
+    "autonomy",
+];
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostGrants {
@@ -69,6 +92,10 @@ pub struct HostGrants {
     /// Execution targets may run these native agent types.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_execution: Vec<String>,
+    /// The plugin may give these sections of an agent's base instructions its
+    /// own text, in the conversations it manages.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agent_prompt_sections: Vec<String>,
     #[serde(default)]
     pub commands: Vec<HostCommand>,
     #[serde(default)]
@@ -85,6 +112,15 @@ pub struct HostGrants {
     /// access, without starting a program for it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub files: bool,
+    /// The plugin may also write, copy, link and remove files with the user's
+    /// own access; writes never go through a link. Needs `files`; bundled
+    /// plugins only.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub file_writes: bool,
+    /// Buzz's private folders that `host.deletePrivate` may delete in, by
+    /// name. Needs `fileWrites`; bundled plugins only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub private_folders: Vec<String>,
     /// Pathless temporary saves in host-selected private storage; no read access.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub managed_files: bool,
@@ -92,6 +128,19 @@ pub struct HostGrants {
     /// address, one hop at a time, with no cookies; never pages.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub public_images: bool,
+    /// `readPage` may read the preview fields of a web page on any public
+    /// HTTPS address, one hop at a time, with no cookies; never its HTML.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub public_pages: bool,
+    /// `host.webhookGateway` may read the gateway a community advertises in
+    /// its NIP-11 `webhook_gateway_api` and PUT integration settings there,
+    /// signed as the user.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub webhook_gateway: bool,
+    /// `deviceSettings.set` may change Buzz's own preferences on this device.
+    /// Every plugin can read them without it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub device_setting_writes: bool,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +190,42 @@ pub struct HostProcess {
     pub bundled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<ProcessArtifact>,
+    /// Run a copy the host installed under Buzz's shared data folder, at the
+    /// version the caller names, never one on PATH. Honored only in a
+    /// bundled plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub managed: Option<ManagedCopy>,
+    /// The process runs a local agent, so it may ask for the environment
+    /// variables local agents start with. Honored only in a bundled plugin.
+    #[serde(
+        default,
+        rename = "agentEnv",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub agent_env: bool,
+    /// The caller's first argument is the program, looked up on the PATH it
+    /// starts with, and the rest are its arguments. Honored only in a bundled
+    /// plugin, with no other program source and no declared arguments.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub chosen: bool,
+}
+/// A copy the host installs per version: `<dir>/<version>/<entry>` under
+/// Buzz's data folder for this OS, shared by every Buzz build on the computer.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedCopy {
+    pub dir: String,
+    /// The program's path inside a version folder; the program name by default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry: Option<String>,
+    /// Variables whose presence, never value, the plugin may check in the
+    /// environment the program would start with.
+    #[serde(default, rename = "envPresence", skip_serializing_if = "Vec::is_empty")]
+    pub env_presence: Vec<String>,
+    /// Variables naming a folder that `host.envFolder` may read from the
+    /// environment the program would start with. Bundled plugins only.
+    #[serde(default, rename = "envFolders", skip_serializing_if = "Vec::is_empty")]
+    pub env_folders: Vec<String>,
 }
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -188,6 +273,42 @@ fn valid_artifact(artifact: &ProcessArtifact) -> bool {
             && names.insert(name)
     })
 }
+/// One folder name, so a managed copy can't name a folder outside its own.
+fn valid_managed(managed: &ManagedCopy) -> bool {
+    let segment = |part: &str| {
+        !part.is_empty()
+            && part.len() <= 80
+            && part != "."
+            && part != ".."
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    };
+    let variables = |names: &[String]| {
+        names.len() <= 16
+            && names.iter().all(|name| {
+                (1..=64).contains(&name.len())
+                    && name.bytes().all(|byte| {
+                        byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                    })
+            })
+    };
+    valid_folder_name(&managed.dir)
+        && managed.entry.as_deref().is_none_or(|entry| {
+            let parts: Vec<_> = entry.split('/').collect();
+            parts.len() <= 4 && parts.into_iter().all(segment)
+        })
+        && variables(&managed.env_presence)
+        && variables(&managed.env_folders)
+}
+/// A folder name of lowercase letters, digits and `-`, as Buzz's data folder
+/// holds them.
+fn valid_folder_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
 fn valid_program(program: &str, args: &[String]) -> bool {
     !program.is_empty()
         && program.len() <= 80
@@ -199,7 +320,66 @@ fn valid_program(program: &str, args: &[String]) -> bool {
             .iter()
             .all(|argument| argument.len() <= 1024 && !argument.contains('\0'))
 }
+/// A Buzz version, compared by its `MAJOR.MINOR.PATCH` core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct BuzzVersion(u64, u64, u64);
+impl BuzzVersion {
+    /// A release version as a manifest names it: `1.2.0`, with no prerelease or build.
+    pub fn release(text: &str) -> Option<Self> {
+        let mut parts = text.split('.').map(|part| {
+            let digits = !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+            let canonical = part == "0" || !part.starts_with('0');
+            (digits && canonical && part.len() <= 9)
+                .then(|| part.parse().ok())
+                .flatten()
+        });
+        let version = Self(parts.next()??, parts.next()??, parts.next()??);
+        parts.next().is_none().then_some(version)
+    }
+    /// The running app's version, as Tauri reports it. A prerelease counts as its
+    /// release (`1.2.0-preview.3` as `1.2.0`), so the previews and betas of the
+    /// release that adds a feature can install plugins that need it.
+    pub fn app(text: &str) -> Option<Self> {
+        Self::release(text.split(['-', '+']).next()?)
+    }
+}
+impl std::fmt::Display for BuzzVersion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}.{}.{}", self.0, self.1, self.2)
+    }
+}
+/// Why plugin `name` cannot `action` on Buzz `app`, when its `min` is newer.
+fn needs_newer_buzz(
+    name: &str,
+    min: Option<&str>,
+    app: Option<BuzzVersion>,
+    action: &str,
+) -> Option<String> {
+    match (app, min.and_then(BuzzVersion::release)) {
+        (Some(app), Some(required)) if app < required => Some(format!(
+            "{name} needs Buzz {required} or later, and this is Buzz {app}. Update Buzz to {action} it."
+        )),
+        _ => None,
+    }
+}
 impl Manifest {
+    /// Refuses a plugin that needs a newer Buzz than `app`. This is separate from
+    /// `validate`, which also checks every installed plugin on each read: a plugin
+    /// installed before a downgrade must not stop the others from loading.
+    pub fn check_buzz_version(&self, app: Option<BuzzVersion>) -> Result<()> {
+        match needs_newer_buzz(&self.name, self.min_buzz_version.as_deref(), app, "install") {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
+    /// Refuses to run an installed plugin that needs a newer Buzz than `app`, as
+    /// after Buzz was downgraded. The installed copy is kept for when Buzz is updated.
+    fn check_buzz_version_to_run(&self, app: Option<BuzzVersion>) -> Result<()> {
+        match needs_newer_buzz(&self.name, self.min_buzz_version.as_deref(), app, "run") {
+            Some(reason) => Err(reason),
+            None => Ok(()),
+        }
+    }
     pub fn validate(&self) -> Result<()> {
         valid_id(&self.id)?;
         if self.name.trim().is_empty() || self.name.len() > 80 {
@@ -214,6 +394,13 @@ impl Manifest {
         }
         if self.api_version != 1 {
             return Err("Only page plugin API version 1 is supported".into());
+        }
+        if self
+            .min_buzz_version
+            .as_deref()
+            .is_some_and(|version| BuzzVersion::release(version).is_none())
+        {
+            return Err("minBuzzVersion must be a release version such as 1.2.0".into());
         }
         if let Some(discovery) = &self.discovery {
             if let Some(category) = &discovery.category {
@@ -243,9 +430,11 @@ impl Manifest {
         if let Some(host) = &self.host {
             if host.agent_hooks.len() > 16
                 || host.agent_execution.len() > 16
+                || host.agent_prompt_sections.len() > 16
                 || host.commands.len() > 16
                 || host.network_origins.len() > 16
                 || host.processes.len() > 16
+                || host.private_folders.len() > 16
             {
                 return Err("Too many host declarations".into());
             }
@@ -265,6 +454,17 @@ impl Manifest {
                 valid_id(kind)?;
                 if !execution_types.insert(key) {
                     return Err("Duplicate agent execution type".into());
+                }
+            }
+            let mut prompt_sections = std::collections::HashSet::new();
+            for id in &host.agent_prompt_sections {
+                if !AGENT_PROMPT_SECTIONS.contains(&id.as_str()) {
+                    return Err(format!(
+                        "A plugin cannot replace the agent prompt section \"{id}\""
+                    ));
+                }
+                if !prompt_sections.insert(id) {
+                    return Err("Duplicate agent prompt section".into());
                 }
             }
             if let Some(grant) = &host.federated_identity {
@@ -318,14 +518,63 @@ impl Manifest {
                 valid_id(&process.id)?;
                 if !process_ids.insert(&process.id)
                     || !valid_program(&process.program, &process.args)
-                    || (process.bundled && process.artifact.is_some())
+                    || [
+                        process.bundled,
+                        process.artifact.is_some(),
+                        process.managed.is_some(),
+                    ]
+                    .into_iter()
+                    .filter(|declared| *declared)
+                    .count()
+                        > 1
                     || process
                         .artifact
                         .as_ref()
                         .is_some_and(|artifact| !valid_artifact(artifact))
+                    || process
+                        .managed
+                        .as_ref()
+                        .is_some_and(|managed| !valid_managed(managed))
                 {
                     return Err("Invalid host process declaration".into());
                 }
+                if process.chosen
+                    && (process.bundled
+                        || process.artifact.is_some()
+                        || process.managed.is_some()
+                        || !process.args.is_empty())
+                {
+                    return Err(
+                        "A chosen process takes its program and arguments from its caller alone"
+                            .into(),
+                    );
+                }
+                if process.chosen && !is_bundled(&self.id) {
+                    return Err("Only a bundled plugin can run a program its caller names".into());
+                }
+            }
+            let bundled_only = host.file_writes
+                || !host.private_folders.is_empty()
+                || host.processes.iter().any(|process| {
+                    process
+                        .managed
+                        .as_ref()
+                        .is_some_and(|managed| !managed.env_folders.is_empty())
+                });
+            if bundled_only && !is_bundled(&self.id) {
+                return Err("Only a bundled plugin can write files or name private folders".into());
+            }
+            if host.file_writes && !host.files {
+                return Err("File writes need host.files".into());
+            }
+            if !host.private_folders.is_empty()
+                && (!host.file_writes
+                    || !host
+                        .private_folders
+                        .iter()
+                        .all(|name| valid_folder_name(name)))
+            {
+                return Err("Invalid private folder declaration".into());
             }
             let mut origins = std::collections::HashSet::new();
             for origin in &host.network_origins {
@@ -388,6 +637,8 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v3/beekeeper/get-model-catalog",
     "v3/beekeeper/cancel-agent-turn",
     "v3/beekeeper/get-agent-turn-status",
+    "v3/beekeeper/list-agent-sessions",
+    "v3/beekeeper/get-agent-session-messages",
     "GET v1/auth/me",
     "v1/buzz/nostr-identities/current",
     "v1/buzz/nostr-identities/delete",
@@ -399,15 +650,123 @@ const BUILDERLAB_FI_ROUTES: &[&str] = &[
     "v1/buzz/communities",
     "v1/buzz/communities/archive",
     "v1/buzz/communities/unarchive",
-    "v1/buzz/communities/delete",
     "v1/buzz/communities/transfer",
     "v1/buzz/known-communities/list",
     "v1/buzz/known-communities/add",
     "v1/buzz/known-communities/remove",
+    "list-oauth-extensions",
+    "delete-oauth-extension",
 ];
+/// The routes the bundled Webhooks plugin forwards with the native session.
+const WEBHOOKS_FI_ROUTES: &[&str] = &["v3/beekeeper/register-agent", "v3/beekeeper/attest-agent"];
+/// A grant for `routes` on this build's sign-in server: `None` in a build
+/// that has none.
+fn federated_identity_grant(routes: &[&str]) -> Option<FederatedIdentityGrant> {
+    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
+    if descriptor.is_empty() {
+        return None;
+    }
+    let config: serde_json::Value =
+        serde_json::from_str(descriptor).expect("validated FI descriptor");
+    let base = config["apiBasePath"].as_str().expect("API base");
+    Some(FederatedIdentityGrant {
+        authority: config["id"].as_str().expect("authority").into(),
+        operations: routes
+            .iter()
+            .map(|route| {
+                // Routes are POST unless they name another method.
+                let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
+                AuthenticatedOperation {
+                    method: method.into(),
+                    path: format!("{base}{route}"),
+                }
+            })
+            .collect(),
+    })
+}
 /// The matching Builderlab API base path, or empty when unconfigured.
 pub const BUILDERLAB_API_BASE_PATH: &str = env!("BUZZ_BUILDERLAB_API_BASE_PATH");
+/// This build's agent gateway, from its `BUZZ_AGENT_GATEWAY` descriptor:
+/// `None` when the build has none, which keeps the integration off. `build.rs`
+/// already refused an invalid one; checked again here, an invalid one is off.
+pub fn agent_gateway() -> Option<&'static gateway::Native> {
+    static GATEWAY: std::sync::OnceLock<Option<gateway::Native>> = std::sync::OnceLock::new();
+    GATEWAY
+        .get_or_init(|| {
+            gateway::parse(env!("BUZZ_AGENT_GATEWAY"))
+                .ok()
+                .flatten()
+                .map(|(native, _)| native)
+        })
+        .as_ref()
+}
+/// The bundled plugins that reach this build's agent gateway, and only its
+/// origin: the Agents plugin for its access check, and a harness plugin whose
+/// upstream native forwarding has, to open its generations.
+fn gateway_grant(mut manifest: Manifest, gateway: Option<&gateway::Native>) -> Manifest {
+    let Some(gateway) = gateway else {
+        return manifest;
+    };
+    let reaches = match manifest.id.as_str() {
+        "buzz.agents" => true,
+        "buzz.goose" => gateway.upstreams.contains_key("goose"),
+        _ => false,
+    };
+    if reaches {
+        let host = manifest.host.get_or_insert_with(Default::default);
+        host.network_origins.push(gateway.gateway.clone());
+    }
+    manifest
+}
+/// A plugin an organization bundles into its own build: `src/bundled/org.json`,
+/// which packagers may replace with `src/bundled/org.ts`. Empty in OSS builds.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct OrgPlugin {
+    manifest: Manifest,
+    enabled_by_default: bool,
+    /// Old installed plugin ids this bundled copy supersedes, such as a plugin it
+    /// renames. Its own id is always superseded, listed here or not. Each one is
+    /// reserved, and an install of one hands its on/off choice to this plugin.
+    #[serde(default)]
+    replaces: Vec<String>,
+}
+#[cfg(test)]
+thread_local! {
+    /// Stands in for a packager's org.json in tests on this thread.
+    static TEST_ORG_PLUGINS: std::cell::RefCell<Option<String>> =
+        const { std::cell::RefCell::new(None) };
+}
+fn org_plugins() -> Vec<OrgPlugin> {
+    #[cfg(test)]
+    if let Some(listed) = TEST_ORG_PLUGINS.with_borrow(Clone::clone) {
+        return serde_json::from_str(&listed).expect("test organization plugins");
+    }
+    serde_json::from_str(include_str!("../../../src/bundled/org.json"))
+        .expect("organization plugins")
+}
+#[cfg(test)]
+pub(crate) fn with_org_plugins<T>(listed: serde_json::Value, run: impl FnOnce() -> T) -> T {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ORG_PLUGINS.set(None);
+        }
+    }
+    TEST_ORG_PLUGINS.set(Some(listed.to_string()));
+    let _reset = Reset;
+    run()
+}
+/// Whether an organization bundles plugin `id`, under that id or as one it replaces.
+pub(crate) fn is_org_bundled(id: &str) -> bool {
+    org_plugins()
+        .iter()
+        .any(|plugin| plugin.manifest.id == id || plugin.replaces.iter().any(|old| old == id))
+}
 pub fn bundled_manifests() -> Vec<Manifest> {
+    bundled_manifests_for(agent_gateway())
+}
+fn bundled_manifests_for(gateway: Option<&gateway::Native>) -> Vec<Manifest> {
     let mut builderlab: Manifest = serde_json::from_str(include_str!(
         "../../../src/bundled/builderlab/manifest.json"
     ))
@@ -415,30 +774,22 @@ pub fn bundled_manifests() -> Vec<Manifest> {
     // Builderlab is reached only through the native FI session forwarder: no
     // renderer network or file access. A development broker build reaches it
     // through the broker, and a build with neither has no Builderlab.
-    let descriptor = env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG");
-    builderlab.host = (!descriptor.is_empty()).then(|| {
-        let config: serde_json::Value =
-            serde_json::from_str(descriptor).expect("validated FI descriptor");
-        let base = config["apiBasePath"].as_str().expect("API base");
-        HostGrants {
-            federated_identity: Some(FederatedIdentityGrant {
-                authority: config["id"].as_str().expect("authority").into(),
-                operations: BUILDERLAB_FI_ROUTES
-                    .iter()
-                    .map(|route| {
-                        // Routes are POST unless they name another method.
-                        let (method, route) = route.split_once(' ').unwrap_or(("POST", route));
-                        AuthenticatedOperation {
-                            method: method.into(),
-                            path: format!("{base}{route}"),
-                        }
-                    })
-                    .collect(),
-            }),
-            ..HostGrants::default()
-        }
+    builderlab.host = federated_identity_grant(BUILDERLAB_FI_ROUTES).map(|grant| HostGrants {
+        federated_identity: Some(grant),
+        ..HostGrants::default()
     });
-    vec![
+    let mut webhooks: Manifest =
+        serde_json::from_str(include_str!("../../../src/bundled/webhooks/manifest.json"))
+            .expect("webhooks manifest");
+    // Creating an integration registers its source agent with the sign-in
+    // server, so Webhooks is granted those two routes and nothing else there.
+    if let Some(grant) = federated_identity_grant(WEBHOOKS_FI_ROUTES) {
+        webhooks
+            .host
+            .get_or_insert_with(Default::default)
+            .federated_identity = Some(grant);
+    }
+    let mut manifests = vec![
         serde_json::from_str(include_str!(
             "../../../src/bundled/mesh-compute/manifest.json"
         ))
@@ -448,12 +799,17 @@ pub fn bundled_manifests() -> Vec<Manifest> {
         builderlab,
         serde_json::from_str(include_str!("../../../src/bundled/pairing/manifest.json"))
             .expect("valid pairing manifest"),
-        serde_json::from_str(include_str!("../../../src/bundled/todos/manifest.json"))
-            .expect("todos manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/diffs/manifest.json"))
             .expect("bundled diffs manifest"),
+        webhooks,
         serde_json::from_str(include_str!("../../../src/bundled/mermaid/manifest.json"))
             .expect("bundled mermaid manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/charts/manifest.json"))
+            .expect("bundled charts manifest"),
+        serde_json::from_str(include_str!(
+            "../../../src/bundled/link-previews/manifest.json"
+        ))
+        .expect("bundled link previews manifest"),
         serde_json::from_str(include_str!(
             "../../../src/bundled/identity-naming/manifest.json"
         ))
@@ -484,6 +840,8 @@ pub fn bundled_manifests() -> Vec<Manifest> {
         .expect("drafts-sent manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/reminders/manifest.json"))
             .expect("reminders manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/scheduled/manifest.json"))
+            .expect("scheduled manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/bestie/manifest.json"))
             .expect("bestie manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/usage/manifest.json"))
@@ -504,6 +862,8 @@ pub fn bundled_manifests() -> Vec<Manifest> {
             .expect("goose manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/pi/manifest.json"))
             .expect("pi manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/acp/manifest.json"))
+            .expect("acp manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/workflows/manifest.json"))
             .expect("workflows manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/feedback/manifest.json"))
@@ -516,19 +876,44 @@ pub fn bundled_manifests() -> Vec<Manifest> {
             "../../../src/bundled/relay-staff/manifest.json"
         ))
         .expect("relay staff manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/docs/manifest.json"))
+            .expect("docs manifest"),
         serde_json::from_str(include_str!(
-            "../../../src/bundled/relay-notes/manifest.json"
+            "../../../src/bundled/smart-routing/manifest.json"
         ))
-        .expect("relay notes manifest"),
+        .expect("smart routing manifest"),
+        serde_json::from_str(include_str!("../../../src/bundled/bitties/manifest.json"))
+            .expect("bitties manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/typesafe/manifest.json"))
             .expect("typesafe manifest"),
         serde_json::from_str(include_str!(
             "../../../src/bundled/plugin-development/manifest.json"
         ))
         .expect("plugin development manifest"),
+        serde_json::from_str(include_str!(
+            "../../../src/bundled/performance-diagnostics/manifest.json"
+        ))
+        .expect("performance diagnostics manifest"),
         serde_json::from_str(include_str!("../../../src/bundled/focus/manifest.json"))
             .expect("focus manifest"),
-    ]
+        serde_json::from_str(include_str!(
+            "../../../src/bundled/community-marketplace/manifest.json"
+        ))
+        .expect("community marketplace manifest"),
+        serde_json::from_str(include_str!(
+            "../../../src/bundled/voice-jump/manifest.json"
+        ))
+        .expect("voice jump manifest"),
+        serde_json::from_str(include_str!(
+            "../../../src/bundled/changesets/manifest.json"
+        ))
+        .expect("changesets manifest"),
+    ];
+    manifests.extend(org_plugins().into_iter().map(|plugin| plugin.manifest));
+    manifests
+        .into_iter()
+        .map(|manifest| gateway_grant(manifest, gateway))
+        .collect()
 }
 /// New bundles must opt in to the default-on policy.
 fn enabled_by_default(id: &str) -> bool {
@@ -537,6 +922,7 @@ fn enabled_by_default(id: &str) -> bool {
         "buzz.channels"
             | "buzz.feedback"
             | "buzz.diffs"
+            | "buzz.webhooks"
             | "buzz.mermaid"
             | "buzz.identity-naming"
             | "buzz.agent-activity"
@@ -546,9 +932,11 @@ fn enabled_by_default(id: &str) -> bool {
             | "buzz.voice-notes"
             | "buzz.huddles"
             | "buzz.github"
+            | "buzz.bestie"
             | "buzz.watching"
             | "buzz.pairing"
             | "buzz.inbox"
+            | "buzz.scheduled"
             | "buzz.repos"
             | "buzz.agents"
             | "buzz.claude-code"
@@ -559,22 +947,46 @@ fn enabled_by_default(id: &str) -> bool {
             | "buzz.relay-staff"
             | "buzz.typesafe"
             | "buzz.plugin-development"
-    )
+            | "buzz.web-previews"
+    ) || org_plugins()
+        .iter()
+        .any(|plugin| plugin.manifest.id == id && plugin.enabled_by_default)
 }
 /// Bundled ids that older profiles may still hold as installed plugins.
 const FORMERLY_INSTALLED: &[&str] = &["buzz.claude-code", "buzz.codex"];
+/// Installed plugin ids retired in favor of a bundled plugin with another id.
+const RETIRED_INSTALLS: &[(&str, &str)] = &[(
+    "xyz.block.community-marketplace",
+    "buzz.community-marketplace",
+)];
 /// Host-owned features stay reserved even though they have no catalog entries.
 const BUILT_IN: &[&str] = &["buzz.emoji", "buzz.mentions", "buzz.plugin-requests"];
 fn is_bundled(id: &str) -> bool {
     bundled_manifests().iter().any(|manifest| manifest.id == id)
 }
 fn is_reserved(id: &str) -> bool {
-    BUILT_IN.contains(&id) || is_bundled(id)
+    BUILT_IN.contains(&id)
+        || is_bundled(id)
+        || RETIRED_INSTALLS.iter().any(|(old_id, _)| *old_id == id)
+        || is_org_bundled(id)
 }
 
+fn manifest_without_min_buzz_version<S: serde::Serializer>(
+    manifest: &Manifest,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    Manifest {
+        min_buzz_version: None,
+        ..manifest.clone()
+    }
+    .serialize(serializer)
+}
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Installed {
+    /// Saved without `minBuzzVersion`: a Buzz from before the field rejects the
+    /// whole registry over an unknown key, and the gate reads it from the artifact.
+    #[serde(serialize_with = "manifest_without_min_buzz_version")]
     manifest: Manifest,
     current: String,
     #[serde(default)]
@@ -610,6 +1022,15 @@ impl ReloadSource {
         validate_candidate_path(&path)?;
         Ok(Self { root, path })
     }
+
+    fn read_error(&self, reason: String) -> String {
+        let label = if self.path == "." {
+            "Selected folder"
+        } else {
+            &self.path
+        };
+        format!("{label}: {reason}")
+    }
 }
 // Untagged keeps existing {root, path} folder metadata readable without migration.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -643,6 +1064,11 @@ struct Registry {
     #[serde(default)]
     bundled_overrides: BTreeMap<String, bool>,
     installed: BTreeMap<String, Installed>,
+    /// Installs an organization-bundled plugin replaces. This build hides them,
+    /// but `save` writes them back, so a build without that plugin bundled (an
+    /// older Stable) still finds the install and its artifact, even offline.
+    #[serde(skip)]
+    superseded_installed: BTreeMap<String, Installed>,
 }
 impl Default for Registry {
     fn default() -> Self {
@@ -651,24 +1077,31 @@ impl Default for Registry {
             bundled_enabled: true,
             bundled_overrides: BTreeMap::new(),
             installed: BTreeMap::new(),
+            superseded_installed: BTreeMap::new(),
         }
     }
 }
-// Freeze known defaults so later releases cannot silently withdraw a feature.
-fn pin_bundled_defaults(registry: &mut Registry, existing_profile: bool) -> bool {
-    let mut changed = false;
-    for manifest in bundled_manifests() {
-        registry
-            .bundled_overrides
-            .entry(manifest.id.clone())
-            .or_insert_with(|| {
-                changed = true;
-                enabled_by_default(&manifest.id)
-                    || (existing_profile
-                        && matches!(manifest.id.as_str(), "buzz.reminders" | "buzz.workflows"))
-            });
+/// Present once `bundledOverrides` holds only explicit choices. Kept beside
+/// `registry.json` because older releases reject unknown registry fields.
+const CHOICES_ONLY: &str = "choices-only";
+/// Earlier releases saved every bundled plugin's resolved state, so a saved
+/// value that matches the current default can't be told apart from no choice.
+/// Treat it as none. Profiles from before any state was saved keep the defaults
+/// they had then.
+fn keep_only_choices(registry: &mut Registry, existing_profile: bool) {
+    if existing_profile {
+        let legacy: BTreeMap<String, bool> =
+            serde_json::from_str(include_str!("../../../src/plugins/legacy-defaults.json"))
+                .expect("legacy plugin defaults");
+        for (id, enabled) in legacy {
+            registry.bundled_overrides.entry(id).or_insert(enabled);
+        }
     }
-    changed
+    for manifest in bundled_manifests() {
+        if registry.bundled_overrides.get(&manifest.id) == Some(&enabled_by_default(&manifest.id)) {
+            registry.bundled_overrides.remove(&manifest.id);
+        }
+    }
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -704,19 +1137,36 @@ struct Release {
 }
 const RELEASE_MARKER: &str = "buzz-plugin-release-v1";
 const RELEASE_KIND: Kind = Kind::Custom(1064);
-const SIGNED_ROLLBACK_ERROR: &str = "Cannot roll back a signed plugin to an unsigned revision";
+const UNSIGNED_PLUGIN_ERROR: &str =
+    "External plugins require a signed release (plugin.artifact.json and plugin.signature.json)";
+const SIGNED_ROLLBACK_ERROR: &str = "Cannot roll back to an unsigned revision";
+
+fn signatures_required() -> bool {
+    std::env::var("BUZZ_REQUIRE_PLUGIN_SIGNATURES").as_deref() == Ok("1")
+}
+
+fn verified_publisher(digest: &str, signature: Option<&Event>) -> Result<Option<String>> {
+    match signature {
+        Some(signature) => publisher_for_hash(digest, signature).map(Some),
+        None if signatures_required() => Err(UNSIGNED_PLUGIN_ERROR.into()),
+        None => Ok(None),
+    }
+}
 
 fn publisher(bytes: &[u8], signature: &Event) -> Result<String> {
     publisher_for_hash(&hash(bytes), signature)
 }
 fn publisher_for_hash(digest: &str, signature: &Event) -> Result<String> {
+    signer_for_hash(digest, signature, RELEASE_MARKER)
+}
+fn signer_for_hash(digest: &str, signature: &Event, marker: &str) -> Result<String> {
     signature
         .verify()
         .map_err(|_| "Invalid plugin release event ID or signature")?;
     if signature.kind != RELEASE_KIND || !signature.content.is_empty() {
         return Err("Plugin release must be a NIP-PS event with empty content".into());
     }
-    for (key, expected) in [("x", digest.to_string()), ("t", RELEASE_MARKER.into())] {
+    for (key, expected) in [("x", digest.to_string()), ("t", marker.into())] {
         let values: Vec<&str> = signature
             .tags
             .iter()
@@ -754,6 +1204,42 @@ pub fn sign_release(directory: &Path, key_text: &str) -> Result<String> {
     Ok(publisher)
 }
 
+const POLICY_MARKER: &str = "buzz-managed-plugins-v2";
+
+/// The hex public key that signed the managed plugin policy `bytes`, given its
+/// detached signature: a signed kind 1064 event with empty content whose `x` tag is
+/// the policy's SHA-256 and whose `t` tag is `buzz-managed-plugins-v2`.
+pub fn policy_signer(bytes: &[u8], signature: &str) -> Result<String> {
+    let event: Event = serde_json::from_str(signature)
+        .map_err(|_| "Managed plugin policy signature is not a signed event")?;
+    signer_for_hash(&hash(bytes), &event, POLICY_MARKER)
+}
+
+/// Signs the managed plugin policy at `policy` with `key_text` (nsec or hex), writing
+/// its detached signature beside it. Returns the signer's hex public key, which a
+/// build names as `BUZZ_BUILD_MANAGED_PLUGINS_SIGNER`.
+pub fn sign_policy(policy: &Path, key_text: &str) -> Result<String> {
+    let bytes = fs::read(policy).map_err(err)?;
+    if bytes.len() as u64 > managed::MAX_BYTES {
+        return Err("Managed plugin policy exceeds 256 KiB".into());
+    }
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| "Managed plugin policy must be UTF-8".to_owned())?;
+    managed::parse(text)?;
+    let secret = SecretKey::parse(key_text.trim()).map_err(|_| "Invalid signing key")?;
+    let event = EventBuilder::new(RELEASE_KIND, "")
+        .tags([
+            Tag::custom("x", [hash(&bytes).as_str()]),
+            Tag::custom("t", [POLICY_MARKER]),
+        ])
+        .finalize(&Keys::new(secret))
+        .map_err(err)?;
+    let json = serde_json::to_vec(&event).map_err(err)?;
+    let signer = policy_signer(&bytes, std::str::from_utf8(&json).map_err(err)?)?;
+    atomic_write(&managed::signature_path(policy), &json)?;
+    Ok(signer)
+}
+
 /// Sign with the desktop human identity without creating or exporting a credential.
 pub fn sign_release_saved(directory: &Path) -> Result<String> {
     sign_release_from_store(directory, buzz_credential_store::find_human)
@@ -763,16 +1249,48 @@ fn sign_release_from_store<K: AsRef<[u8]>>(
     directory: &Path,
     read: impl FnOnce() -> std::result::Result<K, buzz_credential_store::Error>,
 ) -> Result<String> {
-    use bech32::{primitives::decode::CheckedHrpstring, Bech32};
     use buzz_credential_store::Error;
     let bytes = read().map_err(|error| match error {
         Error::Absent => "Set up your Buzz human identity in the desktop app before signing",
         Error::Denied => "Secure storage access was denied; unlock it and retry signing",
         Error::Busy => "Secure storage is busy; retry signing shortly",
-        Error::Corrupt => "Saved Buzz human identity is malformed; nothing was changed",
+        Error::Corrupt | Error::Ambiguous => {
+            "Saved Buzz human identity is malformed; nothing was changed"
+        }
         _ => "Saved Buzz human identity could not be read from secure storage",
     })?;
-    let text = std::str::from_utf8(bytes.as_ref())
+    sign_release(directory, saved_human_secret(bytes.as_ref())?)
+}
+
+/// The public key of the saved desktop human identity, without creating or exporting it.
+/// The flag is false for failures worth retrying: no identity yet, or busy storage.
+fn saved_human_publisher() -> (Result<String>, bool) {
+    use buzz_credential_store::Error;
+    let bytes = match buzz_credential_store::find_human() {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let (reason, lasting) = match error {
+                Error::Absent => ("No Buzz human identity is set up", false),
+                Error::Busy => ("Secure storage is busy", false),
+                Error::Denied => ("Secure storage access was denied", true),
+                Error::Corrupt => ("Saved Buzz human identity is malformed", true),
+                _ => (
+                    "Saved Buzz human identity could not be read from secure storage",
+                    true,
+                ),
+            };
+            return (Err(reason.into()), lasting);
+        }
+    };
+    let publisher = saved_human_secret(bytes.as_ref())
+        .and_then(|text| SecretKey::parse(text).map_err(err))
+        .map(|secret| Keys::new(secret).public_key().to_hex());
+    (publisher, true)
+}
+
+fn saved_human_secret(bytes: &[u8]) -> Result<&str> {
+    use bech32::{primitives::decode::CheckedHrpstring, Bech32};
+    let text = std::str::from_utf8(bytes)
         .map_err(|_| "Saved Buzz human identity is malformed; nothing was changed")?
         .trim();
     if text.len() != 63
@@ -782,7 +1300,7 @@ fn sign_release_from_store<K: AsRef<[u8]>>(
     {
         return Err("Saved Buzz human identity is malformed; nothing was changed".into());
     }
-    sign_release(directory, text)
+    Ok(text)
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -867,6 +1385,13 @@ pub struct Manager {
     profile: String,
     safe_mode: bool,
     existing_profile: bool,
+    /// This build's agent gateway, which bundled grants follow.
+    gateway: Option<&'static gateway::Native>,
+    packaged_fetch: std::sync::Arc<std::sync::Mutex<managed::PackagedFetch>>,
+    automatic: automatic::Session,
+    policy_signer: Option<String>,
+    /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
+    buzz_version: Option<BuzzVersion>,
 }
 impl Manager {
     /// Host control-plane location that protected workers must not modify.
@@ -892,7 +1417,21 @@ impl Manager {
             profile: profile.into(),
             safe_mode,
             existing_profile,
+            gateway: agent_gateway(),
+            packaged_fetch: Default::default(),
+            automatic: Default::default(),
+            policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
+                .then(|| managed::PACKAGED_SIGNER.to_owned()),
+            buzz_version: None,
         })
+    }
+    /// Refuse to install a plugin, or update, reload or roll one back, when its
+    /// manifest needs a newer Buzz than `version`. The desktop passes its own version. Without
+    /// one, as in the `buzzodz` CLI, or with one that does not parse, nothing is
+    /// refused.
+    pub fn with_buzz_version(mut self, version: &str) -> Self {
+        self.buzz_version = BuzzVersion::app(version);
+        self
     }
     /// Opens the environment's plugin home, else `home`: the desktop passes its own app data folder.
     pub fn from_env(home: Option<PathBuf>) -> Result<Self> {
@@ -904,14 +1443,91 @@ impl Manager {
     }
     /// The managed plugin policy and how each recommendation stands in `catalog`.
     pub fn managed(&self, catalog: &Catalog) -> managed::Managed {
-        managed::status(
-            managed::path(&self.home, std::env::var_os(managed::PATH_ENV)),
+        let fetch = self.packaged_fetch.lock().map_or_else(
+            |_| managed::PackagedFetch::Failed("Policy fetch state is unavailable".into()),
+            |fetch| fetch.clone(),
+        );
+        let mut managed = managed::effective(
+            &self.home,
+            std::env::var_os(managed::PATH_ENV),
+            (!managed::PACKAGED_URL.is_empty()).then_some((managed::PACKAGED_URL, &fetch)),
+            self.policy_signer.as_deref(),
             catalog,
-        )
+        );
+        if let managed::Managed::Ready { automatic, .. } = &mut managed {
+            *automatic = self.automatic.changes();
+        }
+        managed
+    }
+    /// The entry the policy has for `id` right now, read afresh.
+    fn managed_entry(&self, id: &str) -> Option<managed::ManagedPlugin> {
+        let empty = Catalog {
+            profile: self.profile.clone(),
+            location: String::new(),
+            plugins: vec![],
+        };
+        match self.managed(&empty) {
+            managed::Managed::Ready { plugins, .. } => plugins
+                .into_iter()
+                .map(|entry| entry.plugin)
+                .find(|plugin| plugin.id == id),
+            _ => None,
+        }
+    }
+    /// Installs and updates the policy's automatic entries that this run has not tried.
+    /// Blocks on downloads and Git; another apply in progress makes this a no-op.
+    pub fn apply_automatic(&self) -> Result<Vec<automatic::Change>> {
+        automatic::apply(self, &automatic::fetch)
+    }
+    /// Whether [`Self::apply_automatic`] has anything to try for `managed`.
+    pub fn automatic_due(&self, managed: &managed::Managed, catalog: &Catalog) -> bool {
+        !self.external_plugins_paused() && automatic::due(&self.automatic, managed, catalog)
+    }
+    /// Files that decide what Buzz installs without review, which protected workers
+    /// must not write: the policy file and the packaged policy's stored copy, each
+    /// with its signature. The profile's own record lives under [`Self::storage_root`].
+    pub fn managed_policy_paths(&self) -> Vec<PathBuf> {
+        let mut policies: Vec<PathBuf> =
+            managed::path(&self.home, std::env::var_os(managed::PATH_ENV))
+                .into_iter()
+                .collect();
+        if !managed::PACKAGED_URL.is_empty() {
+            policies.push(
+                self.home
+                    .join(managed::packaged_file_name(managed::PACKAGED_URL)),
+            );
+        }
+        policies
+            .into_iter()
+            .flat_map(|path| [managed::signature_path(&path), path])
+            .collect()
     }
     /// Repository access rules for Git imports, from the file beside the profile folders.
     pub fn repository_access(&self) -> access::AccessRules {
         access::load(&self.home, std::env::var_os(access::PATH_ENV))
+    }
+    /// Keeps a policy fetched from [`managed::PACKAGED_URL`], with the signature
+    /// fetched beside it if any, when Buzz can use it.
+    pub fn store_packaged_policy(&self, bytes: &[u8], signature: Option<&[u8]>) -> Result<bool> {
+        let stored = managed::store_packaged(&self.home, managed::PACKAGED_URL, bytes, signature);
+        self.record_packaged_fetch(stored.as_ref().map(|_| ()).map_err(Clone::clone));
+        stored
+    }
+    /// Records a fetch that failed before Buzz could check the response.
+    pub fn packaged_policy_failed(&self, reason: String) {
+        self.record_packaged_fetch(Err(reason));
+    }
+    fn record_packaged_fetch(&self, outcome: std::result::Result<(), String>) {
+        if let Ok(mut fetch) = self.packaged_fetch.lock() {
+            *fetch = match outcome {
+                Ok(()) => managed::PackagedFetch::Fetched,
+                Err(reason) => managed::PackagedFetch::Failed(reason),
+            };
+        }
+    }
+    /// The plugin trust policy beside the profile folders, or `BUZZ_PLUGIN_TRUST`.
+    pub fn trust(&self) -> trust::Trust {
+        trust::load(&self.home, std::env::var_os(trust::PATH_ENV))
     }
     fn lock(&self) -> Result<File> {
         fs::create_dir_all(&self.root).map_err(err)?;
@@ -937,12 +1553,52 @@ impl Manager {
                 "Unsupported settings version; use a compatible Buzz or recover settings".into(),
             );
         }
+        let renamed = migrate_agent_flag::migrate(&mut r);
+        // Only bundled settings move. An external install keeps its artifact and ID.
+        let docs_enabled = r.bundled_overrides.remove("com.squareup.docs");
+        if let Some(enabled) = docs_enabled {
+            r.bundled_overrides
+                .entry("buzz.docs".into())
+                .or_insert(enabled);
+        }
+        let marker = self.root.join(CHOICES_ONLY);
+        let migrate = !marker.try_exists().map_err(err)?;
+        if migrate {
+            keep_only_choices(&mut r, self.existing_profile);
+        }
+        // An install's on/off is a choice, so carry it over after the cleanup.
         // These shipped as installable plugins before being bundled. The bundled copy
         // replaces the installed one; a disabled install keeps the bundled copy off.
         for id in FORMERLY_INSTALLED {
             if let Some(old) = r.installed.remove(*id) {
                 if !old.enabled {
                     r.bundled_overrides.entry((*id).into()).or_insert(false);
+                }
+            }
+        }
+        let mut retired = false;
+        for (old_id, bundled_id) in RETIRED_INSTALLS {
+            if let Some(old) = r.installed.remove(*old_id) {
+                r.bundled_overrides
+                    .entry((*bundled_id).into())
+                    .or_insert(old.enabled);
+                retired = true;
+            }
+        }
+        // Unlike the retirements above, an organization's replacement may not be
+        // bundled in every build sharing this profile, so the install is kept
+        // on disk and only hidden here. Its on/off choice seeds the bundled
+        // plugin's setting once; later changes to that setting win.
+        for plugin in org_plugins() {
+            for old_id in std::iter::once(&plugin.manifest.id).chain(&plugin.replaces) {
+                if let Some(old) = r.installed.remove(old_id) {
+                    if let std::collections::btree_map::Entry::Vacant(setting) =
+                        r.bundled_overrides.entry(plugin.manifest.id.clone())
+                    {
+                        setting.insert(old.enabled);
+                        retired = true;
+                    }
+                    r.superseded_installed.insert(old_id.clone(), old);
                 }
             }
         }
@@ -956,25 +1612,62 @@ impl Manager {
                 valid_hash(h)?;
             }
         }
-        let renamed = migrate_agent_flag::migrate(&mut r);
-        let pinned = pin_bundled_defaults(&mut r, self.existing_profile);
-        if renamed {
+        let saved = if renamed {
             self.save(&r)?;
-        } else if pinned {
-            // Readable settings must remain usable when the default snapshot
-            // cannot be written. Later reads retry; explicit edits still fail.
-            let _ = self.save(&r);
+            true
+        } else if migrate || retired || docs_enabled.is_some() {
+            // Readable settings must remain usable when this cleanup cannot be
+            // written. Later reads retry; explicit edits still fail.
+            self.save(&r).is_ok()
+        } else {
+            false
+        };
+        if migrate && saved {
+            let _ = atomic_write(&marker, b"");
         }
         Ok(r)
     }
     fn save(&self, r: &Registry) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(r).map_err(err)?;
+        let bytes = if r.superseded_installed.is_empty() {
+            serde_json::to_vec_pretty(r)
+        } else {
+            let mut kept = r.clone();
+            let superseded = std::mem::take(&mut kept.superseded_installed);
+            for (id, old) in superseded {
+                kept.installed.entry(id).or_insert(old);
+            }
+            serde_json::to_vec_pretty(&kept)
+        }
+        .map_err(err)?;
         if bytes.len() as u64 > LIMIT {
             return Err(
                 "Plugin registry exceeds 8 MiB; reduce release metadata or remove plugins".into(),
             );
         }
         atomic_write(&self.root.join("registry.json"), &bytes)
+    }
+    /// The artifact's `minBuzzVersion`, kept beside it because `registry.json`
+    /// cannot hold it (see `Installed`), so the catalog can report it cheaply.
+    fn min_buzz_version_path(&self, id: &str, revision: &str) -> PathBuf {
+        self.root
+            .join("artifacts")
+            .join(id)
+            .join(format!("{revision}.min-buzz-version"))
+    }
+    fn save_min_buzz_version(&self, manifest: &Manifest, revision: &str) -> Result<()> {
+        // An artifact's revision is its hash, so an existing file is already right.
+        match &manifest.min_buzz_version {
+            Some(version) => atomic_write(
+                &self.min_buzz_version_path(&manifest.id, revision),
+                version.as_bytes(),
+            ),
+            None => Ok(()),
+        }
+    }
+    fn saved_min_buzz_version(&self, id: &str, revision: &str) -> Option<String> {
+        fs::read_to_string(self.min_buzz_version_path(id, revision))
+            .ok()
+            .filter(|version| BuzzVersion::release(version).is_some())
     }
     fn artifact_path(&self, id: &str, revision: &str) -> PathBuf {
         self.root
@@ -991,9 +1684,9 @@ impl Manager {
                 "Installed artifact failed its integrity check; reinstall or roll back".into(),
             );
         }
-        if let Some(signature) = signature {
-            publisher(text.as_bytes(), signature)?;
-        }
+        let publisher = verified_publisher(revision, signature)?;
+        self.trust()
+            .check(publisher.as_deref(), trust::own_publisher)?;
         let a: Artifact = serde_json::from_str(&text).map_err(err)?;
         a.manifest.validate()?;
         if a.manifest.id != id {
@@ -1006,7 +1699,7 @@ impl Manager {
     }
     pub fn catalog(&self) -> Result<Catalog> {
         let registry = self.lock().and_then(|_lock| self.read())?;
-        let mut plugins: Vec<PluginInfo> = bundled_manifests()
+        let mut plugins: Vec<PluginInfo> = bundled_manifests_for(self.gateway)
             .into_iter()
             .map(|manifest| {
                 // Required even when an older profile saved a disabled override.
@@ -1035,30 +1728,48 @@ impl Manager {
                 }
             })
             .collect();
+        let trust = self.trust();
         for (id, p) in registry.installed {
             // Catalog polling stays cheap; verify content hashes before enabling/loading.
             let has_signature = p.current_signature.is_some();
             let rollback_blocked_reason =
-                (has_signature && p.previous.is_some() && p.previous_signature.is_none())
-                    .then_some(SIGNED_ROLLBACK_ERROR);
+                ((signatures_required() || has_signature || trust.is_restricted())
+                    && p.previous.is_some()
+                    && p.previous_signature.is_none())
+                .then_some(SIGNED_ROLLBACK_ERROR);
             let mut error = fs::metadata(self.artifact_path(&id, &p.current))
                 .map_err(err)
                 .err();
             let publisher = if error.is_none() {
-                p.current_signature.as_ref().and_then(|signature| {
-                    match publisher_for_hash(&p.current, signature) {
-                        Ok(key) => Some(key),
-                        Err(reason) => {
-                            error = Some(reason);
-                            None
-                        }
+                match verified_publisher(&p.current, p.current_signature.as_ref()) {
+                    Ok(key) => {
+                        // An untrusted publisher stays listed: it is the key to register.
+                        error = trust.check(key.as_deref(), trust::own_publisher).err();
+                        key
                     }
-                })
+                    Err(reason) => {
+                        error = Some(reason);
+                        None
+                    }
+                }
             } else {
                 None
             };
+            let manifest = Manifest {
+                min_buzz_version: self.saved_min_buzz_version(&id, &p.current),
+                ..p.manifest
+            };
+            // The frontend does not load a plugin the catalog reports an error for.
+            if error.is_none() {
+                error = needs_newer_buzz(
+                    &manifest.name,
+                    manifest.min_buzz_version.as_deref(),
+                    self.buzz_version,
+                    "run",
+                );
+            }
             plugins.push(PluginInfo {
-                manifest: p.manifest,
+                manifest,
                 source: "external",
                 enabled: p.enabled,
                 update_checks: p.update_checks,
@@ -1093,62 +1804,82 @@ impl Manager {
         release: &Release,
         source: Option<InstallSource>,
     ) -> Result<Catalog> {
+        self.install_artifact_if(release, source, |_| Ok(Some(false)), || Ok(()))?;
+        self.catalog()
+    }
+    /// Installs `release` only if `check` allows it given the registry as it is under
+    /// the lock: `None` refuses, `Some(true)` also turns the plugin on in the same
+    /// write. `committed` runs after the registry is saved, still under the lock.
+    /// Returns whether it installed.
+    fn install_artifact_if(
+        &self,
+        release: &Release,
+        source: Option<InstallSource>,
+        check: impl FnOnce(&Registry) -> Result<Option<bool>>,
+        committed: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let bytes = &release.bytes;
         let artifact = release.artifact()?;
+        self.trust()
+            .check(release.publisher().as_deref(), trust::own_publisher)?;
         let manifest = artifact.manifest.clone();
+        manifest.check_buzz_version(self.buzz_version)?;
         let readme_revision = artifact.readme_revision();
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         let revision = hash(bytes);
-        {
-            let _lock = self.lock()?;
-            let mut registry = self.read()?;
-            let old = registry.installed.get(&manifest.id);
-            if let Some(old) = old {
-                if let Some(previous) = &old.current_signature {
-                    let previous_publisher = publisher_for_hash(&old.current, previous)?;
-                    if release.publisher().as_deref() != Some(previous_publisher.as_str()) {
-                        return Err("Publisher changed or signed plugin became unsigned; remove and reinstall to change publisher".into());
-                    }
+        let _lock = self.lock()?;
+        let mut registry = self.read()?;
+        let Some(enable) = check(&registry)? else {
+            return Ok(false);
+        };
+        let old = registry.installed.get(&manifest.id);
+        if let Some(old) = old {
+            if let Some(previous) = &old.current_signature {
+                let previous_publisher = publisher_for_hash(&old.current, previous)?;
+                if release.publisher().as_deref() != Some(previous_publisher.as_str()) {
+                    return Err("Publisher changed or signed plugin became unsigned; remove and reinstall to change publisher".into());
                 }
             }
-            let (previous, previous_source) = old.map_or((None, None), |p| {
-                if p.current == revision {
-                    (p.previous.clone(), p.previous_source.clone())
-                } else {
-                    (Some(p.current.clone()), p.current_source.clone())
-                }
-            });
-            let enabled = old.is_some_and(|p| p.enabled);
-            let update_checks = old.and_then(|p| p.update_checks);
-            let previous_signature = old.and_then(|p| {
-                if p.current == revision {
-                    p.previous_signature.clone()
-                } else {
-                    p.current_signature.clone()
-                }
-            });
-            atomic_write(&self.artifact_path(&manifest.id, &revision), bytes)?;
-            registry.installed.insert(
-                manifest.id.clone(),
-                Installed {
-                    manifest,
-                    current: revision,
-                    current_signature: release.signature.clone(),
-                    current_source: source,
-                    previous,
-                    previous_signature,
-                    previous_source,
-                    enabled,
-                    update_checks,
-                    readme_revision,
-                    icon_png_revision,
-                    icon_jpg_revision,
-                },
-            );
-            self.save(&registry)?;
         }
-        self.catalog()
+        let (previous, previous_source) = old.map_or((None, None), |p| {
+            if p.current == revision {
+                (p.previous.clone(), p.previous_source.clone())
+            } else {
+                (Some(p.current.clone()), p.current_source.clone())
+            }
+        });
+        let enabled = enable || old.is_some_and(|p| p.enabled);
+        let update_checks = old.and_then(|p| p.update_checks);
+        let previous_signature = old.and_then(|p| {
+            if p.current == revision {
+                p.previous_signature.clone()
+            } else {
+                p.current_signature.clone()
+            }
+        });
+        atomic_write(&self.artifact_path(&manifest.id, &revision), bytes)?;
+        self.save_min_buzz_version(&manifest, &revision)?;
+        registry.installed.insert(
+            manifest.id.clone(),
+            Installed {
+                manifest,
+                current: revision,
+                current_signature: release.signature.clone(),
+                current_source: source,
+                previous,
+                previous_signature,
+                previous_source,
+                enabled,
+                update_checks,
+                readme_revision,
+                icon_png_revision,
+                icon_jpg_revision,
+            },
+        );
+        self.save(&registry)?;
+        committed()?;
+        Ok(true)
     }
     pub fn change(&self, action: &str, id: &str) -> Result<Catalog> {
         valid_id(id)?;
@@ -1184,9 +1915,12 @@ impl Manager {
                     "disable" => p.enabled = false,
                     "enable-update-checks" | "disable-update-checks" => {
                         if p.manifest.updates.is_none()
-                            || !matches!(p.current_source, Some(InstallSource::Git(_)))
+                            || !matches!(
+                                p.current_source,
+                                Some(InstallSource::Git(_) | InstallSource::Folder(_))
+                            )
                         {
-                            return Err("This plugin does not support Git update checks".into());
+                            return Err("This plugin does not support update checks".into());
                         }
                         p.update_checks = Some(action == "enable-update-checks");
                     }
@@ -1195,10 +1929,15 @@ impl Manager {
                     }
                     "rollback" => {
                         let previous = p.previous.clone().ok_or("No previous revision")?;
-                        if p.current_signature.is_some() && p.previous_signature.is_none() {
+                        if (signatures_required()
+                            || p.current_signature.is_some()
+                            || self.trust().is_restricted())
+                            && p.previous_signature.is_none()
+                        {
                             return Err(SIGNED_ROLLBACK_ERROR.into());
                         }
                         let a = self.artifact(id, &previous, p.previous_signature.as_ref())?;
+                        a.manifest.check_buzz_version(self.buzz_version)?;
                         p.current = previous;
                         p.current_signature = p.previous_signature.take();
                         p.current_source = p.previous_source.take();
@@ -1210,6 +1949,11 @@ impl Manager {
                     }
                     _ => return Err("Unknown management action".into()),
                 }
+            }
+            if action == "remove" {
+                // Recorded first, so a removal Buzz kept is never undone by a later
+                // automatic install.
+                automatic::remember_removal(self, id)?;
             }
             self.save(&registry)?;
             if action == "remove" {
@@ -1266,24 +2010,16 @@ impl Manager {
         };
         let release = prepare_reload_artifact(&snapshot.1)?;
         let artifact = release.artifact()?;
+        self.trust()
+            .check(release.publisher().as_deref(), trust::own_publisher)?;
         let manifest = artifact.manifest.clone();
+        manifest.check_buzz_version(self.buzz_version)?;
         let readme_revision = artifact.readme_revision();
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         if manifest.id != snapshot.2 {
             return Err("Reloaded plugin manifest ID changed; import it as a new plugin".into());
         }
-        // Compare effective access without changing the stored manifest representation.
-        let effective_grants = |mut grants: HostGrants| {
-            for command in &mut grants.commands {
-                command.max_output_bytes = Some(
-                    command
-                        .max_output_bytes
-                        .unwrap_or(DEFAULT_HOST_COMMAND_OUTPUT_BYTES),
-                );
-            }
-            grants
-        };
         if !live
             && effective_grants(manifest.host.clone().unwrap_or_default())
                 != effective_grants(snapshot.3)
@@ -1323,6 +2059,7 @@ impl Manager {
                 plugin.current_signature.clone()
             };
             atomic_write(&self.artifact_path(&manifest.id, &revision), &release.bytes)?;
+            self.save_min_buzz_version(&manifest, &revision)?;
             plugin.manifest = manifest;
             plugin.current = revision;
             plugin.current_signature = release.signature;
@@ -1389,7 +2126,17 @@ impl Manager {
         if !p.enabled || p.current != revision {
             return Err("Plugin was disabled or updated; refresh the catalog".into());
         }
-        self.artifact(id, revision, p.current_signature.as_ref())
+        let artifact = self.artifact(id, revision, p.current_signature.as_ref())?;
+        if let Err(reason) = artifact
+            .manifest
+            .check_buzz_version_to_run(self.buzz_version)
+        {
+            // A copy installed before Buzz saved the minimum beside it: save it now,
+            // so the catalog reports why and the frontend stops trying to load it.
+            let _ = self.save_min_buzz_version(&artifact.manifest, revision);
+            return Err(reason);
+        }
+        Ok(artifact)
     }
     pub fn recover(&self) -> Result<Catalog> {
         {
@@ -1405,9 +2152,8 @@ impl Manager {
                 backup.as_file().sync_all().map_err(err)?;
                 backup.keep().map_err(err)?;
             }
-            let mut defaults = Registry::default();
-            pin_bundled_defaults(&mut defaults, false);
-            self.save(&defaults)?;
+            self.save(&Registry::default())?;
+            atomic_write(&self.root.join(CHOICES_ONLY), b"")?;
         }
         self.catalog()
     }
@@ -1431,13 +2177,12 @@ impl Release {
         if is_reserved(&artifact.manifest.id) || artifact.code.trim().is_empty() {
             return Err("Invalid plugin artifact".into());
         }
-        // IMPORTANT: We allow unsigned plugins currently. Before release, we should add UI to restrict the public keys we trust; and also allowlist Block plugins.
         if let Some(signature) = &self.signature {
             if serde_json::to_vec(signature).map_err(err)?.len() > 64 * 1024 {
                 return Err("Plugin release signature exceeds 64 KiB".into());
             }
-            publisher(&self.bytes, signature)?;
         }
+        verified_publisher(&hash(&self.bytes), self.signature.as_ref())?;
         Ok(artifact)
     }
     fn validate(&self) -> Result<Manifest> {
@@ -1467,17 +2212,24 @@ fn prepare_reload_artifact(source: &InstallSource) -> Result<Release> {
     let InstallSource::Folder(source) = source else {
         return Err("Plugin was not installed from a reloadable folder".into());
     };
-    let relative = validate_candidate_path(&source.path)?;
-    if !fs::symlink_metadata(&source.root)
-        .map_err(err)?
-        .file_type()
-        .is_dir()
-    {
-        return Err("Reload source root must be a regular folder".into());
-    }
-    let directory = cap_std::fs::Dir::open_ambient_dir(&source.root, cap_std::ambient_authority())
-        .map_err(err)?;
-    imports::read_package(&directory, &relative)
+    let read = || {
+        let relative = validate_candidate_path(&source.path)?;
+        if !fs::symlink_metadata(&source.root)
+            .map_err(err)?
+            .file_type()
+            .is_dir()
+        {
+            return Err("Reload source root must be a regular folder".into());
+        }
+        let mut directory =
+            cap_std::fs::Dir::open_ambient_dir(&source.root, cap_std::ambient_authority())
+                .map_err(err)?;
+        for part in relative.iter() {
+            directory = directory.open_dir_nofollow(part).map_err(err)?;
+        }
+        imports::read_package(&directory, Path::new("."))
+    };
+    read().map_err(|reason| source.read_error(reason))
 }
 fn validate_candidate_path(path: &str) -> Result<PathBuf> {
     // Recorded paths are lossless folder identities; spaces are part of valid names.
@@ -1605,7 +2357,7 @@ fn valid_hash(s: &str) -> Result<()> {
     }
 }
 fn hash(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+    hex::encode(Sha256::digest(bytes))
 }
 fn read_limited(path: &Path) -> Result<String> {
     if !fs::symlink_metadata(path)
@@ -1638,6 +2390,18 @@ fn read_file_limited(file: File) -> Result<String> {
     }
     Ok(text)
 }
+/// Host access with defaults filled in, so equal access compares equal however the
+/// manifest spells it. The stored manifest keeps its own representation.
+fn effective_grants(mut grants: HostGrants) -> HostGrants {
+    for command in &mut grants.commands {
+        command.max_output_bytes = Some(
+            command
+                .max_output_bytes
+                .unwrap_or(DEFAULT_HOST_COMMAND_OUTPUT_BYTES),
+        );
+    }
+    grants
+}
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().ok_or("Missing parent directory")?;
     fs::create_dir_all(parent).map_err(err)?;
@@ -1654,11 +2418,34 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
 mod tests {
     use super::{
         artifact_from_text, bundled_manifests, enabled_by_default, validate_candidate_path,
-        Manager, Manifest, Release, MAX_HOST_COMMAND_OUTPUT_BYTES,
+        BuzzVersion, Manager, Manifest, Release, MAX_HOST_COMMAND_OUTPUT_BYTES,
     };
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
+
+    fn sign_source(directory: &Path) {
+        super::sign_release(directory, &"01".repeat(32)).unwrap();
+    }
+
+    pub(super) fn rerun_with_signatures_required(test: &str) -> bool {
+        if std::env::var("BUZZ_REQUIRE_PLUGIN_SIGNATURES").as_deref() == Ok("1") {
+            return false;
+        }
+        // Keep the launch policy isolated from parallel tests in this process.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env("BUZZ_REQUIRE_PLUGIN_SIGNATURES", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        true
+    }
 
     #[test]
     fn compressed_png_profile_is_bounded_before_header_decode() {
@@ -1719,6 +2506,10 @@ mod tests {
             let manifest: Manifest = serde_json::from_str(&manifest).unwrap();
             expected.insert(manifest.id, default);
         }
+        // `...orgPlugins` adds org.json's, which org.ts gives code.
+        for plugin in super::org_plugins() {
+            expected.insert(plugin.manifest.id, plugin.enabled_by_default);
+        }
         let native: BTreeMap<String, bool> = bundled_manifests()
             .into_iter()
             .map(|manifest| {
@@ -1727,33 +2518,6 @@ mod tests {
             })
             .collect();
         assert_eq!(native, expected);
-
-        let storage = fs::read_to_string(format!("{root}/../plugins/storage.ts")).unwrap();
-        let mut browser_legacy_on: Vec<_> = storage
-            .split("(existing && (")
-            .nth(1)
-            .expect("browser legacy-On condition")
-            .split("))")
-            .next()
-            .unwrap()
-            .split('"')
-            .skip(1)
-            .step_by(2)
-            .collect();
-        browser_legacy_on.sort_unstable();
-        let mut upgraded = super::Registry::default();
-        super::pin_bundled_defaults(&mut upgraded, true);
-        let native_legacy_on: Vec<_> = upgraded
-            .bundled_overrides
-            .iter()
-            .filter_map(|(id, enabled)| {
-                (*enabled && !enabled_by_default(id)).then_some(id.as_str())
-            })
-            .collect();
-        assert_eq!(
-            native_legacy_on, browser_legacy_on,
-            "legacy-On migration set"
-        );
 
         let features =
             fs::read_to_string(format!("{root}/../app/conversation-features.ts")).unwrap();
@@ -1809,11 +2573,66 @@ mod tests {
     }
 
     #[test]
+    fn retired_install_ids_are_reserved_so_they_cannot_be_installed_again() {
+        for (old_id, _) in super::RETIRED_INSTALLS {
+            assert!(super::is_reserved(old_id));
+            let release = Release {
+                bytes: serde_json::to_vec(&serde_json::json!({
+                    "manifest": { "id": old_id, "name": "Retired", "apiVersion": 1 },
+                    "code": "export function apply() {}"
+                }))
+                .unwrap(),
+                signature: None,
+            };
+            assert_eq!(
+                release.artifact().err().as_deref(),
+                Some("Invalid plugin artifact")
+            );
+
+            let source = tempfile::tempdir().unwrap();
+            fs::write(
+                source.path().join("manifest.json"),
+                format!(r#"{{"id":"{old_id}","name":"Retired","apiVersion":1}}"#),
+            )
+            .unwrap();
+            fs::write(
+                source.path().join("plugin.js"),
+                "export function apply() {}",
+            )
+            .unwrap();
+            let home = tempfile::tempdir().unwrap();
+            let manager = Manager::open(Some(home.path().into()), "retired", false).unwrap();
+            assert!(manager.install(source.path()).is_err());
+            assert!(manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .iter()
+                .all(|plugin| plugin.manifest.id != *old_id));
+            assert!(
+                !manager.storage_root().join("registry.json").exists()
+                    || !fs::read_to_string(manager.storage_root().join("registry.json"))
+                        .unwrap()
+                        .contains(old_id)
+            );
+        }
+    }
+
+    #[test]
     fn legacy_manifest_and_code_artifacts_remain_compatible() {
-        let release = Release {
-            bytes: br#"{"manifest":{"id":"example.page","name":"Example","apiVersion":1},"code":"export function apply() {}"}"#.to_vec(),
-            signature: None,
-        };
+        let source = tempfile::tempdir().unwrap();
+        fs::write(
+            source.path().join("manifest.json"),
+            r#"{"id":"example.page","name":"Example","apiVersion":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            source.path().join("plugin.js"),
+            "export function apply() {}",
+        )
+        .unwrap();
+        sign_source(source.path());
+        let release = super::prepare_artifact(source.path()).unwrap();
         let artifact = release.artifact().unwrap();
         assert_eq!(artifact.manifest.id, "example.page");
         assert!(artifact.readme.is_none());
@@ -1895,6 +2714,155 @@ mod tests {
             .module("example.saved", &plugin.revision)
             .unwrap()
             .contains("saved = true"));
+    }
+
+    #[test]
+    fn persisted_missing_or_invalid_signatures_block_execution_and_host_access() {
+        if rerun_with_signatures_required(
+            "tests::persisted_missing_or_invalid_signatures_block_execution_and_host_access",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        fs::write(
+            source.path().join("manifest.json"),
+            r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"files":true}}"#,
+        )
+        .unwrap();
+        fs::write(
+            source.path().join("plugin.js"),
+            "export function apply() {}",
+        )
+        .unwrap();
+        sign_source(source.path());
+        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        manager.install(source.path()).unwrap();
+        manager.change("enable", "example.page").unwrap();
+        let original = manager.read().unwrap();
+        let revision = original.installed["example.page"].current.clone();
+        assert!(manager.module("example.page", &revision).is_ok());
+
+        for missing in [true, false] {
+            let mut registry = manager.read().unwrap();
+            let installed = registry.installed.get_mut("example.page").unwrap();
+            installed.current_signature =
+                original.installed["example.page"].current_signature.clone();
+            if missing {
+                installed.current_signature = None;
+            } else {
+                installed.current_signature.as_mut().unwrap().content = "altered".into();
+            }
+            manager.save(&registry).unwrap();
+            let reopened = Manager::open(Some(home.path().into()), "test", false).unwrap();
+            let catalog = reopened.catalog().unwrap();
+            let plugin = catalog
+                .plugins
+                .iter()
+                .find(|p| p.manifest.id == "example.page")
+                .unwrap();
+            assert!(plugin.enabled, "retain the user's setting for repair");
+            assert!(plugin.error.is_some());
+            assert!(plugin.publisher.is_none());
+            let expected = if missing {
+                super::UNSIGNED_PLUGIN_ERROR
+            } else {
+                "Invalid plugin release event ID or signature"
+            };
+            assert_eq!(plugin.error.as_deref(), Some(expected));
+            assert_eq!(
+                reopened.module("example.page", &revision).err().as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                reopened.content("example.page", &revision).err().as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                reopened
+                    .host_grants("example.page", &revision)
+                    .err()
+                    .as_deref(),
+                Some(expected)
+            );
+            assert_eq!(
+                reopened.change("enable", "example.page").err().as_deref(),
+                Some(expected)
+            );
+        }
+        manager.change("disable", "example.page").unwrap();
+        manager.change("remove", "example.page").unwrap();
+        manager.install(source.path()).unwrap();
+        manager.change("enable", "example.page").unwrap();
+        assert!(manager.module("example.page", &revision).is_ok());
+    }
+
+    #[test]
+    fn unsigned_legacy_installation_can_be_replaced_with_a_signed_release() {
+        if rerun_with_signatures_required(
+            "tests::unsigned_legacy_installation_can_be_replaced_with_a_signed_release",
+        ) {
+            return;
+        }
+        let home = tempfile::tempdir().unwrap();
+        let source = tempfile::tempdir().unwrap();
+        fs::write(
+            source.path().join("manifest.json"),
+            r#"{"id":"example.page","name":"Example","apiVersion":1}"#,
+        )
+        .unwrap();
+        fs::write(
+            source.path().join("plugin.js"),
+            "export function apply() {}",
+        )
+        .unwrap();
+        sign_source(source.path());
+        let manager = Manager::open(Some(home.path().into()), "test", false).unwrap();
+        manager.install(source.path()).unwrap();
+        manager.change("enable", "example.page").unwrap();
+        let mut registry = manager.read().unwrap();
+        let installed = registry.installed.get_mut("example.page").unwrap();
+        installed.current_signature = None;
+        installed.previous = Some(installed.current.clone());
+        installed.previous_signature = None;
+        manager.save(&registry).unwrap();
+
+        let catalog = manager.catalog().unwrap();
+        let plugin = catalog
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "example.page")
+            .unwrap();
+        assert_eq!(
+            plugin.rollback_blocked_reason,
+            Some(super::SIGNED_ROLLBACK_ERROR)
+        );
+        assert_eq!(
+            manager.change("rollback", "example.page").err().as_deref(),
+            Some(super::SIGNED_ROLLBACK_ERROR)
+        );
+        let original_revision = plugin.revision.clone();
+        let checked = serde_json::to_value(
+            super::imports::check_saved_folder(&manager, "example.page").unwrap(),
+        )
+        .unwrap();
+        assert_eq!(checked["revision"], original_revision);
+        assert!(checked["publisher"].as_str().is_some());
+        let prepared = super::imports::prepare_saved_folder(&manager, "example.page").unwrap();
+        assert!(manager.module("example.page", &original_revision).is_err());
+        let repaired = prepared
+            .install(&manager, &prepared.preview.token, ".")
+            .unwrap();
+        let plugin = repaired
+            .plugins
+            .iter()
+            .find(|p| p.manifest.id == "example.page")
+            .unwrap();
+        assert_eq!(plugin.revision, original_revision);
+        assert!(plugin.enabled);
+        assert!(plugin.error.is_none());
+        assert!(plugin.publisher.is_some());
+        assert!(manager.module("example.page", &plugin.revision).is_ok());
     }
 
     #[test]
@@ -2019,15 +2987,28 @@ mod tests {
 
     #[test]
     fn update_check_choices_survive_reinstall_update_rollback_and_restart() {
+        let folder = tempfile::tempdir().unwrap();
+        // Folder installs follow the same update-check choice as Git installs.
+        for source in [
+            super::InstallSource::Git(super::GitSource {
+                repository: "https://example.com/plugins.git".into(),
+                reference: "main".into(),
+                path: ".".into(),
+                commit: None,
+            }),
+            super::InstallSource::Folder(
+                super::ReloadSource::folder(folder.path().into(), ".".into()).unwrap(),
+            ),
+        ] {
+            update_check_choices_persist(Some(source));
+        }
+    }
+
+    fn update_check_choices_persist(source: Option<super::InstallSource>) {
         let temp = tempfile::tempdir().unwrap();
         let open = || Manager::open(Some(temp.path().into()), "test", false).unwrap();
         let manager = open();
-        let source = Some(super::InstallSource::Git(super::GitSource {
-            repository: "https://example.com/plugins.git".into(),
-            reference: "main".into(),
-            path: ".".into(),
-            commit: None,
-        }));
+        let directory = tempfile::tempdir().unwrap();
         let release = |policy: Option<bool>| {
             let mut manifest = serde_json::json!({
                 "id": "example.updates", "name": "Updates", "apiVersion": 1
@@ -2035,14 +3016,14 @@ mod tests {
             if let Some(default_enabled) = policy {
                 manifest["updates"] = serde_json::json!({"defaultEnabled": default_enabled});
             }
-            Release {
-                bytes: artifact_from_text(
-                    &manifest.to_string(),
-                    "export function apply() {}".into(),
-                )
-                .unwrap(),
-                signature: None,
-            }
+            fs::write(directory.path().join("manifest.json"), manifest.to_string()).unwrap();
+            fs::write(
+                directory.path().join("plugin.js"),
+                "export function apply() {}",
+            )
+            .unwrap();
+            sign_source(directory.path());
+            super::prepare_artifact(directory.path()).unwrap()
         };
         let installed = |manager: &Manager| {
             manager
@@ -2215,6 +3196,93 @@ mod tests {
     }
 
     #[test]
+    fn validates_private_folders_and_env_folders() {
+        let manifest = |id: &str, host: serde_json::Value| -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": "Example", "apiVersion": 1, "host": host
+            }))
+            .unwrap()
+        };
+        let bundled = |host| manifest("buzz.codex", host);
+        let process = |names: serde_json::Value| {
+            serde_json::json!({"processes": [{
+                "id": "agent", "program": "agent",
+                "managed": {"dir": "agent", "envFolders": names}
+            }]})
+        };
+        let writes = |folders: serde_json::Value| serde_json::json!({"files": true, "fileWrites": true, "privateFolders": folders});
+        assert!(bundled(writes(serde_json::json!(["agent-home"])))
+            .validate()
+            .is_ok());
+        assert!(bundled(serde_json::json!({"fileWrites": true}))
+            .validate()
+            .is_err());
+        assert!(
+            bundled(serde_json::json!({"files": true, "privateFolders": ["agent-home"]}))
+                .validate()
+                .is_err()
+        );
+        assert!(bundled(writes(serde_json::json!(["../home"])))
+            .validate()
+            .is_err());
+        assert!(bundled(process(serde_json::json!(["AGENT_HOME"])))
+            .validate()
+            .is_ok());
+        assert!(bundled(process(serde_json::json!(["agent_home"])))
+            .validate()
+            .is_err());
+        // Will's call: only a bundled plugin writes files, names private
+        // folders or reads a folder variable.
+        for host in [
+            serde_json::json!({"files": true, "fileWrites": true}),
+            writes(serde_json::json!(["agent-home"])),
+            process(serde_json::json!(["AGENT_HOME"])),
+        ] {
+            assert_eq!(
+                manifest("example.page", host)
+                    .validate()
+                    .unwrap_err()
+                    .to_string(),
+                "Only a bundled plugin can write files or name private folders"
+            );
+        }
+    }
+
+    #[test]
+    fn a_chosen_process_is_bundled_only_with_no_other_program_source() {
+        let manifest = |id: &str, process: serde_json::Value| -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "name": "Example", "apiVersion": 1,
+                "host": {"processes": [process]}
+            }))
+            .unwrap()
+        };
+        let chosen = serde_json::json!({"id": "harness", "program": "harness", "chosen": true});
+        assert!(manifest("buzz.acp", chosen.clone()).validate().is_ok());
+        assert_eq!(
+            manifest("example.page", chosen)
+                .validate()
+                .unwrap_err()
+                .to_string(),
+            "Only a bundled plugin can run a program its caller names"
+        );
+        for extra in [
+            serde_json::json!({"bundled": true}),
+            serde_json::json!({"args": ["--flag"]}),
+            serde_json::json!({"managed": {"dir": "harness"}}),
+            serde_json::json!({"artifact": {"path": "/opt/harness", "sha256": "a".repeat(64)}}),
+        ] {
+            let mut process =
+                serde_json::json!({"id": "harness", "program": "harness", "chosen": true});
+            process
+                .as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            assert!(manifest("buzz.acp", process).validate().is_err());
+        }
+    }
+
+    #[test]
     fn validates_host_declarations_and_old_manifests() {
         let old: Manifest =
             serde_json::from_str(r#"{"id":"example.page","name":"Example","apiVersion":1}"#)
@@ -2265,6 +3333,51 @@ mod tests {
         );
         images["host"]["publicImages"] = serde_json::json!("true");
         assert!(serde_json::from_value::<Manifest>(images).is_err());
+        assert!(!old.host.as_ref().unwrap().public_pages);
+        let mut pages = manifest.clone();
+        pages["host"]["publicPages"] = serde_json::json!(false);
+        let parsed: Manifest = serde_json::from_value(pages.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+        pages["host"]["publicPages"] = serde_json::json!(true);
+        let parsed: Manifest = serde_json::from_value(pages.clone()).unwrap();
+        assert!(parsed.host.as_ref().unwrap().public_pages);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), pages);
+        assert_ne!(
+            artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
+            artifact_from_text(&pages.to_string(), "export const x = 1".into()).unwrap()
+        );
+        pages["host"]["publicPages"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Manifest>(pages).is_err());
+        assert!(!old.host.as_ref().unwrap().webhook_gateway);
+        let mut gateway = manifest.clone();
+        gateway["host"]["webhookGateway"] = serde_json::json!(false);
+        let parsed: Manifest = serde_json::from_value(gateway.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+        gateway["host"]["webhookGateway"] = serde_json::json!(true);
+        let parsed: Manifest = serde_json::from_value(gateway.clone()).unwrap();
+        assert!(parsed.host.as_ref().unwrap().webhook_gateway);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), gateway);
+        assert_ne!(
+            artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
+            artifact_from_text(&gateway.to_string(), "export const x = 1".into()).unwrap()
+        );
+        gateway["host"]["webhookGateway"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Manifest>(gateway).is_err());
+        assert!(!old.host.as_ref().unwrap().device_setting_writes);
+        let mut writes = manifest.clone();
+        writes["host"]["deviceSettingWrites"] = serde_json::json!(false);
+        let parsed: Manifest = serde_json::from_value(writes.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), manifest);
+        writes["host"]["deviceSettingWrites"] = serde_json::json!(true);
+        let parsed: Manifest = serde_json::from_value(writes.clone()).unwrap();
+        assert!(parsed.host.as_ref().unwrap().device_setting_writes);
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), writes);
+        assert_ne!(
+            artifact_from_text(&manifest.to_string(), "export const x = 1".into()).unwrap(),
+            artifact_from_text(&writes.to_string(), "export const x = 1".into()).unwrap()
+        );
+        writes["host"]["deviceSettingWrites"] = serde_json::json!("true");
+        assert!(serde_json::from_value::<Manifest>(writes).is_err());
         for limit in [1, 4096, MAX_HOST_COMMAND_OUTPUT_BYTES] {
             let mut valid = manifest.clone();
             valid["host"]["commands"][0]["maxOutputBytes"] = serde_json::json!(limit);
@@ -2351,6 +3464,34 @@ mod tests {
             "siblings": [{"name": "runtime.js", "sha256": "b".repeat(64)}]
         });
         assert!(artifact_from_text(&artifact.to_string(), "export const x = 1".into()).is_ok());
+        let with_managed = |managed: serde_json::Value| {
+            let mut candidate = processes.clone();
+            candidate["host"]["processes"][0]["managed"] = managed;
+            artifact_from_text(&candidate.to_string(), "export const x = 1".into())
+        };
+        assert!(with_managed(serde_json::json!({"dir": "claude-code"})).is_ok());
+        assert!(with_managed(serde_json::json!({"dir": "codex", "entry": "bin/codex"})).is_ok());
+        for managed in [
+            serde_json::json!({"dir": ""}),
+            serde_json::json!({"dir": "../up"}),
+            serde_json::json!({"dir": "a/b"}),
+            serde_json::json!({"dir": "~"}),
+            serde_json::json!({"dir": "codex", "entry": "../codex"}),
+            serde_json::json!({"dir": "codex", "entry": "/bin/codex"}),
+            serde_json::json!({"dir": "codex", "entry": "bin/"}),
+            serde_json::json!({"dir": "codex", "entry": "bin\\codex"}),
+            serde_json::json!({"dir": "codex", "entry": "a/b/c/d/e"}),
+        ] {
+            assert!(with_managed(managed).is_err());
+        }
+        // One way to find the program: bundled, a pinned file or a managed copy.
+        let mut both = artifact.clone();
+        both["host"]["processes"][0]["managed"] = serde_json::json!({"dir": "agent"});
+        assert!(artifact_from_text(&both.to_string(), "export const x = 1".into()).is_err());
+        let mut both = processes.clone();
+        both["host"]["processes"][0]["bundled"] = serde_json::json!(true);
+        both["host"]["processes"][0]["managed"] = serde_json::json!({"dir": "agent"});
+        assert!(artifact_from_text(&both.to_string(), "export const x = 1".into()).is_err());
         let mut home = artifact.clone();
         home["host"]["processes"][0]["artifact"]["path"] = serde_json::json!("~/agent/cli");
         assert!(artifact_from_text(&home.to_string(), "export const x = 1".into()).is_ok());
@@ -2447,6 +3588,7 @@ mod tests {
             r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"commands":[{"id":"first","program":"example-cli","args":["status"]}],"networkOrigins":["https://one.example"]}}"#,
         )
         .unwrap();
+        sign_source(&source);
         let first = manager
             .install(&source)
             .unwrap()
@@ -2474,6 +3616,7 @@ mod tests {
             r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"commands":[{"id":"second","program":"example-cli","args":["status","--json"],"maxOutputBytes":65536}],"networkOrigins":["https://two.example"],"managedFiles":true}}"#,
         )
         .unwrap();
+        sign_source(&source);
         let second = manager
             .install(&source)
             .unwrap()
@@ -2495,6 +3638,134 @@ mod tests {
         assert_eq!(grants.network_origins, ["https://two.example"]);
         manager.change("disable", "example.page").unwrap();
         assert!(manager.host_grants("example.page", &second).is_err());
+    }
+
+    #[test]
+    fn only_agents_and_configured_goose_reach_the_agent_gateway_origin() {
+        let descriptor = |upstreams: serde_json::Value| {
+            let raw = serde_json::json!({
+                "version": 2,
+                "gateway": "https://gateway.example",
+                "communities": [
+                    { "id": "22222222-2222-4222-8222-222222222222", "origin": "wss://relay.example" }
+                ],
+                "access_path": "/v9/access",
+                "launcher_client": "client-a",
+                "headers": {
+                    "launcher_client": "x-gw-launcher-client",
+                    "launcher_session": "x-gw-launcher-session",
+                    "human_pubkey": "x-gw-ctx-human-pubkey",
+                    "agent_pubkey": "x-gw-ctx-agent-pubkey",
+                    "community_id": "x-gw-ctx-community-id",
+                    "channel_id": "x-gw-ctx-channel-id",
+                    "message_id": "x-gw-ctx-message-id",
+                    "thread_id": "x-gw-ctx-thread-id"
+                },
+                "reserved_prefixes": ["x-gw-ctx-"],
+                "upstreams": upstreams
+            });
+            let (native, _) = super::gateway::parse(&raw.to_string()).unwrap().unwrap();
+            &*Box::leak(Box::new(native))
+        };
+        let both = descriptor(serde_json::json!({
+            "claude-code": { "base": "/upstream/claude" },
+            "goose": { "base": "/upstream/goose" },
+            "pi": { "base": "/upstream/pi" }
+        }));
+        let claude = descriptor(serde_json::json!({
+            "claude-code": { "base": "/upstream/claude" },
+            "pi": { "base": "/upstream/pi" }
+        }));
+        let goose = descriptor(serde_json::json!({
+            "goose": { "base": "/upstream/goose" }
+        }));
+        let pi = descriptor(serde_json::json!({
+            "pi": { "base": "/upstream/pi" }
+        }));
+        let temp = tempfile::tempdir().unwrap();
+        let opened = Manager::open(Some(temp.path().into()), "test", false).unwrap();
+        opened.change("enable", "buzz.pi").unwrap();
+        let origins = |gateway: Option<&'static super::gateway::Native>, id: &str| {
+            let manager = Manager {
+                gateway,
+                ..opened.clone()
+            };
+            manager.host_grants(id, "bundled").unwrap().network_origins
+        };
+        let gateway = "https://gateway.example";
+        let claude_own = "https://downloads.claude.ai";
+        let codex_own = origins(None, "buzz.codex");
+        // An unconfigured build grants as each manifest declares.
+        assert!(origins(None, "buzz.agents").is_empty());
+        assert_eq!(origins(None, "buzz.claude-code"), [claude_own]);
+        assert!(origins(None, "buzz.goose").is_empty());
+        // Only Agents and configured goose need the native gateway origin.
+        assert_eq!(origins(Some(both), "buzz.agents"), [gateway]);
+        assert_eq!(origins(Some(both), "buzz.claude-code"), [claude_own]);
+        assert_eq!(origins(Some(both), "buzz.goose"), [gateway]);
+        assert_eq!(origins(Some(claude), "buzz.claude-code"), [claude_own]);
+        assert!(origins(Some(claude), "buzz.goose").is_empty());
+        assert_eq!(origins(Some(goose), "buzz.claude-code"), [claude_own]);
+        assert_eq!(origins(Some(goose), "buzz.goose"), [gateway]);
+        assert_eq!(origins(Some(pi), "buzz.claude-code"), [claude_own]);
+        assert!(origins(Some(pi), "buzz.goose").is_empty());
+        // Direct Claude headers do not need a native network grant.
+        for gateway in [both, claude, goose, pi] {
+            assert_eq!(origins(Some(gateway), "buzz.claude-code"), [claude_own]);
+            assert_eq!(origins(Some(gateway), "buzz.codex"), codex_own);
+            assert!(origins(Some(gateway), "buzz.pi").is_empty());
+            assert!(origins(Some(gateway), "buzz.channels").is_empty());
+            let manager = Manager {
+                gateway: Some(gateway),
+                ..opened.clone()
+            };
+            // Every other grant is the manifest's own.
+            for id in ["buzz.agents", "buzz.claude-code", "buzz.goose"] {
+                let granted = manager.host_grants(id, "bundled").unwrap();
+                let declared = Manager {
+                    gateway: None,
+                    ..opened.clone()
+                }
+                .host_grants(id, "bundled")
+                .unwrap();
+                assert_eq!(
+                    super::HostGrants {
+                        network_origins: declared.network_origins.clone(),
+                        ..granted
+                    },
+                    declared
+                );
+            }
+            // A harness id is never an artifact's to claim.
+            for id in ["buzz.claude-code", "buzz.goose"] {
+                assert!(manager.host_grants(id, &"a".repeat(64)).is_err());
+            }
+        }
+        // A disabled harness has no grants at all.
+        let manager = Manager {
+            gateway: Some(both),
+            ..opened.clone()
+        };
+        for id in ["buzz.claude-code", "buzz.goose"] {
+            opened.change("disable", id).unwrap();
+            assert!(manager.host_grants(id, "bundled").is_err());
+            opened.change("enable", id).unwrap();
+            assert_eq!(
+                manager
+                    .host_grants(id, "bundled")
+                    .unwrap()
+                    .network_origins
+                    .contains(&gateway.to_owned()),
+                id == "buzz.goose"
+            );
+        }
+        // The build's own gateway is what `open` uses.
+        assert_eq!(
+            Manager::open(Some(temp.path().into()), "test", false)
+                .unwrap()
+                .gateway,
+            super::agent_gateway()
+        );
     }
 
     #[test]
@@ -2535,8 +3806,36 @@ mod tests {
             assert!(operations.contains(&format!("GET {base}v1/auth/me")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/register-agent")));
             assert!(operations.contains(&format!("POST {base}v3/beekeeper/get-agent-turn-status")));
+            assert!(operations.contains(&format!("POST {base}v3/beekeeper/list-agent-sessions")));
+            assert!(operations.contains(&format!(
+                "POST {base}v3/beekeeper/get-agent-session-messages"
+            )));
             assert!(operations.contains(&format!("POST {base}v1/buzz/nsec-backups/status")));
+            // Plugins act with the native session, so community deletion stays on the web.
+            assert!(!operations.contains(&format!("POST {base}v1/buzz/communities/delete")));
             assert_eq!(operations.len(), super::BUILDERLAB_FI_ROUTES.len());
+        }
+        let webhooks = manager.host_grants("buzz.webhooks", "bundled").unwrap();
+        assert!(webhooks.webhook_gateway);
+        assert!(!webhooks.files && webhooks.network_origins.is_empty());
+        if env!("BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG").is_empty() {
+            assert!(webhooks.federated_identity.is_none());
+        } else {
+            let base = super::BUILDERLAB_API_BASE_PATH;
+            let operations: Vec<_> = webhooks
+                .federated_identity
+                .unwrap()
+                .operations
+                .iter()
+                .map(|op| format!("{} {}", op.method, op.path))
+                .collect();
+            assert_eq!(
+                operations,
+                [
+                    format!("POST {base}v3/beekeeper/register-agent"),
+                    format!("POST {base}v3/beekeeper/attest-agent"),
+                ]
+            );
         }
         assert!(grants.commands.is_empty());
         assert!(manager
@@ -2566,6 +3865,294 @@ mod tests {
     }
 
     #[test]
+    fn min_buzz_version_is_a_release_version_and_absent_by_default() {
+        let old: Manifest =
+            serde_json::from_str(r#"{"id":"example.page","name":"Example","apiVersion":1}"#)
+                .unwrap();
+        assert_eq!(old.min_buzz_version, None);
+        assert!(old.check_buzz_version(BuzzVersion::app("0.0.1")).is_ok());
+        assert_eq!(
+            serde_json::to_value(&old).unwrap(),
+            serde_json::json!({"id":"example.page","name":"Example","apiVersion":1})
+        );
+        let with = |version: &str| {
+            serde_json::from_value::<Manifest>(serde_json::json!({
+                "id": "example.page", "name": "Example", "apiVersion": 1,
+                "minBuzzVersion": version
+            }))
+            .unwrap()
+        };
+        for valid in ["0.0.0", "1.2.0", "10.20.30"] {
+            assert!(with(valid).validate().is_ok(), "{valid}");
+        }
+        for invalid in [
+            "",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "01.2.3",
+            "1.02.3",
+            "1.2.3-beta.1",
+            "1.2.3+b",
+            ">=1.2.3",
+            "^1.2.3",
+            "v1.2.3",
+            " 1.2.3",
+            "1.2.x",
+            "1..3",
+            "1234567890.0.0",
+        ] {
+            assert!(with(invalid).validate().is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn app_versions_compare_by_release_and_prereleases_count_as_their_release() {
+        assert_eq!(BuzzVersion::app("1.2.3"), BuzzVersion::release("1.2.3"));
+        assert_eq!(
+            BuzzVersion::app("1.2.3-preview.4"),
+            BuzzVersion::release("1.2.3")
+        );
+        assert_eq!(
+            BuzzVersion::app("1.2.3-beta.1+abc"),
+            BuzzVersion::release("1.2.3")
+        );
+        assert_eq!(BuzzVersion::app("not a version"), None);
+        let manifest: Manifest = serde_json::from_str(
+            r#"{"id":"example.page","name":"Example","apiVersion":1,"minBuzzVersion":"1.10.0"}"#,
+        )
+        .unwrap();
+        for (app, ok) in [
+            ("1.9.9", false),
+            ("1.10.0-preview.1", true),
+            ("1.10.0", true),
+            ("1.10.1", true),
+            ("2.0.0", true),
+            ("0.99.0", false),
+        ] {
+            assert_eq!(
+                manifest.check_buzz_version(BuzzVersion::app(app)).is_ok(),
+                ok,
+                "{app}"
+            );
+        }
+        let error = manifest
+            .check_buzz_version(BuzzVersion::app("1.9.9"))
+            .unwrap_err();
+        assert!(error.contains("needs Buzz 1.10.0 or later"), "{error}");
+        assert!(error.contains("this is Buzz 1.9.9"), "{error}");
+        // A manager that does not know its Buzz version refuses nothing.
+        assert!(manifest.check_buzz_version(None).is_ok());
+    }
+
+    #[test]
+    fn a_plugin_that_needs_a_newer_buzz_is_not_installed_updated_or_reloaded() {
+        let temp = tempfile::tempdir().unwrap();
+        let manager = Manager::open(Some(temp.path().into()), "test", false)
+            .unwrap()
+            .with_buzz_version("1.4.0");
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        let write = |min: &str| {
+            fs::write(
+                source.join("manifest.json"),
+                format!(
+                    r#"{{"id":"example.page","name":"Example","apiVersion":1,"minBuzzVersion":"{min}"}}"#
+                ),
+            )
+            .unwrap();
+            sign_source(&source);
+        };
+        let installed = |manager: &Manager| {
+            manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.manifest.id == "example.page")
+        };
+
+        write("1.5.0");
+        let error = manager.install(&source).err().unwrap();
+        assert!(error.contains("needs Buzz 1.5.0 or later"), "{error}");
+        assert!(installed(&manager).is_none());
+
+        write("1.4.0");
+        manager.install(&source).unwrap();
+        let first = installed(&manager).unwrap().revision;
+
+        // An update or reload to a version that needs a newer Buzz keeps the current one.
+        write("1.5.0");
+        for error in [
+            manager.install(&source).err().unwrap(),
+            manager.reload("example.page").err().unwrap(),
+        ] {
+            assert!(error.contains("needs Buzz 1.5.0 or later"), "{error}");
+        }
+        let current = installed(&manager).unwrap();
+        assert_eq!(current.revision, first);
+        // The registry never saves the field, so a Buzz from before it can still read it.
+        let registry = fs::read_to_string(manager.storage_root().join("registry.json")).unwrap();
+        assert!(!registry.contains("minBuzzVersion"), "{registry}");
+        // The catalog still reports it, from beside the artifact.
+        assert_eq!(current.manifest.min_buzz_version.as_deref(), Some("1.4.0"));
+
+        // After an update to Buzz it installs.
+        let newer = Manager::open(Some(temp.path().into()), "test", false)
+            .unwrap()
+            .with_buzz_version("1.5.0-beta.2");
+        newer.install(&source).unwrap();
+        let updated = installed(&newer).unwrap();
+        assert_ne!(updated.revision, first);
+        assert_eq!(updated.manifest.min_buzz_version.as_deref(), Some("1.5.0"));
+        assert_eq!(updated.error, None);
+        newer.change("enable", "example.page").unwrap();
+        newer.module("example.page", &updated.revision).unwrap();
+    }
+
+    #[test]
+    fn after_a_downgrade_a_plugin_that_needs_a_newer_buzz_is_kept_but_not_run() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = |version: &str| {
+            Manager::open(Some(temp.path().into()), "test", false)
+                .unwrap()
+                .with_buzz_version(version)
+        };
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        fs::write(
+            source.join("manifest.json"),
+            r#"{"id":"example.page","name":"Example","apiVersion":1,"minBuzzVersion":"1.5.0"}"#,
+        )
+        .unwrap();
+        sign_source(&source);
+        let newer = open("1.5.0");
+        newer.install(&source).unwrap();
+        let revision = newer
+            .change("enable", "example.page")
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.page")
+            .unwrap()
+            .revision;
+        let needs =
+            "Example needs Buzz 1.5.0 or later, and this is Buzz 1.4.2. Update Buzz to run it.";
+
+        let older = open("1.4.2");
+        let plugin = plugin_info(&older);
+        assert!(plugin.enabled);
+        assert_eq!(plugin.revision, revision);
+        assert_eq!(plugin.error.as_deref(), Some(needs));
+        assert_eq!(
+            older.module("example.page", &revision).err().as_deref(),
+            Some(needs)
+        );
+        assert_eq!(
+            older
+                .host_grants("example.page", &revision)
+                .err()
+                .as_deref(),
+            Some(needs)
+        );
+
+        // A copy installed before the minimum was saved beside it is refused when it
+        // loads, and from then on the catalog reports why.
+        fs::remove_file(older.min_buzz_version_path("example.page", &revision)).unwrap();
+        assert_eq!(plugin_info(&older).error, None);
+        assert_eq!(
+            older.module("example.page", &revision).err().as_deref(),
+            Some(needs)
+        );
+        assert_eq!(plugin_info(&older).error.as_deref(), Some(needs));
+
+        // Updating Buzz runs the same installed copy again. Dev builds check nothing.
+        for manager in [
+            open("1.5.0-preview.1"),
+            Manager::open(Some(temp.path().into()), "test", false).unwrap(),
+        ] {
+            assert_eq!(plugin_info(&manager).error, None);
+            manager.module("example.page", &revision).unwrap();
+        }
+    }
+
+    fn plugin_info(manager: &Manager) -> super::PluginInfo {
+        manager
+            .catalog()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.page")
+            .unwrap()
+    }
+
+    #[test]
+    fn a_rollback_to_a_version_that_needs_a_newer_buzz_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = |version: &str| {
+            Manager::open(Some(temp.path().into()), "test", false)
+                .unwrap()
+                .with_buzz_version(version)
+        };
+        let source = temp.path().join("build");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        let install = |manager: &Manager, min: &str| {
+            fs::write(
+                source.join("manifest.json"),
+                format!(
+                    r#"{{"id":"example.page","name":"Example","apiVersion":1,"minBuzzVersion":"{min}"}}"#
+                ),
+            )
+            .unwrap();
+            sign_source(&source);
+            manager
+                .install(&source)
+                .unwrap()
+                .plugins
+                .into_iter()
+                .find(|plugin| plugin.manifest.id == "example.page")
+                .unwrap()
+                .revision
+        };
+        // Installed and updated on Buzz 1.5, then rolled back on Buzz 1.4.
+        let newer = open("1.5.0");
+        install(&newer, "1.5.0");
+        let current = install(&newer, "1.0.0");
+        assert_eq!(
+            plugin_info(&newer).manifest.min_buzz_version.as_deref(),
+            Some("1.0.0")
+        );
+        let older = open("1.4.0");
+        let error = older.change("rollback", "example.page").err().unwrap();
+        assert!(error.contains("needs Buzz 1.5.0 or later"), "{error}");
+        let plugin = older
+            .catalog()
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.page")
+            .unwrap();
+        assert_eq!(plugin.revision, current);
+        assert!(plugin.previous.is_some());
+        // The Buzz it needs can still roll back.
+        let rolled_back = newer
+            .change("rollback", "example.page")
+            .unwrap()
+            .plugins
+            .into_iter()
+            .find(|plugin| plugin.manifest.id == "example.page")
+            .unwrap();
+        // The catalog reports the restored revision's minimum.
+        assert_eq!(
+            rolled_back.manifest.min_buzz_version.as_deref(),
+            Some("1.5.0")
+        );
+    }
+
+    #[test]
     fn reload_rejects_changed_host_grants_before_enable() {
         let temp = tempfile::tempdir().unwrap();
         let manager = Manager::open(Some(temp.path().into()), "test", false).unwrap();
@@ -2577,6 +4164,7 @@ mod tests {
             r#"{"id":"example.page","name":"Example","apiVersion":1}"#,
         )
         .unwrap();
+        sign_source(&source);
         let first = manager
             .install(&source)
             .unwrap()
@@ -2592,6 +4180,7 @@ mod tests {
             r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"commands":[{"id":"status","program":"example-cli","args":["status"]}]}}"#,
         )
         .unwrap();
+        sign_source(&source);
         let error = match manager.reload("example.page") {
             Ok(_) => panic!("reload should reject changed host grants"),
             Err(error) => error,
@@ -2603,6 +4192,7 @@ mod tests {
             r#"{"id":"example.page","name":"Example","apiVersion":1,"host":{"managedFiles":true}}"#,
         )
         .unwrap();
+        sign_source(&source);
         assert!(manager
             .reload("example.page")
             .err()
@@ -2646,7 +4236,7 @@ mod tests {
 
     #[test]
     fn optional_plugins_default_off_and_preserve_explicit_overrides() {
-        let id = "buzz.todos";
+        let id = "buzz.usage";
         let temp = tempfile::tempdir().unwrap();
         let manager = Manager::open(Some(temp.path().into()), "optional-test", false).unwrap();
         let enabled = |manager: &Manager| {
@@ -2735,7 +4325,7 @@ mod tests {
             let registry = serde_json::json!({
                 "version": 1,
                 "bundledEnabled": true,
-                "bundledOverrides": { "buzz.todos": true },
+                "bundledOverrides": { "buzz.usage": true },
                 "installed": installed,
             });
             fs::write(profile.join("registry.json"), registry.to_string()).unwrap();
@@ -2760,7 +4350,7 @@ mod tests {
                 let (_temp, manager) =
                     open(serde_json::json!({ (*id): installed(id, was_enabled) }));
                 assert_eq!(enabled(&manager, id), was_enabled);
-                assert!(enabled(&manager, "buzz.todos"), "other overrides survive");
+                assert!(enabled(&manager, "buzz.usage"), "other overrides survive");
                 manager.change("enable", id).unwrap();
                 assert!(enabled(&manager, id));
                 manager.change("disable", id).unwrap();
@@ -2774,6 +4364,316 @@ mod tests {
             manager.catalog().err().as_deref(),
             Some("Invalid installed plugin identity")
         );
+    }
+
+    #[test]
+    fn retired_installs_hand_their_enabled_choice_to_the_bundled_plugin() {
+        let manifest: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../src/bundled/community-marketplace/manifest.json"
+        ))
+        .unwrap();
+        for (old_id, bundled_id) in super::RETIRED_INSTALLS {
+            for was_enabled in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let profile = temp.path().join("profiles").join("upgrade");
+                fs::create_dir_all(&profile).unwrap();
+                let mut old = manifest.clone();
+                old["id"] = (*old_id).into();
+                let registry = serde_json::json!({
+                    "version": 2,
+                    "bundledEnabled": true,
+                    "bundledOverrides": { "buzz.usage": true },
+                    "installed": { (*old_id): {
+                        "manifest": old,
+                        "current": "0".repeat(64),
+                        "previous": null,
+                        "enabled": was_enabled,
+                    } },
+                });
+                fs::write(profile.join("registry.json"), registry.to_string()).unwrap();
+                let manager = Manager::open(Some(temp.path().into()), "upgrade", false).unwrap();
+                let listed = |manager: &Manager| {
+                    manager
+                        .catalog()
+                        .unwrap()
+                        .plugins
+                        .into_iter()
+                        .filter(|plugin| {
+                            plugin.manifest.id == *bundled_id || plugin.manifest.id == *old_id
+                        })
+                        .map(|plugin| (plugin.manifest.id, plugin.source, plugin.enabled))
+                        .collect::<Vec<_>>()
+                };
+                let expected = vec![((*bundled_id).to_string(), "bundled", was_enabled)];
+                assert_eq!(listed(&manager), expected);
+                let reopened = Manager::open(Some(temp.path().into()), "upgrade", false).unwrap();
+                assert_eq!(listed(&reopened), expected, "the migration is saved");
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &fs::read(manager.storage_root().join("registry.json")).unwrap(),
+                )
+                .unwrap();
+                assert!(saved["installed"].get(*old_id).is_none());
+                assert_eq!(saved["bundledOverrides"]["buzz.usage"], true);
+            }
+        }
+    }
+
+    const ORG_ID: &str = "org.example.cards";
+    const ORG_OLD_ID: &str = "com.example.cards";
+    fn org_cards() -> serde_json::Value {
+        serde_json::json!([{
+            "manifest": { "id": ORG_ID, "name": "Cards", "apiVersion": 1 },
+            "enabledByDefault": true,
+            "replaces": [ORG_ID, ORG_OLD_ID],
+        }])
+    }
+
+    #[test]
+    fn org_plugins_replace_installs_and_keep_their_on_off_choice() {
+        super::with_org_plugins(org_cards(), || {
+            for old_id in [ORG_ID, ORG_OLD_ID] {
+                for was_enabled in [true, false] {
+                    let temp = tempfile::tempdir().unwrap();
+                    let profile = temp.path().join("profiles").join("upgrade");
+                    fs::create_dir_all(&profile).unwrap();
+                    let registry = serde_json::json!({
+                        "version": 2,
+                        "bundledEnabled": true,
+                        "bundledOverrides": { "buzz.usage": true },
+                        "installed": { old_id: {
+                            "manifest": { "id": old_id, "name": "Cards", "apiVersion": 1 },
+                            "current": "0".repeat(64),
+                            "previous": null,
+                            "enabled": was_enabled,
+                        } },
+                    });
+                    fs::write(profile.join("registry.json"), registry.to_string()).unwrap();
+                    let listed = |manager: &Manager| {
+                        manager
+                            .catalog()
+                            .unwrap()
+                            .plugins
+                            .into_iter()
+                            .filter(|plugin| [ORG_ID, ORG_OLD_ID].contains(&&*plugin.manifest.id))
+                            .map(|plugin| (plugin.manifest.id, plugin.source, plugin.enabled))
+                            .collect::<Vec<_>>()
+                    };
+                    let expected = vec![(ORG_ID.to_string(), "bundled", was_enabled)];
+                    let manager =
+                        Manager::open(Some(temp.path().into()), "upgrade", false).unwrap();
+                    assert_eq!(listed(&manager), expected, "{old_id} {was_enabled}");
+                    let reopened =
+                        Manager::open(Some(temp.path().into()), "upgrade", false).unwrap();
+                    assert_eq!(listed(&reopened), expected, "the migration is saved");
+                    let saved: serde_json::Value = serde_json::from_slice(
+                        &fs::read(manager.storage_root().join("registry.json")).unwrap(),
+                    )
+                    .unwrap();
+                    let kept = &saved["installed"][old_id];
+                    assert_eq!(
+                        [&kept["manifest"], &kept["current"], &kept["enabled"]],
+                        [
+                            &registry["installed"][old_id]["manifest"],
+                            &registry["installed"][old_id]["current"],
+                            &registry["installed"][old_id]["enabled"]
+                        ],
+                        "the install stays on disk for builds without the org plugin"
+                    );
+                    assert_eq!(saved["bundledOverrides"][ORG_ID], was_enabled);
+                    assert_eq!(saved["bundledOverrides"]["buzz.usage"], true);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn org_plugins_replace_a_same_id_install_without_listing_it() {
+        let cards = serde_json::json!([{
+            "manifest": { "id": ORG_ID, "name": "Cards", "apiVersion": 1 },
+            "enabledByDefault": true,
+        }]);
+        super::with_org_plugins(cards, || {
+            for was_enabled in [true, false] {
+                let temp = tempfile::tempdir().unwrap();
+                let profile = temp.path().join("profiles").join("upgrade");
+                fs::create_dir_all(&profile).unwrap();
+                let installed = serde_json::json!({
+                    "manifest": { "id": ORG_ID, "name": "Cards", "apiVersion": 1 },
+                    "current": "0".repeat(64),
+                    "previous": null,
+                    "enabled": was_enabled,
+                });
+                let registry = serde_json::json!({
+                    "version": 2,
+                    "bundledEnabled": true,
+                    "installed": { ORG_ID: installed },
+                });
+                fs::write(profile.join("registry.json"), registry.to_string()).unwrap();
+                let manager = Manager::open(Some(temp.path().into()), "upgrade", false).unwrap();
+                let listed = manager
+                    .catalog()
+                    .unwrap()
+                    .plugins
+                    .into_iter()
+                    .filter(|plugin| plugin.manifest.id == ORG_ID)
+                    .map(|plugin| (plugin.source, plugin.enabled))
+                    .collect::<Vec<_>>();
+                assert_eq!(listed, [("bundled", was_enabled)], "{was_enabled}");
+                let saved: serde_json::Value = serde_json::from_slice(
+                    &fs::read(manager.storage_root().join("registry.json")).unwrap(),
+                )
+                .unwrap();
+                let kept = &saved["installed"][ORG_ID];
+                assert_eq!(
+                    [&kept["manifest"], &kept["current"], &kept["enabled"]],
+                    [
+                        &installed["manifest"],
+                        &installed["current"],
+                        &installed["enabled"]
+                    ],
+                    "the install stays on disk for builds without the org plugin"
+                );
+                assert_eq!(saved["bundledOverrides"][ORG_ID], was_enabled);
+            }
+        });
+    }
+
+    #[test]
+    fn builds_without_the_org_plugin_keep_the_install_it_replaced() {
+        for old_id in [ORG_ID, ORG_OLD_ID] {
+            let home = tempfile::tempdir().unwrap();
+            let source = tempfile::tempdir().unwrap();
+            fs::write(
+                source.path().join("manifest.json"),
+                format!(r#"{{"id":"{old_id}","name":"Cards","apiVersion":1}}"#),
+            )
+            .unwrap();
+            fs::write(
+                source.path().join("plugin.js"),
+                "export function apply() { globalThis.cards = true }",
+            )
+            .unwrap();
+            let open = || Manager::open(Some(home.path().into()), "p", false).unwrap();
+            let cards = |manager: &Manager| {
+                manager
+                    .catalog()
+                    .unwrap()
+                    .plugins
+                    .into_iter()
+                    .filter(|plugin| [ORG_ID, ORG_OLD_ID].contains(&&*plugin.manifest.id))
+                    .collect::<Vec<_>>()
+            };
+            // Stable, without the org plugin: an ordinary install, turned on.
+            let stable = open();
+            stable.install(source.path()).unwrap();
+            stable.change("enable", old_id).unwrap();
+            let revision = cards(&stable)[0].revision.clone();
+
+            // Beta bundles the replacement and hides the install; turning the
+            // bundled plugin off sticks across reopening.
+            super::with_org_plugins(org_cards(), || {
+                let beta = open();
+                let listed = |manager: &Manager| {
+                    cards(manager)
+                        .into_iter()
+                        .map(|plugin| (plugin.manifest.id, plugin.source, plugin.enabled))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(listed(&beta), [(ORG_ID.to_string(), "bundled", true)]);
+                beta.change("disable", ORG_ID).unwrap();
+                assert_eq!(listed(&open()), [(ORG_ID.to_string(), "bundled", false)]);
+                assert!(
+                    beta.install(source.path()).is_err(),
+                    "{old_id} stays reserved"
+                );
+            });
+
+            // Back on Stable, offline: the install, its choice and its code remain.
+            let stable = open();
+            let listed = cards(&stable);
+            assert_eq!(listed.len(), 1, "{old_id}");
+            assert_eq!(listed[0].manifest.id, old_id);
+            assert_eq!(listed[0].source, "external");
+            assert!(listed[0].enabled);
+            assert_eq!(listed[0].revision, revision);
+            assert!(stable
+                .module(old_id, &revision)
+                .unwrap()
+                .contains("cards = true"));
+            stable.change("disable", old_id).unwrap();
+
+            // Beta again: Stable's edit doesn't override Beta's own choice.
+            super::with_org_plugins(org_cards(), || {
+                let cards: Vec<_> = cards(&open())
+                    .into_iter()
+                    .map(|plugin| (plugin.manifest.id, plugin.enabled))
+                    .collect();
+                assert_eq!(cards, [(ORG_ID.to_string(), false)]);
+            });
+        }
+    }
+
+    #[test]
+    fn org_plugins_start_on_by_default_without_an_earlier_install() {
+        super::with_org_plugins(org_cards(), || {
+            for existing in [false, true] {
+                let temp = tempfile::tempdir().unwrap();
+                if existing {
+                    let profile = temp.path().join("profiles").join("p");
+                    fs::create_dir_all(&profile).unwrap();
+                    fs::write(
+                        profile.join("registry.json"),
+                        r#"{"version":2,"bundledEnabled":true,"installed":{}}"#,
+                    )
+                    .unwrap();
+                }
+                let manager = Manager::open(Some(temp.path().into()), "p", false).unwrap();
+                let cards: Vec<_> = manager
+                    .catalog()
+                    .unwrap()
+                    .plugins
+                    .into_iter()
+                    .filter(|plugin| [ORG_ID, ORG_OLD_ID].contains(&&*plugin.manifest.id))
+                    .map(|plugin| (plugin.manifest.id, plugin.enabled))
+                    .collect();
+                assert_eq!(
+                    cards,
+                    vec![(ORG_ID.to_string(), true)],
+                    "existing: {existing}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn ids_an_org_plugin_replaces_cannot_be_installed_again() {
+        super::with_org_plugins(org_cards(), || {
+            let home = tempfile::tempdir().unwrap();
+            let manager = Manager::open(Some(home.path().into()), "p", false).unwrap();
+            for id in [ORG_ID, ORG_OLD_ID] {
+                let source = tempfile::tempdir().unwrap();
+                fs::write(
+                    source.path().join("manifest.json"),
+                    format!(r#"{{"id":"{id}","name":"Cards","apiVersion":1}}"#),
+                )
+                .unwrap();
+                fs::write(
+                    source.path().join("plugin.js"),
+                    "export function apply() {}",
+                )
+                .unwrap();
+                assert!(manager.install(source.path()).is_err(), "{id}");
+            }
+            let cards: Vec<_> = manager
+                .catalog()
+                .unwrap()
+                .plugins
+                .into_iter()
+                .filter(|plugin| [ORG_ID, ORG_OLD_ID].contains(&&*plugin.manifest.id))
+                .map(|plugin| (plugin.manifest.id, plugin.source))
+                .collect();
+            assert_eq!(cards, vec![(ORG_ID.to_string(), "bundled")]);
+        });
     }
 
     #[test]
@@ -2799,6 +4699,7 @@ mod tests {
         )
         .unwrap();
         fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
+        sign_source(&source);
         let first = manager
             .install(&source)
             .unwrap()
@@ -2809,6 +4710,7 @@ mod tests {
             .revision
             .clone();
         fs::write(source.join("plugin.js"), "export const reloaded = true;").unwrap();
+        sign_source(&source);
 
         let error = match manager.reload_with_commit_hook("example.page", false, || {
             manager.change("enable", "example.page").unwrap();
@@ -2827,6 +4729,36 @@ mod tests {
         assert!(plugin.enabled);
         assert_eq!(plugin.revision, first);
         assert_eq!(plugin.previous, None);
+    }
+    #[test]
+    fn validates_agent_prompt_sections() {
+        for (ids, valid) in [
+            (vec!["working-location"], true),
+            (vec!["working-location", "progress"], true),
+            (super::AGENT_PROMPT_SECTIONS.to_vec(), true),
+            // Locked, owner-only, host-variant and unknown sections.
+            (vec!["trust"], false),
+            (vec!["etiquette"], false),
+            (vec!["session-model"], false),
+            (vec!["no-such-section"], false),
+            (vec!["progress", "progress"], false),
+            (vec!["Progress"], false),
+        ] {
+            let manifest: super::Manifest = serde_json::from_value(serde_json::json!({
+                "id": "policy", "name": "Policy", "apiVersion": 1,
+                "host": { "agentPromptSections": ids },
+            }))
+            .unwrap();
+            assert_eq!(manifest.validate().is_ok(), valid, "{ids:?}");
+        }
+        // A manifest that declares none is saved as it was.
+        let manifest: super::Manifest = serde_json::from_value(serde_json::json!({
+            "id": "policy", "name": "Policy", "apiVersion": 1, "host": { "files": true },
+        }))
+        .unwrap();
+        assert!(!serde_json::to_string(&manifest)
+            .unwrap()
+            .contains("agentPromptSections"));
     }
     #[test]
     fn validates_agent_type_grants() {

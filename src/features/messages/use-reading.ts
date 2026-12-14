@@ -1,8 +1,32 @@
-import { useEffect, useEffectEvent, type RefObject } from "react";
+import {
+  createContext,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  type RefObject,
+} from "react";
 import type { RelaySession } from "../relay/session";
 import type { ReadingHandle } from "../relay/unread";
 import { useMessageEditScope } from "./MessageEditScope";
 
+// Accessibility isolation, such as a modal menu, pauses reading; the same
+// visit resumes once it lifts. Actual concealment also ends the visit.
+const CONCEALED = '[inert], [hidden], [aria-hidden="true"]';
+/**
+ * Whether a pane is concealed rather than isolated: `hidden` anywhere, or
+ * `inert` below the body's own children. A modal dialog inerts the body's
+ * other children, which only pauses reading.
+ */
+function departed(element: Element) {
+  for (let node: Element | null = element; node; node = node.parentElement) {
+    if (node.hasAttribute("hidden")) return true;
+    if (node.hasAttribute("inert") && node.parentElement !== document.body)
+      return true;
+  }
+  return false;
+}
 /** Shared document attention gate for reading and row visits. */
 export function readingDocumentActive() {
   return document.visibilityState === "visible" && document.hasFocus();
@@ -17,6 +41,9 @@ type Reading = {
   session: RelaySession;
   channelId: string;
   latestMessageId?: string | undefined;
+  /** The newest row catch-up may read through, when it is not the bottom
+   * row (a channel's newest top-level post). Defaults to the bottom row. */
+  catchUpMessageId?: string | undefined;
   /** The thread this list shows: its bottom catches up that thread, and its
    * DM reads stop before unread messages it does not show. */
   rootId?: string | undefined;
@@ -25,9 +52,17 @@ type Reading = {
   /** True while the list shows its latest row in place of the reader's own,
    * still loading: the rows shown are read, but that bottom is not caught up. */
   restoring?: (() => boolean) | undefined;
-  /** False: this list marks nothing read; its owner decides what was read. */
+  /** False: this list marks nothing read; its owner decides what was read, or
+   * when reading may start. Turning it on schedules dwell at once. */
   enabled?: boolean | undefined;
+  /** The top of content covering the rows' bottom: rows below it aren't
+   * shown. */
+  trailing?: (() => number | undefined) | undefined;
 };
+/** Boxes of content floating over the rows below: a row any of them overlaps
+ * isn't shown. Its provider wakes dwell, with `readingPositioned`, when they
+ * change. */
+export const ReadingCovers = createContext<() => readonly DOMRect[]>(() => []);
 /** `useReading` for an owner that renders its own `MessageEditScope`. */
 export function Reading(props: Reading) {
   useReading(props);
@@ -42,16 +77,28 @@ export function useReading({
   session,
   channelId,
   latestMessageId,
+  catchUpMessageId,
   rootId,
   scroller,
   settled,
   restoring,
   enabled = true,
+  trailing,
 }: Reading) {
   const composer = useMessageEditScope()?.input;
+  const covers = useContext(ReadingCovers);
   // Read at measurement time: a new latest message mutates the list, which
   // already remeasures in the next frame, so it must not restart observation.
   const latestId = useEffectEvent(() => latestMessageId);
+  const catchUpId = useEffectEvent(() => catchUpMessageId ?? latestMessageId);
+  // A ref, not an effect event: unread attention asks whether a row is shown
+  // while it renders.
+  const trailingEdge = useRef(trailing);
+  const covering = useRef(covers);
+  useLayoutEffect(() => {
+    trailingEdge.current = trailing;
+    covering.current = covers;
+  });
   useEffect(() => {
     if (!enabled || !scroller.current) return;
     const element: HTMLElement = scroller.current;
@@ -61,6 +108,35 @@ export function useReading({
     // A deferred measurement's lease, captured when its event arrived.
     let pending: ReadingHandle | undefined;
     let stopped = false;
+    // This reader's stay in the conversation, across its leases: a message
+    // marked unread while shown stays unread until a measurement excludes it
+    // or the reader departs. Returning is a new visit.
+    let visit = {};
+    let visited = false;
+    // Whether the visit's last completed measurement showed any row.
+    let showing = false;
+    function depart() {
+      if (visited) session.unread.leave(visit);
+      visit = {};
+      visited = showing = false;
+    }
+    // A thread shown in its pane is presented for the whole visit, whatever
+    // its rows measure: a thread marked unread then stays so until departure.
+    function present() {
+      if (
+        !rootId ||
+        visited ||
+        document.visibilityState !== "visible" ||
+        departed(element)
+      )
+        return;
+      try {
+        session.unread.present(channelId, rootId, visit);
+        visited = true;
+      } catch {
+        // Membership may disappear between commit and observation.
+      }
+    }
     const observing = new Set<ReadingHandle>();
     // The message list or its own composer: typing under a conversation is
     // reading it. A parent scope's composer belongs to another surface. A panel
@@ -95,7 +171,7 @@ export function useReading({
     const ready = () =>
       !stopped &&
       element.isConnected &&
-      !element.closest('[inert], [hidden], [aria-hidden="true"]') &&
+      !element.closest(CONCEALED) &&
       settled.current &&
       readingDocumentActive() &&
       focused(document.activeElement);
@@ -120,24 +196,98 @@ export function useReading({
     }
     // Within a pixel: scroll offsets snap to whole pixels but rows sit at
     // fractional ones, so an exact reveal can leave its row a sliver past an edge.
-    function shown(row: HTMLElement, viewport: DOMRect) {
+    function shown(
+      row: HTMLElement,
+      viewport: DOMRect,
+      covers = covering.current(),
+    ) {
       const bounds = row.getBoundingClientRect();
       return (
+        !covered(bounds, covers) &&
         row.dataset.membershipRow === undefined &&
         row.dataset.huddleRow === undefined &&
         bounds.height > 0 &&
         bounds.width > 0 &&
         bounds.top >= Math.max(viewport.top, 0) - 1 &&
-        bounds.bottom <= Math.min(viewport.bottom, window.innerHeight) + 1 &&
+        bounds.bottom <=
+          Math.min(shownBottom(viewport), window.innerHeight) + 1 &&
         bounds.left >= Math.max(viewport.left, 0) - 1 &&
         bounds.right <= Math.min(viewport.right, window.innerWidth) + 1
       );
     }
+    // Overlapping by more than a pixel, like the edges above.
+    function covered(bounds: DOMRect, covers: readonly DOMRect[]) {
+      return covers.some(
+        (box) =>
+          box.left < bounds.right - 1 &&
+          box.right > bounds.left + 1 &&
+          box.top < bounds.bottom - 1 &&
+          box.bottom > bounds.top + 1,
+      );
+    }
+    function shownBottom(viewport: DOMRect) {
+      return Math.min(
+        viewport.bottom,
+        trailingEdge.current?.() ?? viewport.bottom,
+      );
+    }
     function visibleIds() {
       const viewport = element.getBoundingClientRect();
+      const covers = covering.current();
+      const list = element.querySelector<HTMLOListElement>(
+        ":scope > [data-thread-rows] > ol",
+      );
+      if (list && list.getBoundingClientRect().height > 0) {
+        const ids: string[] = [];
+        const rows = list.parentElement;
+        if (rows) {
+          for (const child of rows.children) {
+            if (child === list) break;
+            if (child instanceof HTMLElement) {
+              if (child.dataset.messageId) {
+                if (shown(child, viewport, covers))
+                  ids.push(child.dataset.messageId);
+              } else {
+                for (const row of child.querySelectorAll<HTMLElement>(
+                  "[data-message-id]",
+                )) {
+                  if (row.dataset.messageId && shown(row, viewport, covers)) {
+                    ids.push(row.dataset.messageId);
+                    if (ids.length >= 128) return ids;
+                  }
+                }
+              }
+            }
+          }
+        }
+        const children = list.children;
+        let lo = 0;
+        let hi = children.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >>> 1;
+          const item = children[mid];
+          if (item && item.getBoundingClientRect().bottom > viewport.top - 1)
+            hi = mid;
+          else lo = mid + 1;
+        }
+        const bottomEdge = shownBottom(viewport) + 1;
+        for (let i = lo; i < children.length && ids.length < 128; i++) {
+          const item = children[i];
+          if (!item || item.getBoundingClientRect().top >= bottomEdge) break;
+          for (const row of item.querySelectorAll<HTMLElement>(
+            "[data-message-id]",
+          )) {
+            if (row.dataset.messageId && shown(row, viewport, covers)) {
+              ids.push(row.dataset.messageId);
+              if (ids.length >= 128) break;
+            }
+          }
+        }
+        return ids;
+      }
       return [...element.querySelectorAll<HTMLElement>("[data-message-id]")]
         .flatMap((row) =>
-          row.dataset.messageId && shown(row, viewport)
+          row.dataset.messageId && shown(row, viewport, covers)
             ? [row.dataset.messageId]
             : [],
         )
@@ -164,15 +314,23 @@ export function useReading({
       )
         return;
       const viewport = element.getBoundingClientRect();
+      // A folded preview that shows the latest message stands in for its row
+      // here only: what it folds is not observed as individually read.
       const row = [
-        ...element.querySelectorAll<HTMLElement>("[data-message-id]"),
-      ].find((row) => row.dataset.messageId === latest);
+        ...element.querySelectorAll<HTMLElement>(
+          "[data-message-id], [data-preview-message-id]",
+        ),
+      ].find(
+        (row) =>
+          (row.dataset.messageId ?? row.dataset.previewMessageId) === latest,
+      );
       const bounds = row?.getBoundingClientRect();
       return bounds &&
+        !covered(bounds, covering.current()) &&
         bounds.height > 0 &&
         bounds.width > 0 &&
         bounds.bottom > Math.max(viewport.top, 0) &&
-        bounds.bottom <= Math.min(viewport.bottom, window.innerHeight) &&
+        bounds.bottom <= Math.min(shownBottom(viewport), window.innerHeight) &&
         bounds.left >= Math.max(viewport.left, 0) &&
         bounds.right <= Math.min(viewport.right, window.innerWidth)
         ? latest
@@ -212,7 +370,9 @@ export function useReading({
     }
     function acquire() {
       try {
-        return session.unread.reading(channelId, rootId);
+        const lease = session.unread.reading(channelId, rootId, visit);
+        visited = true;
+        return lease;
       } catch {
         return undefined; // Membership may disappear between commit and observation.
       }
@@ -228,13 +388,21 @@ export function useReading({
       const ids = visibleIds();
       const bottom = bottomId();
       if (!ids.length && !bottom) {
-        lease?.dispose();
+        // A completed measurement that shows no row, unlike a handoff's.
+        const empty = lease ?? (showing ? acquire() : undefined);
+        try {
+          empty?.view([], viewing);
+          showing = false;
+        } finally {
+          empty?.dispose();
+        }
         return;
       }
       handle = lease ?? acquire();
       if (!handle) return;
       try {
         handle.view(ids, viewing);
+        showing = !!ids.length;
       } catch {
         cancel();
         return;
@@ -264,13 +432,15 @@ export function useReading({
           // A view-only lease keeps that evidence until the next cancellation.
           observed.view([], () => false);
           try {
-            handle = session.unread.reading(channelId, rootId);
+            handle = session.unread.reading(channelId, rootId, visit);
             handle.view([...visible], viewing);
+            showing = !!visible.size;
           } catch {
             handle = undefined;
           }
+          const through = caughtUp ? catchUpId() : undefined;
           void (async () => {
-            if (caughtUp) await observed.catchUp(bottom, rootId);
+            if (through) await observed.catchUp(through, rootId);
             await observed.observe(remained);
           })()
             .catch(() => {})
@@ -291,8 +461,14 @@ export function useReading({
     document.addEventListener("focusout", focus);
     window.addEventListener("blur", stop);
     window.addEventListener("focus", schedule);
-    const visibility = () =>
-      document.visibilityState === "visible" ? schedule() : stop();
+    const visibility = () => {
+      if (document.visibilityState === "visible") {
+        present();
+        return schedule();
+      }
+      stop();
+      depart();
+    };
     document.addEventListener("visibilitychange", visibility);
     // Pane transforms can bring unchanged rows into view without a resize.
     const motion = (event: Event) => {
@@ -307,15 +483,45 @@ export function useReading({
       subtree: true,
       characterData: true,
     });
+    // A retained pane concealed by an ancestor, even with no transition or
+    // focus change, is a departure; layout, focus and blur are not.
+    let concealed = !!element.closest(CONCEALED);
+    let gone = departed(element);
+    const concealment = new MutationObserver((records) => {
+      if (
+        !records.some(
+          (record) =>
+            record.target instanceof Element && record.target.contains(element),
+        )
+      )
+        return;
+      const now = !!element.closest(CONCEALED);
+      const leaving = departed(element);
+      if (leaving && !gone) depart();
+      if (!leaving && gone) present();
+      gone = leaving;
+      if (now === concealed) return;
+      concealed = now;
+      if (!now) return schedule();
+      stop();
+    });
+    concealment.observe(document.documentElement, {
+      attributes: true,
+      subtree: true,
+      attributeFilter: ["inert", "hidden", "aria-hidden"],
+    });
     const resize = new ResizeObserver(reflow);
     resize.observe(element);
+    present();
     schedule();
     return () => {
       stopped = true;
       stop();
+      depart();
       document.removeEventListener("transitionend", motion);
       document.removeEventListener("animationend", motion);
       mutation.disconnect();
+      concealment.disconnect();
       resize.disconnect();
       for (const event of ["pointerdown", "keydown", "reading-positioned"])
         element.removeEventListener(event, schedule);

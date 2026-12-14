@@ -1,12 +1,20 @@
+import { cachedByteSize } from "./budget";
+import { channelRowChannel, channelRowKind, viewerMember } from "./membership";
 import type { ProfileQueries } from "./profile-directory";
 import { workflowOwner } from "./workflow-attribution";
-import { agentAudience } from "./audience";
-import type { InboxItem, InboxSnapshot } from "./inbox";
+import { agentAudience, detailsBrief, messageAudience } from "./audience";
+import {
+  senderKey,
+  type InboxItem,
+  type InboxSender,
+  type InboxSnapshot,
+} from "./inbox";
 import type { ChannelMessage, ChannelQueries } from "./contracts";
 import type { RelayEvent } from "./events";
 import {
   effectiveFrontier,
   overrideActive,
+  ownValue,
   targetKey,
   type ReadTarget,
   type ReadState,
@@ -21,7 +29,8 @@ import { markMessage } from "./read-state-retention";
 import { LIVE_RESUME_LAG } from "./live";
 import type { Priority, RelayReader } from "./reader";
 import { foldMessages, deletionApplies, messageAuthor } from "./fold";
-import { eventMs } from "./message-order";
+import { reactionTarget } from "./reaction-target";
+import { compareIds, eventMs } from "./message-order";
 import { threadReference } from "./thread-reference";
 import {
   memoryThreadFollows,
@@ -29,11 +38,28 @@ import {
   type ThreadFollows,
   type ThreadFollowStorage,
 } from "./thread-follows";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 export type UnreadSnapshot = Readonly<{
   target: ReadTarget;
   /** Latest verified content evidence, including read and self-authored messages. */
   latestMessage?: Readonly<{ id: string; createdAt: number }>;
+  /** Channel targets: the id of the oldest unread message the channel's
+   * timeline shows (a top-level post or broadcast reply), in rendered order.
+   * Bounded like `observedCount`: missing history can leave a later message
+   * the oldest one known. Absent when none is unread. */
+  oldestUnreadId?: string;
+  /** Channel targets: a repair has read every channel in unread scope since
+   * evidence was last emptied or a channel entered that scope, so evidence
+   * reaches past the rows channel windows loaded, up to the repair's per-batch
+   * limit. Later repairs keep it. */
+  sampled?: true;
+  /** Channel targets without `sampled`: a repair that can set it is reading,
+   * is about to start again, or has not been asked for (`ensure` starts one).
+   * Absent once one ends without sampling and none is due (it failed, evidence
+   * overflowed, or a dropped connection or access change abandoned it) until
+   * another starts. */
+  sampling?: true;
   /** null means unobserved/denied, never a fabricated zero or an exact relay total. */
   observedCount: number | null;
   attentionCount: number | null;
@@ -50,8 +76,46 @@ export type UnreadSnapshot = Readonly<{
     attentionCount: number;
     /** Threads with unread replies the row still shows. */
     threadCount: number;
+    /** Ordinary messages the row counts because each was marked unread:
+     * that intent shows even where mute quiets ordinary arrivals. */
+    markedCount: number;
   }>;
 }>;
+/** Whether a channel's sidebar row shows unread. Opening a channel quiets
+ * its row (`row`); a muted channel still shows its mentions and messages
+ * marked unread, and a muted DM still shows. */
+
+/** A Map that counts its changes, so readers can tell when it may differ. */
+class RevisedMap<K, V> extends Map<K, V> {
+  revision = 0;
+  override set(key: K, value: V) {
+    this.revision++;
+    return super.set(key, value);
+  }
+  override delete(key: K) {
+    const deleted = super.delete(key);
+    if (deleted) this.revision++;
+    return deleted;
+  }
+  override clear() {
+    if (this.size) this.revision++;
+    super.clear();
+  }
+}
+
+export function rowUnread(
+  snapshot: UnreadSnapshot,
+  dm: boolean,
+  muted: boolean,
+) {
+  const { observedCount, attentionCount } = snapshot.row ?? snapshot;
+  return (
+    snapshot.manual !== "none" ||
+    !!snapshot.row?.markedCount ||
+    ((observedCount ?? 0) > 0 && (dm || !muted || (attentionCount ?? 0) > 0))
+  );
+}
+
 export type MessageAttention = Readonly<{
   status: "unknown" | "ineligible" | "eligible";
   category?: "mention" | "direct" | "thread";
@@ -62,9 +126,12 @@ export type MessageAttention = Readonly<{
    * attention when the lookup finishes. */
   pending?: boolean;
   unread: boolean;
-  /** This row is explicitly forced unread during the current channel visit. */
-  forced: boolean;
   viewing: boolean;
+  /** A channel-wide read reaches this row: the channel's read frontier, its
+   * catch-up mark (`activity:`) for an ordinary top-level message, or the
+   * retention floor. Each also reads every older ordinary top-level message,
+   * which the row's own `msg:` or `thread:` mark does not. */
+  prefixRead?: true;
 }>;
 export type ThreadActivityItem = Readonly<{
   channelId: string;
@@ -75,6 +142,11 @@ export type ThreadActivityItem = Readonly<{
   createdAt: number;
   preview: string;
   unreadCount: number;
+  /** An unread reply is in a conversation of the viewer's own, rather than
+   * counting only as a mention or broadcast. */
+  participating?: true;
+  /** The newest unread reply that mentions the viewer. */
+  mention?: MentionActivityItem;
 }>;
 export type MentionActivityItem = Readonly<{
   channelId: string;
@@ -96,6 +168,25 @@ export type ThreadActivitySnapshot = Readonly<{
   freshness: "unknown" | "observed" | "stale";
   error?: string | undefined;
 }>;
+export type UnreadMessageItem = Readonly<{
+  id: string;
+  createdAt: number;
+  authorId: string;
+  /** Replies only: the thread's root. */
+  rootId?: string;
+}>;
+export type UnreadMessagesSnapshot = Readonly<{
+  channelId: string;
+  /** The messages `observedCount` counts, newest first. null when it is null. */
+  items: readonly UnreadMessageItem[] | null;
+  /** More unread messages are known than the limit returned. */
+  truncated?: true;
+  /** Unread messages may be missing from the list: no repair has sampled
+   * every channel, evidence is stale, capacity dropped the channel's oldest
+   * rows, or the channel's last repair batch filled its limit and a row it
+   * left out could be unread. */
+  incomplete?: true;
+}>;
 export type ReadingHandle = Readonly<{
   /** Qualified visible rows only. This publishes no read intent and ends with the
    * lease. `visible` decides each of this channel's rows; `measured` says the
@@ -116,11 +207,23 @@ export interface UnreadCapability {
   inbox(): InboxSnapshot;
   subscribeInbox(listener: () => void): () => void;
   snapshot(target: ReadTarget): UnreadSnapshot;
-  /** Same verified attention/frontier policy as badges, not a notification event source. */
-  attention(channelId: string, messageId: string): MessageAttention;
+  /** Same verified attention/frontier policy as badges, not a notification event source.
+   * With `threadReadThrough`, a reply's thread is read only through that
+   * earlier `threadReadThrough` result, as if its later thread reads had not
+   * happened; individual reply marks still count. */
+  attention(
+    channelId: string,
+    messageId: string,
+    threadReadThrough?: number,
+  ): MessageAttention;
   subscribe(target: ReadTarget, listener: () => void): () => void;
   activity(channelId: string): ThreadActivitySnapshot;
   subscribeActivity(channelId: string, listener: () => void): () => void;
+  /** The channel's unread messages from retained evidence, at most `limit`
+   * (default 200, rounded down, at most 500; below 1 lists none). Reads no
+   * relay and opens no window; re-read it when the channel's `subscribe`
+   * fires and after the caller's own reads. Older hosts may omit it. */
+  messages?(channelId: string, limit?: number): UnreadMessagesSnapshot;
   sync(): ReadSyncSnapshot;
   subscribeSync(listener: () => void): () => void;
   ensure(): Promise<void>;
@@ -131,19 +234,47 @@ export interface UnreadCapability {
   revision(): number;
   /** Access/cache/connection retirement fence. */
   generation(): number;
-  /** `rootId` names the thread a reader shows, which bounds its DM reads. */
-  reading(channelId: string, rootId?: string): ReadingHandle;
+  /** `rootId` names the thread a reader shows, which bounds its DM reads.
+   * `visit` is one reader's stay in this conversation, across its leases:
+   * a message marked unread while that visit shows it stays unread until
+   * the visit measures it away or `leave`s. Without it, the lease is the visit. */
+  reading(channelId: string, rootId?: string, visit?: object): ReadingHandle;
+  /** `visit` presents this thread in a pane, whether or not any row counts as
+   * shown: the thread marked unread during it stays marked through its
+   * catch-ups until `leave`. Presence reads nothing. */
+  present(channelId: string, rootId: string, visit: object): void;
+  /** The reader departed: a return is a new visit. */
+  leave(visit: object): void;
   /** Whether the viewer follows this canonical root: an explicit choice,
    * otherwise writing or replying anywhere in its thread. */
   following(channelId: string, rootId: string): boolean;
-  /** Saves an explicit choice on this device; throws, unchanged, if not saved.
-   * Wakes `subscribeSync` listeners. */
-  follow(channelId: string, rootId: string, following: boolean): void;
+  /** Through when every reply in a thread is read, except replies marked
+   * unread: its read or catch-up mark, a channel-wide read, or the retention
+   * floor. Individual reply marks do not count: they say nothing of older
+   * replies. */
+  threadReadThrough(channelId: string, rootId: string): number;
+  /** Saves an explicit choice; resolves once it is saved and rejects,
+   * unchanged, if not. Wakes `subscribeSync` listeners. */
+  follow(channelId: string, rootId: string, following: boolean): Promise<void>;
   /** Explicit prefix intent, unlike individual-message visibility observations. */
   markThrough(
     target: ReadTarget,
     messageId: string,
   ): Promise<ReadMutationResult>;
+  /** An Activity row's `readThrough` steps as one explicit intent, saved in
+   * order. Local unread intent is cut once, at the call: a newer Mark as
+   * unread on a later step's target, even one queued behind an earlier step,
+   * rejects that step and stops the rest. */
+  markReadThrough(
+    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+  ): Promise<readonly ReadMutationResult[]>;
+  /** `markReadThrough`'s steps, each saved when its caller runs it, so a
+   * caller can check between steps and retry one. The cut is still the
+   * preparing call's: running a step again cannot clear a newer Mark as
+   * unread on its target. Run them in order. */
+  prepareReadThrough(
+    steps: readonly Readonly<{ target: ReadTarget; messageId: string }>[],
+  ): readonly (() => Promise<ReadMutationResult>)[];
   /** Explicit read of these verified top-level messages in one save, as the
    * reader's catch-up reads a channel bottom: the channel catch-up mark reads
    * ordinary messages through the newest, and still-unread mentions,
@@ -152,33 +283,57 @@ export interface UnreadCapability {
     channelId: string,
     messageIds: readonly string[],
   ): Promise<ReadMutationResult>;
-  /** One immediate menu action over the selected verified message and loaded reply subtree. */
-  markMessageUnread(
-    channelId: string,
-    messageId: string,
-  ): Promise<ReadMutationResult>;
   markMessageRead(
     channelId: string,
     messageId: string,
   ): Promise<ReadMutationResult>;
-  /** End the channel visit; the device-local sidebar force remains until next open. */
+  /** Explicitly read exactly these captured messages, never subtrees or prefixes.
+   * Only results with `undoScope: "captured-action"` and `undo` offer the full
+   * receipt and saved-reminder inverse. Older handles may restore saved
+   * reminders only. Synced prefixes stay monotonic.
+   * A later overlapping read or local unread intent, retention change that
+   * touches its inverse, or lost action validity expires the inverse; unrelated
+   * writes do not. A Mark as unread on a selected ID that saves after it
+   * also expires it. Older hosts may omit this capability. */
+  markCapturedMessagesRead?(
+    messageIds: readonly string[],
+  ): Promise<ReadMutationResult>;
+  /** End the channel visit. */
   leaveChannel(channelId: string): void;
-  /** Reconcile the previous visit's sidebar force without clearing independent channel intent. */
+  /** Start a channel visit; settles once saved read state is loaded. */
   enterChannel(channelId: string, active?: boolean): Promise<void>;
   setChannelActive(channelId: string, active: boolean): void;
   /** Explicit channel prefix through retained verified evidence, including replies. */
   markChannelRead(channelId: string): Promise<ReadMutationResult>;
   /** Capture one prefix/time cut; each invocation queues that same intent for
-   * retry. `rootId` names a DM thread shown alone: the cut is then its reader's. */
+   * retry. A newer saved local manual mark rejects the entire save. Capture
+   * needs initialized read-state storage; retry capture after readiness.
+   * `rootId` names a DM thread shown alone: the cut is then its reader's.
+   * Saved results may expose Undo for cleared saved journal markers. Any later
+   * save that advances the journal revision, even unrelated, conservatively
+   * expires it. */
   prepareChannelRead(
     channelId: string,
     rootId?: string,
   ): () => Promise<ReadMutationResult>;
-  /** `markChannelRead` serialised over every accessible listed channel that still
-   * shows unread evidence or a local mark. Channels with nothing to clear are
-   * skipped, so an already-read community costs no writes. One failing channel
-   * does not stop the rest; the first failure is rethrown after the sweep. */
-  markAllChannelsRead(): Promise<readonly ReadMutationResult[]>;
+  /** Capture retained verified incoming replies to a canonical root, excluding the root
+   * itself. Retries keep the same message/timestamp set, never later arrivals.
+   * Clears that thread's local mark, not independent root/channel/other-thread
+   * marks. Newer saved local manual intent rejects the whole save. Requires
+   * initialized read-state storage; does not create or retire reading leases. */
+  prepareThreadRead(
+    channelId: string,
+    rootId: string,
+  ): () => Promise<ReadMutationResult>;
+  /** `markChannelRead` serialised over every accessible listed channel, or only
+   * those in `channelIds`, that still shows unread evidence or a local mark.
+   * Channels with nothing to clear are skipped, so an already-read community
+   * costs no writes. One failing channel does not stop the rest; the first
+   * failure is rethrown after the sweep. Results omit per-channel Undo handles
+   * because later saves expire earlier ones. */
+  markAllChannelsRead(
+    channelIds?: ReadonlySet<string>,
+  ): Promise<readonly ReadMutationResult[]>;
   markUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   clearUnreadLocal(target: ReadTarget): Promise<ReadMutationResult>;
   readonly syncedManualUnread: false;
@@ -190,11 +345,79 @@ const REPAIR_OVERLAP = LIVE_RESUME_LAG;
 /** Rows one repair read asks for per batch. A read that returns this many may
  * have been cut off, and says nothing about what lay beyond the cut. */
 const REPAIR_LIMIT = 500;
+const MESSAGES_LIMIT = 200;
+const MESSAGES_MAX = 500;
+/** Retained evidence bounds. A full window drops its oldest rows down to the
+ * low-water marks, so eviction runs once per quarter-window of arrivals. */
+const EVIDENCE_EVENTS = 4096;
+const EVIDENCE_BYTES = 8 * 1024 * 1024;
+const EVIDENCE_LOW_EVENTS = 3072;
+const EVIDENCE_LOW_BYTES = 6 * 1024 * 1024;
+const eventBytes = (event: RelayEvent) => cachedByteSize(event);
+const noMentions = Object.freeze({ content: "", mentions: Object.freeze([]) });
+/** A message body as a preview shows it: a details message's brief, as the
+ * chat shows it before it opens, and any other body whole. */
+const previewBody = (content: string, audience: string | undefined) =>
+  audience === "details" ? detailsBrief(content) : content;
+/** A row's preview text: its body, or a plain description of its attachments
+ * when attachment presentation left no text, so the row is never blank. */
+const previewText = (message: ChannelMessage) => {
+  const body = previewBody(message.content, message.audience);
+  if (body.trim() || !message.attachments.length) return body;
+  const count = message.attachments.length;
+  const [first] = message.attachments;
+  const kind = message.attachments.every((item) => item.kind === first?.kind)
+    ? first?.kind
+    : undefined;
+  const noun =
+    kind === "image" ? "image" : kind === "video" ? "video" : "attachment";
+  return count === 1
+    ? `${noun[0]?.toUpperCase()}${noun.slice(1)}`
+    : `${count} ${noun}s`;
+};
+
 /** Rendered message order: effective ms, then event id. */
 const order = (a: RelayEvent, b: RelayEvent) =>
-  eventMs(a) - eventMs(b) || a.id.localeCompare(b.id);
+  eventMs(a) - eventMs(b) || compareIds(a.id, b.id);
 const contentKind = (event: RelayEvent) =>
   event.kind === 9 || event.kind === 40002 || event.kind === 40008;
+/** One channel's contribution to the Inbox, valid while what it was computed
+ * from holds: the index generation, the channel's type and evidence count, and
+ * the span of read floors that leave every evidence entry's side of it alone. */
+type InboxChannel = {
+  generation: number;
+  type: string | undefined;
+  count: number;
+  floorFrom: number;
+  floorBefore: number;
+  items: readonly InboxItem[];
+};
+const sameItems = (a: readonly InboxItem[], b: readonly InboxItem[]) =>
+  a.length === b.length && a.every((item, i) => item === b[i]);
+const sameOverride = (
+  a: ReadState["overrides"][string] | undefined,
+  b: ReadState["overrides"][string] | undefined,
+) =>
+  a === b ||
+  (!!a &&
+    !!b &&
+    a.set === b.set &&
+    a.clear === b.clear &&
+    a.baseline === b.baseline);
+function changedKeys<T>(
+  before: Readonly<Record<string, T>>,
+  after: Readonly<Record<string, T>>,
+  same: (a: T | undefined, b: T | undefined) => boolean,
+  into: Set<string>,
+) {
+  if (before === after) return;
+  for (const key of Object.keys(after))
+    if (!same(Object.hasOwn(before, key) ? before[key] : undefined, after[key]))
+      into.add(key);
+  for (const key of Object.keys(before))
+    if (!Object.hasOwn(after, key)) into.add(key);
+}
+
 /**
  * Live Inbox recompute window. Each recompute folds every channel (7-70 ms at
  * 100-1000 items), so a burst would otherwise cost that per message. 200 ms
@@ -202,6 +425,20 @@ const contentKind = (event: RelayEvent) =>
  * for a list nobody is typing into; read marks and user actions bypass it.
  */
 const INBOX_COALESCE_MS = 200;
+/** Inbox items are frozen, so a kept item's serialized form never changes. */
+const inboxJsonCache = new WeakMap<object, string>();
+const inboxJson = (item: object) => {
+  let json = inboxJsonCache.get(item);
+  if (json === undefined) {
+    json = JSON.stringify(item);
+    inboxJsonCache.set(item, json);
+  }
+  return json;
+};
+/** Kinds kept as evidence: messages, edits and deletions. */
+const ACCEPTED_KINDS: ReadonlySet<number> = new Set([
+  9, 40002, 40008, 40003, 5, 9005,
+]);
 const channelIds = new WeakMap<RelayEvent, string | undefined>();
 /** Verified events are frozen, and every evidence index asks for each one. */
 const channelOf = (event: RelayEvent) => {
@@ -249,6 +486,10 @@ function channelOwnership(find: (id: string) => RelayEvent | undefined) {
   }
   return owners;
 }
+/** Shown when another device's follow choices can't be read here. */
+const FOLLOWS_INCOMPLETE =
+  "Some follow choices from your other devices can't be read here, so their replies may not count as unread";
+
 /** Bounded verified evidence and one projection; no sidebar counters, sockets or implicit reads. */
 export function createUnread({
   reads,
@@ -261,6 +502,7 @@ export function createUnread({
   profiles,
   notify = (listener) => listener(),
   follows = memoryThreadFollows(),
+  incrementalInbox = true,
 }: {
   reads: ReturnType<typeof createReadState>;
   channels: ChannelQueries;
@@ -272,6 +514,8 @@ export function createUnread({
   profiles?: ProfileQueries;
   notify?: (listener: () => void) => void;
   follows?: ThreadFollowStorage;
+  /** Off, every Inbox projection rebuilds all channels. */
+  incrementalInbox?: boolean;
 }) {
   let closed = false,
     epoch = 0;
@@ -285,7 +529,7 @@ export function createUnread({
   let error: string | undefined;
   let refresh: Promise<void> | undefined;
   const lifetime = new AbortController();
-  const events = new Map<string, RelayEvent>();
+  const events = new RevisedMap<string, RelayEvent>();
   // Per repair batch (its channel IDs): the newest created_at a complete read of
   // it returned. `events` only grows until a reset below, so a later repair needs
   // just what is newer; every path that empties or shrinks `events` clears this,
@@ -312,6 +556,23 @@ export function createUnread({
   // Snapshot listeners last saw: a direct inbox() read must not hide the change.
   let inboxBase: InboxSnapshot | undefined;
   let inboxLoading = false;
+  /** Each channel's last Inbox items and what they were computed from. */
+  const inboxChannels = new Map<string, InboxChannel>();
+  /** Channels whose inputs changed since the last projection, or every one. */
+  let inboxStale: Set<string> | true = true;
+  /** Counts full evidence re-indexes, which replace every channel's evidence. */
+  let indexGeneration = 0;
+  let inboxReads: { state: ReadState; local: Map<string, number> } | undefined;
+  /** A repair read every batch since evidence was last emptied (cache clear,
+   * overflow) or a channel entered repair scope. Until then, evidence can hold
+   * only what channel windows and live traffic delivered. A later repair only
+   * adds evidence, so this stays set while it runs. */
+  let sampled = false;
+  /** Channels whose last repair batch filled its limit, with the oldest
+   * message that batch returned: older rows of each may be missing. */
+  const capped = new Map<string, number>();
+  /** Channels that lost rows to capacity since evidence was last emptied. */
+  const narrowed = new Set<string>();
   const handles = new Set<() => void>();
   const views = new Map<
     () => void,
@@ -321,9 +582,29 @@ export function createUnread({
       visible: (messageId: string, measured: boolean) => boolean;
     }
   >();
-  // Per-visit message overlay; only the sidebar hint is persisted in read state.
-  const forcedMessages = new Map<string, Set<string>>();
-  const entered = new Set<string>();
+  /** Each open visit's channel. */
+  const visiting = new Map<object, string>();
+  /** Messages marked unread during a visit to their channel, and those
+   * visits: only a later visit's reading ends the mark. */
+  const markedDuring = new Map<string, Set<object>>();
+  /** Each visit's presented thread, by its `thread:` key. */
+  const presenting = new Map<object, string>();
+  /** Threads marked unread while presented, and the visits presenting them:
+   * those visits' catch-ups leave the thread's own reminder until they end. */
+  const markedWhilePresented = new Map<string, Set<object>>();
+  const shields = (local: string, visit: object) =>
+    !!(
+      local.startsWith("msg:")
+        ? markedDuring.get(local.slice(4))
+        : markedWhilePresented.get(local)
+    )?.has(visit);
+  function leave(visit: object) {
+    visiting.delete(visit);
+    presenting.delete(visit);
+    for (const marks of [markedDuring, markedWhilePresented])
+      for (const [id, holders] of marks)
+        if (holders.delete(visit) && !holders.size) marks.delete(id);
+  }
   const openChannels = new Set<string>();
   // What each channel's row has seen this session, applied before its marks
   // save: everything while a visit is open (Infinity), then that visit's cut
@@ -340,7 +621,6 @@ export function createUnread({
   /** A row receipt for one attention message. It stays on this device, as
    * `msg:` marks do. */
   const receiptKey = (id: string) => `seen:msg:${id}`;
-  const messageForceKey = (channelId: string) => `message-force:${channelId}`;
   const visits = new Map<string, number>();
   const mutations = new Map<string, Promise<unknown>>();
   // Explicit channel reads survive unrelated roster changes, but never their
@@ -362,27 +642,60 @@ export function createUnread({
     });
     return next;
   }
+  function serializeChannels<T>(
+    channelIds: readonly string[],
+    operation: () => Promise<T>,
+  ): Promise<T> {
+    const ordered = [...new Set(channelIds)].sort();
+    // Keep multi-channel queue admission deterministic.
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const locks = ordered.map((channelId) => {
+      let acquired!: () => void;
+      const started = new Promise<void>((resolve) => {
+        acquired = resolve;
+      });
+      const completion = serialize(channelId, async () => {
+        acquired();
+        await gate;
+      });
+      return { started, completion };
+    });
+    return (async () => {
+      try {
+        await Promise.all(locks.map(({ started }) => started));
+        const result = await operation();
+        release();
+        await Promise.all(locks.map(({ completion }) => completion));
+        return result;
+      } catch (error) {
+        release();
+        await Promise.allSettled(locks.map(({ completion }) => completion));
+        throw error;
+      }
+    })();
+  }
 
   let bytes = 0;
-  // Per member list: a large channel would otherwise be scanned for the
-  // viewer on every event.
-  const viewerIn = new WeakMap<readonly string[], boolean>();
-  const member = (members: readonly string[] | undefined) => {
-    if (!members) return false;
-    let found = viewerIn.get(members);
-    if (found === undefined) {
-      found = members.includes(viewer);
-      if (Object.isFrozen(members)) viewerIn.set(members, found);
-    }
-    return found;
-  };
-  const allowed = (id: string) =>
-    channels
-      .list()
-      .channels.some(
-        (channel) =>
-          channel.id === id && !channel.cached && member(channel.members),
+  type ListedChannel = ReturnType<ChannelQueries["list"]>["channels"][number];
+  let cachedChannelsList: readonly ListedChannel[] | undefined;
+  let cachedChannelsById = new Map<string, ListedChannel>();
+  const channelById = (id: string) => {
+    const list = channels.list().channels;
+    if (list !== cachedChannelsList) {
+      cachedChannelsList = list;
+      cachedChannelsById = new Map(
+        list.map((channel) => [channel.id, channel]),
       );
+    }
+    return cachedChannelsById.get(id);
+  };
+  const allowed = (id: string) => {
+    const channel = channelById(id);
+    return !!channel && !channel.cached && viewerMember(channel, viewer);
+  };
   const keyFor = (target: ReadTarget) =>
     `${target.channelId}:${targetKey(target)}`;
   /** Counted evidence, or a fetched parent/root kept only for structure. */
@@ -418,14 +731,69 @@ export function createUnread({
   let indexed = false;
   // Rows folded from the indexed events, so read marks reuse them.
   const foldedRows = new Map<string, readonly ChannelMessage[]>();
+  /** A message's sender as its byline names it. A workflow keeps the key
+   * that signed it, which its owner's attribution replaces. */
+  function inboxSender(event: RelayEvent): InboxSender {
+    const owner = workflowOwner(event, workflowAuthority);
+    return owner
+      ? { authorId: event.pubkey, workflowOwnerId: owner }
+      : { authorId: messageAuthor(event, signingAuthority) };
+  }
+  // What `foldMessages` reads of a channel, kept with the index so a fold
+  // visits that channel's events alone: its rows (every retained event homed
+  // there, in retention order) and, by target id, the retained overlays that
+  // name an id (edits and deletions; `seq` is their retention order).
+  const foldRows = new Map<string, RelayEvent[]>();
+  const overlayRefs = new Map<string, { event: RelayEvent; seq: number }[]>();
+  let overlaySeq = 0;
+  function indexFoldInput(event: RelayEvent) {
+    if (channelRowKind(event.kind)) {
+      const channel = channelRowChannel(event);
+      if (!channel) return;
+      const rows = foldRows.get(channel) ?? [];
+      rows.push(event);
+      foldRows.set(channel, rows);
+      return;
+    }
+    if (event.kind === 39005) return;
+    const seq = overlaySeq++;
+    const targets =
+      event.kind === 7 ? [["e", reactionTarget(event)]] : event.tags;
+    for (const [name, id] of targets) {
+      if (name !== "e" || !id) continue;
+      const list = overlayRefs.get(id) ?? [];
+      list.push({ event, seq });
+      overlayRefs.set(id, list);
+    }
+  }
   function folded(channelId: string) {
     let rows = foldedRows.get(channelId);
     if (!rows) {
-      rows = foldMessages(channelId, "", [...events.values()], {
-        includeReplies: true,
-        signingAuthority,
-        agentOwner: profiles?.owner && agentOwner,
-      });
+      indexEvidence();
+      const own = foldRows.get(channelId) ?? [];
+      // The overlays of its rows, and those of the overlays (a deleted edit).
+      const picked = new Map<string, { event: RelayEvent; seq: number }>();
+      const take = (id: string) => {
+        for (const overlay of overlayRefs.get(id) ?? [])
+          picked.set(overlay.event.id, overlay);
+      };
+      for (const row of own) take(row.id);
+      for (const { event } of [...picked.values()]) take(event.id);
+      rows = foldMessages(
+        channelId,
+        "",
+        [
+          ...own,
+          ...[...picked.values()]
+            .sort((a, b) => a.seq - b.seq)
+            .map(({ event }) => event),
+        ],
+        {
+          includeReplies: true,
+          signingAuthority,
+          agentOwner: profiles?.owner && agentOwner,
+        },
+      );
       foldedRows.set(channelId, rows);
     }
     return rows;
@@ -481,7 +849,7 @@ export function createUnread({
   // They are not counted evidence. Evicting one forgets the lookups it backs,
   // so a membership never outlives the means to observe its deletion. Callers
   // remember a lookup before witnessing it, so eviction always sees it.
-  const witnesses = new Map<string, RelayEvent>();
+  const witnesses = new RevisedMap<string, RelayEvent>();
   const conversationKey = (channelId: string, parentId: string) =>
     `${channelId}:${parentId}`;
   function witness(lookup: Lookup, event: RelayEvent) {
@@ -576,13 +944,18 @@ export function createUnread({
       return false;
     markReferenced(event);
     const channel = indexContent(event);
+    indexFoldInput(event);
     if (channel) foldedRows.delete(channel);
     return true;
   }
   function indexEvidence() {
     if (indexed) return;
     indexed = true;
+    indexGeneration++;
     foldedRows.clear();
+    foldRows.clear();
+    overlayRefs.clear();
+    overlaySeq = 0;
     byChannel.clear();
     byId.clear();
     tombstones.clear();
@@ -590,7 +963,10 @@ export function createUnread({
     own.clear();
     joined.clear();
     ownThreads.clear();
-    for (const event of events.values()) markReferenced(event);
+    for (const event of events.values()) {
+      markReferenced(event);
+      indexFoldInput(event);
+    }
     for (const event of lookupEvents.values()) markReferenced(event);
     for (const event of events.values()) {
       if (event.kind !== 5 && event.kind !== 9005) continue;
@@ -632,11 +1008,45 @@ export function createUnread({
     );
   }
   const isDm = (channelId: string) =>
-    channels.list().channels.find((channel) => channel.id === channelId)
-      ?.channelType === "dm";
+    channelById(channelId)?.channelType === "dm";
   // Read on first use: constructing a session touches no storage.
   let saved: ThreadFollows | undefined;
   const choices = () => (saved ??= follows.read());
+  /** Read-state health, with a follow publication error that happened after
+   * its tap surfaced in the same notice. Stable while neither changes. */
+  let shown:
+    | { reads: ReadSyncSnapshot; error?: string; out: ReadSyncSnapshot }
+    | undefined;
+  function sync(): ReadSyncSnapshot {
+    const current = reads.snapshot();
+    const health = follows.syncHealth?.();
+    const failed = health?.status === "failed";
+    // Missing peer choices are a warning, not a failed read sync.
+    const incomplete =
+      health?.complete === false &&
+      (health.status === "synchronized" || health.status === "pending");
+    const error =
+      current.status === "error"
+        ? undefined
+        : failed
+          ? health.error
+          : incomplete
+            ? FOLLOWS_INCOMPLETE
+            : undefined;
+    if (shown?.reads !== current || shown.error !== error)
+      shown = {
+        reads: current,
+        ...(error ? { error } : {}),
+        out: error
+          ? {
+              ...current,
+              ...(failed ? { status: "error" as const } : {}),
+              error,
+            }
+          : current,
+      };
+    return shown.out;
+  }
   /** An explicit follow choice for the reply's whole thread, if any. */
   const chosen = ({ channelId, threadRootId }: Evidence) =>
     threadRootId === undefined
@@ -661,9 +1071,10 @@ export function createUnread({
       joined.has(conversationKey(channelId, parentId))
     );
   };
-  /** A reply that lights its thread in channel activity. */
+  /** A reply that lights its thread in channel activity. Also sending a reply
+   * to the channel shows it in the timeline, not in the viewer's threads. */
   const activityEvidence = (entry: Evidence) =>
-    entry.mentioned || entry.broadcast || conversation(entry);
+    entry.mentioned || conversation(entry);
   /** Top-level posts always count. A reply counts only in the viewer's own
    * conversations, or when it is a DM, mentions the viewer, or is broadcast.
    * Quiet agent messages never count. */
@@ -674,56 +1085,63 @@ export function createUnread({
       entry.mentioned ||
       entry.broadcast ||
       conversation(entry));
-  /** Retained evidence cannot decide this reply's conversation yet. */
-  const undecided = (entry: Evidence, dm: boolean) =>
+  /** Retained evidence cannot tell whether this reply is in one of the
+   * viewer's conversations, and a lookup could. */
+  const unknownConversation = (entry: Evidence, dm: boolean) =>
     !entry.quiet &&
     !!entry.parentId &&
-    !relevant(entry, dm) &&
+    !dm &&
+    !entry.mentioned &&
+    !conversation(entry) &&
     chosen(entry) === undefined &&
     !lookups.get(conversationKey(entry.channelId, entry.parentId))?.done;
+  /** Retained evidence cannot decide whether this reply counts yet. A
+   * broadcast counts either way: its lookup decides only its attention, so
+   * its unread state never waits on it. */
+  const undecided = (entry: Evidence, dm: boolean) =>
+    !entry.broadcast && unknownConversation(entry, dm);
   /** `seen` is the row's `seen:` cut: only a channel row passes one. */
-  function isUnread(entry: Evidence, state: ReadState, dm: boolean, seen = -1) {
-    const { event, channelId } = entry;
+  function isUnread(
+    entry: Evidence,
+    state: ReadState,
+    dm: boolean,
+    seen = -1,
+    threadReadThrough?: number,
+  ) {
+    const { event } = entry;
     // Coordination between agents is never unread for people, whatever
     // read state or unread intent says.
     if (event.pubkey === viewer || entry.quiet) return false;
     // Explicit per-message unread intent wins; otherwise replies outside the
     // viewer's conversations are not unread.
-    if (
-      forcedMessages.get(channelId)?.has(event.id) ||
-      reads.localUnread(`msg:${event.id}`)
-    )
-      return true;
-    return relevant(entry, dm) && afterFrontier(entry, state, dm, seen);
+    if (reads.localUnread(`msg:${event.id}`)) return true;
+    return (
+      relevant(entry, dm) &&
+      afterFrontier(entry, state, dm, seen, threadReadThrough)
+    );
   }
-  /** The read-state half of unread, before conversation relevance. */
+  /** The read-state half of unread, before conversation relevance. With
+   * `threadReadThrough`, that earlier time stands for the thread's own marks. */
   function afterFrontier(
     entry: Evidence,
     state: ReadState,
     dm: boolean,
     seen = -1,
+    threadReadThrough?: number,
   ) {
-    const { event, channelId, rootId } = entry;
-    const frontier = effectiveFrontier(
-      state,
-      `msg:${event.id}`,
-      channelId,
-      rootId,
+    const { event, channelId } = entry;
+    const earlier = entry.rootId === undefined ? undefined : threadReadThrough;
+    const rootId = earlier === undefined ? entry.rootId : undefined;
+    const own = effectiveFrontier(state, `msg:${event.id}`, channelId, rootId);
+    const frontier = earlier === undefined ? own : Math.max(own ?? -1, earlier);
+    // Only whole-channel groups sync; message and thread unread is local.
+    const forced = overrideActive(
+      ownValue(state.overrides, channelId),
+      effectiveFrontier(state, channelId),
     );
-    const forced =
-      overrideActive(state.overrides[`msg:${event.id}`], frontier) ||
-      overrideActive(
-        state.overrides[channelId],
-        effectiveFrontier(state, channelId),
-      ) ||
-      (rootId !== undefined &&
-        overrideActive(
-          state.overrides[`thread:${rootId}`],
-          effectiveFrontier(state, `thread:${rootId}`, channelId),
-        ));
-    // Channel catch-up never acknowledges thread replies: retained evidence
-    // cannot prove nonparticipation, especially after reload. Only ordinary
-    // top-level messages inherit it; reply attention/direct thread dots survive.
+    // Channel catch-up writes the channel frontier, so replies and mentions
+    // older than its cut are read too. An `activity:` frontier still covers
+    // ordinary top-level messages only.
     const ordinary = timeline(entry, dm)
       ? state.frontiers[`activity:${channelId}`]
       : undefined;
@@ -856,25 +1274,41 @@ export function createUnread({
       const by = (other: string, through: number) =>
         (frontier(other) ?? -1) >= through ? other : undefined;
       // A channel read reads everything its row has seen.
-      if (kind === "activity" || kind === "seen") return by(id, value);
+      if (kind === "activity" || (kind === "seen" && !id.startsWith("msg:")))
+        return by(id, value);
+      // A receipt is redundant once its message is read, by any mark.
+      if (kind === "seen") {
+        const message = id.slice("msg:".length);
+        if (by(`msg:${message}`, value)) return `msg:${message}`;
+        return messageCover(message, value);
+      }
       // Both marks name the same thread root, so this needs no event.
       if (kind === "thread-activity" && by(`thread:${id}`, value))
         return `thread:${id}`;
-      if (closed) return undefined;
-      indexEvidence();
-      const entry = byId.get(id);
-      const channel = entry?.channelId ?? home(id);
-      if (channel === undefined) return undefined;
-      if (kind === "msg")
+      if (kind === "msg") return messageCover(id, value);
+      if (kind === "thread" || kind === "thread-activity") {
+        const channel = where(id);
+        return channel === undefined ? undefined : by(channel.id, value);
+      }
+      return undefined;
+      function where(target: string) {
+        if (closed) return undefined;
+        indexEvidence();
+        const entry = byId.get(target);
+        const channel = entry?.channelId ?? home(target);
+        return channel === undefined ? undefined : { id: channel, entry };
+      }
+      function messageCover(target: string, through: number) {
+        const found = where(target);
+        if (!found) return undefined;
+        const { id: channel, entry } = found;
         return (
-          by(channel, entry?.event.created_at ?? value) ??
+          by(channel, entry?.event.created_at ?? through) ??
           (entry && caughtUp(entry, frontier)
             ? `activity:${entry.channelId}`
             : undefined)
         );
-      if (kind === "thread" || kind === "thread-activity")
-        return by(channel, value);
-      return undefined;
+      }
     },
     home(id) {
       if (closed) return undefined;
@@ -899,14 +1333,19 @@ export function createUnread({
           ? "thread"
           : undefined;
   }
+  /** Read by its own receipt, never by a timestamp cut: attention, and
+   * broadcasts, which the timeline shows apart from their thread. */
   function priority(entry: Evidence, dm: boolean) {
     return !!category(entry, dm) || entry.broadcast;
   }
-  function attention(channelId: string, messageId: string): MessageAttention {
+  function attention(
+    channelId: string,
+    messageId: string,
+    threadReadThrough?: number,
+  ): MessageAttention {
     const unknown = Object.freeze({
       status: "unknown",
       unread: false,
-      forced: false,
       viewing: false,
     } as const);
     if (closed || !allowed(channelId)) return unknown;
@@ -914,22 +1353,19 @@ export function createUnread({
     const event = events.get(messageId);
     if (!event || channelOf(event) !== channelId || !contentKind(event))
       return unknown;
-    const entry = byChannel
-      .get(channelId)
-      ?.find((row) => row.event.id === messageId);
+    const entry = byId.get(messageId);
     if (!entry || event.pubkey === viewer || entry.quiet)
       return Object.freeze({
         status: "ineligible",
         unread: false,
-        forced:
-          !entry?.quiet &&
-          (forcedMessages.get(channelId)?.has(messageId) ?? false),
         viewing: false,
       });
     const dm = isDm(channelId);
     const kind = category(entry, dm);
     // A queued or running lookup may still make this reply thread attention.
     // A read reply is never looked up, so it is undecided but not pending.
+    // A broadcast is never undecided: its lookup can still raise it from
+    // ineligible to thread attention, but its unread state never waits.
     const open = undecided(entry, dm);
     if (open) want(entry, dm);
     const pending =
@@ -941,6 +1377,15 @@ export function createUnread({
         view.channelId === channelId &&
         view.visible(messageId, view.ids.has(messageId)),
     );
+    const state = reads.state();
+    const prefixRead =
+      Math.max(
+        ownValue(state.frontiers, channelId) ?? -1,
+        timeline(entry, dm)
+          ? (state.frontiers[`activity:${channelId}`] ?? -1)
+          : -1,
+        reads.floor(),
+      ) >= event.created_at;
     return Object.freeze({
       status: kind
         ? "eligible"
@@ -951,9 +1396,9 @@ export function createUnread({
       ...(pending ? { pending: true } : {}),
       ...(entry.mentioned ? { mentioned: true } : {}),
       ...(entry.rootId ? { rootId: entry.rootId } : {}),
-      unread: isUnread(entry, reads.state(), dm),
-      forced: forcedMessages.get(channelId)?.has(messageId) ?? false,
+      unread: isUnread(entry, state, dm, -1, threadReadThrough),
       viewing,
+      ...(prefixRead ? { prefixRead: true as const } : {}),
     });
   }
   function compute(target: ReadTarget): UnreadSnapshot {
@@ -986,11 +1431,12 @@ export function createUnread({
     let count = 0,
       attention = 0,
       rowCount = 0,
-      rowAttention = 0;
+      rowAttention = 0,
+      rowMarked = 0;
     const rowThreads = new Set<string>();
     const dm = isDm(target.channelId);
     indexEvidence();
-    let latest: RelayEvent | undefined;
+    let latest: RelayEvent | undefined, oldest: RelayEvent | undefined;
     for (const entry of byChannel.get(target.channelId) ?? []) {
       const event = entry.event;
       if (
@@ -1004,34 +1450,47 @@ export function createUnread({
       want(entry, dm);
       if (!isUnread(entry, state, dm)) continue;
       count++;
-      if (priority(entry, dm)) attention++;
+      if (category(entry, dm)) attention++;
+      if (
+        target.kind === "channel" &&
+        (!entry.parentId || entry.broadcast) &&
+        (!oldest || order(event, oldest) < 0)
+      )
+        oldest = event;
       if (
         target.kind !== "channel" ||
         !isUnread(entry, state, dm, rowCut(entry, state, dm))
       )
         continue;
       rowCount++;
-      if (priority(entry, dm)) rowAttention++;
+      if (category(entry, dm)) rowAttention++;
+      else if (reads.localUnread(`msg:${event.id}`)) rowMarked++;
       if (entry.rootId && activityEvidence(entry)) rowThreads.add(entry.rootId);
     }
     const manual = reads.localUnread(key)
       ? "local-only"
-      : target.kind === "message" &&
-          forcedMessages.get(target.channelId)?.has(target.messageId)
-        ? "local-only"
-        : target.kind === "channel" &&
-            reads.localUnread(messageForceKey(target.channelId))
-          ? "local-only"
-          : overrideActive(
-                state.overrides[key],
-                effectiveFrontier(state, key, target.channelId),
-              )
-            ? "remote"
-            : "none";
+      : overrideActive(
+            ownValue(state.overrides, key),
+            effectiveFrontier(state, key, target.channelId),
+          )
+        ? "remote"
+        : "none";
     return Object.freeze({
       target,
       ...(latest
         ? { latestMessage: { id: latest.id, createdAt: latest.created_at } }
+        : {}),
+      ...(evidence && oldest ? { oldestUnreadId: oldest.id } : {}),
+      ...(evidence && target.kind === "channel" && sampled
+        ? { sampled: true as const }
+        : {}),
+      // `repairAgain` spans a restart's gap: the settling repair publishes
+      // before the next one begins.
+      ...(evidence &&
+      target.kind === "channel" &&
+      !sampled &&
+      (!requested || refresh || repairAgain)
+        ? { sampling: true as const }
         : {}),
       observedCount: evidence ? count : null,
       attentionCount: evidence ? attention : null,
@@ -1045,6 +1504,7 @@ export function createUnread({
               observedCount: rowCount,
               attentionCount: rowAttention,
               threadCount: rowThreads.size,
+              markedCount: rowMarked,
             }),
           }
         : {}),
@@ -1052,11 +1512,15 @@ export function createUnread({
   }
   const equal = (a: UnreadSnapshot, b: UnreadSnapshot) =>
     a.latestMessage?.id === b.latestMessage?.id &&
+    a.oldestUnreadId === b.oldestUnreadId &&
+    a.sampled === b.sampled &&
+    a.sampling === b.sampling &&
     a.observedCount === b.observedCount &&
     a.attentionCount === b.attentionCount &&
     a.row?.observedCount === b.row?.observedCount &&
     a.row?.attentionCount === b.row?.attentionCount &&
     a.row?.threadCount === b.row?.threadCount &&
+    a.row?.markedCount === b.row?.markedCount &&
     a.coverage === b.coverage &&
     a.freshness === b.freshness &&
     a.manual === b.manual &&
@@ -1088,12 +1552,15 @@ export function createUnread({
     const grouped = new Map<string, ThreadActivityItem>();
     const mentions: MentionActivityItem[] = [];
     // Only unread activity is presented; most publishes have none.
-    let presented: Map<string, string> | undefined;
+    let rowsById: Map<string, ChannelMessage> | undefined;
     const previewOf = (event: RelayEvent) => {
-      presented ??= new Map(
-        folded(channelId).map((message) => [message.id, message.content]),
+      rowsById ??= new Map(
+        folded(channelId).map((message) => [message.id, message]),
       );
-      return presented.get(event.id) ?? event.content;
+      const row = rowsById.get(event.id);
+      return row
+        ? previewText(row)
+        : previewBody(event.content, messageAudience(event));
     };
     for (const evidence of byChannel.get(channelId) ?? []) {
       const { event, rootId } = evidence;
@@ -1125,6 +1592,28 @@ export function createUnread({
         continue;
       const current = grouped.get(rootId);
       const preview = previewOf(event);
+      const participating = conversation(evidence)
+        ? true
+        : current?.participating;
+      const mention =
+        category(evidence, dm) === "mention" &&
+        (!current?.mention ||
+          event.created_at > current.mention.createdAt ||
+          (event.created_at === current.mention.createdAt &&
+            event.id < current.mention.messageId))
+          ? Object.freeze({
+              channelId,
+              messageId: event.id,
+              authorId: event.pubkey,
+              workflowOwnerId: workflowOwner(event, workflowAuthority),
+              createdAt: event.created_at,
+              preview,
+            })
+          : current?.mention;
+      const marks = {
+        ...(participating ? { participating } : {}),
+        ...(mention ? { mention } : {}),
+      };
       if (!current) {
         grouped.set(
           rootId,
@@ -1137,6 +1626,7 @@ export function createUnread({
             createdAt: event.created_at,
             preview,
             unreadCount: 1,
+            ...marks,
           }),
         );
         continue;
@@ -1158,19 +1648,20 @@ export function createUnread({
           createdAt: latest ? event.created_at : current.createdAt,
           preview: latest ? preview : current.preview,
           unreadCount: current.unreadCount + 1,
+          ...marks,
         }),
       );
     }
     return Object.freeze({
       channelId,
-      items: Object.freeze(
+      items: freezeArray(
         [...grouped.values()].sort(
           (a, b) =>
             b.createdAt - a.createdAt ||
             a.latestMessageId.localeCompare(b.latestMessageId),
         ),
       ),
-      mentions: Object.freeze(
+      mentions: freezeArray(
         mentions.sort(
           (a, b) =>
             b.createdAt - a.createdAt || a.messageId.localeCompare(b.messageId),
@@ -1201,7 +1692,11 @@ export function createUnread({
             item.workflowOwnerId === other.workflowOwnerId &&
             item.createdAt === other.createdAt &&
             item.preview === other.preview &&
-            item.unreadCount === other.unreadCount
+            item.unreadCount === other.unreadCount &&
+            item.participating === other.participating &&
+            item.mention?.messageId === other.mention?.messageId &&
+            item.mention?.authorId === other.mention?.authorId &&
+            item.mention?.preview === other.mention?.preview
           );
         }))) &&
     (a.mentions?.length ?? 0) === (b.mentions?.length ?? 0) &&
@@ -1223,6 +1718,68 @@ export function createUnread({
     activitySnapshots.set(channelId, value);
     return value;
   }
+  function messages(
+    channelId: string,
+    limit = MESSAGES_LIMIT,
+  ): UnreadMessagesSnapshot {
+    if (closed || !allowed(channelId) || !known.has(channelId))
+      return Object.freeze({ channelId, items: null });
+    indexEvidence();
+    const state = reads.state();
+    const dm = isDm(channelId);
+    const unread = (byChannel.get(channelId) ?? [])
+      .filter((entry) => isUnread(entry, state, dm))
+      .sort((a, b) => order(b.event, a.event));
+    const items = unread
+      .slice(0, limit >= 1 ? Math.min(Math.floor(limit), MESSAGES_MAX) : 0)
+      .map(({ event, parentId, rootId, threadRootId }) => {
+        const root = parentId ? (rootId ?? threadRootId) : undefined;
+        return Object.freeze({
+          id: event.id,
+          createdAt: event.created_at,
+          authorId: event.pubkey,
+          ...(root ? { rootId: root } : {}),
+        });
+      });
+    return Object.freeze({
+      channelId,
+      items: freezeArray(items),
+      ...(unread.length > items.length ? { truncated: true as const } : {}),
+      ...(!sampled ||
+      freshness !== "observed" ||
+      narrowed.has(channelId) ||
+      cutOff(channelId, state)
+        ? { incomplete: true as const }
+        : {}),
+    });
+  }
+  /** A full repair batch may have left out rows of this channel at or before
+   * its oldest one, and one of them can be unread: the channel's read mark
+   * does not reach that row, or unread intent may name a message evidence
+   * lacks. Whether the channel has such rows at all is unknown. */
+  function cutOff(channelId: string, state: ReadState) {
+    const cut = capped.get(channelId);
+    if (cut === undefined) return false;
+    if (
+      Math.max(ownValue(state.frontiers, channelId) ?? -1, reads.floor()) < cut
+    )
+      return true;
+    const missing = (id: string) => !byId.has(id);
+    return (
+      overrideActive(
+        ownValue(state.overrides, channelId),
+        effectiveFrontier(state, channelId),
+      ) ||
+      reads
+        .localUnreadKeys()
+        .some(
+          (key) =>
+            key.startsWith("msg:") &&
+            missing(key.slice(4)) &&
+            !!reads.localUnread(key),
+        )
+    );
+  }
   function snapshot(target: ReadTarget) {
     const key = keyFor(target),
       previous = snapshots.get(key);
@@ -1241,11 +1798,58 @@ export function createUnread({
     snapshots.set(key, value);
     return value;
   }
+  /** The channels a read-state key can change the Inbox rows of, or true when
+   * it cannot say. Keys name a channel, or a message or thread by id. */
+  function channelOfReadKey(key: string): string | true | undefined {
+    const colon = key.indexOf(":");
+    if (colon < 0) return key;
+    const prefix = key.slice(0, colon);
+    const rest = key.slice(colon + 1);
+    if (prefix === "activity" || prefix === "seen")
+      return rest.startsWith("msg:")
+        ? byId.get(rest.slice(4))?.channelId
+        : rest;
+    if (prefix === "msg") return byId.get(rest)?.channelId;
+    if (prefix === "thread" || prefix === "thread-activity")
+      return byId.get(rest)?.channelId ?? true;
+    return true;
+  }
+  /** Channels whose read inputs differ from the last projection's. Every
+   * save replaces the state object, so an unchanged one means no change. */
+  function readChanges(state: ReadState): ReadonlySet<string> | true {
+    const last = inboxReads;
+    if (last?.state === state) return new Set();
+    const local = new Map(
+      reads.localUnreadKeys().map((key) => [key, reads.localUnread(key) ?? 0]),
+    );
+    inboxReads = { state, local };
+    if (!last) return true;
+    const keys = new Set<string>();
+    changedKeys(last.state.frontiers, state.frontiers, Object.is, keys);
+    changedKeys(last.state.overrides, state.overrides, sameOverride, keys);
+    for (const [key, revision] of local)
+      if (last.local.get(key) !== revision) keys.add(key);
+    for (const key of last.local.keys()) if (!local.has(key)) keys.add(key);
+    const changed = new Set<string>();
+    for (const key of keys) {
+      const channelId = channelOfReadKey(key);
+      if (channelId === true) return true;
+      if (channelId !== undefined) changed.add(channelId);
+    }
+    return changed;
+  }
   function inbox(): InboxSnapshot {
     if (inboxSnapshot && !inboxDirty) return inboxSnapshot;
     inboxDirty = false;
     indexEvidence();
     const state = reads.state();
+    const stale = inboxStale;
+    inboxStale = new Set();
+    const readStale = readChanges(state);
+    const rebuildAll =
+      !incrementalInbox || stale === true || readStale === true;
+    const floor = reads.floor();
+    const visited = new Set<string>();
     const items: InboxItem[] = [];
     if (!closed)
       for (const channel of channels.list().channels) {
@@ -1254,12 +1858,57 @@ export function createUnread({
           channel.metadataPending ||
           channel.cached ||
           channel.archived ||
-          !channel.members?.includes(viewer)
+          !viewerMember(channel, viewer)
         )
           continue;
+        const channelEvidence = byChannel.get(channel.id);
+        if (!channelEvidence?.length) continue;
+        visited.add(channel.id);
+        const previous = inboxChannels.get(channel.id);
+        if (
+          previous &&
+          !rebuildAll &&
+          !stale.has(channel.id) &&
+          !readStale.has(channel.id) &&
+          previous.generation === indexGeneration &&
+          previous.type === channel.channelType &&
+          previous.count === channelEvidence.length &&
+          previous.floorFrom <= floor &&
+          floor < previous.floorBefore
+        ) {
+          items.push(...previous.items);
+          continue;
+        }
+        const contribution: InboxItem[] = [];
+        const settle = () => {
+          let floorFrom = -Infinity,
+            floorBefore = Infinity;
+          for (const { event } of channelEvidence)
+            if (event.created_at <= floor)
+              floorFrom = Math.max(floorFrom, event.created_at);
+            else floorBefore = Math.min(floorBefore, event.created_at);
+          // Rows that did not change keep their identity, as an unchanged
+          // snapshot does for its consumers.
+          const before = new Map(
+            previous?.items.map((item) => [item.id, item]),
+          );
+          const stable = contribution.map((item) => {
+            const old = before.get(item.id);
+            return old && inboxJson(old) === JSON.stringify(item) ? old : item;
+          });
+          inboxChannels.set(channel.id, {
+            generation: indexGeneration,
+            type: channel.channelType,
+            count: channelEvidence.length,
+            floorFrom,
+            floorBefore,
+            items: stable,
+          });
+          items.push(...stable);
+        };
         const dm = channel.channelType === "dm";
         const session = channel.channelType === "solo";
-        const evidence = (byChannel.get(channel.id) ?? []).filter((entry) => {
+        const evidence = channelEvidence.filter((entry) => {
           want(entry, dm);
           return (
             entry.event.pubkey !== viewer &&
@@ -1282,9 +1931,26 @@ export function createUnread({
           group.push(entry);
           groups.set(id, group);
         }
-        if (!groups.size) continue;
+        if (!groups.size) {
+          settle();
+          continue;
+        }
         const rows = folded(channel.id);
-        const content = new Map(rows.map((row) => [row.id, row.content]));
+        const rowsById = new Map(rows.map((row) => [row.id, row]));
+        // Only what a preview binds, so other changes to the message keep
+        // the snapshot equal.
+        const previewMentions = (row: ChannelMessage) => ({
+          content: row.content,
+          // A patch shows as raw text, so it binds no one.
+          mentions: row.diff ? [] : row.mentions,
+          ...(row.mentionReferences && !row.diff
+            ? { mentionReferences: row.mentionReferences }
+            : {}),
+          ...(row.edited ? { edited: true as const } : {}),
+          ...(row.attachmentSeams
+            ? { attachmentSeams: row.attachmentSeams }
+            : {}),
+        });
         // A session's top-level row shows its newest message from someone
         // else, unless that message is the root of its own thread row. This
         // mostly matches its newest evidence, but follows a relay-signed row's
@@ -1295,7 +1961,7 @@ export function createUnread({
               return event &&
                 !row.threadRootId &&
                 !row.membership &&
-                !row.audience &&
+                row.audience !== "agents" &&
                 row.authorId !== viewer &&
                 !elsewhere.has(row.id) &&
                 (!best || order(event, best) > 0)
@@ -1320,6 +1986,21 @@ export function createUnread({
             const unread = entries.filter((entry) =>
               isUnread(entry, state, dm),
             );
+            const more = unread.filter((entry) => entry.event.id !== shown.id);
+            // Senders with the most unread messages first; ties, the newest.
+            // A workflow stays apart from its owner's own messages.
+            const moreSenders = new Map<
+              string,
+              { sender: InboxSender; count: number }
+            >();
+            for (const { event } of [...more].reverse()) {
+              const sender = inboxSender(event);
+              const key = senderKey(sender);
+              const known = moreSenders.get(key);
+              if (known) known.count++;
+              else moreSenders.set(key, { sender, count: 1 });
+            }
+            const shownSender = inboxSender(shown);
             const representative = unread[0] ?? latest;
             const replies = entries.filter(
               (entry) => entry.rootId !== undefined,
@@ -1368,28 +2049,48 @@ export function createUnread({
                 },
                 messageId: lastReply.event.id,
               });
+            const shownRow = rowsById.get(shown.id);
             return Object.freeze({
               id: `${channel.id}:${id}`,
               channelId: channel.id,
               target: Object.freeze(target),
               messageId: representative.event.id,
               latestMessageId: latest.event.id,
-              messageIds: Object.freeze(entries.map((entry) => entry.event.id)),
+              messageIds: freezeArray(entries.map((entry) => entry.event.id)),
               ...(representative.rootId
                 ? { rootId: representative.rootId }
-                : {}),
+                : representative.parentId
+                  ? { rootUnknown: true as const }
+                  : {}),
               ...(dm &&
               representative.rootId &&
               unread.every((entry) => entry.rootId === representative.rootId)
                 ? { threadOnly: true as const }
                 : {}),
-              authorId: shown.pubkey,
-              workflowOwnerId: workflowOwner(shown, workflowAuthority),
-              preview: content.get(shown.id) ?? shown.content,
+              authorId: shownSender.authorId,
+              workflowOwnerId: shownSender.workflowOwnerId,
+              preview: shownRow
+                ? previewText(shownRow)
+                : previewBody(shown.content, messageAudience(shown)),
               previewMessageId: shown.id,
+              previewMentions: shownRow
+                ? previewMentions(shownRow)
+                : noMentions,
               createdAt: shown.created_at,
+              ...(more.length
+                ? {
+                    moreUnread: Object.freeze({
+                      count: more.length,
+                      senders: freezeArray(
+                        [...moreSenders.values()]
+                          .sort((a, b) => b.count - a.count)
+                          .map(({ sender }) => Object.freeze(sender)),
+                      ),
+                    }),
+                  }
+                : {}),
               mentioned: entries.some((entry) => entry.mentioned),
-              messages: Object.freeze(
+              messages: freezeArray(
                 entries.map(({ event, mentioned }) =>
                   Object.freeze({
                     id: event.id,
@@ -1406,11 +2107,15 @@ export function createUnread({
                   ({ target }) => !!reads.localUnread(targetKey(target)),
                 ) ||
                 (timeline &&
-                  entries.some(
+                  (entries.some(
                     (entry) => !!reads.localUnread(`msg:${entry.event.id}`),
-                  )),
+                  ) ||
+                    // A Solo chat marked unread as a whole: the mark that
+                    // bolds its row also makes it need you.
+                    snapshot({ kind: "channel", channelId: channel.id })
+                      .manual !== "none")),
               ...(timeline ? { timeline: true as const } : {}),
-              readThrough: Object.freeze(
+              readThrough: freezeArray(
                 readThrough.map((step) =>
                   Object.freeze({
                     ...step,
@@ -1422,7 +2127,7 @@ export function createUnread({
           };
           const item = project(entries, id === channel.id && session);
           if (item)
-            items.push(
+            contribution.push(
               Object.freeze({
                 ...item,
                 mention: project(
@@ -1431,7 +2136,10 @@ export function createUnread({
               }),
             );
         }
+        settle();
       }
+    for (const id of inboxChannels.keys())
+      if (!visited.has(id)) inboxChannels.delete(id);
     items.sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
     const next: InboxSnapshot = Object.freeze({
       status: error
@@ -1441,14 +2149,17 @@ export function createUnread({
           : freshness === "unknown"
             ? "idle"
             : "ready",
-      items: Object.freeze(items),
+      items: freezeArray(items),
       freshness,
       ...(error ? { error } : {}),
     });
     // Keep React's snapshot stable for irrelevant evidence and duplicate deliveries.
     if (
       !inboxSnapshot ||
-      JSON.stringify(inboxSnapshot) !== JSON.stringify(next)
+      inboxSnapshot.status !== next.status ||
+      inboxSnapshot.freshness !== next.freshness ||
+      inboxSnapshot.error !== next.error ||
+      !sameItems(inboxSnapshot.items, next.items)
     )
       inboxSnapshot = next;
     return inboxSnapshot;
@@ -1475,11 +2186,21 @@ export function createUnread({
   }
   /**
    * `deferInbox` coalesces the Inbox projection of live evidence into one
-   * recompute per window; every other publish settles it synchronously.
+   * recompute per window; every other publish settles it synchronously. The
+   * Inbox rebuilds only the channels named, or all without names, except for
+   * `readsOnly`, which leaves its channels to the read-state diff.
    */
-  function publish(channelIds?: ReadonlySet<string>, deferInbox = false) {
+  function publish(
+    channelIds?: ReadonlySet<string>,
+    deferInbox = false,
+    readsOnly = false,
+  ) {
     if (closed) return;
     inboxDirty = true;
+    // A read-state change names the Inbox channels it touches itself.
+    if (!channelIds && !readsOnly) inboxStale = true;
+    else if (channelIds && inboxStale !== true)
+      for (const id of channelIds) inboxStale.add(id);
     const defer = deferInbox && inboxListeners.size > 0;
     // A pending window compares against what listeners last saw: a direct
     // inbox() read since then may already hold the newer snapshot.
@@ -1525,7 +2246,55 @@ export function createUnread({
       for (const listener of activityListeners.get(channelId) ?? [])
         notify(listener);
   }
-  const stopRead = reads.subscribe(publish);
+  // The read mark covering each device-local message or thread unread when it
+  // was first seen. Any later advance, from this device or a peer, ends it.
+  const localBases = new Map<string, number>();
+  const clearing = new Set<string>();
+  /** A thread mark ends when its thread is read past where it stood when
+   * marked, on any device. Message marks end only when read here. */
+  function endCoveredLocal() {
+    if (closed) return;
+    const state = reads.state();
+    const live = new Set<string>();
+    for (const key of reads.localUnreadKeys()) {
+      if (!key.startsWith("thread:")) continue;
+      const saved = reads.localCover(key);
+      const revision = reads.localUnread(key);
+      indexEvidence();
+      const root = key.slice(7);
+      const channel =
+        saved?.[2] ?? byId.get(root)?.channelId ?? reads.home(root);
+      const at = effectiveFrontier(state, key, channel) ?? -1;
+      live.add(key);
+      const base = saved?.[1] ?? localBases.get(key);
+      if (base === undefined) localBases.set(key, at);
+      else if (at > base && !clearing.has(key)) {
+        clearing.add(key);
+        void reads
+          .clearLocalUnread(
+            key,
+            [key],
+            (journal) =>
+              !closed && ownValue(journal.localUnread, key) === revision,
+          )
+          .catch(() => undefined)
+          .finally(() => clearing.delete(key));
+      }
+    }
+    for (const key of localBases.keys())
+      if (!live.has(key)) localBases.delete(key);
+  }
+  // Sync health changes do not invalidate projections. Legacy reminders
+  // without a saved cover can use evidence that arrived since the last check.
+  let readVersion = reads.version();
+  const stopRead = reads.subscribe(() => {
+    const version = reads.version();
+    if (version !== readVersion) {
+      readVersion = version;
+      publish(undefined, false, true);
+    } else if (!localBases.size) return;
+    endCoveredLocal();
+  });
   const stopProfiles = profiles?.subscribe(() => {
     const owner = profiles.owner;
     if (
@@ -1566,14 +2335,14 @@ export function createUnread({
     for (const [key, { channelId }] of queued)
       if (!allowed(channelId)) queued.delete(key);
     const denied = new Set(
-      [...known, ...forcedMessages.keys()].filter(
+      [...known, ...capped.keys(), ...narrowed].filter(
         (channel) => !allowed(channel),
       ),
     );
     for (const channel of denied) {
       known.delete(channel);
-      forcedMessages.delete(channel);
-      entered.delete(channel);
+      capped.delete(channel);
+      narrowed.delete(channel);
       openChannels.delete(channel);
       seenRows.delete(channel);
     }
@@ -1585,10 +2354,11 @@ export function createUnread({
         events.delete(id);
     }
     indexed = false;
+    for (const id of inboxChannels.keys())
+      if (!allowed(id)) inboxChannels.delete(id);
     // Reference-only tombstones are retained only with a still-accessible target.
     bytes = [...events.values()].reduce(
-      (total, event) =>
-        total + new TextEncoder().encode(JSON.stringify(event)).byteLength,
+      (total, event) => total + eventBytes(event),
       0,
     );
     publish();
@@ -1598,9 +2368,7 @@ export function createUnread({
   const types = (list: ReturnType<ChannelQueries["list"]>) =>
     new Map(
       list.channels
-        .filter(
-          (channel) => !channel.cached && channel.members?.includes(viewer),
-        )
+        .filter((channel) => !channel.cached && viewerMember(channel, viewer))
         .map((channel) => [
           channel.id,
           `${channel.channelType ?? ""}:${!!channel.huddle}:${!!channel.metadataPending}`,
@@ -1616,9 +2384,7 @@ export function createUnread({
     list.channels
       .filter(
         (channel) =>
-          channel.archived &&
-          !channel.cached &&
-          channel.members?.includes(viewer),
+          channel.archived && !channel.cached && viewerMember(channel, viewer),
       )
       .map((channel) => channel.id)
       .sort()
@@ -1651,12 +2417,16 @@ export function createUnread({
       if (changed.size || archiveChanged) publish(changed);
     } else {
       accessKey = next;
-      purge();
       // An initial observation made against a display-only roster still owes
       // evidence when membership becomes fresh, including during an active repair.
       // A newly accessible channel has no evidence yet, and the epoch bump
       // abandons any in-flight observation, so both also observe again.
-      if (requested && (confirmed || gained || refresh)) {
+      // Until that repair finishes, the channels it adds hold only what their
+      // windows and live traffic delivered; purge() publishes that.
+      const observe = requested && (confirmed || gained || !!refresh);
+      if (observe) sampled = false;
+      purge();
+      if (observe) {
         repairAgain = true;
         if (!refresh) void repair();
       }
@@ -1673,12 +2443,14 @@ export function createUnread({
   function want(entry: Evidence, dm: boolean) {
     const { event, channelId, parentId, threadRootId } = entry;
     if (!parentId || event.pubkey === viewer) return;
-    // Activity groups unread thread replies by root, so fetch a root the
-    // sampled window dropped for a followed thread or an unread reply in it.
+    // Activity groups unread thread replies by root, and a thread read mark
+    // reads a broadcast only by its root, so fetch a root the sampled window
+    // dropped for a followed thread or for an unread reply in it that lights
+    // activity or shows in the timeline.
     const structuralRootId =
       !entry.rootId &&
       (chosen(entry) === true ||
-        ((entry.mentioned || entry.broadcast || conversation(entry)) &&
+        ((activityEvidence(entry) || entry.broadcast) &&
           isUnread(entry, reads.state(), dm)))
         ? threadRootId
         : undefined;
@@ -1689,7 +2461,8 @@ export function createUnread({
     if (
       lookups.has(key) ||
       (!structuralRecovery &&
-        (!undecided(entry, dm) || !afterFrontier(entry, reads.state(), dm)))
+        (!unknownConversation(entry, dm) ||
+          !afterFrontier(entry, reads.state(), dm)))
     )
       return;
     lookups.set(key, {
@@ -1943,7 +2716,9 @@ export function createUnread({
           if (chosen) witness(lookup, chosen);
         }
         indexed = false;
-        publish(new Set([channelId]));
+        // A background lookup, not a user action: its batches share one
+        // Inbox recompute instead of refolding every channel per batch.
+        publish(new Set([channelId]), true);
         // Live notifications wait on pending replies; let them re-check.
         for (const listener of [...membershipListeners]) listener();
       }
@@ -1966,7 +2741,7 @@ export function createUnread({
       const ids = channels
         .list()
         .channels.filter(
-          (channel) => !channel.cached && channel.members?.includes(viewer),
+          (channel) => !channel.cached && viewerMember(channel, viewer),
         )
         .map((channel) => channel.id)
         // Batches key their marks, so they must not move when a channel is renamed.
@@ -1975,6 +2750,7 @@ export function createUnread({
         freshness = "observed";
         owing = false;
         error = undefined;
+        sampled = true;
         return;
       }
       try {
@@ -2005,9 +2781,22 @@ export function createUnread({
             ],
             { signal, priority },
           );
-          // An overflow or refresh while this read was out discarded what the
-          // mark stands for: an overflow waits for refresh, a refresh reads again.
+          // An overflow, refresh or cache clear while this read was out
+          // discarded what the mark stands for: an overflow waits for refresh,
+          // a refresh or cache clear reads again.
           if (!current()) return;
+          // Before `accept`, whose listeners may read `messages()`.
+          const cut =
+            result.length >= REPAIR_LIMIT
+              ? Math.min(
+                  ...result
+                    .filter(contentKind)
+                    .map((event) => event.created_at),
+                )
+              : undefined;
+          for (const id of batch)
+            if (cut === undefined) capped.delete(id);
+            else capped.set(id, cut);
           // Accepting notifies subscribers (the Inbox after its window), and one
           // may refresh from there.
           if (!accept(result) || !current()) return;
@@ -2030,6 +2819,7 @@ export function createUnread({
         freshness = "observed";
         owing = false;
         error = undefined;
+        sampled = true;
         publish();
         void findHomes(generation);
       } catch (cause) {
@@ -2159,33 +2949,89 @@ export function createUnread({
     }
     if (changed.size) publish(changed);
   }
+  /** Narrows a full window below the low-water mark, with room for `size` more
+   * bytes, instead of emptying it. The channels retaining the most rows give
+   * up their oldest first, so a quiet channel keeps its newest unread through a
+   * busy one's traffic. A deletion or edit leaves with the messages it names,
+   * so no retained message loses one; the caller then drops deletions and
+   * edits left without a target. Batch marks stay: each channel still retains
+   * everything newer than its oldest kept row, and reading every batch in full
+   * would only bring the dropped rows back. */
+  function evictOldest(size: number) {
+    const fits = () =>
+      events.size < EVIDENCE_LOW_EVENTS && bytes + size <= EVIDENCE_LOW_BYTES;
+    const drop = (event: RelayEvent) => {
+      if (!events.delete(event.id)) return;
+      bytes -= eventBytes(event);
+      if (contentKind(event)) {
+        const channel = channelOf(event);
+        if (channel) narrowed.add(channel);
+        return;
+      }
+      for (const [name, id] of event.tags) {
+        const target = name === "e" && id ? events.get(id) : undefined;
+        if (target) drop(target);
+      }
+    };
+    // Newest first, so each channel's oldest row pops off the end.
+    const byAge = new Map<string, RelayEvent[]>();
+    for (const event of [...events.values()].sort((a, b) => order(b, a))) {
+      const channel = channelOf(event) ?? "";
+      const rows = byAge.get(channel) ?? [];
+      rows.push(event);
+      byAge.set(channel, rows);
+    }
+    while (!fits()) {
+      let busiest: RelayEvent[] | undefined;
+      for (const rows of byAge.values())
+        if (!busiest || rows.length > busiest.length) busiest = rows;
+      const oldest = busiest?.pop();
+      if (!oldest) break;
+      drop(oldest);
+    }
+    indexed = false;
+  }
+  /** Drops retained deletions and edits whose target is gone, as `purge` does. */
+  function dropOrphans() {
+    const retained = new Map(events);
+    const owners = channelOwnership((targetId) => retained.get(targetId));
+    for (const [id, event] of retained)
+      if (!owners(event)) {
+        events.delete(id);
+        bytes -= eventBytes(event);
+      }
+  }
   function accept(batch: readonly RelayEvent[]) {
     if (closed) return false;
     retract(batch);
     const changed = new Set<string>();
     const incoming = new Map(batch.map((event) => [event.id, event]));
     const owners = channelOwnership((id) => incoming.get(id) ?? events.get(id));
+    let evicted = false;
     for (const event of batch) {
-      if (
-        ![9, 40002, 40008, 40003, 5, 9005].includes(event.kind) ||
-        events.has(event.id)
-      )
-        continue;
+      if (!ACCEPTED_KINDS.has(event.kind) || events.has(event.id)) continue;
       const channels = owners(event);
       if (!channels || [...channels].some((channel) => !allowed(channel)))
         continue;
-      const size = new TextEncoder().encode(JSON.stringify(event)).byteLength;
-      if (events.size >= 4096 || bytes + size > 8 * 1024 * 1024) {
+      const size = eventBytes(event);
+      if (size > EVIDENCE_BYTES) {
         events.clear();
         indexed = false;
         forget();
         known.clear();
+        capped.clear();
+        narrowed.clear();
+        sampled = false;
         bytes = 0;
         error = "Unread observation capacity reached; refresh available";
         freshness = "stale";
         owing = true;
         publish();
         return false;
+      }
+      if (events.size >= EVIDENCE_EVENTS || bytes + size > EVIDENCE_BYTES) {
+        evictOldest(size);
+        evicted = true;
       }
       events.set(event.id, event);
       bytes += size;
@@ -2197,6 +3043,7 @@ export function createUnread({
       // The recursively resolved owner set already includes every activity
       // projection affected by a deletion, including delete-of-edit chains.
     }
+    if (evicted) dropOrphans();
     if (changed.size) {
       // The session admits profiles from this same batch after unread evidence.
       if (profiles)
@@ -2216,7 +3063,7 @@ export function createUnread({
           if (authors.size)
             void profiles.ensure([...authors], "background").catch(() => {});
         });
-      const global = freshness !== "observed";
+      const global = evicted || freshness !== "observed";
       freshness = "observed";
       // A freshness change is state, not just new evidence: settle it now.
       publish(global ? undefined : changed, !global);
@@ -2250,6 +3097,23 @@ export function createUnread({
   }
   /** Coordination between agents has no unread state, so no unread intent
    * may be saved for it. */
+  /** The message marks an explicit read of `target` through `cut` reads:
+   * those in its conversation, made no later than revision `before`. */
+  function marksThrough(target: ReadTarget, cut: number, before: number) {
+    if (target.kind === "message") return [];
+    indexEvidence();
+    const dm = isDm(target.channelId);
+    return (byChannel.get(target.channelId) ?? [])
+      .filter(
+        (row) =>
+          row.event.created_at <= cut &&
+          (target.kind === "thread"
+            ? row.rootId === target.rootId
+            : dm || !row.parentId),
+      )
+      .map((row) => `msg:${row.event.id}`)
+      .filter((local) => (reads.localUnread(local) ?? Infinity) <= before);
+  }
   function refuseAgentCoordination(messageId: string) {
     const event = events.get(messageId);
     if (event && agentAudience(event))
@@ -2323,6 +3187,7 @@ export function createUnread({
     channelId: string,
     clickedAt: number,
     rootId?: string,
+    savedCut?: ReturnType<typeof reads.captureLocalUnreadRevision>,
   ) {
     if (closed || !allowed(channelId))
       throw new Error("Read target unavailable");
@@ -2342,7 +3207,7 @@ export function createUnread({
             (newest, { event }) => Math.max(newest, event.created_at),
             clickedAt,
           );
-    const keys = new Set([channelId, messageForceKey(channelId)]);
+    const keys = new Set([channelId]);
     for (const { event, rootId } of rows) {
       keys.add(`msg:${event.id}`);
       if (rootId) keys.add(`thread:${rootId}`);
@@ -2351,13 +3216,24 @@ export function createUnread({
       if (!threadReference(event)) keys.add(`thread:${event.id}`);
     }
     const valid = channelIntentValid(channelId);
+    const visit = visits.get(channelId) ?? 0;
+    const undoValid = () => valid() && (visits.get(channelId) ?? 0) === visit;
+    const fence = reads.captureLocalUnread([...keys], savedCut);
     return async () => {
       const result =
         rows.length || reads.snapshot().capability === "frontier-sync"
-          ? await reads.read(channelId, cut, valid, true, [...keys])
-          : await reads.clearLocalUnread(channelId, [...keys], valid);
-      if (valid() && forcedMessages.delete(channelId))
-        publish(new Set([channelId]));
+          ? await reads.read(channelId, cut, valid, true, [...keys], fence, {
+              keys,
+              valid: undoValid,
+            })
+          : await reads.clearLocalUnread(channelId, [...keys], valid, fence, {
+              keys,
+              valid: undoValid,
+            });
+      if (!undoValid() && result.undo) {
+        const { undo, ...withoutUndo } = result;
+        return withoutUndo;
+      }
       return result;
     };
   }
@@ -2383,12 +3259,17 @@ export function createUnread({
     },
     activity,
     subscribeActivity: addActivityListener,
-    sync: reads.snapshot,
+    messages,
+    sync,
     subscribeSync(listener) {
       const stop = reads.subscribe(listener);
+      const stopFollows = follows.syncHealth
+        ? follows.subscribe(listener)
+        : undefined;
       membershipListeners.add(listener);
       return () => {
         stop();
+        stopFollows?.();
         membershipListeners.delete(listener);
       };
     },
@@ -2407,8 +3288,19 @@ export function createUnread({
     retrySync: async () => {
       await reads.refresh();
       await reads.flush();
+      await follows.retry?.();
     },
     syncedManualUnread: false,
+    threadReadThrough(channelId, rootId) {
+      if (closed || !allowed(channelId)) return -1;
+      const { frontiers } = reads.state();
+      return Math.max(
+        frontiers[`thread:${rootId}`] ?? -1,
+        frontiers[`thread-activity:${rootId}`] ?? -1,
+        ownValue(frontiers, channelId) ?? -1,
+        reads.floor(),
+      );
+    },
     following(channelId, rootId) {
       if (closed || !allowed(channelId)) return false;
       const id = rootId.toLowerCase();
@@ -2420,10 +3312,16 @@ export function createUnread({
       // every reply under the root: the viewer wrote or replied in the thread.
       return ownThreads.has(key);
     },
-    follow(channelId, rootId, following) {
+    async follow(channelId, rootId, following) {
       if (closed || !allowed(channelId) || !/^[0-9a-f]{64}$/i.test(rootId))
         throw new Error("Thread unavailable");
       const key = conversationKey(channelId, rootId.toLowerCase());
+      if (follows.set) {
+        await follows.set(key, following);
+        saved = undefined;
+        followsChanged(new Set([channelId]));
+        return;
+      }
       const next = new Map(choices());
       next.delete(key);
       next.set(key, following);
@@ -2437,28 +3335,54 @@ export function createUnread({
       saved = next;
       followsChanged(changed);
     },
-    reading(channelId, rootId) {
+    present(channelId, rootId, visit) {
+      if (closed || !allowed(channelId)) return;
+      presenting.set(visit, targetKey({ kind: "thread", channelId, rootId }));
+    },
+    leave,
+    reading(channelId, rootId, visit) {
       if (closed || !allowed(channelId) || handles.size >= 64)
         throw new Error("Reading handle unavailable");
       let active = true;
       const generation = epoch;
       const manualRevision = reads.revision();
+      // A synced channel mark unread changes no local revision: its saved
+      // stamp fences the lease too.
+      const unreadSet = reads.unreadSet(channelId);
       const observed = new Set<string>();
+      const owned = !visit;
+      const stay = visit ?? {};
+      visiting.set(stay, channelId);
+      // Automatic reads take the channel's turn after manual marks, so each
+      // saves in the order the person acted.
+      const ordered = {
+        read: (...args: Parameters<typeof reads.read>) =>
+          serialize(channelId, () => reads.read(...args)),
+        clearLocalUnread: (
+          ...args: Parameters<typeof reads.clearLocalUnread>
+        ) => serialize(channelId, () => reads.clearLocalUnread(...args)),
+      };
       const dispose = () => {
         active = false;
         handles.delete(dispose);
         views.delete(dispose);
+        if (owned) leave(stay);
       };
       // A newer manual unread cancels this lease. Inside a save, check the
       // journal being replaced: another window may have marked it since.
       const manual = (key: string, journal?: ReadJournal) =>
-        (journal ? journal.localUnread[key] : reads.localUnread(key)) ?? 0;
+        (journal
+          ? ownValue(journal.localUnread, key)
+          : reads.localUnread(key)) ?? 0;
       const valid = (journal?: ReadJournal) =>
         active &&
         !closed &&
         generation === epoch &&
         allowed(channelId) &&
-        manual(channelId, journal) <= manualRevision;
+        manual(channelId, journal) <= manualRevision &&
+        (journal
+          ? (ownValue(journal.state.overrides, channelId)?.set ?? 0)
+          : reads.unreadSet(channelId)) <= unreadSet;
       handles.add(dispose);
       // Reading a DM reads all of it, through the newest retained message,
       // and ends a manual unread on it. A DM is all for the reader, so there
@@ -2480,16 +3404,35 @@ export function createUnread({
             continue;
           }
           const cut = dmCut(channelId, rootId);
+          // It also ends the reminders on messages it reads, except one this
+          // visit showed when it was marked unread.
+          const reminders = (byChannel.get(channelId) ?? [])
+            .filter(
+              (row) =>
+                row.event.created_at <= cut &&
+                (!rootId ||
+                  row.event.id === rootId ||
+                  (row.rootId ?? row.threadRootId) === rootId),
+            )
+            .map((row) => `msg:${row.event.id}`)
+            .filter(
+              (local) => reads.localUnread(local) && !shields(local, stay),
+            );
           dmRead =
-            (reads.state().frontiers[channelId] ?? -1) < cut ||
-            manual(channelId)
-              ? reads.read(
+            (ownValue(reads.state().frontiers, channelId) ?? -1) < cut ||
+            manual(channelId) ||
+            reminders.length
+              ? ordered.read(
                   channelId,
                   cut,
                   (journal) =>
-                    valid(journal) && requireMessage(target, id) === event,
+                    valid(journal) &&
+                    requireMessage(target, id) === event &&
+                    reminders.every(
+                      (local) => manual(local, journal) <= manualRevision,
+                    ),
                   true,
-                  [channelId],
+                  [channelId, ...reminders],
                 )
               : Promise.resolve();
           return dmRead;
@@ -2528,105 +3471,83 @@ export function createUnread({
             return;
           }
           const event = requireMessage(target, id);
-          const key = rootId
-            ? `thread-activity:${rootId}`
-            : `activity:${channelId}`;
+          // A broadcast reply is shown in the channel but never its cutoff.
+          if (!rootId && threadReference(event)) return;
+          // Catch-up moves the main read mark: a channel's to its newest
+          // top-level message reached (never past a reply), a thread's to its
+          // newest reply. Everything at or below it is read on every device.
+          const key = rootId ? `thread:${rootId}` : channelId;
           // A historical window is not the live bottom. Check retained evidence
           // at invocation, not after a later arrival queues behind this intent.
-          // Copy it: a live arrival extends the index in place during the save.
           indexEvidence();
-          const rows = [...(byChannel.get(channelId) ?? [])];
+          const rows = byChannel.get(channelId) ?? [];
           const newer = rows.some(
             (entry) =>
               entry.event.created_at > event.created_at &&
               (rootId
                 ? entry.rootId === rootId
-                : !threadReference(entry.event) ||
-                  entry.event.tags.some(
-                    ([name, value]) => name === "broadcast" && value === "1",
-                  )),
+                : !threadReference(entry.event)),
           );
           if (newer) return;
-          // Replies can be newer than the last top-level row. Quiet that already
-          // retained activity too, without acknowledging the replies themselves.
-          const cut = rootId
-            ? event.created_at
-            : rows.reduce(
-                (latest, row) => Math.max(latest, row.event.created_at),
-                event.created_at,
-              );
-          const frontiers = reads.state().frontiers;
+          const cut = event.created_at;
+          const state = reads.state();
           const current = (journal: ReadJournal) =>
             valid(journal) &&
             requireMessage(target, id) === event &&
             (!rootId || manual(`thread:${rootId}`, journal) <= manualRevision);
           // Reaching the live bottom of a channel ends a manual unread on the
-          // channel. Unseen replies and marked messages stay unread.
-          const endManual = !rootId && !!reads.localUnread(channelId);
-          // A broader mark already covering the cut makes this one redundant.
-          if (
-            Math.max(
-              frontiers[key] ?? -1,
-              frontiers[channelId] ?? -1,
-              rootId ? (frontiers[`thread:${rootId}`] ?? -1) : -1,
-            ) >= cut
-          ) {
+          // channel, synced or local. Synced message marks stay unread.
+          const endManual =
+            !rootId &&
+            (!!reads.localUnread(channelId) ||
+              overrideActive(
+                ownValue(state.overrides, channelId),
+                effectiveFrontier(state, channelId),
+              ));
+          // Reaching a thread's bottom ends its own and its replies' local
+          // reminders, a channel's those of the top-level messages it covers,
+          // even when the read mark is already there.
+          const reminders = (
+            rootId
+              ? [
+                  key,
+                  ...rows
+                    .filter((entry) => entry.rootId === rootId)
+                    .map((entry) => `msg:${entry.event.id}`),
+                ]
+              : rows
+                  .filter(
+                    (entry) => !entry.parentId && entry.event.created_at <= cut,
+                  )
+                  .map((entry) => `msg:${entry.event.id}`)
+          ).filter(
+            (local) => reads.localUnread(local) && !shields(local, stay),
+          );
+          const fresh = (journal: ReadJournal) =>
+            current(journal) &&
+            reminders.every(
+              (local) => manual(local, journal) <= manualRevision,
+            );
+          if ((effectiveFrontier(state, key, channelId) ?? -1) >= cut) {
             if (endManual)
-              await reads.clearLocalUnread(channelId, [channelId], current);
-          } else
-            await reads.read(
+              await ordered.clearLocalUnread(
+                channelId,
+                [channelId, ...reminders],
+                fresh,
+              );
+            else if (reminders.length)
+              await ordered.clearLocalUnread(key, reminders, fresh);
+          } else {
+            await ordered.read(
               key,
               cut,
               current,
               endManual,
               endManual ? [channelId] : undefined,
             );
-          if (rootId) return;
-          // The timeline above the bottom also shows mentions and broadcasts,
-          // which `activity:` never reads: it is a timestamp, so it would also
-          // read attention that arrives later with an older timestamp. Mark
-          // the retained ones through the bottom row individually instead,
-          // at most the newest 128, as one observation reads, so a backlog
-          // cannot crowd older marks out of the synced budget.
-          const state = reads.state();
-          const shown = rows
-            .filter(
-              (entry) =>
-                entry.event.created_at <= event.created_at &&
-                (!threadReference(entry.event) || entry.broadcast) &&
-                priority(entry, false) &&
-                !forcedMessages.get(channelId)?.has(entry.event.id) &&
-                !reads.localUnread(`msg:${entry.event.id}`) &&
-                !overrideActive(
-                  state.overrides[`msg:${entry.event.id}`],
-                  effectiveFrontier(
-                    state,
-                    `msg:${entry.event.id}`,
-                    channelId,
-                    entry.rootId,
-                  ),
-                ) &&
-                isUnread(entry, state, false),
-            )
-            .sort((a, b) => order(b.event, a.event))
-            .slice(0, 128);
-          if (shown.length)
-            await reads.readMessages(
-              shown.map((entry) => ({
-                key: `msg:${entry.event.id}`,
-                timestamp: entry.event.created_at,
-                channelId,
-                ...(entry.rootId ? { rootId: entry.rootId } : {}),
-              })),
-              undefined,
-              (journal) =>
-                current(journal) &&
-                shown.every(
-                  (entry) =>
-                    events.get(entry.event.id) === entry.event &&
-                    !manual(`msg:${entry.event.id}`, journal),
-                ),
-            );
+            if (reminders.length)
+              await ordered.clearLocalUnread(key, reminders, fresh);
+          }
         },
         async observe(ids: readonly string[]) {
           if (!valid() || ids.length > 128) return;
@@ -2648,13 +3569,20 @@ export function createUnread({
               messageId: id,
             };
             const event = requireMessage(target, id);
+            // Reading it ends its reminder, unless this visit marked it.
+            const local = targetKey(target);
+            const ends = !!reads.localUnread(local) && !shields(local, stay);
+            const current = (journal: ReadJournal) =>
+              valid(journal) &&
+              requireMessage(target, id) === event &&
+              (!ends || manual(local, journal) <= manualRevision);
             indexEvidence();
             const entry = byId.get(id);
             const state = reads.state();
             if (
               (entry &&
-                !state.overrides[targetKey(target)] &&
-                caughtUp(entry, (key) => state.frontiers[key])) ||
+                !ownValue(state.overrides, targetKey(target)) &&
+                caughtUp(entry, (key) => ownValue(state.frontiers, key))) ||
               (effectiveFrontier(
                 reads.state(),
                 targetKey(target),
@@ -2662,24 +3590,13 @@ export function createUnread({
                 threadReference(event) ? root(event) : undefined,
               ) ?? -1) >= event.created_at
             ) {
+              // Shown: its own local reminder ends with no new read mark.
+              if (ends) await ordered.clearLocalUnread(local, [local], current);
               observed.add(id);
               continue;
             }
-            await reads.read(
-              targetKey(target),
-              event.created_at,
-              (journal) =>
-                valid(journal) && requireMessage(target, id) === event,
-              false,
-              undefined,
-              (state) =>
-                effectiveFrontier(
-                  state,
-                  targetKey(target),
-                  channelId,
-                  threadReference(event) ? root(event) : undefined,
-                ),
-            );
+            await ordered.read(local, event.created_at, current, false);
+            if (ends) await ordered.clearLocalUnread(local, [local], current);
             observed.add(id);
           }
         },
@@ -2687,7 +3604,8 @@ export function createUnread({
     },
     async markThrough(target, id) {
       const event = requireMessage(target, id),
-        generation = epoch;
+        generation = epoch,
+        clicked = reads.revision();
       return serialize(target.channelId, () =>
         reads.read(
           targetKey(target),
@@ -2697,8 +3615,49 @@ export function createUnread({
             generation === epoch &&
             requireMessage(target, id) === event,
           true,
+          [
+            targetKey(target),
+            ...marksThrough(target, event.created_at, clicked),
+          ],
         ),
       );
+    },
+    async markReadThrough(steps) {
+      const results: ReadMutationResult[] = [];
+      for (const save of capability.prepareReadThrough(steps))
+        results.push(await save());
+      return results;
+    },
+    prepareReadThrough(steps) {
+      const generation = epoch;
+      const admitted = steps.map(({ target, messageId }) => ({
+        target,
+        messageId,
+        event: requireMessage(target, messageId),
+      }));
+      // Reserve one saved cut at the click, before any newer manual action.
+      const cut = reads.captureLocalUnreadRevision();
+      const clicked = reads.revision();
+      return admitted.map(({ target, messageId, event }) => {
+        const fence = reads.captureLocalUnread([targetKey(target)], cut);
+        return () =>
+          serialize(target.channelId, () =>
+            reads.read(
+              targetKey(target),
+              event.created_at,
+              () =>
+                !closed &&
+                generation === epoch &&
+                requireMessage(target, messageId) === event,
+              true,
+              [
+                targetKey(target),
+                ...marksThrough(target, event.created_at, clicked),
+              ],
+              fence,
+            ),
+          );
+      });
     },
     async markTimelineRead(channelId, messageIds) {
       const target = { kind: "channel" as const, channelId };
@@ -2742,48 +3701,21 @@ export function createUnread({
             timestamp: entry.event.created_at,
             channelId,
           }));
+        // Reading a Solo chat from Activity also ends its whole-chat mark.
+        const marked = snapshot(target).manual !== "none";
         const covered =
-          Math.max(
-            state.frontiers[`activity:${channelId}`] ?? -1,
-            state.frontiers[channelId] ?? -1,
-          ) >= cut;
+          (ownValue(state.frontiers, channelId) ?? -1) >= cut && !marked;
         return reads.readMessages(
           covered
             ? marks
-            : [
-                { key: `activity:${channelId}`, timestamp: cut, channelId },
-                ...marks,
-              ],
+            : [{ key: channelId, timestamp: cut, channelId }, ...marks],
           undefined,
           valid,
+          false,
+          undefined,
+          [],
+          { explicit: true },
         );
-      });
-    },
-    async markMessageUnread(channelId, messageId) {
-      const visit = visits.get(channelId) ?? 0;
-      const rows = messageSubtree(channelId, messageId);
-      refuseAgentCoordination(messageId);
-      const generation = epoch;
-      return serialize(channelId, async () => {
-        const valid = () =>
-          !closed &&
-          generation === epoch &&
-          (visits.get(channelId) ?? 0) === visit &&
-          allowed(channelId) &&
-          rows.every((row) => events.get(row.id) === row && !deleted(row));
-        if (!valid()) throw new Error("Unread channel visit expired");
-        const result = await reads.markLocalUnread(
-          messageForceKey(channelId),
-          valid,
-        );
-        // A leave after persistence must not restore a previous visit's overlay.
-        if (valid()) {
-          const forced = forcedMessages.get(channelId) ?? new Set<string>();
-          for (const row of rows) forced.add(row.id);
-          forcedMessages.set(channelId, forced);
-          publish(new Set([channelId]));
-        }
-        return result;
       });
     },
     async markMessageRead(channelId, messageId) {
@@ -2798,10 +3730,7 @@ export function createUnread({
           allowed(channelId) &&
           rows.every((row) => events.get(row.id) === row && !deleted(row));
         if (!valid()) throw new Error("Unread channel visit expired");
-        const forced = forcedMessages.get(channelId);
-        const ids = new Set(rows.map((row) => row.id));
-        const remaining = forced && [...forced].some((id) => !ids.has(id));
-        const result = await reads.readMessages(
+        return reads.readMessages(
           rows
             .filter((row) => row.pubkey !== viewer)
             .map((row) => ({
@@ -2812,27 +3741,119 @@ export function createUnread({
                 ? { rootId: root(row) }
                 : {}),
             })),
-          remaining ? undefined : messageForceKey(channelId),
+          undefined,
           valid,
+          false,
+          undefined,
+          rows.map((row) => `msg:${row.id}`),
+          { explicit: true },
         );
-        if (valid()) {
-          for (const row of rows) forced?.delete(row.id);
-          if (!forced?.size) forcedMessages.delete(channelId);
-          publish(new Set([channelId]));
-        }
-        return result;
+      });
+    },
+    async markCapturedMessagesRead(messageIds) {
+      const selected = [...new Set(messageIds)].map((id) => {
+        const event = events.get(id);
+        const channelId = event && channelOf(event);
+        if (!channelId)
+          throw new Error("Verified readable message evidence unavailable");
+        return {
+          id,
+          channelId,
+          event: requireMessage(
+            { kind: "message", channelId, messageId: id },
+            id,
+          ),
+        };
+      });
+      if (!selected.length) throw new Error("Read target unavailable");
+      const channelIds = [
+        ...new Set(selected.map(({ channelId }) => channelId)),
+      ];
+      const channelValid = new Map(
+        channelIds.map((channelId) => [
+          channelId,
+          channelIntentValid(channelId),
+        ]),
+      );
+      const visit = new Map(
+        channelIds.map((channelId) => [channelId, visits.get(channelId) ?? 0]),
+      );
+      const generation = epoch;
+      const messageValid = ({
+        id,
+        channelId,
+        event,
+      }: (typeof selected)[number]) =>
+        !closed &&
+        channelValid.get(channelId)?.() &&
+        (visits.get(channelId) ?? 0) === visit.get(channelId) &&
+        events.get(id) === event &&
+        !deleted(event) &&
+        channelOf(event) === channelId;
+      const valid = () => generation === epoch && selected.every(messageValid);
+      const messageKeys = selected.map(({ id }) => `msg:${id}`);
+      const fence = reads.captureLocalUnread(messageKeys);
+      const messageRead = ({
+        id,
+        channelId,
+        event,
+      }: (typeof selected)[number]) => ({
+        key: `msg:${id}`,
+        timestamp: event.created_at,
+        channelId,
+        ...(threadReference(event) && root(event)
+          ? { rootId: root(event) }
+          : {}),
+      });
+      return serializeChannels(channelIds, async () => {
+        if (!valid()) throw new Error("Unread channel visit expired");
+        const result = await reads.readMessages(
+          selected
+            .filter(({ event }) => event.pubkey !== viewer)
+            .map(messageRead),
+          undefined,
+          valid,
+          false,
+          fence,
+          messageKeys,
+          {
+            preserveCapturedSet: true,
+            selectedMessages: selected.map(messageRead),
+            undo: {
+              keys: new Set(messageKeys),
+              intentKeys: [
+                ...new Set([
+                  ...messageKeys,
+                  ...selected.flatMap(({ id, channelId, event }) => [
+                    channelId,
+                    ...(threadReference(event) && root(event)
+                      ? [`thread:${root(event)}`]
+                      : []),
+                    `msg:${id}`,
+                  ]),
+                ]),
+              ],
+              valid,
+            },
+          },
+        );
+        const { undo, ...savedResult } = result;
+        if (!undo || !valid()) return savedResult;
+        return {
+          ...savedResult,
+          undoScope: "captured-action",
+          undo: () => serializeChannels(channelIds, undo),
+        };
       });
     },
     leaveChannel(channelId) {
       openChannels.delete(channelId);
       visits.set(channelId, (visits.get(channelId) ?? 0) + 1);
-      forcedMessages.delete(channelId);
       if (!closed && allowed(channelId)) {
         indexEvidence();
         seeChannel(channelId);
       } else seenRows.delete(channelId);
       publish(new Set([channelId]), true);
-      entered.delete(channelId);
     },
     setChannelActive(channelId, active) {
       if (closed || !allowed(channelId) || !openChannels.has(channelId)) return;
@@ -2851,31 +3872,31 @@ export function createUnread({
     },
     enterChannel(channelId, active = true) {
       const visit = visits.get(channelId) ?? 0;
-      // Only an active visit sees arrivals; background entry sees nothing.
+      // Only an active visit sees arrivals. Background entry sees no more
+      // than the row already had: a save still pending, failed or
+      // unsupported leaves that snapshot the only thing keeping it quiet.
+      // Its marks were the last visit's to save, so they are not carried.
       if (!closed && allowed(channelId)) {
         openChannels.add(channelId);
-        seenRows.set(channelId, {
-          through: active ? Number.POSITIVE_INFINITY : -1,
-          ids: new Set(),
-        });
+        const prior = seenRows.get(channelId);
+        seenRows.set(
+          channelId,
+          active
+            ? { through: Number.POSITIVE_INFINITY, ids: new Set() }
+            : prior && prior.through !== Number.POSITIVE_INFINITY
+              ? { through: prior.through, ids: prior.ids }
+              : { through: -1, ids: new Set() },
+        );
         publish(new Set([channelId]), true);
       }
       return serialize(channelId, async () => {
         await reads.ready;
-        if (entered.has(channelId)) return;
-        const valid = () =>
-          !closed &&
-          allowed(channelId) &&
-          (visits.get(channelId) ?? 0) === visit;
-        if (!valid()) throw new Error("Unread channel visit expired");
-        // A prior visit's message force is reconciled on open; independent channel intent remains.
-        if (reads.localUnread(messageForceKey(channelId)))
-          await reads.clearLocalUnread(
-            messageForceKey(channelId),
-            [messageForceKey(channelId)],
-            valid,
-          );
-        if (valid()) entered.add(channelId);
+        if (
+          closed ||
+          !allowed(channelId) ||
+          (visits.get(channelId) ?? 0) !== visit
+        )
+          throw new Error("Unread channel visit expired");
       });
     },
     async markChannelRead(channelId) {
@@ -2889,14 +3910,68 @@ export function createUnread({
       );
       return () => serialize(channelId, read);
     },
-    async markAllChannelsRead() {
+    prepareThreadRead(channelId, rootId) {
+      const target = { kind: "thread" as const, channelId, rootId };
+      const selected = requireMessage(target, rootId);
+      indexEvidence();
+      const rows = (byChannel.get(channelId) ?? [])
+        .filter((row) => row.rootId === rootId && row.event.pubkey !== viewer)
+        .map((row) => row.event);
+      const keys = [targetKey(target), ...rows.map((row) => `msg:${row.id}`)];
+      const channelValid = channelIntentValid(channelId);
+      const valid = () =>
+        channelValid() &&
+        events.get(rootId) === selected &&
+        !deleted(selected) &&
+        root(selected) === rootId &&
+        rows.every(
+          (row) =>
+            events.get(row.id) === row && !deleted(row) && root(row) === rootId,
+        );
+      const visit = visits.get(channelId) ?? 0;
+      const undoValid = () => valid() && (visits.get(channelId) ?? 0) === visit;
+      const fence = reads.captureLocalUnread(keys);
+      return () =>
+        serialize(channelId, async () => {
+          // The thread's own mark syncs the read; reply marks stay local.
+          const newest = Math.max(-1, ...rows.map((row) => row.created_at));
+          const result = await reads.readMessages(
+            [
+              ...(newest < 0
+                ? []
+                : [{ key: targetKey(target), timestamp: newest, channelId }]),
+              ...rows.map((row) => ({
+                key: `msg:${row.id}`,
+                timestamp: row.created_at,
+                channelId,
+                rootId,
+              })),
+            ],
+            undefined,
+            valid,
+            false,
+            fence,
+            [targetKey(target)],
+            { undo: { keys: new Set(keys), valid: undoValid } },
+          );
+          if (!undoValid() && result.undo) {
+            const { undo, ...withoutUndo } = result;
+            return withoutUndo;
+          }
+          return result;
+        });
+    },
+    async markAllChannelsRead(channelIds) {
       if (closed) throw new Error("Read target unavailable");
       // Decide the sweep from the list at invocation; channels granted later wait
       // for the next explicit action, like arrivals after a per-channel cut.
       const clickedAt = Math.floor(Date.now() / 1000);
-      const pending = channels
+      const selected = channels
         .list()
-        .channels.filter((channel) => allowed(channel.id))
+        .channels.filter(
+          (channel) =>
+            allowed(channel.id) && (!channelIds || channelIds.has(channel.id)),
+        )
         .filter((channel) => {
           const current = compute({ kind: "channel", channelId: channel.id });
           // The sidebar can be quiet while unopened replies still have receipts.
@@ -2913,11 +3988,15 @@ export function createUnread({
                   !!reads.localUnread(`thread:${entry.event.id}`)),
             )
           );
-        })
-        .map((channel) => ({
-          channelId: channel.id,
-          read: channelReadIntent(channel.id, clickedAt),
-        }));
+        });
+      // All channels share one saved revision cut, reserved before queued writes.
+      const savedCut = selected.length
+        ? reads.captureLocalUnreadRevision()
+        : undefined;
+      const pending = selected.map((channel) => ({
+        channelId: channel.id,
+        read: channelReadIntent(channel.id, clickedAt, undefined, savedCut),
+      }));
       const results: ReadMutationResult[] = [];
       let failure: unknown;
       let failed = false;
@@ -2932,7 +4011,13 @@ export function createUnread({
         });
         prior = write.then(
           (result) => {
-            if (result) results.push(result);
+            if (result) {
+              results.push({
+                operationId: result.operationId,
+                durability: result.durability,
+                sync: result.sync,
+              });
+            }
           },
           (error) => {
             if (!failed) failure = error;
@@ -2958,9 +4043,44 @@ export function createUnread({
       };
       if (!valid()) throw new Error("Unread target unavailable");
       if (target.kind === "message") refuseAgentCoordination(target.messageId);
-      return serialize(target.channelId, () =>
-        reads.markLocalUnread(key, valid),
+      if (target.kind === "message") {
+        const holders = new Set<object>();
+        for (const [visit, channel] of visiting)
+          if (channel === target.channelId) holders.add(visit);
+        if (holders.size) markedDuring.set(target.messageId, holders);
+      }
+      if (target.kind === "thread") {
+        const holders = new Set<object>();
+        for (const [visit, presented] of presenting)
+          if (presented === key) holders.add(visit);
+        if (holders.size) markedWhilePresented.set(key, holders);
+      }
+      const result = await reads.markLocalUnread(
+        key,
+        valid,
+        (save) => serialize(target.channelId, save),
+        // A message mark stays on this device until it is read here.
+        target.kind === "thread" ? { channelId: target.channelId } : undefined,
       );
+      endCoveredLocal();
+      // A reply in a thread you don't follow would never show as unread, so
+      // marking it follows the thread, as replying would.
+      const root =
+        target.kind === "message"
+          ? byId.get(target.messageId)?.rootId
+          : undefined;
+      const rootEvent = root ? events.get(root) : undefined;
+      if (
+        root &&
+        !isDm(target.channelId) &&
+        !(rootEvent && agentAudience(rootEvent)) &&
+        !capability.following(target.channelId, root)
+      )
+        // The mark is saved; a follow that fails to save leaves it standing.
+        void capability
+          .follow(target.channelId, root, true)
+          .catch(() => undefined);
+      return result;
     },
     async clearUnreadLocal(target) {
       const key = targetKey(target);
@@ -2985,6 +4105,8 @@ export function createUnread({
     // Private session evidence lookup; never seeds timeline windows or grants access.
     // Reference-only auxiliaries inherit every owning channel through the same
     // bounded, fail-closed ancestry used for retention.
+    /** Changes whenever `event` may answer differently. */
+    eventsRevision: () => events.revision + witnesses.revision,
     event(id: string) {
       if (closed) return;
       const witnessed = witnesses.get(id);
@@ -3052,19 +4174,25 @@ export function createUnread({
       epoch++;
       channelReadGenerations.clear();
       resetLookups();
-      repairAgain = false;
+      // Every channel loses its evidence, so a session that observes unread
+      // observes again, as for a newly accessible channel: now, or once the
+      // repair the epoch bump abandons settles.
+      repairAgain = requested;
       indexed = false;
       events.clear();
+      inboxChannels.clear();
       forget();
       known.clear();
-      forcedMessages.clear();
-      entered.clear();
+      capped.clear();
+      narrowed.clear();
+      sampled = false;
       openChannels.clear();
       seenRows.clear();
       bytes = 0;
       freshness = "unknown";
       error = undefined;
       publish();
+      if (requested && !refresh) void repair();
     },
     dispose() {
       closed = true;
@@ -3088,9 +4216,9 @@ export function createUnread({
       clearInboxTimer();
       inboxSnapshot = undefined;
       inboxDirty = true;
+      inboxChannels.clear();
+      inboxReads = undefined;
       inboxListeners.clear();
-      forcedMessages.clear();
-      entered.clear();
       openChannels.clear();
       seenRows.clear();
       reads.dispose();

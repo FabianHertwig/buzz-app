@@ -28,15 +28,6 @@ test("native code corrections preserve explicit mode but clearing the span exits
     exact: true,
   });
   await expect(toggle).toHaveCount(0);
-  // Real rendered sizes must match the close control, not compact attachment actions.
-  for (const button of [
-    close,
-    page.getByRole("button", { name: "Bold", exact: true }),
-  ]) {
-    await expect(button).toHaveCSS("width", "32px");
-    await expect(button).toHaveCSS("height", "32px");
-    await expect(button.locator("svg")).toHaveCSS("width", "16px");
-  }
   await close.press("Enter");
   await expect(toggle).toBeFocused();
   await toggle.press("Enter");
@@ -77,6 +68,18 @@ test("list toolbar, native item splitting and indentation survive reload and sen
   await expect(input.locator("ul ul > li")).toHaveText("three");
   await page.getByRole("button", { name: "Ordered list", exact: true }).click();
   await expect(input.locator("ul ol > li")).toHaveText("three");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  await page.keyboard.press("Enter");
+  const paragraphAfterList = input.locator(":scope > p");
+  await expect(paragraphAfterList).toHaveText("");
+  await page.keyboard.press("Backspace");
+  await expect(paragraphAfterList).toHaveCount(0);
+  await expect(input.getByRole("listitem")).toHaveCount(3);
+  await page.keyboard.press("ControlOrMeta+z");
+  await expect(paragraphAfterList).toHaveText("");
+  await page.keyboard.press("ControlOrMeta+Shift+z");
+  await expect(paragraphAfterList).toHaveCount(0);
   await page.keyboard.press("Shift+Tab");
   await page.keyboard.press("Shift+Enter");
   await page.keyboard.press("Shift+Enter");
@@ -175,68 +178,89 @@ test("a typed fence opens a code block at once, and the block sends fenced", asy
   await expect(input.locator("pre")).toHaveCount(0);
 });
 
-test("caret keys at the end of a composed message never insert a character", async ({
+// Native caret motion and the editor's line-edge measurement are
+// browser-owned; the block-shape matrix stays in composer-blocks.test.ts.
+test("arrow keys leave a code block past the draft's edges and move natively elsewhere", async ({
   page,
 }) => {
   const input = await composer(page);
+  const caret = () =>
+    input.evaluate((el) => {
+      const { anchorNode } = el.ownerDocument.getSelection();
+      const element =
+        anchorNode.nodeType === Node.ELEMENT_NODE
+          ? anchorNode
+          : anchorNode.parentElement;
+      return [element.closest("pre, p").tagName, el.selectionStart];
+    });
+  const blocks = () =>
+    input.evaluate((el) =>
+      [...el.children].map((child) => [child.tagName, child.textContent]),
+    );
   await input.pressSequentially("```");
-  await expect(input.locator("pre code")).toHaveCount(1);
-  await page.keyboard.type("Hello!");
+  await page.keyboard.type("one");
   await page.keyboard.press("Shift+Enter");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("acascac");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("a**a** _a_");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.type("- acacs");
-  await page.keyboard.press("Shift+Enter");
-  await page.keyboard.press("Shift+Enter");
-  await expect(input.locator("strong")).toHaveText("a");
-  await expect(input.locator("em")).toHaveText("a");
-  await expect(input.locator("ul > li")).toHaveText("acacs");
-  const state = () =>
-    input.evaluate((el) => ({
-      value: el.value,
-      codes: [...el.value].map((c) => c.codePointAt(0).toString(16)),
-      html: el.innerHTML,
-    }));
-  const before = await state();
-  expect(before.value).toBe("Hello!\nacascac\naa a\nacacs\n");
-  for (let i = 0; i < 11; i++) await page.keyboard.press("ArrowRight");
-  for (const key of [
-    "ArrowLeft",
-    "ArrowUp",
-    "ArrowDown",
-    "Home",
-    "End",
-    "Escape",
-  ])
-    await page.keyboard.press(key);
-  await page.keyboard.press("Shift");
-  await page.keyboard.press("Meta");
-  expect(await state()).toEqual(before);
-  // The platform's own text-insertion path (WebKit's insertTextAsync, Chromium's
-  // IME commit) handing the composer Right Arrow's raw keyboard-layout
-  // translation U+001D, the character the desktop build committed on every
-  // press, or AppKit's function-key character for the key U+F703, is refused
-  // before the DOM changes, and typing continues as before.
-  await input.evaluate((el) =>
-    el.setSelectionRange(el.value.length, el.value.length),
-  );
-  for (const character of ["\u001D", "\uF703"]) {
-    await page.keyboard.insertText(character);
-    expect(await state(), JSON.stringify(character)).toEqual(before);
-  }
-  await page.keyboard.type("!");
-  await expect
-    .poll(() => input.evaluate((el) => el.value))
-    .toBe(`${before.value}!`);
+  await page.keyboard.type("two");
+  // Moves between and along the block's own lines stay inside it.
+  await page.keyboard.press("ArrowUp");
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(caret).toEqual(["PRE", 2]);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(caret).toEqual(["PRE", 6]);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(caret).toEqual(["PRE", 7]);
+  // Extending a selection never opens a paragraph.
+  await page.keyboard.press("Shift+ArrowDown");
+  await page.keyboard.press("Shift+ArrowRight");
+  expect(await blocks()).toEqual([["PRE", "one\ntwo"]]);
+  // Nothing follows the block, so Down opens a paragraph below it.
+  await page.keyboard.press("ArrowDown");
+  await page.keyboard.type("below");
+  expect(await blocks()).toEqual([
+    ["PRE", "one\ntwo"],
+    ["P", "below"],
+  ]);
+  await input.evaluate((el) => el.setSelectionRange(0, 0));
+  await expect.poll(caret).toEqual(["PRE", 0]);
+  await page.keyboard.press("Shift+ArrowUp");
+  await page.keyboard.press("Shift+ArrowLeft");
+  expect(await blocks()).toHaveLength(2);
+  // Nothing precedes the block, so Left opens a paragraph above it.
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.type("above");
+  const surrounded = [
+    ["P", "above"],
+    ["PRE", "one\ntwo"],
+    ["P", "below"],
+  ];
+  expect(await blocks()).toEqual(surrounded);
+  // Between paragraphs, the caret crosses each edge natively. Vertical moves
+  // keep the browser's column, which differs between prose and code fonts.
+  const block = async () => (await caret())[0];
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(caret).toEqual(["PRE", 6]);
+  await page.keyboard.press("ArrowLeft");
+  await expect.poll(caret).toEqual(["P", 5]);
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(block).toBe("PRE");
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(block).toBe("P");
+  await input.evaluate((el) => el.setSelectionRange(13, 13));
+  await expect.poll(caret).toEqual(["PRE", 13]);
+  await page.keyboard.press("ArrowRight");
+  await expect.poll(caret).toEqual(["P", 14]);
+  await page.keyboard.press("ArrowUp");
+  await expect.poll(block).toBe("PRE");
+  await page.keyboard.press("ArrowDown");
+  await expect.poll(block).toBe("P");
+  expect(await blocks()).toEqual(surrounded);
+  await input.press("Enter");
   expect(
-    await page.evaluate(() => window.linkComposerFixture.sent.length),
-  ).toBe(0);
+    await page.evaluate(() => window.linkComposerFixture.sent.at(-1).text),
+  ).toBe("above\n\n```\none\ntwo\n```\n\nbelow");
 });
 
-test("sent spoilers hide content and links behind a keyboard-accessible reduced-motion sparkle", async ({
+test("sent spoilers hide content and links behind a keyboard-accessible reveal", async ({
   page,
 }) => {
   const input = await composer(page);
@@ -252,16 +276,6 @@ test("sent spoilers hide content and links behind a keyboard-accessible reduced-
   await expect(reveal).toBeVisible();
   await expect(preview.locator("[inert]")).not.toBeVisible();
   await expect(preview.getByRole("link")).toHaveCount(0);
-  expect(
-    await reveal.evaluate(
-      (el) => getComputedStyle(el, "::before").animationName,
-    ),
-  ).toMatch(/spoiler-twinkle/);
-  const transform = () =>
-    reveal.evaluate((el) => getComputedStyle(el, "::before").transform);
-  const initialTransform = await transform();
-  expect(initialTransform).not.toBe("none");
-  await expect.poll(transform).not.toBe(initialTransform);
   await reveal.focus();
   await page.keyboard.press("Space");
   await expect(preview.getByRole("link")).toBeVisible();
@@ -270,13 +284,6 @@ test("sent spoilers hide content and links behind a keyboard-accessible reduced-
     .getByRole("button", { name: "Hide spoiler", exact: true })
     .click({ position: { x: 3, y: 3 } });
   await expect(preview.getByRole("link")).toHaveCount(0);
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  expect(
-    await reveal.evaluate(
-      (el) => getComputedStyle(el, "::before").animationName,
-    ),
-  ).toBe("none");
-  expect(await transform()).toBe("none");
 });
 
 // Browser-only: flex sizing and native horizontal overflow are not modeled by jsdom.

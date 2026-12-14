@@ -79,6 +79,9 @@ describe("locate", () => {
     const located = await locate(read, T0 + 5 * DAY, T0 + 30 * DAY, true);
     expect(rowsOf(located)).toContain(T0 + 20 * DAY);
     expect(calls.length).toBeLessThanOrEqual(8);
+    // Bare probes, then one full page.
+    expect(calls.slice(0, -1).every((call) => !call.full)).toBe(true);
+    expect(calls.at(-1)?.full).toBe(true);
   });
 
   it("binary searches a dense day", async () => {
@@ -144,13 +147,5 @@ describe("locate", () => {
       locate(overflow, 0, Number.MAX_SAFE_INTEGER - 1, false),
     ).rejects.toBeInstanceOf(SeekLimitError);
     expect(reads).toBe(SEEK_READS);
-  });
-
-  it("reads bare probes and one full page", async () => {
-    const hourly = Array.from({ length: 30 * 24 }, (_, i) => T0 + i * 3600);
-    const { read, calls } = relay(hourly);
-    await locate(read, T0 + 4 * DAY, T0 + 30 * DAY, true);
-    expect(calls.slice(0, -1).every((call) => !call.full)).toBe(true);
-    expect(calls.at(-1)?.full).toBe(true);
   });
 });

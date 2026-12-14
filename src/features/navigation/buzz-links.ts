@@ -3,6 +3,8 @@ import {
   parseEntityLink,
   type EntityRoute,
 } from "../repos/routes";
+import orgListed from "../../bundled/org.json";
+import { newMessageTarget } from "../channel-navigation/new-message-route";
 import {
   parseGitPluginSource,
   parseUrlPluginSource,
@@ -17,8 +19,14 @@ export const AGENT_CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 type BuzzLink =
   | { format: "plugin-install"; source: PluginLinkSource }
-  | { format: "settings"; section?: string; provider?: string }
+  | {
+      format: "settings";
+      section?: string;
+      provider?: string;
+      pluginId?: string;
+    }
   | { format: "agent-card"; card: string }
+  | { format: "new-message"; to: string }
   | { format: "removed" }
   | { format: "entity"; route: EntityRoute }
   | {
@@ -45,6 +53,26 @@ export function isBuzzLink(href: string): boolean {
   }
 }
 
+type OrgListed = Readonly<{
+  manifest: Readonly<{ id: string }>;
+  replaces?: readonly string[];
+}>;
+
+/** Installed plugin ids that a bundled plugin replaced; mirrors `RETIRED_INSTALLS`
+ * and org.json's `replaces` in the plugin manager. Reads org.json itself because
+ * packagers may replace org.ts. */
+const RETIRED_PLUGIN_IDS: Readonly<Record<string, string>> = {
+  "xyz.block.community-marketplace": "buzz.community-marketplace",
+  ...Object.fromEntries(
+    (orgListed as unknown as readonly OrgListed[]).flatMap(
+      ({ manifest, replaces = [] }) =>
+        replaces
+          .filter((oldId) => oldId !== manifest.id)
+          .map((oldId) => [oldId, manifest.id]),
+    ),
+  ),
+};
+
 /** `buzz://plugin?id=<plugin>[&page=<page>][&route.<key>=<value>...]`. Ids and route
  * data pass the same bounds as the navigation target they become. */
 function parsePluginLink(url: URL, href: string): BuzzLink | null {
@@ -70,7 +98,7 @@ function parsePluginLink(url: URL, href: string): BuzzLink | null {
     const target = parseOpenTarget({
       version: 1,
       kind: "plugin",
-      pluginId: id ?? "",
+      pluginId: (id !== null && RETIRED_PLUGIN_IDS[id]) || (id ?? ""),
       ...(page !== null ? { pageId: page } : {}),
       ...(params.size ? { params: Object.fromEntries(params) } : {}),
     });
@@ -83,7 +111,8 @@ function parsePluginLink(url: URL, href: string): BuzzLink | null {
 }
 
 /** `buzz://settings[?section=<section>][&provider=<agent type>]`, such as
- * an agent type's setup in Agent setup. Presentation only, like the Settings
+ * an agent type's setup in Agent setup, or
+ * `buzz://settings?section=plugins&pluginId=<id>` for one plugin's details. Presentation only, like the Settings
  * target it becomes: opening one changes nothing. */
 function parseSettingsLink(url: URL, href: string): BuzzLink | null {
   if (
@@ -92,25 +121,28 @@ function parseSettingsLink(url: URL, href: string): BuzzLink | null {
   )
     return null;
   if (
-    ["section", "provider"].some(
+    ["section", "provider", "pluginId"].some(
       (key) => url.searchParams.getAll(key).length > 1,
     )
   )
     return null;
   const section = url.searchParams.get("section");
   const provider = url.searchParams.get("provider");
+  const pluginId = url.searchParams.get("pluginId");
   try {
     const target = parseOpenTarget({
       version: 1,
       kind: "settings",
       ...(section !== null ? { section } : {}),
       ...(provider !== null ? { provider } : {}),
+      ...(pluginId !== null ? { pluginId } : {}),
     });
     if (target.kind !== "settings") return null;
     return {
       format: "settings",
       ...(target.section !== undefined && { section: target.section }),
       ...(target.provider !== undefined && { provider: target.provider }),
+      ...(target.pluginId !== undefined && { pluginId: target.pluginId }),
     };
   } catch {
     return null;
@@ -192,6 +224,16 @@ export function parseBuzzLink(href: string): BuzzLink | null {
         ? { format: "agent-card", card }
         : null;
     }
+    // `buzz://dm/new?to=<pubkey>`: a New message draft addressed to them.
+    if (url.hostname === "dm") {
+      const to = url.searchParams.getAll("to");
+      const pubkey = to[0] ?? "";
+      return url.pathname === "/new" &&
+        to.length === 1 &&
+        /^[0-9a-f]{64}$/.test(pubkey)
+        ? { format: "new-message", to: pubkey }
+        : null;
+    }
     if (
       url.hostname === "project" &&
       (url.pathname === "" || url.pathname === "/")
@@ -260,17 +302,20 @@ export function parseBuzzLink(href: string): BuzzLink | null {
 export const settingsTarget = ({
   section,
   provider,
-}: Readonly<{ section?: string; provider?: string }>) =>
+  pluginId,
+}: Readonly<{ section?: string; provider?: string; pluginId?: string }>) =>
   ({
     version: 1,
     kind: "settings",
     ...(section !== undefined && { section }),
     ...(provider !== undefined && { provider }),
+    ...(pluginId !== undefined && { pluginId }),
   }) as const;
 
 export function buzzLinkKind(href: string) {
   const link = parseBuzzLink(href);
   if (!link) return null;
+  if (link.format === "plugin-install") return "plugin";
   if (link.format !== "legacy") return "buzz";
   return link.threadRootId ? "thread" : link.messageId ? "message" : "channel";
 }
@@ -288,6 +333,7 @@ export function buzzLinkTarget(href: string, scope: NavigationScope) {
   if (link.format === "settings") return settingsTarget(link);
   if (link.format === "entity") return entityTarget(link.route, scope);
   if (link.format === "agent-card") return agentCardTarget(link.card, scope);
+  if (link.format === "new-message") return newMessageTarget(scope, link.to);
   if (link.format === "removed")
     return {
       version: 1,
@@ -304,6 +350,7 @@ export function buzzLinkTarget(href: string, scope: NavigationScope) {
       kind: link.format === "plugin" ? "plugin" : "conversation",
       scope,
       ...destination,
+      ...(link.format === "legacy" && link.messageId && { messageLink: true }),
     });
   } catch {
     return null;

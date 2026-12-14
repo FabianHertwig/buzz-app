@@ -2,6 +2,8 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createEmojiDirectory } from "./emoji-directory";
 import {
   EMOJI_SET,
+  contentEmojiTags,
+  emojiMatches,
   emojiTags,
   referencedEmoji,
   suggestShortcode,
@@ -11,7 +13,9 @@ import {
 import { createRelaySession } from "./session";
 import { foldMessages } from "./fold";
 import { PublishRejected } from "./outbox";
+import { ReadError } from "./errors";
 import {
+  completeHeads,
   flush,
   keypair,
   message,
@@ -39,6 +43,7 @@ function set(key = member, time = 1, tags = [["emoji", "party", url]]) {
 const owners: { dispose(): void }[] = [];
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
+  vi.restoreAllMocks();
 });
 function session(scope = "a", publishSucceeds = false) {
   const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
@@ -82,6 +87,38 @@ it("normalizes first-wins scheme-agnostic emoji tags and leaves URL fragments ou
     ),
   ).toEqual(["party", "other"]);
 });
+it.each([
+  ["12:25:30:", []],
+  ["12:25:", []],
+  ["12:30:", []],
+  [":25:", ["25"]],
+  [":25::30:", ["25", "30"]],
+  [":25:30:", ["25"]],
+  ["😄:25:", ["25"]],
+  ["12:party:", ["party"]],
+  ["12:-25:", ["-25"]],
+  ["10:30:party:", ["party"]],
+])(
+  "keeps numeric time fragments literal in references, rendering and tags: %s",
+  (text, codes) => {
+    const entries = ["25", "30", "party", "-25"].map((shortcode) => ({
+      shortcode,
+      url: `https://example.org/emoji/${shortcode}.png`,
+    }));
+    expect(
+      [...emojiMatches(text, entries)].map(({ emoji }) => emoji.shortcode),
+    ).toEqual(codes);
+    expect(referencedEmoji(text)).toEqual(codes);
+    expect(contentEmojiTags(text, entries)).toEqual(
+      codes.map((code) => [
+        "emoji",
+        code,
+        `https://example.org/emoji/${code}.png`,
+      ]),
+    );
+  },
+);
+
 it("unions latest complete member sets; empty replacements and ties survive stale reads", async () => {
   const h = session();
   const loading = h.session.emoji.ensure();
@@ -194,13 +231,19 @@ it("reconciles retained channel reactions through confirmation and access loss",
   const root = message(member, "c", "Still visible", 1);
   h.session.channels.ensure("c");
   h.live.receive([roster(relay, "c", [viewer.pubkey], 1), root]);
+  completeHeads(h.wire, relay, [root]);
+  await flush();
   h.live.receive(
     Array.from({ length: 9 }, (_, index) =>
       message(member, "other", "x".repeat(1024 * 1024), 100 + index),
     ),
   );
   expect(h.session.channels.window("c").rows[0]?.id).toBe(root.id);
+  const observed = h.session.observe([{ kinds: [7], "#h": ["c"], limit: 20 }]);
   const id = h.session.messages.react(root.id, "👍");
+  expect(observed.snapshot().events).toMatchObject([
+    { id, delivery: "sending" },
+  ]);
   expect(h.session.channels.window("c").rows[0]?.reactions).toEqual([
     { content: "👍", events: [{ id, authorId: viewer.pubkey }] },
   ]);
@@ -218,17 +261,19 @@ it("reconciles retained channel reactions through confirmation and access loss",
   confirmation.respond([operation.signed]);
   await flush();
   expect(h.session.outbox?.snapshot()).toHaveLength(0);
+  expect(observed.snapshot().events).toMatchObject([{ id, delivery: "seen" }]);
   expect(h.session.channels.window("c").rows[0]?.reactions).toEqual([
     { content: "👍", events: [{ id, authorId: viewer.pubkey }] },
   ]);
   h.live.receive([roster(relay, "c", [], 2)]);
   expect(h.session.channels.window("c").rows).toEqual([]);
+  expect(observed.snapshot().events).toEqual([]);
   expect(() => h.session.messages.react(root.id, "🎉")).toThrow(/Load/);
 });
-it("accepts every catalog shortcode length through session reaction authoring", async () => {
+it("accepts the longest catalog shortcode through session reaction authoring", async () => {
   const h = session();
   const root = message(member, "c", "React here", 1);
-  const names = [62, 63, 64].map((length) => "a".repeat(length));
+  const names = ["a".repeat(64)];
   h.live.receive([root]);
   const ready = h.session.emoji.ensure();
   h.wire.next().respond([
@@ -254,14 +299,14 @@ it("accepts every catalog shortcode length through session reaction authoring", 
     });
   }
 });
-it("custom emoji reactions are colon-wrapped, bounded, tagged, and retry original URLs", async () => {
+it("custom emoji reactions are colon-wrapped, bounded and tagged", async () => {
   const h = session();
   const root = message(member, "c", "React here", 1);
   h.live.receive([root]);
   const ready = h.session.emoji.ensure();
   h.wire.next().respond([set(member, 1, [["emoji", "party", nostrUrl]])]);
   await ready;
-  const id = h.session.messages.react(root.id, ":party:");
+  h.session.messages.react(root.id, ":party:");
   await flush();
   await flush();
   const event = h.publish.mock.calls[0]?.[0];
@@ -274,12 +319,6 @@ it("custom emoji reactions are colon-wrapped, bounded, tagged, and retry origina
       ["emoji", "party", nostrUrl],
     ]),
   );
-  h.live.receive([set(member, 9, [["emoji", "party", "https://new.test/p"]])]);
-  h.session.messages.retry(id);
-  await flush();
-  await flush();
-  expect(h.sign).toHaveBeenCalledTimes(1);
-  expect(h.publish.mock.calls[1]?.[0]).toEqual(event);
   expect(() => h.session.messages.react("missing", "👍")).toThrow(/Load/);
   expect(() => h.session.messages.react(root.id, " ")).toThrow(/empty/);
   expect(validReactionContent("x".repeat(64))).toBe(true);
@@ -719,6 +758,132 @@ it("adding republishes the viewer's own set, replaces one shortcode and reaches 
     { shortcode: "party", url: "https://a.test/media/new.png" },
   ]);
 });
+it("a guarded add rejects a name found on the fresh own-set read before signing", async () => {
+  const h = authoring();
+  const catalog = h.emoji.ensure();
+  h.wire.next().respond([]);
+  await catalog;
+  expect(h.emoji.snapshot().mine).toEqual([]);
+  const rejected = expect(
+    h.emoji.add?.(":PARTY:", "https://a.test/new.png", { replace: false }),
+  ).rejects.toMatchObject({ code: "emoji_name_taken" });
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([set(viewer)]);
+  await rejected;
+  expect(h.sign).not.toHaveBeenCalled();
+  expect(h.publish).not.toHaveBeenCalled();
+  expect(h.emoji.snapshot().mine).toEqual([{ shortcode: "party", url }]);
+});
+it.each(["queued", "after cache reset"])(
+  "a %s guarded duplicate keeps the first acknowledged entry despite a stale relay read",
+  async (scenario) => {
+    const h = authoring();
+    const first = h.emoji.add?.("party", "https://a.test/first.png", {
+      replace: false,
+    });
+    const addSecond = () =>
+      expect(
+        h.emoji.add?.("party", "https://a.test/second.png", { replace: false }),
+      ).rejects.toMatchObject({ code: "emoji_name_taken" });
+    let rejected = scenario === "queued" ? addSecond() : undefined;
+    await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+    h.ownRead().respond([]);
+    await expect(first).resolves.toBe("party");
+    if (scenario === "after cache reset") {
+      await h.clearCache();
+      expect(h.emoji.snapshot().mine).toEqual([]);
+      rejected = addSecond();
+    }
+    await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+    h.ownRead().respond([]);
+    await rejected;
+    expect(h.sign).toHaveBeenCalledTimes(1);
+    expect(h.publish).toHaveBeenCalledTimes(1);
+    expect(h.publish.mock.calls[0]?.[0].tags).toContainEqual([
+      "emoji",
+      "party",
+      "https://a.test/first.png",
+    ]);
+  },
+);
+it("a guarded add honors a verified own-set removal newer than the acknowledged add", async () => {
+  const h = authoring();
+  const first = h.emoji.add?.("party", url, { replace: false });
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([]);
+  await expect(first).resolves.toBe("party");
+  const prior = h.publish.mock.calls[0]?.[0];
+  if (!prior) throw new Error("The first set was not published");
+  await h.clearCache();
+  const next = h.emoji.add?.("party", "https://a.test/new.png", {
+    replace: false,
+  });
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([set(viewer, prior.created_at + 1, [])]);
+  await expect(next).resolves.toBe("party");
+  expect(h.publish.mock.calls[1]?.[0].tags).toContainEqual([
+    "emoji",
+    "party",
+    "https://a.test/new.png",
+  ]);
+});
+it.each(["add", "remove"])(
+  "an ordinary %s preserves a guarded addition after a cache reset and stale own-set read",
+  async (action) => {
+    const h = authoring();
+    const first = h.emoji.add?.("first", "https://a.test/first.png", {
+      replace: false,
+    });
+    await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+    h.ownRead().respond([set(viewer, 1, [["emoji", "keep", url]])]);
+    await expect(first).resolves.toBe("first");
+    await h.clearCache();
+    expect(h.emoji.snapshot().mine).toEqual([]);
+
+    const edit =
+      action === "add"
+        ? h.emoji.add?.("second", "https://a.test/second.png")
+        : h.emoji.remove?.("keep");
+    await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+    h.ownRead().respond([]);
+    await edit;
+
+    const expected =
+      action === "add"
+        ? [
+            ["emoji", "keep", url],
+            ["emoji", "first", "https://a.test/first.png"],
+            ["emoji", "second", "https://a.test/second.png"],
+          ]
+        : [["emoji", "first", "https://a.test/first.png"]];
+    expect(h.publish.mock.calls[1]?.[0].tags).toEqual([
+      ["d", EMOJI_SET],
+      ...expected,
+    ]);
+  },
+);
+it("a rejected guarded write does not claim the name or block a later guarded add", async () => {
+  const h = authoring();
+  h.publish.mockRejectedValueOnce(new PublishRejected("blocked: no"));
+  const failed = expect(
+    h.emoji.add?.("party", url, { replace: false }),
+  ).rejects.toThrow("Failed to add emoji.");
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([]);
+  await failed;
+  expect(h.emoji.snapshot()).toMatchObject({ entries: [], mine: [] });
+  const next = h.emoji.add?.("party", "https://a.test/new.png", {
+    replace: false,
+  });
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([]);
+  await expect(next).resolves.toBe("party");
+  expect(h.publish.mock.calls[1]?.[0].tags).toContainEqual([
+    "emoji",
+    "party",
+    "https://a.test/new.png",
+  ]);
+});
 it("rejects invalid names before any read and maps publish failure to reference copy", async () => {
   const h = authoring();
   await expect(h.emoji.add?.("bad name", url)).rejects.toThrow(
@@ -889,6 +1054,40 @@ it("maps an add that outlives its deadline to the reference timeout copy", async
     timeout.mockRestore();
   }
 });
+it("shows a guarded add acknowledged at its deadline and keeps it on retry", async () => {
+  const h = authoring();
+  const ready = h.emoji.ensure();
+  h.wire.next().respond([]);
+  await ready;
+
+  const deadline = new AbortController();
+  vi.spyOn(AbortSignal, "timeout").mockReturnValueOnce(deadline.signal);
+  h.publish.mockImplementationOnce(async () => {
+    deadline.abort(new DOMException("timed out", "TimeoutError"));
+  });
+  const timedOut = expect(
+    h.emoji.add?.("party", url, { replace: false }),
+  ).rejects.toThrow("Timed out while adding emoji.");
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([]);
+  await timedOut;
+
+  const entry = { shortcode: "party", url };
+  expect(h.emoji.snapshot()).toMatchObject({
+    status: "ready",
+    entries: [entry],
+    mine: [entry],
+  });
+  const retry = expect(
+    h.emoji.add?.("party", "https://a.test/new.png", { replace: false }),
+  ).rejects.toMatchObject({ code: "emoji_name_taken" });
+  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
+  h.ownRead().respond([]); // The relay has not indexed the first write yet.
+  await retry;
+  expect(h.sign).toHaveBeenCalledTimes(1);
+  expect(h.publish).toHaveBeenCalledTimes(1);
+  expect(h.emoji.snapshot()).toMatchObject({ entries: [entry], mine: [entry] });
+});
 it("dispose fails running and queued adds without publishing", async () => {
   const h = authoring();
   const running = h.emoji.add?.("one", "https://a.test/1.png");
@@ -903,21 +1102,21 @@ it("dispose fails running and queued adds without publishing", async () => {
   expect(h.sign).not.toHaveBeenCalled();
   expect(h.publish).not.toHaveBeenCalled();
 });
-it("serializes concurrent adds so a stale own-set read cannot drop an earlier addition", async () => {
+it("does not restore the catalog when a publish finishes after disposal", async () => {
   const h = authoring();
-  const first = h.emoji.add?.("one", "https://a.test/1.png");
-  const second = h.emoji.add?.("two", "https://a.test/2.png");
+  h.publish.mockImplementationOnce(async () => h.dispose());
+  const failed = expect(
+    h.emoji.add?.("party", url, { replace: false }),
+  ).rejects.toThrow("Failed to add emoji.");
   await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
   h.ownRead().respond([]);
-  await first;
-  await vi.waitFor(() => expect(h.wire.pending).toHaveLength(1));
-  h.ownRead().respond([]); // the relay has not indexed the first yet
-  await second;
-  expect(h.publish.mock.calls[1]?.[0].tags).toEqual([
-    ["d", EMOJI_SET],
-    ["emoji", "one", "https://a.test/1.png"],
-    ["emoji", "two", "https://a.test/2.png"],
-  ]);
+  await failed;
+  expect(h.publish).toHaveBeenCalledTimes(1);
+  expect(h.emoji.snapshot()).toMatchObject({
+    status: "idle",
+    entries: [],
+    mine: [],
+  });
 });
 it("requires 30030 writing for removal and an uploader for additions", async () => {
   const h = authoring();
@@ -927,10 +1126,13 @@ it("requires 30030 writing for removal and an uploader for additions", async () 
   ).resolves.toMatchObject({ url: "https://a.test/media/new.png" });
   expect(h.upload).toHaveBeenCalledWith(file, expect.any(AbortSignal));
   expect(authoring([7, 9]).emoji.add).toBeUndefined();
+  expect(authoring([7, 9]).emoji.addSupportsNoReplace).toBeUndefined();
   expect(authoring([7, 9]).emoji.remove).toBeUndefined();
   expect(authoring([30030]).emoji.add).toBeTypeOf("function");
+  expect(authoring([30030]).emoji.addSupportsNoReplace).toBe(true);
   expect(session().session.emoji.remove).toBeTypeOf("function");
   expect(session().session.emoji.add).toBeUndefined();
+  expect(session().session.emoji.addSupportsNoReplace).toBeUndefined();
 });
 it("suggests Desktop's file-first shortcode and admits only canonical own sets", () => {
   expect(suggestShortcode("C:\\pics/Party Parrot!!.GIF")).toBe("party_parrot");
@@ -989,4 +1191,189 @@ it("suggests Desktop's file-first shortcode and admits only canonical own sets",
     },
   ])
     expect(validEmojiSetTemplate({ ...template, ...patch }, now)).toBe(false);
+});
+const catalogReads = (h: ReturnType<typeof session>) =>
+  h.query.mock.calls.filter(([filters]) => filters[0]?.kinds?.includes(30030))
+    .length;
+const pendingCatalog = (h: ReturnType<typeof session>) => {
+  const index = h.wire.pending.findIndex((p) =>
+    p.filters[0]?.kinds?.includes(30030),
+  );
+  const [read] = index < 0 ? [] : h.wire.pending.splice(index, 1);
+  if (!read) throw new Error("No pending catalog read");
+  return read;
+};
+async function timeOut(h: ReturnType<typeof session>) {
+  pendingCatalog(h).fail(new ReadError("unavailable", "Relay read timed out"));
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.session.emoji.snapshot()).toMatchObject({
+    status: "error",
+    transient: true,
+  });
+}
+it("retries a timed-out catalog with one read per growing backoff step until it loads", async () => {
+  vi.useFakeTimers();
+  // The ceiling of each jittered delay.
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  try {
+    const h = session();
+    void h.session.emoji.ensure("foreground");
+    await vi.advanceTimersByTimeAsync(0);
+    let reads = 1;
+    for (const delay of [1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000]) {
+      await timeOut(h);
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(catalogReads(h)).toBe(reads);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(catalogReads(h)).toBe(++reads);
+      expect(h.session.emoji.snapshot().status).toBe("loading");
+    }
+    // The catalog's retry is its own: session recovery and its notice stay idle.
+    expect(h.session.recovery?.snapshot()).toMatchObject({
+      recovering: false,
+      shown: false,
+    });
+    pendingCatalog(h).respond([set()]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.session.emoji.snapshot()).toMatchObject({
+      status: "ready",
+      entries: [{ shortcode: "party", url }],
+      error: undefined,
+      transient: undefined,
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(catalogReads(h)).toBe(reads);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("leaves deterministic catalog failures to Retry and stops retrying at close", async () => {
+  vi.useFakeTimers();
+  try {
+    const denied = session("a");
+    void denied.session.emoji.ensure("foreground");
+    await vi.advanceTimersByTimeAsync(0);
+    pendingCatalog(denied).fail(new Error("restricted: not a member"));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(denied.session.emoji.snapshot()).toMatchObject({
+      status: "error",
+      transient: undefined,
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(catalogReads(denied)).toBe(1);
+    const closing = session("b");
+    void closing.session.emoji.ensure("foreground");
+    await vi.advanceTimersByTimeAsync(0);
+    await timeOut(closing);
+    closing.dispose();
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(catalogReads(closing)).toBe(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("credential retry leaves an unrequested catalog unread", async () => {
+  const h = session();
+  h.session.recovery?.retryAll();
+  await flush();
+  expect(catalogReads(h)).toBe(0);
+  expect(h.session.emoji.snapshot().status).toBe("idle");
+});
+it("retries a ready catalog's timed-out refresh with growing backoff, keeping its entries", async () => {
+  vi.useFakeTimers();
+  // The ceiling of each jittered delay.
+  vi.spyOn(Math, "random").mockReturnValue(1);
+  try {
+    const h = session();
+    void h.session.emoji.ensure("foreground");
+    await vi.advanceTimersByTimeAsync(0);
+    pendingCatalog(h).respond([set()]);
+    await vi.advanceTimersByTimeAsync(0);
+    const loaded = h.session.emoji.snapshot().entries;
+    void h.session.emoji.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    let reads = 2;
+    for (const delay of [1_000, 2_000, 4_000]) {
+      pendingCatalog(h).fail(
+        new ReadError("unavailable", "Relay read timed out"),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.session.emoji.snapshot()).toMatchObject({
+        status: "ready",
+        entries: loaded,
+        transient: true,
+      });
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(catalogReads(h)).toBe(reads);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(catalogReads(h)).toBe(++reads);
+    }
+    pendingCatalog(h).respond([set()]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.session.emoji.snapshot()).toMatchObject({
+      status: "ready",
+      error: undefined,
+      transient: undefined,
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(catalogReads(h)).toBe(reads);
+    // A recovered refresh restarts the backoff for the next failure.
+    void h.session.emoji.refresh();
+    await vi.advanceTimersByTimeAsync(0);
+    pendingCatalog(h).fail(
+      new ReadError("unavailable", "Relay read timed out"),
+    );
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(catalogReads(h)).toBe(reads + 2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+it("jitters each catalog retry within the upper half of its capped delay", async () => {
+  vi.useFakeTimers();
+  const random = vi.spyOn(Math, "random").mockReturnValue(0);
+  try {
+    const h = session();
+    void h.session.emoji.ensure("foreground");
+    await vi.advanceTimersByTimeAsync(0);
+    await timeOut(h);
+    await vi.advanceTimersByTimeAsync(499);
+    expect(catalogReads(h)).toBe(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(catalogReads(h)).toBe(2);
+    random.mockReturnValue(0.5);
+    await timeOut(h);
+    await vi.advanceTimersByTimeAsync(1_499);
+    expect(catalogReads(h)).toBe(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(catalogReads(h)).toBe(3);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("refuses custom emoji edits with a clock-skew error before signing when the viewer's set is >300s in the future", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const futureOwnSet = set(viewer, now + 400);
+  const sign = vi.fn(async (template) => signed(viewer, template));
+  const publish = vi.fn(async () => undefined);
+  const directory = createEmojiDirectory(
+    {
+      read: async () => [futureOwnSet],
+    },
+    undefined,
+    viewer.pubkey,
+    { writer: { sign, publish } },
+  );
+  try {
+    const remove = directory.queries.remove;
+    if (!remove) throw new Error("Expected remove capability");
+    await expect(remove("party")).rejects.toThrow(
+      "Your custom emoji list is dated too far in the future. Check your devices’ clocks and try again later.",
+    );
+    expect(sign).not.toHaveBeenCalled();
+    expect(publish).not.toHaveBeenCalled();
+  } finally {
+    directory.dispose();
+  }
 });

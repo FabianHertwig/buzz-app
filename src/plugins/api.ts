@@ -7,6 +7,9 @@ export type PluginManifest = Readonly<{
   id: string;
   name: string;
   apiVersion: 1;
+  /** Oldest Buzz release the plugin runs on, as `MAJOR.MINOR.PATCH`. An older
+   * Buzz refuses to install the plugin or update to it. */
+  minBuzzVersion?: string;
   description?: string;
   /** Support Git update notices. The user's saved choice overrides this default. */
   updates?: Readonly<{ defaultEnabled: boolean }>;
@@ -23,6 +26,10 @@ export type PluginManifest = Readonly<{
     agentHooks?: readonly string[];
     /** Offer execution targets for these native agent type keys. */
     agentExecution?: readonly string[];
+    /** Replace these sections of an agent's base instructions, by section
+     * ID, in the conversations the plugin manages. Only sections a plugin
+     * can replace are accepted. */
+    agentPromptSections?: readonly string[];
     commands?: readonly Readonly<{
       id: string;
       program: string;
@@ -63,19 +70,49 @@ export type PluginManifest = Readonly<{
         sha256: string;
         siblings?: readonly Readonly<{ name: string; sha256: string }>[];
       }>;
+      /** Run a copy Buzz installs per version, as `<dir>/<version>/<entry>`,
+       * downloaded only from `networkOrigins`. Honored only in a bundled
+       * plugin. */
+      managed?: Readonly<{
+        dir: string;
+        entry?: string;
+        envPresence?: readonly string[];
+        envFolders?: readonly string[];
+      }>;
+      /** Run the program the caller names first, found on the PATH it starts
+       * with. Honored only in a bundled plugin. */
+      chosen?: boolean;
     }>[];
     /** The plugin may serve MCP with `host.serveMcp`, including tools for
      * commands bound to an Attention source run. */
     mcp?: boolean;
-    /** The plugin may read files with `host.readFile` and resolve directories
-     * with `host.resolveDirectory`, with the user's own access. */
+    /** The plugin may read files with `host.readFile` and resolve
+     * directories with `host.resolveDirectory`, with the user's own access. */
     files?: boolean;
+    /** A bundled plugin may write, copy, link and remove files with the
+     * host's bundled-only file writes (`HostFileWrites`). No write follows a link. Needs `files`; bundled
+     * plugins only. */
+    fileWrites?: boolean;
+    /** Buzz's private folders, by name, that a bundled plugin's
+     * `deletePrivate` may delete in. Needs `fileWrites`; bundled plugins only. */
+    privateFolders?: readonly string[];
     /** Pathless temporary saves in host-selected private storage; no read access. */
     managedFiles?: boolean;
     /** `host.requestBytes` may also read raster images from any public HTTPS
      * address, one hop at a time with no cookies, outside `networkOrigins`.
      * Redirects and pages come back without a body. */
     publicImages?: boolean;
+    /** `host.readPage` may read the title, description, site name, image
+     * and icon a public HTTPS page names in its head, one hop at a time with
+     * no cookies. The page itself never comes back. */
+    publicPages?: boolean;
+    /** `host.webhookGateway` may configure webhook integrations at the
+     * gateway a community advertises, signed as the signed-in user. Desktop
+     * only. */
+    webhookGateway?: boolean;
+    /** `deviceSettings.set` may change Buzz's own preferences on this
+     * device. Every plugin can read and subscribe to them without it. */
+    deviceSettingWrites?: boolean;
   }>;
 }>;
 // Module evaluation must be pure. apply owns resources through ctx.effect.
@@ -95,6 +132,9 @@ declare module "@deepseek-ai/cordis" {
       revision: string;
       agentHooks?: readonly string[];
       agentExecution?: readonly string[];
+      agentPromptSections?: readonly string[];
+      webhookGateway?: boolean;
+      deviceSettingWrites?: boolean;
     }>;
   }
 }

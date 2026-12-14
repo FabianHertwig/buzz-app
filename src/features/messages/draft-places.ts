@@ -1,6 +1,7 @@
 import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import {
   draftCoordinates,
+  listDraftScopes,
   listDraftViews,
   parseDraftView,
   subscribeView,
@@ -29,6 +30,22 @@ export function draftCounts(session: Session, key: string, value: unknown) {
     mentionDraft(value),
     attachmentDraftCount(session as ComposerSession, `${session.scope}:${key}`),
   );
+}
+
+/** The bundled plugin that lists saved drafts. */
+export const DRAFTS_AND_SENT = "buzz.drafts-and-sent";
+
+/** Whether this device keeps an unsent draft in any community or identity,
+ * by the same rule as Drafts & sent. `open` is the connected session, whose
+ * unsaved attachments count as well. */
+export function hasUnsentDraft(open?: Session) {
+  return listDraftScopes().some((scope) => {
+    const session = open?.scope === scope ? open : { scope };
+    return (
+      listDraftViews(scope, (value, key) => draftCounts(session, key, value))
+        .entries.length > 0
+    );
+  });
 }
 
 function readDraftPlaces(session: Session): readonly DraftPlace[] {
@@ -91,7 +108,11 @@ function subscribePlaces(session: Session, listener: () => void) {
       store.places = undefined;
       for (const notify of [...store.listeners]) notify();
     };
-    const stopViews = subscribeView(session.scope, changed);
+    const stopViews = subscribeView(
+      session.scope,
+      changed,
+      (key) => !!draftCoordinates(key),
+    );
     const stopFiles = subscribeAttachmentDraftCounts(
       session as ComposerSession,
       changed,
@@ -162,6 +183,18 @@ export function useShowingDraft(scope: string, key: string, shown: boolean) {
   }, [scope, key, shown]);
 }
 
+/** Whether a thread has a saved draft, shown in a composer or not. */
+export function useSavedThreadDraft(
+  session: Session | undefined,
+  channelId: string,
+  threadRootId: string,
+) {
+  const key = `draft:${channelId}:thread:${threadRootId}`;
+  return useDraftSnapshot(session, (places) =>
+    places.some((place) => place.key === key),
+  );
+}
+
 /** A thread draft that no open composer already shows. */
 export function useThreadDraft(
   session: Session | undefined,
@@ -169,9 +202,7 @@ export function useThreadDraft(
   threadRootId: string,
 ) {
   const key = `draft:${channelId}:thread:${threadRootId}`;
-  const saved = useDraftSnapshot(session, (places) =>
-    places.some((place) => place.key === key),
-  );
+  const saved = useSavedThreadDraft(session, channelId, threadRootId);
   const scope = session?.scope;
   const inView = () =>
     scope !== undefined && showing.has(showingKey(scope, key));

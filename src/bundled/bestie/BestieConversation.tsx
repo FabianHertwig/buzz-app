@@ -1,7 +1,9 @@
+import { viewerMember } from "../../features/relay/membership";
 import {
   useCallback,
   useEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
   useSyncExternalStore,
@@ -11,7 +13,11 @@ import { ChannelHeaderMenu } from "../channels/ChannelHeaderMenu";
 import { ChannelSettingsPanel } from "../channels/ChannelSettingsPanel";
 import { ChannelMembersDialog } from "../channels/ChannelMembersDialog";
 import { UnreadOptions } from "../channels/UnreadBadge";
+import { diagnosticsAvailable } from "../../features/developer/mode";
 import { ChannelBody } from "../channels/ChannelBody";
+import { InlineThreadSheet } from "../channels/InlineThreadSheet";
+import { composesIn, placeOpening } from "../channels/placement";
+import { openFromTab } from "../../features/panels/opening-pane";
 import {
   historyPanel,
   useConversationTabs,
@@ -32,7 +38,18 @@ import {
 import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
 import type { ConversationExtensions } from "../../features/conversation/contracts";
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
-import { ForwardMessageProvider } from "../../features/messages/ForwardMessage";
+import { FixedDirectMessage } from "../../features/messages/mention-admission";
+import { useComposerWrites } from "../../features/messages/composer-writes";
+import { LayerReader } from "../../features/messages/LayerReader";
+import {
+  setReplyTarget,
+  threadDraftKey,
+} from "../../features/messages/reply-target";
+import {
+  type LayerAddress,
+  LayerAddressContext,
+  type OpenLayer,
+} from "../../features/messages/view-layer";
 import { MessageManagementStatus } from "../../features/messages/MessageManagement";
 import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
@@ -57,12 +74,16 @@ import type { RelaySession } from "../../features/relay/session";
 import { GearIcon, SidebarRightIcon } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
+  type BestieRoute,
   bestieBaseTarget,
   bestieRoute,
   bestieThreadTarget,
   bestieDetailRoute,
   bestieDetailTarget,
+  bestieInlineRoute,
+  bestieInlineTarget,
 } from "./routes";
+import { FirstAgentWelcome, useFirstAgentWelcome } from "./FirstAgentWelcome";
 import styles from "./PinnedBestie.module.css";
 
 /** Bestie owns its pinned destination; Messages owns conversation tabs and readers. */
@@ -74,7 +95,8 @@ export function BestieConversation({
   navigator,
   navigation,
   channel,
-  bestie,
+  agent,
+  community,
   icon,
 }: {
   session: RelaySession;
@@ -84,9 +106,12 @@ export function BestieConversation({
   navigator: Navigation;
   navigation?: PageNavigation | undefined;
   channel: ChannelSummary;
-  bestie: string;
+  agent: { pubkey: string; name: string; picture?: string | undefined };
+  community?: string | undefined;
   icon: ReactNode;
 }) {
+  const bestie = agent.name;
+  const welcome = useFirstAgentWelcome(scope, agent.pubkey, channel.id);
   const settingsTrigger = useRef<HTMLButtonElement>(null);
   const membersTrigger = useRef<HTMLElement | null>(null);
   const [membersOpen, setMembersOpen] = useState(false);
@@ -103,6 +128,20 @@ export function BestieConversation({
   };
   const [sent, setSent] = useState<string>();
   const [composerFocus, focusComposer] = useState(0);
+  // The open layer (details) belongs to this visit and is not addressed: a
+  // new visit closes it.
+  const [layer, setLayer] = useState<OpenLayer>();
+  const layerAddress = useMemo<LayerAddress>(
+    () => ({
+      open: layer,
+      show: setLayer,
+      dismiss: (closed) =>
+        setLayer((open) => (open === closed ? undefined : open)),
+      // Panels open as tabs here.
+      renderPanel: () => undefined,
+    }),
+    [layer],
+  );
   const trigger = useRef<HTMLElement | null>(null);
   const main = useRef<HTMLElement>(null);
   const dismissedTo = useRef<{
@@ -134,7 +173,11 @@ export function BestieConversation({
     navigation?.target.kind === "page"
       ? bestieDetailRoute(navigation.target.route?.params)
       : undefined;
-  const addressed = routed ?? detail;
+  const inline =
+    navigation?.target.kind === "page"
+      ? bestieInlineRoute(navigation.target.route?.params)
+      : undefined;
+  const addressed = routed ?? detail ?? inline;
   const ownsCurrentVisit = useCallback(
     () =>
       !navigation ||
@@ -160,7 +203,8 @@ export function BestieConversation({
         return false;
       const route =
         bestieRoute(target.route?.params) ??
-        bestieDetailRoute(target.route?.params);
+        bestieDetailRoute(target.route?.params) ??
+        bestieInlineRoute(target.route?.params);
       return !!route && route.channelId !== channel.id;
     }, base);
   }, [addressed, channel.id, navigation, navigator, ownsCurrentVisit]);
@@ -260,6 +304,16 @@ export function BestieConversation({
       }),
     );
   };
+  const openLink = (url: string, pane?: "main" | "side") => {
+    if (!session.viewer) return false;
+    const target = buzzLinkTarget(url, {
+      viewer: session.viewer,
+      communityOrigin: scope.slice(0, -65),
+    });
+    if (!target || !ownsCurrentVisit()) return false;
+    openFromTab(navigator, target, pane);
+    return true;
+  };
   const secondary = useConversationTabs({
     state,
     relay: host.relay,
@@ -279,16 +333,7 @@ export function BestieConversation({
     isLive: ownsCurrentVisit,
     fallbackFocus: main,
     mainPane: true,
-    openLink: (url) => {
-      if (!session.viewer) return false;
-      const target = buzzLinkTarget(url, {
-        viewer: session.viewer,
-        communityOrigin: scope.slice(0, -65),
-      });
-      if (!target || !ownsCurrentVisit()) return false;
-      void navigator.open(target);
-      return true;
-    },
+    openLink,
     routed:
       routed?.channelId === channel.id && navigation && !preserveNavigation
         ? { channelId: channel.id, messageId: routed.messageId, navigation }
@@ -309,18 +354,54 @@ export function BestieConversation({
     },
     onCloseTabs: (tabs, entries) => dismissContent(tabs, entries, "main"),
   });
+  const { readingOnly } = useComposerWrites(session, channel.id, false);
+  const composes = composesIn(channel, readingOnly);
   const appliedVisit = useRef<string>(undefined);
   useLayoutEffect(() => {
+    if (!navigation) return;
+    // Keyed like the visit it enters, so a thread address the page resolves
+    // in place to an inline one still enters the conversation.
+    const visit = `${navigation.entryId}:${routed ? "thread" : detail ? "detail" : "channel"}`;
     if (
-      !navigation ||
       !ownsCurrentVisit() ||
       (addressed?.channelId && addressed.channelId !== channel.id) ||
-      appliedVisit.current === navigation.entryId
+      appliedVisit.current === visit
     )
       return;
-    appliedVisit.current = navigation.entryId;
+    appliedVisit.current = visit;
+    setLayer(undefined);
+    // A thread's address, as from a link or history, reads inline as its row
+    // does. The page settles its visit before the conversation is found, so
+    // the visit is replaced when it can no longer be resolved.
+    if (
+      routed &&
+      navigation.target.kind === "page" &&
+      placeOpening(
+        { kind: "thread" },
+        {
+          hasTab: state.tabs.some(
+            (tab) =>
+              tab.kind === "thread" &&
+              tab.channelId === channel.id &&
+              rootOfTab(tab) === routed.threadRootId,
+          ),
+          canHold: composes,
+        },
+      ) === "inline"
+    ) {
+      const target = bestieInlineTarget(bestieBaseTarget(navigation.target), {
+        channelId: channel.id,
+        inline: routed.threadRootId,
+        ...(routed.messageId !== routed.threadRootId && {
+          inlineMessage: routed.messageId,
+        }),
+      });
+      if (!navigation.resolve(target))
+        navigator.dismiss([navigation.entryId], target);
+      return;
+    }
     state.enterVisit(
-      `${navigation.entryId}:${routed ? "thread" : detail ? "detail" : "channel"}`,
+      visit,
       routed && {
         channelId: channel.id,
         messageId: routed.messageId,
@@ -349,13 +430,55 @@ export function BestieConversation({
     detail,
     host.panels,
     secondary.open,
+    composes,
+    navigator,
+    state.tabs,
   ]);
+  const hasThreadTab = (rootId: string) =>
+    state.tabs.some(
+      (tab) =>
+        tab.kind === "thread" &&
+        tab.channelId === channel.id &&
+        rootOfTab(tab) === rootId,
+    );
   const openThread = (messageId: string, rootId: string, intent?: "reply") => {
     if (!ownsCurrentVisit()) return;
     trigger.current =
       document.activeElement instanceof HTMLElement
         ? document.activeElement
         : null;
+    // Inline opens the thread over the composer, unless it already has a
+    // tab, which is focused instead: never both.
+    if (
+      placeOpening(
+        { kind: "thread" },
+        {
+          hasTab: hasThreadTab(rootId),
+          // An inline thread is a page visit; without one it opens a tab.
+          canHold: composes && navigation?.target.kind === "page",
+        },
+      ) === "inline"
+    ) {
+      // Reply on a row answers its thread, so a reply the thread's draft was
+      // aimed at before is dropped, as a tab's reply request drops it.
+      if (intent === "reply")
+        setReplyTarget(
+          session,
+          scope,
+          threadDraftKey(channel.id, rootId),
+          undefined,
+        );
+      if (navigation?.target.kind === "page" && inline?.inline !== rootId) {
+        state.leaveVisit();
+        void navigator.open(
+          bestieInlineTarget(bestieBaseTarget(navigation.target), {
+            channelId: channel.id,
+            inline: rootId,
+          }),
+        );
+      }
+      return;
+    }
     state.leaveVisit();
     state.openThreadTab(channel.id, messageId, rootId, intent);
     if (navigation?.target.kind === "page")
@@ -367,6 +490,43 @@ export function BestieConversation({
         }),
       );
   };
+  const inlineThread =
+    inline?.channelId === channel.id && composes && !hasThreadTab(inline.inline)
+      ? inline.inline
+      : undefined;
+  /** ✕ or Escape on the inline thread, or Move to side panel: its visits
+   * retire and `fallback` takes their place. */
+  const dismissInline = (rootId: string, fallback?: BestieRoute) => {
+    if (navigation?.target.kind !== "page" || !ownsCurrentVisit()) return;
+    const base = bestieBaseTarget(navigation.target);
+    navigator.dismiss(
+      (target) =>
+        target.kind === "page" &&
+        targetKey(bestieBaseTarget(target)) === targetKey(base) &&
+        bestieInlineRoute(target.route?.params)?.inline === rootId,
+      fallback ? bestieThreadTarget(base, fallback) : base,
+    );
+  };
+  /** Move to side panel, or a tab opened for the inline thread elsewhere,
+   * such as an agent's: the tab is selected in place of the inline visit. */
+  const handInlineToTab = (rootId: string, pane?: "side") => {
+    if (navigation?.target.kind !== "page" || !ownsCurrentVisit()) return;
+    state.leaveVisit();
+    state.openThreadTab(channel.id, rootId, rootId, "focus", pane);
+    dismissInline(rootId, {
+      channelId: channel.id,
+      messageId: rootId,
+      threadRootId: rootId,
+    });
+  };
+  // A thread is never inline and in a tab at once: its tab wins, shown.
+  const tabbedInline =
+    inline?.channelId === channel.id && hasThreadTab(inline.inline)
+      ? inline.inline
+      : undefined;
+  useLayoutEffect(() => {
+    if (tabbedInline) handInlineToTab(tabbedInline);
+  });
   const media = useMediaReview();
   const split = usePanelSplit(
     scope,
@@ -398,7 +558,9 @@ export function BestieConversation({
                   secondary.openConversationLink(channel.id, target)
                 }
               >
-                <UnreadOptions session={session} channelId={channel.id} />
+                {diagnosticsAvailable && (
+                  <UnreadOptions session={session} channelId={channel.id} />
+                )}
               </ChannelSettingsPanel>
             ),
           },
@@ -472,12 +634,10 @@ export function BestieConversation({
     />
   );
   return (
-    <ForwardMessageProvider
-      session={session}
-      scope={scope}
-      navigation={host.navigation}
-    >
-      <LinkThreadTabContext value={secondary.openLinkedThread}>
+    <LinkThreadTabContext value={secondary.openLinkedThread}>
+      {/* Bestie is a one-to-one chat: a tag here adds no one, and people
+          add to the DM itself. */}
+      <FixedDirectMessage value={channel.id}>
         <ConversationChannel
           session={session}
           scope={scope}
@@ -485,6 +645,7 @@ export function BestieConversation({
           channel={channel}
           channelName={channel.name || bestie}
           active
+          navigation={host.navigation}
           interactions={{
             onOpenLink: (url, origin) =>
               secondary.openConversationLink(channel.id, url, origin),
@@ -505,7 +666,7 @@ export function BestieConversation({
               className={`${panelStyles.frame} ${panelStyles.splitMotion}`}
             >
               <div className={panelStyles.page}>
-                <Panel>
+                <Panel flat>
                   <PanelWorkspace
                     main
                     label="Bestie conversation tabs"
@@ -550,9 +711,7 @@ export function BestieConversation({
                               current.cached ||
                               (current.readOnly &&
                                 current.viewerRole !== "guest") ||
-                              !current.members?.includes(
-                                session.viewer ?? "",
-                              ) ||
+                              !viewerMember(current, session.viewer) ||
                               !host.panels.snapshot().includes(panel) ||
                               !panel.channelMenu?.eligible(current, session)
                             )
@@ -584,27 +743,58 @@ export function BestieConversation({
                           <ConversationPresentation
                             value={secondary.selectedMain === "conversation"}
                           >
-                            <section
-                              className={styles.work}
-                              data-attachment-drop-zone=""
-                            >
-                              <MessageManagementStatus />
-                              <ChannelBody
-                                viewer={session.viewer}
-                                cached={!!channel.cached}
-                                revealMessageId={sent}
-                                marksRead
-                                onOpenThread={openThread}
-                              />
-                              <ConversationComposer
-                                label={`Message ${bestie}`}
-                                shown={
-                                  secondary.selectedMain === "conversation"
-                                }
-                                focusRequest={composerFocus}
-                                onSend={setSent}
-                              />
-                            </section>
+                            {/* The conversation and its inline thread read details
+                                over their composers. Thread tabs have no layer
+                                address, so their details and media open as they
+                                do without one. */}
+                            <LayerAddressContext value={layerAddress}>
+                              <section
+                                className={styles.work}
+                                data-attachment-drop-zone=""
+                              >
+                                <MessageManagementStatus />
+                                <ChannelBody
+                                  intro={
+                                    welcome ? (
+                                      <FirstAgentWelcome
+                                        name={bestie}
+                                        picture={agent.picture}
+                                        community={community}
+                                      />
+                                    ) : undefined
+                                  }
+                                  viewer={session.viewer}
+                                  cached={!!channel.cached}
+                                  revealMessageId={sent}
+                                  marksRead
+                                  onOpenThread={openThread}
+                                />
+                                <ConversationComposer
+                                  label={`Message ${bestie}`}
+                                  shown={
+                                    secondary.selectedMain === "conversation"
+                                  }
+                                  focusRequest={composerFocus}
+                                  onSend={setSent}
+                                />
+                                {inlineThread && (
+                                  <InlineThreadSheet
+                                    key={inlineThread}
+                                    session={session}
+                                    channelId={channel.id}
+                                    channel={channel}
+                                    rootId={inlineThread}
+                                    messageId={inline?.inlineMessage}
+                                    tall={layer?.rootId === inlineThread}
+                                    close={() => dismissInline(inlineThread)}
+                                    moveToTab={() =>
+                                      handInlineToTab(inlineThread, "side")
+                                    }
+                                  />
+                                )}
+                                <LayerReader channelId={channel.id} />
+                              </section>
+                            </LayerAddressContext>
                           </ConversationPresentation>
                         ),
                       },
@@ -624,7 +814,7 @@ export function BestieConversation({
                 resizeHandle={split.handle}
               >
                 {sideItems.length > 0 && (
-                  <Panel>
+                  <Panel flat joined>
                     <PanelWorkspace
                       label="Bestie panel tabs"
                       items={sideItems}
@@ -651,6 +841,8 @@ export function BestieConversation({
                 onOpenLink={(target) =>
                   secondary.openConversationLink(channel.id, target)
                 }
+                // Adding someone can start or open another DM: go there.
+                onOpenMessage={openLink}
               />
             )}
             {secondary.drag.feedback}
@@ -660,7 +852,7 @@ export function BestieConversation({
             </span>
           </section>
         </ConversationChannel>
-      </LinkThreadTabContext>
-    </ForwardMessageProvider>
+      </FixedDirectMessage>
+    </LinkThreadTabContext>
   );
 }

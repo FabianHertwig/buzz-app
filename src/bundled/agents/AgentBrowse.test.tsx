@@ -18,6 +18,7 @@ import type { ReadTransport } from "../../features/relay/transport";
 import type {
   Agent,
   Agents,
+  AgentsSnapshot,
   RegisteredAgentType,
 } from "../../features/agents/service";
 import type { Profile } from "../../features/relay/contracts";
@@ -32,6 +33,7 @@ function AgentBrowse(
   props: ReturnType<typeof importing> & {
     relay: RelayData;
     onOpen?: (agent: Agent) => void;
+    openSettings?: (section: string) => void;
   },
 ) {
   const [selection, setSelection] = useState<SharedAgentSelection>();
@@ -72,13 +74,15 @@ const echo = {
 } as RegisteredAgentType;
 const notes = { key: "test/notes", title: "Notes" } as RegisteredAgentType;
 const imported = { pubkey: "e".repeat(64), name: "Shared helper" } as Agent;
-/** Import's props: one type, and an `agents` holding `own` whose `port`
- * resolves. */
+/** Import's props: one type, and an `agents` in `status` (with `error`)
+ * holding `own` whose `port` resolves. */
 const importing = (
   types: readonly RegisteredAgentType[] = [echo],
   own: readonly Agent[] = [],
+  status: AgentsSnapshot["status"] = "ready",
+  error?: string,
 ) => {
-  const snapshot = { agents: own };
+  const snapshot = { status, error, agents: own };
   return {
     agents: {
       subscribe: () => () => {},
@@ -118,7 +122,7 @@ const directory = (known: Record<string, Profile> = {}) => {
 };
 
 /** A ready community whose session reads through `read`. */
-const community = (read: unknown, profiles = directory()) => {
+const community = (read: unknown, profiles: object = directory()) => {
   const snapshot = {
     status: "ready",
     generation: 1,
@@ -326,7 +330,10 @@ it("names the sharer by their profile, with their key on hover", async () => {
   const read = vi.fn().mockResolvedValue([shared]);
   const profiles = directory({ [shared.pubkey]: { name: "Cora" } });
   render(<AgentBrowse relay={community(read, profiles)} {...importing()} />);
-  fireEvent.click(await screen.findByRole("button", { name: "Shared helper" }));
+  // Who shared it is part of the card's name, so same-named agents differ.
+  fireEvent.click(
+    await screen.findByRole("button", { name: "Shared helper, by Cora" }),
+  );
   const dialog = await screen.findByRole("region", {
     name: "Shared agent profile",
   });
@@ -530,6 +537,174 @@ it("does not silently replace an unavailable shared runtime", async () => {
   expect(props.agents.port).not.toHaveBeenCalled();
 });
 
+/** Opens a shared agent's Import dialog with no type to import as, while
+ * Agents is in `status`. */
+async function noTypes(
+  status: AgentsSnapshot["status"],
+  openSettings = vi.fn(),
+  error?: string,
+) {
+  const read = vi.fn().mockResolvedValue([shared]);
+  const props = importing([], [], status, error);
+  render(
+    <AgentBrowse
+      relay={community(read)}
+      {...props}
+      openSettings={openSettings}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Shared helper" }));
+  fireEvent.click(screen.getByRole("button", { name: "Import" }));
+  return screen.getByRole("dialog", { name: "Shared helper" });
+}
+
+// Desktop where no plugin registered a type that runs agents here: every
+// agent plugin off, or one on that failed to activate. The component cannot
+// tell these apart, so it names what is missing, not why.
+it("says why a shared agent can't be imported here, and links Manage plugins", async () => {
+  const openSettings = vi.fn();
+  const dialog = await noTypes("ready", openSettings);
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  expect(within(dialog).getByRole("button", { name: "Import" })).toBeDisabled();
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Manage plugins" }),
+  );
+  expect(openSettings).toHaveBeenCalledExactlyOnceWith("plugins");
+  // Settings opens in place of the dialog, not over it.
+  expect(
+    screen.queryByRole("dialog", { name: "Shared helper" }),
+  ).not.toBeInTheDocument();
+});
+
+// Only a hosted type is on, so Manage plugins shows a plugin enabled. The
+// page keeps hosted types out of Import, since an imported agent needs a key
+// here, and the dialog must not claim no plugin is on.
+it("does not say no plugin is on when only a hosted type is", async () => {
+  const read = vi.fn().mockResolvedValue([shared]);
+  const props = importing([], [], "ready");
+  const hosted = [
+    { ...echo, key: "test/cloud", title: "Cloud", remote: {} },
+  ] as unknown as RegisteredAgentType[];
+  props.agents.types = () => hosted;
+  const openSettings = vi.fn();
+  render(
+    <AgentBrowse
+      relay={community(read)}
+      {...props}
+      openSettings={openSettings}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Shared helper" }));
+  fireEvent.click(screen.getByRole("button", { name: "Import" }));
+  const dialog = screen.getByRole("dialog", { name: "Shared helper" });
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  expect(within(dialog).queryByText(/plugin is turned on/)).toBeNull();
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Manage plugins" }),
+  );
+  expect(openSettings).toHaveBeenCalledExactlyOnceWith("plugins");
+});
+
+it("keeps Manage plugins plain text while a shared agent is still importing", async () => {
+  const read = vi.fn().mockResolvedValue([shared]);
+  const props = importing();
+  let fail = () => {};
+  props.agents.port.mockImplementationOnce(
+    () =>
+      new Promise((_, reject) => {
+        fail = () => reject(new Error("Keychain access was denied"));
+      }),
+  );
+  const openSettings = vi.fn();
+  const view = render(
+    <AgentBrowse
+      relay={community(read)}
+      {...props}
+      openSettings={openSettings}
+    />,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Shared helper" }));
+  fireEvent.click(screen.getByRole("button", { name: "Import" }));
+  const dialog = screen.getByRole("dialog", { name: "Shared helper" });
+  fireEvent.click(within(dialog).getByRole("button", { name: "Import" }));
+  expect(props.agents.port).toHaveBeenCalledTimes(1);
+  // The last agent plugin goes off while the import is still running.
+  const gone = importing([]);
+  view.rerender(
+    <AgentBrowse
+      relay={community(read)}
+      {...props}
+      agents={gone.agents}
+      types={gone.types}
+      openSettings={openSettings}
+    />,
+  );
+  expect(
+    within(dialog).getByText(/No harness that runs agents on this computer/),
+  ).toHaveTextContent(
+    "No harness that runs agents on this computer is available. Check Manage plugins.",
+  );
+  // Opening Settings would close the dialog over the import, which Close
+  // may not do either, so the link waits as plain text.
+  expect(
+    within(dialog).queryByRole("button", { name: "Manage plugins" }),
+  ).not.toBeInTheDocument();
+  expect(within(dialog).getByRole("button", { name: "Close" })).toBeDisabled();
+  await act(async () => {
+    fail();
+  });
+  // The import's outcome still lands in the dialog, and the link is back.
+  expect(within(dialog).getByRole("alert")).toHaveTextContent(
+    "Keychain access was denied",
+  );
+  fireEvent.click(
+    within(dialog).getByRole("button", { name: "Manage plugins" }),
+  );
+  expect(openSettings).toHaveBeenCalledExactlyOnceWith("plugins");
+  expect(
+    screen.queryByRole("dialog", { name: "Shared helper" }),
+  ).not.toBeInTheDocument();
+});
+
+it("tells a browser that shared agents import only in the desktop app", async () => {
+  // Outside the desktop app Agents is unavailable and no type registers.
+  const dialog = await noTypes("unavailable");
+  expect(
+    within(dialog).getByText(
+      "Agents runs in the desktop app. Open Buzz there to import one.",
+    ),
+  ).toBeVisible();
+  expect(within(dialog).queryByText(/Manage plugins/)).not.toBeInTheDocument();
+});
+
+it("says a shared agent can't be imported while Agents could not load", async () => {
+  const dialog = await noTypes("error", vi.fn(), "Keychain is locked.");
+  expect(
+    within(dialog).getByText("Agents could not load. Keychain is locked."),
+  ).toBeVisible();
+  expect(within(dialog).queryByText(/Manage plugins/)).not.toBeInTheDocument();
+});
+
+it("waits for agent types to register instead of asking for a plugin", async () => {
+  const dialog = await noTypes("loading");
+  // Loading feedback is delayed a second, as LoadingRegion does everywhere.
+  expect(
+    await within(dialog).findByRole("status", undefined, { timeout: 2000 }),
+  ).toHaveTextContent("Loading agent types…");
+  expect(
+    within(dialog).queryByText(/No harness that runs agents on this computer/),
+  ).not.toBeInTheDocument();
+  expect(within(dialog).queryByText(/Manage plugins/)).not.toBeInTheDocument();
+});
+
 it("collapses long instructions and expands them on request", async () => {
   const read = vi.fn().mockResolvedValue([
     {
@@ -570,4 +745,181 @@ it("reloads a catalog refused while signed out once the organization signs in", 
   expect(await screen.findByText("Shared helper")).toBeVisible();
   expect(read).toHaveBeenCalledTimes(2);
   recovery.dispose();
+});
+
+it("searches the whole catalog by name, sharer and instructions", async () => {
+  const listing = (
+    index: number,
+    name: string,
+    owner = "cd".repeat(32),
+    prompt = "Help with tasks.",
+  ) => ({
+    ...shared,
+    id: index.toString(16).padStart(64, "0"),
+    pubkey: owner,
+    created_at: 1000 - index,
+    tags: [
+      ["d", `listing-${index}`],
+      ["shared", "true"],
+    ],
+    content: JSON.stringify({ display_name: name, system_prompt: prompt }),
+  });
+  const morgan = "ef".repeat(32);
+  const first = Array.from({ length: 200 }, (_, index) =>
+    listing(index, `Helper ${index}`),
+  );
+  // Past the first page, so a search that matched only what was shown would
+  // miss both.
+  const rest = [
+    listing(200, "Reviewer", "cd".repeat(32), "Leaves PR reviews."),
+    listing(201, "Scribe", morgan),
+  ];
+  const read = vi.fn(async ([filter]: [{ until?: number }]) =>
+    filter.until === undefined ? first : rest,
+  );
+  const profiles = directory({ [morgan]: { name: "Morgan" } });
+  const relay = community(read, profiles);
+  const view = render(<Catalog relay={relay} onSelect={vi.fn()} />);
+  expect(await screen.findByText("Helper 0")).toBeVisible();
+  expect(screen.getByRole("button", { name: "Load more" })).toBeVisible();
+
+  view.rerender(<Catalog relay={relay} query="pr" onSelect={vi.fn()} />);
+  // A word in the instructions finds it; "pr" inside "prompt" would not.
+  expect(await screen.findByRole("button", { name: "Reviewer" })).toBeVisible();
+  expect(screen.queryAllByRole("button", { name: /^(Helper|Scribe)/ })).toEqual(
+    [],
+  );
+  expect(
+    screen.queryByRole("button", { name: "Load more" }),
+  ).not.toBeInTheDocument();
+  expect(screen.getByRole("status")).toHaveTextContent("1 agent");
+
+  view.rerender(<Catalog relay={relay} query="morgan" onSelect={vi.fn()} />);
+  const scribe = screen.getByRole("button", { name: "Scribe, by Morgan" });
+  expect(within(scribe).getByText("by Morgan")).toBeVisible();
+
+  view.rerender(<Catalog relay={relay} query="zebra" onSelect={vi.fn()} />);
+  expect(
+    screen.getByRole("heading", { name: "No agents match" }),
+  ).toBeVisible();
+});
+
+it("waits for the whole catalog before saying nothing matches", async () => {
+  const page = Array.from({ length: 200 }, (_, index) => ({
+    ...shared,
+    id: index.toString(16).padStart(64, "0"),
+    created_at: 1000 - index,
+    tags: [
+      ["d", `helper-${index}`],
+      ["shared", "true"],
+    ],
+    content: JSON.stringify({ display_name: `Helper ${index}` }),
+  }));
+  let finish: (events: EventData[]) => void = () => {};
+  const read = vi.fn(([filter]: [{ until?: number }]) =>
+    filter.until === undefined
+      ? Promise.resolve(page)
+      : new Promise<EventData[]>((resolve) => {
+          finish = resolve;
+        }),
+  );
+  const relay = community(read);
+  const view = render(<Catalog relay={relay} onSelect={vi.fn()} />);
+  await screen.findByText("Helper 0");
+  view.rerender(<Catalog relay={relay} query="zebra" onSelect={vi.fn()} />);
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  expect(screen.queryByText("No agents match")).not.toBeInTheDocument();
+  // A screen reader hears that it's still searching, not a count.
+  expect(screen.getByRole("status")).toHaveTextContent(
+    "Searching all shared agents…",
+  );
+  await act(async () => finish([]));
+  expect(screen.getByRole("status")).toHaveTextContent("0 agents");
+  expect(
+    screen.getByRole("heading", { name: "No agents match" }),
+  ).toBeVisible();
+});
+
+it("waits for who shared them before saying nothing matches", async () => {
+  const morgan = "ef".repeat(32);
+  const scribe = {
+    ...shared,
+    pubkey: morgan,
+    content: JSON.stringify({ display_name: "Scribe" }),
+  };
+  const known = new Map<string, Profile>();
+  const listeners = new Set<() => void>();
+  const lookups: Array<{ resolve: () => void; reject: () => void }> = [];
+  const profiles = {
+    snapshot: () => known,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    ensure: vi.fn(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          lookups.push({ resolve, reject });
+        }),
+    ),
+  };
+  const relay = community(vi.fn().mockResolvedValue([scribe]), profiles);
+  render(<Catalog relay={relay} query="morgan" onSelect={vi.fn()} />);
+  await vi.waitFor(() => expect(lookups).toHaveLength(1));
+  // The whole catalog is read; only the creator's name is still coming.
+  await act(async () => {});
+  expect(screen.queryByText("No agents match")).not.toBeInTheDocument();
+
+  // A failed lookup says so, rather than that nothing matched.
+  await act(async () => lookups[0]?.reject());
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Couldn’t check who shared these agents.",
+  );
+  expect(screen.queryByText("No agents match")).not.toBeInTheDocument();
+
+  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+  await vi.waitFor(() => expect(lookups).toHaveLength(2));
+  await act(async () => {
+    known.set(morgan, { name: "Morgan" } as Profile);
+    for (const listener of listeners) listener();
+    lookups[1]?.resolve();
+  });
+  expect(
+    screen.getByRole("button", { name: "Scribe, by Morgan" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+});
+
+it("stops reading the rest of the catalog once the search is cleared", async () => {
+  const page = (from: number) =>
+    Array.from({ length: 200 }, (_, offset) => ({
+      ...shared,
+      id: (from + offset).toString(16).padStart(64, "0"),
+      created_at: 10_000 - from - offset,
+      tags: [
+        ["d", `helper-${from + offset}`],
+        ["shared", "true"],
+      ],
+      content: JSON.stringify({ display_name: `Helper ${from + offset}` }),
+    }));
+  const waiting: Array<() => void> = [];
+  const read = vi.fn(
+    () =>
+      new Promise<EventData[]>((resolve) => {
+        const from = waiting.length * 200;
+        waiting.push(() => resolve(page(from)));
+      }),
+  );
+  const relay = community(read);
+  const view = render(
+    <Catalog relay={relay} query="zebra" onSelect={vi.fn()} />,
+  );
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(1));
+  await act(async () => waiting[0]?.());
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  view.rerender(<Catalog relay={relay} onSelect={vi.fn()} />);
+  await act(async () => waiting[1]?.());
+  await act(async () => {});
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(await screen.findByText("Helper 399")).toBeVisible();
 });

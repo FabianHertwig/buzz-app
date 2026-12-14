@@ -11,7 +11,7 @@ import { PreferenceRow } from "../../../shared/design-system/ui/PreferenceRow";
 import { SettingsGroup } from "../../../shared/design-system/ui/SettingsGroup";
 import inlineStyles from "../../../shared/InlineReference.module.css";
 import type { AgentClient, RemoteAgent } from "../agents/client";
-import type { BuilderlabSession } from "../session";
+import { sessionSite, type BuilderlabSession } from "../session";
 import { ModelSettings } from "./ModelSettings";
 
 /** Hosted settings belong to Builderlab, rather than Agents' local config. */
@@ -91,7 +91,6 @@ export function createSettingsTab(
   return function Settings({
     agent,
     settingsSection,
-    settingsContent,
     settingsHost,
   }: AgentViewProps) {
     const [revision, setRevision] = useState(0);
@@ -107,7 +106,7 @@ export function createSettingsTab(
                 Runs on a Builderlab machine.{" "}
                 <a
                   className={inlineStyles.link}
-                  href={import.meta.env.VITE_BUZZ_BUILDERLAB_URL}
+                  href={sessionSite(session)}
                   target="_blank"
                   rel="noopener noreferrer"
                 >
@@ -129,38 +128,35 @@ export function createSettingsTab(
           />
         )}
         {settingsSection !== "identity" && (
-          <>
-            <SettingsGroup>
+          <SettingsGroup>
+            <PreferenceRow
+              title="Runtime"
+              subtitle={
+                <>
+                  Hosted and managed by{" "}
+                  <a
+                    className={inlineStyles.link}
+                    href={sessionSite(session)}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Builderlab
+                  </a>
+                  .
+                </>
+              }
+            />
+            {signedIn && (
               <PreferenceRow
-                title="Runtime"
-                subtitle={
-                  <>
-                    Hosted and managed by{" "}
-                    <a
-                      className={inlineStyles.link}
-                      href={import.meta.env.VITE_BUZZ_BUILDERLAB_URL}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      Builderlab
-                    </a>
-                    .
-                  </>
-                }
+                title="Workspace"
+                subtitle={`Remote runtime shared with your other agents in this workspace by default. ${executionCopy.remote.description}`}
               />
-              {signedIn && (
-                <PreferenceRow
-                  title="Workspace"
-                  subtitle={`Remote runtime shared with your other agents in this workspace by default. ${executionCopy.remote.description}`}
-                />
-              )}
-              <PreferenceRow
-                title="Sessions"
-                subtitle="One session per thread"
-              />
-            </SettingsGroup>
-            {settingsContent}
-          </>
+            )}
+            <PreferenceRow
+              title="Session scope"
+              subtitle="One session per thread"
+            />
+          </SettingsGroup>
         )}
       </div>
     );

@@ -13,8 +13,10 @@ import { relayBrokerPlugin } from "./relay-broker.mjs";
 import { prepareSidebarStar } from "./sidebar-toggle.mjs";
 import { connectBrokerTransport } from "../src/features/relay/transport.ts";
 import { createRelaySession } from "../src/features/relay/session.ts";
+import { WORKSPACE_PREFERENCE_COORDINATES } from "../src/features/relay/sidebar-preferences.ts";
 import { fixtureRelayUrl, fixtureAliases } from "../tests/relay-config.ts";
 
+const emptyWorkspace = { sections: [], assignments: {}, sectionOrder: [] };
 const disposals = [];
 afterEach(async () => {
   for (const dispose of disposals.splice(0)) await dispose();
@@ -110,7 +112,12 @@ async function harness(chunkBytes) {
     await new Promise((resolve) => server.close(resolve));
   });
   const base = `http://127.0.0.1:${server.address().port}`;
-  const transport = await connectBrokerTransport(base);
+  const broker = await connectBrokerTransport(base);
+  const transport = {
+    ...broker,
+    writeSidebarAssignment: (intent, signal, legacy = emptyWorkspace) =>
+      broker.writeSidebarAssignment(intent, signal, legacy),
+  };
   return {
     key,
     viewer,
@@ -157,8 +164,8 @@ it.each([false, true])(
     const h = await harness();
     const owner = createRelaySession({
       ...h.transport,
-      writeSidebarAssignment: async (intent, signal) => {
-        await h.transport.writeSidebarAssignment(intent, signal);
+      writeSidebarAssignment: async (intent, signal, legacy) => {
+        await h.transport.writeSidebarAssignment(intent, signal, legacy);
         if (fails)
           h.failQuery(
             Response.json({ error: "writer unavailable" }, { status: 503 }),
@@ -192,7 +199,14 @@ it.each([false, true])(
       ]);
       expect(preferences.sectionCreationWritable).toBe(true);
       const batches = h.calls.filter(
-        ({ body }) => Array.isArray(body) && body.length === 5,
+        // The account preference batch: one filter per saved coordinate.
+        ({ body }) =>
+          Array.isArray(body) &&
+          body.length === WORKSPACE_PREFERENCE_COORDINATES.length &&
+          body.every(
+            (filter, i) =>
+              filter["#d"]?.[0] === WORKSPACE_PREFERENCE_COORDINATES[i],
+          ),
       );
       expect(batches).toHaveLength(fails ? 3 : 2);
       expect(
@@ -318,6 +332,7 @@ it("real broker creates and assigns a section through the signed, confirmed narr
   expect(result).toEqual({
     sections: [{ ...intent.createSection, order: 0 }],
     assignments: { alpha: intent.createSection.id },
+    sectionOrder: [],
   });
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
     "/query",
@@ -338,7 +353,7 @@ it("real broker creates and assigns a section through the signed, confirmed narr
       {
         kinds: [30078],
         authors: [h.viewer],
-        "#d": ["channel-sections"],
+        "#d": ["channel-workspaces"],
         limit: 1,
         consistency: "strong",
       },
@@ -365,17 +380,18 @@ it("preserves split UTF-8 section names in the published record and response", a
       name: "Launch 🚀 · Café · 日本語",
     },
   };
-  const response = await h.post(intent, undefined, "sidebar-assignment");
+  const response = await h.post(
+    { intent, legacy: emptyWorkspace },
+    undefined,
+    "sidebar-assignment",
+  );
   expect(response.status).toBe(200);
   const expected = {
     sections: [{ ...intent.createSection, order: 0 }],
     assignments: { alpha: intent.createSection.id },
+    sectionOrder: [],
   };
-  expect.soft(await response.json()).toEqual({
-    ...expected,
-    starred: [],
-    muted: [],
-  });
+  expect.soft(await response.json()).toEqual(expected);
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
     "/query",
     "/events",
@@ -383,18 +399,85 @@ it("preserves split UTF-8 section names in the published record and response", a
   ]);
   const key = nip44.v2.utils.getConversationKey(h.key, h.viewer);
   try {
-    const published = h.heads.get("channel-sections");
-    const { meta, ...projection } = JSON.parse(
-      nip44.v2.decrypt(published.content, key),
-    );
-    expect(projection).toEqual({ version: 1, ...expected });
-    expect(meta.s[intent.createSection.id].name[2]).toBe(
-      intent.createSection.name,
-    );
-    expect(meta.a.alpha[2]).toBe(intent.createSection.id);
+    const published = h.heads.get("channel-workspaces");
+    const projection = JSON.parse(nip44.v2.decrypt(published.content, key));
+    expect(projection).toMatchObject({ version: 1, ...expected });
   } finally {
     key.fill(0);
   }
+});
+
+it("saves the order worked out from legacy records with the first edit", async () => {
+  const h = await harness();
+  const legacy = {
+    sections: [
+      { id: "notes", name: "Notes", order: 0 },
+      { id: "release", name: "Release", order: 1 },
+    ],
+    assignments: {},
+    sectionOrder: ["group:notes", "solo", "starred", "group:release"],
+  };
+  const response = await h.post(
+    { intent: { channelId: "alpha", sectionId: "release" }, legacy },
+    undefined,
+    "sidebar-assignment",
+  );
+  expect(response.status).toBe(200);
+  expect((await response.json()).sectionOrder).toEqual(legacy.sectionOrder);
+  const key = nip44.v2.utils.getConversationKey(h.key, h.viewer);
+  try {
+    const published = h.heads.get("channel-workspaces");
+    const projection = JSON.parse(nip44.v2.decrypt(published.content, key));
+    expect(projection.sectionOrder).toEqual(legacy.sectionOrder);
+  } finally {
+    key.fill(0);
+  }
+});
+
+it("signs and confirms a full migrated workspace roster through the broker", async () => {
+  const h = await harness();
+  const signal = new AbortController().signal;
+  const sections = Array.from({ length: 200 }, (_, order) => ({
+    id: `00000000-0000-4000-8000-${String(order).padStart(12, "0")}`,
+    name: `Workspace ${order}`,
+    order,
+  }));
+  const assignments = Object.fromEntries(
+    Array.from({ length: 2000 }, (_, index) => [
+      index.toString(16).padStart(64, "0"),
+      sections[index % sections.length].id,
+    ]),
+  );
+  const legacy = { sections, assignments };
+  const [first, second] = Object.keys(assignments);
+  const [source, target] = sections;
+  const renamed = await h.transport.renameSidebarSection(
+    { sectionId: source.id, name: "Renamed" },
+    signal,
+    legacy,
+  );
+  expect(renamed.sections[0].name).toBe("Renamed");
+  expect(renamed.assignments).toEqual(assignments);
+  const moved = await h.transport.writeSidebarAssignment(
+    { channelId: first, sectionId: target.id },
+    signal,
+    legacy,
+  );
+  expect(moved.assignments[first]).toBe(target.id);
+  const unfiled = await h.transport.writeSidebarAssignment(
+    { channelId: second },
+    signal,
+    legacy,
+  );
+  expect(unfiled.assignments).not.toHaveProperty(second);
+  const removed = await h.transport.removeSidebarSection(
+    source.id,
+    signal,
+    legacy,
+  );
+  expect(removed.sections).toHaveLength(199);
+  expect(Object.keys(removed.assignments)).toHaveLength(1990);
+  expect(h.calls.filter(({ url }) => url.endsWith("/events"))).toHaveLength(4);
 });
 
 it.each(["sidebar-assignment", "sidebar-star"])(
@@ -426,6 +509,7 @@ it("real broker removes a section, unfiles its contents, and preserves other sec
   expect(result).toEqual({
     sections: [{ id: other, name: "Other", order: 0 }],
     assignments: { beta: other },
+    sectionOrder: [],
   });
   expect(await h.transport.removeSidebarSection(id, signal)).toEqual(result);
 });
@@ -481,6 +565,7 @@ it("accepts split UTF-8 sort intents above the other routes' 2 KiB budget", asyn
   expect(await response.json()).toEqual({ groups: { [group]: "recent" } });
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
     "/query",
+    "/query",
     "/events",
     "/query",
   ]);
@@ -516,22 +601,25 @@ it("serializes different sidebar endpoints through one relay queue", async () =>
     ["/query", "channel-stars"],
     ["/events", "channel-stars"],
     ["/query", "channel-stars"],
+    ["/query", "channel-workspace-sort"],
     ["/query", "channel-sort"],
-    ["/events", "channel-sort"],
-    ["/query", "channel-sort"],
+    ["/events", "channel-workspace-sort"],
+    ["/query", "channel-workspace-sort"],
   ]);
 });
 
-it("real broker removal tombstones only the selected section and confirms readback", async () => {
+it("real broker removal drops a unified-only section and its filings", async () => {
   const h = await harness();
   const signal = new AbortController().signal;
   const id = "11111111-1111-4111-8111-111111111111";
   h.heads.set(
-    "channel-sections",
+    "channel-workspaces",
     prepareSidebarAssignment(
       [],
       { channelId: "alpha", createSection: { id, name: "Work" } },
       h.key,
+      Date.now(),
+      emptyWorkspace,
     ).event,
   );
   expect(await h.transport.removeSidebarSection(id, signal)).toMatchObject({
@@ -543,12 +631,14 @@ it("real broker removal tombstones only the selected section and confirms readba
     "/events",
     "/query",
   ]);
-  const head = h.heads.get("channel-sections");
+  const head = h.heads.get("channel-workspaces");
   const key = nip44.v2.utils.getConversationKey(h.key, h.viewer);
   const saved = JSON.parse(nip44.v2.decrypt(head.content, key));
   key.fill(0);
-  expect(saved.meta.s[id].live[2]).toBe(false);
-  expect(saved.meta.a.alpha[2]).toBeNull();
+  expect(saved.sections).toEqual([]);
+  expect(saved.assignments).toEqual({});
+  expect(saved.removedSections).toBeUndefined();
+  expect(saved.unfiled).toBeUndefined();
 });
 it("broker removal rejects invalid envelopes and unconfirmed publication", async () => {
   const h = await harness();
@@ -563,11 +653,13 @@ it("broker removal rejects invalid envelopes and unconfirmed publication", async
     ).toBe(400);
   const id = "11111111-1111-4111-8111-111111111111";
   h.heads.set(
-    "channel-sections",
+    "channel-workspaces",
     prepareSidebarAssignment(
       [],
       { channelId: "alpha", createSection: { id, name: "Work" } },
       h.key,
+      Date.now(),
+      emptyWorkspace,
     ).event,
   );
   h.conflict();
@@ -608,16 +700,21 @@ it("real broker reorders sections through the signed, confirmed narrow command",
     ).toBe(400);
   expect(h.calls).toEqual([]);
   // A full 100-section order exceeds the 2 KiB budget of single-item intents.
-  const reversed = [...ids].reverse();
+  const reversed = [...ids].reverse().map((id) => `group:${id}`);
   expect(
     Buffer.byteLength(JSON.stringify({ sectionIds: reversed })),
   ).toBeGreaterThan(2048);
   expect(
     await h.transport.writeSidebarSectionOrder(reversed, signal),
   ).toMatchObject({
-    sections: [
-      { id: ids[1], order: 0 },
-      { id: ids[0], order: 1 },
+    sectionOrder: [
+      `group:${ids[1]}`,
+      `group:${ids[0]}`,
+      "pages",
+      "solo",
+      "starred",
+      "channels",
+      "dms",
     ],
   });
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
@@ -626,11 +723,17 @@ it("real broker reorders sections through the signed, confirmed narrow command",
     "/query",
   ]);
   h.calls.length = 0;
-  await h.transport.writeSidebarSectionOrder([ids[1], ids[0]], signal);
+  await h.transport.writeSidebarSectionOrder(
+    [`group:${ids[1]}`, `group:${ids[0]}`],
+    signal,
+  );
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual(["/query"]);
   h.conflict();
   await expect(
-    h.transport.writeSidebarSectionOrder([ids[0], ids[1]], signal),
+    h.transport.writeSidebarSectionOrder(
+      [`group:${ids[0]}`, `group:${ids[1]}`],
+      signal,
+    ),
   ).rejects.toThrow("Relay request failed (502)");
 });
 
@@ -639,7 +742,10 @@ it("real broker renames a section through the signed, confirmed narrow command",
   const signal = new AbortController().signal;
   const id = "11111111-1111-4111-8111-111111111111";
   await h.transport.writeSidebarAssignment(
-    { channelId: "alpha", createSection: { id, name: "Work" } },
+    {
+      channelId: "alpha",
+      createSection: { id, name: "Work", icon: "🏢" },
+    },
     signal,
   );
   h.calls.length = 0;
@@ -650,6 +756,8 @@ it("real broker renames a section through the signed, confirmed narrow command",
     { sectionId: id },
     { sectionId: id, name: 1 },
     { sectionId: id, name: "  " },
+    { sectionId: id, icon: "  " },
+    { sectionId: id, icon: 1 },
     { sectionId: id, name: "Projects", extra: true },
   ])
     expect(
@@ -662,7 +770,7 @@ it("real broker renames a section through the signed, confirmed narrow command",
       signal,
     ),
   ).toMatchObject({
-    sections: [{ id, name: "Projects", order: 0 }],
+    sections: [{ id, name: "Projects", icon: "🏢", order: 0 }],
     assignments: { alpha: id },
   });
   expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
@@ -670,6 +778,29 @@ it("real broker renames a section through the signed, confirmed narrow command",
     "/events",
     "/query",
   ]);
+  h.calls.length = 0;
+  const iconOnly = await h.transport.renameSidebarSection(
+    { sectionId: id, icon: "📚" },
+    signal,
+  );
+  expect(iconOnly.sections[0]).toMatchObject({
+    id,
+    name: "Projects",
+    icon: "📚",
+    order: 0,
+  });
+  expect(h.calls.map(({ url }) => new URL(url).pathname)).toEqual([
+    "/query",
+    "/events",
+    "/query",
+  ]);
+  h.calls.length = 0;
+  const removed = await h.transport.renameSidebarSection(
+    { sectionId: id, icon: null },
+    signal,
+  );
+  expect(removed.sections[0]).not.toHaveProperty("icon");
+  expect(removed.sections[0]).toMatchObject({ name: "Projects", order: 0 });
   h.calls.length = 0;
   await h.transport.renameSidebarSection(
     { sectionId: id, name: "Projects" },

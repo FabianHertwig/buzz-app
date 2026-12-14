@@ -6,6 +6,7 @@ import { createRelayProfiler } from "./profiling";
 import { foldMessages } from "./fold";
 import { PublishRejected, type OutgoingEvent } from "./outbox";
 import {
+  completeHeads,
   flush,
   keypair,
   message,
@@ -337,6 +338,8 @@ it("real session retries the same signed deletion and keeps the reaction removed
   owner.session.channels.ensure("c");
   const mine = reaction();
   live.receive([roster(relay, "c", [viewer.pubkey], 1), root, mine]);
+  completeHeads(wire, relay);
+  await flush();
   const id = owner.session.messages.remove([mine.id]);
   expect(owner.session.channels.window("c").rows[0]?.reactions).toEqual([]);
   await flush();
@@ -390,7 +393,7 @@ it.each(["channel", "dm", "thread"])(
     const publish = vi.fn(async (_event: RelayEvent) => {
       throw new PublishRejected("Nope");
     });
-    const connect = () => {
+    const connect = async () => {
       const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
       let live!: LiveCallbacks;
       const owner = createRelaySession(
@@ -418,6 +421,8 @@ it.each(["channel", "dm", "thread"])(
       owner.session.channels.ensure("c");
       live.receive(evidence.filter((event) => event.id !== mine.id));
       live.receive([mine]);
+      completeHeads(wire, relay);
+      await flush();
       const view =
         surface === "thread" ? owner.session.thread("c", root.id) : undefined;
       if (view) owners.push(view);
@@ -427,7 +432,7 @@ it.each(["channel", "dm", "thread"])(
           : owner.session.channels.window("c").rows[0];
       return { ...owner, live, row };
     };
-    const first = connect();
+    const first = await connect();
     expect(first.row()?.reactions[0]?.emoji?.url).toBe(
       "https://old.test/party.png",
     );
@@ -437,7 +442,7 @@ it.each(["channel", "dm", "thread"])(
     expect(first.session.outbox?.snapshot()[0]?.delivery).toBe("failed");
     const original = publish.mock.calls[0]?.[0];
     first.dispose();
-    const next = connect();
+    const next = await connect();
     await flush();
     await flush();
     const restored = next.session.outbox?.snapshot()[0]?.event;
@@ -489,6 +494,8 @@ it("real session publishes attributed-owner edits and deletion through its trust
     ],
   });
   live.receive([roster(relay, "c", [viewer.pubkey], 1), attributed]);
+  completeHeads(wire, relay);
+  await flush();
   expect(owner.session.channels.window("c").rows[0]?.authorId).toBe(
     viewer.pubkey,
   );
@@ -517,4 +524,115 @@ it("real session publishes attributed-owner edits and deletion through its trust
   if (!deletion) throw new Error("Missing published deletion");
   live.receive([deletion]);
   expect(owner.session.channels.window("c").rows).toEqual([]);
+});
+
+it("resolves pending reaction operations once per outbox snapshot and evidence revision, however many messages ask", () => {
+  const targets = Array.from({ length: 25 }, (_, index) =>
+    signed(viewer, {
+      kind: 7,
+      content: "👍",
+      created_at: 2 + index,
+      tags: [
+        ["e", index === 0 ? root.id : message(other, "c", `M${index}`, 1).id],
+        ["h", "c"],
+      ],
+    }),
+  );
+  const loaded = new Map<string, RelayEvent>(
+    targets.map((event) => [event.id, event]),
+  );
+  // Stands in for the session's retained-evidence revision.
+  let evidence = 0;
+  const find = vi.fn((id: string) => loaded.get(id));
+  const item = (
+    event: RelayEvent,
+    delivery: OutgoingEvent["delivery"],
+  ): OutgoingEvent => ({ event, delivery });
+  const deletions = targets.map((target) =>
+    signed(viewer, {
+      kind: 5,
+      content: "",
+      tags: [["e", target.id]],
+    }),
+  );
+  let snapshot: readonly OutgoingEvent[] = deletions.map((event) =>
+    item(event, "failed"),
+  );
+  const messages = createMessages(
+    {
+      ready: async () => {},
+      recovery: async () => undefined,
+      recover: async () => {},
+      acknowledge: async () => {},
+      supports: () => true,
+      send: () => "operation",
+      retry() {},
+      dismiss: async () => {},
+      snapshot: () => snapshot,
+      subscribe: () => () => {},
+      observeDismiss: () => () => {},
+      observeSend: () => () => {},
+    },
+    viewer.pubkey,
+    find,
+    () => [],
+    () => {},
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => `${evidence}`,
+  );
+  const rows = Array.from({ length: 200 }, (_, index) =>
+    index < targets.length
+      ? (targets[index]?.tags[0]?.[1] ?? "")
+      : `${index}`.padStart(64, "0"),
+  );
+  const ask = () =>
+    rows.map((id) => messages.unconfirmedReactions(snapshot, id));
+
+  const answers = ask();
+  expect(find).toHaveBeenCalledTimes(deletions.length);
+  // Unchanged snapshot and evidence: answered again without resolving.
+  ask();
+  expect(find).toHaveBeenCalledTimes(deletions.length);
+  expect(answers.filter((operations) => operations.length)).toHaveLength(
+    targets.length,
+  );
+  expect(answers[0]?.[0]?.event.id).toBe(deletions[0]?.id);
+
+  // A new snapshot is resolved again, and only what is still unconfirmed counts.
+  find.mockClear();
+  snapshot = [
+    item(deletions[0] as RelayEvent, "accepted"),
+    item(deletions[1] as RelayEvent, "sending"),
+    item(targets[2] as RelayEvent, "unknown"),
+  ];
+  const next = ask();
+  expect(find).toHaveBeenCalledTimes(1);
+  expect(next[0]).toEqual([]);
+  expect(next[1]?.map((entry) => entry.event.id)).toEqual([deletions[1]?.id]);
+  expect(next[2]?.map((entry) => entry.event.id)).toEqual([targets[2]?.id]);
+
+  // A deletion whose reaction was not loaded yet counts once it loads.
+  const late = signed(viewer, {
+    kind: 5,
+    content: "",
+    tags: [["e", "f".repeat(64)]],
+  });
+  snapshot = [item(late, "failed")];
+  expect(ask().every((operations) => !operations.length)).toBe(true);
+  // Its reaction loads in the same task, with no outbox change.
+  loaded.set("f".repeat(64), {
+    ...(targets[0] as RelayEvent),
+    id: "f".repeat(64),
+  });
+  evidence++;
+  expect(messages.unconfirmedReactions(snapshot, root.id)).toEqual([
+    item(late, "failed"),
+  ]);
 });

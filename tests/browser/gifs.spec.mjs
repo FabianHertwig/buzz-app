@@ -162,7 +162,7 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
     page.getByRole("tab", { name: "GIF", exact: true }),
   ).toBeVisible();
   await expect(picker).toBeVisible();
-  await expect(picker).toHaveCSS("border-radius", "24px");
+  await expect(picker).toHaveCSS("border-radius", "16px");
   await expect(picker).toHaveCSS("border-top-width", "1px");
   await expect(picker).not.toHaveCSS("box-shadow", "none");
   const emojiTab = page.getByRole("tab", { name: "Emoji", exact: true });
@@ -191,6 +191,7 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
     .locator("em-emoji-picker .scroll")
     .boundingBox();
   const emojiPickerBox = await picker.boundingBox();
+  const emojiPanelBox = await picker.getByRole("tabpanel").boundingBox();
   const emojiFooterBox = await picker
     .locator("em-emoji-picker #nav")
     .boundingBox();
@@ -291,7 +292,16 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   await expect(searchFrame).toHaveCSS("outline-style", "none");
   await expect(searchFrame).toHaveClass(/search-field/);
   await expect(searchFrame).toHaveCSS("background-color", "rgb(255, 255, 255)");
-  await expect(searchFrame).toHaveCSS("border-top-color", "rgb(128, 128, 128)");
+  // After a key press, the focused field shows keyboard focus as its border.
+  const focusBorder = await searchFrame.evaluate((element) => {
+    const probe = document.createElement("div");
+    probe.style.borderColor = "var(--border-focus)";
+    element.append(probe);
+    const color = getComputedStyle(probe).borderColor;
+    probe.remove();
+    return color;
+  });
+  await expect(searchFrame).toHaveCSS("border-top-color", focusBorder);
   await expect(search).toHaveCSS("color", "rgb(15, 15, 15)");
   await expect(search).toHaveCSS("font-family", /Inter Variable/);
   const gifSearchPosition = await searchFrame.boundingBox();
@@ -328,7 +338,11 @@ test("relay-backed GIF tab searches KLIPY and inserts URL-only media", async ({
   const gifResults = page.getByTestId("klipy-gif-grid").locator("..");
   const gifResultsBox = await gifResults.boundingBox();
   expect(gifResultsBox.y).toBeCloseTo(emojiResultsBox.y, 1);
-  expect(gifResultsBox.height).toBeCloseTo(emojiResultsBox.height, 1);
+  // Emoji results sit above their category bar and preview footer, GIFs above
+  // their attribution; the panel itself keeps the same box across tabs.
+  expect(await picker.getByRole("tabpanel").boundingBox()).toEqual(
+    emojiPanelBox,
+  );
   expect(await picker.boundingBox()).toEqual(emojiPickerBox);
   await expect(gifResults).toHaveCSS("scrollbar-width", "thin");
   await expect(gifResults).toHaveCSS(

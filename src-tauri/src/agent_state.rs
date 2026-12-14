@@ -73,18 +73,21 @@ impl AgentState {
             let Ok(text) = fs::read_to_string(entry.path()) else {
                 continue;
             };
-            match key {
-                Some(key) => {
-                    items.insert(key, text);
-                }
-                None => {
+            let (key, value) = match key {
+                Some(key) => (key, text),
+                None => match serde_json::from_str::<Hashed>(&text) {
                     // Skip a file whose key does not give its name.
-                    if let Ok(saved) = serde_json::from_str::<Hashed>(&text) {
-                        if file_name(&saved.key) == name {
-                            items.insert(saved.key.into_owned(), saved.value.into_owned());
-                        }
+                    Ok(saved) if !saved.key.is_empty() && hashed_name(&saved.key) == name => {
+                        (saved.key.into_owned(), saved.value.into_owned())
                     }
-                }
+                    _ => continue,
+                },
+            };
+            // Where a moved folder holds both of a key's names, `read`'s wins.
+            if file_name(dir, &key) == name {
+                items.insert(key, value);
+            } else {
+                items.entry(key).or_insert(value);
             }
         }
         Ok(items)
@@ -95,21 +98,16 @@ impl AgentState {
         if key.is_empty() {
             return Err("Invalid agent state key".into());
         }
-        let name = file_name(key);
-        let text = match fs::read_to_string(self.dir()?.join(&name)) {
-            Ok(text) => text,
-            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err("Could not read agent state".into()),
-        };
-        if !name.starts_with(HASHED) {
-            return Ok(Some(text));
+        let dir = self.dir()?;
+        let (name, other) = names(dir, key);
+        for name in std::iter::once(name).chain(other) {
+            match fs::read_to_string(dir.join(&name)) {
+                Ok(text) => return stored_value(&name, key, text).map(Some),
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(_) => return Err("Could not read agent state".into()),
+            }
         }
-        let saved =
-            serde_json::from_str::<Hashed>(&text).map_err(|_| "Could not read agent state")?;
-        if saved.key != key {
-            return Err("Invalid agent state key".into());
-        }
-        Ok(Some(saved.value.into_owned()))
+        Ok(None)
     }
 
     /// Saves `value` under `key`, or removes the key when `value` is `None`.
@@ -134,18 +132,32 @@ impl AgentState {
             return Err("Invalid agent state key".into());
         }
         let dir = self.dir()?;
-        let name = file_name(key);
+        let (name, other) = names(dir, key);
         let path = dir.join(&name);
+        // The key's file under the name it had when `dir`'s path was another
+        // length, as after the folder moved.
+        let other = other.map(|other| dir.join(other));
+        let remove = |path: &Path| match fs::remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => {
+                Err("Could not save agent state".to_owned())
+            }
+            _ => Ok(()),
+        };
+        // The other name first, so a failed delete never leaves it to
+        // bring back an older value.
         let Some(value) = value else {
-            return match fs::remove_file(&path) {
-                Err(error) if error.kind() != ErrorKind::NotFound => {
-                    Err("Could not save agent state".into())
-                }
-                _ => Ok(None),
-            };
+            other.as_deref().map_or(Ok(()), remove)?;
+            return remove(&path).map(|_| None);
         };
         if value.len() > VALUE_LIMIT {
             return Err("Agent state is too large".into());
+        }
+        if absent {
+            match self.read(key) {
+                Ok(Some(text)) => return Ok(Some(text)),
+                Ok(None) => {}
+                Err(_) => return Err("Could not save agent state".into()),
+            }
         }
         let hashed;
         let contents = if name.starts_with(HASHED) {
@@ -173,28 +185,79 @@ impl AgentState {
                 Ok(_) => Ok(None),
                 Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
                     let text = fs::read_to_string(&path)?;
-                    if !name.starts_with(HASHED) {
-                        return Ok(Some(text));
-                    }
-                    let saved = serde_json::from_str::<Hashed>(&text)
-                        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))?;
-                    Ok(Some(saved.value.into_owned()))
+                    stored_value(&name, key, text)
+                        .map(Some)
+                        .map_err(|error| std::io::Error::new(ErrorKind::InvalidData, error))
                 }
                 Err(error) => Err(error.error),
             }
-        })();
-        saved.map_err(|_| "Could not save agent state".into())
+        })()
+        .map_err(|_| "Could not save agent state".to_owned())?;
+        if let (false, Some(other)) = (absent, &other) {
+            remove(other)?;
+        }
+        Ok(saved)
     }
 }
 
-/// The file `key` is saved in: its encoded name, or `~` and the key's SHA-256
-/// when that name is too long.
-pub(crate) fn file_name(key: &str) -> String {
+/// The value a file named `name` holds for `key`.
+fn stored_value(name: &str, key: &str, text: String) -> Result<String, String> {
+    if !name.starts_with(HASHED) {
+        return Ok(text);
+    }
+    let saved = serde_json::from_str::<Hashed>(&text).map_err(|_| "Could not read agent state")?;
+    if saved.key != key {
+        return Err("Invalid agent state key".into());
+    }
+    Ok(saved.value.into_owned())
+}
+
+/// The names `key`'s file can have: [`file_name`] in `dir`, then the other
+/// one it had in a directory whose path was another length, if any: none
+/// when the encoded name is too long anywhere.
+fn names(dir: &Path, key: &str) -> (String, Option<String>) {
+    let name = file_name(dir, key);
+    let encoded = encode(key);
+    if encoded.len() > NAME_LIMIT {
+        return (name, None);
+    }
+    let other = if name.starts_with(HASHED) {
+        encoded
+    } else {
+        hashed_name(key)
+    };
+    (name, Some(other))
+}
+
+fn hashed_name(key: &str) -> String {
+    format!("{HASHED}{}", hex::encode(Sha256::digest(key.as_bytes())))
+}
+
+/// The file `key` is saved in, in `dir`: its encoded name, or `~` and the
+/// key's SHA-256 when that name is too long.
+pub(crate) fn file_name(dir: &Path, key: &str) -> String {
     let name = encode(key);
-    if name.len() <= NAME_LIMIT {
+    if name.len() <= NAME_LIMIT && fits(dir, &name) {
         return name;
     }
-    format!("{HASHED}{:x}", Sha256::digest(key.as_bytes()))
+    hashed_name(key)
+}
+
+/// Whether `dir` and `name` make a path Windows opens without long-path
+/// support: under `MAX_PATH`, 260 UTF-16 units including the final NUL.
+#[cfg(windows)]
+fn fits(dir: &Path, name: &str) -> bool {
+    use std::os::windows::ffi::OsStrExt as _;
+    dunce::simplified(dir)
+        .join(name)
+        .as_os_str()
+        .encode_wide()
+        .count()
+        < 260
+}
+#[cfg(not(windows))]
+fn fits(_: &Path, _: &str) -> bool {
+    true
 }
 
 /// A file name for `key`: bytes other than `A-Z a-z 0-9 . _ -` become `%XX`.
@@ -280,6 +343,55 @@ mod tests {
     }
 
     #[test]
+    fn prefers_the_encoded_name_and_clears_the_hashed_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Ok(dir.path().to_path_buf()));
+        let hashed = dir.path().join(hashed_name("key"));
+        let old = r#"{"key":"key","value":"old"}"#;
+        fs::write(&hashed, old).unwrap();
+        fs::write(dir.path().join(encode("key")), "new").unwrap();
+        assert_eq!(state.read("key").unwrap().as_deref(), Some("new"));
+        assert_eq!(state.load().unwrap()["key"], "new");
+        state.set("key", Some("newer")).unwrap();
+        assert!(!hashed.exists());
+        fs::write(&hashed, old).unwrap();
+        state.set("key", None).unwrap();
+        assert!(!hashed.exists());
+        assert_eq!(state.read("key").unwrap(), None);
+    }
+
+    /// With the hashed name current, `load` still prefers it, so precedence
+    /// holds whichever name the folder lists first.
+    #[cfg(windows)]
+    #[test]
+    fn prefers_the_hashed_name_where_it_is_current() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(root.path()).unwrap();
+        let key = "k".repeat(259 - dir.as_os_str().encode_wide().count());
+        assert!(file_name(&dir, &key).starts_with(HASHED));
+        let saved = serde_json::json!({ "key": key, "value": "new" }).to_string();
+        fs::write(dir.join(hashed_name(&key)), saved).unwrap();
+        fs::write(dir.join(encode(&key)), "old").unwrap();
+        let state = AgentState::new(Ok(dir));
+        assert_eq!(state.read(&key).unwrap().as_deref(), Some("new"));
+        assert_eq!(state.load().unwrap()[&key], "new");
+    }
+
+    /// A delete that fails on the other name keeps the current value.
+    #[test]
+    fn keeps_the_value_when_the_other_name_cannot_be_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = AgentState::new(Ok(dir.path().to_path_buf()));
+        state.set("key", Some("value")).unwrap();
+        let hashed = dir.path().join(hashed_name("key"));
+        fs::create_dir(&hashed).unwrap();
+        fs::write(hashed.join("file"), "x").unwrap();
+        assert!(state.set("key", None).is_err());
+        assert_eq!(state.read("key").unwrap().as_deref(), Some("value"));
+    }
+
+    #[test]
     fn names_round_trip() {
         for key in [
             "buzz.agents.v1",
@@ -313,12 +425,74 @@ mod tests {
         state.set("missing", None).unwrap();
         assert_eq!(state.load().unwrap().keys().collect::<Vec<_>>(), ["two"]);
         assert!(state.set("", Some("x")).is_err());
-        state.set(&"k".repeat(NAME_LIMIT), Some("x")).unwrap();
-        assert!(root
-            .path()
-            .join("state")
-            .join("k".repeat(NAME_LIMIT))
-            .exists());
+        let long = "k".repeat(NAME_LIMIT);
+        state.set(&long, Some("x")).unwrap();
+        let dir = root.path().join("state");
+        assert!(dir.join(file_name(&dir, &long)).exists());
+        #[cfg(not(windows))]
+        assert_eq!(file_name(&dir, &long), long);
+    }
+
+    /// On Windows a name is hashed once its full path would reach `MAX_PATH`.
+    #[cfg(windows)]
+    #[test]
+    fn hashes_names_whose_path_would_reach_max_path() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let dir = dunce::canonicalize(root.path()).unwrap().join("state");
+        let state = AgentState::new(Ok(dir.clone()));
+        let room = 259 - dir.as_os_str().encode_wide().count() - 1;
+        let (last, over) = ("k".repeat(room), "k".repeat(room + 1));
+        assert_eq!(file_name(&dir, &last), last);
+        assert!(file_name(&dir, &over).starts_with(HASHED));
+        for key in [&last, &over] {
+            assert_eq!(state.add(key, "1").unwrap(), None);
+            assert_eq!(state.add(key, "2").unwrap().as_deref(), Some("1"));
+            state.set(key, Some("3")).unwrap();
+            assert_eq!(state.read(key).unwrap().as_deref(), Some("3"));
+            assert_eq!(state.load().unwrap()[key.as_str()], "3");
+            state.set(key, None).unwrap();
+            assert_eq!(state.read(key).unwrap(), None);
+        }
+    }
+
+    /// A key keeps its value after its folder moves to a path of another
+    /// length, though its name in the new folder is the other one.
+    #[cfg(windows)]
+    #[test]
+    fn keeps_keys_whose_folder_moved_to_another_path_length() {
+        use std::os::windows::ffi::OsStrExt as _;
+        let root = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(root.path()).unwrap();
+        let (short, long) = (root.join("s"), root.join("s".repeat(20)));
+        let room = 259 - short.as_os_str().encode_wide().count() - 1;
+        let key = "k".repeat(room);
+        assert!(!file_name(&short, &key).starts_with(HASHED));
+        assert!(file_name(&long, &key).starts_with(HASHED));
+        for (from, to) in [(&short, &long), (&long, &short)] {
+            AgentState::new(Ok(from.clone()))
+                .set(&key, Some("0"))
+                .unwrap();
+            fs::rename(from, to).unwrap();
+            let state = AgentState::new(Ok(to.clone()));
+            state.set(&key, None).unwrap();
+            assert!(state.load().unwrap().is_empty());
+            fs::rename(to, from).unwrap();
+            AgentState::new(Ok(from.clone()))
+                .set(&key, Some("1"))
+                .unwrap();
+            fs::rename(from, to).unwrap();
+            assert_eq!(state.read(&key).unwrap().as_deref(), Some("1"));
+            assert_eq!(state.load().unwrap()[&key], "1");
+            assert_eq!(state.add(&key, "2").unwrap().as_deref(), Some("1"));
+            state.set(&key, Some("3")).unwrap();
+            assert_eq!(fs::read_dir(to).unwrap().count(), 1);
+            assert_eq!(state.read(&key).unwrap().as_deref(), Some("3"));
+            state.set(&key, None).unwrap();
+            assert_eq!(state.read(&key).unwrap(), None);
+            assert_eq!(fs::read_dir(to).unwrap().count(), 0);
+            fs::remove_dir(to).unwrap();
+        }
     }
 
     #[test]
@@ -349,14 +523,14 @@ mod tests {
             assert_eq!(state.read(&key).unwrap().as_deref(), Some("first"));
             state.set(&key, Some("second")).unwrap();
             assert_eq!(state.read(&key).unwrap().as_deref(), Some("second"));
-            let path = dir.join(file_name(&key));
+            let path = dir.join(file_name(&dir, &key));
             fs::remove_file(&path).unwrap();
             fs::create_dir(&path).unwrap();
             assert!(state.read(&key).is_err());
             fs::remove_dir(&path).unwrap();
         }
         let key = "k".repeat(NAME_LIMIT + 1);
-        let path = dir.join(file_name(&key));
+        let path = dir.join(file_name(&dir, &key));
         for text in ["not json", r#"{"key":"other","value":"x"}"#] {
             fs::write(&path, text).unwrap();
             assert!(state.read(&key).is_err());
@@ -379,7 +553,7 @@ mod tests {
         assert!(encode(&key).len() > NAME_LIMIT);
         for key in [key.as_str(), &":".repeat(86), &"k".repeat(NAME_LIMIT + 1)] {
             state.set(key, Some("{\"a\":1}")).unwrap();
-            let name = file_name(key);
+            let name = file_name(&dir, key);
             assert!(name.starts_with(HASHED) && name.len() == 65, "{name}");
             assert!(dir.join(&name).exists());
             assert_eq!(state.load().unwrap()[key], "{\"a\":1}");

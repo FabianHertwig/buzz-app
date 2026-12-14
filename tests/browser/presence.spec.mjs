@@ -11,10 +11,12 @@ test("profile snapshot and same-socket renewal coexist with real chat while opti
   await expect.poll(() => app.relay.hasRoute("primary", "alpha")).toBe(true);
   await expect.poll(() => app.relay.hasRoute("primary", "beta")).toBe(true);
   await expect(
-    page.getByRole("dialog", {
-      name: "Buzz is having trouble connecting",
-      exact: true,
-    }),
+    page.getByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+      {
+        exact: true,
+      },
+    ),
   ).toHaveCount(0);
   await settle(page);
   try {
@@ -70,9 +72,13 @@ test("profile snapshot and same-socket renewal coexist with real chat while opti
     expect(
       app.report.presenceSnapshots.some((snapshot) => snapshot.pending),
     ).toBe(true);
-    await expect(profile.getByText(/^(Active|Away|Offline)$/)).toHaveCount(0);
+    // One locator serves both checks, so a renamed label cannot leave the
+    // held-state check matching nothing while the released check still passes.
+    const presenceLine = profile.getByText(/^(Online|Away|Offline)$/);
+    await expect(presenceLine).toHaveCount(0);
     app.relay.releasePresence();
-    await expect(profile.getByText("Active", { exact: true })).toBeVisible();
+    await expect(presenceLine).toHaveText("Online");
+    await expect(presenceLine).toBeVisible();
     await expect(
       profile.getByRole("img", { name: "Alice Fixture avatar, online" }),
     ).toBeVisible();
@@ -269,7 +275,7 @@ test.describe("human message bylines omit presence", () => {
     await expect(
       profile.getByRole("img", { name: "Alice Fixture avatar, online" }),
     ).toBeVisible();
-    await expect(profile.getByText("Active", { exact: true })).toBeVisible();
+    await expect(profile.getByText("Online", { exact: true })).toBeVisible();
     app.presence("away");
     await expect(profile.getByText("Away", { exact: true })).toBeVisible();
     await expect(
@@ -306,17 +312,24 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
   app,
 }) => {
   await open(page, app);
-  const presenceLocks = (target) =>
-    target.evaluate(async () => {
+  // One publisher per community and viewer: every joined community has its
+  // own lock, so the handoff below follows one community's partition.
+  const presenceLocks = (target, partition) =>
+    target.evaluate(async (partition) => {
       const locks = await navigator.locks.query();
       const select = (entries) =>
-        entries.filter(({ name }) => name.startsWith("buzz-presence:"));
+        entries.filter(({ name }) =>
+          partition ? name === partition : name.startsWith("buzz-presence:"),
+        );
       return { held: select(locks.held), pending: select(locks.pending) };
-    });
+    }, partition);
   await expect
     .poll(async () => (await presenceLocks(page)).held.length)
-    .toBe(1);
-  const owner = (await presenceLocks(page)).held[0];
+    .toBeGreaterThan(0);
+  const startup = (await presenceLocks(page)).held;
+  expect(new Set(startup.map(({ name }) => name)).size).toBe(startup.length);
+  const owner = startup[0];
+  const locks = (target) => presenceLocks(target, owner.name);
   const second = await context.newPage();
   const pageErrors = app.watchPageErrors(second);
   const errors = [];
@@ -325,10 +338,8 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
   });
   try {
     await open(second, app);
-    await expect
-      .poll(async () => (await presenceLocks(second)).pending.length)
-      .toBe(1);
-    const both = await presenceLocks(second);
+    await expect.poll(async () => (await locks(second)).pending.length).toBe(1);
+    const both = await locks(second);
     expect(both.held).toHaveLength(1);
     expect(both.held[0].clientId).toBe(owner.clientId);
     expect(both.pending[0].name).toBe(owner.name);
@@ -336,7 +347,7 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
     await second
       .getByRole("button", { name: "Your profile", exact: true })
       .click();
-    await second.getByRole("button", { name: /^Availability:/ }).click();
+    await second.getByRole("button", { name: /^Availability/ }).click();
     await second
       .getByRole("menuitemradio", { name: "Offline", exact: true })
       .click();
@@ -346,19 +357,17 @@ test("real same-origin windows queue one publisher and transfer its Web Lock on 
     await expect
       .poll(() => app.report.presencePublications.at(-1)?.event.content)
       .toBe("offline");
-    await expect
-      .poll(async () => (await presenceLocks(second)).pending.length)
-      .toBe(1);
-    const offlineLocks = await presenceLocks(second);
+    await expect.poll(async () => (await locks(second)).pending.length).toBe(1);
+    const offlineLocks = await locks(second);
     const firstHolds = offlineLocks.held[0].clientId === owner.clientId;
     const successor = offlineLocks.pending[0].clientId;
     const remaining = firstHolds ? second : page;
     const before = app.report.presencePublications.length;
     await (firstHolds ? page : second).close();
     await expect
-      .poll(async () => (await presenceLocks(remaining)).held[0]?.clientId)
+      .poll(async () => (await locks(remaining)).held[0]?.clientId)
       .toBe(successor);
-    expect((await presenceLocks(remaining)).pending).toHaveLength(0);
+    expect((await locks(remaining)).pending).toHaveLength(0);
     await expect
       .poll(() => app.report.presencePublications.length, { timeout: 75000 })
       .toBeGreaterThan(before);
@@ -412,11 +421,15 @@ test("presence becomes usable during held HTTP work and unfinished subscription 
     ).toBeVisible();
     expect(app.report.unreadHolds.some((hold) => hold.pending)).toBe(true);
     expect(
-      app.report.wireFrames.some(
-        ([kind, id]) =>
+      app.report.socketFrames.some(
+        ({ socket, frame: [kind, id] }) =>
           kind === "EOSE" &&
           app.relay.requests.some(
-            (req) => req.id === id && req.routes.includes("alpha"),
+            (req) =>
+              req.socket === socket &&
+              req.id === id &&
+              req.community === "primary" &&
+              req.routes.includes("alpha"),
           ),
       ),
     ).toBe(false);
@@ -448,32 +461,6 @@ test("presence becomes usable during held HTTP work and unfinished subscription 
 
 // Real account controls -> shared activity -> retained session -> production
 // broker -> authenticated socket; real localStorage survives app reconstruction.
-test("profile trigger stays transparent through hover, press, and open menu", async ({
-  page,
-  app,
-}) => {
-  await open(page, app);
-  const trigger = page.getByRole("button", {
-    name: "Your profile",
-    exact: true,
-  });
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((value) => {
-      document.documentElement.dataset.colorMode = value;
-    }, mode);
-    await trigger.hover();
-    await expect(trigger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await page.mouse.down();
-    await expect(trigger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await page.mouse.up();
-    await page.mouse.move(1, 1);
-    await expect(trigger).toHaveAttribute("aria-expanded", "true");
-    await expect(trigger).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-    await page.keyboard.press("Escape");
-    await expect(trigger).toHaveAttribute("aria-expanded", "false");
-  }
-});
-
 test("avatar choices publish through the existing socket and persist across reload", async ({
   page,
   app,

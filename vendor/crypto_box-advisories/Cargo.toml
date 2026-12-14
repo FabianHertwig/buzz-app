@@ -1,0 +1,13 @@
+# Gives the vendored crypto_box release a crates.io identity so the existing
+# cargo-deny advisory check can match it. Not built or shipped; see
+# scripts/check-vendored-advisories.mjs. Remove with vendor/crypto_box.
+[package]
+name = "crypto-box-advisories"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+crypto_box = "=0.9.1"

@@ -23,7 +23,7 @@ import { setAttention, type AgentRecord } from "./store";
 export const ABSENT = "object-v1:absent";
 /** The most stored attention an agent can write for itself, so that one agent
  * cannot fill the device storage that every agent's settings share. */
-export const AGENT_BYTES = 256 * 1024;
+export const AGENT_BYTES = 1024 * 1024;
 /** The shortest interval an agent can give a timer. Each run is a new Claude
  * turn, so a faster timer only queues turns it cannot run. */
 export const MIN_INTERVAL_SECS = 60;
@@ -91,6 +91,34 @@ export type WatchFilter = Readonly<{
   /** Case-sensitive, over ids and names. */
   search?: string;
 }>;
+/** One wake a watch or timer has running, queued or held (wake_list). */
+export type WakeSummary = Readonly<{
+  /** Names it while it waits; a timer's names its occurrence. */
+  id: string;
+  /** The watch or timer it is for. */
+  watch: string;
+  interest_id: string;
+  /** "event" is one live event, "catch-up" events missed while offline. */
+  kind: "event" | "catch-up" | "source" | "timer";
+  state: "running" | "queued" | "held";
+  /** What a queued or held wake waits for. */
+  reason?: string;
+  /** The events it wakes for. */
+  events?: readonly string[];
+  /** A running wake's start, in Unix seconds. */
+  started_at?: number;
+  /** A timer occurrence's due time, in Unix seconds. */
+  due_at?: number;
+}>;
+export type WakeFilter = Readonly<{ interest?: string; watch?: string }>;
+export type WakeList = Readonly<{
+  /** Why no wake starts now, when one reason stops them all. */
+  paused?: string;
+  wakes: readonly WakeSummary[];
+  /** Events heard but not yet matched to watches: held until a channel's
+   * roster is confirmed, or replayed and waiting for room. */
+  unmatched?: number;
+}>;
 
 function timerObject(
   record: AgentRecord,
@@ -141,7 +169,7 @@ export function objectAt(
   return timerObject(record, parsed.id, value, now);
 }
 
-function canonical(value: unknown): unknown {
+export function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value && typeof value === "object")
     return Object.fromEntries(
@@ -269,6 +297,8 @@ export type WriteOptions = Readonly<{
   /** A timer rearm: its deadline is set from `armed_at` even when that is
    * unchanged, keeping the occurrences used. */
   rearm?: boolean;
+  /** Internal helpers may transfer a watch atomically, scoped to its current Interest. */
+  move?: boolean;
 }>;
 
 /** The record after one checked write: replaces (or with `null` removes) the
@@ -277,7 +307,7 @@ export async function checkedWrite(
   record: AgentRecord,
   slug: string,
   value: AttentionValue | null,
-  { expected, interest, rearm }: WriteOptions,
+  { expected, interest, rearm, move }: WriteOptions,
   now: number,
 ): Promise<AgentRecord> {
   const parsed = parseSlug(slug);
@@ -293,6 +323,7 @@ export async function checkedWrite(
   // An interval the owner set stays editable; the agent cannot set a new one.
   if (
     value?.type === "timer" &&
+    value.interval_secs !== undefined &&
     value.interval_secs < MIN_INTERVAL_SECS &&
     !(was?.type === "timer" && was.interval_secs === value.interval_secs)
   )
@@ -309,7 +340,10 @@ export async function checkedWrite(
     );
   const prior = record.attention[slug]?.value;
   checkScope(record, slug, value, interest);
-  if ((await token(objectAt(record, slug, now))) !== expected)
+  const current = objectAt(record, slug, now);
+  // Removing what is already gone is done, whatever token it carries: a
+  // retried remove whose first call succeeded must not report a conflict.
+  if (!(value === null && !current) && (await token(current)) !== expected)
     throw new AttentionError(
       "conflict",
       prior
@@ -337,7 +371,8 @@ export async function checkedWrite(
     value &&
     prior.type !== "interest" &&
     value.type !== "interest" &&
-    prior.interest_id !== value.interest_id
+    prior.interest_id !== value.interest_id &&
+    !move
   )
     throw new AttentionError(
       "invalid-operation",

@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
+import { Context } from "@deepseek-ai/cordis";
 import { formatPublicKey } from "../../shared/identity/public-key";
 import {
   act,
@@ -10,50 +11,140 @@ import {
   within,
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { createRef, use } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { ConversationHostServices } from "../../features/conversation/ConversationHost";
-import type { ConversationExtensions } from "../../features/conversation/contracts";
+import type {
+  ConversationExtensions,
+  ConversationWorkspaceHandle,
+} from "../../features/conversation/contracts";
+import { LinkThreadTabContext } from "../../features/conversation/LinkLabelContext";
+import { MessageMarkdown } from "../../features/messages/MessageMarkdown";
 import { setThreadPlacementPreference } from "../../features/messages/thread-preferences";
+import { PanelsService } from "../../features/panels/service";
+import type { ChannelMessage } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
 import type { ConversationTab as Tab } from "./useChannelTabState";
-import { PageTabs, type PageTabOptions, type PageTabTarget } from "./PageTabs";
+import {
+  ConversationWorkspace,
+  PageTabs,
+  type PageTabOptions,
+  type PageTabTarget,
+} from "./PageTabs";
+
+const panelTarget = "example-plugin://task/123";
+const panelLinkMessage: ChannelMessage = {
+  id: "panel-link-message",
+  channelId: "alpha",
+  authorId: "author",
+  content: `[Open task](${panelTarget})`,
+  createdAt: 1,
+  mentions: [],
+  participants: [],
+  attachments: [],
+  reactions: [],
+  replyCount: 0,
+  emoji: [],
+};
 
 // The tab's own conversation has its mounted suite; this owner places it.
-vi.mock("./ConversationTab", () => ({
-  ConversationTab: ({
-    tab,
-    channel,
-    visit,
+vi.mock("./ConversationTab", async () => {
+  const hold = await import("../../features/messages/reply-hold");
+  // What the tab's own composer reads, as the real tab claims it.
+  const Composer = () => {
+    const { composerDefault } = hold.useReplyHold();
+    return composerDefault ? (
+      <p>Composer addressed to {composerDefault}</p>
+    ) : null;
+  };
+  return {
+    ConversationTab: ({
+      tab,
+      channel,
+      visit,
+      onResolvedRoot,
+      parent,
+      intro,
+      trailing,
+      canOpenLink,
+      openLink,
+      sheet,
+    }: {
+      intro?: import("react").ReactNode;
+      trailing?: { content(state: object): import("react").ReactNode };
+      tab: Tab;
+      channel: { name: string };
+      visit: boolean;
+      onResolvedRoot?: (rootId: string) => void;
+      parent?: { label: string; open(): void };
+      canOpenLink(target: string): boolean;
+      openLink(target: string): boolean;
+      sheet?: import("react").ReactNode;
+    }) => (
+      <div
+        data-tab={tab.id}
+        data-message={tab.messageId}
+        data-reveal={tab.revealRequest}
+        data-mark-read={tab.kind === "conversation" ? tab.markRead : undefined}
+        data-focus={tab.focusRequest}
+        data-reply={tab.kind === "thread" ? tab.replyRequest : undefined}
+      >
+        {intro}
+        {tab.kind} in {channel.name}
+        {trailing?.content({ expanded: false, toggle() {} })}
+        {tab.messageId === panelLinkMessage.id && (
+          <MessageMarkdown
+            row={panelLinkMessage}
+            media={() => undefined}
+            canOpenLink={canOpenLink}
+            onOpenLink={openLink}
+          />
+        )}
+        {!visit && " unvisited"}
+        {onResolvedRoot && (
+          <button type="button" onClick={() => onResolvedRoot("older")}>
+            Resolve root
+          </button>
+        )}
+        {parent && (
+          <button type="button" onClick={parent.open}>
+            {parent.label}
+          </button>
+        )}
+        <hold.ClaimMainDraft>
+          <hold.MainComposer>
+            <Composer />
+          </hold.MainComposer>
+        </hold.ClaimMainDraft>
+        {sheet}
+      </div>
+    ),
+  };
+});
+// The sheet draws itself over a mounted composer; this owner decides it shows.
+vi.mock("./InlineThreadSheet", () => ({
+  InlineThreadSheet: ({
+    channelId,
+    rootId,
+    messageId,
+    close,
     onResolvedRoot,
-    parent,
   }: {
-    tab: Tab;
-    channel: { name: string };
-    visit: boolean;
+    channelId: string;
+    rootId: string;
+    messageId?: string;
+    close(): void;
     onResolvedRoot?: (rootId: string) => void;
-    parent?: { label: string; open(): void };
   }) => (
-    <p
-      data-tab={tab.id}
-      data-message={tab.messageId}
-      data-reveal={tab.revealRequest}
-      data-mark-read={tab.kind === "conversation" ? tab.markRead : undefined}
-      data-focus={tab.focusRequest}
-      data-reply={tab.kind === "thread" ? tab.replyRequest : undefined}
-    >
-      {tab.kind} in {channel.name}
-      {!visit && " unvisited"}
-      {onResolvedRoot && (
-        <button type="button" onClick={() => onResolvedRoot("older")}>
-          Resolve root
-        </button>
-      )}
-      {parent && (
-        <button type="button" onClick={parent.open}>
-          {parent.label}
-        </button>
-      )}
-    </p>
+    <section aria-label="Inline thread">
+      {`${rootId} in ${channelId} at ${messageId ?? rootId}`}
+      <button type="button" onClick={close}>
+        Close thread
+      </button>
+      <button type="button" onClick={() => onResolvedRoot?.("root")}>
+        Resolve root
+      </button>
+    </section>
   ),
 }));
 beforeEach(() => {
@@ -77,6 +168,9 @@ function fixture(visits?: boolean) {
     { id: "alpha", name: "alpha" },
     { id: "beta", name: "beta" },
     { id: "pending", name: "pending", cached: true },
+    // Joined, but not shown in a channel list.
+    { id: "archive", name: "archive", archived: true },
+    { id: "guest", name: "guest", readOnly: true, viewerRole: "guest" },
     { id: "dm", name: "Alice", channelType: "dm" },
     {
       id: "group",
@@ -95,6 +189,7 @@ function fixture(visits?: boolean) {
   const available: never[] = [];
   const session = {
     viewer: "viewer",
+    outbox: { supports: () => true },
     channels: {
       ensureList: () => () => {},
       subscribeList: () => () => {},
@@ -107,13 +202,14 @@ function fixture(visits?: boolean) {
       ensure: () => Promise.resolve(),
     },
   } as unknown as RelaySession;
-  const connection = { status: "ready", session };
+  const connection = { status: "ready", session, scope: "origin:viewer" };
   const host = {
     relay: { snapshot: () => connection },
     panels: {
       snapshot: () => available,
       subscribe: () => () => {},
       resolve: () => undefined,
+      handleOpenRequests: () => () => {},
     },
     navigation: { open: vi.fn() },
   } as unknown as ConversationHostServices;
@@ -122,6 +218,13 @@ function fixture(visits?: boolean) {
   let close: (target: PageTabTarget) => boolean = () => false;
   let isOpen: (target: PageTabTarget) => boolean = () => false;
   const openers = new Set<typeof open>();
+  // What a message link's Open link calls for a thread in another channel.
+  let link: (channelId: string, rootId: string) => boolean = () => false;
+  function Links() {
+    const linked = use(LinkThreadTabContext);
+    link = (channelId, rootId) => !!linked?.(channelId, rootId, rootId);
+    return null;
+  }
   render(
     <PageTabs
       id="switchboard"
@@ -137,11 +240,18 @@ function fixture(visits?: boolean) {
         close = closer;
         isOpen = opened;
         openers.add(next);
-        return <p>Chat list</p>;
+        return (
+          <>
+            <p>Chat list</p>
+            <Links />
+          </>
+        );
       }}
     </PageTabs>,
   );
   return {
+    host,
+    session,
     openers,
     navigation: host.navigation,
     open(target: PageTabTarget, options?: PageTabOptions) {
@@ -152,6 +262,13 @@ function fixture(visits?: boolean) {
       return opened;
     },
     isOpen: (target: PageTabTarget) => isOpen(target),
+    link(channelId: string, rootId: string) {
+      let opened = false;
+      act(() => {
+        opened = link(channelId, rootId);
+      });
+      return opened;
+    },
     close(target: PageTabTarget) {
       let closed = false;
       act(() => {
@@ -204,6 +321,25 @@ it("replaces the last opened tab unless asked to keep it", () => {
   // Pages can depend on one opener across the renders its tabs cause.
   expect(page.openers.size).toBe(1);
 });
+
+// A thread tab reads its channel; only a conversation tab, which mounts a
+// composer, needs one the viewer can post in. Neither kind of channel is in
+// the page's own rows: the sidebar leaves an archived channel out.
+it.each(["archive", "guest"])(
+  "opens a thread of the %s channel from a row and from a link, but not its conversation",
+  (channelId) => {
+    const page = fixture();
+    expect(page.open({ channelId })).toBe(false);
+    expect(page.open({ channelId, threadId: "root" })).toBe(true);
+    expect(screen.getByText(`thread in ${channelId}`)).toBeVisible();
+    expect(page.close({ channelId, threadId: "root" })).toBe(true);
+    // Under Inline, Open link opens as a click does, so only a pane
+    // setting opens its tab here.
+    setThreadPlacementPreference("side");
+    expect(page.link(channelId, "root")).toBe(true);
+    expect(screen.getByText(`thread in ${channelId}`)).toBeVisible();
+  },
+);
 
 it("gives each conversation tab its sidebar icon", () => {
   const page = fixture();
@@ -349,8 +485,7 @@ it("names a thread's conversation inside it, linking where the menu's Open in ch
     kind: "conversation",
     scope: { viewer: "viewer", communityOrigin: "origin" },
     channelId: "alpha",
-    messageId: "reply",
-    threadRootId: "root",
+    messageId: "root",
     context: "channel",
   });
   page.open({ channelId: "dm", threadId: "root" });
@@ -387,8 +522,7 @@ it("opens a tab's conversation in its channel from the tab's menu", async () => 
     kind: "conversation",
     scope,
     channelId: "alpha",
-    messageId: "reply",
-    threadRootId: "root",
+    messageId: "root",
     context: "channel",
   });
   page.open({ channelId: "beta" });
@@ -407,4 +541,315 @@ it("opens a tab's conversation in its channel from the tab's menu", async () => 
       channelId: "beta",
     }),
   );
+  // A DM's menu names where it goes.
+  page.open({ channelId: "dm" });
+  await user.pointer({
+    keys: "[MouseRight]",
+    target: screen.getByRole("tab", { name: /Alice/ }),
+  });
+  await user.click(await screen.findByRole("menuitem", { name: "Open in DM" }));
+  await vi.waitFor(() =>
+    expect(page.navigation.open).toHaveBeenLastCalledWith({
+      version: 1,
+      kind: "conversation",
+      scope,
+      channelId: "dm",
+    }),
+  );
 });
+
+it("a workspace owns its main reader, intro, menu, and no initial detail", async () => {
+  const user = userEvent.setup();
+  const f = fixture();
+  cleanup();
+  const source = vi.fn();
+  render(
+    <ConversationWorkspace
+      id="task"
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId: "alpha", threadId: "root" }}
+      label="Task"
+      host={f.host}
+      intro={<a href="buzz://channel/alpha">Source channel: #alpha</a>}
+      actions={[{ label: "View in source channel", run: source }]}
+    />,
+  );
+  expect(screen.queryByText("Chat list")).toBeNull();
+  expect(screen.getByText("thread in alpha", { exact: false })).toBeVisible();
+  expect(
+    screen.getByRole("link", { name: "Source channel: #alpha" }),
+  ).toBeVisible();
+  expect(screen.queryAllByRole("tablist")).toHaveLength(1);
+  await user.click(
+    screen.getByRole("button", { name: "Conversation actions" }),
+  );
+  await user.click(
+    await screen.findByRole("menuitem", { name: "View in source channel" }),
+  );
+  expect(source).toHaveBeenCalledOnce();
+});
+
+it("a workspace gives its trailing content to its main reader", () => {
+  const f = fixture();
+  cleanup();
+  render(
+    <ConversationWorkspace
+      id="task"
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId: "alpha" }}
+      label="Task"
+      host={f.host}
+      trailing={{ restHeight: 100, content: () => <p>Decision card</p> }}
+    />,
+  );
+  expect(screen.getByText("Decision card")).toBeVisible();
+});
+
+it("a workspace gives its composerDefault to its main reader's composer", () => {
+  const f = fixture();
+  cleanup();
+  const workspace = (composerDefault?: string) => (
+    <ConversationWorkspace
+      id="task"
+      session={f.session}
+      scope="origin:viewer"
+      target={{ channelId: "alpha", threadId: "root" }}
+      label="Task"
+      host={f.host}
+      composerDefault={composerDefault}
+    />
+  );
+  const view = render(workspace("a".repeat(64)));
+  expect(
+    screen.getByText(`Composer addressed to ${"a".repeat(64)}`),
+  ).toBeVisible();
+  view.rerender(workspace("b".repeat(64)));
+  expect(
+    screen.getByText(`Composer addressed to ${"b".repeat(64)}`),
+  ).toBeVisible();
+  view.rerender(workspace());
+  expect(screen.queryByText(/Composer addressed to/)).toBeNull();
+});
+
+it("updates links in the main reader when a panel is added or removed", async () => {
+  const f = fixture();
+  cleanup();
+  const root = new Context();
+  root.provide("pluginStatus", {
+    isActive: () => true,
+    subscribe: () => () => {},
+  });
+  const panels = new PanelsService(root);
+  try {
+    render(
+      <ConversationWorkspace
+        id="panel-links"
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "alpha", messageId: panelLinkMessage.id }}
+        label="Task"
+        host={{ ...f.host, panels }}
+      />,
+    );
+    expect(screen.getByText("Open task")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
+    const plugin = root.extend({
+      pluginOwner: { id: "tasks", revision: "one" },
+    });
+    const fiber = plugin.plugin((ctx) => {
+      ctx.panels.register({
+        id: "task",
+        title: "Task details",
+        matches: (target) => target === panelTarget,
+        component: () => <p>Task details panel</p>,
+      });
+    });
+    await act(() => fiber.await());
+    fireEvent.click(screen.getByRole("link", { name: "Open task" }));
+    expect(await screen.findByText("Task details panel")).toBeVisible();
+    await act(() => fiber.dispose());
+    expect(screen.queryByText("Task details panel")).toBeNull();
+    expect(screen.getByText("Open task")).toBeVisible();
+    expect(screen.queryByRole("link", { name: "Open task" })).toBeNull();
+  } finally {
+    cleanup();
+    await root.fiber.dispose();
+  }
+});
+
+it.each([
+  ["channel", { channelId: "alpha" }, "conversation in alpha"],
+  ["thread", { channelId: "alpha", threadId: "root" }, "thread in alpha"],
+] as const)(
+  "a workspace docks its aside beside a %s reader",
+  (_, target, label) => {
+    const f = fixture();
+    cleanup();
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
+      new DOMRect(0, 0, 1200, 600),
+    );
+    render(
+      <ConversationWorkspace
+        id="task"
+        session={f.session}
+        scope="origin:viewer"
+        target={target}
+        label="Task"
+        host={f.host}
+        aside={<aside aria-label="Task dashboard" />}
+        asideWidth={280}
+      />,
+    );
+    const reader = screen.getByText(label, { exact: false });
+    const aside = screen.getByRole("complementary", { name: "Task dashboard" });
+    expect(reader.parentElement?.nextElementSibling).toBe(aside.parentElement);
+    expect(aside.parentElement).toHaveStyle({ inlineSize: "280px" });
+    expect(screen.getByRole("tabpanel")).toContainElement(aside);
+  },
+);
+
+it.each([false, true])(
+  "a workspace shows its header actions before the actions menu (menu=%s)",
+  (menu) => {
+    const f = fixture();
+    cleanup();
+    render(
+      <ConversationWorkspace
+        id="task"
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "alpha" }}
+        label="Task"
+        host={f.host}
+        headerActions={<button type="button">Dashboard</button>}
+        {...(menu && { actions: [{ label: "Archive", run() {} }] })}
+      />,
+    );
+    const header = screen.getByRole("banner");
+    expect(
+      within(header)
+        .getAllByRole("button")
+        .map(
+          (button) => button.getAttribute("aria-label") ?? button.textContent,
+        )
+        .filter(
+          (name) => name === "Dashboard" || name === "Conversation actions",
+        ),
+    ).toEqual(menu ? ["Dashboard", "Conversation actions"] : ["Dashboard"]);
+  },
+);
+
+it.each([false, true])(
+  "a workspace requests composer focus unless another editor owns it (editing=%s)",
+  (editing) => {
+    const f = fixture();
+    cleanup();
+    render(
+      editing ? (
+        <input aria-label="Chat name" />
+      ) : (
+        <button type="button">Open task</button>
+      ),
+    );
+    screen.getByRole(editing ? "textbox" : "button").focus();
+    render(
+      <ConversationWorkspace
+        id="task"
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "alpha" }}
+        label="Task"
+        host={f.host}
+      />,
+    );
+    const reader = screen.getByText("conversation in alpha", { exact: false });
+    if (editing) expect(reader).not.toHaveAttribute("data-focus");
+    else expect(reader).toHaveAttribute("data-focus", "1");
+  },
+);
+
+it.each(["inline", "side"] as const)(
+  "a workspace's openMessage shows a message where %s threads go, refuses one the viewer can't read, and closeMessage closes only a sheet",
+  (placement) => {
+    setThreadPlacementPreference(placement);
+    const f = fixture();
+    cleanup();
+    const workspace = createRef<ConversationWorkspaceHandle>();
+    render(
+      <ConversationWorkspace
+        ref={workspace}
+        id="task"
+        session={f.session}
+        scope="origin:viewer"
+        target={{ channelId: "alpha" }}
+        label="Task"
+        host={f.host}
+      />,
+    );
+    const openMessage = (target: {
+      channelId: string;
+      messageId: string;
+      threadRootId?: string;
+    }) => {
+      let opened: boolean | undefined;
+      act(() => {
+        opened = workspace.current?.openMessage(target);
+      });
+      return opened;
+    };
+    expect(openMessage({ channelId: "missing", messageId: "reply" })).toBe(
+      false,
+    );
+    expect(
+      openMessage({
+        channelId: "beta",
+        messageId: "reply",
+        threadRootId: "root",
+      }),
+    ).toBe(true);
+    if (placement === "inline") {
+      expect(
+        screen.getByRole("region", { name: "Inline thread" }),
+      ).toHaveTextContent("root in beta at reply");
+      expect(screen.getAllByRole("tablist")).toHaveLength(1);
+      act(() => workspace.current?.closeMessage());
+      expect(
+        screen.queryByRole("region", { name: "Inline thread" }),
+      ).toBeNull();
+      expect(
+        screen.getByText("conversation in alpha", { exact: false }),
+      ).toBeVisible();
+      // Without its root, a reply reads as the root until the thread finds
+      // the real one, and stays the message the sheet opens at.
+      expect(openMessage({ channelId: "beta", messageId: "reply" })).toBe(true);
+      fireEvent.click(screen.getByRole("button", { name: "Resolve root" }));
+      expect(
+        screen.getByRole("region", { name: "Inline thread" }),
+      ).toHaveTextContent("root in beta at reply");
+      act(() => workspace.current?.closeMessage());
+    } else {
+      act(() => workspace.current?.closeMessage());
+      expect(
+        screen.queryByRole("region", { name: "Inline thread" }),
+      ).toBeNull();
+      const beside = screen
+        .getAllByRole("tablist")
+        .find((list) => list.getAttribute("aria-label") !== "Task tabs");
+      expect(
+        within(beside as HTMLElement)
+          .getAllByRole("tab")
+          .map((tab) => tab.textContent),
+      ).toEqual([expect.stringContaining("Root text")]);
+      // A message whose thread already has a tab opens in it, not in a new
+      // conversation tab.
+      expect(openMessage({ channelId: "beta", messageId: "root" })).toBe(true);
+      expect(
+        within(beside as HTMLElement)
+          .getAllByRole("tab")
+          .map((tab) => tab.textContent),
+      ).toEqual([expect.stringContaining("Root text")]);
+    }
+  },
+);

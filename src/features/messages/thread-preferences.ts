@@ -1,19 +1,30 @@
 import { useSyncExternalStore } from "react";
 import type { DeviceSetting } from "../../shared/device-settings";
 
-export type ThreadPlacement = "main" | "side";
+/** inline opens threads, profiles and link panels as dialogs over the view
+ * they were opened from instead of as tabs; main and side open them in a tab
+ * in that pane. `placeOpening` is where that choice is made. */
+export type ThreadPlacement = "inline" | "main" | "side";
 const preferenceKey = "buzz-thread-placement.v1";
 const changedEvent = "buzz-thread-placement-changed";
 let unsavedPreference: ThreadPlacement | undefined;
 
-/** Device-local default for new tabs, never an instruction to move existing ones. */
+/** Device-local default for new openings, never an instruction to move
+ * existing tabs. Inline unless the viewer chose a pane; the first inline
+ * thread's intro is where they can opt out. */
 export function threadPlacementPreference(): ThreadPlacement {
   if (unsavedPreference !== undefined) return unsavedPreference;
   try {
-    return localStorage.getItem(preferenceKey) === "main" ? "main" : "side";
+    const saved = localStorage.getItem(preferenceKey);
+    return saved === "main" || saved === "side" ? saved : "inline";
   } catch {
-    return "side";
+    return "inline";
   }
+}
+/** The pane a new thread tab opens in. Inline is not a pane: a thread that
+ * still opens as a tab, as a link does, opens in the side pane. */
+export function threadTabPane(): "main" | "side" {
+  return threadPlacementPreference() === "main" ? "main" : "side";
 }
 function subscribe(listener: () => void) {
   const storage = (event: StorageEvent) => {
@@ -49,12 +60,13 @@ export function setThreadPlacementPreference(value: ThreadPlacement): void {
 }
 
 /** Thread placement as a device setting. */
-export const threadPlacementSetting: DeviceSetting = {
+export const threadPlacementSetting = {
   key: "conversations.thread_placement",
-  description: "Where new thread tabs open: the side pane or the main pane.",
-  schema: { type: "string", enum: ["side", "main"] },
+  description:
+    "Where new threads open: inline over the conversation, or in a tab in the side pane or the main pane. Inline also opens profiles and link panels over the view they were opened from.",
+  schema: { type: "string", enum: ["side", "main", "inline"] },
   applies:
-    "New thread tabs only; open threads stay where they are, and Solo threads always open in the side pane.",
+    "New openings only; open tabs stay where they are, Solo threads always open in the side pane, and under inline calls, canvases and apps still open as tabs.",
   read: () => ({
     value: threadPlacementPreference(),
     unsaved:
@@ -63,4 +75,5 @@ export const threadPlacementSetting: DeviceSetting = {
         : "This placement is active, but could not be saved on this device.",
   }),
   write: (value) => setThreadPlacementPreference(value as ThreadPlacement),
-};
+  subscribe,
+} as const satisfies DeviceSetting;

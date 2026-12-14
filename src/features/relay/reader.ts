@@ -5,10 +5,14 @@ import { yieldToHost } from "./yield";
 import { createRelayProfiler, type RelayProfiler } from "./profiling";
 import type { ReadFilter, RelayEvent } from "./events";
 import type { ReadTransport } from "./transport";
-import { byteSize } from "./budget";
+import { listByteSize } from "./budget";
 import { ReadError } from "./errors";
 import type { AgentLibrary } from "../agents/library";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
+/** Reads running at once; at most one of them is background. Below the API
+ * lane's `API_ACTIVE_LIMIT` of ten, so writes keep three slots. */
+export const ACTIVE_READS = 7;
 export type Priority = "foreground" | "background";
 export type ReadOptions = {
   signal?: AbortSignal;
@@ -159,7 +163,7 @@ export function createRelayReader(
     if (closed || suspended || recovering || !transport) return;
     while (!closed && !suspended && !recovering) {
       const active = [...jobs.values()].filter((job) => job.running);
-      if (active.length >= 3) return;
+      if (active.length >= ACTIVE_READS) return;
       const background = active.some((job) => job.priority === "background");
       const queued = [...jobs.values()].filter((job) => !job.running);
       const job =
@@ -208,7 +212,7 @@ export function createRelayReader(
                 );
         void query
           .then(async (events) => {
-            if (byteSize(events) > RELAY_READ_BYTES)
+            if (listByteSize(events) > RELAY_READ_BYTES)
               throw new ReadError(
                 "invalid-response",
                 "Relay response exceeds the read budget",
@@ -220,7 +224,7 @@ export function createRelayReader(
               transport.viewer,
               transport.relayAuthor,
             );
-            finish(job, Object.freeze([...events]));
+            finish(job, freezeArray([...events]));
           })
           .catch((error) => failed(job, error));
       } catch (error) {
@@ -303,7 +307,12 @@ export function createRelayReader(
           );
         }),
       );
-      if (new TextEncoder().encode(key).byteLength > 64 * 1024)
+      // A UTF-16 code unit is at most 3 UTF-8 bytes, so a short key fits
+      // without encoding it.
+      if (
+        key.length * 3 > 64 * 1024 &&
+        new TextEncoder().encode(key).byteLength > 64 * 1024
+      )
         throw new Error("Relay filters exceed the request budget");
     } catch (error) {
       return Promise.reject(error);

@@ -93,7 +93,7 @@ export async function createInspector({
   rates = {},
 }) {
   const home = homedir();
-  // Buzz's Codex home (see src/bundled/codex/codex.sh), then the user's,
+  // Buzz's Codex home (see src/bundled/codex/launcher.ts), then the user's,
   // which holds threads from older Buzz builds.
   const buzzCodex =
     process.platform === "darwin"

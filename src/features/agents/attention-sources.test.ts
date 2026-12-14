@@ -97,8 +97,47 @@ it("starts once, spends no turn on empty output, and emits into the registered w
     watch,
     "CI failed",
     expect.any(Function),
+    undefined,
   );
   h.manager.stop();
+});
+it("wakes with the relay head its run started from, not the one that replaced it", async () => {
+  const emit = vi.fn(),
+    finish = vi.fn(async () => {}),
+    completed = vi.fn(() => false);
+  let head = "head-1";
+  const manager = new AttentionSources({
+    emit,
+    finish,
+    completed,
+    revision: () => head,
+  });
+  const inputs: Parameters<AttentionProducer["run"]>[0][] = [];
+  const provider: AttentionProducer = {
+    id: "command",
+    run: vi.fn(async (input) => {
+      inputs.push(input);
+      await new Promise<void>((resolve) =>
+        input.signal.addEventListener("abort", () => resolve(), {
+          once: true,
+        }),
+      );
+    }),
+  };
+  const watch = object();
+  manager.reconcile("example/command", provider, [agent(watch)]);
+  await Promise.resolve();
+  // Replaced on another device with the same value while the run goes on.
+  head = "head-2";
+  inputs[0]?.emit("CI failed");
+  expect(emit).toHaveBeenCalledWith(
+    "a",
+    watch,
+    "CI failed",
+    expect.any(Function),
+    "head-1",
+  );
+  manager.stop();
 });
 it("runs one agent's watch separately in each of its communities", async () => {
   const h = harness(),
@@ -116,6 +155,7 @@ it("runs one agent's watch separately in each of its communities", async () => {
     joined,
     "CI failed",
     expect.any(Function),
+    undefined,
   );
   h.manager.reconcile("example/command", h.provider, [agent(home)]);
   expect(h.inputs[0]?.signal.aborted).toBe(false);
@@ -154,6 +194,31 @@ it.each(["off", "removed", "edited", "unloaded", "interest paused"])(
     h.manager.stop();
   },
 );
+it("preserves accepted output across a harness change until the watch is invalidated", async () => {
+  const h = harness();
+  const watch = object();
+  const agents = [agent(watch)];
+  h.manager.reconcile("example/command", h.provider, agents);
+  await Promise.resolve();
+  h.inputs[0]?.emit("accepted");
+  const current = h.emit.mock.calls[0]?.[3] as () => boolean;
+  h.manager.reconcile("example/command", h.provider, agents, () => true);
+  expect(h.inputs[0]?.signal.aborted).toBe(false);
+  const changed = [{ ...agent(watch), type: "test/replacement" }];
+  h.manager.reconcile("example/command", h.provider, changed, () => true);
+  expect(h.inputs[0]?.signal.aborted).toBe(true);
+  expect(current()).toBe(true);
+  await Promise.resolve();
+  expect(h.provider.run).toHaveBeenCalledTimes(1);
+  h.manager.reconcile("example/command", h.provider, changed);
+  await vi.waitFor(() => expect(h.provider.run).toHaveBeenCalledTimes(2));
+  expect(current()).toBe(true);
+  h.manager.reconcile("example/command", h.provider, [agent(watch, false)]);
+  h.manager.reconcile("example/command", h.provider, agents);
+  expect(current()).toBe(false);
+  h.manager.stop();
+});
+
 it("records natural completion once and does not restart a completed registration", async () => {
   const h = harness(),
     watch = object(),
@@ -161,7 +226,9 @@ it("records natural completion once and does not restart a completed registratio
   h.manager.reconcile("example/command", h.provider, agents);
   await Promise.resolve();
   h.endings[0]?.();
-  await vi.waitFor(() => expect(h.finish).toHaveBeenCalledWith("a", watch));
+  await vi.waitFor(() =>
+    expect(h.finish).toHaveBeenCalledWith("a", watch, undefined),
+  );
   h.manager.reconcile("example/command", h.provider, agents);
   expect(h.provider.run).toHaveBeenCalledTimes(1);
   h.manager.stop();

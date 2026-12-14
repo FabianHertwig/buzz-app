@@ -26,6 +26,7 @@ import {
   useStableRowActivity,
 } from "./activity-presentation";
 import { MessageRow } from "./MessageRow";
+import { setClockPreference } from "../../shared/clock-preference";
 
 stubAvatarBrowserApis();
 afterEach(() => {
@@ -811,6 +812,106 @@ it("follows live work for collapsed request controls only once they are shown", 
     );
     expect(subscribe).toHaveBeenCalled();
   } finally {
+    owner.dispose();
+  }
+});
+
+it("shows an expanded row's time only when its minute changes, unless seconds show", () => {
+  const minute = 60 * 29_000_000;
+  const history = [10, 40, 7 * 60].map((offset, index) => ({
+    ...step,
+    id: `step-${index}`,
+    createdAt: minute + offset,
+    content: `Step ${index}`,
+  }));
+  const presentation = activityPresentation(
+    history,
+    undefined,
+    new Set(["agent"]),
+  );
+  const group = presentation.groups[0];
+  if (!group) throw new Error("Missing activity group");
+  const view = render(
+    <ActivityGroupPreview
+      group={group}
+      profiles={new Map()}
+      media={() => undefined}
+      renderHistory={(row) => {
+        const activity = presentation.byRow.get(row.id);
+        if (!activity) throw new Error("Missing history presentation");
+        return (
+          <MessageRow
+            row={row}
+            recordedActivity={{ ...activity, container: "history" }}
+            profile={undefined}
+            media={() => undefined}
+            onOpenLink={() => false}
+            day={false}
+            retry={undefined}
+          />
+        );
+      }}
+      expanded
+      onToggle={() => {}}
+    />,
+  );
+  const shown = () =>
+    Array.from(view.container.querySelectorAll("time [aria-hidden]"));
+  try {
+    // Every row keeps its time for screen readers.
+    expect(view.container.querySelectorAll("time")).toHaveLength(3);
+    expect(shown()).toHaveLength(2);
+    // Opening the repeated row shows its time.
+    fireEvent.click(screen.getByRole("button", { name: /Step 1/ }));
+    expect(shown()).toHaveLength(3);
+    fireEvent.click(screen.getByRole("button", { name: /Step 1/ }));
+    expect(shown()).toHaveLength(2);
+    act(() => setClockPreference({ seconds: true }));
+    expect(shown()).toHaveLength(3);
+  } finally {
+    act(() => setClockPreference({ seconds: false }));
+  }
+});
+
+it.each([
+  { case: "another person's agent", own: false, label: "Logan’s agent" },
+  { case: "the viewer's agent", own: true, label: undefined },
+])("names the agent's owner in the group header ($case)", ({ own, label }) => {
+  const agent = keypair().pubkey;
+  const ownerId = keypair().pubkey;
+  const owner = createRelaySession(null);
+  const known = new Map([[ownerId, { name: "Logan" }]]);
+  const session = {
+    ...owner.session,
+    viewer: own ? ownerId : keypair().pubkey,
+    profiles: {
+      ...owner.session.profiles,
+      owner: (pubkey: string) => (pubkey === agent ? ownerId : undefined),
+      snapshot: () => known,
+    },
+  };
+  const group = activityPresentation(
+    [{ ...step, authorId: agent }],
+    undefined,
+    new Set([agent]),
+  ).groups[0];
+  if (!group) throw new Error("Missing group");
+  try {
+    render(
+      <ActivityGroupPreview
+        session={session}
+        group={group}
+        profiles={new Map([[agent, { name: "Dawg", isAgent: true as const }]])}
+        media={() => undefined}
+        expanded={false}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByText("Dawg")).toBeVisible();
+    if (label) expect(screen.getByText(label)).toBeVisible();
+    else expect(screen.queryByText(/’s agent/)).toBeNull();
+  } finally {
+    cleanup();
     owner.dispose();
   }
 });

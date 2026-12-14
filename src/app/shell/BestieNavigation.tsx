@@ -1,13 +1,22 @@
-import { useContext, useSyncExternalStore, type ReactNode } from "react";
+import {
+  useContext,
+  useEffect,
+  useSyncExternalStore,
+  type ReactNode,
+} from "react";
 import { agentAvatars } from "../../features/agents/avatar-packs";
+import { identityPicture } from "../../shared/avatar-source";
 import { bestieChat } from "../../bundled/bestie/chat";
 import { UnreadBadge } from "../../bundled/channels/UnreadBadge";
 import channelStyles from "../../bundled/channels/Channels.module.css";
 import { useAgentChoices } from "../../features/agents/use-choices";
 import type { RegisteredPage } from "../../features/pages/service";
-import { useRelayConnection } from "../../features/relay/react";
+import {
+  useProfileGeneration,
+  useRelayConnection,
+} from "../../features/relay/react";
 import type { RelayData } from "../../features/relay/service";
-import { useSavedAgent } from "../../features/solo/default-agent";
+import { useSavedAgentState } from "../../features/solo/default-agent";
 import { pagePresentation } from "./presentation";
 import { useAvatarPreview } from "../../features/profiles/use-avatar-preview";
 import styles from "./BestieNavigation.module.css";
@@ -35,7 +44,8 @@ export function BestieNavigationProvider({
     !!viewer &&
     !!scope?.endsWith(`:${viewer}`);
   const active = enabled && connection.status === "ready";
-  const saved = useSavedAgent(session, scope ?? "");
+  const savedState = useSavedAgentState(session, scope ?? "");
+  const saved = savedState.agent;
   const choices = useAgentChoices(session, active, active);
   const agent = enabled
     ? choices.selectable.find((item) => item.pubkey === saved)
@@ -50,14 +60,33 @@ export function BestieNavigationProvider({
     (agent || choices.status !== "ready" || !choices.complete)
       ? saved
       : undefined;
-  const channels = useSyncExternalStore(
+  const channelId = useSyncExternalStore(
     session.channels.subscribeList,
-    session.channels.list,
+    () => bestieChat(session.channels.list().channels, viewer, promoted)?.id,
   );
-  const channel = bestieChat(channels.channels, viewer, promoted);
-  const pack = agentAvatars.find((item) => item.url === agent?.avatar);
+  const bestie = agent?.pubkey;
+  const generation = useProfileGeneration(session.profiles);
+  // Evictions also count cancelled background reads, so a cache shrink while
+  // this read is pending asks again.
+  const readEvictions = () => session.profiles.evictions?.() ?? 0;
+  const evictions = useSyncExternalStore(
+    session.profiles.subscribe,
+    readEvictions,
+    readEvictions,
+  );
+  useEffect(() => {
+    void generation;
+    void evictions;
+    if (bestie)
+      void session.profiles.ensure([bestie], "background").catch(() => {});
+  }, [session, bestie, generation, evictions]);
+  const profile = useSyncExternalStore(session.profiles.subscribe, () =>
+    bestie ? session.profiles.snapshot().get(bestie) : undefined,
+  );
+  const picture = identityPicture(profile, agent?.avatar);
+  const pack = agentAvatars.find((item) => item.url === picture);
   const preview = useAvatarPreview(
-    pack ? "" : (agent?.avatar ?? ""),
+    pack ? "" : (picture ?? ""),
     connection.origin,
     "small",
     session.media,
@@ -69,11 +98,24 @@ export function BestieNavigationProvider({
         detail: "Bestie",
         avatar: { src: avatar, shape: "squircle" },
       }
-    : undefined;
+    : active &&
+        savedState.read &&
+        !savedState.error &&
+        !saved &&
+        choices.complete &&
+        ["ready", "unavailable"].includes(choices.archives.status) &&
+        !choices.archives.error &&
+        !choices.error
+      ? {
+          label: "Create an agent",
+          detail: "Bestie",
+          placeholder: true,
+        }
+      : undefined;
   return (
     <BestieNavigationContext value={mark}>
       <BestieConversationContext
-        value={channel ? { session, channelId: channel.id } : undefined}
+        value={channelId ? { session, channelId } : undefined}
       >
         {children}
       </BestieConversationContext>

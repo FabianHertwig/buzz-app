@@ -6,6 +6,14 @@ import type { EventData } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
 import { channelSourceKind } from "../relay/channel-kinds";
 import { reactionTarget } from "../relay/reaction-target";
+import {
+  type CalendarSchedule,
+  describeCalendar,
+  nextCalendarOccurrence,
+  validTime,
+  validTimeZone,
+  WEEKDAYS,
+} from "./calendar";
 
 export const ATTENTION_SCHEMA = "agent-attention/v1";
 
@@ -50,18 +58,25 @@ export type EventWatch = Readonly<{
     questions: Readonly<Record<string, ClassifierQuestion>>;
   }>;
 }>;
-export type TimerWatch = Readonly<{
-  type: "timer";
-  interest_id: string;
-  prompt: string;
-  enabled: boolean;
-  interval_secs: number;
-  armed_at: number;
-  max_occurrences: number | null;
-  expires_at: number | null;
-  channel?: string;
-  root?: string;
-}>;
+export type TimerWatch = IntervalTimer | ScheduledTimer;
+export type IntervalTimer = Extract<TimerBody, { interval_secs: number }>;
+export type ScheduledTimer = Extract<TimerBody, { schedule: CalendarSchedule }>;
+type TimerBody = Readonly<
+  {
+    type: "timer";
+    interest_id: string;
+    prompt: string;
+    enabled: boolean;
+    armed_at: number;
+    max_occurrences: number | null;
+    expires_at: number | null;
+    channel?: string;
+    root?: string;
+  } & (
+    | { interval_secs: number; schedule?: undefined }
+    | { schedule: CalendarSchedule; interval_secs?: undefined }
+  )
+>;
 /** A plugin-owned deterministic producer. Attention owns its registration and destination. */
 export type SourceWatch = Readonly<{
   type: "source";
@@ -88,9 +103,10 @@ const CHANNEL =
 const QUESTION = /^[a-z][a-z0-9_]{0,31}$/;
 const PUBKEY = /^[0-9a-f]{64}$/;
 const MAX_INT = 2 ** 53 - 1;
+const MAX_DATE_SECS = 8_640_000_000_000;
 const BODY_LIMIT = 65_535;
 /** At most this many Interests, and this many watches and timers together. */
-export const OBJECT_LIMIT = 100;
+export const OBJECT_LIMIT = 250;
 const TEXT_LIMIT = 16_384;
 
 export function parseSlug(slug: string) {
@@ -281,22 +297,53 @@ function timer(value: Record<string, unknown>) {
       "interest_id",
       "prompt",
       "enabled",
-      "interval_secs",
       "armed_at",
       "max_occurrences",
       "expires_at",
     ],
-    ["channel", "root"],
+    ["channel", "root", "interval_secs", "schedule"],
   );
   destination(value);
   interestId(value.interest_id);
   filled(value.prompt, "prompt", TEXT_LIMIT);
   if (typeof value.enabled !== "boolean") fail("enabled must be true or false");
-  integer(value.interval_secs, "interval_secs", 1, 31_536_000);
-  integer(value.armed_at, "armed_at");
+  if ((value.interval_secs === undefined) === (value.schedule === undefined))
+    fail("A timer has interval_secs or schedule, not both");
+  if (value.interval_secs !== undefined)
+    integer(value.interval_secs, "interval_secs", 1, 31_536_000);
+  else calendarSchedule(value.schedule);
+  // A schedule reads armed_at as a date, so it must be one Date can hold.
+  integer(
+    value.armed_at,
+    "armed_at",
+    0,
+    value.schedule === undefined ? MAX_INT : MAX_DATE_SECS,
+  );
   if (value.max_occurrences !== null)
     integer(value.max_occurrences, "max_occurrences", 1);
   if (value.expires_at !== null) integer(value.expires_at, "expires_at");
+}
+
+function calendarSchedule(value: unknown) {
+  if (!isObject(value)) fail("schedule must be an object");
+  const schedule = value as Record<string, unknown>;
+  fields(schedule, ["time", "time_zone"], ["days"]);
+  if (typeof schedule.time !== "string" || !validTime(schedule.time))
+    fail("schedule.time must be HH:MM, 24-hour");
+  if (
+    typeof schedule.time_zone !== "string" ||
+    !validTimeZone(schedule.time_zone)
+  )
+    fail("schedule.time_zone must be an IANA time zone");
+  if (schedule.days === undefined) return;
+  const days = schedule.days;
+  if (
+    !Array.isArray(days) ||
+    !days.length ||
+    new Set(days).size !== days.length ||
+    !days.every((day) => WEEKDAYS.includes(day))
+  )
+    fail(`schedule.days must be distinct days from ${WEEKDAYS.join(", ")}`);
 }
 
 /** Checks one object on its own, as a reader does. Returns a message, or nothing. */
@@ -369,15 +416,21 @@ export function addressedTo(event: EventData, agent: string) {
 export const tagsAgent = (event: EventData, agent: string) =>
   event.tags.some((tag) => tag[0] === "p" && tag[1] === agent);
 
+/** Whether any event watch could match `event`: watches need a channel
+ * source whether delivered live or polled. Global events cannot gain one by
+ * supplying h tags; multiple homes are ambiguous. */
+export function watchable(event: EventData): boolean {
+  const homes = event.tags.filter(([name]) => name === "h");
+  return (
+    !!channelSourceKind(event.kind) && homes.length === 1 && !!homes[0]?.[1]
+  );
+}
+
 /** Steps 1, 2 and 4 of event watch matching. Step 3 (addressed events and the
  * agent's own events) belongs to the caller; classifiers are not run here. */
 export function watchMatches(watch: EventWatch, event: EventData): boolean {
   if (!watch.enabled || event.created_at < watch.since) return false;
-  // Watches need a channel source whether delivered live or polled. Global
-  // events cannot gain one by supplying h tags; multiple homes are ambiguous.
-  const homes = event.tags.filter(([name]) => name === "h");
-  if (!channelSourceKind(event.kind) || homes.length !== 1 || !homes[0]?.[1])
-    return false;
+  if (!watchable(event)) return false;
   if (watch.channels !== "all") {
     const channel = event.tags.find((tag) => tag[0] === "h")?.[1];
     if (!channel || !watch.channels.includes(channel)) return false;
@@ -407,24 +460,41 @@ export type TimerState = Readonly<{
   nextDue: number;
   used: number;
 }>;
+/** The timer's first occurrence after `after`: one interval later, or the
+ * schedule's next local time. */
+export const nextOccurrence = (timer: TimerWatch, after: number) =>
+  timer.schedule
+    ? nextCalendarOccurrence(timer.schedule, after)
+    : after + timer.interval_secs;
+
 /** The saved state while it still describes this schedule. Without one, every
  * occurrence due by `now` counts as used, so a timer never runs more often than
- * it allows (occurrence k is due at armed_at + k × interval_secs). */
+ * it allows (occurrence k is due at armed_at + k × interval_secs, or at the
+ * schedule's k-th local time after armed_at). */
 export function timerState(
   timer: TimerWatch,
   prior: TimerState | undefined,
   now: number,
 ): TimerState {
   if (prior && prior.armedAt === timer.armed_at) return prior;
-  const used =
-    now < timer.armed_at
-      ? 0
-      : Math.floor((now - timer.armed_at) / timer.interval_secs);
-  return {
-    armedAt: timer.armed_at,
-    nextDue: timer.armed_at + (used + 1) * timer.interval_secs,
-    used,
-  };
+  if (!timer.schedule) {
+    const used =
+      now < timer.armed_at
+        ? 0
+        : Math.floor((now - timer.armed_at) / timer.interval_secs);
+    return {
+      armedAt: timer.armed_at,
+      nextDue: timer.armed_at + (used + 1) * timer.interval_secs,
+      used,
+    };
+  }
+  let used = 0;
+  let nextDue = nextOccurrence(timer, timer.armed_at);
+  while (nextDue <= now) {
+    used++;
+    nextDue = nextOccurrence(timer, nextDue);
+  }
+  return { armedAt: timer.armed_at, nextDue, used };
 }
 export function timerSpent(timer: TimerWatch, state: TimerState, now: number) {
   return (
@@ -457,18 +527,16 @@ export function every(seconds: number) {
   const { count, unit } = interval(seconds);
   return count === 1 ? `Every ${unit}` : `Every ${plural(count, unit)}`;
 }
-/** `release-triage` reads as "Release triage". */
-export const interestTitle = (id: string) => {
-  const words = id.replace(/[-_]+/g, " ").trim() || id;
-  return words.charAt(0).toUpperCase() + words.slice(1);
-};
 
 /** One line for a watch, for rows and the peek. */
 export function describeWatch(
   watch: Watch,
   channels: readonly ChannelChoice[] = [],
 ) {
-  if (watch.type === "timer") return every(watch.interval_secs);
+  if (watch.type === "timer")
+    return watch.schedule
+      ? describeCalendar(watch.schedule)
+      : every(watch.interval_secs);
   if (watch.type === "source") return watch.name || watch.provider;
   if (watch.name) return watch.name;
   const what =

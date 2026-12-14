@@ -19,6 +19,7 @@ import {
   followUpStorage,
   type FollowUpMessage,
 } from "./follow-up-storage";
+import { messageTokenTags } from "./message-tokens";
 
 const secret = new Uint8Array(32).fill(7);
 const viewer = getPublicKey(secret);
@@ -329,6 +330,75 @@ it("restores ordered payloads in the same account/community without automaticall
       .map((row) => row.text),
   ).toEqual(["Second"]);
 });
+
+it("restores a queued message's chips and signs them on the recovered send", async () => {
+  const token = {
+    kind: "folder" as const,
+    id: "/example/repos/notes",
+    label: "notes",
+  };
+  fixture().enqueue({ ...message, tokens: [token] });
+  const restored = fixture();
+  await restored.owner.ready;
+  const row = restored.queue.snapshot()[0];
+  if (!row) throw new Error("Queued message was not restored");
+  expect(row.message?.tokens).toEqual([token]);
+  restored.queue.sendNow(row.id);
+  await vi.waitFor(() => expect(restored.publish).toHaveBeenCalledOnce());
+  const [event] = restored.publish.mock.calls[0] as unknown as [
+    { tags: string[][] },
+  ];
+  expect(event.tags).toContainEqual(messageTokenTags([token])[0]);
+});
+
+it("sends a queued message from a newer build with the chips this build knows", async () => {
+  const token = {
+    kind: "folder" as const,
+    id: "/example/repos/notes",
+    label: "notes",
+  };
+  const newer = { kind: "plugin", id: "plan", label: "Plan", owner: "o" };
+  followUpStorage(scope).save({
+    ...message,
+    id: "newer-tokens",
+    createdAt: 1,
+    tokens: [token, newer] as unknown as NonNullable<FollowUpMessage["tokens"]>,
+  });
+  const restored = fixture();
+  await restored.owner.ready;
+  const row = restored.queue.snapshot()[0];
+  if (!row) throw new Error("Queued message was not restored");
+  restored.queue.sendNow(row.id);
+  await vi.waitFor(() => expect(restored.publish).toHaveBeenCalledOnce());
+  const [event] = restored.publish.mock.calls[0] as unknown as [
+    { tags: string[][] },
+  ];
+  expect(event.tags).toContainEqual(messageTokenTags([token])[0]);
+});
+
+it.each([
+  {},
+  [{ kind: "skill", id: "broken", label: "Broken", target: "agent" }],
+  Array(33).fill({ kind: "folder", id: "/f", label: "f" }),
+])(
+  "keeps saved messages with invalid or oversized chips unsent and unchanged: %j",
+  async (tokens) => {
+    followUpStorage(scope).save({
+      ...message,
+      id: "invalid-tokens",
+      createdAt: 1,
+      tokens: tokens as unknown as NonNullable<FollowUpMessage["tokens"]>,
+    });
+    const key = `buzz-view.v1:${JSON.stringify([scope, "follow-up:invalid-tokens"])}`;
+    const saved = localStorage.getItem(key);
+    const restored = fixture();
+    await restored.owner.ready.catch(() => {});
+    expect(restored.queue.storageError()).toContain("could not be read");
+    expect(restored.queue.snapshot()).toEqual([]);
+    expect(restored.send).not.toHaveBeenCalled();
+    expect(localStorage.getItem(key)).toBe(saved);
+  },
+);
 
 it("refuses enqueue on save failure and leaves no in-memory-only queued row", () => {
   const h = fixture();
@@ -2128,4 +2198,105 @@ it("holds automatic release while editing, then sends the saved text", async () 
   await edit.save("Saved before release");
   await vi.waitFor(() => expect(h.send).toHaveBeenCalledOnce());
   expect(h.send.mock.calls[0]?.[1]).toBe("Saved before release");
+});
+
+it("resolves queued agent mentions before publishing its snapshot with recovery", async () => {
+  const h = fixture();
+  const reference = {
+    version: 1 as const,
+    origin: "https://relay.example",
+    channelId: "source",
+    id: "c".repeat(64),
+  };
+  const saved = {
+    ...message,
+    forward: reference,
+    id: "queued-forward",
+    createdAt: 1,
+  };
+  followUpStorage(scope).save(saved);
+  expect(followUpStorage(scope).load()[0]?.forward).toEqual(reference);
+  const forward = vi
+    .spyOn(h.session.messages, "forward")
+    .mockReturnValue("forward-id");
+  const row = {
+    id: reference.id,
+    channelId: "source",
+    authorId: viewer,
+    createdAt: 1,
+    content: "Hello @Local Agent",
+    mentions: [agent],
+    participants: [],
+    attachments: [],
+    reactions: [],
+    replyCount: 0,
+  };
+  Object.assign(h.session, {
+    profiles: { snapshot: () => new Map() },
+    agentLibrary: {
+      snapshot: () => ({
+        identities: [{ pubkey: agent, name: "Local Agent" }],
+      }),
+    },
+    thread: () => ({
+      snapshot: () => ({
+        status: "ready",
+        targetStatus: "ready",
+        target: row,
+        replies: [],
+        canLoadMore: false,
+      }),
+      subscribe: () => () => {},
+      refresh: async () => {},
+      dispose() {},
+    }),
+  });
+  vi.spyOn(h.session.messages, "forwardProblem").mockReturnValue(undefined);
+  const entry = followUpMessage(h.session, saved);
+  await entry.beforeRelease();
+  const recovery = followUpRecovery(saved.id);
+  expect(entry.publish(recovery)).toBe("forward-id");
+  expect(forward).toHaveBeenCalledWith(
+    "chat",
+    { ...row, mentionLabels: [{ id: agent, names: ["Local Agent"] }] },
+    viewer.slice(0, 10),
+    message.text,
+    recovery,
+    {
+      mentions: message.recipients,
+      attachments: [],
+      references: [],
+      picks: message.picks,
+    },
+  );
+  expect(h.send).not.toHaveBeenCalled();
+});
+
+it("allows clearing a queued forward note and labels the remaining content", async () => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      disconnect() {}
+    },
+  );
+  const h = fixture();
+  const forward = {
+    version: 1 as const,
+    origin: "https://relay.example",
+    channelId: "source",
+    id: "c".repeat(64),
+  };
+  const id = h.enqueue({ ...structuredClone(message), forward });
+  await h.queue.edit(id).save("");
+  expect(followUpStorage(scope).load()[0]).toMatchObject({ text: "", forward });
+  render(
+    createElement(QueuedFollowUps, {
+      session: h.session,
+      channelId: "chat",
+      disabled: false,
+      focusComposer() {},
+    }),
+  );
+  expect(screen.getAllByText("Forwarded message").length).toBeGreaterThan(0);
 });

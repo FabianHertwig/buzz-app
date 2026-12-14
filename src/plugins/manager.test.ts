@@ -3,6 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import * as React from "react";
 import {
   createPluginManager,
+  pluginEnabled,
   type PluginManager,
   type BundledPlugin,
 } from "./manager";
@@ -109,8 +110,12 @@ it("runs host contributions while optional storage is pending and in recovery", 
       },
     ],
   );
+  const hostOwned = [
+    { id: "host.feature", name: "Host feature", apiVersion: 1 },
+  ];
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.startup()).toBe("loading");
+  expect(plugins.snapshot().hostOwned).toEqual(hostOwned);
   expect(pages.snapshot().map(({ key }) => key)).toEqual(["host.feature/main"]);
   pending.resolve({
     status: "recovery",
@@ -119,6 +124,7 @@ it("runs host contributions while optional storage is pending and in recovery", 
   });
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.startup()).toBe("recovery");
+  expect(plugins.snapshot().hostOwned).toEqual(hostOwned);
   expect(pages.snapshot().map(({ key }) => key)).toEqual(["host.feature/main"]);
   await plugins.dispose();
   expect(pages.snapshot()).toEqual([]);
@@ -226,6 +232,12 @@ it("keeps the last usable configuration on refresh failure", async () => {
   expect(plugins.startup()).toBe("ready");
   expect(pages.snapshot()).toHaveLength(1);
   expect(plugins.snapshot().refreshError).toContain("Storage offline");
+  await expect(plugins.readCurrentConfiguration()).resolves.toBeUndefined();
+  vi.mocked(installation.getCatalog).mockResolvedValueOnce(ready(false));
+  await expect(plugins.readCurrentConfiguration()).resolves.toEqual(
+    ready(false),
+  );
+  expect(plugins.snapshot().configuration).toEqual(ready());
 });
 it("bounds startup reads, permits recovery, and ignores the late read", async () => {
   const initial = deferred();
@@ -237,6 +249,60 @@ it("bounds startup reads, permits recovery, and ignores the late read", async ()
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.snapshot().configuration).toEqual(ready());
 });
+it("deletes a plugin only once what it protects has been released", async () => {
+  const { plugins, installation } = harness();
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(plugins.protects("example")).resolves.toEqual([]);
+  const release = vi.fn(async (_id: string): Promise<void> => {
+    throw new Error("Quit the other copy of Buzz");
+  });
+  const stop = plugins.protectRemoval({
+    protects: async () => ["Worker"],
+    release,
+  });
+  await expect(plugins.protects("example")).resolves.toEqual(["Worker"]);
+  await expect(plugins.change("remove", "example")).resolves.toBe(false);
+  expect(release).toHaveBeenCalledWith("example");
+  expect(plugins.snapshot().error).toBe(
+    "Plugin not deleted: Quit the other copy of Buzz",
+  );
+  expect(installation.changePlugin).not.toHaveBeenCalled();
+  // Other changes never release.
+  await plugins.change("disable", "example");
+  expect(release).toHaveBeenCalledTimes(1);
+  release.mockResolvedValueOnce(undefined);
+  await expect(plugins.change("remove", "example")).resolves.toBe(true);
+  expect(installation.changePlugin).toHaveBeenLastCalledWith(
+    "remove",
+    "example",
+  );
+  stop();
+  await plugins.change("remove", "example");
+  expect(release).toHaveBeenCalledTimes(2);
+});
+
+it("holds other plugin edits until a delete's release and delete finish", async () => {
+  const { plugins, installation } = harness();
+  await vi.advanceTimersByTimeAsync(0);
+  let released = () => {};
+  plugins.protectRemoval({
+    protects: async () => [],
+    release: () =>
+      new Promise<void>((resolve) => {
+        released = resolve;
+      }),
+  });
+  const removing = plugins.change("remove", "example");
+  expect(plugins.snapshot().busy).toBe(true);
+  await expect(plugins.change("disable", "example")).resolves.toBe(false);
+  released();
+  await expect(removing).resolves.toBe(true);
+  expect(installation.changePlugin).toHaveBeenCalledExactlyOnceWith(
+    "remove",
+    "example",
+  );
+});
+
 it("prevents overlapping edits and exposes their failure without dropping configuration", async () => {
   const change = vi.fn(async () => {
     throw new Error("Write failed");
@@ -427,37 +493,55 @@ it("defaults to platform storage using the bundled manifests", async () => {
   expect(values.get("buzzodz.plugins.v1")).toContain('"example":false');
 });
 
-it("installs a selected preview through the management boundary, rejecting overlap and stale polls", async () => {
-  const install = deferred();
-  const imports = {
-    checkFolder: vi.fn(async () => "updated"),
-    previewFolder: vi.fn(async () => null),
-    folder: vi.fn(async () => null),
-    files: vi.fn(async () => null),
-    git: vi.fn(async () => null),
-    url: vi.fn(async () => null),
-    checkGit: vi.fn(async () => null),
-    discard: vi.fn(async () => {}),
-    install: vi.fn(() => install.promise),
-  };
-  const { plugins, installation } = harness({ imports });
-  await vi.advanceTimersByTimeAsync(0);
-  expect(plugins.imports).toBe(imports);
-  const poll = deferred();
-  vi.mocked(installation.getCatalog).mockReturnValueOnce(poll.promise);
-  await vi.advanceTimersByTimeAsync(1000);
-  const first = plugins.installImport("preview", "nested/dist");
-  expect(await plugins.installImport("other", "wrong")).toBe(false);
-  expect(imports.install).toHaveBeenCalledExactlyOnceWith(
-    "preview",
-    "nested/dist",
-  );
-  install.resolve(ready(false));
-  expect(await first).toBe(true);
-  poll.resolve(ready());
-  await vi.advanceTimersByTimeAsync(0);
-  expect(plugins.snapshot().configuration).toEqual(ready(false));
-});
+it.each(["resolve", "reject"] as const)(
+  "retains a confirmed import past its watchdog until it %ss, rejecting overlap and stale polls",
+  async (settlement) => {
+    const install = deferred();
+    const imports = {
+      checkFolder: vi.fn(async () => ({ revision: "updated" })),
+      previewFolder: vi.fn(async () => null),
+      folder: vi.fn(async () => null),
+      checkPath: vi.fn(async () => null),
+      files: vi.fn(async () => null),
+      git: vi.fn(async () => null),
+      url: vi.fn(async () => null),
+      checkGit: vi.fn(async () => null),
+      discard: vi.fn(async () => {}),
+      install: vi.fn(() => install.promise),
+    };
+    const { plugins, installation } = harness({ imports });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(plugins.imports).toBe(imports);
+    const poll = deferred();
+    vi.mocked(installation.getCatalog).mockReturnValueOnce(poll.promise);
+    await vi.advanceTimersByTimeAsync(1000);
+    const first = plugins.installImport("preview", "nested/dist");
+    const returned = vi.fn();
+    void first.then(returned);
+    expect(await plugins.installImport("other", "wrong")).toBe(false);
+    expect(imports.install).toHaveBeenCalledExactlyOnceWith(
+      "preview",
+      "nested/dist",
+    );
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(plugins.snapshot().error).toContain("10 seconds");
+    expect(plugins.snapshot().busy).toBe(true);
+    expect(returned).not.toHaveBeenCalled();
+    expect(await plugins.installImport("other", "wrong")).toBe(false);
+    if (settlement === "resolve") install.resolve(ready(false));
+    else install.reject(new Error("Late native failure"));
+    expect(await first).toBe(settlement === "resolve");
+    expect(plugins.snapshot().busy).toBe(false);
+    expect(plugins.snapshot().error).toBe(
+      settlement === "resolve" ? null : "Error: Late native failure",
+    );
+    poll.resolve(ready());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(plugins.snapshot().configuration).toEqual(
+      ready(settlement !== "resolve"),
+    );
+  },
+);
 
 it("reloads through the management boundary, rejecting overlap and stale polls", async () => {
   const reload = deferred();
@@ -524,8 +608,59 @@ it("rejects retry while busy, disabled, paused, or carrying an artifact error", 
     plugin.error = "Artifact unavailable";
   vi.mocked(installation.getCatalog).mockResolvedValue(broken);
   await vi.advanceTimersByTimeAsync(1000);
-  expect(plugins.snapshot().activation.example?.status).toBe("failed");
+  expect(plugins.snapshot().activation.example).toBeUndefined();
   expect(plugins.retryPlugin("example")).toBe(false);
+});
+
+it("does not load an enabled external plugin with a verification error", async () => {
+  const catalog = ready();
+  if (catalog.status !== "ready") throw new Error("fixture");
+  const entry = catalog.catalog.plugins[0];
+  if (!entry) throw new Error("fixture");
+  entry.source = "external";
+  entry.error = "External plugins require a signed release";
+  const { plugins, installation } = harness({
+    getCatalog: async () => catalog,
+  });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(installation.readModule).not.toHaveBeenCalled();
+  expect(plugins.snapshot().activation.example).toBeUndefined();
+  expect(plugins.retryPlugin("example")).toBe(false);
+});
+
+it("disposes an active plugin when its unchanged revision fails verification", async () => {
+  const code = `export const inject = ["pages"];
+export function apply(ctx) {
+  ctx.pages.register({ id: "main", title: "External", component: () => null });
+}`;
+  const objectUrl = vi
+    .spyOn(URL, "createObjectURL")
+    .mockReturnValue(`data:text/javascript,${encodeURIComponent(code)}`);
+  try {
+    const catalog = ready();
+    if (catalog.status !== "ready") throw new Error("fixture");
+    const entry = catalog.catalog.plugins[0];
+    if (!entry) throw new Error("fixture");
+    entry.source = "external";
+    const { plugins, pages, installation } = harness({
+      getCatalog: vi.fn(async () => catalog),
+      readModule: vi.fn(async () => code),
+    });
+    await vi.waitFor(() => expect(pages.snapshot()).toHaveLength(1));
+    expect(plugins.snapshot().activation.example?.status).toBe("active");
+    const broken = structuredClone(catalog);
+    const brokenEntry = broken.catalog.plugins[0];
+    if (!brokenEntry) throw new Error("fixture");
+    brokenEntry.error = "Invalid plugin release event ID or signature";
+    vi.mocked(installation.getCatalog).mockResolvedValue(broken);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(pages.snapshot()).toHaveLength(0);
+    expect(plugins.snapshot().activation.example).toBeUndefined();
+    expect(plugins.retryPlugin("example")).toBe(false);
+    expect(installation.readModule).toHaveBeenCalledTimes(1);
+  } finally {
+    objectUrl.mockRestore();
+  }
 });
 
 it("loads an enabled external plugin regardless of its id", async () => {
@@ -551,4 +686,180 @@ it("offers agents the plugins it reads, through the context", async () => {
   expect(await agent?.list()).toMatchObject({
     plugins: [{ id: "example", enabled: true, bundled: true }],
   });
+});
+
+it("preloads enabled lazy bundled plugins before activating in catalog order and skips disabled ones", async () => {
+  const order: string[] = [];
+  let resolveSlow!: (module: { apply(): void }) => void;
+  const loadSlow = vi.fn(
+    () =>
+      new Promise<{ apply(): void }>((resolve) => {
+        resolveSlow = resolve;
+      }),
+  );
+  const loadDisabled = vi.fn(async () => ({ apply() {} }));
+  const root = new Context();
+  roots.push(root);
+  const plugins = createPluginManager(root, {
+    bundled: [
+      {
+        manifest: { id: "lazy.first", name: "First", apiVersion: 1 },
+        load: loadSlow,
+        enabledByDefault: false,
+      },
+      {
+        manifest: { id: "eager.second", name: "Second", apiVersion: 1 },
+        module: {
+          apply() {
+            order.push("eager.second");
+          },
+        },
+      },
+      {
+        manifest: { id: "lazy.off", name: "Off", apiVersion: 1 },
+        load: loadDisabled,
+        enabledByDefault: false,
+      },
+    ],
+    storage: {
+      getCatalog: async () => ({
+        status: "ready",
+        externalPluginsPaused: false,
+        catalog: {
+          profile: "test",
+          location: "test",
+          plugins: [
+            {
+              manifest: { id: "lazy.first", name: "First", apiVersion: 1 },
+              source: "bundled",
+              enabled: true,
+              revision: "bundled",
+              previous: null,
+              reloadable: false,
+              error: null,
+            },
+            {
+              manifest: { id: "eager.second", name: "Second", apiVersion: 1 },
+              source: "bundled",
+              enabled: true,
+              revision: "bundled",
+              previous: null,
+              reloadable: false,
+              error: null,
+            },
+            {
+              manifest: { id: "lazy.off", name: "Off", apiVersion: 1 },
+              source: "bundled",
+              enabled: false,
+              revision: "bundled",
+              previous: null,
+              reloadable: false,
+              error: null,
+            },
+          ],
+        },
+      }),
+      changePlugin: vi.fn(),
+      recoverSettings: vi.fn(),
+      readModule: vi.fn(async () => ""),
+      reloadPlugin: vi.fn(),
+    },
+  });
+  managers.push(plugins);
+  await vi.advanceTimersByTimeAsync(0);
+  // While the enabled lazy chunk is still loading, eager plugins have not
+  // activated out of order and startup/bundledSettled remain pending.
+  expect(loadSlow).toHaveBeenCalledTimes(1);
+  expect(loadDisabled).not.toHaveBeenCalled();
+  expect(order).toEqual([]);
+  expect(plugins.startup()).toBe("loading");
+  expect(plugins.snapshot().configuration.status).toBe("loading");
+  expect(root.pluginStatus?.bundledSettled?.()).toBe(false);
+
+  resolveSlow({
+    apply() {
+      order.push("lazy.first");
+    },
+  });
+  await vi.waitFor(() =>
+    expect(plugins.snapshot().activation["eager.second"]?.status).toBe(
+      "active",
+    ),
+  );
+  expect(plugins.startup()).toBe("ready");
+  expect(root.pluginStatus?.bundledSettled?.()).toBe(true);
+  expect(order).toEqual(["lazy.first", "eager.second"]);
+  expect(loadDisabled).not.toHaveBeenCalled();
+});
+
+it("retires an in-flight lazy preload when disabled back to the committed catalog", async () => {
+  let resolveLazy!: (module: { apply(): void }) => void;
+  const applyLazy = vi.fn();
+  const loadLazy = vi.fn(
+    () =>
+      new Promise<{ apply(): void }>((resolve) => {
+        resolveLazy = resolve;
+      }),
+  );
+  const catalog = (enabled: boolean): StorageResult => ({
+    status: "ready",
+    externalPluginsPaused: false,
+    catalog: {
+      profile: "test",
+      location: "test",
+      plugins: [
+        {
+          manifest: { id: "lazy.toggle", name: "Toggle", apiVersion: 1 },
+          source: "bundled",
+          enabled,
+          revision: "bundled",
+          previous: null,
+          reloadable: false,
+          error: null,
+        },
+      ],
+    },
+  });
+  const root = new Context();
+  roots.push(root);
+  const plugins = createPluginManager(root, {
+    bundled: [
+      {
+        manifest: { id: "lazy.toggle", name: "Toggle", apiVersion: 1 },
+        load: loadLazy,
+        enabledByDefault: false,
+      },
+    ],
+    storage: {
+      getCatalog: async () => catalog(false),
+      changePlugin: vi.fn(async (action) => catalog(action === "enable")),
+      recoverSettings: vi.fn(),
+      readModule: vi.fn(async () => ""),
+      reloadPlugin: vi.fn(),
+    },
+  });
+  managers.push(plugins);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(plugins.startup()).toBe("ready");
+  expect(loadLazy).not.toHaveBeenCalled();
+
+  await plugins.change("enable", "lazy.toggle");
+  expect(loadLazy).toHaveBeenCalledTimes(1);
+  expect(root.pluginStatus?.bundledSettled?.()).toBe(false);
+
+  await plugins.change("disable", "lazy.toggle");
+  expect(root.pluginStatus?.bundledSettled?.()).toBe(true);
+
+  resolveLazy({ apply: applyLazy });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(applyLazy).not.toHaveBeenCalled();
+  expect(plugins.snapshot().activation["lazy.toggle"]).toBeUndefined();
+});
+
+it("counts a plugin as on only when it is installed, enabled and not paused", () => {
+  expect(pluginEnabled(ready(), "example")).toBe(true);
+  expect(pluginEnabled(ready(false), "example")).toBe(false);
+  expect(pluginEnabled(ready(true, true), "example")).toBe(false);
+  expect(pluginEnabled(ready(), "missing")).toBe(false);
+  expect(pluginEnabled({ status: "loading" }, "example")).toBe(false);
 });

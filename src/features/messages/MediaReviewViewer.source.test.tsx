@@ -12,7 +12,10 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { createRelaySession as CreateRelaySession } from "../relay/session";
 
-vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  invoke: vi.fn(),
+  isTauri: () => false,
+}));
 
 const url = `https://relay.test/media/${"a".repeat(64)}.mp4`;
 const source = `buzz-media://localhost/${encodeURIComponent(url)}`;
@@ -33,23 +36,31 @@ afterEach(() => {
 async function reviewAfterCachedFailure() {
   const { useMediaElementSource } = await import("./use-media-element-source");
   const { createRelaySession } = await import("../relay/session");
-  const { keypair, message } = await import("../relay/testing");
+  const { keypair, message, threadWindowQuery } = await import(
+    "../relay/testing"
+  );
   const { MediaReviewViewer } = await import("./MediaReviewViewer");
   const inline = renderHook(() => useMediaElementSource(source));
   await waitFor(() => expect(inline.result.current.unavailable).toBe(true));
   inline.unmount();
   const viewer = keypair();
+  const relay = keypair();
+  const scope = "https://relay.example";
   const root = message(viewer, "one", "Video", 1, [
     ["imeta", `url ${url}`, "m video/mp4"],
   ]);
   const owner = createRelaySession({
     viewer: viewer.pubkey,
-    relayAuthor: keypair().pubkey,
+    relayAuthor: relay.pubkey,
+    scope,
     media: () => source,
     async query(filters) {
-      return filters.some((filter) => filter.ids?.includes(root.id))
-        ? [root]
-        : [];
+      return (
+        threadWindowQuery({ relay, scope, viewer: viewer.pubkey }, filters, [
+          root,
+        ]) ??
+        (filters.some((filter) => filter.ids?.includes(root.id)) ? [root] : [])
+      );
     },
   });
   owners.push(owner);
@@ -79,18 +90,10 @@ async function expectUnavailable() {
   expect(document.querySelector("video")).toBeNull();
 }
 
-it.each([
-  ["reports none", () => vi.mocked(invoke).mockResolvedValue(null)],
-  [
-    "lookup fails",
-    () => vi.mocked(invoke).mockRejectedValue(new Error("no listener")),
-  ],
-])(
-  "review opened after the listener %s shows the video unavailable",
-  async (_, mock) => {
-    mock();
-    await reviewAfterCachedFailure();
-    await expectUnavailable();
-  },
-  15_000,
-);
+// Both listener failures (none, lookup error) map to unavailable in
+// use-media-element-source.test.ts; this checks that review honours the cache.
+it("review opened after the listener reports none shows the video unavailable", async () => {
+  vi.mocked(invoke).mockResolvedValue(null);
+  await reviewAfterCachedFailure();
+  await expectUnavailable();
+}, 15_000);

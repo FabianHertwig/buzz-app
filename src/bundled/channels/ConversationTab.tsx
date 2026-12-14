@@ -4,10 +4,14 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  type ReactNode,
 } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
-import type { ConversationExtensions } from "../../features/conversation/contracts";
+import type {
+  ConversationExtensions,
+  ConversationWorkspaceProps,
+} from "../../features/conversation/contracts";
 import {
   ConversationChannel,
   ConversationComposer,
@@ -21,12 +25,28 @@ import type { MessageLinkOrigin } from "../../features/messages/MessageRow";
 import type { ThreadPanelProps } from "../../features/messages/ThreadPanel";
 import { ChannelBody } from "./ChannelBody";
 import { SoloColumn } from "../../features/solo/SoloPresentation";
-import type { ConversationTab as Tab } from "./useChannelTabState";
+import { rootOfTab, type ConversationTab as Tab } from "./useChannelTabState";
+import { ComposerScopeProvider } from "../../features/messages/composer-overlay";
+import { LayerReader } from "../../features/messages/LayerReader";
+import {
+  ClaimMainDraft,
+  MainComposer,
+  PassMainDraft,
+} from "../../features/messages/reply-hold";
+import type { Navigation } from "../../features/navigation/controller";
 import type { PageNavigation } from "../../features/navigation/service";
+import { Button } from "../../shared/design-system/ui/Button";
+import messageStyles from "../../features/messages/Messages.module.css";
 import styles from "./ChannelTabs.module.css";
 
 type ConversationTabProps = {
   tab: Tab;
+  intro?: ReactNode;
+  /** The channel timeline and a thread tab show it, not a thread a
+   * conversation tab opens in place. */
+  trailing?: ConversationWorkspaceProps["trailing"];
+  subthreadId?: string | undefined;
+  latestRequest?: AbortSignal | undefined;
   active: boolean;
   /** Showing the tab visits its conversation, as Channels does. */
   visit?: boolean | undefined;
@@ -43,15 +63,23 @@ type ConversationTabProps = {
   close(): void;
   /** The current route's request, only for the thread it addresses. */
   navigation?: PageNavigation | undefined;
+  /** Host navigator for conversation-level actions such as forwarding. */
+  navigator?: Navigation | undefined;
   onRetryNavigation?: (() => void) | undefined;
   onResolvedRoot?: ((rootId: string) => void) | undefined;
   onDifferentThread?: ((requested: string, kept: string) => void) | undefined;
-  /** Where a thread shown here lives, when it can open there. */
+  /** Where this conversation lives, when it can open there. */
   parent?: ThreadPanelProps["parent"];
+  /** A sheet drawn over this view's composer, such as an inline thread. */
+  sheet?: ReactNode;
 };
 /** Each secondary conversation retains its own editing and media-review scope. */
 export function ConversationTab({
   tab,
+  intro,
+  trailing,
+  subthreadId,
+  latestRequest,
   active,
   visit = true,
   focusOnMount = true,
@@ -65,10 +93,12 @@ export function ConversationTab({
   openThread,
   close,
   navigation,
+  navigator,
   onRetryNavigation,
   onResolvedRoot,
   onDifferentThread,
   parent,
+  sheet,
 }: ConversationTabProps) {
   // A saved reply intent belongs to the previous visit, not this restoration;
   // a renamed or merged copy of the tab carries the same request.
@@ -79,6 +109,12 @@ export function ConversationTab({
   );
   if (reply !== restoredReply.current) restoredReply.current = undefined;
   const soloConversation = channel.channelType === "solo";
+  // Likewise a saved unread request.
+  const unread = tab.kind === "thread" ? tab.unreadRequest : undefined;
+  const restoredUnread = useRef(
+    initial?.kind === "thread" ? initial.unreadRequest : undefined,
+  );
+  if (unread !== restoredUnread.current) restoredUnread.current = undefined;
   // Likewise a saved reveal belongs to the opening that asked for it.
   const restoredReveal = useRef(initial?.revealRequest);
   if (tab.revealRequest !== restoredReveal.current)
@@ -134,82 +170,135 @@ export function ConversationTab({
     [],
   );
   return (
-    <ConversationChannel
-      session={session}
-      scope={scope}
-      extensions={extensions}
-      channel={channel}
-      active={active && visit}
-      interactions={{
-        onOpenLink,
-        canOpenLink,
-        onOpenMediaReview: media.open,
-      }}
-      mediaReview={media.review}
-    >
-      <section
-        data-attachment-drop-zone=""
-        className={styles.conversation}
-        aria-label={`Conversation in ${channel.name}`}
+    <ClaimMainDraft>
+      <ConversationChannel
+        session={session}
+        scope={scope}
+        extensions={extensions}
+        channel={channel}
+        active={active && visit}
+        navigation={navigator}
+        interactions={{
+          onOpenLink,
+          canOpenLink,
+          onOpenMediaReview: media.open,
+        }}
+        mediaReview={media.review}
       >
-        <MessageManagementStatus />
-        {tab.kind === "thread" ? (
-          <ConversationThread
-            active={active}
-            messageId={tab.messageId}
-            navigation={navigation}
-            retainThread
-            tabbed
-            onRetryNavigation={onRetryNavigation}
-            onResolvedRoot={onResolvedRoot}
-            onDifferentThread={onDifferentThread}
-            replyRequest={reply === restoredReply.current ? undefined : reply}
-            focusRequest={focusRequest}
-            revealSelected={threadReveal !== undefined}
-            revealRequest={threadReveal}
-            close={close}
-            parent={parent}
-          />
-        ) : target && inTimeline === false ? (
-          <ConversationThread
-            active={active}
-            messageId={target}
-            retainThread
-            tabbed
-            revealSelected
-            revealRequest={revealRequest}
-            close={close}
-            parent={parent}
-          />
-        ) : (
-          <SoloColumn enabled={soloConversation}>
-            <ChannelBody
-              viewer={session.viewer}
-              cached={!!channel.cached}
-              // The composer below mounts TypingIndicator for a live channel.
-              onOpenThread={onOpenThread}
-              revealMessageId={sent}
-              // Mount the list once, at the message, not while it is sought.
-              holding={!!target && inTimeline === undefined}
-              inlineTarget={
-                target &&
-                reveal &&
-                reveal.key === revealKey &&
-                !reveal.signal.aborted
-                  ? { messageId: target, signal: reveal.signal }
-                  : undefined
-              }
-              marksRead={opening?.markRead !== false}
-            />
-            <ConversationComposer
-              // Shown follows the tab, not whether showing it visits the chat.
-              shown={active}
-              onSend={setSent}
-              {...(focusRequest ? { focusRequest } : {})}
-            />
-          </SoloColumn>
-        )}
-      </section>
-    </ConversationChannel>
+        <section
+          data-attachment-drop-zone=""
+          className={styles.conversation}
+          aria-label={`Conversation in ${channel.name}`}
+        >
+          <MessageManagementStatus />
+          {tab.kind === "thread" ? (
+            // The thread's own view, for the details its rows open.
+            <ComposerScopeProvider rootId={rootOfTab(tab)} shown={active}>
+              <PassMainDraft>
+                <ConversationThread
+                  intro={intro}
+                  trailing={trailing}
+                  latestRequest={active ? latestRequest : undefined}
+                  active={active}
+                  shown={active}
+                  messageId={tab.messageId}
+                  subthreadId={subthreadId}
+                  sourceThreadId={subthreadId ? tab.rootId : undefined}
+                  threadRootId={rootOfTab(tab)}
+                  navigation={navigation}
+                  retainThread
+                  tabbed
+                  onRetryNavigation={onRetryNavigation}
+                  onResolvedRoot={onResolvedRoot}
+                  onDifferentThread={onDifferentThread}
+                  replyRequest={
+                    reply === restoredReply.current ? undefined : reply
+                  }
+                  focusRequest={focusRequest}
+                  revealSelected={threadReveal !== undefined}
+                  revealRequest={threadReveal}
+                  unreadRequest={
+                    unread === restoredUnread.current ? undefined : unread
+                  }
+                  close={close}
+                  parent={parent}
+                />
+              </PassMainDraft>
+              {sheet}
+              <LayerReader channelId={channel.id} />
+            </ComposerScopeProvider>
+          ) : (
+            // The address names no view in a conversation tab, so its details
+            // open in place.
+            <ComposerScopeProvider local shown={active}>
+              {target && inTimeline === false ? (
+                <PassMainDraft>
+                  <ConversationThread
+                    intro={intro}
+                    active={active}
+                    shown={active}
+                    messageId={target}
+                    retainThread
+                    tabbed
+                    revealSelected
+                    revealRequest={revealRequest}
+                    close={close}
+                    parent={parent}
+                  />
+                </PassMainDraft>
+              ) : (
+                <SoloColumn enabled={soloConversation}>
+                  {parent && !soloConversation && (
+                    <p className={messageStyles.threadParent}>
+                      In{" "}
+                      <Button
+                        variant="link"
+                        size="inline"
+                        onClick={parent.open}
+                      >
+                        {parent.label}
+                      </Button>
+                    </p>
+                  )}
+                  <ChannelBody
+                    intro={intro}
+                    trailing={trailing}
+                    latestRequest={active ? latestRequest : undefined}
+                    viewer={session.viewer}
+                    cached={!!channel.cached}
+                    // The composer below mounts TypingIndicator for a live channel.
+                    onOpenThread={onOpenThread}
+                    revealMessageId={sent}
+                    // Mount the list once, at the message, not while it is sought.
+                    holding={!!target && inTimeline === undefined}
+                    inlineTarget={
+                      target &&
+                      reveal &&
+                      reveal.key === revealKey &&
+                      !reveal.signal.aborted
+                        ? { messageId: target, signal: reveal.signal }
+                        : undefined
+                    }
+                    marksRead={opening?.markRead !== false}
+                  />
+                  {/* Until the lookup shows this composer is the target's, it
+                    stays held: a sought reply opens its thread, whose composer
+                    takes released text instead. */}
+                  <MainComposer known={!target || inTimeline !== undefined}>
+                    <ConversationComposer
+                      // Shown follows the tab, not whether showing it visits the chat.
+                      shown={active}
+                      onSend={setSent}
+                      {...(focusRequest ? { focusRequest } : {})}
+                    />
+                  </MainComposer>
+                </SoloColumn>
+              )}
+              {sheet}
+            </ComposerScopeProvider>
+          )}
+        </section>
+      </ConversationChannel>
+    </ClaimMainDraft>
   );
 }

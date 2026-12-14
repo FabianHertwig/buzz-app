@@ -2,12 +2,22 @@ import { canonicalDetailsName } from "./channel-details-protocol";
 import { exactLifecycleTag } from "./channel-lifecycle-protocol";
 import { channelIdentityUnsupported, channelLabelTags } from "./channel-labels";
 import { SOLO_NAMED_LABEL, SOLO_LABEL } from "../solo/labels";
-import type { Outbox } from "./outbox";
+import type { Outbox, OutboxRecovery } from "./outbox";
+import type { RelayWriter } from "./transport";
+import {
+  promoteSoloAdmins,
+  soloAdminKey,
+  soloAdminRecovery,
+  soloAdminSetupExpired,
+  soloAgentOwnership,
+} from "./solo-admins";
 import { isBatchAddition } from "../channel-members/members";
+import { isMigrationSource } from "./migration";
 import { withdraw } from "./withdraw";
 import type { ChannelQueries, ChannelSummary } from "./contracts";
 import type { RelayReader } from "./reader";
-import type { EventData } from "./events";
+import type { EventData, RelayEvent } from "./events";
+import type { ProfileQueries } from "./profile-directory";
 
 export const DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS = 7 * 24 * 60 * 60;
 
@@ -41,11 +51,14 @@ export function createChannelWrites(
   agents?: {
     selectable: () => readonly string[];
     archived: (pubkey: string) => boolean;
+    profiles?: Pick<ProfileQueries, "event">;
+    viewer?: string;
   },
   relayAuthor?: string,
   /** Signed roster discovery, including channels this viewer cannot open. */
   discovery: RelayReader = reader,
   channelIdentity = false,
+  adminWriter?: RelayWriter,
 ) {
   const available = !!outbox?.supports(9007);
   function writer(addition = false) {
@@ -308,33 +321,89 @@ export function createChannelWrites(
     if (!settled) channels.refreshList?.({ consistency: "strong" });
     await wait;
   }
-  async function refreshMembership(id: string) {
+  type Roster = readonly RelayEvent[];
+  type RosterRead = {
+    next?: {
+      promise: Promise<Roster>;
+      settle: (read: Promise<Roster>) => void;
+      reject: (error: DOMException) => void;
+    };
+  };
+  /** Channels with a strong roster read in flight, each with the one read
+   * that the callers who arrived during it share once it ends. */
+  const rosterReads = new Map<string, RosterRead>();
+  /** A strong roster read that starts after this call. A read already in
+   * flight started too early to count, so callers that arrive during it
+   * share the next read instead of each starting their own. */
+  function strongRoster(id: string, author: string): Promise<Roster> {
+    const held = rosterReads.get(id);
+    if (!held) return startRoster(id, author);
+    if (!held.next) {
+      let settle!: (read: Promise<Roster>) => void;
+      let reject!: (error: DOMException) => void;
+      const promise = new Promise<Roster>((resolve, fail) => {
+        settle = resolve;
+        reject = fail;
+      });
+      held.next = { promise, settle, reject };
+    }
+    return held.next.promise;
+  }
+  function startRoster(id: string, author: string) {
+    const held: RosterRead = {};
+    rosterReads.set(id, held);
+    const running = readRoster(id, author, signal);
+    const ended = () => {
+      if (held.next) held.next.settle(startRoster(id, author));
+      else rosterReads.delete(id);
+    };
+    running.then(ended, ended);
+    return running;
+  }
+  async function readRoster(id: string, author: string, signal: AbortSignal) {
+    // Read metadata alongside the roster to catch missed archive or unarchive
+    // notifications before a write.
+    return reader.read(
+      [39000, 39002].map((kind) => ({
+        kinds: [kind],
+        authors: [author],
+        "#d": [id],
+        limit: 1,
+        consistency: "strong" as const,
+      })),
+      { signal, fresh: true, priority: "foreground" },
+    );
+  }
+  // These callers have not entered the relay reader, so its invalidation
+  // cannot reach them. Retire them with the reads already in the reader.
+  function cancelPendingRosterReads() {
+    for (const held of rosterReads.values()) {
+      held.next?.reject(new DOMException("Relay read cancelled", "AbortError"));
+      delete held.next;
+    }
+  }
+  async function refreshMembership(id: string, writeSignal?: AbortSignal) {
     if (signal.aborted || (!outbox?.supports(9007) && !outbox?.supports(9000)))
       throw new Error("Channel membership is unavailable.");
     if (!relayAuthor) throw new Error("Channel membership is unavailable.");
     // A chat this device is starting has no roster until its create lands.
     await starts.get(id);
-    const events = await reader.read(
-      [
-        {
-          kinds: [39002],
-          authors: [relayAuthor],
-          "#d": [id],
-          limit: 1,
-          consistency: "strong",
-        },
-      ],
-      { signal, fresh: true, priority: "foreground" },
-    );
+    // A write already spends its delivery deadline here. Start its fresh read
+    // immediately so it cannot spend that deadline waiting for a prior read.
+    const events = await (writeSignal
+      ? readRoster(id, relayAuthor, AbortSignal.any([signal, writeSignal]))
+      : strongRoster(id, relayAuthor));
     const channel =
       channels.list().channels.find((item) => item.id === id) ??
       channels.get?.(id);
     if (
-      !events.some(
-        (event) =>
-          event.kind === 39002 &&
-          event.pubkey === relayAuthor &&
-          event.tags.some(([name, value]) => name === "d" && value === id),
+      ![39000, 39002].every((kind) =>
+        events.some(
+          (event) =>
+            event.kind === kind &&
+            event.pubkey === relayAuthor &&
+            event.tags.some(([name, value]) => name === "d" && value === id),
+        ),
       ) ||
       !channel?.members ||
       channel.archived
@@ -344,8 +413,10 @@ export function createChannelWrites(
       );
     return channel;
   }
-  /** Unarchived channel IDs among `candidates` and those whose relay-signed
-   * roster lists `pubkey`, as far as this viewer may read. The relay refuses
+  /** Unarchived channels among `candidates` and those whose relay-signed
+   * roster lists `pubkey`, as far as this viewer may read, with each one's
+   * name and whether its roster lists the viewer too (assumed for a candidate
+   * without a roster here, as the viewer's own loaded channel). The relay refuses
    * membership changes in an archived channel, where a membership is inert.
    * Throws rather than return a possibly truncated set. */
   async function memberChannels(
@@ -374,6 +445,7 @@ export function createChannelWrites(
     if (events.length >= limit)
       throw new Error("Too many channels to confirm. Retry later.");
     const ids = new Set(candidates);
+    const outsiders = new Set<string>();
     for (const event of events) {
       const id = event.tags.find(([name]) => name === "d")?.[1];
       if (
@@ -381,10 +453,18 @@ export function createChannelWrites(
         event.kind === 39002 &&
         event.pubkey === relayAuthor &&
         event.tags.some(([name, value]) => name === "p" && value === pubkey)
-      )
+      ) {
         ids.add(id);
+        const viewer = agents?.viewer;
+        if (
+          viewer &&
+          !event.tags.some(([name, value]) => name === "p" && value === viewer)
+        )
+          outsiders.add(id);
+      }
     }
     if (!ids.size) return [];
+    const names = new Map<string, string>();
     const metadata = await discovery.read(
       [
         {
@@ -403,15 +483,17 @@ export function createChannelWrites(
     );
     for (const event of metadata) {
       const id = event.tags.find(([name]) => name === "d")?.[1];
-      if (
-        id &&
-        event.kind === 39000 &&
-        event.pubkey === relayAuthor &&
-        exactLifecycleTag(event, "archived") === "true"
-      )
-        ids.delete(id);
+      if (id && event.kind === 39000 && event.pubkey === relayAuthor) {
+        if (exactLifecycleTag(event, "archived") === "true") ids.delete(id);
+        const name = event.tags.find(([tag]) => tag === "name")?.[1];
+        if (name) names.set(id, name);
+      }
     }
-    return [...ids];
+    return [...ids].map((id) => ({
+      id,
+      name: names.get(id),
+      viewerMember: !outsiders.has(id),
+    }));
   }
   /** Whether this channel's current relay-signed roster lists `pubkey`. Throws
    * when no roster is readable, so missing evidence never counts as absence. */
@@ -455,8 +537,6 @@ export function createChannelWrites(
     if (active?.() === false)
       throw new DOMException("Channel addition cancelled", "AbortError");
     const original = await refreshMembership(id);
-    // Solo agents must be able to reply even with a saved Guest admission default.
-    const roleTags = original.channelType === "solo" ? [["role", "bot"]] : [];
     if (active?.() === false)
       throw new DOMException("Channel addition cancelled", "AbortError");
     const unique = [...new Set(keys)].filter(
@@ -503,14 +583,57 @@ export function createChannelWrites(
           item.event.tags.some(
             ([name, value]) => name === "p" && value === key,
           ) &&
-          roles.length === roleTags.length &&
-          roles.every((tag) => tag.length === 2 && tag[1] === "bot")
+          roles.length === (original.channelType === "solo" ? 1 : 0) &&
+          // Recovery finishes the saved grant even if the viewer's role changed.
+          roles.every(
+            (tag) =>
+              tag.length === 2 && (tag[1] === "bot" || tag[1] === "admin"),
+          )
         );
       });
-      if (previous && Date.now() / 1000 - previous.event.created_at >= 15 * 60)
-        throw new Error(
-          `This agent-add request expired. Open Outbox, remove the “Add agent ${key.slice(0, 12)}” item, then add the agent again. Check channel membership first if the request was unconfirmed.`,
-        );
+      if (
+        previous &&
+        Date.now() / 1000 - previous.event.created_at >= 15 * 60
+      ) {
+        if (previous.delivery === "sending")
+          throw new Error(
+            "This agent-add request is still sending. Try again when it finishes.",
+          );
+        // The relay refuses an expired event, so a new Add replaces it and
+        // repeats every admission check from a fresh roster. Only the roster
+        // shows whether an unconfirmed one applied.
+        if (previous.delivery === "unknown") await refreshMembership(id);
+        await writer(true).dismiss(previous.event.id);
+        if (
+          (receipts ?? outbox)
+            ?.snapshot()
+            .some((item) => item.event.id === previous.event.id)
+        )
+          throw new Error(
+            "This agent-add request is still in progress. Try again when it finishes.",
+          );
+        if (active?.() === false)
+          throw new DOMException("Channel addition cancelled", "AbortError");
+        if (added.length) await refresh(id, { members: added }, false);
+        return addAgents(id, keys, active);
+      }
+      let owned: (() => boolean) | undefined;
+      if (
+        original.channelType === "solo" &&
+        !previous &&
+        original.viewerRole === "owner"
+      ) {
+        owned = await freshOwnership(key);
+      }
+      const roleTags =
+        original.channelType === "solo"
+          ? [
+              [
+                "role",
+                original.viewerRole === "owner" && owned?.() ? "admin" : "bot",
+              ],
+            ]
+          : [];
       const operation =
         previous?.event.id ??
         writer(!!active).send(
@@ -531,17 +654,109 @@ export function createChannelWrites(
     if (original?.channelType === "solo")
       await refresh(id, { members: unique });
   }
+  /** Cached discovery is not evidence for a new automatic Admin grant. A
+   * `required` profile that cannot be read is unknown, not unowned. */
+  async function freshOwnership(key: string, required = false) {
+    const events = await discovery.read(
+      [{ kinds: [0], authors: [key], limit: 1, consistency: "strong" }],
+      { signal, fresh: true, priority: "foreground" },
+    );
+    if (
+      required &&
+      !events.some((event) => event.kind === 0 && event.pubkey === key)
+    )
+      throw new Error(
+        "An opening agent's profile is unavailable. Retry the opening message.",
+      );
+    const owned = await soloAgentOwnership(
+      agents?.profiles,
+      agents?.viewer,
+      key,
+    );
+    return () =>
+      owned() &&
+      events.some(
+        (event) =>
+          event.kind === 0 &&
+          event.pubkey === key &&
+          event.id === agents?.profiles?.event?.(key)?.id,
+      );
+  }
   /** Solo chats this device is starting, until they can take events. */
   const starts = new Map<string, Promise<void>>();
+  const adminSetups = new Map<string, Promise<void>>();
+  /** Publication retries also call this after reload. The create's local
+   * receipt retains the original recipients until every grant is recorded. */
+  function prepareOpening(id: string): Promise<void> | undefined {
+    const pending = (receipts ?? outbox)
+      ?.snapshot()
+      .find((item) => item.recovery?.key === soloAdminKey(id));
+    if (!pending?.recovery) return;
+    const active = adminSetups.get(id);
+    if (active) return active;
+    const opening = pending.recovery;
+    const work = (async () => {
+      // An expired create can no longer land, so a relay roster listing its
+      // creator shows the chat exists without the create lookup.
+      await created(
+        pending.event.id,
+        async () =>
+          soloAdminSetupExpired(pending.event) &&
+          (await listsMember(id, pending.event.pubkey, signal).catch(
+            () => false,
+          )),
+      );
+      // Checked first, so no other failure can block the chat past expiry.
+      if (soloAdminSetupExpired(pending.event))
+        return outbox?.dismiss(pending.event.id, opening);
+      const source = writer();
+      const withRecovery = source.withRecovery;
+      const finishRecovery = source.finishRecovery;
+      if (!adminWriter || !relayAuthor || !withRecovery || !finishRecovery)
+        throw new Error("This connection cannot set up chat admins.");
+      const saved = await source.recovery(soloAdminKey(id));
+      // Another window finished it.
+      if (!saved?.recovery) return;
+      const recovery = saved.recovery;
+      try {
+        await promoteSoloAdmins(
+          saved,
+          {
+            ...adminWriter,
+            publish: (event, signal, checkOwnership) =>
+              withRecovery(saved.event.id, recovery, () => {
+                checkOwnership();
+                return adminWriter.publish(event, signal);
+              }),
+          },
+          discovery,
+          relayAuthor,
+          signal,
+          (key) => freshOwnership(key, true),
+        );
+        signal.throwIfAborted();
+        await finishRecovery(saved.event.id, recovery);
+      } catch (error) {
+        if (signal.aborted) throw error;
+        // Drops this window's copy if another window finished it meanwhile.
+        await withRecovery(saved.event.id, recovery, async () => {}, true);
+        if ((await source.recovery(soloAdminKey(id)))?.recovery) throw error;
+      }
+    })();
+    adminSetups.set(id, work);
+    void work.catch(() => {}).finally(() => adminSetups.delete(id));
+    return work;
+  }
   /** The Canvas of each chat this device is starting ("" for none), until
    * its save lands; see `startingCanvas`. */
   const canvases = new Map<string, string>();
   /** Settles once the relay has the create, or rejects with ChatNotStarted
    * once it is known to have none. A lost acknowledgment resends the same
    * create, which the relay confirms; when the attempts run out, the relay is
-   * asked for the create until it answers. */
-  async function created(create: string) {
+   * asked for the create until it answers or `exists` shows the chat. */
+  async function created(create: string, exists?: () => Promise<boolean>) {
     for (let tries = 1; tries <= 3; tries++) {
+      if (await exists?.()) return;
       try {
         return await delivered(create);
       } catch (error) {
@@ -563,6 +778,7 @@ export function createChannelWrites(
     }
     for (let wait = 1_000; ; wait = Math.min(wait * 2, 30_000)) {
       if (signal.aborted) throw new Error("The community connection changed.");
+      if (await exists?.()) return;
       try {
         const events = await reader.read(
           [{ ids: [create], limit: 1, consistency: "strong" }],
@@ -592,8 +808,10 @@ export function createChannelWrites(
     available,
     addAgents,
     refreshMembership,
+    cancelPendingRosterReads,
     memberChannels,
     listsMember,
+    prepareOpening,
     createChannel(
       id: string,
       title: string,
@@ -605,10 +823,14 @@ export function createChannelWrites(
         labels?: readonly string[] | undefined;
         /** NIP-CL system channel: left out of reads that do not name it. */
         system?: boolean | undefined;
+        migration?: string | undefined;
       }> = {},
     ) {
       writer();
       identifier(id);
+      const { migration } = options;
+      if (migration !== undefined && !isMigrationSource(migration))
+        throw new Error("Use a nonempty migration source.");
       const labelTags = channelLabelTags(options.labels ?? []);
       const name = canonicalDetailsName(title);
       const about = description?.trim();
@@ -637,6 +859,7 @@ export function createChannelWrites(
             ...(about ? [["about", about]] : []),
             ...(ttlSeconds ? [["ttl", String(ttlSeconds)]] : []),
             ...labelTags,
+            ...(migration ? [["migration", migration]] : []),
           ],
         },
         undefined,
@@ -651,6 +874,7 @@ export function createChannelWrites(
       members: readonly string[] = [],
       active?: () => boolean,
       labels: readonly string[] = [],
+      recovery?: OutboxRecovery,
     ) {
       writer();
       identifier(id);
@@ -683,7 +907,7 @@ export function createChannelWrites(
             ...[...new Set(members)].map((key) => ["p", key]),
           ],
         },
-        undefined,
+        recovery,
         active,
       );
     },
@@ -701,8 +925,15 @@ export function createChannelWrites(
       /** The chat's Canvas, and the work that saves it once the chat
        * exists; nothing waits for it, and a failure leaves a working chat. */
       setup?: { canvas: string; apply(): Promise<unknown> },
-      options?: { labels?: readonly string[]; active?: () => boolean },
+      options?: {
+        labels?: readonly string[];
+        active?: () => boolean;
+        admins?: readonly string[];
+      },
     ) {
+      const recovery = soloAdminRecovery(id, members, options?.admins);
+      if (recovery && (!adminWriter || !relayAuthor))
+        throw new Error("This connection cannot set up chat admins.");
       const create = api.create(
         id,
         title,
@@ -711,6 +942,7 @@ export function createChannelWrites(
         members,
         options?.active,
         options?.labels,
+        recovery,
       );
       channels.start?.({
         id,

@@ -24,6 +24,7 @@ function setup(
     peer = keypair(),
     relay = keypair();
   let incoming = (_events: readonly RelayEvent[]) => {};
+  let connection = (_status: "connected" | "retrying") => {};
   let journal: ReadJournal | undefined;
   const query = vi.fn(async () => [] as RelayEvent[]);
   const owner = createRelaySession(
@@ -47,6 +48,8 @@ function setup(
         : {}),
       subscribe(callbacks) {
         incoming = callbacks.receive;
+        connection = (status) => callbacks.state({ status, routes: [] });
+        connection("connected");
         return { update() {}, retry() {}, dispose() {} };
       },
     },
@@ -88,8 +91,8 @@ function setup(
     relay: { snapshot: () => relayState, subscribe },
   } as unknown as Communities;
   const project = vi.fn();
-  const bind = (gates?: IndicatorGates) => {
-    const stop = bindUnreadIndicator(communities, project, gates);
+  const bind = (gates?: IndicatorGates, activity?: (count: number) => void) => {
+    const stop = bindUnreadIndicator(communities, project, gates, activity);
     cleanups.push(stop);
     return stop;
   };
@@ -108,6 +111,9 @@ function setup(
     },
     emit(events: readonly RelayEvent[]) {
       incoming(events);
+    },
+    connection(status: "connected" | "retrying") {
+      connection(status);
     },
     grant(id = "room", time = 10) {
       incoming([
@@ -222,7 +228,7 @@ it("retargets an already-open community and ignores the prior session after swit
   expect(h.project).toHaveBeenCalledTimes(calls);
 });
 
-it.each(["huddle", "metadataPending"] as const)(
+it.each(["huddle", "metadataPending", "archived", "hidden"] as const)(
   "excludes %s channels from the Dock indicator",
   (flag) => {
     const h = setup();
@@ -247,16 +253,20 @@ it.each(["huddle", "metadataPending"] as const)(
   },
 );
 
-it("removes muted channel activity from the Dock indicator without marking it read", async () => {
-  const h = setup({
+function mutedSetup() {
+  return setup({
     decode: async () => ({
       sections: [],
       assignments: {},
       starred: [],
       muted: [],
     }),
-    write: async ({ muted }) => (muted ? ["room"] : []),
+    write: async ({ channelId, muted }) => (muted ? [channelId] : []),
   });
+}
+
+it("follows the sidebar row for a muted channel: mentions light the Dock, ordinary activity doesn't", async () => {
+  const h = mutedSetup();
   h.grant();
   await h.session.sidebarPreferences.ensure();
   h.bind();
@@ -273,10 +283,40 @@ it("removes muted channel activity from the Dock indicator without marking it re
   expect(h.session.unread.snapshot(target).observedCount).toBe(1);
   expect(h.project).toHaveBeenLastCalledWith(false);
 
-  await h.session.unread.markUnreadLocal(target);
+  const mention = message(h.peer, "room", "muted mention", 13, [
+    ["p", h.viewer.pubkey],
+  ]);
+  h.emit([mention]);
+  expect(h.project).toHaveBeenLastCalledWith(true);
+
+  await h.session.unread.markThrough(target, mention.id);
   expect(h.project).toHaveBeenLastCalledWith(false);
 
-  await h.session.sidebarPreferences.setMute("room", false);
+  // Manual unread makes a muted row bold, so it lights the Dock too.
+  await h.session.unread.markUnreadLocal(target);
+  expect(h.project).toHaveBeenLastCalledWith(true);
+});
+
+it("lights the Dock for a muted DM, as its sidebar row shows it", async () => {
+  const h = mutedSetup();
+  h.emit([
+    roster(h.relay, "room", [h.viewer.pubkey, h.peer.pubkey], 10),
+    signed(h.relay, {
+      kind: 39000,
+      content: JSON.stringify({ name: "room", channel_type: "dm" }),
+      tags: [
+        ["d", "room"],
+        ["name", "room"],
+        ["t", "dm"],
+      ],
+      created_at: 10,
+    }),
+  ]);
+  await h.session.sidebarPreferences.ensure();
+  await h.session.sidebarPreferences.setMute("room", true);
+  h.bind();
+  expect(h.project).toHaveBeenLastCalledWith(false);
+  h.emit([message(h.peer, "room", "muted DM", 11)]);
   expect(h.project).toHaveBeenLastCalledWith(true);
 });
 
@@ -350,4 +390,46 @@ it("relights the Dock projection for attention arriving during a background visi
   expect(h.project).toHaveBeenLastCalledWith(true);
   h.session.unread.leaveChannel("room");
   expect(h.project).toHaveBeenLastCalledWith(true);
+});
+
+it("counts the conversations Activity counts, apart from ordinary unread", async () => {
+  vi.useFakeTimers();
+  cleanups.push(() => vi.useRealTimers());
+  const h = setup();
+  h.grant();
+  h.grant("side", 10);
+  // Activity coalesces live arrivals before it projects them.
+  const arrive = (events: readonly RelayEvent[]) => {
+    h.emit(events);
+    vi.runOnlyPendingTimers();
+  };
+  const activity = vi.fn();
+  h.bind(undefined, activity);
+  arrive([message(h.peer, "room", "ordinary", 11)]);
+  expect(h.project).toHaveBeenLastCalledWith(true);
+  expect(activity).toHaveBeenLastCalledWith(0);
+
+  const mention = message(h.peer, "room", "mention", 12, [
+    ["p", h.viewer.pubkey],
+  ]);
+  arrive([mention]);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  arrive([
+    message(h.peer, "side", "another mention", 13, [["p", h.viewer.pubkey]]),
+  ]);
+  expect(activity).toHaveBeenLastCalledWith(2);
+  await h.session.unread.markThrough(target, mention.id);
+  expect(activity).toHaveBeenLastCalledWith(1);
+
+  const root = message(h.viewer, "room", "my thread", 14);
+  arrive([root]);
+  expect(activity).toHaveBeenLastCalledWith(1);
+  arrive([message(h.peer, "room", "reply", 15, [["e", root.id, "", "reply"]])]);
+  expect(activity).toHaveBeenLastCalledWith(2);
+
+  // Offline, the count could be stale, so it hides.
+  h.connection("retrying");
+  expect(activity).toHaveBeenLastCalledWith(0);
+  h.connection("connected");
+  expect(activity).toHaveBeenLastCalledWith(2);
 });

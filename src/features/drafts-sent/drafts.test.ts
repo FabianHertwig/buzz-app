@@ -66,6 +66,42 @@ it("reads actual scoped drafts without touching any original records", () => {
   expect(localStorage.length).toBe(Object.keys(before).length + 1);
 });
 
+it("lists new direct messages' drafts by recipients, with no channel yet", () => {
+  const other = "c".repeat(64);
+  // An earlier build's single draft, and one kept under its recipients.
+  saved("direct-message:new-draft", "To Scout");
+  saved("direct-message:recipients", [{ pubkey: scout, name: "Scout" }]);
+  saved(`direct-message:draft:${scout}.${other}`, "To both");
+  expect(
+    readDrafts(session, NOW)
+      .entries.map(({ id, channelId, recipients, text }) => ({
+        id,
+        channelId,
+        recipients,
+        text,
+      }))
+      .sort((a, b) => a.id.localeCompare(b.id)),
+  ).toEqual([
+    {
+      id: `direct-message:draft:${scout}.${other}`,
+      channelId: "",
+      recipients: [scout, other],
+      text: "To both",
+    },
+    {
+      id: "direct-message:new-draft",
+      channelId: "",
+      recipients: [scout],
+      text: "To Scout",
+    },
+  ]);
+  // A draft to nobody yet has no one to list it under.
+  saved("direct-message:recipients", []);
+  expect(readDrafts(session, NOW).entries.map(({ id }) => id)).toEqual([
+    `direct-message:draft:${scout}.${other}`,
+  ]);
+});
+
 it("leaves out legacy follow-up seeds that hold only selected recipients", () => {
   const scoutTag = { pubkey: scout, name: "Scout", start: 0, end: 6 };
   saved("draft:seed", { text: "@Scout ", recipients: [scoutTag] });
@@ -229,6 +265,7 @@ it("clears one draft's text and files, and keeps both when storage can't forget 
   saved(`draft:team:thread:${root}`, { text: "Thread caption" });
   attach("draft:team");
   attach(`draft:team:thread:${root}`);
+  writeView(scope, "draft:team:files", [{ name: "notes.txt" }]);
 
   const remove = vi
     .spyOn(Storage.prototype, "removeItem")
@@ -241,6 +278,30 @@ it("clears one draft's text and files, and keeps both when storage can't forget 
   clearDraft(files, "draft:team");
   expect(count("draft:team")).toBe(0);
   expect(viewRevision(scope, "draft:team")).toBeNull();
+  expect(viewRevision(scope, "draft:team:files")).toBeNull();
   expect(count(`draft:team:thread:${root}`)).toBe(1);
   expect(viewRevision(scope, `draft:team:thread:${root}`)).not.toBeNull();
+});
+
+it("labels forward-only drafts and tracks locator changes in full and incremental reads", () => {
+  const key = "draft:team";
+  const forward = {
+    version: 1,
+    origin: "https://demo.invalid",
+    channelId: "source",
+    id: "c".repeat(64),
+  };
+  saved(key, { text: "", forward });
+  const before = readDrafts(session, NOW);
+  expect(before.entries[0]).toMatchObject({
+    text: "Forwarded message",
+    placeholder: true,
+    createdAt: NOW,
+  });
+  expect(readDrafts(session, NOW + 10)).toEqual(before);
+  saved(key, { text: "", forward: { ...forward, id: "d".repeat(64) } });
+  const next = rereadDraft(session, before, key, NOW + 60);
+  expect(next?.entries[0]?.signature).not.toBe(before.entries[0]?.signature);
+  expect(next?.entries[0]?.createdAt).toBe(NOW + 60);
+  expect(next).toEqual(readDrafts(session, NOW + 60));
 });

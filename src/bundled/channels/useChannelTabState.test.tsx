@@ -16,8 +16,10 @@ import type {
   PanelOpening,
   RegisteredPanel,
 } from "../../features/panels/service";
+import { readView, writeView } from "../../shared/view-state";
 import {
   channelTabs,
+  choseSince,
   panelTabId,
   rootOfTab,
   useChannelTabState,
@@ -32,6 +34,66 @@ afterEach(() => {
   cleanup();
   setThreadPlacementPreference("side");
   localStorage.clear();
+});
+
+test("a detail visit retains the exact source thread in the main pane", () => {
+  const session = {} as RelaySession;
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  act(() => {
+    h.result.current.openThreadTab("alpha", "reply", "root", undefined, "side");
+  });
+  const source = h.result.current.tabs.find((tab) => tab.kind === "thread");
+  if (!source) throw new Error("The source thread is missing.");
+  const id = source.id;
+  act(() => h.result.current.resolveThreadRoot(id, "root"));
+  act(() => {
+    h.result.current.enterVisit(
+      "source:detail",
+      { channelId: "alpha", messageId: "reply", rootId: "root", pane: "main" },
+      true,
+      { channelId: "alpha", target: "example:task" },
+    );
+  });
+  expect(h.result.current.tabs).toHaveLength(1);
+  expect(h.result.current.tabs[0]).toMatchObject({
+    id,
+    pane: "main",
+    messageId: "reply",
+  });
+  expect(h.result.current.mainSelected).toBe(id);
+  expect(h.result.current.detailVisits("alpha", "example:task")).toEqual([
+    "source",
+  ]);
+});
+
+test("a layer's visit that names another thread selects the tab the layer is read over", () => {
+  const session = { scope: crypto.randomUUID() } as RelaySession;
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  const thread = (rootId: string) => ({
+    channelId: "alpha",
+    messageId: rootId,
+    rootId,
+  });
+  // A reload: neither tab exists. The visit names `routed`; its layer is
+  // read over `host`.
+  act(() =>
+    h.result.current.enterVisit(
+      "layer:thread",
+      thread("routed"),
+      false,
+      undefined,
+      thread("host"),
+    ),
+  );
+  expect(h.result.current.tabs.map((tab) => tab.id)).toEqual([
+    "thread:alpha:routed",
+    "thread:alpha:host",
+  ]);
+  expect(h.result.current.selected).toBe("thread:alpha:host");
+  // Only the thread the visit names owns it: closing the host's tab must
+  // not retire this visit.
+  expect(h.result.current.threadVisits("alpha", "routed")).toEqual(["layer"]);
+  expect(h.result.current.threadVisits("alpha", "host")).toEqual([]);
 });
 
 test("selection readers stay stable during local updates and change with the channel", () => {
@@ -303,6 +365,20 @@ test.each(["main", "side"] as const)(
     expect(h.result.current.tabs[0]).toMatchObject({ focusRequest: 3, pane });
   },
 );
+
+test("an opening at a read time asks for its line instead of an earlier reveal", () => {
+  const session = {} as RelaySession;
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  act(() => h.result.current.openThreadTab("alpha", "reply", "root", "reveal"));
+  expect(h.result.current.tabs[0]).toMatchObject({ revealRequest: 1 });
+  act(() =>
+    h.result.current.openThreadTab("alpha", "root", "root", "focus", "side", 5),
+  );
+  expect(h.result.current.tabs[0]).toMatchObject({
+    revealRequest: undefined,
+    unreadRequest: { readThrough: 5 },
+  });
+});
 
 // Placement is one channel-owned list: a move reorders or crosses panes
 // without changing the tab's identity, and selection follows it.
@@ -1185,6 +1261,347 @@ test("an agent's tab name stays with the tab until cleared", () => {
   expect(remounted.result.current.tabs[0]).toMatchObject({ name: undefined });
 });
 
+/** One app launch: a new relay session for the same account and community. */
+function launch(scope: string, by: "agent" | "page" = "agent") {
+  const session = { ...tabSession(), scope, viewer: "viewer" } as RelaySession;
+  const page = renderHook(() => useChannelTabState(session, "alpha"));
+  const tabs = channelTabs(session);
+  const rename = (id: string, name: string) =>
+    act(() => {
+      if (by === "agent") tabs.rename("alpha", id.split(":")[2] ?? "", name);
+      else page.result.current.renameTab(id, name);
+    });
+  return { page, tabs, rename, session };
+}
+
+test.each(["agent", "page"] as const)(
+  "a thread tab renamed by the %s keeps its name across a restart until cleared",
+  (by) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, by);
+    act(() => {
+      first.tabs.open("alpha", "r1");
+      first.tabs.open("alpha", "r2");
+    });
+    first.rename("thread:alpha:r1", "Launch plan");
+    first.rename("thread:alpha:r2", "Retro");
+    first.page.unmount();
+    // A restart starts with an empty tab store; reopened threads take their names.
+    const second = launch(scope, by);
+    expect(second.tabs.list("alpha")).toEqual([]);
+    act(() => {
+      second.tabs.open("alpha", "r1");
+      second.page.result.current.openThreadTab("alpha", "r2", "r2");
+    });
+    expect(second.page.result.current.tabs).toMatchObject([
+      { id: "thread:alpha:r1", name: "Launch plan" },
+      { id: "thread:alpha:r2", name: "Retro" },
+    ]);
+    second.rename("thread:alpha:r1", "  ");
+    expect(second.page.result.current.tabs[0]).toMatchObject({
+      name: undefined,
+    });
+    second.page.unmount();
+    const third = launch(scope, by);
+    act(() => {
+      third.tabs.open("alpha", "r1");
+      third.tabs.open("alpha", "r2");
+    });
+    expect(third.tabs.list("alpha")).toMatchObject([
+      { root: "r1", name: undefined },
+      { root: "r2", name: "Retro" },
+    ]);
+    // Another account or community never sees these names.
+    third.page.unmount();
+    const other = launch(crypto.randomUUID(), by);
+    act(() => {
+      other.tabs.open("alpha", "r2");
+    });
+    expect(other.tabs.list("alpha")).toMatchObject([
+      { root: "r2", name: undefined },
+    ]);
+  },
+);
+
+test("a provisional tab's saved name moves to its verified root", () => {
+  const scope = crypto.randomUUID();
+  const first = launch(scope, "page");
+  act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+  first.rename("thread:alpha:hint", "Launch plan");
+  act(() =>
+    first.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+  );
+  first.page.unmount();
+  const second = launch(scope, "page");
+  act(() => {
+    second.tabs.open("alpha", "hint");
+    second.tabs.open("alpha", "r1");
+  });
+  expect(second.tabs.list("alpha")).toMatchObject([
+    { root: "hint", name: undefined },
+    { root: "r1", name: "Launch plan" },
+  ]);
+});
+
+test.each(["renamed", "cleared"] as const)(
+  "a merged provisional tab's name never returns to a root later %s",
+  (change) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, "page");
+    act(() => first.tabs.open("alpha", "r1"));
+    first.rename("thread:alpha:r1", "Launch plan");
+    act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    first.rename("thread:alpha:hint", "Draft");
+    act(() =>
+      first.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+    );
+    expect(first.page.result.current.tabs).toMatchObject([
+      { id: "thread:alpha:r1", name: "Launch plan" },
+    ]);
+    first.rename("thread:alpha:r1", change === "renamed" ? "Retro" : "  ");
+    first.page.unmount();
+    // The hint reopens without the merged name and resolves to the same root.
+    const second = launch(scope, "page");
+    act(() => second.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    expect(second.page.result.current.tabs[0]).toMatchObject({
+      name: undefined,
+    });
+    act(() =>
+      second.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+    );
+    second.page.unmount();
+    const third = launch(scope, "page");
+    act(() => third.tabs.open("alpha", "r1"));
+    expect(third.tabs.list("alpha")).toMatchObject([
+      { root: "r1", name: change === "renamed" ? "Retro" : undefined },
+    ]);
+  },
+);
+
+test.each(["named", "cleared"] as const)(
+  "a provisional tab left open across a restart defers to its root's own %s name",
+  (root) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, "page");
+    act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    first.rename("thread:alpha:hint", "Draft");
+    act(() => first.tabs.open("alpha", "r1"));
+    first.rename("thread:alpha:r1", "Launch plan");
+    if (root === "cleared") first.rename("thread:alpha:r1", "  ");
+    const name = root === "named" ? "Launch plan" : undefined;
+    first.page.unmount();
+    // The hint's tab was never closed, so it keeps its name; its root's own
+    // name still wins.
+    const second = launch(scope, "page");
+    act(() => second.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    expect(second.page.result.current.tabs[0]).toMatchObject({ name: "Draft" });
+    act(() =>
+      second.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+    );
+    expect(second.page.result.current.tabs[0]).toMatchObject({ name });
+    second.page.unmount();
+    const third = launch(scope, "page");
+    act(() => third.tabs.open("alpha", "r1"));
+    expect(third.tabs.list("alpha")).toMatchObject([{ root: "r1", name }]);
+  },
+);
+
+test.each(["foreground", "background"] as const)(
+  "a provisional tab merging into an open root keeps the root's clear (%s)",
+  (branch) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, "page");
+    act(() => first.page.result.current.openThreadTab("alpha", "r1", "r1"));
+    first.rename("thread:alpha:r1", "Launch plan");
+    first.rename("thread:alpha:r1", "  ");
+    act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    first.rename("thread:alpha:hint", "Draft");
+    if (branch === "background")
+      act(() => first.page.result.current.select("thread:alpha:r1"));
+    act(() =>
+      first.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+    );
+    expect(first.page.result.current.tabs).toMatchObject([
+      { id: "thread:alpha:r1", name: undefined },
+    ]);
+    // A deliberate rename still replaces the clear.
+    first.rename("thread:alpha:r1", "Retro");
+    first.page.unmount();
+    const second = launch(scope, "page");
+    act(() => second.tabs.open("alpha", "r1"));
+    expect(second.tabs.list("alpha")).toMatchObject([
+      { root: "r1", name: "Retro" },
+    ]);
+  },
+);
+
+test("a provisional tab merging into an open root keeps the root's clear across a restart", () => {
+  const scope = crypto.randomUUID();
+  const first = launch(scope, "page");
+  act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+  first.rename("thread:alpha:hint", "Draft");
+  act(() => first.page.result.current.closeTabs(""));
+  act(() => first.tabs.open("alpha", "r1"));
+  first.rename("thread:alpha:r1", "Launch plan");
+  first.rename("thread:alpha:r1", "  ");
+  first.page.unmount();
+  const second = launch(scope, "page");
+  act(() => second.tabs.open("alpha", "r1"));
+  act(() => second.page.result.current.openThreadTab("alpha", "r2", "hint"));
+  act(() =>
+    second.page.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+  );
+  expect(second.page.result.current.tabs).toMatchObject([
+    { id: "thread:alpha:r1", name: undefined },
+  ]);
+  second.page.unmount();
+  const third = launch(scope, "page");
+  act(() => third.tabs.open("alpha", "r1"));
+  expect(third.tabs.list("alpha")).toMatchObject([
+    { root: "r1", name: undefined },
+  ]);
+});
+
+test("a scope keeps its 256 newest tab names", () => {
+  const scope = crypto.randomUUID();
+  writeView(
+    scope,
+    "tab-names",
+    Object.fromEntries(
+      Array.from({ length: 256 }, (_, index) => [`alpha:old${index}`, "Old"]),
+    ),
+  );
+  const first = launch(scope);
+  act(() => first.tabs.open("alpha", "r1"));
+  first.rename("thread:alpha:r1", "Launch plan");
+  const names = Object.keys(readView(scope, "tab-names", {}));
+  expect(names).toHaveLength(256);
+  expect(names[0]).toBe("alpha:old1");
+  expect(names.at(-1)).toBe("alpha:r1");
+  // Renaming makes a name the newest again.
+  first.rename("thread:alpha:r1", "Retro");
+  first.page.unmount();
+  const second = launch(scope);
+  act(() => {
+    second.tabs.open("alpha", "old0");
+    second.tabs.open("alpha", "old1");
+    second.tabs.open("alpha", "r1");
+  });
+  expect(second.tabs.list("alpha")).toMatchObject([
+    { root: "old0", name: undefined },
+    { root: "old1", name: "Old" },
+    { root: "r1", name: "Retro" },
+  ]);
+});
+
+test.each(["page", "agent", "others"] as const)(
+  "closing a thread tab forgets its name (%s)",
+  (by) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, "page");
+    act(() => {
+      first.tabs.open("alpha", "r1");
+      first.tabs.open("alpha", "r2");
+    });
+    first.rename("thread:alpha:r1", "Launch plan");
+    first.rename("thread:alpha:r2", "Retro");
+    act(() => {
+      if (by === "page")
+        first.page.result.current.setTabs((tabs) =>
+          tabs.filter((tab) => tab.id !== "thread:alpha:r1"),
+        );
+      else if (by === "agent") first.tabs.close("alpha", "r1");
+      else first.page.result.current.closeTabs("thread:alpha:r2");
+    });
+    expect(readView(scope, "tab-names", {})).toEqual({ "alpha:r2": "Retro" });
+    first.page.unmount();
+    // A restart is not a close: the open tab's name comes back.
+    const second = launch(scope);
+    act(() => {
+      second.tabs.open("alpha", "r1");
+      second.tabs.open("alpha", "r2");
+    });
+    expect(second.tabs.list("alpha")).toMatchObject([
+      { root: "r1", name: undefined },
+      { root: "r2", name: "Retro" },
+    ]);
+  },
+);
+
+test("closing one workspace's copy keeps a name another workspace shows", () => {
+  const scope = crypto.randomUUID();
+  const first = launch(scope, "page");
+  act(() => first.tabs.open("alpha", "r1"));
+  first.rename("thread:alpha:r1", "Launch plan");
+  // The same thread opened in a page's own workspace takes its name.
+  const inbox = renderHook(() =>
+    useChannelTabState(first.session, undefined, "page:inbox"),
+  );
+  act(() => inbox.result.current.openThreadTab("alpha", "r1", "r1"));
+  expect(inbox.result.current.tabs).toMatchObject([
+    { id: "thread:alpha:r1", name: "Launch plan" },
+  ]);
+  act(() => inbox.result.current.closeTabs(""));
+  expect(readView(scope, "tab-names", {})).toEqual({
+    "alpha:r1": "Launch plan",
+  });
+  // Closing the last copy forgets it.
+  act(() => first.tabs.close("alpha", "r1"));
+  expect(readView(scope, "tab-names", {})).toEqual({});
+});
+
+test("a provisional copy's root change keeps a name another workspace shows", () => {
+  const scope = crypto.randomUUID();
+  const first = launch(scope, "page");
+  act(() => first.tabs.open("alpha", "hint"));
+  first.rename("thread:alpha:hint", "Launch plan");
+  // A link opens another thread in a page's workspace with the wrong root.
+  const inbox = renderHook(() =>
+    useChannelTabState(first.session, undefined, "page:inbox"),
+  );
+  act(() => inbox.result.current.openThreadTab("alpha", "reply", "hint"));
+  act(() => inbox.result.current.resolveThreadRoot("thread:alpha:hint", "r1"));
+  expect(readView(scope, "tab-names", {})).toEqual({
+    "alpha:hint": "Launch plan",
+    "alpha:r1": "Launch plan",
+  });
+});
+
+test.each(["retarget", "merge"] as const)(
+  "a provisional copy's root change keeps another copy's newer clear (%s)",
+  (by) => {
+    const scope = crypto.randomUUID();
+    const first = launch(scope, "page");
+    act(() => first.page.result.current.openThreadTab("alpha", "r2", "hint"));
+    first.rename("thread:alpha:hint", "Launch plan");
+    const inbox = renderHook(() =>
+      useChannelTabState(first.session, undefined, "page:inbox"),
+    );
+    if (by === "merge")
+      act(() => inbox.result.current.openThreadTab("alpha", "r1", "r1"));
+    act(() => inbox.result.current.openThreadTab("alpha", "r2", "hint"));
+    first.rename("thread:alpha:hint", "  ");
+    act(() =>
+      inbox.result.current.resolveThreadRoot("thread:alpha:hint", "r1"),
+    );
+    expect(inbox.result.current.tabs).toMatchObject([{ name: undefined }]);
+    expect(readView(scope, "tab-names", {})).toEqual(
+      by === "merge"
+        ? { "alpha:hint": "" }
+        : { "alpha:hint": "", "alpha:r1": "" },
+    );
+  },
+);
+
+test("sessions without a viewer keep tab names in memory only", () => {
+  const session = tabSession();
+  const tabs = channelTabs(session);
+  tabs.open("alpha", "r1");
+  tabs.rename("alpha", "r1", "Launch plan");
+  expect(tabs.list("alpha")[0]).toMatchObject({ name: "Launch plan" });
+  expect(localStorage.length).toBe(0);
+});
+
 test.each(["foreground", "background"])(
   "a renamed provisional tab keeps its name when it merges into an unnamed tab (%s)",
   (branch) => {
@@ -1342,4 +1759,112 @@ test("retirement metadata follows the bounded history window and drops dismissed
   } finally {
     host.dispose();
   }
+});
+
+test("a thread opened behind the person's choice keeps an emptied side pane closed", () => {
+  const session = {} as RelaySession;
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  const thread = (rootId: string) => ({
+    channelId: "alpha",
+    messageId: rootId,
+    rootId,
+  });
+  act(() => h.result.current.enterVisit("first:thread", thread("first")));
+  expect(h.result.current.paneOpen).toBe(true);
+  // While a page decides on the next thread, the person moves the last side
+  // tab to main.
+  act(() => h.result.current.moveTab("thread:alpha:first", "main", 0));
+  act(() =>
+    h.result.current.enterVisit("held:thread", {
+      ...thread("held"),
+      behind: true,
+    }),
+  );
+  expect(h.result.current.tabs.map((tab) => tab.id)).toContain(
+    "thread:alpha:held",
+  );
+  expect(h.result.current.paneOpen).toBe(false);
+  expect(h.result.current.mainSelected).toBe("thread:alpha:first");
+});
+
+test("a thread opened behind the person's choice leaves the side tab shown in place of a gone selection", () => {
+  const session = {} as RelaySession;
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  const pins: PanelOpening = {
+    channelId: "alpha",
+    panel: { key: "pins" } as RegisteredPanel,
+    target: "alpha-pins",
+  };
+  act(() => h.result.current.setEntries([pins]));
+  act(() =>
+    h.result.current.enterVisit("first:thread", {
+      channelId: "alpha",
+      messageId: "first",
+      rootId: "first",
+    }),
+  );
+  expect(h.result.current.selected).toBe("thread:alpha:first");
+  // While a page decides on the next thread, the person moves the selected
+  // side tab to main; the side pane falls back to Pins.
+  act(() => h.result.current.moveTab("thread:alpha:first", "main", 0));
+  act(() =>
+    h.result.current.enterVisit("held:thread", {
+      channelId: "alpha",
+      messageId: "held",
+      rootId: "held",
+      behind: true,
+    }),
+  );
+  expect(h.result.current.selected).toBe(panelTabId(pins));
+  expect(h.result.current.mainSelected).toBe("thread:alpha:first");
+});
+
+test("during a hold, a launcher or a tab chosen counts as a choice, and an agent's tab or a launcher-only pane's held tab does not", () => {
+  const session = tabSession();
+  const tabs = channelTabs(session);
+  const h = renderHook(() => useChannelTabState(session, "alpha"));
+  const drawer = {
+    panel: { key: "example/side", channelPlacement: "side" },
+    context: { channelId: "alpha" },
+    target: "side",
+  } as unknown as ChannelDrawerOpening;
+  const pins: PanelOpening = {
+    channelId: "alpha",
+    panel: { key: "pins" } as RegisteredPanel,
+    target: "alpha-pins",
+  };
+  act(() => h.result.current.setEntries([pins]));
+  act(() => h.result.current.openThreadTab("alpha", "first", "first"));
+  // A side launcher opened while the pane already shows a tab.
+  let from = h.result.current.getSelection();
+  act(() => {
+    h.result.current.setSideDrawer(drawer);
+    h.result.current.setSidePanel(true);
+  });
+  expect(choseSince(from, h.result.current.selection)).toBe(true);
+  // The person moves the side thread to main: a choice. An agent's tab
+  // opened after it settles on the side tab already shown: none.
+  from = h.result.current.getSelection();
+  act(() => h.result.current.moveTab("thread:alpha:first", "main", 0));
+  expect(choseSince(from, h.result.current.selection)).toBe(true);
+  from = h.result.current.getSelection();
+  act(() => {
+    tabs.open("alpha", "agent");
+  });
+  expect(choseSince(from, h.result.current.selection)).toBe(false);
+  // With only the launcher left in the side pane, a thread opened behind
+  // stays out of main and leaves the pane open on the launcher.
+  act(() => h.result.current.setEntries([]));
+  act(() => h.result.current.closeTabs("thread:alpha:first"));
+  act(() =>
+    h.result.current.enterVisit("held:thread", {
+      channelId: "alpha",
+      messageId: "held",
+      rootId: "held",
+      behind: true,
+    }),
+  );
+  expect(h.result.current.paneOpen).toBe(true);
+  expect(h.result.current.sideDrawer).toBe(drawer);
+  expect(h.result.current.mainSelected).toBe("thread:alpha:first");
 });

@@ -1,10 +1,31 @@
-import { localActivity } from "./local-activity";
+import { isStableArray } from "../../shared/freeze-array.ts";
+import { localActivity, localWorkMatchesThread } from "./local-activity";
 import type { createAgentActivity } from "./activity";
 import { requestWork } from "./request-work";
 
 type Snapshot = ReturnType<
   ReturnType<typeof createAgentActivity>["queries"]["snapshot"]
 >;
+
+type Turns = Snapshot["turns"];
+// Every mounted thread asks the same snapshot: index linked turns once per array.
+const threadTurns = new WeakMap<object, ReadonlyMap<string, Turns[number][]>>();
+function linkedTurns(turns: Turns, channelId: string, rootId: string) {
+  let index = threadTurns.get(turns);
+  if (!index) {
+    const built = new Map<string, Turns[number][]>();
+    for (const turn of turns)
+      for (const request of turn.requests ?? []) {
+        const key = `${turn.channelId}\n${request.threadRootId}`;
+        const linked = built.get(key);
+        if (!linked) built.set(key, [turn]);
+        else if (linked.at(-1) !== turn) linked.push(turn);
+      }
+    index = built;
+    if (isStableArray(turns)) threadTurns.set(turns, index);
+  }
+  return index.get(`${channelId}\n${rootId}`) ?? [];
+}
 
 /** Use the same request state as message bubbles. Pulses remain useful for
  * unassociated work, but cannot revive a request with known lifecycle evidence. */
@@ -20,7 +41,7 @@ export function threadWorkingAgents(
     .filter(
       (row) =>
         row.channelId === channelId &&
-        row.threadRootId === rootId &&
+        localWorkMatchesThread(row, rootId) &&
         (row.state === "waiting" || row.state === "working") &&
         !(
           represented?.messageId === row.messageId &&
@@ -31,11 +52,7 @@ export function threadWorkingAgents(
   const untrackedTyping = typing.filter((agent) => !local.has(agent));
   if (activity?.status !== "listening")
     return [...new Set([...untrackedTyping, ...activeLocal])];
-  const linked = activity.turns.filter(
-    (turn) =>
-      turn.channelId === channelId &&
-      turn.requests?.some((request) => request.threadRootId === rootId),
-  );
+  const linked = linkedTurns(activity.turns, channelId, rootId);
   const requests = [
     rootId,
     ...linked.flatMap(

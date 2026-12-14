@@ -12,6 +12,7 @@ import userEvent from "@testing-library/user-event";
 import {
   StrictMode,
   useRef,
+  useState,
   type ReactElement,
   type ComponentProps,
   type ReactNode,
@@ -20,8 +21,13 @@ import { ConversationPresentation } from "../conversation/ConversationPresentati
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { useKeyboardFocusVisibility } from "../../shared/design-system/useKeyboardFocusVisibility";
 const render = (ui: ReactElement) => rtlRender(ui, { wrapper: ToastProvider });
-import { MessageActionBar } from "./MessageActionBar";
-import { MenuItem } from "../../shared/design-system/ui/Menu";
+import { MessageActionBar, MessageContextMenus } from "./MessageActionBar";
+import {
+  MenuItem,
+  MenuPopup,
+  MenuRoot,
+  MenuTrigger,
+} from "../../shared/design-system/ui/Menu";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { hoverOpenTiming } from "../../shared/design-system/ui/hoverIntent";
 import { createPortal } from "react-dom";
@@ -31,10 +37,11 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 it.each([true, false])(
-  "offers forwarding in the toolbar and menu with link available=%s",
+  "offers forwarding only in the menu with link available=%s",
   async (available) => {
     pointerMedia(false);
     const user = userEvent.setup();
@@ -47,24 +54,19 @@ it.each([true, false])(
       />,
     );
     fireEvent.pointerEnter(screen.getByTestId("message"));
-    const button = await screen.findByRole("button", {
-      name: "Forward message",
-    });
-    expect((button as HTMLButtonElement).disabled).toBe(!available);
-    if (available) {
-      await user.click(button);
-      expect(forward).toHaveBeenCalledTimes(1);
-    }
     await user.click(
-      screen.getByRole("button", { name: "More message actions" }),
+      await screen.findByRole("button", { name: "More message actions" }),
     );
+    expect(
+      screen.queryByRole("button", { name: "Forward message" }),
+    ).toBeNull();
     const item = await screen.findByRole("menuitem", {
       name: "Forward message",
     });
     expect(item.hasAttribute("data-disabled")).toBe(!available);
     if (available) {
       await user.click(item);
-      await waitFor(() => expect(forward).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(forward).toHaveBeenCalledTimes(1));
       expect(screen.queryByRole("menu")).toBeNull();
     }
   },
@@ -135,10 +137,98 @@ it("leaves portalled message content outside its context-menu target", () => {
   expect(screen.queryByRole("menu")).toBeNull();
 });
 
+it("keeps coordination long presses owned by the app menu", () => {
+  vi.useFakeTimers();
+  try {
+    render(
+      <MessageActionBar copyText={() => "Coordination"}>
+        <div>
+          <button type="button">Expand coordination</button>
+        </div>
+      </MessageActionBar>,
+    );
+    const row = screen.getByRole("button", { name: "Expand coordination" });
+    const touch = new MouseEvent("pointerdown", {
+      bubbles: true,
+      clientX: 5,
+      clientY: 5,
+    });
+    Object.defineProperty(touch, "pointerType", { value: "touch" });
+    fireEvent(row, touch);
+    fireEvent.touchStart(row, { touches: [{ clientX: 5, clientY: 5 }] });
+    act(() => vi.advanceTimersByTime(600));
+    expect(
+      screen.getByRole("menuitem", { name: "Copy message" }),
+    ).toBeDefined();
+    expect(fireEvent.contextMenu(row, { clientX: 5, clientY: 5 })).toBe(false);
+    expect(screen.getAllByRole("menu")).toHaveLength(1);
+    fireEvent.touchEnd(row);
+  } finally {
+    cleanup();
+    vi.useRealTimers();
+  }
+});
+
+it("leaves a message's links, media, fields, selection and touch native", () => {
+  vi.useFakeTimers();
+  try {
+    render(
+      <MessageActionBar withToolbar copyText={() => "Message"}>
+        <div>
+          <p>Plain text</p>
+          <a href="https://example.com/">Plain link</a>
+          <img alt="Sunset" src="data:," />
+          <textarea aria-label="Draft" />
+        </div>
+      </MessageActionBar>,
+    );
+    const text = screen.getByText("Plain text");
+    for (const target of [
+      screen.getByRole("link", { name: "Plain link" }),
+      screen.getByRole("img", { name: "Sunset" }),
+      screen.getByRole("textbox", { name: "Draft" }),
+    ])
+      expect(fireEvent.contextMenu(target, { button: 2 })).toBe(true);
+    fireEvent.touchStart(text, { touches: [{ clientX: 5, clientY: 5 }] });
+    act(() => vi.advanceTimersByTime(1000));
+    fireEvent.touchEnd(text);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    // jsdom has no layout: the selected text occupies 0–10 on both axes.
+    Range.prototype.getClientRects = () =>
+      [new DOMRect(0, 0, 10, 10)] as unknown as DOMRectList;
+    const range = document.createRange();
+    range.selectNodeContents(text);
+    document.getSelection()?.removeAllRanges();
+    document.getSelection()?.addRange(range);
+    fireEvent.pointerDown(text, { button: 2, clientX: 5, clientY: 5 });
+    expect(fireEvent.contextMenu(text, { button: 2 })).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    const touch = new MouseEvent("pointerdown", {
+      bubbles: true,
+      clientX: 5,
+      clientY: 5,
+    });
+    Object.defineProperty(touch, "pointerType", { value: "touch" });
+    fireEvent(text, touch);
+    expect(fireEvent.contextMenu(text, { clientX: 5, clientY: 5 })).toBe(true);
+    expect(screen.queryByRole("menu")).toBeNull();
+
+    // A press beside the selection opens the message's menu.
+    fireEvent.pointerDown(text, { button: 2, clientX: 20, clientY: 5 });
+    expect(fireEvent.contextMenu(text, { button: 2 })).toBe(false);
+    act(() => vi.runOnlyPendingTimers());
+    expect(screen.getByRole("menuitem", { name: "Copy link" })).toBeDefined();
+  } finally {
+    document.getSelection()?.removeAllRanges();
+    delete (Range.prototype as Partial<Range>).getClientRects;
+    vi.useRealTimers();
+  }
+});
+
 it.each([
   ["external", "{Shift>}{F10}{/Shift}"],
-  ["external", "{ContextMenu}"],
-  ["thread", "{Shift>}{F10}{/Shift}"],
   ["thread", "{ContextMenu}"],
 ])(
   "leaves a nested %s link's %s menu to the link owner",
@@ -566,7 +656,7 @@ it("opens with keyboard, invokes a sibling action, and returns focus on Escape",
   render(
     <MessageActionBar
       copyText={() => "Hello"}
-      overflowItems={<MenuItem onClick={action}>Edit message</MenuItem>}
+      menuItems={{ edit: <MenuItem onClick={action}>Edit message</MenuItem> }}
     />,
   );
   const trigger = screen.getByRole("button", { name: "More message actions" });
@@ -672,9 +762,14 @@ it("prevents duplicate clipboard writes until the first settles", async () => {
     />,
   );
   const link = screen.getByRole("button", { name: "Copy link" });
+  link.focus();
   fireEvent.click(link);
   try {
-    expect(link.hasAttribute("disabled")).toBe(true);
+    // Disabled in behavior only: a natively disabled button would drop the
+    // keyboard focus that keeps its toolbar, and so its check, on screen.
+    expect(link.getAttribute("aria-disabled")).toBe("true");
+    expect(link.hasAttribute("disabled")).toBe(false);
+    expect(document.activeElement).toBe(link);
     fireEvent.click(link);
     expect(write).toHaveBeenCalledTimes(1);
     expect(write).toHaveBeenCalledWith("buzz://link");
@@ -684,8 +779,47 @@ it("prevents duplicate clipboard writes until the first settles", async () => {
   } finally {
     finish();
   }
-  await screen.findByText("Link copied");
-  expect(link.hasAttribute("disabled")).toBe(false);
+  await waitFor(() =>
+    expect(link.querySelector(".tabler-icon-check")).not.toBeNull(),
+  );
+  expect(link.getAttribute("aria-disabled")).toBe("false");
+});
+
+it("shows the toolbar's copied link as a check in its button for 1.5 seconds, with no toast", async () => {
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  render(<MessageActionBar link="buzz://link" copyText={() => "Hello"} />);
+  const link = screen.getByRole("button", { name: "Copy link" });
+  vi.useFakeTimers();
+  await act(async () => fireEvent.click(link));
+  expect(write).toHaveBeenCalledExactlyOnceWith("buzz://link");
+  expect(link.querySelector(".tabler-icon-check")).not.toBeNull();
+  expect(screen.getByRole("button", { name: "Copy link" })).toBe(link);
+  expect(screen.getByRole("status").textContent).toBe("Copied");
+
+  act(() => vi.advanceTimersByTime(1499));
+  expect(link.querySelector(".tabler-icon-check")).not.toBeNull();
+  // The clock a toast mounts on has run: the status is all that says so.
+  expect(screen.getAllByText(/copied/i)).toHaveLength(1);
+  expect(document.querySelector("[data-sonner-toast]")).toBeNull();
+  act(() => vi.advanceTimersByTime(1));
+  expect(link.querySelector(".tabler-icon-link")).not.toBeNull();
+  expect(screen.getByRole("status").textContent).toBe("");
+});
+
+it("reports the toolbar's refused link copy in a toast, and shows no check", async () => {
+  vi.spyOn(navigator.clipboard, "writeText").mockRejectedValue(
+    new Error("denied"),
+  );
+  render(<MessageActionBar link="buzz://link" copyText={() => "Hello"} />);
+  const link = screen.getByRole("button", { name: "Copy link" });
+  fireEvent.click(link);
+  const refusal = await screen.findByText(
+    "Couldn’t copy. Try again from the message menu.",
+  );
+  expect(refusal.closest(".buzz-toast")).not.toBeNull();
+  expect(link.querySelector(".tabler-icon-link")).not.toBeNull();
+  expect(screen.getByRole("status").textContent).toBe("");
+  expect(link.getAttribute("aria-disabled")).toBe("false");
 });
 
 it.each([false, true])(
@@ -767,6 +901,313 @@ it("retires the native top-layer bar and its open menu with the source", async (
     expect(document.body.querySelector('[role="menu"]')).toBeNull();
   } finally {
     cleanup();
+    Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
+    Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("opens a list's menu with the actions of the row under the press", async () => {
+  function List({ rows }: { rows: string[] }) {
+    return (
+      <MessageContextMenus>
+        <div>
+          <p>List header</p>
+          {rows.map((id) => (
+            <MessageActionBar
+              key={id}
+              withToolbar
+              messageId={id}
+              copyText={() => id}
+              menuItems={{ edit: <MenuItem>{`Edit ${id}`}</MenuItem> }}
+            >
+              <div data-message-id={id}>
+                <p>{`Text ${id}`}</p>
+              </div>
+            </MessageActionBar>
+          ))}
+        </div>
+      </MessageContextMenus>
+    );
+  }
+  const view = render(<List rows={["a", "b"]} />);
+  expect(
+    fireEvent.contextMenu(screen.getByText("List header"), { button: 2 }),
+  ).toBe(true);
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  expect(fireEvent.contextMenu(screen.getByText("Text a"), { button: 2 })).toBe(
+    false,
+  );
+  expect(await screen.findByRole("menuitem", { name: "Edit a" })).toBeTruthy();
+  fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+  fireEvent.contextMenu(screen.getByText("Text b"), { button: 2 });
+  expect(await screen.findByRole("menuitem", { name: "Edit b" })).toBeTruthy();
+  expect(screen.queryByRole("menuitem", { name: "Edit a" })).toBeNull();
+
+  view.rerender(<List rows={["a"]} />);
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+});
+
+it("drops a row's queued Forward when the row goes before its list's menu closes", async () => {
+  const forward = vi.fn();
+  function List({ rows }: { rows: string[] }) {
+    return (
+      <MessageContextMenus>
+        <div>
+          {rows.map((id) => (
+            <MessageActionBar
+              key={id}
+              withToolbar
+              messageId={id}
+              link={`buzz://${id}`}
+              copyText={() => id}
+              onForward={forward}
+            >
+              <div data-message-id={id}>
+                <p>{`Text ${id}`}</p>
+              </div>
+            </MessageActionBar>
+          ))}
+        </div>
+      </MessageContextMenus>
+    );
+  }
+  const view = render(<List rows={["a"]} />);
+  fireEvent.contextMenu(screen.getByText("Text a"), { button: 2 });
+  const item = await screen.findByRole("menuitem", { name: "Forward message" });
+  act(() => {
+    fireEvent.click(item);
+    view.rerender(<List rows={[]} />);
+  });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(forward).not.toHaveBeenCalled();
+});
+
+it("opens a list's menu from the keyboard and keeps its focus in the list", async () => {
+  const focused = vi.fn();
+  const rowRef = { current: null as HTMLDivElement | null };
+  render(
+    <MessageContextMenus>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: Observes focus within the list, as the timeline does. */}
+      <div
+        onFocus={(event) =>
+          focused(
+            event.target.closest("[role=menu]") ? "menu" : "row",
+            event.target.closest<HTMLElement>("[data-message-id]")?.dataset
+              .messageId,
+          )
+        }
+      >
+        <button type="button">Jump to latest</button>
+        <MessageActionBar
+          withToolbar
+          rowRef={rowRef}
+          messageId="a"
+          copyText={() => "a"}
+          menuItems={{ edit: <MenuItem>Edit a</MenuItem> }}
+        >
+          <div data-message-id="a">
+            <div ref={rowRef} tabIndex={-1} data-testid="message a">
+              <button type="button">Open a</button>
+            </div>
+          </div>
+        </MessageActionBar>
+      </div>
+    </MessageContextMenus>,
+  );
+  fireEvent.keyDown(screen.getByRole("button", { name: "Jump to latest" }), {
+    key: "F10",
+    shiftKey: true,
+  });
+  expect(screen.queryByRole("menu")).toBeNull();
+
+  const control = screen.getByRole("button", { name: "Open a" });
+  control.focus();
+  fireEvent.keyDown(control, { key: "F10", shiftKey: true });
+  const menu = await screen.findByRole("menu");
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  // The list sees focus enter message a's menu, as it did a row's own.
+  expect(focused).toHaveBeenLastCalledWith("menu", "a");
+  fireEvent.keyDown(menu, { key: "Escape" });
+  await waitFor(() => expect(document.activeElement).toBe(control));
+
+  // A selected message gets focus back itself, not its first control.
+  const message = screen.getByTestId("message a");
+  message.focus();
+  fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+  const again = await screen.findByRole("menu");
+  await waitFor(() =>
+    expect(again.contains(document.activeElement)).toBe(true),
+  );
+  fireEvent.keyDown(again, { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(message));
+});
+
+it("does not steal focus from another open menu when a selected message's menu closes", async () => {
+  const rowRef = { current: null as HTMLDivElement | null };
+  let openOther!: () => void;
+  const siblingChanges: Array<{ open: boolean; reason: string }> = [];
+  function CompetingMenus() {
+    const [otherOpen, setOtherOpen] = useState(false);
+    openOther = () => setOtherOpen(true);
+    return (
+      <>
+        <MessageContextMenus>
+          <div>
+            <MessageActionBar
+              withToolbar
+              rowRef={rowRef}
+              messageId="a"
+              copyText={() => "a"}
+              menuItems={{ edit: <MenuItem>Edit a</MenuItem> }}
+            >
+              <div data-message-id="a">
+                <div ref={rowRef} tabIndex={-1} data-testid="message a">
+                  <button type="button">Open a</button>
+                </div>
+              </div>
+            </MessageActionBar>
+          </div>
+        </MessageContextMenus>
+        <MenuRoot
+          modal={false}
+          open={otherOpen}
+          onOpenChange={(next, details) => {
+            siblingChanges.push({ open: next, reason: details.reason });
+            setOtherOpen(next);
+          }}
+        >
+          <MenuTrigger render={<button type="button">Other menu</button>} />
+          <MenuPopup>
+            <MenuItem>Sibling action</MenuItem>
+          </MenuPopup>
+        </MenuRoot>
+      </>
+    );
+  }
+  render(<CompetingMenus />);
+
+  const message = screen.getByTestId("message a");
+  message.focus();
+  fireEvent.keyDown(message, { key: "F10", shiftKey: true });
+  const rowMenu = await screen.findByRole("menu");
+  await waitFor(() =>
+    expect(rowMenu.contains(document.activeElement)).toBe(true),
+  );
+
+  // Hold the selected row's menu in its exit transition so a competing open
+  // menu can take focus before finalFocus runs.
+  let release!: () => void;
+  const finished = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const animations = vi.fn(() => [{ finished }]);
+  Object.defineProperty(rowMenu, "getAnimations", { value: animations });
+
+  try {
+    fireEvent.click(screen.getByRole("menuitem", { name: "Edit a" }));
+    await waitFor(() => expect(animations).toHaveBeenCalled());
+
+    // Another open menu takes focus while the selected row's menu is exiting.
+    act(() => openOther());
+    const siblingItem = await screen.findByRole("menuitem", {
+      name: "Sibling action",
+    });
+    const siblingMenu = siblingItem.closest<HTMLElement>('[role="menu"]');
+    expect(siblingMenu).not.toBeNull();
+    await waitFor(() =>
+      expect(siblingMenu?.contains(document.activeElement)).toBe(true),
+    );
+
+    // Finishing the selected row menu's exit must not steal focus from or
+    // dismiss the sibling open menu.
+    const stolenFocus = vi.fn();
+    message.addEventListener("focusin", stolenFocus);
+    try {
+      await act(async () => release());
+      await waitFor(() => expect(screen.queryByText("Edit a")).toBeNull());
+      expect(stolenFocus).not.toHaveBeenCalled();
+      expect(siblingChanges).toEqual([]);
+      expect(
+        screen.queryByRole("menuitem", { name: "Sibling action" }),
+      ).not.toBeNull();
+      expect(siblingMenu?.contains(document.activeElement)).toBe(true);
+    } finally {
+      message.removeEventListener("focusin", stolenFocus);
+    }
+  } finally {
+    await act(async () => release());
+  }
+});
+
+it("hides a revealed floating toolbar when a side workspace mounts over it", async () => {
+  pointerMedia();
+  const frames: FrameRequestCallback[] = [];
+  vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+    frames.push(callback);
+    return frames.length;
+  });
+  vi.stubGlobal("cancelAnimationFrame", () => {});
+  const show = vi.fn();
+  const hide = vi.fn();
+  HTMLElement.prototype.showPopover = show;
+  HTMLElement.prototype.hidePopover = hide;
+  let frontElement: Element | null = null;
+  const originalElementsFromPoint = document.elementsFromPoint;
+  document.elementsFromPoint = () => (frontElement ? [frontElement] : []);
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(
+    function (this: HTMLElement) {
+      if (this.hasAttribute("data-panel-workspace"))
+        return new DOMRect(0, 0, 400, 600);
+      if (this.hasAttribute("data-main-workspace"))
+        return new DOMRect(0, 0, 400, 600);
+      return new DOMRect(20, 40, 200, 30);
+    },
+  );
+  function WorkspaceRow({ sideOpen }: { sideOpen: boolean }) {
+    const rowRef = useRef<HTMLDivElement>(null);
+    return (
+      <>
+        <div data-main-workspace="">
+          <div ref={rowRef} data-testid="row">
+            <div data-message-action-anchor="">Hello</div>
+            <MessageActionBar rowRef={rowRef} copyText={() => "Hello"} />
+          </div>
+        </div>
+        {sideOpen && (
+          <div data-panel-workspace="">
+            <div data-testid="side-pane">Thread</div>
+          </div>
+        )}
+      </>
+    );
+  }
+  try {
+    const view = render(<WorkspaceRow sideOpen={false} />);
+    const row = screen.getByTestId("row");
+    fireEvent.pointerEnter(row);
+    fireEvent.pointerOver(screen.getByText("Hello"));
+    expect(row.hasAttribute("data-actions-revealed")).toBe(true);
+    expect(show).toHaveBeenCalled();
+    hide.mockClear();
+
+    view.rerender(<WorkspaceRow sideOpen />);
+    frontElement = screen.getByTestId("side-pane");
+    // Let the DOM mutation observer invalidate the cached workspaces before rAF.
+    await act(async () => {
+      await Promise.resolve();
+      const pending = frames.splice(0);
+      for (const callback of pending) callback(16);
+    });
+    expect(hide).toHaveBeenCalled();
+    expect(row.hasAttribute("data-actions-revealed")).toBe(false);
+  } finally {
+    document.elementsFromPoint = originalElementsFromPoint;
     Reflect.deleteProperty(HTMLElement.prototype, "showPopover");
     Reflect.deleteProperty(HTMLElement.prototype, "hidePopover");
     vi.unstubAllGlobals();

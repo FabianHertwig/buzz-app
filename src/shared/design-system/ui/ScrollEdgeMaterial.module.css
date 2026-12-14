@@ -22,13 +22,17 @@
   mask-image: linear-gradient(to bottom, black 30%, transparent 85%);
 }
 .root > span:nth-child(3) {
-  backdrop-filter: blur(8px);
+  backdrop-filter: blur(var(--scroll-edge-blur, 8px));
   background: linear-gradient(
     to bottom,
-    var(--scroll-edge-surface, var(--surface-popover)) 25%,
+    var(--scroll-edge-tint, var(--scroll-edge-surface, var(--surface-popover)))
+      25%,
     transparent
   );
-  mask-image: linear-gradient(to bottom, black 40%, transparent 75%);
+  mask-image: var(
+    --scroll-edge-blur-mask,
+    linear-gradient(to bottom, black 40%, transparent 75%)
+  );
 }
 @media (prefers-reduced-transparency: reduce), (forced-colors: active) {
   .root {

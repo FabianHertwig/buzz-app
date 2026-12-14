@@ -9,7 +9,7 @@ import {
   waitFor,
 } from "@testing-library/react";
 import { StrictMode } from "react";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import userEvent from "@testing-library/user-event";
 import {
   GhUnavailable,
@@ -18,10 +18,26 @@ import {
   type GitHubCli,
 } from "./gh";
 import { GitHubPanel, REFRESH_MS } from "./index";
+
+// The conversation reads GitHub on its own, beside the store these tests
+// count reads of; PullConversation.test.tsx covers it.
+vi.mock("./PullConversation", () => ({ PullConversation: () => null }));
 import { createPanelMemory } from "./panel-memory";
 import { createPullStates } from "./pull-states";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
+import { PanelWorkspace } from "../../features/panels/PanelWorkspace";
+import { PanelHeadingContext } from "../../features/panels/PanelHeading";
 
+beforeEach(() => {
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+});
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
@@ -72,6 +88,42 @@ it.each([
     expect(changes.querySelector("dd")).toHaveTextContent("+174 / −28");
   },
 );
+
+it("names its tab with the pull request's number, then its title once read", async () => {
+  let answer!: (response: Response) => void;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockReturnValue(new Promise<Response>((done) => (answer = done))),
+  );
+  render(
+    <PanelWorkspace
+      value="pull"
+      select={() => {}}
+      items={[
+        {
+          id: "pull",
+          label: "GitHub",
+          content: (
+            <GitHubPanel
+              target="https://github.com/example/project/pull/12"
+              close={() => {}}
+            />
+          ),
+        },
+      ]}
+    />,
+  );
+  const tabs = screen.getByRole("tablist", { name: "Panel tabs" });
+  expect(within(tabs).getByRole("tab", { name: "#12" })).toBeInTheDocument();
+  answer(
+    new Response(
+      JSON.stringify({ title: "A small improvement", state: "open" }),
+    ),
+  );
+  expect(
+    await within(tabs).findByRole("tab", { name: "#12 A small improvement" }),
+  ).toBeInTheDocument();
+});
 
 it("preserves zero counts and leaves an open issue neutral", async () => {
   vi.stubGlobal(
@@ -275,6 +327,65 @@ it("links the PR owner and repository and moves its number to the title", async 
   ).not.toBeInTheDocument();
 });
 
+it("opens Command-clicked panel links in the desktop browser", async () => {
+  const invoke = vi.fn().mockResolvedValue(undefined);
+  vi.stubGlobal("isTauri", true);
+  vi.stubGlobal("__TAURI_INTERNALS__", { invoke });
+  vi.stubGlobal(
+    "fetch",
+    vi
+      .fn()
+      .mockResolvedValue(
+        new Response(JSON.stringify({ title: "A small improvement" })),
+      ),
+  );
+  const target = "https://github.com/block/buzz-app/pull/629";
+  render(<GitHubPanel target={target} close={() => {}} />, {
+    wrapper: ToastProvider,
+  });
+  const title = await screen.findByRole("link", {
+    name: "A small improvement #629",
+  });
+  const plain = new MouseEvent("click", { bubbles: true, cancelable: true });
+  fireEvent(title, plain);
+  // A plain click stays with Tauri's own link opener.
+  expect(plain.defaultPrevented).toBe(false);
+  expect(invoke).not.toHaveBeenCalled();
+  for (const [link, url] of [
+    [title, target],
+    [
+      screen.getByRole("link", { name: "buzz-app" }),
+      "https://github.com/block/buzz-app",
+    ],
+  ] as const) {
+    invoke.mockClear();
+    const command = new MouseEvent("click", {
+      bubbles: true,
+      cancelable: true,
+      metaKey: true,
+    });
+    fireEvent(link, command);
+    expect(command.defaultPrevented).toBe(true);
+    expect(invoke).toHaveBeenCalledExactlyOnceWith(
+      "plugin:opener|open_url",
+      { url },
+      undefined,
+    );
+  }
+  expect(
+    screen.queryByText("Couldn’t open the link in your browser."),
+  ).not.toBeInTheDocument();
+  // A failed open says so, as message links do.
+  invoke.mockRejectedValueOnce(new Error("denied"));
+  fireEvent(
+    title,
+    new MouseEvent("click", { bubbles: true, cancelable: true, metaKey: true }),
+  );
+  expect(
+    await screen.findByText("Couldn’t open the link in your browser."),
+  ).toBeVisible();
+});
+
 it.each([
   ["https://github.com/example/project", "Repository project"],
   ["https://github.com/example/project/issues/2", "Issue #2"],
@@ -361,13 +472,18 @@ it.each([400])(
 const pull = "https://github.com/block/private/pull/9";
 /** The store's `gh` answer for an open pull request, with `pull` overrides:
  * the panel reads it as the first alias of the store's query. */
-function pullData(over: Record<string, unknown> = {}) {
+function pullData(
+  over: Record<string, unknown> = {},
+  repository: Record<string, unknown> = {},
+) {
   return {
     r0: {
       viewerDefaultMergeMethod: "SQUASH",
       squashMergeAllowed: true,
       mergeCommitAllowed: true,
       rebaseMergeAllowed: false,
+      autoMergeAllowed: false,
+      ...repository,
       pullRequest: {
         id: "PR_9",
         title: "Private change",
@@ -675,11 +791,14 @@ it.each([
   "does not offer queueing an ineligible or already queued pull (%j)",
   async (over) => {
     const gh = vi.fn(async () =>
-      pullData({
-        isMergeQueueEnabled: true,
-        viewerCanEnableAutoMerge: true,
-        ...over,
-      }),
+      pullData(
+        {
+          isMergeQueueEnabled: true,
+          viewerCanEnableAutoMerge: true,
+          ...over,
+        },
+        { autoMergeAllowed: true },
+      ),
     );
     render(
       <GitHubPanel
@@ -697,6 +816,225 @@ it.each([
     ).not.toBeInTheDocument();
   },
 );
+
+const waitingChecks = (
+  conclusion: string,
+  status = "COMPLETED",
+  totalCount = 1,
+) => ({
+  nodes: [
+    {
+      commit: {
+        statusCheckRollup: {
+          contexts: {
+            totalCount,
+            nodes: [
+              { __typename: "CheckRun", name: "unit", status, conclusion },
+            ],
+          },
+        },
+      },
+    },
+  ],
+});
+const notReady = [
+  {
+    mergeStateStatus: "BLOCKED",
+    reviewDecision: "REVIEW_REQUIRED",
+    latestOpinionatedReviews: { nodes: [] },
+  },
+  {
+    mergeStateStatus: "BLOCKED",
+    reviewDecision: "CHANGES_REQUESTED",
+    latestOpinionatedReviews: {
+      nodes: [{ author: { login: "wes" }, state: "CHANGES_REQUESTED" }],
+    },
+  },
+  {
+    mergeStateStatus: "BLOCKED",
+    commits: waitingChecks("FAILURE"),
+  },
+  {
+    mergeStateStatus: "BEHIND",
+    commits: waitingChecks("", "IN_PROGRESS"),
+  },
+  // Checks past the page read are unknown, so they may still be required.
+  {
+    mergeStateStatus: "BLOCKED",
+    commits: waitingChecks("SUCCESS", "COMPLETED", 2),
+  },
+  // The branch may require conversations to be resolved first.
+  {
+    mergeStateStatus: "BLOCKED",
+    reviewThreads: { totalCount: 1, nodes: [{ isResolved: false }] },
+  },
+];
+
+it.each(
+  notReady.flatMap((over) => [
+    { over, queue: true },
+    { over, queue: false },
+  ]),
+)(
+  "offers Merge when ready, not an erroring merge or queue button, where auto-merge is allowed (queue=$queue, $over.mergeStateStatus)",
+  async ({ over, queue }) => {
+    const user = userEvent.setup();
+    let enabled = false;
+    const gh = vi.fn(async (query: string, _variables?: unknown) => {
+      if (query.startsWith("mutation")) {
+        enabled = true;
+        return {};
+      }
+      return pullData(
+        {
+          ...over,
+          isMergeQueueEnabled: queue,
+          viewerCanEnableAutoMerge: true,
+          autoMergeRequest: enabled
+            ? { mergeMethod: "SQUASH", enabledBy: { login: "me" } }
+            : null,
+        },
+        { autoMergeAllowed: true },
+      );
+    });
+    render(
+      <GitHubPanel
+        target={pull}
+        close={() => {}}
+        gh={gh as unknown as GitHubCli}
+      />,
+    );
+    const button = await screen.findByRole("button", {
+      name: "Merge when ready",
+    });
+    expect(gh.mock.calls[0]?.[0]).toContain("autoMergeAllowed");
+    for (const name of ["Queue for merge", "Merge", "Squash and merge"])
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+    await user.click(button);
+    await screen.findByText(
+      queue
+        ? /Joins the merge queue when ready/
+        : /Merges automatically when ready/,
+    );
+    expect(gh.mock.calls[1]).toEqual([
+      "mutation($input:EnablePullRequestAutoMergeInput!){enablePullRequestAutoMerge(input:$input){clientMutationId}}",
+      {
+        input: {
+          pullRequestId: "PR_9",
+          expectedHeadOid: "abc123",
+          mergeMethod: "SQUASH",
+        },
+      },
+      undefined,
+    ]);
+  },
+);
+
+it.each(
+  notReady.flatMap((over) => [
+    { over, queue: true },
+    { over, queue: false },
+  ]),
+)(
+  "offers no merge, queue or auto-merge button where the repository disallows auto-merge (queue=$queue, $over.mergeStateStatus)",
+  async ({ over, queue }) => {
+    const gh = vi.fn(async () =>
+      pullData(
+        { ...over, isMergeQueueEnabled: queue, viewerCanEnableAutoMerge: true },
+        { autoMergeAllowed: false },
+      ),
+    );
+    render(
+      <GitHubPanel
+        target={pull}
+        close={() => {}}
+        gh={gh as unknown as GitHubCli}
+      />,
+    );
+    await screen.findByRole("heading", { name: "Private change #9" });
+    for (const name of [
+      "Merge when ready",
+      "Queue for merge",
+      "Squash and merge",
+    ])
+      expect(screen.queryByRole("button", { name })).not.toBeInTheDocument();
+  },
+);
+
+it.each(["BLOCKED", "BEHIND", "UNSTABLE"])(
+  "offers only Queue for merge on a queue branch that can be queued (%s)",
+  async (mergeStateStatus) => {
+    const user = userEvent.setup();
+    const gh = vi.fn(async () =>
+      pullData(
+        {
+          mergeStateStatus,
+          reviewDecision: "APPROVED",
+          isMergeQueueEnabled: true,
+          viewerCanEnableAutoMerge: true,
+          viewerCanUpdate: true,
+        },
+        { autoMergeAllowed: true },
+      ),
+    );
+    render(
+      <GitHubPanel
+        target={pull}
+        close={() => {}}
+        gh={gh as unknown as GitHubCli}
+      />,
+    );
+    await screen.findByRole("button", { name: "Queue for merge" });
+    await user.click(
+      screen.getByRole("button", { name: "More pull request actions" }),
+    );
+    await screen.findByRole("menuitem", { name: "Convert to draft" });
+    expect(
+      screen.queryByRole("menuitem", {
+        name: "Merge automatically when ready",
+      }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it("does not offer auto-merge when the viewer cannot enable it", async () => {
+  const gh = vi.fn(async () =>
+    pullData(
+      { mergeStateStatus: "BLOCKED", viewerCanEnableAutoMerge: false },
+      { autoMergeAllowed: true },
+    ),
+  );
+  render(
+    <GitHubPanel
+      target={pull}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+    />,
+  );
+  await screen.findByRole("heading", { name: "Private change #9" });
+  expect(
+    screen.queryByRole("button", { name: "Merge when ready" }),
+  ).not.toBeInTheDocument();
+});
+
+it("keeps merging a mergeable pull request directly, without Merge when ready", async () => {
+  const gh = vi.fn(async () =>
+    pullData({ viewerCanEnableAutoMerge: true }, { autoMergeAllowed: true }),
+  );
+  render(
+    <GitHubPanel
+      target={pull}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+    />,
+  );
+  expect(
+    await screen.findByRole("button", { name: "Squash and merge" }),
+  ).toHaveAttribute("data-variant", "prominent");
+  expect(
+    screen.queryByRole("button", { name: "Merge when ready" }),
+  ).not.toBeInTheDocument();
+});
 
 it("shows GitHub's queue rejection and allows retrying the confirmed head", async () => {
   const user = userEvent.setup();
@@ -1014,7 +1352,10 @@ it("marks a draft ready for review, and offers auto-merge while blocked", async 
   ).not.toBeInTheDocument();
   // Where the repository allows it, a blocked pull request can merge itself.
   gh.mockImplementation(async () =>
-    pullData({ mergeStateStatus: "BLOCKED", viewerCanEnableAutoMerge: true }),
+    pullData(
+      { mergeStateStatus: "BLOCKED", viewerCanEnableAutoMerge: true },
+      { autoMergeAllowed: true },
+    ),
   );
   rerender(
     <GitHubPanel
@@ -1157,7 +1498,7 @@ it("approves someone else's pull request without a comment, at the head it showe
   // A comment, or a change request, needs something to say. The field says
   // so, and Submit stays reachable from the keyboard.
   expect(within(popup).getByRole("radio", { name: /^Comment/ })).toBeChecked();
-  expect(within(popup).getByRole("textbox")).toHaveFocus();
+  await waitFor(() => expect(within(popup).getByRole("textbox")).toHaveFocus());
   expect(within(popup).getByRole("textbox")).toHaveAccessibleDescription(
     "Required unless you approve.",
   );
@@ -1186,16 +1527,70 @@ it("approves someone else's pull request without a comment, at the head it showe
   ]);
 });
 
+it.each([
+  [
+    "/issues/1",
+    "Issue #1",
+    "A small improvement",
+    { title: "A small improvement" },
+  ],
+  [
+    "/commit/abc1234",
+    "Commit abc1234",
+    "Improve the docs",
+    { commit: { message: "Improve the docs", author: { name: "Fixture" } } },
+  ],
+  ["", "Repository project", "example/project", {}],
+])(
+  "shows inline GitHub metadata above the title for %s",
+  async (path, identity, title, details) => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify(details))),
+    );
+    render(
+      <PanelHeadingContext.Provider value={true}>
+        <GitHubPanel
+          target={`https://github.com/example/project${path}`}
+          close={() => {}}
+        />
+      </PanelHeadingContext.Provider>,
+    );
+    const heading = await screen.findByRole("heading", {
+      name: title,
+    });
+    expect(
+      screen.getByText("example/project", { selector: "small" }),
+    ).toBeVisible();
+    const metadata = screen.getByText(identity, { exact: true });
+    const external = screen.getByRole("link", {
+      name: "Open on GitHub",
+    });
+    expect(
+      metadata.compareDocumentPosition(external) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    expect(
+      external.compareDocumentPosition(heading) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  },
+);
+
 it("shows a pull request's changes under Changes, with its line counts", async () => {
   const user = userEvent.setup();
-  const gh = vi.fn(async () => pullData());
-  const diff = vi.fn(async () => patch);
+  let additions = 3;
+  const gh = vi.fn(async () => pullData({ additions }));
+  let read = patch;
+  const diff = vi.fn(async () => read);
+  const states = createPullStates(gh as unknown as GitHubCli, diff);
   render(
     <GitHubPanel
       target={pull}
       close={() => {}}
       gh={gh as unknown as GitHubCli}
       diff={diff}
+      states={states}
     />,
     { wrapper: ToastProvider },
   );
@@ -1208,12 +1603,16 @@ it("shows a pull request's changes under Changes, with its line counts", async (
   const changes = screen.getByRole("tab", { name: /^Changes/ });
   expect(changes).toHaveTextContent("+3 −1");
   await user.click(changes);
+  const file = await screen.findByRole("region", { name: "src/app.ts" });
+  const added = await screen.findByRole("region", { name: "README.md" });
+  expect(file).toBeVisible();
+  expect(added).toBeVisible();
   expect(
-    await screen.findByRole("region", { name: "src/app.ts" }),
-  ).toHaveTextContent("+1−1");
-  expect(screen.getByRole("region", { name: "README.md" })).toHaveTextContent(
-    "New file",
-  );
+    within(screen.getByRole("figure", { name: "README.md" })).getByText("New"),
+  ).toBeVisible();
+  const fileChange = within(screen.getByRole("figure", { name: "src/app.ts" }));
+  expect(fileChange.getByText("+1")).toBeVisible();
+  expect(fileChange.getByText("−1")).toBeVisible();
   expect(
     screen.queryByRole("heading", { name: "Private change #9" }),
   ).not.toBeInTheDocument();
@@ -1240,6 +1639,212 @@ it("shows a pull request's changes under Changes, with its line counts", async (
   await user.click(changes);
   expect(screen.getByRole("region", { name: "src/app.ts" })).toBeVisible();
   expect(diff).toHaveBeenCalledTimes(1);
+  // A base rewritten under the same head changes the size: read it again.
+  additions = 4;
+  read = patch.replaceAll("src/app.ts", "src/main.ts");
+  await states.read(pull, { maxAge: 0, level: "details" });
+  expect(
+    await screen.findByRole("region", { name: "src/main.ts" }),
+  ).toBeVisible();
+  expect(diff).toHaveBeenCalledTimes(2);
+});
+
+it("collapses files independently and saves Viewed to GitHub across reopens and pushes", async () => {
+  const user = userEvent.setup();
+  let head = "abc123";
+  const readmePath = "Read mé.md";
+  const gitReadme = String.raw`Read m\303\251.md`;
+  const viewed = new Map([
+    ["src/app.ts", "UNVIEWED"],
+    [readmePath, "VIEWED"],
+  ]);
+  const gh = vi.fn(async (query: string, variables: Record<string, string>) => {
+    if (query.includes("PullFileViews")) {
+      const path = variables.cursor ? readmePath : "src/app.ts";
+      return {
+        node: {
+          headRefOid: head,
+          files: {
+            nodes: [{ path, viewerViewedState: viewed.get(path) }],
+            pageInfo: {
+              hasNextPage: !variables.cursor,
+              endCursor: variables.cursor ? null : "next",
+            },
+          },
+        },
+      };
+    }
+    if (query.includes("PullFileViewHead"))
+      return { node: { headRefOid: head } };
+    if (query.includes("UpdatePullFileView") && variables.path) {
+      viewed.set(
+        variables.path,
+        query.includes("unmarkFileAsViewed") ? "UNVIEWED" : "VIEWED",
+      );
+      return {};
+    }
+    return pullData({ headRefOid: head });
+  });
+  const diff = async () =>
+    patch
+      .replaceAll("a/README.md", `"a/${gitReadme}"`)
+      .replaceAll("b/README.md", `"b/${gitReadme}"`);
+  async function openChanges() {
+    const panel = render(
+      <GitHubPanel
+        target={pull}
+        close={() => {}}
+        gh={gh as unknown as GitHubCli}
+        diff={diff}
+      />,
+    );
+    await user.click(await screen.findByRole("tab", { name: /^Changes/ }));
+    await screen.findByRole("checkbox", { name: `Viewed: ${readmePath}` });
+    return panel;
+  }
+  const appCheckbox = () =>
+    screen.getByRole("checkbox", { name: "Viewed: src/app.ts" });
+  const appDiff = () => screen.queryByRole("region", { name: "src/app.ts" });
+  const readme = () =>
+    screen.getByRole("checkbox", { name: `Viewed: ${readmePath}` });
+
+  let panel = await openChanges();
+  expect(readme()).toBeChecked();
+  expect(
+    screen.getByRole("button", { name: `Expand ${readmePath}` }),
+  ).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Collapse src/app.ts" }));
+  expect(appDiff()).not.toBeInTheDocument();
+  expect(appCheckbox()).not.toBeChecked();
+  await user.click(screen.getByRole("button", { name: "Expand src/app.ts" }));
+  expect(appDiff()).toBeVisible();
+  await user.click(appCheckbox());
+  await waitFor(() => expect(appCheckbox()).toBeChecked());
+  expect(appDiff()).not.toBeInTheDocument();
+  expect(viewed.get("src/app.ts")).toBe("VIEWED");
+  panel.unmount();
+
+  panel = await openChanges();
+  expect(appCheckbox()).toBeChecked();
+  expect(appDiff()).not.toBeInTheDocument();
+  await user.click(appCheckbox());
+  await waitFor(() => expect(appCheckbox()).not.toBeChecked());
+  expect(appDiff()).toBeVisible();
+  expect(viewed.get("src/app.ts")).toBe("UNVIEWED");
+  await user.click(appCheckbox());
+  await waitFor(() => expect(appCheckbox()).toBeChecked());
+  head = "abc456";
+  viewed.set("src/app.ts", "DISMISSED");
+  await user.click(appCheckbox());
+  const pushed = await screen.findByRole("alert");
+  expect(pushed).toHaveTextContent("New commits were pushed");
+  expect(appCheckbox()).toBeChecked();
+  expect(viewed.get("src/app.ts")).toBe("DISMISSED");
+  await user.click(within(pushed).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(appCheckbox()).not.toBeChecked());
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  panel.unmount();
+
+  await openChanges();
+  expect(appCheckbox()).not.toBeChecked();
+  expect(appDiff()).toBeVisible();
+  expect(readme()).toBeChecked();
+});
+
+it("flips Viewed before GitHub answers, rolls back a failed save, and finishes a save the panel closed on", async () => {
+  const user = userEvent.setup();
+  const saves: { path: string; done: (failure?: Error) => void }[] = [];
+  let showViews = () => {};
+  const views = new Promise<void>((resolve) => {
+    showViews = resolve;
+  });
+  const gh = vi.fn(async (query: string, variables: Record<string, string>) => {
+    if (query.includes("PullFileViews"))
+      return views.then(() => ({
+        node: {
+          headRefOid: "abc123",
+          files: {
+            nodes: [null, { path: "src/app.ts", viewerViewedState: "VIEWED" }],
+            pageInfo: { hasNextPage: false, endCursor: null },
+          },
+        },
+      }));
+    if (query.includes("PullFileViewHead"))
+      return { node: { headRefOid: "abc123" } };
+    if (query.includes("UpdatePullFileView"))
+      return new Promise<void>((resolve, reject) => {
+        saves.push({
+          path: variables.path as string,
+          done: (failure) => (failure ? reject(failure) : resolve()),
+        });
+      });
+    return pullData();
+  });
+  const panel = render(
+    <GitHubPanel
+      target={pull}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+      diff={async () => patch}
+    />,
+  );
+  await user.click(await screen.findByRole("tab", { name: /^Changes/ }));
+  // No file draws until GitHub says which are already viewed.
+  await waitFor(() =>
+    expect(gh).toHaveBeenCalledWith(
+      expect.stringContaining("PullFileViews"),
+      expect.anything(),
+      expect.anything(),
+    ),
+  );
+  expect(screen.queryByRole("figure")).not.toBeInTheDocument();
+  showViews();
+  const app = await screen.findByRole("checkbox", {
+    name: "Viewed: src/app.ts",
+  });
+  // Already viewed, so it never opened.
+  expect(app).toBeChecked();
+  expect(
+    screen.queryByRole("region", { name: "src/app.ts" }),
+  ).not.toBeInTheDocument();
+
+  await user.click(app);
+  expect(app).not.toBeChecked();
+  expect(screen.getByRole("region", { name: "src/app.ts" })).toBeVisible();
+  await waitFor(() => expect(saves).toHaveLength(1));
+  // A chevron click while the save runs is the reader's to keep.
+  await user.click(screen.getByRole("button", { name: "Collapse src/app.ts" }));
+  saves[0]?.done(new Error("GitHub did not answer"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "GitHub did not answer",
+  );
+  expect(app).toBeChecked();
+  expect(
+    screen.getByRole("button", { name: "Expand src/app.ts" }),
+  ).toBeVisible();
+
+  // Two quick clicks that both fail leave what GitHub last confirmed.
+  await user.click(app);
+  await user.click(app);
+  expect(app).toBeChecked();
+  await waitFor(() => expect(saves).toHaveLength(2));
+  saves[1]?.done(new Error("GitHub did not answer"));
+  await waitFor(() => expect(saves).toHaveLength(3));
+  saves[2]?.done(new Error("GitHub did not answer"));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "GitHub did not answer",
+  );
+  expect(app).toBeChecked();
+
+  await user.click(app);
+  await waitFor(() => expect(saves).toHaveLength(4));
+  panel.unmount();
+  // No abort signal, so closing the panel cannot stop the mutation.
+  expect(gh.mock.calls.at(-1)).toEqual([
+    expect.stringContaining("unmarkFileAsViewed"),
+    { id: expect.any(String), path: "src/app.ts" },
+  ]);
+  saves[3]?.done();
 });
 
 it("opens a pull request again on the view and unsent review it was left with", async () => {
@@ -1248,14 +1853,16 @@ it("opens a pull request again on the view and unsent review it was left with", 
     query.startsWith("mutation") ? {} : pullData(),
   );
   const diff = vi.fn(async () => patch);
-  // The plugin's, so it outlives a panel the channel unmounts on leaving.
+  // The plugin's, so they outlive a panel the channel unmounts on leaving.
   const memory = createPanelMemory();
+  const states = createPullStates(gh as unknown as GitHubCli, diff);
   const panel = () => (
     <GitHubPanel
       target={pull}
       close={() => {}}
       gh={gh as unknown as GitHubCli}
       diff={diff}
+      states={states}
       memory={memory}
     />
   );
@@ -1276,11 +1883,11 @@ it("opens a pull request again on the view and unsent review it was left with", 
     "aria-selected",
     "true",
   );
-  // The diff is read again, as the pull request is on every open.
+  // The store kept the diff for the same head, so it is not read again.
   expect(
     await screen.findByRole("region", { name: "src/app.ts" }),
   ).toBeVisible();
-  expect(diff).toHaveBeenCalledTimes(2);
+  expect(diff).toHaveBeenCalledTimes(1);
   expect(
     screen.queryByRole("heading", { name: "Private change #9" }),
   ).not.toBeInTheDocument();
@@ -1668,9 +2275,82 @@ it("reads a merged pull request's changes by its number", async () => {
     await screen.findByRole("region", { name: "src/app.ts" }),
   ).toBeInTheDocument();
   expect(diff).toHaveBeenCalledWith(
-    { repository: "block/private", base: "main", head: "abc123", merged: 9 },
+    {
+      repository: "block/private",
+      base: "main",
+      head: "abc123",
+      merged: 9,
+    },
     expect.any(AbortSignal),
   );
+});
+
+it("stops showing kept changes once GitHub refuses the pull request", async () => {
+  const user = userEvent.setup();
+  let refused = false;
+  let head = "abc123";
+  let answer: Promise<void> | undefined;
+  const gh = vi.fn(async () => {
+    await answer;
+    // GitHub refuses the whole query, as under SSO enforcement.
+    if (refused) throw new GitHubError("Could not resolve", "NOT_FOUND");
+    return pullData({ headRefOid: head });
+  });
+  const diff = vi.fn(async (_pull: { head: string }, _signal?: AbortSignal) => {
+    if (refused) throw new GitHubError("Could not resolve", "NOT_FOUND");
+    return patch;
+  });
+  const memory = createPanelMemory();
+  const states = createPullStates(gh as unknown as GitHubCli, diff);
+  const panel = () => (
+    <GitHubPanel
+      target={pull}
+      close={() => {}}
+      gh={gh as unknown as GitHubCli}
+      diff={diff}
+      states={states}
+      memory={memory}
+    />
+  );
+  const first = render(panel(), { wrapper: ToastProvider });
+  await screen.findByRole("heading", { name: "Private change #9" });
+  await user.click(screen.getByRole("tab", { name: /^Changes/ }));
+  await screen.findByRole("region", { name: "src/app.ts" });
+  first.unmount();
+
+  refused = true;
+  render(panel(), { wrapper: ToastProvider });
+  // The kept diff may show at once, but not past GitHub's refusal.
+  expect(await screen.findByRole("alert")).toBeInTheDocument();
+  expect(
+    screen.queryByRole("region", { name: "src/app.ts" }),
+  ).not.toBeInTheDocument();
+  expect(diff).toHaveBeenCalledTimes(2);
+  // Once GitHub answers again, asking reads it again: at the head pushed
+  // meanwhile, not the one before.
+  refused = false;
+  head = "def456";
+  let answered!: () => void;
+  answer = new Promise((resolve) => {
+    answered = resolve;
+  });
+  await user.click(screen.getByRole("button", { name: "Retry" }));
+  // Pending while the pull request is read.
+  expect(screen.getByRole("button", { name: "Retry" })).toHaveAttribute(
+    "aria-busy",
+    "true",
+  );
+  answered();
+  expect(
+    await screen.findByRole("region", { name: "src/app.ts" }),
+  ).toBeVisible();
+  expect(diff).toHaveBeenLastCalledWith(
+    expect.objectContaining({ head: "def456" }),
+    expect.any(AbortSignal),
+  );
+  expect(
+    diff.mock.calls.filter(([pull]) => pull.head === "abc123"),
+  ).toHaveLength(2);
 });
 
 it("points to GitHub when the changes cannot be shown", async () => {
@@ -1692,6 +2372,10 @@ it("points to GitHub when the changes cannot be shown", async () => {
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "This diff is too large to show here.",
   );
+  // Reading it again would not make it smaller.
+  expect(
+    screen.queryByRole("button", { name: "Retry" }),
+  ).not.toBeInTheDocument();
   expect(screen.getByRole("link", { name: "Open on GitHub" })).toHaveAttribute(
     "href",
     `${pull}/files`,

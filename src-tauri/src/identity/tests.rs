@@ -146,7 +146,7 @@ fn legacy_binding_signs_with_the_old_key_but_never_saves_it() {
     let other = Key::new(Zeroizing::new([2; 32])).nsec().unwrap();
     let template = || {
         parse_challenge(builderlab_challenge())
-            .template(1_700_000_000, "")
+            .template(1_700_000_000, &[])
             .unwrap()
     };
     // An unreadable old key is Ok(None), so first run makes a new key; a
@@ -186,7 +186,7 @@ fn a_busy_legacy_store_is_an_error_so_a_retry_signs_with_the_old_key() {
     let mut owner = identity(&store);
     let template = || {
         parse_challenge(builderlab_challenge())
-            .template(1_700_000_000, "")
+            .template(1_700_000_000, &[])
             .unwrap()
     };
     assert_eq!(owner.sign_legacy(template()).unwrap_err(), "busy");
@@ -203,7 +203,7 @@ fn a_linked_legacy_key_is_saved_from_the_one_read_that_signed() {
     *store.legacy.lock().unwrap() = Some(nsec.clone());
     let mut owner = identity(&store);
     let template = parse_challenge(builderlab_challenge())
-        .template(1_700_000_000, "")
+        .template(1_700_000_000, &[])
         .unwrap();
     owner.sign_legacy(template).unwrap();
     // Old Buzz's storage changing after the link can't change what is saved.
@@ -301,7 +301,7 @@ fn default_test_host_cannot_access_real_credentials() {
 
 #[tokio::test]
 async fn authorize_agent_signs_for_agent_and_rejects_invalid_requests() {
-    use secp256k1::{schnorr::Signature, Secp256k1, XOnlyPublicKey};
+    use secp256k1::{schnorr::Signature, XOnlyPublicKey};
     let host = IdentityHost::fixture();
     let owner = host.viewer().await.unwrap();
     let agent = Key::new(Zeroizing::new([2; 32])).viewer().unwrap();
@@ -313,9 +313,7 @@ async fn authorize_agent_signs_for_agent_and_rejects_invalid_requests() {
     let signature: Signature = tag[3].parse().unwrap();
     let pubkey: XOnlyPublicKey = owner.parse().unwrap();
     let digest = Sha256::digest(format!("nostr:agent-auth:{agent}:"));
-    Secp256k1::verification_only()
-        .verify_schnorr(&signature, &digest, &pubkey)
-        .unwrap();
+    signature.verify(&digest, &pubkey).unwrap();
     assert!(host
         .authorize_agent(agent.clone(), owner.clone())
         .await
@@ -362,13 +360,12 @@ fn remote_agent_authorization_reaches_signer_through_production_ipc() {
     .unwrap();
     assert_eq!(&response[..3], &["auth", owner.as_str(), ""]);
     let digest = Sha256::digest(format!("nostr:agent-auth:{agent}:"));
-    secp256k1::Secp256k1::verification_only()
-        .verify_schnorr(
-            &response[3].parse().unwrap(),
-            &digest,
-            &owner.parse().unwrap(),
-        )
-        .unwrap();
+    secp256k1::schnorr::verify(
+        &response[3].parse().unwrap(),
+        &digest,
+        &owner.parse().unwrap(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -517,7 +514,7 @@ fn parse_challenge(value: serde_json::Value) -> BuilderlabChallenge {
 #[test]
 fn builderlab_binding_signs_the_reference_kind_24243_shape() {
     let template = parse_challenge(builderlab_challenge())
-        .template(1_700_000_000, "")
+        .template(1_700_000_000, &[])
         .unwrap();
     let event: Event = serde_json::from_value(fixture().sign(template).unwrap()).unwrap();
     event.verify().unwrap();
@@ -560,7 +557,7 @@ fn builderlab_binding_rejects_invalid_or_foreign_challenges() {
         challenge[field] = value.into();
         assert_eq!(
             parse_challenge(challenge)
-                .template(now, "")
+                .template(now, &[])
                 .err()
                 .as_deref(),
             Some("Invalid Nostr identity challenge"),
@@ -573,7 +570,7 @@ fn builderlab_binding_rejects_invalid_or_foreign_challenges() {
 }
 
 #[test]
-fn builderlab_binding_accepts_only_production_or_the_configured_origin() {
+fn builderlab_binding_accepts_only_production_or_a_configured_origin() {
     let now = 1_700_000_000;
     let staging = "https://login.example";
     let with_origin = |origin: &str| {
@@ -581,19 +578,26 @@ fn builderlab_binding_accepts_only_production_or_the_configured_origin() {
         challenge["origin"] = origin.into();
         parse_challenge(challenge)
     };
-    let template = with_origin(staging).template(now, staging).unwrap();
+    let template = with_origin(staging)
+        .template(now, &[staging.to_owned()])
+        .unwrap();
     assert!(template
         .tags
         .contains(&vec!["origin".to_owned(), staging.to_owned()]));
     assert!(with_origin("https://app.builderlab.xyz")
-        .template(now, staging)
+        .template(now, &[staging.to_owned()])
         .is_ok());
+    // Each sign-in server's identity origin is configured, not just the first.
+    assert!(with_origin("https://peer.example")
+        .template(now, &[staging.to_owned(), "https://peer.example".into()])
+        .is_ok());
+    let staging = [staging.to_owned()];
     for (origin, configured) in [
-        (staging, ""),
-        ("https://example.com", staging),
-        ("https://login.example/", staging),
-        ("https://login.example:8443", staging),
-        ("", ""),
+        (staging[0].as_str(), &[][..]),
+        ("https://example.com", &staging[..]),
+        ("https://login.example/", &staging[..]),
+        ("https://login.example:8443", &staging[..]),
+        ("", &[][..]),
     ] {
         assert_eq!(
             with_origin(origin)
@@ -611,6 +615,7 @@ fn builderlab_binding_reaches_signer_through_production_ipc() {
     use tauri::test::{get_ipc_response, mock_builder, INVOKE_KEY};
     let app = mock_builder()
         .manage(IdentityHost::fixture())
+        .manage(crate::federated_identity::FederatedIdentity::unconfigured())
         .invoke_handler(crate::commands())
         .build(crate::app_context())
         .unwrap();
@@ -769,13 +774,21 @@ async fn sidebar_filter_signer_checks_projection_modes_and_coordinate() {
         json!("604800"),
         json!(null),
     ] {
-        let mut invalid = payload.clone();
-        invalid["activeWindowSeconds"]["channels"] = seconds;
-        assert!(host
-            .sign_sidebar("channel-filter".into(), invalid, 100)
-            .await
-            .is_err());
+        for field in ["activeWindowSeconds", "unreadsWindowSeconds"] {
+            let mut invalid = payload.clone();
+            invalid[field] = json!({ "channels": seconds.clone() });
+            assert!(host
+                .sign_sidebar("channel-filter".into(), invalid, 100)
+                .await
+                .is_err());
+        }
     }
+    let mut unreads = payload.clone();
+    unreads["unreadsWindowSeconds"] = json!({"channels": 86400});
+    assert!(host
+        .sign_sidebar("channel-filter".into(), unreads, 100)
+        .await
+        .is_ok());
     for invalid in [
         json!({"version":1,"groups":{"channels":"recent"}}),
         json!({"version":1,"groups":{},"meta":payload["meta"]}),
@@ -943,5 +956,31 @@ fn sidebar_plugin_sort_registers_are_bounded_and_namespaced() {
     ] {
         let record = json!({"version":1,"groups":{},"pluginSort":choices});
         assert!(super::validate_sidebar_payload("channel-sort", &record).is_err());
+    }
+}
+
+#[tokio::test]
+async fn managed_consent_commit_is_fenced_by_identity_close_and_never_restores() {
+    let host = IdentityHost::fixture();
+    let owner = host.viewer().await.unwrap();
+    assert_eq!(
+        host.try_commit_managed_consent(&owner, || Ok(7)).unwrap(),
+        7
+    );
+    assert!(host
+        .try_commit_managed_consent(&"b".repeat(64), || Ok(()))
+        .is_err());
+    let guard = host.0.lock().unwrap();
+    assert!(host.try_commit_managed_consent(&owner, || Ok(())).is_err());
+    drop(guard);
+    host.close();
+    assert!(host
+        .try_commit_managed_consent::<()>(&owner, || panic!("closed identity committed"))
+        .is_err());
+    for readable in [true, false] {
+        let host = IdentityHost::fixture_without_key(readable);
+        assert!(host
+            .try_commit_managed_consent::<()>(&owner, || panic!("missing identity committed"))
+            .is_err());
     }
 }

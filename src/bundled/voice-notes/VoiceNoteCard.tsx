@@ -19,7 +19,7 @@ import {
   formatVoiceNoteDuration,
   nextVoiceNotePlaybackRate,
   voiceNoteBarHeight,
-  waveformPeaks,
+  voiceNoteDisplayPeaks,
 } from "./audio";
 import styles from "./VoiceNotes.module.css";
 
@@ -30,6 +30,8 @@ type Props = {
   duration?: number;
   waveform?: readonly number[];
   onRemove?: () => void;
+  /** The host's slot; the card fills it. */
+  size?: "small" | undefined;
 };
 
 export function VoiceNoteCard(props: Props) {
@@ -56,6 +58,7 @@ function Player({
   duration: taggedDuration = 0,
   waveform,
   onRemove,
+  size,
 }: Omit<Props, "source"> & {
   source: string | undefined;
   downloadSource: string;
@@ -93,9 +96,7 @@ function Player({
       setLoading(false);
     },
   );
-  const peaks = waveform?.length
-    ? waveformPeaks(Float32Array.from(waveform.slice(0, 100)), count)
-    : Array.from({ length: count }, () => 0);
+  const peaks = voiceNoteDisplayPeaks(downloadSource, waveform, count);
   useEffect(() => {
     const element = track.current;
     if (!element) return;
@@ -178,7 +179,7 @@ function Player({
     }
   }
   return (
-    <fieldset className={styles.card}>
+    <fieldset className={styles.card} data-size={size}>
       <legend className="sr-only">Voice note</legend>
       <span className={styles.play}>
         <IconButton

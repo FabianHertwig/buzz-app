@@ -1,9 +1,19 @@
 // @vitest-environment jsdom
+import { soloDraft } from "../channel-navigation/routes";
+import {
+  MESSAGE_TOKENS_TAG,
+  signedMessageTokenTags,
+} from "../messages/message-tokens";
 import "@testing-library/jest-dom/vitest";
 import { webcrypto } from "node:crypto";
 import { projectTemplateId } from "./workspace";
 import { composerDOMFixture } from "../messages/composer-testing";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { assert, afterEach, beforeEach, expect, it, vi } from "vitest";
+import { mentionDraft } from "../messages/mention-draft";
+import {
+  projectComposerDocument,
+  readComposerDocument,
+} from "../messages/composer-document";
 import {
   act,
   cleanup,
@@ -16,14 +26,20 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { RelaySession } from "../relay/session";
 import * as modelStorage from "../messages/solo-model-picks-storage";
+import { forgetSoloModelPicks } from "../messages/solo-model-picks";
 import { readView, writeView } from "../../shared/view-state";
 import { linkedDraftKey, type LinkedChat } from "./linked-chat";
 import { SoloDraft, resetNewChatProject } from "./SoloDraft";
+import {
+  regionDraftKey,
+  regionStartKey,
+} from "../channel-navigation/solo-navigation";
 import { writeDefaultLifetime } from "./default-lifetime";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { ChatNotStarted, createChannelWrites } from "../relay/channel-writes";
 import { createOutbox } from "../relay/outbox";
 import { keypair, signed } from "../relay/testing";
+import { ownedSoloAgents } from "../relay/solo-admins";
 import { SOLO_LABEL } from "./labels";
 import { attachmentDraft } from "../messages/attachment-draft";
 import type {
@@ -36,23 +52,63 @@ import { AgentsContext } from "../agents/react";
 import type { Agents } from "../agents/service";
 import { MentionCompletion } from "../../bundled/mentions/MentionCompletion";
 import { mentionQuery } from "../../bundled/mentions/mention-query";
+import { ChannelCompletion } from "../../bundled/channels/ChannelCompletion";
+import { channelQuery } from "../../bundled/channels/channel-query";
 import type { ComposerCompletion } from "../conversation/contracts";
 import type { Contribution } from "../../plugins/contributions";
+import type { SoloRegionSource } from "../channel-navigation/solo-navigation-contract";
+import { MENTION_END_KEYS } from "../messages/mention-draft";
 
 vi.mock(
   "../messages/solo-model-picks-storage",
   () => import("../messages/solo-model-picks-storage-testing"),
 );
 
+/** The plugin region a region draft's Send asks for; set per test. */
+const regionNavigation = vi.hoisted(() => {
+  let owner: unknown;
+  let snapshot = { regions: [], excluded: new Set<string>() };
+  const listeners = new Set<() => void>();
+  return {
+    set(next: unknown) {
+      owner = next;
+      snapshot = { ...snapshot };
+      for (const listener of listeners) listener();
+    },
+    service: {
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      snapshot: () => snapshot,
+      draftRegion: (label: string) =>
+        label === "buzz.region:example:tasks" ? owner : undefined,
+    },
+  };
+});
+vi.mock("../channel-navigation/solo-navigation", async (original) => ({
+  ...(await original<typeof import("../channel-navigation/solo-navigation")>()),
+  soloNavigationFor: () => regionNavigation.service,
+}));
+
 composerDOMFixture();
+vi.mock("../relay/solo-admins", async (original) => ({
+  ...(await original<typeof import("../relay/solo-admins")>()),
+  ownedSoloAgents: vi.fn(),
+}));
 afterEach(cleanup);
+afterEach(() => regionNavigation.set(undefined));
 afterEach(() => {
   vi.unstubAllGlobals();
   Reflect.deleteProperty(navigator, "locks");
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
 });
 beforeEach(() => {
+  vi.mocked(ownedSoloAgents).mockImplementation(
+    async (_profiles, _viewer, keys) => new Set(keys),
+  );
   localStorage.clear();
+  forgetSoloModelPicks();
   Object.defineProperty(navigator, "locks", {
     configurable: true,
     value: { request: async (_name: string, run: () => unknown) => run() },
@@ -269,11 +325,59 @@ it("uses restored explicit mentions, not a separate picker", async () => {
     undefined,
     false,
     undefined,
+    { admins: ["b".repeat(64)] },
   );
   expect(test.channelWrites.addAgents).not.toHaveBeenCalled();
   expect(test.messages.send).toHaveBeenCalledWith(id, "@Outside agent Help", [
     "b".repeat(64),
   ]);
+});
+
+it.each([true, false])(
+  "applies verified ownership equally to workspace defaults (owned=%s)",
+  async (workspaceOwned) => {
+    const test = await projectSetup(["b".repeat(64)]);
+    const admins = workspaceOwned
+      ? ["a".repeat(64), "b".repeat(64)]
+      : ["a".repeat(64)];
+    vi.mocked(ownedSoloAgents).mockResolvedValueOnce(new Set(admins));
+    writeView(
+      "test",
+      "solo:project:work:new-draft",
+      taggedDraft("Use the workspace"),
+    );
+    render(
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        projectId="work"
+        onStarted={vi.fn()}
+      />,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(test.messages.send).toHaveBeenCalledOnce());
+    expect(test.channelWrites.start.mock.calls[0]?.[2]).toEqual([
+      "a".repeat(64),
+      "b".repeat(64),
+    ]);
+    expect(startOptions(test)).toMatchObject({ admins });
+    expect(test.messages.send.mock.calls[0]?.[2]).toEqual(["a".repeat(64)]);
+  },
+);
+
+it("sends to a shared opening agent without requesting Admin", async () => {
+  const test = setup();
+  vi.mocked(ownedSoloAgents).mockResolvedValueOnce(new Set());
+  writeView(
+    "test",
+    "solo:new-draft",
+    taggedDraft("Help with this", "b".repeat(64), "Outside agent"),
+  );
+  render(<SoloDraft session={test.session} scope="test" onStarted={vi.fn()} />);
+  await userEvent.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(test.messages.send).toHaveBeenCalledOnce());
+  expect(startOptions(test)).toMatchObject({ admins: [] });
+  expect(test.messages.send.mock.calls[0]?.[2]).toEqual(["b".repeat(64)]);
 });
 type User = ReturnType<typeof userEvent.setup>;
 it.each([
@@ -420,6 +524,7 @@ it("a refused start gives its prompt, files and settings back to a blank New cha
     undefined,
     true,
     undefined,
+    { admins: ["a".repeat(64)] },
   );
   expect(test.messages.send).toHaveBeenLastCalledWith(
     retry,
@@ -762,7 +867,7 @@ it("a second refused start finds the first's prompt in New chat and says so", as
   expect(screen.getByRole("textbox")).toHaveTextContent("First idea");
   expect(screen.getByRole("textbox")).not.toHaveTextContent("Second idea");
 });
-it("a refused start gives the pill's chosen agent back with its prompt", async () => {
+it("keeps the chosen agent through draft remount, first send, refused-start recovery and retry", async () => {
   const test = setup(),
     onStarted = vi.fn(),
     onFailed = vi.fn(),
@@ -784,13 +889,18 @@ it("a refused start gives the pill's chosen agent back with its prompt", async (
   );
   expect(sendingTo("Outside agent")).toBeInTheDocument();
   await user.type(screen.getByRole("textbox"), "Hello");
+  first.unmount();
+  const resumed = render(view());
+  expect(screen.getByRole("textbox")).toHaveTextContent("Hello");
+  await waitFor(() => expect(sendingTo("Outside agent")).toBeInTheDocument());
   await user.click(screen.getByRole("button", { name: "Send message" }));
   await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
   const id = test.channelWrites.create.mock.calls[0]?.[0];
-  expect(test.messages.send).toHaveBeenLastCalledWith(id, "Hello", [
+  expect(test.messages.send).toHaveBeenCalledExactlyOnceWith(id, "Hello", [
     "b".repeat(64),
   ]);
-  first.unmount();
+  expect(readView("test", "solo:new-draft:agents", null)).toBeNull();
+  resumed.unmount();
   // New chat opens again from the default agent, as always.
   render(view());
   await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
@@ -816,6 +926,7 @@ it("a refused start gives the pill's chosen agent back with its prompt", async (
     undefined,
     false,
     undefined,
+    { admins: ["b".repeat(64)] },
   );
   expect(test.messages.send).toHaveBeenLastCalledWith(retry, "Hello", [
     "b".repeat(64),
@@ -823,7 +934,194 @@ it("a refused start gives the pill's chosen agent back with its prompt", async (
   // The pick was for that prompt: the next New chat starts from the default.
   expect(readView("test", "solo:new-draft:agents", null)).toBeNull();
 });
-it("a pick after a refused start's agent comes back replaces it, unsaved", async () => {
+it("a refused start whose text names only a reference gives the pill's chosen agent back", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    onFailed = vi.fn(),
+    user = userEvent.setup();
+  Object.assign(test.session.agentChoices.snapshot(), { complete: true });
+  const refuse = refusedStart(test);
+  const person = "e".repeat(64);
+  writeView("test", "solo:new-draft", {
+    text: "ask @Pat",
+    recipients: [{ pubkey: person, name: "Pat", start: 4, end: 8 }],
+  });
+  const view = () => (
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      extensions={withPill}
+      onStarted={onStarted}
+      onFailed={onFailed}
+    />
+  );
+  const first = render(view());
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  await user.click(
+    screen.getByRole("button", { name: "Send to Outside agent" }),
+  );
+  expect(sendingTo("Outside agent")).toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const id = test.channelWrites.create.mock.calls[0]?.[0];
+  expect(test.messages.send).toHaveBeenLastCalledWith(
+    id,
+    "ask @Pat",
+    ["b".repeat(64)],
+    [],
+    undefined,
+    [person],
+    {},
+  );
+  first.unmount();
+  render(view());
+  await refuse();
+  await waitFor(() =>
+    expect(onFailed).toHaveBeenCalledWith(
+      id,
+      expect.stringMatching(/\. Your message is back in New chat\.$/),
+    ),
+  );
+  // The reference addresses nobody, so the pill's pick comes back with it.
+  expect(screen.getByRole("textbox")).toHaveTextContent("ask @Pat");
+  await waitFor(() => expect(sendingTo("Outside agent")).toBeInTheDocument());
+  test.channelWrites.ready = Promise.resolve();
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(2));
+  const retry = test.channelWrites.create.mock.calls[1]?.[0];
+  expect(test.messages.send).toHaveBeenLastCalledWith(
+    retry,
+    "ask @Pat",
+    ["b".repeat(64)],
+    [],
+    undefined,
+    [person],
+    {},
+  );
+});
+for (const [title, pick] of [
+  ["an emptied pill", "remove"],
+  ["a pick the text also tags", "pick"],
+] as const)
+  it(`a refused start gives back ${title}, so the retry reaches only the tagged agent`, async () => {
+    const test = setup(),
+      onStarted = vi.fn(),
+      onFailed = vi.fn(),
+      user = userEvent.setup();
+    const refuse = refusedStart(test);
+    const outside = "b".repeat(64);
+    writeView("test", "solo:new-draft", {
+      text: "Ask @Outside agent",
+      recipients: [
+        { pubkey: outside, name: "Outside agent", start: 4, end: 18 },
+      ],
+    });
+    const view = () => (
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        extensions={withPill}
+        onStarted={onStarted}
+        onFailed={onFailed}
+      />
+    );
+    const first = render(view());
+    await waitFor(() =>
+      expect(sendingTo("Member agent, Outside agent")).toBeInTheDocument(),
+    );
+    if (pick === "remove")
+      await user.click(
+        screen.getByRole("button", {
+          name: `Remove agent Member agent ${"a".repeat(64)}`,
+        }),
+      );
+    else
+      await user.click(
+        screen.getByRole("button", { name: "Send to Outside agent" }),
+      );
+    expect(sendingTo("Outside agent")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+    const id = test.channelWrites.create.mock.calls[0]?.[0];
+    expect(test.messages.send).toHaveBeenLastCalledWith(
+      id,
+      "Ask @Outside agent",
+      [outside],
+    );
+    first.unmount();
+    render(view());
+    await refuse();
+    await waitFor(() =>
+      expect(onFailed).toHaveBeenCalledWith(
+        id,
+        expect.stringMatching(/\. Your message is back in New chat\.$/),
+      ),
+    );
+    expect(screen.getByRole("textbox")).toHaveTextContent("Ask @Outside agent");
+    await waitFor(() => expect(sendingTo("Outside agent")).toBeInTheDocument());
+    test.channelWrites.ready = Promise.resolve();
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(2));
+    const retry = test.channelWrites.create.mock.calls[1]?.[0];
+    expect(test.messages.send).toHaveBeenLastCalledWith(
+      retry,
+      "Ask @Outside agent",
+      [outside],
+    );
+  });
+it("a refused start keeps an agent picked in New chat while it was starting", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    onFailed = vi.fn(),
+    user = userEvent.setup();
+  const refuse = refusedStart(test);
+  const outside = "b".repeat(64);
+  writeView("test", "solo:new-draft", {
+    text: "Ask @Outside agent",
+    recipients: [{ pubkey: outside, name: "Outside agent", start: 4, end: 18 }],
+  });
+  const view = () => (
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      extensions={withPill}
+      onStarted={onStarted}
+      onFailed={onFailed}
+    />
+  );
+  const first = render(view());
+  await waitFor(() =>
+    expect(sendingTo("Member agent, Outside agent")).toBeInTheDocument(),
+  );
+  await user.click(
+    screen.getByRole("button", {
+      name: `Remove agent Member agent ${"a".repeat(64)}`,
+    }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  first.unmount();
+  // While the start is pending, the cleared New chat gets a new pick.
+  render(view());
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  await user.click(
+    screen.getByRole("button", { name: "Send to Outside agent" }),
+  );
+  expect(sendingTo("Outside agent")).toBeInTheDocument();
+  await refuse();
+  await waitFor(() =>
+    expect(onFailed).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.stringMatching(/\. Your message is back in New chat\.$/),
+    ),
+  );
+  expect(screen.getByRole("textbox")).toHaveTextContent("Ask @Outside agent");
+  // The newer pick stays; the refused start's emptied pill doesn't replace it.
+  expect(readView("test", "solo:new-draft:agents", null)).toEqual([
+    { pubkey: outside, name: "Outside agent" },
+  ]);
+});
+it("a pick after a refused start's agent comes back replaces it across remounts", async () => {
   const test = setup(),
     onStarted = vi.fn(),
     onFailed = vi.fn(),
@@ -861,7 +1159,7 @@ it("a pick after a refused start's agent comes back replaces it, unsaved", async
   );
   expect(sendingTo("Member agent")).toBeInTheDocument();
   restored.unmount();
-  // Shown again, New chat starts from the default, not the refused pick.
+  // Shown again, New chat keeps the viewer's replacement of the refused pick.
   render(view());
   expect(screen.getByRole("textbox")).toHaveTextContent("Hello");
   await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
@@ -963,6 +1261,67 @@ it("cannot send on an unsupported community", async () => {
   expect(test.channelWrites.create).not.toHaveBeenCalled();
 });
 
+it.each([true, false])(
+  "a first message references a person outside the chat, as later ones do (complete inventory=%s)",
+  async (complete) => {
+    const test = setup(),
+      onStarted = vi.fn(),
+      user = userEvent.setup();
+    Object.assign(test.session.agentChoices.snapshot(), { complete });
+    const person = "e".repeat(64);
+    writeView("test", "solo:new-draft", {
+      text: "@Member agent ask @Pat",
+      recipients: [
+        { pubkey: "a".repeat(64), name: "Member agent", start: 0, end: 13 },
+        { pubkey: person, name: "Pat", start: 18, end: 22 },
+      ],
+    });
+    render(
+      <SoloDraft session={test.session} scope="test" onStarted={onStarted} />,
+    );
+    await user.click(screen.getByRole("textbox"));
+    // Only a complete agent read can call the person a reference.
+    const notice = screen.queryByRole("status", {
+      name: "People outside this chat",
+    });
+    if (complete)
+      expect(notice).toHaveTextContent(
+        "Pat isn't in this chat and won't be notified.",
+      );
+    else expect(notice).toBeNull();
+    await user.keyboard("{Enter}");
+    if (!complete) {
+      // A partial agent read cannot tell that key from one of your agents.
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "Could not load your agents. Retry.",
+      );
+      expect(test.channelWrites.start).not.toHaveBeenCalled();
+      return;
+    }
+    await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+    const id = test.channelWrites.create.mock.calls[0]?.[0];
+    // Only the agent joins and is notified; the person is named, not added.
+    expect(test.channelWrites.start).toHaveBeenCalledWith(
+      id,
+      expect.any(String),
+      ["a".repeat(64)],
+      undefined,
+      false,
+      undefined,
+      { admins: ["a".repeat(64)] },
+    );
+    expect(test.messages.send).toHaveBeenCalledWith(
+      id,
+      "@Member agent ask @Pat",
+      ["a".repeat(64)],
+      [],
+      undefined,
+      [person],
+      {},
+    );
+  },
+);
+
 it("opens the chat and sends its message before the relay confirms the create", async () => {
   const test = setup(),
     onStarted = vi.fn(),
@@ -1018,7 +1377,7 @@ it.each([false, true])(
             ],
           }),
         },
-        soloPreferences: {
+        sidebarPreferences: {
           writable: true,
           refresh: async () => {},
           snapshot: () => ({
@@ -1065,6 +1424,51 @@ it.each([false, true])(
     }
   },
 );
+
+it("starts a chat begun from Favorites in its own draft and files it in Favorites", async () => {
+  const test = setup();
+  const setStar = vi.fn(async () => []);
+  Object.assign(test.session, {
+    sidebarPreferences: {
+      writable: true,
+      refresh: async () => {},
+      snapshot: () => ({
+        status: "ready",
+        data: { sections: [], assignments: {} },
+      }),
+      subscribe: () => () => {},
+      setStar,
+    },
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Ordinary idea"));
+  writeView("test", "solo:starred:new-draft", taggedDraft("Favorite idea"));
+  const onStarted = vi.fn();
+  const ordinary = render(
+    <SoloDraft session={test.session} scope="test" onStarted={vi.fn()} />,
+  );
+  const favorites = render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      starred
+      onStarted={onStarted}
+    />,
+  );
+  expect(within(ordinary.container).getByRole("textbox")).toHaveTextContent(
+    "Ordinary idea",
+  );
+  const favoriteDraft = within(favorites.container);
+  expect(favoriteDraft.getByRole("textbox")).toHaveTextContent("Favorite idea");
+  await userEvent.click(
+    favoriteDraft.getByRole("button", { name: "Send message" }),
+  );
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(setStar).toHaveBeenCalledWith(onStarted.mock.calls[0]?.[0], true);
+  expect(readView("test", "solo:starred:new-draft", null)).toBe("");
+  expect(readView("test", "solo:new-draft", null)).toMatchObject({
+    text: expect.stringContaining("Ordinary idea"),
+  });
+});
 
 it("edits draft settings before creation, restores them, and applies Canvas once the chat starts", async () => {
   const test = setup();
@@ -1181,11 +1585,24 @@ it("a new Solo chat starts with the default lifetime unless its settings chose a
   expect(f.channelWrites.create.mock.calls[1]?.[2]).toBeUndefined();
 });
 
-it("a new Solo chat for a named agent starts with it in the pill, not the default", async () => {
+it("a named agent route replaces an empty draft's saved pill and sends to that agent", async () => {
   const f = setup();
   const user = userEvent.setup();
   const started = vi.fn();
   const agent = "b".repeat(64);
+  const first = render(
+    <SoloDraft
+      session={f.session}
+      scope="me-route-agent"
+      extensions={withPill}
+      onStarted={started}
+    />,
+  );
+  await waitFor(() => expect(sendingTo("Member agent")).toBeInTheDocument());
+  await user.click(
+    screen.getByRole("button", { name: "Send to Member agent" }),
+  );
+  first.unmount();
   render(
     <SoloDraft
       agent={agent}
@@ -1301,7 +1718,7 @@ it("opens and saves local draft settings in a fresh Solo project after a failed 
       .mockRejectedValueOnce(new Error("Settings unavailable"))
       .mockRejectedValueOnce(new Error("Settings unavailable"));
     Object.assign(f.session, {
-      soloPreferences: {
+      sidebarPreferences: {
         writable: true,
         refresh: refreshSolo,
         snapshot: () => ({
@@ -1387,9 +1804,25 @@ it("invalid stored draft lifetime fails visibly without a new create", async () 
   expect(h.channelWrites.delivered).not.toHaveBeenCalled();
 });
 
-async function projectSetup() {
+async function projectSetup(agents: string[] = []) {
   vi.stubGlobal("crypto", webcrypto);
   const f = setup();
+  if (agents.length) {
+    const choices = f.session.agentChoices.snapshot();
+    const withTemplates = {
+      ...choices,
+      templates: {
+        status: "ready" as const,
+        complete: true,
+        identities: choices.identities.map((agent) => ({
+          ...agent,
+          managed: true,
+        })),
+      },
+      archives: { status: "ready" as const, archived: [] },
+    };
+    Object.assign(f.session.agentChoices, { snapshot: () => withTemplates });
+  }
   const entries = await Promise.all(
     ["work", "other"].map(async (id) => ({
       eventId: id,
@@ -1398,7 +1831,7 @@ async function projectSetup() {
           type: "template",
           id: await projectTemplateId(id),
           canvas: `${id} instructions`,
-          agents: [],
+          agents,
           teamIds: [],
         },
       },
@@ -1417,7 +1850,7 @@ async function projectSetup() {
   const saveCanvas = vi.fn(async () => {});
   const assign = vi.fn(async (_id: string, _sectionId?: string) => {});
   Object.assign(f.session, {
-    soloPreferences: {
+    sidebarPreferences: {
       writable: true,
       refresh: async () => {},
       snapshot: () => preferences,
@@ -1545,6 +1978,84 @@ it("keeps a locally chosen project when its persistence fails and other draft wr
   } finally {
     storage.mockRestore();
   }
+});
+
+it("`#` chooses New chat's workspace without leaving text, and Send files the chat there", async () => {
+  const f = await projectSetup();
+  const user = userEvent.setup();
+  const started = vi.fn();
+  const empty: [] = [];
+  const none = { snapshot: () => empty, subscribe: () => () => {} };
+  const completions: readonly Contribution<ComposerCompletion>[] = [
+    {
+      id: "channel-typeahead",
+      key: "buzz.channels/channel-typeahead",
+      pluginId: "buzz.channels",
+      style: "channel",
+      revision: "1",
+      title: "Channel",
+      match: ({ text, start }) => channelQuery(text, start),
+      component: ChannelCompletion,
+    },
+  ];
+  // Named, as relay channels are; a joined stream follows the workspace rows.
+  const list = f.session.channels.list;
+  let named: { source: unknown; value: ReturnType<typeof list> } | undefined;
+  const team = {
+    id: "team",
+    name: "other-team",
+    channelType: "stream" as const,
+    members: [f.session.viewer ?? ""],
+  };
+  Object.assign(f.session.channels, {
+    list: () => {
+      const source = list();
+      if (named?.source !== source)
+        named = {
+          source,
+          value: {
+            ...source,
+            channels: [
+              ...source.channels.map((channel) =>
+                Object.assign({ name: "" }, channel),
+              ),
+              team,
+            ],
+          },
+        };
+      return named.value;
+    },
+  });
+  render(
+    <SoloDraft
+      session={f.session}
+      scope="hash-workspace"
+      onStarted={started}
+      extensions={{
+        tools: none,
+        inline: none,
+        completions: { snapshot: () => completions, subscribe: () => () => {} },
+      }}
+    />,
+  );
+  const input = screen.getByRole("textbox");
+  await user.type(input, "Plan #oth");
+  const row = await screen.findByRole("option", { name: /Other/ });
+  expect(
+    screen.getAllByRole("option").map((option) => option.textContent),
+  ).toEqual(["OtherWorkspaceEnter", "other-team"]);
+  expect(row).toHaveAttribute("aria-selected", "true");
+  await user.keyboard("{Enter}");
+  expect(input).toHaveValue("Plan ");
+  expect(
+    screen.getByRole("button", { name: "Workspace: Other" }),
+  ).toBeVisible();
+  expect(screen.queryByRole("option")).toBeNull();
+  await user.type(input, "it", { skipClick: true });
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(started).toHaveBeenCalledOnce());
+  expect(f.assign).toHaveBeenCalledWith(expect.any(String), "other");
+  expect(f.messages.send.mock.calls[0]?.[1]).not.toContain("#");
 });
 
 it("inherits the project's defaults for two consecutive new chats", async () => {
@@ -1720,7 +2231,7 @@ it.each([{ fields: { name: 7 } }, { fields: { name: "x".repeat(121) } }])(
     const refreshAgents = vi.fn(async () => {});
     Object.assign(h.session, {
       channelKit: { refresh: refreshSetup },
-      soloPreferences: {
+      sidebarPreferences: {
         refresh: refreshPreferences,
         snapshot: () => ({
           data: { sections: [{ id: "work", name: "Work" }] },
@@ -1871,10 +2382,13 @@ it.each([false, true])(
       authority.pubkey,
       undefined,
       true,
+      { sign, publish },
     );
+    const agent = { pubkey: viewer.pubkey, name: "Viewer", managed: true };
     const eligible = {
       ...h.session.agentChoices.snapshot(),
-      selectable: [{ pubkey: viewer.pubkey, name: "Viewer", managed: true }],
+      identities: [agent],
+      selectable: [agent],
     };
     const session = {
       ...h.session,
@@ -1990,6 +2504,9 @@ it.each(["remember", "off"])(
       await waitFor(() => expect(started).toHaveBeenCalledOnce());
       expect(f.messages.send).toHaveBeenCalledOnce();
       expect(f.channelWrites.create).toHaveBeenCalledOnce();
+      expect((f.channelWrites.start.mock.calls[0] as unknown[])[6]).toEqual({
+        admins: recipients.map((recipient) => recipient.pubkey),
+      });
       const id = started.mock.calls[0]?.[0];
       expect(readView("first-followup", `draft:${id}`, null)).toEqual({
         text: "",
@@ -2719,19 +3236,19 @@ it.each([
   },
 );
 
-it.each(
-  ["missing", "rejected"].flatMap((ownership) => [
-    ...["transfer", "restore"].flatMap((failureAt) =>
-      [false, true].map((newer) => ({
-        ownership,
-        failureAt,
-        newer,
-        reset: false,
-      })),
-    ),
-    { ownership, failureAt: "transfer", newer: false, reset: true },
-  ]),
-)(
+it.each([
+  // SoloDraft sees the same rejection whether locks are missing or refuse.
+  { ownership: "missing", failureAt: "transfer", newer: false, reset: false },
+  ...["transfer", "restore"].flatMap((failureAt) =>
+    [false, true].map((newer) => ({
+      ownership: "rejected",
+      failureAt,
+      newer,
+      reset: false,
+    })),
+  ),
+  { ownership: "rejected", failureAt: "transfer", newer: false, reset: true },
+])(
   "retains a refused start for retry after $ownership ownership at $failureAt, protecting newer work=$newer, reset=$reset",
   async ({ ownership, failureAt, newer, reset }) => {
     const test = setup(),
@@ -3170,6 +3687,7 @@ it("shows an editable ordinary source link and sends it to the pill's default ag
     undefined,
     false,
     undefined,
+    { admins: ["a".repeat(64)] },
   );
   expect(t.messages.send).toHaveBeenCalledWith(
     id,
@@ -3329,6 +3847,8 @@ function soloDraftWithInventory(
       id: "typeahead",
       key: "buzz.mentions/typeahead",
       pluginId: "buzz.mentions",
+      endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -3369,6 +3889,7 @@ function soloDraftWithInventory(
         undefined,
         false,
         undefined,
+        { admins: [aaron.pubkey] },
       );
       expect(test.messages.send).toHaveBeenCalledWith(id, "@Aaron hi", [
         aaron.pubkey,
@@ -3452,4 +3973,1150 @@ it("does not start a named Solo chat from a file alone", async () => {
   fireEvent.submit(form);
   expect(test.channelWrites.create).not.toHaveBeenCalled();
   expect(test.messages.send).not.toHaveBeenCalled();
+});
+
+const REGION = "buzz.region:example:tasks";
+const regionBinding = { scope: "test", viewer: "f".repeat(64), incarnation: 1 };
+it("updates the region draft breadcrumb from the chosen workspace and original context", async () => {
+  const test = await projectSetup();
+  const user = userEvent.setup();
+  const draft = { key: "item:42", context: { parent: "item:42" } };
+  let parent = "Parent";
+  let enabled = true;
+  const draftHeader = vi.fn<NonNullable<SoloRegionSource["draftHeader"]>>(
+    (_binding, input) =>
+      enabled
+        ? ["Solo", input.workspace ?? "Unfiled", parent, "New subtask"]
+        : [],
+  );
+  const source = { draftHeader };
+  regionNavigation.set({ source, binding: regionBinding });
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      projectId="work"
+      draft={draft}
+      onStarted={vi.fn()}
+    />,
+  );
+  expect(
+    screen.getByRole("heading", { name: "Solo › work › Parent › New subtask" }),
+  ).toBeVisible();
+  await user.type(screen.getByRole("textbox"), "Keep this brief");
+  await user.click(screen.getByRole("button", { name: "Workspace: Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Other" }));
+  expect(
+    screen.getByRole("heading", {
+      name: "Solo › other › Parent › New subtask",
+    }),
+  ).toBeVisible();
+  expect(draftHeader).toHaveBeenLastCalledWith(regionBinding, {
+    workspace: "other",
+    draft,
+  });
+  parent = "Renamed parent";
+  act(() => regionNavigation.set({ source, binding: regionBinding }));
+  expect(
+    screen.getByRole("heading", {
+      name: "Solo › other › Renamed parent › New subtask",
+    }),
+  ).toBeVisible();
+  await user.click(
+    screen.getByRole("button", { name: "Chat settings and draft location" }),
+  );
+  const settings = await screen.findByRole("dialog");
+  expect(
+    within(settings).getByText("Solo › other › Renamed parent › New subtask"),
+  ).toBeVisible();
+  enabled = false;
+  act(() => regionNavigation.set({ source, binding: regionBinding }));
+  expect(
+    within(settings).queryByText("Solo › other › Renamed parent › New subtask"),
+  ).not.toBeInTheDocument();
+  await user.click(within(settings).getByRole("button", { name: "Cancel" }));
+  expect(screen.getByRole("heading", { name: "New chat" })).toBeVisible();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Keep this brief");
+});
+
+it.each(["throws", "invalid labels"])(
+  "keeps the native draft usable when its breadcrumb %s",
+  async (failure) => {
+    const test = await projectSetup();
+    regionNavigation.set({
+      source: {
+        draftHeader: () => {
+          if (failure === "throws") throw new Error("Unavailable");
+          return ["x".repeat(161)];
+        },
+      },
+      binding: regionBinding,
+    });
+    render(
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        region={REGION}
+        onStarted={vi.fn()}
+      />,
+    );
+    expect(screen.getByRole("heading", { name: "New chat" })).toBeVisible();
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "draft location is unavailable",
+    );
+    expect(screen.getByRole("button", { name: "Chat settings" })).toBeEnabled();
+    await userEvent.setup().type(screen.getByRole("textbox"), "Still editable");
+    expect(screen.getByRole("textbox")).toHaveTextContent("Still editable");
+  },
+);
+
+const startOptions = (test: ReturnType<typeof setup>) =>
+  (test.channelWrites.start.mock.calls[0] as unknown[] | undefined)?.[6];
+it.each([false, true])(
+  "prepares a region start before creating the chat or sending (explicit context=%s)",
+  async (explicit) => {
+    // Include an agent from workspace defaults as well as the addressed agent.
+    const test = await projectSetup(["b".repeat(64)]);
+    const draft = explicit
+      ? { key: "item:42", context: { item: "42" } }
+      : undefined;
+    const prepareStart = vi.fn<NonNullable<SoloRegionSource["prepareStart"]>>(
+      (binding, input) => {
+        expect(binding).toEqual(regionBinding);
+        expect(input).toEqual({
+          channelId: expect.any(String),
+          members: ["a".repeat(64), "b".repeat(64)],
+          start: {
+            workspace: "work",
+            draft: draft ?? {
+              context: { saved: { region: REGION, workspace: "work" } },
+            },
+          },
+        });
+        expect(readView("test", regionStartKey(input.channelId), null)).toEqual(
+          {
+            region: REGION,
+            workspace: "work",
+            ...(draft ? { draft } : {}),
+          },
+        );
+        expect(test.channelWrites.start).not.toHaveBeenCalled();
+        expect(test.channelWrites.create).not.toHaveBeenCalled();
+        expect(test.messages.send).not.toHaveBeenCalled();
+      },
+    );
+    regionNavigation.set({ source: { prepareStart }, binding: regionBinding });
+    writeView(
+      "test",
+      `${regionDraftKey(REGION, "work", draft?.key)}:new-draft`,
+      taggedDraft("Plan the launch"),
+    );
+    render(
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        projectId="work"
+        region={REGION}
+        {...(draft ? { draft } : {})}
+        onStarted={vi.fn()}
+      />,
+    );
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await waitFor(() => expect(test.messages.send).toHaveBeenCalledOnce());
+    expect(prepareStart).toHaveBeenCalledOnce();
+    expect(prepareStart.mock.results[0]?.type).toBe("return");
+    expect(test.channelWrites.start.mock.calls[0]?.[0]).toBe(
+      prepareStart.mock.calls[0]?.[1].channelId,
+    );
+    expect(test.channelWrites.start.mock.calls[0]?.[2]).toEqual(
+      prepareStart.mock.calls[0]?.[1].members,
+    );
+    expect(startOptions(test)).toMatchObject({
+      admins: ["a".repeat(64), "b".repeat(64)],
+    });
+    expect(test.messages.send.mock.calls[0]?.[0]).toBe(
+      prepareStart.mock.calls[0]?.[1].channelId,
+    );
+  },
+);
+
+function preparingRegionDraft() {
+  const test = setup();
+  let resolve!: () => void;
+  let reject!: (reason: Error) => void;
+  const pending = new Promise<void>((yes, no) => {
+    resolve = yes;
+    reject = no;
+  });
+  const prepareStart = vi.fn<NonNullable<SoloRegionSource["prepareStart"]>>(
+    () => pending,
+  );
+  const source = { prepareStart };
+  regionNavigation.set({ source, binding: regionBinding });
+  writeView(
+    "test",
+    `${regionDraftKey(REGION)}:new-draft`,
+    taggedDraft("Plan the launch"),
+  );
+  const view = render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      onStarted={vi.fn()}
+    />,
+  );
+  return { ...test, source, prepareStart, resolve, reject, view };
+}
+
+it("awaits asynchronous region preparation before creating or sending", async () => {
+  const test = preparingRegionDraft();
+  await waitFor(() =>
+    expect(screen.getByRole("button", { name: "Send message" })).toBeEnabled(),
+  );
+  vi.useFakeTimers();
+  try {
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Send message" })),
+    );
+    expect(test.prepareStart).toHaveBeenCalledOnce();
+    expect(test.channelWrites.start).not.toHaveBeenCalled();
+    expect(test.messages.send).not.toHaveBeenCalled();
+    // A second Send while preparation is pending cannot duplicate the start.
+    await act(async () =>
+      fireEvent.click(screen.getByRole("button", { name: "Send message" })),
+    );
+    expect(test.prepareStart).toHaveBeenCalledOnce();
+    await act(async () => test.resolve());
+    expect(test.channelWrites.start).toHaveBeenCalledOnce();
+    expect(test.messages.send).toHaveBeenCalledOnce();
+  } finally {
+    test.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it.each(["throw", "reject", "timeout"] as const)(
+  "warns and sends anyway when region preparation fails: %s",
+  async (failure) => {
+    const test = preparingRegionDraft();
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Send message" }),
+      ).toBeEnabled(),
+    );
+    const warning = vi.spyOn(console, "warn").mockImplementation(() => {});
+    if (failure === "throw")
+      test.prepareStart.mockImplementation(() => {
+        throw new Error("setup failed");
+      });
+    vi.useFakeTimers();
+    try {
+      await act(async () =>
+        fireEvent.click(screen.getByRole("button", { name: "Send message" })),
+      );
+      expect(test.prepareStart).toHaveBeenCalledOnce();
+      if (failure !== "throw") {
+        expect(test.channelWrites.start).not.toHaveBeenCalled();
+        expect(test.messages.send).not.toHaveBeenCalled();
+        if (failure === "reject") {
+          await act(async () => test.reject(new Error("setup failed")));
+        } else {
+          await act(async () => vi.advanceTimersByTimeAsync(2_999));
+          expect(test.channelWrites.start).not.toHaveBeenCalled();
+          expect(test.messages.send).not.toHaveBeenCalled();
+          await act(async () => vi.advanceTimersByTimeAsync(1));
+        }
+      }
+      expect(test.channelWrites.start).toHaveBeenCalledOnce();
+      expect(test.messages.send).toHaveBeenCalledOnce();
+      expect(warning).toHaveBeenCalledWith(
+        "Solo region could not prepare its chat",
+        expect.any(Error),
+      );
+      // A late rejection remains observed, and cannot send a second message.
+      if (failure === "timeout")
+        await act(async () => test.reject(new Error("late failure")));
+      expect(test.messages.send).toHaveBeenCalledOnce();
+    } finally {
+      test.resolve();
+      vi.useRealTimers();
+      warning.mockRestore();
+    }
+  },
+);
+
+it.each(["source stops", "draft unmounts"])(
+  "does not create a chat when %s during preparation",
+  async (change) => {
+    const test = preparingRegionDraft();
+    await userEvent.click(screen.getByRole("button", { name: "Send message" }));
+    expect(test.prepareStart).toHaveBeenCalledOnce();
+    const id = test.prepareStart.mock.calls[0]?.[1]?.channelId;
+    assert(id);
+    if (change === "source stops") act(() => regionNavigation.set(undefined));
+    else test.view.unmount();
+    await act(async () => test.resolve());
+    expect(test.channelWrites.start).not.toHaveBeenCalled();
+    expect(test.messages.send).not.toHaveBeenCalled();
+    expect(readView("test", regionStartKey(id), null)).toBeNull();
+  },
+);
+
+it.each(["source", "binding"])(
+  "keeps the draft when its %s is replaced during preparation",
+  async (replacement) => {
+    const test = preparingRegionDraft();
+    const replacementPrepare = vi.fn();
+    try {
+      await userEvent.click(
+        screen.getByRole("button", { name: "Send message" }),
+      );
+      expect(test.prepareStart).toHaveBeenCalledOnce();
+      const id = test.prepareStart.mock.calls[0]?.[1]?.channelId;
+      assert(id);
+      act(() =>
+        regionNavigation.set({
+          source:
+            replacement === "source"
+              ? { prepareStart: replacementPrepare }
+              : test.source,
+          binding:
+            replacement === "binding"
+              ? { ...regionBinding, incarnation: 2 }
+              : regionBinding,
+        }),
+      );
+      await act(async () => test.resolve());
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        "This chat's plugin is unavailable. Your draft is saved.",
+      );
+      expect(test.channelWrites.start).not.toHaveBeenCalled();
+      expect(test.channelWrites.create).not.toHaveBeenCalled();
+      expect(test.messages.send).not.toHaveBeenCalled();
+      expect(replacementPrepare).not.toHaveBeenCalled();
+      expect(readView("test", regionStartKey(id), null)).toBeNull();
+      expect(screen.getByRole("textbox")).toHaveTextContent("Plan the launch");
+    } finally {
+      test.resolve();
+    }
+  },
+);
+
+it("a region's New chat starts a labeled chat its source can find, without filing it", async () => {
+  const test = await projectSetup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  const key = regionDraftKey(REGION, "work");
+  writeView("test", `${key}:new-draft`, taggedDraft("Plan the launch"));
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      projectId="work"
+      region={REGION}
+      onStarted={onStarted}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const id = test.channelWrites.create.mock.calls[0]?.[0] ?? "";
+  // Unguarded, so the Outbox replays it after a restart like any New chat.
+  expect(startOptions(test)).toEqual({
+    admins: ["a".repeat(64)],
+    labels: [REGION],
+  });
+  expect(readView("test", regionStartKey(id), null)).toEqual({
+    region: REGION,
+    workspace: "work",
+  });
+  expect(test.assign).not.toHaveBeenCalled();
+  expect(test.messages.send).toHaveBeenCalledWith(
+    id,
+    taggedDraft("Plan the launch").text,
+    ["a".repeat(64)],
+  );
+  expect(readView("test", `${key}:new-draft`, null)).toBe("");
+  // An ordinary New chat keeps its own draft and its unlabeled start.
+  expect(readView("test", "solo:project:work:new-draft", null)).toBeNull();
+});
+it("keeps keyed region drafts separate across remount, workspace edits and a refused start", async () => {
+  const test = await projectSetup(),
+    user = userEvent.setup();
+  const onStarted = vi.fn(),
+    onFailed = vi.fn();
+  const modelAgents = soloModelAgents();
+  Object.assign(test.session, {
+    attachments: { uploadForNewChat: vi.fn(async () => notes) },
+  });
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  const draft = { key: "item:42", context: { item: "42" } };
+  const key = regionDraftKey(REGION, "work", draft.key);
+  const otherKey = regionDraftKey(REGION, "work", "item:43");
+  const picks = {
+    ["a".repeat(64)]: { model: "deep", effort: "high", type: "test/agent" },
+  };
+  writeView("test", `${key}:new-draft`, taggedDraft("First intent"));
+  writeView("test", `${key}:settings`, { name: "First title", named: true });
+  writeView("test", `solo:model-picks:${key}:new-draft`, picks);
+  writeView("test", `${otherKey}:new-draft`, taggedDraft("Other intent"));
+  const view = (data = draft) => (
+    <AgentsContext.Provider value={modelAgents}>
+      <SoloDraft
+        session={test.session}
+        scope="test"
+        projectId="work"
+        region={REGION}
+        draft={data}
+        onStarted={onStarted}
+        onFailed={onFailed}
+      />
+    </AgentsContext.Provider>
+  );
+  const first = render(view());
+  await user.upload(
+    screen.getByLabelText("Choose attachments"),
+    new File(["notes"], "notes.txt", { type: "text/plain" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Workspace: Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Other" }));
+  first.unmount();
+  const second = render(view({ key: "item:43", context: { item: "43" } }));
+  expect(screen.getByRole("textbox")).toHaveTextContent("Other intent");
+  expect(screen.queryByRole("button", { name: "Remove notes.txt" })).toBeNull();
+  second.unmount();
+  render(view());
+  expect(screen.getByRole("textbox")).toHaveTextContent("First intent");
+  expect(
+    screen.getByRole("button", { name: "Remove notes.txt" }),
+  ).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "Workspace: Other" }),
+  ).toBeVisible();
+  const refuse = refusedStart(test);
+  const start = test.channelWrites.start.getMockImplementation();
+  assert(start);
+  test.channelWrites.start.mockImplementationOnce((...args) => {
+    expect(readView("test", regionStartKey(args[0]), null)).toEqual({
+      region: REGION,
+      workspace: "other",
+      draft,
+    });
+    expect(test.messages.send).not.toHaveBeenCalled();
+    return start(...args);
+  });
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(test.channelWrites.create.mock.calls[0]?.[1]).toBe("First title");
+  expect(test.messages.send.mock.calls[0]?.at(-1)).toEqual({
+    ["a".repeat(64)]: { model: "deep", effort: "high" },
+  });
+  await refuse();
+  await waitFor(() => expect(onFailed).toHaveBeenCalledOnce());
+  const id = test.channelWrites.create.mock.calls[0]?.[0] ?? "";
+  expect(readView("test", regionStartKey(id), null)).toBeNull();
+  expect(screen.getByRole("textbox")).toHaveTextContent("First intent");
+  expect(
+    screen.getByRole("button", { name: "Remove notes.txt" }),
+  ).toBeVisible();
+  expect(readView("test", `solo:model-picks:${key}:new-draft`, null)).toEqual(
+    picks,
+  );
+  expect(readView("test", `${otherKey}:new-draft`, null)).toEqual(
+    taggedDraft("Other intent"),
+  );
+  test.channelWrites.ready = Promise.resolve();
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(2));
+  const retry = test.channelWrites.create.mock.calls[1]?.[0] ?? "";
+  expect(readView("test", regionStartKey(retry), null)).toEqual({
+    region: REGION,
+    workspace: "other",
+    draft,
+  });
+  expect(test.messages.send.mock.calls[1]?.at(-1)).toEqual({
+    ["a".repeat(64)]: { model: "deep", effort: "high" },
+  });
+});
+
+it("a region draft whose link can't be saved starts nothing and keeps its prompt and files", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  Object.assign(test.session, {
+    attachments: { uploadForNewChat: vi.fn(async () => notes) },
+  });
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  const key = regionDraftKey(REGION);
+  writeView("test", `${key}:new-draft`, taggedDraft("Plan the launch"));
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      onStarted={onStarted}
+    />,
+  );
+  await user.upload(
+    screen.getByLabelText("Choose attachments"),
+    new File(["notes"], "notes.txt", { type: "text/plain" }),
+  );
+  const setItem = Storage.prototype.setItem;
+  const writes = vi
+    .spyOn(Storage.prototype, "setItem")
+    .mockImplementation(function (this: Storage, name, value) {
+      if (name.includes("solo-region-start:")) throw new Error("Storage full");
+      setItem.call(this, name, value);
+    });
+  try {
+    await user.click(screen.getByRole("button", { name: "Send message" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This chat couldn't be saved on this device. Your draft is kept.",
+    );
+  } finally {
+    writes.mockRestore();
+  }
+  expect(test.channelWrites.start).not.toHaveBeenCalled();
+  expect(test.messages.send).not.toHaveBeenCalled();
+  expect(onStarted).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Plan the launch");
+  expect(screen.getByRole("button", { name: "Remove notes.txt" })).toBeTruthy();
+  // Sending again, once storage recovers, starts it.
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  expect(test.channelWrites.start).toHaveBeenCalledOnce();
+});
+it("a region draft can only address agents its source accepts", async () => {
+  const test = setup(),
+    user = userEvent.setup();
+  const draftAgent = vi.fn(
+    (_binding: unknown, pubkey: string) => pubkey !== "a".repeat(64),
+  );
+  regionNavigation.set({ source: { draftAgent }, binding: regionBinding });
+  writeView(
+    "test",
+    `${regionDraftKey(REGION)}:new-draft`,
+    taggedDraft("Plan the launch"),
+  );
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      onStarted={vi.fn()}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This chat's plugin can't use one of these agents. Choose another agent.",
+  );
+  expect(draftAgent).toHaveBeenCalledWith(regionBinding, "a".repeat(64));
+  expect(test.channelWrites.start).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Plan the launch");
+});
+it("a region draft whose source stops while its files upload keeps the draft and can't send", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  let finish = (_value: typeof notes) => {};
+  const uploadForNewChat = vi.fn(
+    () =>
+      new Promise<typeof notes>((resolve) => {
+        finish = resolve;
+      }),
+  );
+  Object.assign(test.session, { attachments: { uploadForNewChat } });
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  writeView(
+    "test",
+    `${regionDraftKey(REGION)}:new-draft`,
+    taggedDraft("Plan the launch"),
+  );
+  render(
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      onStarted={onStarted}
+    />,
+  );
+  await user.upload(
+    screen.getByLabelText("Choose attachments"),
+    new File(["notes"], "notes.txt", { type: "text/plain" }),
+  );
+  await waitFor(() => expect(uploadForNewChat).toHaveBeenCalledOnce());
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  // The source stops while Send waits for the upload.
+  act(() => regionNavigation.set(undefined));
+  await act(async () => finish(notes));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This chat's plugin is unavailable. Your draft is saved.",
+  );
+  expect(
+    screen
+      .getAllByRole("status")
+      .some((status) =>
+        status.textContent?.includes(
+          "This chat's plugin is unavailable. Your draft is saved.",
+        ),
+      ),
+  ).toBe(true);
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  expect(test.channelWrites.start).not.toHaveBeenCalled();
+  expect(onStarted).not.toHaveBeenCalled();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Plan the launch");
+  expect(screen.getByRole("button", { name: "Remove notes.txt" })).toBeTruthy();
+});
+it("a refused region start forgets its link and gives its prompt and files back to the region's draft", async () => {
+  const test = setup(),
+    onStarted = vi.fn(),
+    onFailed = vi.fn(),
+    user = userEvent.setup();
+  Object.assign(test.session, {
+    attachments: { uploadForNewChat: vi.fn(async () => notes) },
+  });
+  const refuse = refusedStart(test);
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  const key = regionDraftKey(REGION);
+  writeView("test", `${key}:new-draft`, taggedDraft("Plan the launch"));
+  const view = () => (
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      region={REGION}
+      onStarted={onStarted}
+      onFailed={onFailed}
+    />
+  );
+  const first = render(view());
+  await user.upload(
+    screen.getByLabelText("Choose attachments"),
+    new File(["notes"], "notes.txt", { type: "text/plain" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const id = test.channelWrites.create.mock.calls[0]?.[0] ?? "";
+  expect(readView("test", regionStartKey(id), null)).not.toBeNull();
+  first.unmount();
+  render(view());
+  await refuse();
+  await waitFor(() => expect(onFailed).toHaveBeenCalledOnce());
+  expect(readView("test", regionStartKey(id), null)).toBeNull();
+  expect(screen.getByRole("textbox")).toHaveTextContent("Plan the launch");
+  expect(screen.getByRole("button", { name: "Remove notes.txt" })).toBeTruthy();
+  expect(readView("test", "solo:new-draft", null)).toBeNull();
+});
+it("retains an old region route unchanged through Send and a workspace change", async () => {
+  const test = await projectSetup(),
+    onStarted = vi.fn(),
+    user = userEvent.setup();
+  regionNavigation.set({ source: {}, binding: regionBinding });
+  const key = regionDraftKey(REGION, "work");
+  const saved = {
+    kind: "solo-draft",
+    region: REGION,
+    project: "work",
+    mode: "example",
+  };
+  const draft = soloDraft(saved)?.draft;
+  const view = () => (
+    <SoloDraft
+      session={test.session}
+      scope="test"
+      projectId="work"
+      region={REGION}
+      draft={draft}
+      onStarted={onStarted}
+    />
+  );
+  writeView("test", `${key}:new-draft`, taggedDraft("Plan the launch"));
+  const first = render(view());
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledOnce());
+  const firstChat = test.channelWrites.create.mock.calls[0]?.[0] ?? "";
+  expect(readView("test", regionStartKey(firstChat), null)).toEqual({
+    region: REGION,
+    workspace: "work",
+    draft: { context: { saved } },
+  });
+  first.unmount();
+  writeView("test", `${key}:new-draft`, taggedDraft("Just a task"));
+  render(view());
+  await user.click(screen.getByRole("button", { name: "Workspace: Work" }));
+  await user.click(await screen.findByRole("menuitemradio", { name: "Other" }));
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(onStarted).toHaveBeenCalledTimes(2));
+  const task = test.channelWrites.create.mock.calls[1]?.[0] ?? "";
+  expect(readView("test", regionStartKey(task), null)).toEqual({
+    region: REGION,
+    workspace: "other",
+    draft: { context: { saved } },
+  });
+});
+it("starts a New chat from a saved folder chip and signs the chip into its first message", async () => {
+  const f = setup(),
+    started = vi.fn();
+  const chip = { kind: "folder", id: "/repo", label: "@repo" };
+  // The relay writer reads the chips the draft is signing as it sends.
+  let signed: string[][] = [];
+  f.messages.send.mockImplementation(() => {
+    signed = signedMessageTokenTags();
+    return "e".repeat(64);
+  });
+  const own = projectComposerDocument(
+    readComposerDocument(mentionDraft(taggedDraft("Fix ")), []),
+  ).draft;
+  const doc = own.document?.content as {
+    content: { content: unknown[] }[];
+  };
+  const [paragraph] = doc.content;
+  assert.exists(paragraph);
+  writeView("test", "solo:new-draft", {
+    ...own,
+    document: {
+      version: 1,
+      content: {
+        ...doc,
+        content: [
+          {
+            ...paragraph,
+            content: [
+              ...paragraph.content,
+              { type: "token", attrs: { source: "/repo", semantic: chip } },
+            ],
+          },
+        ],
+      },
+    },
+  });
+  render(<SoloDraft session={f.session} scope="test" onStarted={started} />);
+  expect(screen.getByRole("img", { name: "Folder @repo" })).toBeVisible();
+  await userEvent
+    .setup()
+    .click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(started).toHaveBeenCalledOnce());
+  expect(f.messages.send.mock.calls[0]?.[1]).toBe("@Member agent Fix /repo");
+  expect(signed).toEqual([[MESSAGE_TOKENS_TAG, JSON.stringify([chip])]]);
+});
+
+it("shares the ordinary draft with an embedded editor and waits for confirmation", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Saved prompt"));
+  const native = render(
+    <SoloDraft session={t.session} scope="test" onStarted={() => {}} />,
+  );
+  await user.type(screen.getByRole("textbox"), " continued");
+  native.unmount();
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  const snapshot = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const navigation = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as import("../navigation/controller").Navigation;
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={visit}
+      relay={relay}
+      navigation={navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  expect(screen.getByRole("textbox")).toHaveTextContent("Saved prompt");
+  expect(screen.getByRole("textbox")).toHaveTextContent("continued");
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  expect(t.messages.send).toHaveBeenCalledOnce();
+  expect(created).not.toHaveBeenCalled();
+  expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
+  await act(async () => confirm());
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(created).toHaveBeenCalledWith({
+    channelId: t.channelWrites.create.mock.calls[0]?.[0],
+  });
+});
+
+function embeddedFixture(t: ReturnType<typeof setup>) {
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  const snapshot = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const navigation = {
+    snapshot: () => snapshot,
+    subscribe: () => () => {},
+  } as unknown as import("../navigation/controller").Navigation;
+  return { controller, visit, relay, navigation };
+}
+
+it("does not create when an embedded visit ends during preparation", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    fixture = embeddedFixture(t);
+  let finish!: (value: Set<string>) => void;
+  vi.mocked(ownedSoloAgents).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+  );
+  writeView("test", "solo:new-draft", taggedDraft("Keep this"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat {...fixture} extensions={withPill} onCreated={vi.fn()} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(finish).toBeDefined());
+  fixture.controller.abort();
+  await act(async () => finish(new Set()));
+  expect(t.channelWrites.start).not.toHaveBeenCalled();
+  expect(readView("test", "solo:new-draft", null)).toMatchObject({
+    text: expect.stringContaining("Keep this"),
+  });
+});
+
+it("retries a refused embedded start with the selected agent and a fresh chat ID", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    fixture = embeddedFixture(t),
+    created = vi.fn();
+  const refuse = refusedStart(t);
+  writeView("test", "solo:new-draft", "Try again");
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      {...fixture}
+      initialAgentPubkey={"a".repeat(64)}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  expect(sendingTo("Member agent")).toBeInTheDocument();
+  await user.click(
+    screen.getByRole("button", { name: "Send to Outside agent" }),
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  const first = t.channelWrites.create.mock.calls[0]?.[0];
+  await refuse();
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Try again"),
+  );
+  t.channelWrites.ready = Promise.resolve();
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(t.channelWrites.create).toHaveBeenCalledTimes(2);
+  const retry = t.channelWrites.create.mock.calls[1]?.[0];
+  expect(retry).not.toBe(first);
+  expect(t.messages.send).toHaveBeenCalledTimes(2);
+  expect(t.messages.send).toHaveBeenLastCalledWith(retry, "Try again", [
+    "b".repeat(64),
+  ]);
+});
+
+it("only mounts one ordinary editor for a slot and transfers its saved draft", async () => {
+  const t = setup(),
+    user = userEvent.setup();
+  const first = render(
+    <SoloDraft session={t.session} scope="test" onStarted={() => {}} />,
+  );
+  await user.type(screen.getByRole("textbox"), "Shared work");
+  render(<SoloDraft session={t.session} scope="test" onStarted={() => {}} />);
+  expect(screen.getAllByRole("textbox")).toHaveLength(1);
+  expect(
+    screen.getByText("Waiting for the other New chat editor to close."),
+  ).toBeInTheDocument();
+  first.unmount();
+  await waitFor(() =>
+    expect(screen.getByRole("textbox")).toHaveTextContent("Shared work"),
+  );
+});
+
+it("does not deliver a covered confirmation into a different relay session", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("Old community"));
+  const controller = new AbortController();
+  const visit = {
+    entryId: "fixture",
+    signal: controller.signal,
+    focus: "preserve",
+    passThrough: () => () => {},
+    forSession: () => visit,
+  } as unknown as import("../navigation/service").PageNavigation;
+  let connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as import("../relay/service").RelaySnapshot;
+  let navState = {
+    entry: { id: "fixture" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const relayListeners = new Set<() => void>(),
+    navigationListeners = new Set<() => void>();
+  const relay = {
+    snapshot: () => connection,
+    subscribe: (f: () => void) => {
+      relayListeners.add(f);
+      return () => relayListeners.delete(f);
+    },
+  } as unknown as import("../relay/service").RelayData;
+  const navigation = {
+    snapshot: () => navState,
+    subscribe: (f: () => void) => {
+      navigationListeners.add(f);
+      return () => navigationListeners.delete(f);
+    },
+  } as unknown as import("../navigation/controller").Navigation;
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={visit}
+      relay={relay}
+      navigation={navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() => expect(t.channelWrites.start).toHaveBeenCalledOnce());
+  await act(async () => {
+    navState = {
+      entry: { id: "settings" },
+    } as import("../navigation/controller").NavigationSnapshot;
+    for (const f of navigationListeners) f();
+    confirm();
+  });
+  expect(created).not.toHaveBeenCalled();
+  await act(async () => {
+    connection = { ...connection, generation: 2, scope: "other" };
+    for (const f of relayListeners) f();
+    navState = {
+      entry: { id: "fixture" },
+    } as import("../navigation/controller").NavigationSnapshot;
+    for (const f of navigationListeners) f();
+  });
+  expect(created).not.toHaveBeenCalled();
+});
+
+function embeddedVisits(t: ReturnType<typeof setup>) {
+  const connection = {
+    session: t.session,
+    scope: "test",
+    viewer: t.session.viewer,
+    generation: 1,
+    status: "ready",
+  } as const;
+  const relay = {
+    snapshot: () => connection,
+    subscribe: () => () => {},
+  } as unknown as import("../relay/service").RelayData;
+  let state = {
+    entry: { id: "one" },
+  } as import("../navigation/controller").NavigationSnapshot;
+  const listeners = new Set<() => void>();
+  const navigation = {
+    snapshot: () => state,
+    subscribe: (f: () => void) => {
+      listeners.add(f);
+      return () => listeners.delete(f);
+    },
+  } as unknown as import("../navigation/controller").Navigation;
+  const makeVisit = (entryId: string) => {
+    const controller = new AbortController();
+    const visit = {
+      entryId,
+      signal: controller.signal,
+      focus: "preserve",
+      passThrough: () => () => {},
+      forSession: () => visit,
+    } as unknown as import("../navigation/service").PageNavigation;
+    return { visit, controller };
+  };
+  return {
+    relay,
+    navigation,
+    makeVisit,
+    show(id: string) {
+      state = {
+        entry: { id },
+      } as import("../navigation/controller").NavigationSnapshot;
+      for (const f of listeners) f();
+    },
+  };
+}
+
+it("opens a fresh editor on a new visit while the previous create is pending", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    second = h.makeVisit("two"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  const view = (visit: typeof first.visit) => (
+    <EmbeddedNewChat
+      visit={visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />
+  );
+  const rendered = render(view(first.visit));
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    first.controller.abort();
+    h.show("two");
+    rendered.rerender(view(second.visit));
+  });
+  expect(screen.queryByText("Starting chat…")).toBeNull();
+  await user.type(screen.getByRole("textbox"), "Second draft");
+  await act(async () => confirm());
+  expect(screen.getByRole("textbox")).toHaveTextContent("Second draft");
+  expect(created).not.toHaveBeenCalled();
+  expect(t.channelWrites.start).toHaveBeenCalledOnce();
+});
+
+it("delivers a confirmation after Settings only to its originating visit", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  render(
+    <EmbeddedNewChat
+      visit={first.visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    h.show("settings");
+    confirm();
+  });
+  expect(created).not.toHaveBeenCalled();
+  await act(async () => h.show("one"));
+  await waitFor(() => expect(created).toHaveBeenCalledOnce());
+  expect(created).toHaveBeenCalledWith({
+    channelId: t.channelWrites.create.mock.calls[0]?.[0],
+  });
+});
+
+it("drops a confirmation held behind Settings when a different visit opens", async () => {
+  const t = setup(),
+    user = userEvent.setup(),
+    h = embeddedVisits(t),
+    first = h.makeVisit("one"),
+    second = h.makeVisit("two"),
+    created = vi.fn();
+  let confirm!: () => void;
+  t.channelWrites.ready = new Promise<void>((resolve) => {
+    confirm = resolve;
+  });
+  writeView("test", "solo:new-draft", taggedDraft("First"));
+  const { EmbeddedNewChat } = await import("./EmbeddedNewChat");
+  const view = (visit: typeof first.visit) => (
+    <EmbeddedNewChat
+      visit={visit}
+      relay={h.relay}
+      navigation={h.navigation}
+      extensions={withPill}
+      onCreated={created}
+    />
+  );
+  const rendered = render(view(first.visit));
+  await user.click(screen.getByRole("button", { name: "Send message" }));
+  await waitFor(() =>
+    expect(screen.getByText("Starting chat…")).toBeInTheDocument(),
+  );
+  await act(async () => {
+    h.show("settings");
+    confirm();
+  });
+  await act(async () => {
+    first.controller.abort();
+    h.show("two");
+    rendered.rerender(view(second.visit));
+  });
+  expect(created).not.toHaveBeenCalled();
+  expect(screen.queryByText("Starting chat…")).toBeNull();
 });

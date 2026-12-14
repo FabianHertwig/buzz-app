@@ -139,7 +139,7 @@ it("permits a surface inside a nested menu while covering background controls", 
   );
 });
 
-it("ignores inline lists, notifications and hover previews", () => {
+it("ignores inline lists, notifications, hover previews and ambient popups", () => {
   render(
     <Background>
       <div role="listbox" aria-label="Inline choices">
@@ -153,6 +153,11 @@ it("ignores inline lists, notifications and hover previews", () => {
       <div popover="manual">
         <div role="dialog" data-open="">
           Hover preview
+        </div>
+      </div>
+      <div data-base-ui-portal="">
+        <div role="dialog" data-open="" data-overlay-ambient="">
+          Tour
         </div>
       </div>
     </Background>,

@@ -121,6 +121,32 @@ it("leaves the choice to the person after a cancel, and lets them continue", asy
   expect(h.service.signIn).toHaveBeenCalledOnce();
 });
 
+it("copies the sign-in link when the browser didn't open", async () => {
+  const user = userEvent.setup();
+  const h = launchFixture();
+  render(
+    <LaunchSignIn identity={h.service}>
+      <Workspace />
+    </LaunchSignIn>,
+  );
+  h.set({ status: "signed-out" });
+  const copy = await screen.findByRole("button", { name: "Copy sign-in link" });
+  vi.mocked(h.service.signInLink).mockResolvedValueOnce(null);
+  await user.click(copy);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Couldn’t copy the sign-in link. Try again.",
+  );
+
+  await user.click(copy);
+  expect(
+    await screen.findByText("Sign-in link copied. Paste it into your browser."),
+  ).toBeVisible();
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(await navigator.clipboard.readText()).toBe(
+    "https://builderlab.example/v1/login/start",
+  );
+});
+
 it("signs in again when a session ends, keeping the app and its focus", async () => {
   const user = userEvent.setup();
   mounts.mockClear();
@@ -206,6 +232,46 @@ it("offers a retry when the saved sign-in can't be checked", async () => {
   expect(h.service.signIn).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Try again" }));
   expect(h.service.signIn).toHaveBeenCalledOnce();
+});
+
+it("blames the device key, not the connection, when it can't be used", async () => {
+  const h = launchFixture();
+  render(
+    <LaunchSignIn identity={h.service}>
+      <Workspace />
+    </LaunchSignIn>,
+  );
+  h.set({
+    status: "unavailable",
+    failure: "device-key-temporarily-unavailable",
+  });
+  expect(
+    await screen.findByText(
+      "Buzz can’t use this computer’s secure key right now. Try again in a moment.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/connection/i)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+});
+
+it.each([
+  ["device-key-unavailable", "missing or can’t be used. Sign in again."],
+  [
+    "credential-mode-changed",
+    "doesn’t match how this server now signs you in.",
+  ],
+  ["dpop-refused", "didn’t accept this computer’s sign-in. Sign in again."],
+])("explains %s in plain words", async (failure, text) => {
+  const h = launchFixture();
+  render(
+    <LaunchSignIn identity={h.service}>
+      <Workspace />
+    </LaunchSignIn>,
+  );
+  h.set({ status: "signed-out" });
+  h.set({ status: "reauthentication-required", failure });
+  expect(await screen.findByRole("alert")).toHaveTextContent(text);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(failure);
 });
 
 it("waits for the build's policy before mounting the app, then mounts it once", () => {

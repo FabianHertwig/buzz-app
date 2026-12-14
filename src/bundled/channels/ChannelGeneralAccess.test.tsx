@@ -7,7 +7,10 @@ import type {
   ChannelDetailsCapability,
   DetailsAttempt,
 } from "../../features/relay/channel-details";
-import type { ChannelDetails } from "../../features/relay/channel-details-protocol";
+import {
+  summaryAccess,
+  type ChannelDetails,
+} from "../../features/relay/channel-details-protocol";
 import { ChannelGeneralAccess } from "./ChannelGeneralAccess";
 
 afterEach(cleanup);
@@ -58,18 +61,19 @@ const base: ChannelDetails = {
   joinRole: "guest",
   canEdit: true,
 };
-function harness() {
+function harness(summaries = false) {
   let attempt: DetailsAttempt | undefined;
   const listeners = new Set<() => void>();
   const load = vi.fn(async () => base);
   const save = vi.fn(async () => {});
-  const check = vi.fn(async () => {});
+  const check = vi.fn(async () => undefined);
   const capability: ChannelDetailsCapability = {
     available: true,
     load,
     save,
     check,
     snapshot: () => attempt,
+    ...(summaries ? { summaryAccess } : {}),
     subscribe: (fn) => {
       listeners.add(fn);
       return () => {
@@ -124,6 +128,133 @@ it("reviews fresh details before restoring privacy after a title update", async 
   );
 });
 
+it("renders a channel summary without reading, and reads fresh details only to change access", async () => {
+  const h = harness(true);
+  const user = userEvent.setup();
+  const channel = {
+    id: "alpha",
+    name: "Alpha",
+    visibility: "public" as const,
+    joinRole: "guest" as const,
+    viewerRole: "admin" as const,
+    channelType: "stream" as const,
+  };
+  const { rerender } = render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      channel={channel}
+    />,
+  );
+  const region = screen.getByRole("region", { name: "General access" });
+  expect(region).toHaveTextContent("New people can only view.");
+  expect(region).not.toHaveTextContent("Checking current access…");
+  const control = screen.getByRole("combobox", { name: "General access" });
+  expect(control).toBeEnabled();
+  expect(control).toHaveTextContent("View only");
+  expect(h.load).not.toHaveBeenCalled();
+  // The live summary is the cache: a store update repaints without a read.
+  rerender(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      channel={{ ...channel, joinRole: "member" }}
+    />,
+  );
+  expect(region).toHaveTextContent("New people can participate.");
+  expect(h.load).not.toHaveBeenCalled();
+  rerender(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      channel={channel}
+    />,
+  );
+  await select(user, "General access", "Private");
+  expect(h.load).toHaveBeenCalledOnce();
+  await user.click(
+    await screen.findByRole("button", { name: "Change access" }),
+  );
+  expect(h.save).toHaveBeenCalledExactlyOnceWith(
+    base,
+    expect.objectContaining({ visibility: "private" }),
+    expect.any(AbortSignal),
+  );
+});
+it.each([
+  { viewerRole: "member" as const, channelType: "stream" as const },
+  {
+    viewerRole: "admin" as const,
+    archived: true as const,
+    channelType: "stream" as const,
+  },
+  { viewerRole: "owner" as const, channelType: "dm" as const },
+  // Without a known channel type, details would refuse editing.
+  { viewerRole: "owner" as const },
+])("a summary without edit authority locks the choice: %o", (extra) => {
+  const h = harness(true);
+  render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      channel={{ id: "alpha", name: "Alpha", visibility: "private", ...extra }}
+    />,
+  );
+  expect(
+    screen.getByRole("combobox", { name: "General access" }),
+  ).toBeDisabled();
+  expect(
+    screen.getByRole("region", { name: "General access" }),
+  ).toHaveTextContent("Only people you add");
+  expect(h.load).not.toHaveBeenCalled();
+});
+it("a reused instance moving from a failed read to a channel summary clears the read's state", async () => {
+  const h = harness(true);
+  h.load.mockRejectedValueOnce(new Error("Relay offline"));
+  const { rerender } = render(
+    <ChannelGeneralAccess capability={h.capability} channelId="alpha" />,
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent("Relay offline");
+  rerender(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="beta"
+      channel={{
+        id: "beta",
+        name: "Beta",
+        visibility: "private",
+        viewerRole: "admin",
+        channelType: "stream",
+      }}
+    />,
+  );
+  expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  expect(
+    screen.getByRole("combobox", { name: "General access" }),
+  ).toBeEnabled();
+  expect(h.load).toHaveBeenCalledOnce();
+});
+it("a capability without a summary rule reads its own access even with a channel summary", async () => {
+  const h = harness();
+  h.load.mockResolvedValue({ ...base, canEdit: false });
+  render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      channel={{
+        id: "alpha",
+        name: "Alpha",
+        visibility: "public",
+        joinRole: "guest",
+        viewerRole: "owner",
+      }}
+    />,
+  );
+  expect(h.load).toHaveBeenCalledOnce();
+  const control = screen.getByRole("combobox", { name: "General access" });
+  await waitFor(() => expect(control).toHaveTextContent("View only"));
+  expect(control).toBeDisabled();
+});
 it("keeps writes and consent closed when the fresh access read fails", async () => {
   const h = harness();
   const user = userEvent.setup();
@@ -225,6 +356,9 @@ for (const policy of policies) {
           "People already in the channel keep their access.",
         );
       }
+      expect(confirm).not.toHaveTextContent(
+        "You won’t be able to switch back to Public here.",
+      );
       await waitFor(() =>
         expect(screen.getByRole("button", { name: "Cancel" })).toHaveFocus(),
       );
@@ -293,7 +427,7 @@ it.each(["private", "view-only", "legacy-public"])(
       policy === "private"
         ? "Private"
         : policy === "legacy-public"
-          ? "Public (existing)"
+          ? "Public"
           : "View only",
     );
     await user.click(control);
@@ -303,7 +437,7 @@ it.each(["private", "view-only", "legacy-public"])(
       ),
     ).toEqual(["View only", "Private"]);
     expect(
-      screen.getByRole("option", { name: "View only" }),
+      await screen.findByRole("option", { name: "View only" }),
     ).toHaveAccessibleDescription("Anyone in the community can read.");
     expect(
       screen.queryByRole("option", { name: /^Public$/ }),
@@ -324,7 +458,7 @@ it.each(["private", "view-only", "legacy-public"])(
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
       policy === "view-only"
         ? "Only chat members will have access. People who joined while it was View only are members and keep reading until you remove them in People."
-        : `Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions.${policy === "legacy-public" ? " People already in the chat keep their access." : ""}`,
+        : `Everyone in this community will be able to read this chat’s full history and Canvas, including its workspace folders and agent instructions.${policy === "legacy-public" ? " People already in the chat keep their access. You won’t be able to switch back to Public here." : ""}`,
     );
     h.load.mockResolvedValue(next);
     await user.click(screen.getByRole("button", { name: "Change access" }));
@@ -356,7 +490,7 @@ it.each([
     joinRole: "member",
     option: "Private",
     expected:
-      "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People.",
+      "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People. You won’t be able to switch back to Public here.",
   },
 ] as const)(
   "explains $visibility/$joinRole → $option with existing members",
@@ -558,7 +692,7 @@ it("retires an open confirmation and late reads when the destination changes", a
 });
 
 it.each([true, false])(
-  "warns Public (existing) → Private retains Members regardless of Guests: %s",
+  "warns Public → Private retains Members regardless of Guests: %s",
   async (mayHaveGuestMembers) => {
     const h = harness();
     h.load.mockResolvedValue({
@@ -577,9 +711,191 @@ it.each([true, false])(
     const user = userEvent.setup();
     await select(user, "General access", "Private");
     expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(
-      "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People.",
+      "Only chat members will have access. People who already joined remain members and keep their access until you remove them in People. You won’t be able to switch back to Public here.",
     );
     await user.click(screen.getByRole("button", { name: "Cancel" }));
     expect(h.save).not.toHaveBeenCalled();
   },
 );
+
+const recordPolicy = {
+  subject: "record",
+  allowPublic: false,
+  visibilityDescription: (visibility: "private" | "public") =>
+    visibility === "public"
+      ? "Everyone can read this record and its retained revisions."
+      : "Only record members can read this record.",
+};
+
+it("uses plugin policy for choices and disclosure while saving fresh signed details", async () => {
+  const h = harness();
+  h.load.mockResolvedValue({
+    ...base,
+    visibility: "private",
+    version: "private-v1",
+  });
+  const user = userEvent.setup();
+  render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      policy={recordPolicy}
+    />,
+  );
+  await waitFor(() => expect(screen.getByRole("combobox")).toBeEnabled());
+  await user.click(screen.getByRole("combobox"));
+  expect(
+    screen.queryByRole("option", { name: /^Public$/ }),
+  ).not.toBeInTheDocument();
+  const fresh = {
+    ...base,
+    visibility: "private" as const,
+    version: "private-v2",
+  };
+  h.load.mockResolvedValue(fresh);
+  await user.click(await screen.findByRole("option", { name: "View only" }));
+  expect(await screen.findByRole("alertdialog")).toHaveTextContent(
+    recordPolicy.visibilityDescription("public"),
+  );
+  expect(screen.getByRole("alertdialog")).not.toHaveTextContent(
+    "channel’s full history",
+  );
+  expect(screen.getByRole("alertdialog")).not.toHaveTextContent(
+    "You won’t be able to switch back to Public here.",
+  );
+  await user.click(screen.getByRole("button", { name: "Change access" }));
+  expect(h.save).toHaveBeenCalledExactlyOnceWith(
+    fresh,
+    { ...fresh, visibility: "public", joinRole: "guest" },
+    expect.any(AbortSignal),
+  );
+});
+
+it.each(["Private", "View only"])(
+  "warns before leaving Public for %s when a plugin cannot restore it",
+  async (option) => {
+    const h = harness();
+    const current = { ...base, joinRole: "member" as const };
+    h.load.mockResolvedValue(current);
+    const user = userEvent.setup();
+    render(
+      <ChannelGeneralAccess
+        capability={h.capability}
+        channelId="alpha"
+        policy={recordPolicy}
+      />,
+    );
+    const control = screen.getByRole("combobox");
+    await waitFor(() => expect(control).toBeEnabled());
+    expect(control).toHaveTextContent(/^Public$/);
+    await select(user, "General access", option);
+    const confirm = await screen.findByRole("alertdialog");
+    expect(confirm).toHaveTextContent(
+      "You won’t be able to switch back to Public here.",
+    );
+    if (option === "Private") {
+      expect(confirm).toHaveTextContent(
+        recordPolicy.visibilityDescription("private"),
+      );
+      expect(confirm).toHaveTextContent(
+        "People who already joined remain members and keep their access until you remove them.",
+      );
+    }
+    expect(h.save).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(control).toHaveFocus());
+    expect(control).toHaveTextContent(/^Public$/);
+    expect(h.save).not.toHaveBeenCalled();
+    await select(user, "General access", option);
+    const next = {
+      ...current,
+      ...(option === "Private"
+        ? { visibility: "private" as const }
+        : { joinRole: "guest" as const }),
+    };
+    h.load.mockResolvedValue(next);
+    await user.click(screen.getByRole("button", { name: "Change access" }));
+    await waitFor(() => expect(control).toHaveTextContent(option));
+    expect(h.save).toHaveBeenCalledExactlyOnceWith(
+      current,
+      next,
+      expect.any(AbortSignal),
+    );
+    await user.click(control);
+    expect(
+      screen.queryByRole("option", { name: "Public" }),
+    ).not.toBeInTheDocument();
+  },
+);
+
+it.each([undefined, true, false])(
+  "discloses retained plugin View only readers unless Guests are ruled out: %s",
+  async (mayHaveGuestMembers) => {
+    const h = harness();
+    const user = userEvent.setup();
+    render(
+      <ChannelGeneralAccess
+        capability={h.capability}
+        channelId="alpha"
+        policy={recordPolicy}
+        {...(mayHaveGuestMembers === undefined ? {} : { mayHaveGuestMembers })}
+      />,
+    );
+    await select(user, "General access", "Private");
+    const confirm = await screen.findByRole("alertdialog");
+    const warning =
+      "People who joined while it was View only are members and keep reading until you remove them.";
+    if (mayHaveGuestMembers === false)
+      expect(confirm).not.toHaveTextContent(warning);
+    else expect(confirm).toHaveTextContent(warning);
+    expect(h.save).not.toHaveBeenCalled();
+  },
+);
+
+it("uses plugin resource wording in read-only access without editing reads", () => {
+  const h = harness();
+  render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      policy={recordPolicy}
+      channel={{
+        id: "alpha",
+        name: "Record",
+        readOnly: true,
+        visibility: "private",
+        joinRole: "guest",
+      }}
+    />,
+  );
+  expect(
+    screen.getByRole("region", { name: "General access" }),
+  ).toHaveTextContent("Only record members can read.");
+  expect(h.load).not.toHaveBeenCalled();
+});
+
+it("rechecks plugin participation policy after consent was staged", async () => {
+  const h = harness();
+  h.load.mockResolvedValue({ ...base, visibility: "private" });
+  const user = userEvent.setup();
+  const view = render(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      policy={{ ...recordPolicy, allowPublic: true }}
+    />,
+  );
+  await select(user, "General access", "Public");
+  const confirm = await screen.findByRole("button", { name: "Change access" });
+  expect(confirm).toBeEnabled();
+  view.rerender(
+    <ChannelGeneralAccess
+      capability={h.capability}
+      channelId="alpha"
+      policy={recordPolicy}
+    />,
+  );
+  expect(confirm).toBeDisabled();
+  await user.click(confirm);
+  expect(h.save).not.toHaveBeenCalled();
+});

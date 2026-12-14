@@ -16,7 +16,8 @@ import { PanelsService } from "../../src/features/panels/service";
 import { ConversationService } from "../../src/features/conversation/service";
 import { ShortcutsService } from "../../src/features/shortcuts/service";
 import { SettingsCardsService } from "../../src/features/settings/service";
-import { bundledPlugins } from "../../src/bundled";
+import channelsManifest from "../../src/bundled/channels/manifest.json";
+import * as channels from "../../src/bundled/channels";
 import { conversationFeatures } from "../../src/app/conversation-features";
 import { createRelaySession } from "../../src/features/relay/session";
 import { PublishRejected } from "../../src/features/relay/outbox";
@@ -28,6 +29,7 @@ import {
   roster,
   profile,
   bounds,
+  threadWindowQuery,
 } from "../../src/features/relay/testing";
 import type { RelayEvent } from "../../src/features/relay/events";
 import type { PluginStorage } from "../../src/plugins/storage";
@@ -39,6 +41,7 @@ const viewer = keypair(),
 const report = { signed: [] as RelayEvent[], published: [] as RelayEvent[] };
 let failCatalog = false;
 const owners = ["a", "b"].map((community) => {
+  const scope = `https://${community}.test`;
   let incoming = (_events: readonly RelayEvent[]) => {};
   let time = 1;
   let catalog = signed(member, {
@@ -78,7 +81,7 @@ const owners = ["a", "b"].map((community) => {
     {
       viewer: viewer.pubkey,
       relayAuthor: relayKey.pubkey,
-      scope: community,
+      scope,
       media: (url) =>
         url.startsWith("https://")
           ? `/proof-media/${encodeURIComponent(url)}`
@@ -88,6 +91,12 @@ const owners = ["a", "b"].map((community) => {
         return { update() {}, retry() {}, dispose() {} };
       },
       async query(filters) {
+        const window = threadWindowQuery(
+          { relay: relayKey, scope, viewer: viewer.pubkey },
+          filters,
+          events,
+        );
+        if (window) return window;
         return filters.flatMap((filter) => {
           if (filter.kinds?.includes(30030)) {
             if (failCatalog) throw new Error("Fixture emoji offline");
@@ -106,7 +115,6 @@ const owners = ["a", "b"].map((community) => {
             ];
           if (filter.ids)
             return events.filter((event) => filter.ids?.includes(event.id));
-          if (filter.depth_limit) return [];
           if (filter["#h"]?.includes("general"))
             return [
               ...events,
@@ -279,7 +287,16 @@ const probe = {
   },
 };
 const plugins = createPluginManager(ctx, {
-  bundled: [...bundledPlugins, probe],
+  // The proof opens Channels and installed contributions, not the other bundled
+  // plugins. Keep their cold module transforms out of the navigation budget.
+  bundled: [
+    {
+      manifest: { ...channelsManifest, apiVersion: 1 },
+      module: channels,
+      enabledByDefault: true,
+    },
+    probe,
+  ],
   builtIn: conversationFeatures,
   storage,
 });

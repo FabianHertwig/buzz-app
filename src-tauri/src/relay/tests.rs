@@ -1,4 +1,5 @@
 use super::*;
+use buzz_agent_controller::ARTIFACT_CONTENT_BYTES;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
@@ -22,8 +23,21 @@ fn routes_cannot_retarget_credentials_or_expand_http_access() {
     ] {
         assert!(request_url("https://relay.test", path, "POST").is_err());
     }
-    for path in ["/api/invites", "/gifs/search", "/profiles/search"] {
+    for path in ["/gifs/search", "/profiles/search", "/api/invites/revoke"] {
         assert!(request_url("https://relay.test", path, "POST").is_ok());
+        assert!(request_url("https://relay.test", path, "GET").is_err());
+    }
+    let cursor = "/api/invites?before=1795049564000000_0b9c8f7e-1d2a-4b3c-9e8f-7a6b5c4d3e2f";
+    for path in ["/api/invites", cursor] {
+        assert!(request_url("https://relay.test", path, "GET").is_ok());
+    }
+    assert!(request_url("https://relay.test", "/api/invites", "POST").is_ok());
+    for path in [
+        "/api/invites?limit=200",
+        "/api/invites?before=1_x",
+        "/api/invites?before=1795049564000000_0b9c8f7e-1d2a-4b3c-9e8f-7a6b5c4d3e2f&limit=1",
+        "/api/invites/claim",
+    ] {
         assert!(request_url("https://relay.test", path, "GET").is_err());
     }
     assert!(request_url("https://relay.test", "/gifs/other", "POST").is_err());
@@ -35,6 +49,64 @@ fn routes_cannot_retarget_credentials_or_expand_http_access() {
             .as_str(),
         "https://relay.test/query"
     );
+}
+
+#[test]
+fn activity_api_routes_are_bounded_and_signed() {
+    let allowed = |method, path: &str| request_url("https://relay.test", path, method).is_ok();
+    let cursor = format!("/buzz/v1/me/activity?limit=500&before={}", "A".repeat(512));
+    for path in [
+        "/buzz/v1/me/activity?limit=500",
+        "/buzz/v1/me/activity?limit=1",
+        "/buzz/v1/me/activity?before=MTc5Njc0MS4x-_&limit=20",
+        "/buzz/v1/me/activity?since=0.1796741518774179",
+        cursor.as_str(),
+    ] {
+        let route = (
+            allowed("GET", path),
+            signed_http("GET", path),
+            allowed("POST", path),
+        );
+        assert_eq!(route, (true, true, false), "{path}");
+    }
+    let long_cursor = format!("/buzz/v1/me/activity?before={}", "A".repeat(513));
+    for path in [
+        "/buzz/v1/me/activity",
+        "/buzz/v1/me/activity?",
+        "/buzz/v1/me/activity?limit=0",
+        "/buzz/v1/me/activity?limit=501",
+        "/buzz/v1/me/activity?limit=0500",
+        "/buzz/v1/me/activity?limit=5&limit=5",
+        "/buzz/v1/me/activity?since=1.2&limit=5",
+        "/buzz/v1/me/activity?since=1.2%26x",
+        "/buzz/v1/me/activity?before=a/b",
+        "/buzz/v1/me/activity?kinds=channel",
+        "/buzz/v1/me/activity?limit",
+        "/buzz/v1/me/activity/../query?limit=5",
+        "/buzz/v1/me/mentions?limit=5",
+        long_cursor.as_str(),
+    ] {
+        assert_eq!(
+            (allowed("GET", path), signed_http("GET", path)),
+            (false, false),
+            "{path}"
+        );
+    }
+    let write = "/buzz/v1/me/read-state";
+    let route = (
+        allowed("POST", write),
+        signed_http("POST", write),
+        allowed("GET", write),
+    );
+    assert_eq!(route, (true, true, false));
+    // A reconnecting fleet abandons list reads; each must free its slot at once.
+    let cancel = |method, path| cancellable_read(method, path);
+    let cancels = (
+        cancel("GET", "/buzz/v1/me/activity?limit=500"),
+        cancel("POST", write),
+        allowed("POST", "/buzz/v1/me/read-state?x=1"),
+    );
+    assert_eq!(cancels, (true, false, false));
 }
 
 #[test]
@@ -265,7 +337,7 @@ async fn native_http_signs_exact_bytes_and_never_follows_redirects() {
     assert_eq!(event["tags"][1], serde_json::json!(["method", "POST"]));
     assert_eq!(
         event["tags"][2],
-        serde_json::json!(["payload", format!("{:x}", Sha256::digest(body.as_bytes()))])
+        serde_json::json!(["payload", hex::encode(Sha256::digest(body.as_bytes()))])
     );
     // A fresh credential per dispatched request: a nonce and the current time.
     assert_eq!(event["tags"][3][0], "nonce");
@@ -316,12 +388,10 @@ fn verify(event: &serde_json::Value) {
     ]))
     .unwrap();
     let hash = Sha256::digest(serialized);
-    assert_eq!(event["id"], format!("{hash:x}"));
+    assert_eq!(event["id"], hex::encode(hash));
     let signature: secp256k1::schnorr::Signature = event["sig"].as_str().unwrap().parse().unwrap();
     let public: secp256k1::XOnlyPublicKey = event["pubkey"].as_str().unwrap().parse().unwrap();
-    secp256k1::Secp256k1::verification_only()
-        .verify_schnorr(&signature, &hash, &public)
-        .unwrap();
+    signature.verify(&hash, &public).unwrap();
 }
 
 #[test]
@@ -739,7 +809,11 @@ fn isolated_agent_ipc_probe() {
     assert_eq!(resolved["relayUrl"], "wss://relay.test");
     #[cfg(unix)]
     {
-        let library = invoke("relay_agent_library", serde_json::json!({})).unwrap();
+        let library = invoke(
+            "relay_agent_library",
+            serde_json::json!({"community":"https://relay.test"}),
+        )
+        .unwrap();
         assert_eq!(
             library,
             serde_json::json!({"definitions": [], "identities": []})
@@ -750,20 +824,47 @@ fn isolated_agent_ipc_probe() {
             .unwrap()
             .join("agents/identities.json");
         assert!(path.starts_with(std::env::var("HOME").unwrap()));
-        let saved = serde_json::json!([{
-            "pubkey": "a".repeat(64), "relay": "wss://relay.test", "owner": public,
-            "auth": "private attestation", "type": "plugin/agent", "name": "Current agent",
-            "picture": "https://images.example/current.png"
-        }])
+        let saved = serde_json::json!([
+            {
+                "pubkey": "a".repeat(64), "relay": "wss://elsewhere.test", "owner": public,
+                "auth": "private attestation", "type": "plugin/agent", "name": "Elsewhere"
+            },
+            {
+                "pubkey": "b".repeat(64), "relay": "wss://relay.test", "owner": "c".repeat(64),
+                "auth": "private attestation", "type": "plugin/agent", "name": "Other account"
+            },
+            {
+                "pubkey": "a".repeat(64), "relay": "wss://relay.test", "owner": public,
+                "auth": "private attestation", "type": "plugin/agent", "name": "Current agent",
+                "picture": "https://images.example/current.png"
+            }
+        ])
         .to_string();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, &saved).unwrap();
         assert_eq!(
-            invoke("relay_agent_library", serde_json::json!({})).unwrap(),
+            invoke(
+                "relay_agent_library",
+                serde_json::json!({"community":"https://relay.test"})
+            )
+            .unwrap(),
             serde_json::json!({"definitions": [], "identities": [{
                 "pubkey": "a".repeat(64), "name": "Current agent", "avatar": "https://images.example/current.png"
             }]})
         );
+        assert_eq!(
+            invoke(
+                "relay_agent_library",
+                serde_json::json!({"community":"https://new.test"})
+            )
+            .unwrap(),
+            serde_json::json!({"definitions": [], "identities": []})
+        );
+        assert!(invoke(
+            "relay_agent_library",
+            serde_json::json!({"community":"https://relay.test/path"})
+        )
+        .is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
         std::fs::remove_file(&path).unwrap();
         assert!(app
@@ -788,6 +889,10 @@ fn isolated_agent_ipc_probe() {
         (
             "relay_agent_observer",
             serde_json::json!({"community": "https://relay.test", "event": {"id": "bad"}}),
+        ),
+        (
+            "relay_agent_control",
+            serde_json::json!({"community": "https://relay.test", "agent": public, "payload": {"type": "cancel_turn", "channelId": "c", "requestId": "bad"}}),
         ),
         (
             "relay_agent_log_proof",
@@ -1091,6 +1196,47 @@ fn shared_kind_five_signer_accepts_message_and_reaction_deletion_only_in_broker_
     assert!(validate_event("https://relay.test", &event).is_err());
     event.tags[1][1] = id;
     event.tags.push(vec!["a".into(), "30620:other:id".into()]);
+    assert!(validate_event("https://relay.test", &event).is_err());
+}
+
+#[test]
+fn shared_kind_five_signer_accepts_one_reaction_deletion_without_a_channel() {
+    let id = "a".repeat(64);
+    let mut event = EventTemplate {
+        kind: 5,
+        created_at: 123,
+        content: String::new(),
+        tags: vec![
+            vec!["e".into(), id.clone()],
+            vec!["k".into(), "7".into()],
+            vec!["client-id".into(), "intent".into()],
+        ],
+    };
+    assert!(validate_event("https://relay.test", &event).is_ok());
+    event.tags.pop();
+    assert!(validate_event("https://relay.test", &event).is_ok());
+    // Only reactions, and only one target, as the relay accepts.
+    event.tags[1][1] = "9".into();
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags[1][1] = "7".into();
+    event.tags.push(vec!["e".into(), "b".repeat(64)]);
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags.pop();
+    event.tags[0][1] = "A".repeat(64);
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags[0][1] = id.clone();
+    event.tags.push(vec!["k".into(), "9".into()]);
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags.pop();
+    event
+        .tags
+        .push(vec!["a".into(), format!("30175:{}:pm", "c".repeat(64))]);
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags.pop();
+    event.content = "reason".into();
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.content.clear();
+    event.created_at = 9_007_199_254_740_992;
     assert!(validate_event("https://relay.test", &event).is_err());
 }
 
@@ -1523,6 +1669,85 @@ async fn sidebar_signer_matches_projection_lengths_and_preserves_unknown_sort_en
 }
 
 #[tokio::test]
+async fn workspace_signer_round_trips_full_compact_filings() {
+    use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine as _};
+    let host = IdentityHost::fixture();
+    let coordinate = "channel-workspaces";
+    let mut sections = Vec::new();
+    let mut filings = serde_json::Map::new();
+    for workspace in 0..200_u16 {
+        let id = format!("00000000-0000-4000-8000-{workspace:012}");
+        sections.push(serde_json::json!({
+            "id":id, "name":format!("Workspace {workspace}"), "order":workspace
+        }));
+        let rows: Vec<String> = (0..10_u16)
+            .map(|offset| {
+                let mut bytes = [0_u8; 32];
+                bytes[..2].copy_from_slice(&(workspace * 10 + offset).to_be_bytes());
+                format!("~{}", STANDARD_NO_PAD.encode(bytes))
+            })
+            .collect();
+        filings.insert(id, serde_json::json!(rows));
+    }
+    let payload = serde_json::json!({
+        "version":1, "sections":sections, "filings":filings, "sectionOrder":[],
+        "packedUnfiled": [format!("~{}", STANDARD_NO_PAD.encode([200_u8; 32]))],
+        "unifiedOnly": STANDARD_NO_PAD.encode([1_u8; 275]),
+    });
+    let event = host
+        .sign_sidebar(coordinate.into(), payload.clone(), 1)
+        .await
+        .unwrap();
+    host.admit_sidebar(event.clone()).await.unwrap();
+    assert_eq!(
+        host.decode_sidebar(vec![event]).await.unwrap()[coordinate],
+        payload
+    );
+
+    let mut closed = payload.clone();
+    let closed_fields = closed.as_object_mut().unwrap();
+    closed_fields.remove("packedUnfiled");
+    closed_fields.remove("unifiedOnly");
+    closed_fields.insert("legacyImportClosed".into(), true.into());
+    let event = host
+        .sign_sidebar(coordinate.into(), closed.clone(), 2)
+        .await
+        .unwrap();
+    assert_eq!(
+        host.decode_sidebar(vec![event]).await.unwrap()[coordinate],
+        closed
+    );
+    let mut invalid = payload.clone();
+    invalid["legacyImportClosed"] = true.into();
+    assert!(host
+        .sign_sidebar(coordinate.into(), invalid, 2)
+        .await
+        .is_err());
+
+    let mut invalid = payload.clone();
+    invalid["unifiedOnly"] = serde_json::json!("AQ");
+    assert!(host
+        .sign_sidebar(coordinate.into(), invalid, 2)
+        .await
+        .is_err());
+    let mut invalid = payload.clone();
+    invalid["unfiled"] = serde_json::json!(["elsewhere"]);
+    assert!(host
+        .sign_sidebar(coordinate.into(), invalid, 2)
+        .await
+        .is_err());
+    let mut invalid = payload;
+    let rows = invalid["filings"]["00000000-0000-4000-8000-000000000000"]
+        .as_array_mut()
+        .unwrap();
+    rows.push(rows[0].clone());
+    assert!(host
+        .sign_sidebar(coordinate.into(), invalid, 2)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn sidebar_signer_supports_large_records_without_expanding_general_signing() {
     let host = IdentityHost::fixture();
     let channels: serde_json::Map<String, serde_json::Value> = (0..500)
@@ -1799,14 +2024,28 @@ async fn sidebar_decoder_loads_four_populated_bounded_coordinates() {
 
 #[test]
 fn js_signs_emoji_sets_but_never_blossom_tokens() {
-    let template = |kind| EventTemplate {
+    let emoji_set = EventTemplate {
+        kind: 30030,
+        created_at: 1,
+        content: String::new(),
+        tags: vec![
+            vec!["d".into(), "buzz:custom-emoji".into()],
+            vec![
+                "emoji".into(),
+                "party".into(),
+                "https://relay.test/media/party.png".into(),
+            ],
+        ],
+    };
+    let blossom_shaped = |kind| EventTemplate {
         kind,
         created_at: 1,
         content: "Upload attachment".into(),
         tags: vec![vec!["t".into(), "upload".into()]],
     };
-    assert!(validate_event("https://relay.test", &template(30030)).is_ok());
-    assert!(validate_event("https://relay.test", &template(24242)).is_err());
+    assert!(validate_event("https://relay.test", &emoji_set).is_ok());
+    assert!(validate_event("https://relay.test", &blossom_shaped(30030)).is_err());
+    assert!(validate_event("https://relay.test", &blossom_shaped(24242)).is_err());
 }
 
 /// Answers each request with `status` for `.thumb.webp` and the JPEG
@@ -1834,7 +2073,13 @@ fn thumbnail_server(status: &'static str) -> (Url, std::sync::Arc<std::sync::Mut
             let response = if path.ends_with(".thumb.webp") {
                 format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             } else {
-                "HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\njpeg".into()
+                let kind = match path.rsplit_once('.').map(|(_, ext)| ext) {
+                    Some("svg") => "image/svg+xml",
+                    Some("pdf") => "application/pdf",
+                    Some("mp4") => "video/mp4",
+                    _ => "image/jpeg",
+                };
+                format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: 4\r\nConnection: close\r\n\r\njpeg")
             };
             seen.lock().unwrap().push(path);
             socket.write_all(response.as_bytes()).unwrap();
@@ -1849,7 +2094,7 @@ async fn webp_thumbnails_fall_back_to_jpeg_only_when_missing() {
     let webp = format!("/media/{hash}.thumb.webp");
     let jpeg = format!("/media/{hash}.thumb.jpg");
     let (base, paths) = thumbnail_server("404 Not Found");
-    let response = serve_media(
+    let (served, response) = serve_media(
         &IdentityHost::fixture(),
         None,
         base.join(&webp).unwrap(),
@@ -1858,7 +2103,8 @@ async fn webp_thumbnails_fall_back_to_jpeg_only_when_missing() {
     .await
     .unwrap();
     assert_eq!(response.body(), b"jpeg");
-    assert_eq!(*paths.lock().unwrap(), [webp.clone(), jpeg]);
+    assert_eq!(served, base.join(&jpeg).unwrap());
+    assert_eq!(*paths.lock().unwrap(), [webp.clone(), jpeg.clone()]);
 
     let (base, paths) = thumbnail_server("401 Unauthorized");
     let status = serve_media(
@@ -1874,6 +2120,25 @@ async fn webp_thumbnails_fall_back_to_jpeg_only_when_missing() {
 
     let png = Url::parse(&format!("https://relay.test/media/{hash}.png")).unwrap();
     assert_eq!(jpeg_thumb(&png), None);
+}
+
+#[tokio::test]
+async fn saved_webp_thumbnails_fall_back_to_jpeg_under_its_name() {
+    let hash = "a".repeat(64);
+    let (base, _) = thumbnail_server("404 Not Found");
+    let dir = tempfile::tempdir().unwrap();
+    let url = base.join(&format!("/media/{hash}.thumb.webp")).unwrap();
+    let saved = save_media(
+        &IdentityHost::fixture(),
+        None,
+        url,
+        dir.path().to_owned(),
+        "",
+    )
+    .await
+    .unwrap();
+    assert_eq!(saved, dir.path().join(format!("{hash}.thumb.jpg")));
+    assert_eq!(std::fs::read(&saved).unwrap(), b"jpeg");
 }
 
 #[test]
@@ -1918,8 +2183,15 @@ fn native_downloads_only_accept_authenticated_media_urls() {
     for url in [
         format!("buzz-media://localhost/{encoded}"),
         format!("http://buzz-media.localhost/{encoded}"),
+        format!("buzz-media://localhost/{encoded}?channel=c"),
+        format!("buzz-media://localhost/{encoded}?cache=no-store"),
+        format!("http://buzz-media.localhost/{encoded}?cache=no-store"),
     ] {
-        assert!(download_target(&url).is_some(), "{url}");
+        assert_eq!(
+            download_target(&url).as_ref().map(Url::as_str),
+            Some(target.as_str()),
+            "{url}"
+        );
     }
     for url in [
         format!("buzz-media://evil.test/{encoded}"),
@@ -1927,6 +2199,8 @@ fn native_downloads_only_accept_authenticated_media_urls() {
         format!("https://buzz-media.localhost/{encoded}"),
         format!("buzz-media://localhost:123/{encoded}"),
         format!("buzz-media://localhost/{encoded}?q=1"),
+        format!("buzz-media://localhost/{encoded}?channel=c&q=1"),
+        format!("buzz-media://localhost/{encoded}?cache=reload"),
         format!("buzz-media://localhost/{encoded}#fragment"),
         format!("buzz-media://u:p@localhost/{encoded}"),
         format!(
@@ -2261,6 +2535,142 @@ fn assert_strict(event: &serde_json::Value, verb: &str, server: &str) {
 }
 
 #[tokio::test]
+async fn saved_images_are_served_without_a_relay_read_until_cleared() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let (base, paths) = thumbnail_server("404 Not Found");
+    let webp = base
+        .join(&format!("/media/{}.thumb.webp", "a".repeat(64)))
+        .unwrap();
+    let read = || cached_media(&cache, &host, None, webp.clone(), None);
+    // Concurrent views fetch once; the second waits for the fallback to be
+    // saved under the requested URL.
+    let (first, second) = tokio::join!(read(), read());
+    assert_eq!(first.unwrap().body(), b"jpeg");
+    assert_eq!(second.unwrap().body(), b"jpeg");
+    assert_eq!(paths.lock().unwrap().len(), 2);
+    let saved = read().await.unwrap();
+    assert_eq!(saved.body(), b"jpeg");
+    assert_eq!(saved.headers()["content-type"], "image/jpeg");
+    assert_eq!(paths.lock().unwrap().len(), 2);
+    cache.clear(&base).unwrap();
+    assert_eq!(read().await.unwrap().body(), b"jpeg");
+    assert_eq!(paths.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_read_waiting_through_a_purge_does_not_save_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let (base, _) = thumbnail_server("200 OK");
+    let photo = base
+        .join(&format!("/media/{}.jpg", "a".repeat(64)))
+        .unwrap();
+    let held = cache.turn(&photo, None).await;
+    let mut waiting = std::pin::pin!(cached_media(&cache, &host, None, photo.clone(), None));
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    cache.clear(&base).unwrap();
+    drop(held);
+    assert_eq!(waiting.await.unwrap().body(), b"jpeg");
+    // The turn comes back once the read's save has finished.
+    drop(cache.turn(&photo, None).await);
+    assert!(cache.get(&photo, None).is_none());
+}
+
+#[tokio::test]
+async fn a_saved_image_is_served_while_another_read_holds_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let photo = Url::parse(&format!("https://relay.test/media/{}.jpg", "a".repeat(64))).unwrap();
+    cache
+        .put(&photo, None, cache.ticket(), "image/jpeg", b"saved")
+        .unwrap();
+    let _stalled = cache.turn(&photo, None).await;
+    let read = cached_media(&cache, &host, None, photo, None);
+    let response = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .expect("a saved image waits for no turn")
+        .unwrap();
+    assert_eq!(response.body(), b"saved");
+}
+
+#[test]
+fn media_requests_name_the_channel_that_shows_them() {
+    let url = format!("https://relay.test/media/{}.thumb.webp", "a".repeat(64));
+    let encoded = percent_encoding::utf8_percent_encode(&url, percent_encoding::NON_ALPHANUMERIC);
+    let channel = |query: &str| {
+        let request = tauri::http::Request::get(format!("buzz-media://localhost/{encoded}{query}"))
+            .body(Vec::new())
+            .unwrap();
+        media_request(&request).ok().unwrap().channel
+    };
+    assert_eq!(channel("?channel=a%2Fb").as_deref(), Some("a/b"));
+    assert_eq!(channel("?channel="), None);
+    assert_eq!(channel(""), None);
+}
+
+#[tokio::test]
+async fn draft_media_requests_bypass_the_disk_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let (base, paths) = thumbnail_server("404 Not Found");
+    let url = base
+        .join(&format!("/media/{}.thumb.webp", "a".repeat(64)))
+        .unwrap();
+    cache
+        .put(&url, None, cache.ticket(), "image/webp", b"already cached")
+        .unwrap();
+    let target = format!("https://relay.test/media/{}.thumb.webp", "a".repeat(64));
+    let encoded =
+        percent_encoding::utf8_percent_encode(&target, percent_encoding::NON_ALPHANUMERIC);
+    let request =
+        tauri::http::Request::get(format!("buzz-media://localhost/{encoded}?cache=no-store"))
+            .body(Vec::new())
+            .unwrap();
+    let mut request = media_request(&request).unwrap();
+    // Use the local server after validating the request against an HTTPS relay URL.
+    request.url = url;
+    let response = serve_media_request(&cache, &host, None, request)
+        .await
+        .unwrap();
+    assert_eq!(response.body(), b"jpeg");
+    assert_eq!(response.headers()["cache-control"], "no-store");
+    assert_eq!(paths.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn only_whole_inline_images_that_fit_an_entry_are_saved() {
+    let host = IdentityHost::fixture();
+    let (base, _) = thumbnail_server("404 Not Found");
+    let served = |ext: &str| {
+        let url = base
+            .join(&format!("/media/{}.{ext}", "a".repeat(64)))
+            .unwrap();
+        let host = &host;
+        async move { serve_media(host, None, url, None).await.unwrap().1 }
+    };
+    assert_eq!(
+        saved_kind(&served("jpg").await).as_deref(),
+        Some("image/jpeg")
+    );
+    // SVG is served as an attachment, so it never renders from the cache.
+    assert_eq!(saved_kind(&served("svg").await), None);
+    assert_eq!(saved_kind(&served("pdf").await), None);
+    // Inline, but not an image: a whole-file video read is never saved.
+    assert_eq!(saved_kind(&served("mp4").await), None);
+    let large = tauri::http::Response::builder()
+        .status(200)
+        .header("content-type", "image/jpeg")
+        .body(vec![0; media_cache::ENTRY_MAX + 1])
+        .unwrap();
+    assert_eq!(saved_kind(&large), None);
+}
+
+#[tokio::test]
 async fn media_proxy_signs_a_fresh_get_and_forwards_only_the_range() {
     let (base, task) = fixture_server(
         "HTTP/1.1 206 Partial Content\r\nContent-Type: text/html\r\nContent-Range: bytes 0-3/10\r\nContent-Length: 4\r\nConnection: close\r\n\r\n<b>x".into(),
@@ -2444,7 +2854,7 @@ async fn failed_media_blocks_are_fetched_again() {
 }
 
 /// Answers each connection with the next canned response, ignoring the request.
-fn scripted_media_server(
+pub(super) fn scripted_media_server(
     responses: Vec<Vec<u8>>,
 ) -> (Url, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3092,7 +3502,7 @@ async fn upload(
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
-    let hash = format!("{:x}", Sha256::digest(bytes));
+    let hash = hex::encode(Sha256::digest(bytes));
     serde_json::json!({
         "url": format!("/media/{hash}"),
         "type": "application/octet-stream",
@@ -3112,7 +3522,7 @@ fn upload_reply(status: &str, body: &str) -> String {
 async fn upload_signs_the_exact_bytes_it_sends() {
     // ASCII: the fixture server compares lengths on decoded text.
     let body = b"PNG fixture bytes".to_vec();
-    let hash = format!("{:x}", Sha256::digest(&body));
+    let hash = hex::encode(Sha256::digest(&body));
     let descriptor = upload_descriptor(&body).to_string();
     let (base, task) = fixture_server(upload_reply("201 Created", &descriptor));
     let url = base.join("/upload").unwrap();
@@ -3373,6 +3783,218 @@ async fn read_state_codec_round_trips_and_rejects_foreign_intent() {
     assert!(host.decode_read_state(vec![signed; 17]).await.is_err());
 }
 
+#[tokio::test]
+async fn read_state_unread_v2_codec_is_its_own_paired_shape() {
+    let host = IdentityHost::fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let blob = serde_json::json!({"v":2,"client_id":"fixture",
+        "contexts":{"room":0,"ov_s:room":now,"ov_c:room":0,"ov_b:room":0}});
+    let signed = host
+        .sign_read_state("c".repeat(32), now, blob.clone())
+        .await
+        .unwrap();
+    verify(&signed);
+    assert_eq!(
+        signed["tags"],
+        serde_json::json!([
+            ["d", format!("read-state-unread-v2:{}", "c".repeat(32))],
+            ["t", "read-state-unread-v2"]
+        ])
+    );
+    let decoded = host.decode_read_state(vec![signed.clone()]).await.unwrap();
+    assert_eq!(decoded[0]["blob"], blob);
+    // Only 32 lowercase hex slots, and only versions 1 and 2.
+    assert!(host
+        .sign_read_state("C".repeat(32), now, blob.clone())
+        .await
+        .is_err());
+    assert!(host
+        .sign_read_state(
+            "c".repeat(32),
+            now,
+            serde_json::json!({"v":3,"client_id":"f","contexts":{}})
+        )
+        .await
+        .is_err());
+    // Each crossed pairing is validly re-signed with the fixture key, so only
+    // the coordinate, tag and version gate can reject it.
+    let resign = |event: &serde_json::Value, tags: serde_json::Value| {
+        let mut event = event.clone();
+        event["tags"] = tags;
+        let hash = Sha256::digest(
+            serde_json::to_vec(&serde_json::json!([
+                0,
+                event["pubkey"],
+                event["created_at"],
+                event["kind"],
+                event["tags"],
+                event["content"]
+            ]))
+            .unwrap(),
+        );
+        let keypair = secp256k1::Keypair::from_secret_bytes([1; 32]).unwrap();
+        event["id"] = hex::encode(hash).into();
+        event["sig"] = secp256k1::schnorr::sign_no_aux_rand(&hash, &keypair)
+            .to_string()
+            .into();
+        verify(&event);
+        event
+    };
+    let pair = |prefix: &str, tag: &str| {
+        serde_json::json!([["d", format!("{prefix}:{}", "c".repeat(32))], ["t", tag]])
+    };
+    let v1 = host
+        .sign_read_state(
+            "c".repeat(32),
+            now,
+            serde_json::json!({"v":1,"client_id":"fixture","contexts":{"room":1}}),
+        )
+        .await
+        .unwrap();
+    // The re-signer itself yields events that decode under their own pair.
+    for (event, prefix) in [(&signed, "read-state-unread-v2"), (&v1, "read-state")] {
+        let same = resign(event, pair(prefix, prefix));
+        assert!(host.decode_read_state(vec![same]).await.is_ok());
+    }
+    for (event, prefix, tag) in [
+        // A version-2 blob under a crossed pair, or the version-1 pair.
+        (&signed, "read-state-unread-v2", "read-state"),
+        (&signed, "read-state", "read-state-unread-v2"),
+        (&signed, "read-state", "read-state"),
+        // A version-1 blob under a crossed pair, or the version-2 pair.
+        (&v1, "read-state", "read-state-unread-v2"),
+        (&v1, "read-state-unread-v2", "read-state"),
+        (&v1, "read-state-unread-v2", "read-state-unread-v2"),
+    ] {
+        let crossed = resign(event, pair(prefix, tag));
+        assert!(host.decode_read_state(vec![crossed]).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn thread_follows_codec_is_a_separate_exact_shape() {
+    let host = IdentityHost::fixture();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let key = format!("room:{}", "1".repeat(64));
+    let payload = serde_json::json!({"v":1,"client_id":"fixture","later":true,
+        "threads":{key.clone():{"follow":true,"at":now,"x":1}}});
+    let signed = host
+        .sign_thread_follows("b".repeat(32), now, payload.clone())
+        .await
+        .unwrap();
+    verify(&signed);
+    assert_eq!(
+        signed["tags"],
+        serde_json::json!([
+            ["d", format!("thread-follows:{}", "b".repeat(32))],
+            ["t", "thread-follows"]
+        ])
+    );
+    let decoded = host
+        .decode_thread_follows(vec![signed.clone()])
+        .await
+        .unwrap();
+    assert_eq!(decoded[0]["payload"], payload);
+    // The shapes never cross.
+    assert!(host.decode_read_state(vec![signed.clone()]).await.is_err());
+    let read = host
+        .sign_read_state(
+            "a".repeat(32),
+            now,
+            serde_json::json!({"v":1,"client_id":"f","contexts":{}}),
+        )
+        .await
+        .unwrap();
+    assert!(host.decode_thread_follows(vec![read]).await.is_err());
+    assert!(host
+        .sign_read_state("a".repeat(32), now, payload.clone())
+        .await
+        .is_err());
+    // Strict intent: slot, window and payload.
+    assert!(host
+        .sign_thread_follows("B".repeat(32), now, payload.clone())
+        .await
+        .is_err());
+    // The window's edge, against a held clock: the signer otherwise reads its
+    // own, and a second turning over after `now` would move the edge.
+    const AT: u64 = 1_700_000_000;
+    for (created_at, accepted) in [(AT + 60, true), (AT + 61, false)] {
+        let edge = host
+            .sign_thread_follows_at("b".repeat(32), created_at, payload.clone(), || Ok(AT))
+            .await;
+        assert_eq!(edge.is_ok(), accepted, "{created_at}");
+    }
+    assert!(host
+        .sign_thread_follows("b".repeat(32), now - 120, payload.clone())
+        .await
+        .is_err());
+    let bad = serde_json::json!({"v":1,"client_id":"f","threads":{"bad":{"follow":true,"at":1}}});
+    assert!(host
+        .sign_thread_follows("b".repeat(32), now, bad)
+        .await
+        .is_err());
+    let mut tampered = signed.clone();
+    tampered["tags"] = serde_json::json!([["d", "channel-sort"], ["t", "thread-follows"]]);
+    assert!(host.decode_thread_follows(vec![tampered]).await.is_err());
+    assert!(host
+        .decode_thread_follows(vec![signed.clone(); 17])
+        .await
+        .is_err());
+    // An own event whose payload can't be read decodes to null, and is never
+    // published; a readable one is forwarded byte-for-byte.
+    let mut unreadable = signed.clone();
+    unreadable["content"] = "not-ciphertext".into();
+    let hash = Sha256::digest(
+        serde_json::to_vec(&serde_json::json!([
+            0,
+            unreadable["pubkey"],
+            unreadable["created_at"],
+            unreadable["kind"],
+            unreadable["tags"],
+            unreadable["content"]
+        ]))
+        .unwrap(),
+    );
+    let keypair = secp256k1::Keypair::from_secret_bytes([1; 32]).unwrap();
+    unreadable["id"] = hex::encode(hash).into();
+    unreadable["sig"] = secp256k1::schnorr::sign_no_aux_rand(&hash, &keypair)
+        .to_string()
+        .into();
+    let decoded = host
+        .decode_thread_follows(vec![unreadable.clone()])
+        .await
+        .unwrap();
+    assert!(decoded[0]["payload"].is_null());
+    assert!(super::readable_own_follows(&host, unreadable)
+        .await
+        .is_err());
+    assert_eq!(
+        super::readable_own_follows(&host, signed.clone())
+            .await
+            .unwrap(),
+        serde_json::to_string(&signed).unwrap()
+    );
+    // Follow client ids are 1-64 characters, like read state's.
+    for client_id in ["".to_string(), "é".repeat(65)] {
+        let payload = serde_json::json!({"v":1,"client_id":client_id,"threads":{}});
+        assert!(host
+            .sign_thread_follows("b".repeat(32), now, payload)
+            .await
+            .is_err());
+    }
+    let payload = serde_json::json!({"v":1,"client_id":"é".repeat(64),"threads":{}});
+    assert!(host
+        .sign_thread_follows("b".repeat(32), now, payload)
+        .await
+        .is_ok());
+}
+
 #[test]
 fn general_signing_never_accepts_read_state_kind() {
     let event = EventTemplate {
@@ -3384,31 +4006,6 @@ fn general_signing_never_accepts_read_state_kind() {
     assert!(validate_event("https://relay.test", &event).is_err());
 }
 
-#[tokio::test]
-#[ignore = "local performance measurement; run with --ignored --nocapture"]
-async fn measure_preference_batch_decode() {
-    let host = IdentityHost::fixture();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let blob = serde_json::json!({"v":1,"client_id":"fixture","contexts":{"channel":now}});
-    let event = host
-        .sign_read_state("a".repeat(32), now, blob)
-        .await
-        .unwrap();
-    let events = vec![event; 16];
-    host.decode_read_state(events.clone()).await.unwrap();
-    let started = Instant::now();
-    for _ in 0..100 {
-        std::hint::black_box(host.decode_read_state(events.clone()).await.unwrap());
-    }
-    eprintln!(
-        "read-state batch: 16 slots, 100 iterations: {:?}",
-        started.elapsed()
-    );
-}
-
 #[test]
 fn upload_hash_reads_exact_bytes_from_disk() {
     let directory = tempfile::tempdir().unwrap();
@@ -3416,7 +4013,7 @@ fn upload_hash_reads_exact_bytes_from_disk() {
     std::fs::write(&path, b"upload bytes").unwrap();
     let (size, hash) = upload_spool::hash_file(&path).unwrap();
     assert_eq!(size, 12);
-    assert_eq!(hash, format!("{:x}", Sha256::digest(b"upload bytes")));
+    assert_eq!(hash, hex::encode(Sha256::digest(b"upload bytes")));
     std::fs::write(&path, []).unwrap();
     assert!(upload_spool::hash_file(&path).is_err());
     assert!(validate_upload_size(0).is_err());
@@ -3870,7 +4467,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
     assert!(body.windows(4).any(|part| part == b"ftyp"));
     assert_ne!(body, bytes);
     assert!(header.lines().any(|line| line == "content-type: video/mp4"));
-    let hash = format!("{:x}", Sha256::digest(&body));
+    let hash = hex::encode(Sha256::digest(&body));
     assert_eq!(tag(&blossom_event(&header), "x"), [hash.as_str()]);
     assert_eq!(response.body, upload_descriptor(&body).to_string());
     assert!(!path.exists());
@@ -4025,7 +4622,7 @@ fn upload_ingress_commands_validate_raw_chunks_and_finalize_owned_bytes() {
     .unwrap();
     let (spool, _) = app.state::<Spools>().take("valid").unwrap();
     assert_eq!(std::fs::read(spool.source()).unwrap(), b"abc");
-    assert_eq!(spool.hash, format!("{:x}", Sha256::digest(b"abc")));
+    assert_eq!(spool.hash, hex::encode(Sha256::digest(b"abc")));
     app.state::<Uploads>().finish("valid");
 }
 
@@ -4049,6 +4646,18 @@ async fn snapshot_media_read_preserves_auth_and_enforces_the_tighter_file_cap() 
         let server = &url[url::Position::BeforeHost..url::Position::AfterPort];
         assert_strict(&blossom_event(&headers), "get", server);
     }
+}
+
+#[test]
+fn artifact_limits_mirror_the_shared_policy() {
+    let policy = include_str!("../../../src/features/relay/artifact-event-limits.ts");
+    assert_eq!(ARTIFACT_CONTENT_BYTES, 256 * 1024);
+    assert!(policy.contains("export const ARTIFACT_RELAY_CONTENT_BYTES = 256 * 1024;"));
+    assert_eq!(ARTIFACT_MAX_EVENT_BYTES, 512 * 1024 - 16);
+    assert!(policy.contains("export const ARTIFACT_MAX_FRAME_BYTES = 512 * 1024;"));
+    assert!(
+        policy.contains("export const ARTIFACT_MAX_EVENT_BYTES = ARTIFACT_MAX_FRAME_BYTES - 16;")
+    );
 }
 
 #[tokio::test]
@@ -4104,6 +4713,12 @@ async fn artifact_signing_through_ipc_admits_a_maximum_config_event_and_bounds_t
         tags: tags.clone(),
         content: content.clone(),
     };
+    let mut doc = event(45010, &vec![]);
+    doc.content = "x".repeat(ARTIFACT_CONTENT_BYTES);
+    assert!(sign(&doc).is_ok());
+    doc.content.push('x');
+    assert!(sign(&doc).is_err());
+
     let largest = event(45010, &tags);
     let signed = sign(&largest).unwrap();
     verify(&signed);
@@ -4194,6 +4809,85 @@ mod federated_header {
             "{head}"
         );
         community.assert_carried(head);
+    }
+    /// The invite list and revoke go through `relay_http` itself: both list
+    /// forms are signed GETs over their full URL, revoke binds its body.
+    #[tokio::test]
+    async fn relay_http_signs_invite_list_and_revoke() {
+        use tauri::Manager;
+        let community = community(false).await;
+        let app = tauri::test::mock_builder()
+            .manage(community.host.clone())
+            .manage(community.fi.clone())
+            .build(crate::app_context())
+            .unwrap();
+        let cursor = "?before=1795049564000000_0b9c8f7e-1d2a-4b3c-9e8f-7a6b5c4d3e2f";
+        let revoke = r#"{"code":"v2.abc"}"#;
+        let routes = [
+            ("GET", "/api/invites".to_owned(), None),
+            ("GET", format!("/api/invites{cursor}"), None),
+            ("POST", "/api/invites/revoke".to_owned(), Some(revoke)),
+        ];
+        let server = community.serve(routes.iter().map(|_| reply("200 OK", "{}")).collect());
+        for (method, path, body) in &routes {
+            let response = relay_http(
+                app.state(),
+                app.state(),
+                community.origin.to_string(),
+                path.clone(),
+                (*method).into(),
+                body.map(str::to_owned),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(response.status, 200);
+        }
+        let heads = server.heads().await;
+        for ((method, path, body), head) in routes.iter().zip(&heads) {
+            assert!(head.starts_with(&format!("{method} {path} ")), "{head}");
+            let encoded = head
+                .lines()
+                .find_map(|line| line.strip_prefix("authorization: Nostr "))
+                .unwrap_or_else(|| panic!("unsigned: {head}"));
+            let event: serde_json::Value =
+                serde_json::from_slice(&STANDARD.decode(encoded).unwrap()).unwrap();
+            verify(&event);
+            let url = community.origin.join(path).unwrap();
+            assert_eq!(event["tags"][0], serde_json::json!(["u", url.as_str()]));
+            assert_eq!(event["tags"][1], serde_json::json!(["method", method]));
+            let payload = event["tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tag| tag[0] == "payload");
+            match body {
+                Some(body) => assert_eq!(
+                    payload.unwrap()[1],
+                    hex::encode(Sha256::digest(body.as_bytes()))
+                ),
+                None => assert!(payload.is_none()),
+            }
+        }
+        // No other invite path or query is reachable through the command.
+        for path in [
+            "/api/invites?limit=200",
+            "/api/invites?before=1_x",
+            &format!("/api/invites{cursor}&limit=1"),
+            "/api/invites/revoke",
+        ] {
+            assert!(relay_http(
+                app.state(),
+                app.state(),
+                community.origin.to_string(),
+                path.into(),
+                "GET".into(),
+                None,
+                None,
+            )
+            .await
+            .is_err());
+        }
     }
     #[tokio::test]
     async fn http_attaches_for_required_discovery() {
@@ -4417,10 +5111,8 @@ async fn cancelled_native_reads_close_their_connection_and_writes_refuse_an_id()
 
 #[tokio::test]
 async fn native_signature_checks_reject_tampered_and_malformed_claims() {
-    let secp = secp256k1::Secp256k1::new();
     let keys = secp256k1::Keypair::from_secret_key(
-        &secp,
-        &secp256k1::SecretKey::from_byte_array([7; 32]).unwrap(),
+        &secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap(),
     );
     let digest = [9u8; 32];
     let claim = |id: [u8; 32], sig: &str| SignatureClaim {
@@ -4428,7 +5120,7 @@ async fn native_signature_checks_reject_tampered_and_malformed_claims() {
         pubkey: keys.x_only_public_key().0.to_string(),
         sig: sig.into(),
     };
-    let sig = secp.sign_schnorr_no_aux_rand(&digest, &keys).to_string();
+    let sig = secp256k1::schnorr::sign_no_aux_rand(&digest, &keys).to_string();
     let checked = relay_verify_signatures(vec![
         claim(digest, &sig),
         claim([8; 32], &sig),
@@ -4578,5 +5270,147 @@ async fn a_plugin_request_refused_without_the_users_sign_in_is_not_their_refusal
         if refusal.community == "https://plugin-refusal-marker.test" {
             break;
         }
+    }
+}
+
+#[test]
+fn huddle_end_requires_one_parent_and_a_distinct_room() {
+    let parent = "00000000-0000-4000-8000-000000000001";
+    let room = "00000000-0000-4000-8000-000000000002";
+    let mut event = EventTemplate {
+        kind: 48103,
+        created_at: 1,
+        content: serde_json::json!({"ephemeral_channel_id": room}).to_string(),
+        tags: vec![vec!["h".into(), parent.into()]],
+    };
+    assert!(validate_event("https://relay.test", &event).is_ok());
+    event
+        .tags
+        .push(vec!["client-id".into(), uuid::Uuid::new_v4().to_string()]);
+    event.tags.push(vec!["ms".into(), "999".into()]);
+    assert!(validate_event("https://relay.test", &event).is_ok());
+    event.tags.push(vec!["h".into(), room.into()]);
+    assert!(validate_event("https://relay.test", &event).is_err());
+    event.tags.pop();
+    for content in [
+        "{}".to_string(),
+        "bad".into(),
+        serde_json::json!({"ephemeral_channel_id":parent}).to_string(),
+        serde_json::json!({"ephemeral_channel_id":"bad"}).to_string(),
+    ] {
+        event.content = content;
+        assert!(validate_event("https://relay.test", &event).is_err());
+    }
+}
+
+#[test]
+fn pin_commands_name_one_channel_and_one_message() {
+    let pin = |tags: Vec<Vec<&str>>| EventTemplate {
+        kind: 40010,
+        created_at: 1,
+        content: "".into(),
+        tags: tags
+            .into_iter()
+            .map(|tag| tag.into_iter().map(str::to_owned).collect())
+            .collect(),
+    };
+    let target = "a".repeat(64);
+    let valid = vec![
+        vec!["h", "channel"],
+        vec!["e", &target],
+        vec!["client-id", "x"],
+    ];
+    assert!(validate_event("https://relay.test", &pin(valid.clone())).is_ok());
+    let mut unpin = pin(valid.clone());
+    unpin.kind = 40011;
+    assert!(validate_event("https://relay.test", &unpin).is_ok());
+    let mut content = pin(valid.clone());
+    content.content = "x".into();
+    assert!(validate_event("https://relay.test", &content).is_err());
+    let upper = "A".repeat(64);
+    let long = "x".repeat(257);
+    for tags in [
+        vec![vec!["e", &target]],
+        vec![vec!["h", "channel"]],
+        vec![vec!["h", "channel"], vec!["h", "other"], vec!["e", &target]],
+        vec![vec!["h", "channel"], vec!["e", &target], vec!["e", &target]],
+        vec![vec!["h", "channel"], vec!["e", &upper]],
+        vec![vec!["h", ""], vec!["e", &target]],
+        vec![vec!["h", &long], vec!["e", &target]],
+        vec![vec!["h", "channel"], vec!["e", &target, "relay"]],
+        vec![vec!["h", "channel"], vec!["e", &target], vec!["p", &target]],
+        vec![
+            vec!["h", "channel"],
+            vec!["e", &target],
+            vec!["client-id", "x"],
+            vec!["client-id", "y"],
+        ],
+    ] {
+        assert!(validate_event("https://relay.test", &pin(tags)).is_err());
+    }
+}
+
+/// A relay that refuses the assertion it was sent (`403 evidence rejected`)
+/// gets a fresh one on the next try, not the same one again; another 403
+/// keeps it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rejected_assertion_is_dropped_so_the_next_try_gets_a_fresh_one() {
+    use crate::federated_identity::assertion::{test_issued, test_live_authorization};
+    let identity = IdentityHost::fixture();
+    let (fi, authorization) =
+        test_live_authorization(&identity, "wss://relay.example", Duration::from_secs(60)).await;
+    for (body, kept) in [
+        ("authorization denied\n", true),
+        ("evidence rejected\n", false),
+    ] {
+        assert!(test_issued(&fi, &authorization, true).await);
+        let (url, task) = fixture_server(format!(
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ));
+        let response = send_authorized(
+            &identity,
+            AuthorizationContext {
+                fi: Some(&fi),
+                assertion: Some(&authorization),
+            },
+            url,
+            "POST",
+            Some("[]".into()),
+            true,
+            8192,
+        )
+        .await
+        .unwrap();
+        assert_eq!((response.status, response.body.as_str()), (403, body));
+        task.join().unwrap();
+        assert_eq!(
+            test_issued(&fi, &authorization, false).await,
+            kept,
+            "{body:?}"
+        );
+    }
+}
+
+#[test]
+fn event_kind_refuses_aliases_the_relay_would_narrow_to_a_leave() {
+    use nostr::event::{EventBuilder, FinalizeEvent, Kind, Tag};
+    use nostr::key::Keys;
+    let leave = EventBuilder::new(Kind::Custom(28936), "")
+        .tags([Tag::parse(["-"]).unwrap()])
+        .finalize(&Keys::generate())
+        .unwrap();
+    let leave = serde_json::to_string(&leave).unwrap();
+    let kind = |json: &str| event_kind(&serde_json::from_str(json).unwrap());
+    assert_eq!(kind(&leave), Ok(28936));
+    for alias in ["94472", "4294996232"] {
+        let aliased = leave.replace(r#""kind":28936"#, &format!(r#""kind":{alias}"#));
+        // A parser that truncates the kind to 16 bits, as nostr 0.44 did, reads
+        // it back as this validly signed leave.
+        assert_eq!(alias.parse::<u64>().unwrap() as u16, 28936);
+        assert!(kind(&aliased).is_err());
+    }
+    for event in [r#"{"kind":-1}"#, r#"{"kind":1.0}"#, r#"{"kind":"1"}"#, "{}"] {
+        assert!(kind(event).is_err(), "{event}");
     }
 }

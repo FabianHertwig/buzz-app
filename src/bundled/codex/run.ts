@@ -4,11 +4,9 @@ import { syncedSettingsSchema, withSyncedSettings } from "./settings";
 import type { AgentKey } from "../../features/agents/membership";
 import type { AgentType } from "../../features/agents/service";
 import { type Config, config } from "./config";
-import type { CodexRuntime } from "./runtime";
+import { type CodexRuntime, HANDOVER_MS } from "./runtime";
 
 export const TYPE_ID = "codex";
-/** A turn's run returns once Codex has it, so this bounds only the hand-over. */
-const HANDOVER_MS = 2 * 60_000;
 
 /** How agents of this type run on `runtime`, each turn once `ready`, which
  * can wait out a download of Codex or a check that it is signed in, until
@@ -20,20 +18,28 @@ export const codexRun = (
   AgentType<Config>,
   | "models"
   | "retire"
+  | "sessionAdmission"
+  | "invocationRouting"
+  | "supportsGuardedWake"
   | "sessionControls"
   | "run"
   | "runOnce"
   | "timeoutMs"
   | "syncedSettings"
+  | "mcpServers"
   | "resumes"
   | "readFile"
 > => ({
+  supportsGuardedWake: true,
+  sessionAdmission: true,
+  invocationRouting: true,
   models: (agent) => runtime.preview(agent),
   retire: (agent) => runtime.retire(agent),
   sessionControls: {
     scope: (agent) => config(agent.config).scope,
     state: (agent, place) => runtime.sessionState(agent, place),
-    run: (agent, place, action) => runtime.session(agent, place, action),
+    run: (agent, place, action, reset) =>
+      runtime.session(agent, place, action, reset),
     subscribe: (listener) => runtime.subscribe(listener),
   },
   run: async (delivery) => {
@@ -46,6 +52,12 @@ export const codexRun = (
   },
   readFile: (agent, path, signal) => runtime.workspaceFile(agent, path, signal),
   timeoutMs: HANDOVER_MS,
+  mcpServers: {
+    transports: ["stdio", "http"],
+    label: "Codex",
+    note: "Codex picks up changes to its own config on its next message.",
+    inherited: (agent) => runtime.inheritedMcp(agent),
+  },
   syncedSettings: {
     schema: syncedSettingsSchema,
     withSynced: withSyncedSettings,

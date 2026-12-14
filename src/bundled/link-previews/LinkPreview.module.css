@@ -1,0 +1,56 @@
+/* `SmallCard` lays out the card; this draws its caption: the site name,
+ * then the domain. */
+.site {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  white-space: nowrap;
+}
+/* The site name and its separator give way first, down to nothing. */
+.siteName {
+  display: flex;
+  min-width: 0;
+  overflow: hidden;
+}
+.siteName bdi {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.siteName span {
+  flex-shrink: 0;
+}
+/* The page names itself, but the domain reads left to right. Short of room,
+ * it drops subdomains first and keeps its suffix last. */
+.domain {
+  display: flex;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.subdomains,
+.registered > :first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.registered {
+  display: flex;
+  flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+}
+.registered > :last-child {
+  flex-shrink: 0;
+}
+/* The address shown until the page is read. */
+.fallback {
+  color: var(--text-subtle);
+  font-weight: var(--type-weight-normal);
+}

@@ -1,8 +1,10 @@
 import { createInboxReactions } from "./inbox-reactions";
-import { byteSize } from "./budget";
+import { viewerMember } from "./membership";
+import { listByteSize } from "./budget";
 import type { ChannelQueries } from "./contracts";
 import type { RelayEvent, ReadFilter } from "./events";
 import type { RelayReader } from "./reader";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 const mentionKinds = [9, 40002];
 const cursorOf = (event: RelayEvent) => ({
@@ -84,12 +86,12 @@ export function createInboxFeed({
               channel.id === hs[0]?.[1] &&
               !channel.huddle &&
               !channel.cached &&
-              channel.members?.includes(viewer),
+              viewerMember(channel, viewer),
           ))
     );
   };
   function project(events: readonly RelayEvent[]) {
-    return Object.freeze(
+    return freezeArray(
       events.filter(
         (event) => mentionKinds.includes(event.kind) && admitted(event),
       ),
@@ -129,7 +131,7 @@ export function createInboxFeed({
       if (previous && page.some((event) => !older(event, previous)))
         throw new Error("Inbox message updates did not advance. Retry inbox.");
       collected.push(...page);
-      if (collected.length > 2000 || byteSize(collected) > 4 * 1024 * 1024)
+      if (collected.length > 2000 || listByteSize(collected) > 4 * 1024 * 1024)
         throw new Error(
           "Inbox message updates exceed the read budget. Retry inbox.",
         );
@@ -164,7 +166,7 @@ export function createInboxFeed({
             const ids = project(events).map((event) => event.id);
             if (ids.length)
               publish({
-                incomplete: Object.freeze([
+                incomplete: freezeArray([
                   ...new Set([...snapshot.incomplete, ...ids]),
                 ]),
               });
@@ -227,7 +229,7 @@ export function createInboxFeed({
     publish({ status: "idle", incomplete, error: undefined });
   }
   const retainedIncomplete = () =>
-    Object.freeze(snapshot.incomplete.filter((id) => retainedEvent(id)));
+    freezeArray(snapshot.incomplete.filter((id) => retainedEvent(id)));
   return Object.freeze({
     reactions,
     snapshot: () => snapshot,
@@ -241,6 +243,7 @@ export function createInboxFeed({
       work ?? (snapshot.status === "idle" ? refresh() : Promise.resolve()),
     refresh,
     stale() {
+      reactions.stale();
       epoch++;
       controller?.abort();
       controller = undefined;

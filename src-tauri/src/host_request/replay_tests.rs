@@ -73,6 +73,8 @@ impl App {
             .unwrap(),
         )
         .unwrap();
+        buzzodz_plugins::sign_release(&source, &nostr::key::SecretKey::generate().to_secret_hex())
+            .unwrap();
         let installed = manager.install(&source).unwrap();
         let revision = installed
             .plugins
@@ -85,6 +87,8 @@ impl App {
         let app = mock_builder()
             .manage(PluginManager(Ok(manager)))
             .manage(HostCalls::default())
+            .manage(crate::agent_env::AgentEnvs::new())
+            .manage(crate::claude_key::ClaudeKey::new())
             .invoke_handler(crate::commands())
             .build(crate::app_context())
             .unwrap();

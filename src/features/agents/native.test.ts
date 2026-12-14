@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
-import { expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { hasEventProof } from "../relay/events";
-import { keypair, signed } from "../relay/testing";
+import { keypair, nativeSignatureChecks, signed } from "../relay/testing";
 import { nativeAgents, unconfirmedAgentEvent } from "./native";
 import { importedEmojiPicture } from "./import-picture";
 
@@ -21,6 +21,16 @@ const query = (response: unknown) => {
   vi.mocked(invoke).mockResolvedValueOnce(response);
   return native.query(member, [{ kinds: [9] }]);
 };
+
+beforeEach(() => {
+  vi.mocked(invoke)
+    .mockReset()
+    .mockImplementation(async (command, args) => {
+      if (command === "relay_verify_signatures")
+        return nativeSignatureChecks(args);
+      throw new Error(`Unexpected native command: ${command}`);
+    });
+});
 
 it("prepares the selected source's emoji before importing and passes back native upload notes", async () => {
   const converted = {
@@ -103,14 +113,122 @@ it("reads the signed id from an uncertain native publish outcome", () => {
   ).toBeUndefined();
 });
 
-it("admits the community's events through the relay verifier", async () => {
-  const events = await query([JSON.parse(JSON.stringify(message))]);
-  expect(events).toMatchObject([{ id: message.id, content: "hi" }]);
+it("admits the query in relay order using native signature checks", async () => {
+  const reply = signed(agent, { kind: 9, content: "reply", tags: [] });
+  const response = JSON.parse(JSON.stringify([reply, message]));
+  const events = await query(response);
+  expect(events.map((event) => event.id)).toEqual([reply.id, message.id]);
   expect(events.every(hasEventProof)).toBe(true);
   expect(invoke).toHaveBeenCalledWith("app_agent_query", {
     ...member,
     filters: [{ kinds: [9] }],
   });
+  expect(invoke).toHaveBeenCalledWith("relay_verify_signatures", {
+    claims: [reply, message].map(({ id, pubkey, sig }) => ({
+      id,
+      pubkey,
+      sig,
+    })),
+  });
+
+  vi.mocked(invoke).mockClear();
+  expect((await query(response)).map((event) => event.id)).toEqual([
+    reply.id,
+    message.id,
+  ]);
+  expect(invoke).toHaveBeenCalledTimes(1);
+
+  // A proof for this id cannot admit a different signature for the same body.
+  await expect(
+    query([reply, { ...message, sig: "0".repeat(128) }]),
+  ).rejects.toThrow(/malformed or invalidly signed/);
+});
+
+it("reads artifact summaries through the agent-authenticated native query", async () => {
+  const channelId = "22222222-2222-4222-8222-222222222222";
+  const artifactId = "11111111-1111-4111-8111-111111111111";
+  const filter = {
+    artifact: "summary",
+    query: {
+      artifact: "head",
+      kinds: [45010],
+      "#h": [channelId],
+      "#d": [artifactId],
+      limit: 1,
+    },
+  } as const;
+  const row = {
+    artifactId,
+    channelId,
+    artifactType: "sample.doc",
+    revision: message.id,
+    editor: message.pubkey,
+    createdAt: message.created_at,
+    deleted: false,
+    title: "Plan",
+    preview: null,
+    previousRevision: null,
+  };
+  vi.mocked(invoke).mockResolvedValueOnce({ summaries: [row] });
+  expect(await native.artifactSummaries?.(member, filter)).toEqual([row]);
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_query", {
+    ...member,
+    filters: [filter],
+  });
+});
+
+it("reads effective edit state through the agent-authenticated native query", async () => {
+  const edit = signed(agent, {
+    kind: 40003,
+    content: "no files",
+    tags: [
+      ["h", "c"],
+      ["e", message.id.toUpperCase()],
+    ],
+  });
+  vi.mocked(invoke).mockResolvedValueOnce({
+    effective_edit: 1,
+    original: message,
+    edit,
+  });
+  const current = await native.effectiveEdit(member, message.id, "c");
+  expect(current.id).toBe(edit.id);
+  expect(hasEventProof(current)).toBe(true);
+  expect(current.tags.filter((t) => t[0] === "imeta")).toEqual([]);
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_query", {
+    ...member,
+    filters: [
+      {
+        kinds: [9, 40002, 40008, 45001, 45003],
+        ids: [message.id],
+        "#h": ["c"],
+        effective_edit: 1,
+        consistency: "strong",
+      },
+    ],
+  });
+});
+
+it.each([
+  ["old relay", [message]],
+  [
+    "unsigned original",
+    {
+      effective_edit: 1,
+      original: { ...message, sig: "0".repeat(128) },
+      edit: null,
+    },
+  ],
+  ["wrong channel", { effective_edit: 1, original: message, edit: null }],
+])("rejects effective state from %s", async (fault, response) => {
+  vi.mocked(invoke).mockResolvedValueOnce(response);
+  await expect(
+    native.effectiveEdit(
+      member,
+      message.id,
+      fault === "wrong channel" ? "other" : "c",
+    ),
+  ).rejects.toThrow();
 });
 
 it.each([
@@ -137,10 +255,13 @@ it("searches profile names natively and reports a community without the search",
   const found = await native.searchProfiles(member, "wes", 100);
   expect(found).toMatchObject([{ id: profile.id }]);
   expect(found?.every(hasEventProof)).toBe(true);
-  expect(invoke).toHaveBeenLastCalledWith("app_agent_search_profiles", {
+  expect(invoke).toHaveBeenCalledWith("app_agent_search_profiles", {
     ...member,
     query: "wes",
     limit: 100,
+  });
+  expect(invoke).toHaveBeenCalledWith("relay_verify_signatures", {
+    claims: [{ id: profile.id, pubkey: profile.pubkey, sig: profile.sig }],
   });
   vi.mocked(invoke).mockResolvedValueOnce(null);
   expect(await native.searchProfiles(member, "wes", 100)).toBeUndefined();
@@ -150,4 +271,28 @@ it("searches profile names natively and reports a community without the search",
   await expect(native.searchProfiles(member, "wes", 100)).rejects.toThrow(
     /malformed or invalidly signed/,
   );
+});
+
+it("keeps managed attachment hints out of the signed event and preserves absent-context IPC", async () => {
+  vi.mocked(invoke).mockReset().mockResolvedValue(message);
+  const template = { kind: 9, content: "attachment", tags: [["h", "c"]] };
+  const managedAttachments = [
+    {
+      path: "/saved/file",
+      sha256: "a".repeat(64),
+      size: 5,
+      url: "https://example.test/media",
+    },
+  ];
+  await native.publish(member, template, { managedAttachments });
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_publish", {
+    ...member,
+    event: template,
+    managedAttachments,
+  });
+  await native.publish(member, template);
+  expect(invoke).toHaveBeenLastCalledWith("app_agent_publish", {
+    ...member,
+    event: template,
+  });
 });

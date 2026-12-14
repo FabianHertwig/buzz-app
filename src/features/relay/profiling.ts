@@ -1,3 +1,4 @@
+import { freezeArray } from "../../shared/freeze-array.ts";
 /** Bounded, payload-free timings. Event/request IDs correlate stages without logging content. */
 export type RelayTiming = Readonly<{
   stage: string;
@@ -50,7 +51,7 @@ export function createRelayProfiler(now = () => performance.now()) {
     start,
     record,
     snapshot: () =>
-      Object.freeze([
+      freezeArray([
         ...timings,
         ...[...active.values()].map((sample) =>
           Object.freeze({

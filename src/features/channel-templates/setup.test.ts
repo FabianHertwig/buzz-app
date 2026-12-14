@@ -182,7 +182,7 @@ it.each(["ready", "unavailable", "failed", "conflicting"] as const)(
       if (status === "unavailable" || status === "conflicting") {
         await expect(creation).rejects.toThrow(
           status === "unavailable"
-            ? "Starred placement is unavailable"
+            ? "Favorites placement is unavailable"
             : "Invalid template or group selection",
         );
         expect(events.filter((event) => event.kind === 9007)).toEqual([]);
@@ -606,8 +606,12 @@ it.each([true, false])(
       const id = await owner.session.channelCreation.create({
         name: "Daily",
         visibility: "open",
+        migration: "example-import",
         setup: { canvas: "# Plan", agents: [], groupId: "", templateId: "" },
       });
+      expect(
+        published.find((event) => event.kind === 9007)?.tags,
+      ).toContainEqual(["migration", "example-import"]);
       const receipt = `buzz-channel-setup.v2:https://setup.example.test:${viewer.pubkey}:${id}`;
       if (visible) {
         await vi.waitFor(() =>

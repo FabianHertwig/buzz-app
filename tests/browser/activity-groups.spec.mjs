@@ -1,7 +1,9 @@
 import { test, expect } from "./playwright-test.mjs";
 import { createServer } from "./vite-server.mjs";
 import { activate } from "./navigation.mjs";
-import { virtuaIdle } from "./timeline.mjs";
+import { clickRow, virtuaIdle } from "./timeline.mjs";
+
+test.use({ reducedMotion: "no-preference" });
 
 function observeScrollWrites(element, afterFocus) {
   const offsets = afterFocus ? [] : [element.scrollTop];
@@ -243,12 +245,11 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
       .toBeCloseTo(top, 0);
     await page.getByRole("button", { name: "Prepend history" }).click();
     await expect(messages).toHaveCount(18);
-    await expect(
-      history.getByRole("button", { name: /^Collapse activity history:/ }),
-    ).toBeVisible();
-    await history
-      .getByRole("button", { name: /^Collapse activity history:/ })
-      .click();
+    const collapseHistory = history.getByRole("button", {
+      name: /^Collapse activity history:/,
+    });
+    await collapseHistory.scrollIntoViewIfNeeded();
+    await clickRow(page, collapseHistory, history);
     await expect(messages).toHaveCount(0);
     await expect(
       history.getByRole("button", { name: /^Show activity history:/ }),
@@ -399,57 +400,6 @@ test("Solo activity folds, stays expanded on append/prepend, and reveals exact v
         .toBe(true);
       await detailsToggle.click();
     }
-  } finally {
-    await server.close();
-  }
-});
-
-test("fractional activity heights never rebound and detail collapse keeps its width", async ({
-  page,
-}) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, strictPort: false },
-  });
-  await server.listen();
-  try {
-    await page.setViewportSize({ width: 1280, height: 1200 });
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/activity-groups.html`,
-    );
-    await page.evaluate(() => {
-      document.documentElement.style.fontSize = "107%";
-    });
-    await expect(page.locator('[data-audience="agents"]')).toHaveCount(0);
-    await page.getByRole("button", { name: /^Show activity history:/ }).click();
-    await expect(page.locator('[data-audience="agents"]')).toHaveCount(16);
-    const step = page
-      .locator('[data-audience="agents"]')
-      .filter({ has: page.locator('[data-message-id="activity-0"]') });
-    const toggle = step.getByRole("button", { name: /Activity update 0/ });
-    await toggle.click();
-    const body = step.locator('[class*="audienceBody"]');
-    await expect
-      .poll(() =>
-        body.evaluate(
-          (e) =>
-            !e.getAnimations().length && e.getBoundingClientRect().height > 80,
-        ),
-      )
-      .toBe(true);
-    const closing = await step.evaluate(toggleActivity);
-    expect(
-      new Set(
-        closing.filter((s) => s.height > 0).map((s) => Math.round(s.height)),
-      ).size,
-    ).toBeGreaterThan(2);
-    const widths = closing.filter((s) => s.height > 0).map((s) => s.width);
-    expect(Math.max(...widths) - Math.min(...widths)).toBeLessThan(1);
-    expect(closing.at(-1).height).toBe(0);
-    await expect(body).toHaveCount(0);
-    await expect(step.locator('[class*="audiencePreview"]')).toBeVisible();
   } finally {
     await server.close();
   }

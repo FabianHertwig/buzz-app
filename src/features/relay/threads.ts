@@ -1,65 +1,110 @@
+import { ReadError, readErrorKind, transientStatus } from "./errors";
 import { isRetryableRead, retryRead } from "./read-retry";
-import {
-  canonicalChannel,
-  MissingThreadBounds,
-  threadBounds,
-  type ThreadCursor,
-} from "./thread-window";
-import { threadReference } from "./thread-reference";
+import { readSubthread, subthreadMessages } from "./subthread";
+import { threadBounds, type ThreadCursor, unserved } from "./thread-window";
+import { isThreadContent, threadReference } from "./thread-reference";
 export { threadReference } from "./thread-reference";
 import type { ChannelMessage } from "./contracts";
-import type { EventData, ReadFilter, RelayEvent } from "./events";
+import type { EventData, RelayEvent } from "./events";
+import { newer } from "./events";
 import type { LocalEvents } from "./outbox";
 import type { Priority, RelayReader } from "./reader";
+import { isSignInRefusal, type RecoveryStatus } from "./recovery";
 import { listByteSize } from "./budget";
 import { foldMessages } from "./fold";
 import { compareMessages, MessageClock } from "./message-order";
 import { shareMessageRows } from "./row-identity";
 import { RESUME_READ_AGE } from "./live";
+import { freezeArray } from "../../shared/freeze-array.ts";
 
 const AUX = new Set([5, 7, 9005, 40003, 39005, 39006]);
 const PAGE_SIZE = 50;
 const INITIAL_WINDOW_SIZE = 10;
-const MAX_PAGES = 10;
-const MAX_EVENTS = 2000;
-const MAX_BYTES = 4 * 1024 * 1024;
+const MAX_PAGES = 50;
+const MAX_EVENTS = 25_000;
+const MAX_BYTES = 32 * 1024 * 1024;
 /** The relay's `thread_window` row allowlist excludes legacy diffs (kind 40008). */
-const STRICT_WINDOW_KINDS = [9, 40002];
-const contentKind = (event: EventData) =>
-  [9, 40002, 40008].includes(event.kind);
+const THREAD_WINDOW_KINDS = [9, 40002];
 const inChannel = (event: EventData, channelId: string) =>
   event.tags.some(([name, value]) => name === "h" && value === channelId);
-/** Relay thread-cursor order (seconds, id); rendered order is `compareMessages`. */
-const compare = (a: ThreadCursor, b: ThreadCursor) =>
-  a.created_at - b.created_at || a.id.localeCompare(b.id);
 
 export type ThreadSnapshot = Readonly<{
   status: "idle" | "loading" | "ready" | "error";
   root: ChannelMessage | undefined;
+  /** Live root evidence, withdrawn when stream continuity is unknown. */
+  rootVerified?: true | undefined;
   replies: readonly ChannelMessage[];
   error: string | undefined;
   /** Continuation is possible, not a claim about total thread size or exhaustion. */
   canLoadMore: boolean;
   limited: boolean;
-  /** Older pages are demand-loaded; forward is the legacy bounded walk. */
-  direction?: "older" | "forward";
+  /** Set once a window is read or resumed; older pages are demand-loaded. */
+  direction?: "older";
   /** The in-flight or failed read, distinct from the traversal direction. */
   readKind?: "older" | "refresh" | undefined;
   /** Exact navigation target, folded independently of bounded thread traversal. */
   target?: ChannelMessage | undefined;
   targetStatus?: "loading" | "ready" | "unavailable" | "error" | undefined;
+  /** Rows include a closed view's resumed rows, until this view's first
+   * refresh settles either way. */
+  resumed?: true | undefined;
+  /** History not read yet may hold the parent of a reply shown without it. */
+  seeking?: true | undefined;
+  /** A read failed and waits on session recovery, which retries it. */
+  recovering?: true | undefined;
+  /** The relay answered without this view's message or its thread root, as
+   * after a deletion; a failed read never sets it. */
+  missing?: true | undefined;
 }>;
+/** What a closed ordinary thread last showed. A view opened from it shows
+ * these rows at once, as display only: they are never evidence, and the
+ * view's first refresh replaces them. */
+export type ThreadResume = Readonly<{
+  root: ChannelMessage;
+  replies: readonly ChannelMessage[];
+  canLoadMore: boolean;
+  limited: boolean;
+}>;
+/** Every ID a deletion among these events names, valid or not. */
+function deletionTargets(events: Iterable<EventData>) {
+  const ids = new Set<string>();
+  for (const event of events)
+    if (event.kind === 5 || event.kind === 9005)
+      for (const [name, id] of event.tags) if (name === "e" && id) ids.add(id);
+  return ids;
+}
+/** A resume without the rows any of these retained events deletes. A thread
+ * view admits a deletion only beside its target, so a tombstone retained
+ * alone would not hide a resumed row. */
+export function resumeAfter(
+  resume: ThreadResume,
+  events: readonly EventData[],
+): ThreadResume | undefined {
+  const deleted = deletionTargets(events);
+  if (deleted.has(resume.root.id)) return undefined;
+  const replies = resume.replies.filter((row) => !deleted.has(row.id));
+  return replies.length === resume.replies.length
+    ? resume
+    : Object.freeze({ ...resume, replies });
+}
 export type ThreadRetarget =
   | "selected"
   | "different"
   | "unavailable"
+  | "transient"
   | "error"
   | "cancelled";
 export type ThreadView = {
   snapshot(): ThreadSnapshot;
   subscribe(listener: () => void): () => void;
-  refresh(): Promise<void>;
-  loadMore(): Promise<void>;
+  /** Start an opted-in branch with an exact selection and its source root. */
+  refresh(selection?: {
+    messageId: string;
+    sourceThreadId?: string | undefined;
+  }): Promise<void>;
+  /** Reads older replies; with `through`, keeps paging in this one read until
+   * a reply at or before the time it returns is loaded. */
+  loadMore(through?: () => number): Promise<void>;
   /** Change exact selection only when verified ancestry belongs to this thread. */
   retarget(messageId: string, signal: AbortSignal): Promise<ThreadRetarget>;
   dispose(): void;
@@ -77,6 +122,27 @@ export function threadFailure(
   return undefined;
 }
 
+/** Transient failures a quiet reconnect/recovery retry can fix: external
+ * cancellation (such as a stream drop invalidating an in-flight read),
+ * timeouts, disconnects, 408/429/5xx, admission pauses, and edge/proxy 401/403
+ * (which `relayReadError` classifies as `unavailable`, not `denied`).
+ * Denials, invalid/malformed responses, 4xx rejections, and missing events are
+ * terminal. */
+function isTransientThreadError(error: unknown): boolean {
+  if (readErrorKind(error) === "cancelled") return true;
+  if (error instanceof ReadError) {
+    if (error.kind === "denied" || error.kind === "invalid-response")
+      return false;
+    return (
+      error.status === undefined ||
+      transientStatus(error.status) ||
+      error.status === 401 ||
+      error.status === 403
+    );
+  }
+  return isRetryableRead(error);
+}
+
 /** Session-owned evidence. Finite page cursors NEVER come from the live/local display union. */
 export function createThreadView({
   channelId,
@@ -88,17 +154,22 @@ export function createThreadView({
   targetReader: sourceTargetReader = sourceReader,
   admitTarget,
   seed,
+  resume,
   local,
   canAccess,
   canRefresh = canAccess,
   visible,
   notify,
   exact = false,
+  openedRoot,
+  subthread = false,
   priority = "foreground",
   admit = (events) => events,
   clock = new MessageClock(),
   dropped: openedDropped = false,
   now = Date.now,
+  recover,
+  maxEvents = MAX_EVENTS,
 }: {
   channelId: string;
   messageId: string;
@@ -110,6 +181,8 @@ export function createThreadView({
   targetReader?: RelayReader;
   admitTarget?: (events: readonly RelayEvent[]) => readonly RelayEvent[];
   seed: RelayEvent | undefined;
+  /** Ignored by exact views and by a view of a reply. */
+  resume?: ThreadResume | undefined;
   local: LocalEvents | undefined;
   canAccess(): boolean;
   /** Cached membership can display saved rows but cannot authorize a network retry. */
@@ -117,6 +190,12 @@ export function createThreadView({
   visible(events: readonly RelayEvent[]): readonly RelayEvent[];
   notify(listener: () => void): void;
   exact?: boolean;
+  /** The root the opening named for this thread, a hint only. When it names
+   * the opened message itself, an exact read answered without that message
+   * confirms the root missing. It never shows two messages share a thread. */
+  openedRoot?: string | undefined;
+  /** Project the branch anchored by the opening message. */
+  subthread?: boolean;
   /** Admission for every read this view makes. A passive reader, one that
    * only decorates a link, takes `background` so an opened or previewed
    * conversation's reads start ahead of it. */
@@ -132,8 +211,14 @@ export function createThreadView({
   dropped?: boolean;
   /** The store's clock: a thread resumes with no read on the same age rule. */
   now?: (() => number) | undefined;
+  /** Set for a view a person reads, not one that decorates a link. A transient
+   * read failure keeps the state its read began in, for session recovery to
+   * retry, and older pages are read for a loaded reply's missing parent.
+   * Called when `recovery()` may have changed. */
+  recover?: (() => void) | undefined;
+  maxEvents?: number | undefined;
 }) {
-  // These finite thread reads have no session recovery source. Their existing
+  // Only a view with `recover` is a session recovery source. The existing
   // selection/page controllers still own cancellation and stale-result fencing.
   const retrying = (source: RelayReader): RelayReader => ({
     read: (filters, settings) =>
@@ -146,22 +231,30 @@ export function createThreadView({
   const reader = retrying(sourceReader);
   const targetReader = retrying(sourceTargetReader);
   const acceptTarget = admitTarget ?? admit;
+  // Only a view created exact reads through a reader that returns rows
+  // unadmitted; a retarget makes a view exact but keeps its reader.
+  const unadmitted = exact;
+  const subthreadId = subthread ? messageId : undefined;
+  let branchOpening: Parameters<ThreadView["refresh"]>[0];
   let disposed = false;
   let rootId: string | undefined;
+  let verifiedRootId: string | undefined;
+  let rootProofAtDrop: string | undefined;
+  let rootProofEpoch = 0;
   let rootUnavailable = false;
+  // The relay's answer lacked the opened message or its root.
+  let missing = false;
   let targetStatus: ThreadSnapshot["targetStatus"] = exact
     ? "loading"
     : undefined;
   let remote: readonly RelayEvent[] = [];
+  let remoteIds = new Set<string>();
   let staged: readonly RelayEvent[] = [];
   let selectionStaged: readonly RelayEvent[] = [];
   let selectionController: AbortController | undefined;
   let selectionRevision = 0;
-  // Strict reads require transport-supplied binding authority. Missing scope is
-  // a configuration error, not evidence of an old relay that permits fallback.
-  let mode: "probe" | "older" | "legacy" = canonicalChannel.test(channelId)
-    ? "probe"
-    : "legacy";
+  // A selected reply stays in the rows after a retarget back to the root.
+  let selectedReply = false;
   let cursor: ThreadCursor | undefined;
   let pages = 0;
   const isReply = (event: RelayEvent) =>
@@ -174,7 +267,12 @@ export function createThreadView({
   const unverified = () =>
     new Set(
       remote
-        .filter((event) => isReply(event) && !(exact && event.id === messageId))
+        .filter(
+          (event) =>
+            isReply(event) &&
+            event.id !== subthreadId &&
+            !(exact && event.id === messageId),
+        )
         .map((event) => event.id),
     );
   /** The replies held when the stream dropped, or read while it was down,
@@ -194,12 +292,33 @@ export function createThreadView({
   let controller: AbortController | undefined;
   /** A refresh requested while a read runs; the stream's return carries over. */
   let again: false | "refresh" | "established" = false;
-  /** An older page requested during a background repair, which stays ready. */
-  let older = false;
+  /** An older page asked for while a read runs or a quiet failure waits, read
+   * after it: `true`, or the frontier to read to. */
+  let older: (() => number) | boolean = false;
+  /** The read that failed transiently, which session recovery retries. */
+  let failed: "refresh" | "older" | undefined;
+  /** True when the last transient failure was an external cancellation from a
+   * stream drop: wait for the live stream to reconnect instead of sending
+   * timed reads while disconnected. */
+  let cancelledByDrop = false;
+  /** True while a recovery retry is in flight, so `recovering` stays steady
+   * instead of flickering off and back on between attempts. */
+  let retryingRecovery = false;
+  /** Earliest timestamp for a timed retry after a server-requested pause. */
+  let retryAt = 0;
+  /** Last terminal failure was an auth/access refusal that reauthorization
+   * (`retryAll`) may clear. */
+  let denied = false;
+  /** The read running is one for a missing parent, or `null` once the relay
+   * rejected one: no other follows. See `advance`. */
+  let seek: AbortController | null | undefined;
+  /** Resumed rows shown beside the evidence until the first refresh settles.
+   * That refresh reads as a fresh view would, in the background. */
+  let shown: ThreadResume | undefined;
   let snapshot: ThreadSnapshot = Object.freeze({
     status: "idle",
     root: undefined,
-    replies: Object.freeze([]),
+    replies: freezeArray([]),
     error: undefined,
     canLoadMore: false,
     limited: false,
@@ -209,6 +328,8 @@ export function createThreadView({
   // owners it looked up.
   let localInputs: ReturnType<LocalEvents["snapshot"]> = [];
   let owners = new Map<string, string | undefined>();
+  // Resumed rows re-verified against a changed owner, kept stable per verdict.
+  const reattributed = new WeakMap<ChannelMessage, ChannelMessage>();
   function related<T extends EventData>(
     events: readonly T[],
     selectedId = exact ? messageId : undefined,
@@ -247,12 +368,45 @@ export function createThreadView({
     return [...result.values()];
   }
   function union(...batches: readonly (readonly RelayEvent[])[]) {
-    return [
-      ...new Map(batches.flat().map((event) => [event.id, event])).values(),
-    ];
+    const events = new Map<string, RelayEvent>();
+    const summaries = new Map<string, RelayEvent>();
+    for (const event of batches.flat()) {
+      if (event.kind === 39005) {
+        const target = event.tags.find(([name]) => name === "e")?.[1];
+        if (!target || event.pubkey !== relayAuthor) continue;
+        const previous = summaries.get(target);
+        const latest = newer(previous, event);
+        if (latest !== event) continue;
+        if (previous) events.delete(previous.id);
+        summaries.set(target, event);
+      }
+      events.set(event.id, event);
+    }
+    // Match the fold before budgeting; messages and tombstones remain evidence.
+    return [...events.values()];
   }
   /** A fold that changed nothing keeps the snapshot and notifies no one. */
   function emit(next: ThreadSnapshot) {
+    // A parent retained but not shown, as a deleted one is, is not coming.
+    const known = new Set(next.replies.map((row) => row.id));
+    const seeking =
+      seek !== null &&
+      (next.direction
+        ? next.canLoadMore
+        : next.status === "idle" || next.status === "loading") &&
+      next.replies.some(
+        (row) =>
+          row.replyParentId &&
+          row.replyParentId !== rootId &&
+          !known.has(row.replyParentId) &&
+          !remoteIds.has(row.replyParentId),
+      );
+    next = {
+      ...next,
+      seeking: seeking || undefined,
+      recovering: failed || retryingRecovery ? true : undefined,
+      missing: missing || undefined,
+    };
     const keys = Object.keys(next) as (keyof ThreadSnapshot)[];
     if (keys.every((key) => next[key] === snapshot[key])) return;
     snapshot = Object.freeze(next);
@@ -276,7 +430,7 @@ export function createThreadView({
     const operations = (canAccess() ? (local?.snapshot() ?? []) : []).filter(
       // Failed reply intent stays visible for same-event retry, just like channel
       // messages; failed edits/reactions must not change the rendered content.
-      (item) => item.delivery !== "failed" || contentKind(item.event),
+      (item) => item.delivery !== "failed" || isThreadContent(item.event),
     );
     const events = new Set(related(operations.map((item) => item.event)));
     return operations.filter((item) => events.has(item.event));
@@ -292,7 +446,25 @@ export function createThreadView({
     const deliveries = new Map(operations.map((item) => [item.event.id, item]));
     const looked = new Map<string, string | undefined>();
     owners = looked;
-    const rows = shareMessageRows(
+    // A resumed row was attributed by the owner its agent had when the thread
+    // closed. Verify it again as the fold would, against the owner now.
+    const attributed = (row: ChannelMessage) => {
+      const relayed = row.relayedFrom;
+      if (!relayed) return row;
+      const owner = agentOwner?.(relayed.agent);
+      looked.set(relayed.agent, owner);
+      const verified = !row.signerId && owner === row.authorId;
+      if (verified === relayed.verified) return row;
+      const cached = reattributed.get(row);
+      if (cached?.relayedFrom?.verified === verified) return cached;
+      const next = Object.freeze({
+        ...row,
+        relayedFrom: Object.freeze({ ...relayed, verified }),
+      });
+      reattributed.set(row, next);
+      return next;
+    };
+    const sourceRows = shareMessageRows(
       snapshot.root ? [snapshot.root, ...snapshot.replies] : snapshot.replies,
       foldMessages(
         channelId,
@@ -320,6 +492,35 @@ export function createThreadView({
           : row;
       }),
     );
+    // A verified deletion folded away the root this thread was opened at, so
+    // that root is missing. The fold drops a root only for a deletion it
+    // applies (see `deletionApplies`); a reply's deletion, a deletion the fold
+    // ignores, or an unread root never marks it.
+    if (
+      !subthreadId &&
+      rootId &&
+      rootId === messageId &&
+      inputs.has(rootId) &&
+      deletionTargets(inputs.values()).has(rootId) &&
+      !sourceRows.some((row) => row.id === rootId)
+    )
+      missing = true;
+    const displayedRoot = subthreadId ?? rootId;
+    let rows = sourceRows;
+    if (subthreadId) {
+      if (
+        rootUnavailable ||
+        !sourceRows.some((row) => row.id === rootId) ||
+        !sourceRows.some((row) => row.id === subthreadId)
+      )
+        rows = [];
+      else if (subthreadId !== rootId)
+        rows = subthreadMessages(
+          sourceRows,
+          subthreadId,
+          targetStatus === "ready" ? messageId : undefined,
+        );
+    }
     const target =
       targetStatus === "ready"
         ? rows.find((row) => row.id === messageId)
@@ -331,39 +532,62 @@ export function createThreadView({
     const nextReplies = readable
       .filter(
         (row) =>
-          row.id !== rootId && (!rootUnavailable || row.id === messageId),
+          row.id !== displayedRoot &&
+          (!rootUnavailable || row.id === messageId),
       )
       .sort(compareMessages);
     for (const row of nextReplies)
       clock.observe(channelId, row.createdAtMs ?? row.createdAt * 1000);
+    let nextRoot = !rootUnavailable
+      ? readable.find((row) => row.id === displayedRoot)
+      : undefined;
+    if (shown && !rootUnavailable) {
+      // Evidence wins. A resumed row fills in only an event not read yet, and
+      // never one a retained deletion names, valid or not: the refresh decides.
+      const read = deletionTargets(inputs.values());
+      for (const event of inputs.values()) read.add(event.id);
+      nextReplies.push(
+        ...shown.replies.filter((row) => !read.has(row.id)).map(attributed),
+      );
+      nextReplies.sort(compareMessages);
+      if (!read.has(shown.root.id)) nextRoot ??= attributed(shown.root);
+    }
     const replies =
       snapshot.replies.length === nextReplies.length &&
       snapshot.replies.every((row, index) => row === nextReplies[index])
         ? snapshot.replies
-        : Object.freeze(nextReplies);
+        : freezeArray(nextReplies);
     emit({
       ...snapshot,
       ...patch,
-      root: !rootUnavailable
-        ? readable.find((row) => row.id === rootId)
-        : undefined,
+      root: nextRoot,
+      rootVerified:
+        nextRoot && nextRoot.id === verifiedRootId ? true : undefined,
       replies,
+      resumed: shown ? true : undefined,
       ...(exact ? { target, targetStatus } : {}),
     });
   }
   function retain(events: readonly RelayEvent[], commit = true) {
-    if (events.length > MAX_EVENTS || listByteSize(events) > MAX_BYTES) {
+    if (events.length > maxEvents || listByteSize(events) > MAX_BYTES) {
       // Never silently evict a deletion/ancestor then display resurrected content.
       controller?.abort();
       selectionController?.abort();
       selectionStaged = [];
       remote = [];
+      remoteIds.clear();
       staged = [];
       rootId = undefined;
       cursor = undefined;
       pages = 0;
       again = false;
       older = false;
+      failed = undefined;
+      cancelledByDrop = false;
+      retryingRecovery = false;
+      retryAt = 0;
+      denied = false;
+      shown = undefined;
       if (exact) targetStatus = "error";
       publish({
         status: "error",
@@ -372,27 +596,79 @@ export function createThreadView({
         error:
           "Thread view exceeded its memory limit. Refresh to read from the beginning.",
       });
+      recover?.();
       return false;
     }
-    if (commit) remote = events;
+    if (commit) {
+      remote = events;
+      remoteIds = new Set(events.map((event) => event.id));
+    }
     return true;
   }
   function receive(events: readonly RelayEvent[]) {
     if (disposed || !canAccess() || (!rootId && !exact)) return;
-    const incoming = related(events);
+    const fresh = events.filter((event) => !remoteIds.has(event.id));
+    if (!fresh.length) return;
+    const incoming = related(fresh);
     if (!incoming.length) return;
     if (retain(union(remote, incoming))) {
       publish();
+      advance();
     }
   }
-  if (seed && canAccess() && contentKind(seed) && inChannel(seed, channelId)) {
+  /** Reads the next older page once no read runs or waits on recovery: one
+   * asked for, else, in the background, one that may hold the parent of a
+   * reply shown without it. Each page that lands advances again. */
+  function advance() {
+    if (disposed || controller || failed) return;
+    if (older) {
+      const through = older === true ? undefined : older;
+      older = false;
+      void run(false, false, through);
+    } else if (
+      recover &&
+      // A resumed view has no page of its own to read on from yet.
+      cursor &&
+      snapshot.status === "ready" &&
+      snapshot.seeking
+    )
+      void run(false, false, undefined, true);
+  }
+  if (
+    !subthreadId &&
+    seed &&
+    canAccess() &&
+    isThreadContent(seed) &&
+    inChannel(seed, channelId)
+  ) {
     rootId = threadReference(seed)?.rootId ?? seed.id;
-    if (seed.id === rootId) remote = [seed];
+    if (seed.id === rootId) {
+      remote = [seed];
+      remoteIds.add(seed.id);
+    }
     publish();
+  }
+  if (
+    resume &&
+    !exact &&
+    canAccess() &&
+    resume.root.id === messageId &&
+    (!rootId || rootId === messageId)
+  ) {
+    rootId = messageId;
+    shown = resume;
+    publish({
+      status: "ready",
+      direction: "older",
+      canLoadMore: resume.canLoadMore,
+      limited: resume.limited,
+    });
   }
   function purge(clear = false) {
     // A purged view no longer holds what the stream delivered before the drop.
     liveAtDrop = false;
+    verifiedRootId = undefined;
+    rootProofAtDrop = undefined;
     readAt = -Infinity;
     controller?.abort();
     selectionController?.abort();
@@ -401,16 +677,24 @@ export function createThreadView({
     controller = undefined;
     again = false;
     older = false;
+    failed = undefined;
+    cancelledByDrop = false;
+    retryingRecovery = false;
+    retryAt = 0;
+    denied = false;
     staged = [];
+    shown = undefined;
     if (exact) targetStatus = "loading";
     if (clear || !canAccess()) {
       remote = [];
       staged = [];
       rootId = undefined;
+      missing = false;
       cursor = undefined;
       pages = 0;
       held = undefined;
     } else remote = visible(remote);
+    remoteIds = new Set(remote.map((event) => event.id));
     publish({
       status: "idle",
       canLoadMore: false,
@@ -420,6 +704,7 @@ export function createThreadView({
         : "This channel is no longer available.",
       readKind: undefined,
     });
+    recover?.();
   }
   // Exact selection shares the same bounded evidence and live reconciliation
   // as initial navigation, but never uses the selected row as a page cursor.
@@ -427,29 +712,42 @@ export function createThreadView({
     id: string,
     owned: AbortController,
     expectedRoot?: string,
+    selecting = false,
   ): Promise<ThreadRetarget> {
+    if (!/^[0-9a-f]{64}$/.test(id)) return "unavailable";
+    const proofEpoch = rootProofEpoch;
     const active = () =>
       !disposed &&
       !owned.signal.aborted &&
-      (expectedRoot ? selectionController : controller) === owned;
+      (selecting ? selectionController : controller) === owned;
     let pending: readonly RelayEvent[] = [];
     const stage = (events: readonly RelayEvent[]) => {
       pending = events;
-      if (expectedRoot) selectionStaged = events;
+      if (selecting) selectionStaged = events;
       else staged = events;
       return retain(union(remote, staged, selectionStaged), false);
     };
-    const response = await targetReader.read(
+    const target = targetReader.read(
       [{ ids: [id], "#h": [channelId], limit: 1 }],
       { signal: owned.signal },
     );
+    // The overlay read overlaps the target read; its rows are staged only
+    // after the target is.
+    const overlaysRead = targetReader.read(
+      [{ kinds: [5, 7, 9005, 40003, 39005], "#e": [id], limit: 500 }],
+      { signal: owned.signal },
+    );
+    overlaysRead.catch(() => undefined);
+    const response = await target;
     if (!active()) return "cancelled";
     // The reader verifies the wire response; this pure visibility check does
     // not reconcile the bare candidate into this or another published view.
     // Only the complete target/overlay fold enters shared admission below.
     const event = visible(response).find(
       (event) =>
-        event.id === id && contentKind(event) && inChannel(event, channelId),
+        event.id === id &&
+        isThreadContent(event) &&
+        inChannel(event, channelId),
     );
     if (!active()) return "cancelled";
     if (!event) return "unavailable";
@@ -458,10 +756,26 @@ export function createThreadView({
     // Staging makes live overlay deletions resolvable without exposing an
     // incomplete selected fold. Existing displayed content remains untouched.
     if (!stage([event])) return "error";
-    const overlays = await targetReader.read(
-      [{ kinds: [5, 7, 9005, 40003, 39005], "#e": [id], limit: 500 }],
-      { signal: owned.signal },
-    );
+    if (subthreadId && subthreadId !== resolvedRoot && id !== subthreadId) {
+      const branch = await readSubthread(
+        [event],
+        { channel: channelId, root: resolvedRoot, anchor: subthreadId },
+        [9, 40002, 40008],
+        async (filters) =>
+          visible(
+            await targetReader.read(filters, {
+              signal: owned.signal,
+            }),
+          ),
+        new Map(remote.map((row) => [row.id, row])),
+      );
+      if (!active()) return "cancelled";
+      if (!branch.events.length) {
+        stage([]);
+        return "different";
+      }
+    }
+    const overlays = await overlaysRead;
     if (!active()) return "cancelled";
     if (!stage(union(pending, related(overlays, id)))) return "error";
     const ids = union(remote, pending)
@@ -501,12 +815,12 @@ export function createThreadView({
     }
     // Rejected first-open evidence must never latch a root that later live
     // traffic could populate. Resolve identity only after final admission.
-    if (!expectedRoot) rootId = resolvedRoot;
+    if (!selecting) rootId = resolvedRoot;
     const combined = union(remote, related(accepted, id));
     if (!retain(combined)) return "error";
     stage([]);
     if (
-      expectedRoot &&
+      (selecting || subthreadId) &&
       !foldMessages(channelId, relayAuthor, combined, {
         includeReplies: true,
         signingAuthority,
@@ -518,6 +832,8 @@ export function createThreadView({
       publish();
       return "unavailable";
     }
+    if (proofEpoch === rootProofEpoch && !threadReference(event))
+      verifiedRootId = id;
     return "selected";
   }
   async function retarget(
@@ -535,13 +851,14 @@ export function createThreadView({
     signal.addEventListener("abort", cancel, { once: true });
     selectionController = owned;
     try {
-      const result = await readTarget(id, owned, rootId);
+      const result = await readTarget(id, owned, rootId, true);
       if (disposed || owned.signal.aborted || selectionController !== owned)
         return "cancelled";
       if (result !== "selected") return result;
       selectionRevision++;
       messageId = id;
       exact = true;
+      if (id !== rootId) selectedReply = true;
       targetStatus = "ready";
       publish(
         controller
@@ -549,11 +866,15 @@ export function createThreadView({
           : { status: "ready", error: undefined, readKind: undefined },
       );
       return snapshot.targetStatus === "ready" ? "selected" : "unavailable";
-    } catch {
-      return disposed || owned.signal.aborted || selectionController !== owned
-        ? "cancelled"
-        : "error";
+    } catch (error) {
+      if (disposed || owned.signal.aborted || selectionController !== owned)
+        return "cancelled";
+      if (recover && canAccess() && isTransientThreadError(error))
+        return "transient";
+      return "error";
     } finally {
+      // Stops a read started alongside another that this ended without.
+      owned.abort();
       signal.removeEventListener("abort", cancel);
       if (selectionController === owned) {
         selectionStaged = [];
@@ -562,22 +883,55 @@ export function createThreadView({
     }
   }
 
-  async function run(replace: boolean, established = false) {
+  /** Demand for an older page. A failed refresh waits on session recovery; an
+   * explicit demand after a failed older-page continuation retries at once. */
+  async function more(through?: () => number) {
+    if (!failed) return run(false, false, through);
+    older = through ?? (older || true);
+    if (failed === "older") {
+      const next = older === true ? undefined : older;
+      older = false;
+      return run(false, false, next);
+    }
+    // The wait shows as the read it is for.
+    publishStatus({ status: "loading", readKind: "older" });
+  }
+  async function run(
+    replace: boolean,
+    established = false,
+    through?: () => number,
+    /** For a missing parent, not a person: see `advance`. */
+    sought = false,
+  ) {
     if (disposed) return;
-    if (controller) {
+    // A read someone asked for takes the place of one for a missing parent.
+    if (controller && controller === seek) controller.abort();
+    else if (controller) {
       if (established) again = "established";
       else if (replace) again ||= "refresh";
-      else older = true;
+      else older = through ?? (older || true);
       return;
     }
     if (!canAccess()) {
       purge();
       return;
     }
-    if (!replace && (!snapshot.canLoadMore || snapshot.limited)) return;
+    if (!replace && !snapshot.canLoadMore) return;
+    // A retry stays as quiet as the failure it follows.
+    const wasFailed = !!failed || retryingRecovery;
+    const background =
+      established || sought || (replace && (!!shown || wasFailed));
+    failed = undefined;
+    cancelledByDrop = false;
+    retryingRecovery = wasFailed;
+    retryAt = 0;
     const owned = new AbortController();
     controller = owned;
+    if (seek !== null) seek = sought ? owned : undefined;
+    // A read for a missing parent yields to the reads a person waits on.
+    const yielding = sought ? { priority: "background" as const } : {};
     const startedAt = now();
+    const proofEpoch = rootProofEpoch;
     // A read after the drop can fail or replace the rows the stream kept live,
     // so only an untouched view may skip its establishment refresh.
     liveAtDrop = false;
@@ -590,33 +944,58 @@ export function createThreadView({
     let nextCursor = replace ? undefined : cursor;
     let nextPages = replace ? 0 : pages;
     let fetched: readonly RelayEvent[] = [];
+    let branchSelection: { revision: number; id: string } | undefined;
     // Repair retains already-verified presentation; only a new/unavailable
     // selection waits for its initial fold. Never unmount a reader on reconnect.
     if (exact && replace && targetStatus !== "ready") targetStatus = "loading";
     // A stream establishment (a reconnect, or a minute renewal) repairs a ready
     // view in the background: it stays ready unless the repair changes it.
-    if (!established || snapshot.status !== "ready")
+    if (!background || snapshot.status !== "ready")
       publishStatus({
         status: "loading",
         error: undefined,
-        readKind: replace ? "refresh" : "older",
+        // A quiet retry leaves a page asked for behind it showing as that
+        // page.
+        readKind: replace && !(background && older) ? "refresh" : "older",
       });
     try {
       if (exact && replace) {
         const revision = selectionRevision;
-        const result = await readTarget(messageId, owned);
+        const selectedId = messageId;
+        const anchor = subthreadId ?? selectedId;
+        const anchorResult = await readTarget(
+          anchor,
+          owned,
+          branchOpening?.sourceThreadId,
+        );
         if (!active()) return;
-        if (revision === selectionRevision && result !== "selected") {
+        if (anchorResult !== "selected" && revision === selectionRevision) {
+          // The relay answered without a message opened as its own thread's
+          // root, so that root is missing. A selected reply's absence says
+          // nothing about its root, and a failed read throws before this.
+          if (
+            anchorResult === "unavailable" &&
+            !subthreadId &&
+            openedRoot === selectedId
+          )
+            missing = true;
           targetStatus = "unavailable";
+          retryingRecovery = false;
           publish({ status: "ready", canLoadMore: false });
           return;
         }
         if (revision === selectionRevision) {
-          targetStatus = "ready";
-          publish();
-          if (snapshot.targetStatus !== "ready") {
-            publish({ status: "ready", canLoadMore: false });
-            return;
+          // Prove the selection after the source read so deep branches can use
+          // their loaded ancestry without spending bounded exact queries.
+          if (subthreadId) branchSelection = { revision, id: selectedId };
+          else {
+            targetStatus = "ready";
+            publish();
+            if (snapshot.targetStatus !== "ready") {
+              retryingRecovery = false;
+              publish({ status: "ready", canLoadMore: false });
+              return;
+            }
           }
         }
       }
@@ -629,172 +1008,133 @@ export function createThreadView({
         const event = selected.find(
           (event) =>
             event.id === messageId &&
-            contentKind(event) &&
+            isThreadContent(event) &&
             inChannel(event, channelId),
         );
-        if (!event) throw new Error("The selected message is unavailable.");
+        if (!event) {
+          missing = true;
+          throw new Error("The selected message is unavailable.");
+        }
         rootId = threadReference(event)?.rootId ?? event.id;
       }
-      const rootFilter: ReadFilter = {
-        ids: [rootId],
-        "#h": [channelId],
-        limit: 1,
-      };
-      let root: readonly RelayEvent[] = [];
-      if (mode !== "legacy") {
-        // Strict requests cannot batch an ID lookup with a window. Admit the
-        // verified root first so channel-less root aux has visibility evidence.
-        // Revalidate once per run, not once per page of a retained-range repair.
-        const rootResponse = await reader.read([rootFilter], {
-          signal: owned.signal,
-        });
-        if (!active()) return;
-        root = admit(rootResponse);
-        if (!active()) return;
-        if (
-          !root.some(
-            (event) =>
-              event.id === rootId &&
-              contentKind(event) &&
-              inChannel(event, channelId) &&
-              !threadReference(event),
-          )
-        ) {
-          rootUnavailable = true;
-          cursor = undefined;
-          pages = 0;
-          publish({ canLoadMore: false });
-          throw new Error("The original thread message is unavailable.");
-        }
-        if (!retain(union(remote, related(root)))) return;
-      }
-      // A strict refresh re-reads from the newest end. Live replay covers
-      // minutes, not a long disconnect, so keep paging until a reply kept
-      // across the drop is reached.
-      const kept = replace ? (held ?? unverified()) : new Set<string>();
-      let reached = !kept.size;
-      let more = false;
-      // Where the loop passed the range the reader had, so a fill that never
-      // reaches a pre-refresh reply can settle back on it.
-      let range: { cursor: ThreadCursor | undefined } | undefined;
-      for (
-        let page = 0;
-        page < targetPages ||
-        (mode === "older" && !reached && page < MAX_PAGES);
-        page++
-      ) {
-        const filter: ReadFilter = {
-          kinds: [9, 40002, 40008],
-          "#h": [channelId],
-          "#e": [rootId],
-          depth_limit: 100,
-          limit: PAGE_SIZE,
-          include_aux: true,
-        };
-        let response: readonly RelayEvent[];
-        let bounds: ReturnType<typeof threadBounds> | undefined;
-        if (mode !== "legacy") {
-          try {
-            const page = await reader.read(
-              [
-                {
-                  ...filter,
-                  kinds: STRICT_WINDOW_KINDS,
-                  limit: nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
-                  thread_window: true,
-                  ...(nextCursor
-                    ? { until: nextCursor.created_at, before_id: nextCursor.id }
-                    : {}),
-                },
-              ],
-              { signal: owned.signal },
-            );
-            if (!active()) return;
-            const bound = page.find((event) => event.kind === 39007);
-            if (!bound) throw new MissingThreadBounds();
-            bounds = threadBounds(bound); // Reader already verified signer and full request binding.
-            mode = "older";
-            response = [
-              ...root,
-              ...page.filter((event) => event.kind !== 39007),
-            ];
-          } catch (error) {
-            if (!active()) return;
-            if (
-              !(error instanceof MissingThreadBounds) ||
-              !error.legacyRows ||
-              mode !== "probe"
-            )
-              throw error;
-            // A 200 without bounds is not support. Probe rows never entered the
-            // session; retry from scratch without a reverse cursor or opt-in.
-            mode = "legacy";
-            nextCursor = undefined;
-            nextPages = 0;
-            response = await reader.read([rootFilter, filter], {
-              signal: owned.signal,
-            });
-          }
-        } else {
-          response = await reader.read(
-            [
-              rootFilter,
-              {
-                ...filter,
-                ...(nextCursor
-                  ? {
-                      thread_cursor: nextCursor.created_at,
-                      thread_cursor_id: nextCursor.id,
-                    }
-                  : {}),
-              },
-            ],
-            { signal: owned.signal },
-          );
-        }
-        if (!active()) return;
-        const events = admit(response);
-        if (!active()) return;
+      const threadRoot = rootId;
+      const requireRoot = (events: readonly RelayEvent[]) => {
         if (
           !events.some(
             (event) =>
-              event.id === rootId &&
-              contentKind(event) &&
+              event.id === threadRoot &&
+              isThreadContent(event) &&
               inChannel(event, channelId) &&
               !threadReference(event),
           )
         ) {
           // Hide unavailable history without throwing away known tombstones.
           rootUnavailable = true;
+          missing = true;
           cursor = undefined;
           pages = 0;
           publish({ canLoadMore: false });
           throw new Error("The original thread message is unavailable.");
         }
-        // Count traversal rows before presentation filtering. The bridge may return
-        // other content kinds, and appended auxiliaries do not consume its page limit.
-        const replies = events.filter(isReply).sort(compare);
+        if (proofEpoch === rootProofEpoch) verifiedRootId = threadRoot;
+      };
+      const windowRead = () =>
+        reader.read(
+          [
+            {
+              kinds: THREAD_WINDOW_KINDS,
+              "#h": [channelId],
+              "#e": [threadRoot],
+              depth_limit: 100,
+              limit: nextPages === 0 ? INITIAL_WINDOW_SIZE : PAGE_SIZE,
+              include_aux: true,
+              thread_window: true,
+              ...(nextCursor
+                ? { until: nextCursor.created_at, before_id: nextCursor.id }
+                : {}),
+            },
+          ],
+          { signal: owned.signal, ...yielding },
+        );
+      // Window requests cannot batch an ID lookup with a window. Admit the
+      // verified root first so channel-less root aux has visibility evidence:
+      // the first window's rows are read only after it.
+      // Revalidate once per run, not once per page of a retained-range repair.
+      const rootRead = reader.read(
+        [{ ids: [threadRoot], "#h": [channelId], limit: 1 }],
+        { signal: owned.signal, ...yielding },
+      );
+      let firstWindow: ReturnType<typeof windowRead> | undefined;
+      // An admitting reader would drop root aux from a window answered
+      // before the root; only an unadmitting one overlaps the window.
+      if (unadmitted) {
+        firstWindow = windowRead();
+        firstWindow.catch(() => undefined);
+      }
+      const rootResponse = await rootRead;
+      if (!active()) return;
+      const root = admit(rootResponse);
+      if (!active()) return;
+      requireRoot(root);
+      if (!retain(union(remote, related(root)))) return;
+      // An exact link can use proof for a root the reader already displays.
+      // The ordinary window still controls when a newly read root is shown.
+      if (
+        snapshot.root?.id === threadRoot &&
+        verifiedRootId === threadRoot &&
+        !snapshot.rootVerified
+      )
+        publishStatus({ rootVerified: true });
+      // A refresh re-reads from the newest end. Live replay covers minutes,
+      // not a long disconnect, so keep paging until a reply kept across the
+      // drop is reached.
+      const kept = replace ? (held ?? unverified()) : new Set<string>();
+      let reached = !kept.size;
+      let more = false;
+      // Where the loop passed the range the reader had, so a fill that never
+      // reaches a pre-refresh reply can settle back on it.
+      let range: { cursor: ThreadCursor | undefined } | undefined;
+      let oldest = Infinity;
+      for (
+        let page = 0;
+        page < targetPages ||
+        (!reached && page < MAX_PAGES) ||
+        (through !== undefined && oldest > through() && nextPages < MAX_PAGES);
+        page++
+      ) {
+        const read = firstWindow ?? windowRead();
+        firstWindow = undefined;
+        const served = await read;
+        if (!active()) return;
+        const bound = served.find((event) => event.kind === 39007);
+        if (!bound) throw unserved();
+        // The reader already verified the signer and the full request binding.
+        const next = threadBounds(bound);
+        const events = admit([
+          ...root,
+          ...served.filter((event) => event.kind !== 39007),
+        ]);
+        if (!active()) return;
+        requireRoot(events);
+        // Count traversal rows before presentation filtering.
+        const replies = events.filter(isReply);
         reached ||= replies.some((event) => kept.has(event.id));
-        if (
-          !bounds &&
-          replies.some((event) => nextCursor && compare(event, nextCursor) <= 0)
-        )
-          throw new Error(
-            "Thread pagination did not advance. Refresh to try again.",
-          );
-        nextCursor = bounds
-          ? (bounds.cursor ?? undefined)
-          : (replies.at(-1) ?? nextCursor);
+        for (const event of replies)
+          oldest = Math.min(oldest, event.created_at);
+        nextCursor = next ?? undefined;
         nextPages++;
         fetched = union(fetched, related(events));
-        if (fetched.length > MAX_EVENTS || listByteSize(fetched) > MAX_BYTES) {
-          retain(fetched);
-          return;
-        }
-        // Only strict bounds prove exhaustion. Legacy short pages may be filtered
-        // after LIMIT, so an empty continuation means merely no more returned.
-        more = bounds ? bounds.hasMore : replies.length > 0;
+        if (!retain(fetched, false)) return;
+        // Only the signed bounds prove exhaustion, never a short page.
+        more = next !== null;
         if (nextPages === targetPages) range = { cursor: nextCursor };
+        // Each older page commits as it lands, so a later failure retries
+        // from the next page rather than the first.
+        if (!replace) {
+          if (!retain(union(remote, fetched))) return;
+          cursor = nextCursor;
+          pages = nextPages;
+        }
         if (!more) break;
       }
       if (!active()) return;
@@ -804,7 +1144,7 @@ export function createThreadView({
       // pages read past the reader's range stay as evidence, but the range
       // settles back on the reader's: as the retained range, every later
       // refresh would re-read them all.
-      const unreached = mode === "older" && !reached && more;
+      const unreached = !reached && more;
       if (unreached && range) {
         nextCursor = range.cursor;
         nextPages = targetPages;
@@ -819,6 +1159,9 @@ export function createThreadView({
       )
         return;
       rootUnavailable = false;
+      missing = false;
+      retryingRecovery = false;
+      denied = false;
       cursor = nextCursor;
       pages = nextPages;
       if (replace) readAt = startedAt;
@@ -827,62 +1170,151 @@ export function createThreadView({
       // takes the replies now.
       if (replace && !dropped) held = undefined;
       else if (replace && (unreached || !held?.size)) held = unverified();
+      if (replace) shown = undefined;
+      if (branchSelection?.revision === selectionRevision) {
+        const result =
+          branchSelection.id === subthreadId
+            ? "selected"
+            : await readTarget(branchSelection.id, owned, threadRoot);
+        if (!active()) return;
+        if (branchSelection.revision === selectionRevision)
+          targetStatus = result === "selected" ? "ready" : "unavailable";
+      }
       publish({
         status: "ready",
         error: undefined,
         readKind: undefined,
-        direction: mode === "older" ? "older" : "forward",
+        direction: "older",
         canLoadMore: more && pages < MAX_PAGES,
         limited: more && pages >= MAX_PAGES,
       });
     } catch (error) {
       if (active()) {
-        // A failed repair stays visible with Retry; the page queued behind it
-        // would clear that error.
-        older = false;
-        if (targetStatus === "loading") targetStatus = "error";
-        publishStatus({ status: "error", error: String(error) });
+        retryingRecovery = false;
+        // A relay's rejection is not one: the same read fails the same way.
+        if (recover && canAccess() && isTransientThreadError(error)) {
+          failed = replace ? "refresh" : "older";
+          cancelledByDrop = dropped && readErrorKind(error) === "cancelled";
+          if (error instanceof ReadError && error.retryAfterMs)
+            retryAt = now() + error.retryAfterMs;
+          // The page a person asked for is still wanted once this recovers,
+          // to the frontier asked for last.
+          if (!replace && !sought && typeof older !== "function")
+            older = through ?? true;
+          publishStatus({});
+        } else if (sought && !rootUnavailable) {
+          // Nobody asked for this read: its failure shows only as the parent
+          // not being found. A root it found gone is the thread's failure.
+          seek = null;
+          publishStatus({});
+        } else {
+          denied = readErrorKind(error) === "denied" || isSignInRefusal(error);
+          // A failed repair stays visible with Retry; the page queued behind
+          // it would clear that error.
+          older = false;
+          if (targetStatus === "loading") targetStatus = "error";
+          // A failed refresh shows what is read, as a fresh view would.
+          if (replace && shown) {
+            shown = undefined;
+            publish();
+          }
+          publishStatus({
+            status: "error",
+            error: error instanceof Error ? error.message : String(error),
+            // A background read published no kind when it began, and a
+            // page asked for behind it published its own.
+            readKind: replace ? "refresh" : "older",
+          });
+        }
       }
     } finally {
+      // Stops a read started alongside another that the run ended without.
+      owned.abort();
       if (controller === owned) {
+        retryingRecovery = false;
         staged = [];
         controller = undefined;
         if (again && !disposed) {
           const established = again === "established";
           again = false;
           void run(true, established);
-        } else if (older && !disposed) {
-          older = false;
-          void run(false);
-        }
+        } else advance();
+        recover?.();
       }
     }
   }
+  let revisionCount = 0;
+  let revisionSeen: readonly (readonly RelayEvent[])[] = [];
   return {
     channelId,
     // Staged verified IDs allow immediate live delete-of-overlay access checks,
     // without publishing the incomplete finite overlay into any shared view.
     event: (id: string) =>
-      [...remote, ...staged, ...selectionStaged].find(
-        (event) => event.id === id,
-      ),
+      remote.find((event) => event.id === id) ??
+      staged.find((event) => event.id === id) ??
+      selectionStaged.find((event) => event.id === id),
     events: () => [...remote, ...staged, ...selectionStaged],
+    /** Changes whenever `event` or `events` may answer differently: the view
+     * replaces these arrays and never edits one in place. */
+    revision() {
+      if (
+        revisionSeen[0] !== remote ||
+        revisionSeen[1] !== staged ||
+        revisionSeen[2] !== selectionStaged
+      ) {
+        revisionSeen = [remote, staged, selectionStaged];
+        revisionCount++;
+      }
+      return revisionCount;
+    },
     receive,
     purge,
+    /** What a later view of this thread may show at once: a settled ordinary
+     * view of a root. `keep` leaves an earlier resume in place: a read runs,
+     * rows are still resumed, or a retarget selected a reply, which can sit
+     * outside the root's window. A retarget only to the root keeps its rows. */
+    resume(): ThreadResume | "keep" | undefined {
+      if (controller || shown || selectedReply || failed || retryingRecovery)
+        return "keep";
+      const { status, root, replies, direction, canLoadMore, limited } =
+        snapshot;
+      if (
+        disposed ||
+        rootId !== messageId ||
+        rootUnavailable ||
+        status !== "ready" ||
+        !root ||
+        !direction
+      )
+        return undefined;
+      return Object.freeze({
+        root,
+        // Pending local sends are the outbox's to show, not a resume's.
+        replies: replies.filter((row) => !row.delivery),
+        canLoadMore,
+        limited,
+      });
+    },
     /** The stream dropped: the replies held now are what its establishment
      * refresh must reach. */
     stale() {
       // Only the first drop: a later one keeps the views the first took.
-      if (!dropped)
+      if (!dropped) {
+        rootProofAtDrop = verifiedRootId;
         liveAtDrop =
           snapshot.status === "ready" &&
           !controller &&
           !again &&
+          !failed &&
           now() - readAt <= RESUME_READ_AGE;
+      }
       dropped = true;
       held ??= unverified();
+      rootProofEpoch++;
+      verifiedRootId = undefined;
       // A queued establishment was for the stream that just dropped.
       if (again === "established") again = "refresh";
+      if (snapshot.rootVerified) publishStatus({ rootVerified: undefined });
     },
     /** The stream is back: refresh, reaching the replies held across the drop.
      * When the channel's replay was continuous (`resumed`) and the view was
@@ -893,11 +1325,17 @@ export function createThreadView({
         liveAtDrop &&
         dropped &&
         !controller &&
+        !failed &&
         snapshot.status === "ready";
       liveAtDrop = false;
+      const retainedProof = rootProofAtDrop;
+      rootProofAtDrop = undefined;
       if (!live) return run(true, true);
       dropped = false;
       held = undefined;
+      verifiedRootId ??= retainedProof;
+      if (snapshot.root && snapshot.root.id === verifiedRootId)
+        publishStatus({ rootVerified: true });
       return Promise.resolve();
     },
     localChanged() {
@@ -907,6 +1345,33 @@ export function createThreadView({
         next.some((item, index) => item !== localInputs[index])
       )
         publish();
+    },
+    /** For session recovery: a transient failure waits for `retry`. */
+    recovery: (): RecoveryStatus =>
+      failed ? "failed" : recover && controller ? "busy" : "settled",
+    /** `timed` is recovery's own delay. Any other retry follows a reconnect,
+     * which a view the stream dropped answers with its establishment refresh. */
+    retry(timed?: boolean, liveConnected = true) {
+      if (!failed || !canRefresh() || (dropped && !timed)) return;
+      if (cancelledByDrop && !liveConnected) return;
+      if (timed && retryAt > now()) return;
+      if (failed === "refresh") return void run(true);
+      retryingRecovery = true;
+      failed = undefined;
+      advance();
+      // Nothing may be left to read: the wait is over either way.
+      if (!controller) retryingRecovery = false;
+      publishStatus({});
+    },
+    /** Credentials changed: refresh a view whose last read was refused for
+     * missing auth, or queue a follow-up behind a read begun before sign-in. */
+    reauthorize() {
+      if (disposed || !recover || !canRefresh()) return;
+      if (controller) {
+        again ||= "refresh";
+        return;
+      }
+      if (failed || denied) void run(true);
     },
     /** Profiles change the rows only through an owner the fold looked up. */
     ownersChanged() {
@@ -922,8 +1387,14 @@ export function createThreadView({
         };
       },
       retarget,
-      refresh: () => run(true),
-      loadMore: () => run(false),
+      refresh(selection?: Parameters<ThreadView["refresh"]>[0]) {
+        if (subthreadId && !branchOpening) {
+          branchOpening = selection ?? { messageId };
+          messageId = branchOpening.messageId;
+        }
+        return run(true);
+      },
+      loadMore: more,
       dispose() {
         listeners.clear();
         purge(true);

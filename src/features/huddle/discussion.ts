@@ -15,6 +15,8 @@ export type HuddleDiscussion = {
   sending: boolean;
   sent: number;
   hasMore: boolean;
+  /** Root of the thread shown in place of the room's top-level messages. */
+  thread?: string | undefined;
   rows: {
     id: string;
     author: string;
@@ -33,6 +35,8 @@ export type HuddleDiscussion = {
     edited?: boolean;
     attachmentSeams?: readonly number[];
     mentionReferences?: readonly string[];
+    replyCount?: number;
+    participants?: readonly string[];
     time: number;
     delivery: Delivery;
   }[];
@@ -56,6 +60,14 @@ export function createHuddleDiscussion(
   let sending = false;
   let sent = 0;
   let error: string | undefined;
+  let thread:
+    | { id: string; view: ReturnType<RelaySession["thread"]>; stop(): void }
+    | undefined;
+  const closeThread = () => {
+    thread?.stop();
+    thread?.view.dispose();
+    thread = undefined;
+  };
   const controller = new AbortController();
   const notify = () => {
     if (!disposed) {
@@ -137,23 +149,35 @@ export function createHuddleDiscussion(
     snapshot(): HuddleDiscussion {
       const window = session.channels.window(room);
       const profiles = session.profiles.snapshot();
-      const rows = visibleMessages(window.rows);
+      const open = thread && available() ? thread.view.snapshot() : undefined;
+      const root = visibleMessages(open?.root ? [open.root] : []);
+      const all = visibleMessages(open ? open.replies : window.rows);
+      const count = root.length + all.length;
+      // A thread keeps its root above the latest replies that fit.
+      const rows = [...root, ...all.slice(-(200 - root.length))];
       return {
         version,
+        ...(open && thread ? { thread: thread.id } : {}),
         historyLimited:
-          (rows.length >= 200 && window.hasMore) || rows.length > 200,
-        status:
-          error || window.status === "error"
+          open?.limited ||
+          (count >= 200 && (open ? open.canLoadMore : window.hasMore)) ||
+          count > 200,
+        status: open
+          ? open.status === "idle"
+            ? "loading"
+            : open.status
+          : error || window.status === "error"
             ? "error"
             : !resolved || window.status !== "ready"
               ? "loading"
               : "ready",
-        error: error ?? window.error,
+        error: open ? open.error : (error ?? window.error),
         writable: writable(),
         sending,
         sent,
-        hasMore: resolved && window.hasMore && rows.length < 200,
-        rows: (available() ? rows : []).slice(-200).map((r) => {
+        hasMore:
+          count < 200 && (open ? open.canLoadMore : resolved && window.hasMore),
+        rows: (available() ? rows : []).map((r) => {
           const profile = profiles.get(r.authorId);
           const pictureUrl = avatarSource(profile?.picture);
           const picture = avatarMedia(pictureUrl, session.media);
@@ -224,13 +248,19 @@ export function createHuddleDiscussion(
             attachmentSeams: r.attachmentSeams ?? [],
             mentionNames: Object.fromEntries(
               [
-                ...new Set([...r.mentions, ...(r.mentionReferences ?? [])]),
+                ...new Set([
+                  ...r.mentions,
+                  ...(r.mentionReferences ?? []),
+                  ...r.participants.slice(0, 64),
+                ]),
               ].flatMap((key) => {
                 const name = profiles.get(key)?.name;
                 return name && name.length <= 1000 ? [[key, name]] : [];
               }),
             ),
             mentionReferences: r.mentionReferences ?? [],
+            replyCount: open ? 0 : r.replyCount,
+            participants: open ? [] : r.participants.slice(0, 64),
             time: r.createdAt,
             delivery:
               r.authorId === session.viewer ? (r.delivery ?? "seen") : "seen",
@@ -280,7 +310,27 @@ export function createHuddleDiscussion(
         });
       else if (writable()) session.outbox?.retry(id, writable);
     },
+    openThread(id: string) {
+      if (disposed || !available() || !/^[0-9a-f]{64}$/.test(id)) return;
+      closeThread();
+      try {
+        const view = session.thread(room, id, { reading: true });
+        thread = { id, view, stop: view.subscribe(notify) };
+        void view.refresh();
+      } catch (cause) {
+        error = `Couldn’t open this thread: ${String(cause).slice(0, 500)}`;
+      }
+      notify();
+    },
+    closeThread() {
+      closeThread();
+      notify();
+    },
     retry: () => {
+      if (thread && available()) {
+        void thread.view.refresh();
+        return;
+      }
       const window = session.channels.window(room);
       if (available() && window.status === "ready" && window.error) {
         session.channels.loadOlder(room);
@@ -289,14 +339,22 @@ export function createHuddleDiscussion(
       void load();
     },
     older: () => {
-      if (
-        available() &&
+      if (!available()) return;
+      if (thread) {
+        const open = thread.view.snapshot();
+        if (
+          visibleMessages([...open.replies]).length + (open.root ? 1 : 0) <
+          200
+        )
+          void thread.view.loadMore();
+      } else if (
         visibleMessages(session.channels.window(room).rows).length < 200
       )
         session.channels.loadOlder(room);
     },
     dispose() {
       disposed = true;
+      closeThread();
       controller.abort();
       stop();
       stopList();

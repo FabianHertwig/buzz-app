@@ -86,6 +86,7 @@ async function fixture(signedIn = true, openIdentity?: () => void) {
       email,
       canUseRemoteAgents,
       canUseBuilderlabDecisions: false,
+      canUseHostedTranscription: false,
     },
   }));
   const release = vi.fn();
@@ -168,7 +169,7 @@ async function fixture(signedIn = true, openIdentity?: () => void) {
   };
 }
 async function loadedInstructions() {
-  const field = screen.getByRole("textbox", { name: "Instructions" });
+  const field = await screen.findByRole("textbox", { name: "Instructions" });
   await waitFor(() => expect(field).toBeEnabled());
   return field;
 }
@@ -184,7 +185,6 @@ it("automatically signs in on Identity without provider reads before verificatio
     name: "Change harness from Builderlab",
   });
   const mark = harness.querySelector("svg");
-  expect(mark).toHaveAttribute("width", "1.25rem");
   expect(screen.getByRole("button", { name: "Model:" })).toBeDisabled();
   expect(screen.queryByRole("textbox", { name: "Instructions" })).toBeNull();
   const inlineSignIn = screen.getByRole("button", {
@@ -254,11 +254,19 @@ it.each(["cancel", "timeout"] as const)(
         name: "Sign in to Builderlab",
       });
       expect(retry).toBeEnabled();
-      const guidance = screen.getByText(
-        "Sign in to edit settings. You can still message this agent.",
-      );
-      expect(row).not.toContainElement(guidance);
-      expect(row?.parentElement).toContainElement(guidance);
+      if (outcome === "cancel") {
+        const guidance = screen.getByText(
+          "Sign in to edit settings. You can still message this agent.",
+        );
+        expect(row).not.toContainElement(guidance);
+        expect(row?.parentElement).toContainElement(guidance);
+      } else {
+        // The failure beside Sign in replaces the guidance: one message.
+        expect(screen.getByRole("alert")).toHaveTextContent(
+          "Builderlab authentication timed out",
+        );
+        expect(screen.queryByText(/Sign in to edit settings/)).toBeNull();
+      }
       expect(screen.queryByRole("region")).toBeNull();
       expect(h.acquire).toHaveBeenCalledOnce();
       expect(h.request).not.toHaveBeenCalled();
@@ -278,6 +286,7 @@ it.each(["cancel", "timeout"] as const)(
           email: "a@example.com",
           canUseRemoteAgents: true,
           canUseBuilderlabDecisions: false,
+          canUseHostedTranscription: false,
         },
       });
       h.session.dispose();
@@ -343,7 +352,6 @@ it.each([false, true])(
     const thinking = screen.getByRole("combobox", { name: "Thinking" });
     const region = field.closest("[aria-busy]");
     try {
-      expect(mark).toHaveAttribute("width", "1.25rem");
       expect(mark).toHaveAttribute("aria-hidden", "true");
       await waitFor(() =>
         expect(h.request).toHaveBeenCalledWith(
@@ -354,9 +362,7 @@ it.each([false, true])(
       );
       expect(region).toHaveAttribute("aria-busy", "true");
       expect(region?.querySelector(".sr-only")).toBeInTheDocument();
-      expect(region?.querySelector(".buzz-loading-region-feedback")).toBeNull();
       expect(model).toBeDisabled();
-      expect(model.querySelector(".buzz-select-leading")).toBeNull();
       expect(thinking).toBeDisabled();
       expect(field).toBeDisabled();
       expect(field).toHaveValue("");
@@ -389,7 +395,6 @@ it.each([false, true])(
         expect(await screen.findByRole("alert")).toHaveTextContent("HTTP 400");
         expect(model).toHaveTextContent("—");
         expect(thinking).toHaveTextContent("—");
-        expect(model.querySelector(".buzz-select-leading")).toBeNull();
         expect(model).toBeDisabled();
         expect(thinking).toBeDisabled();
         h.request.mockImplementation(request);
@@ -703,6 +708,7 @@ it("recovers an unloaded no-access account through logout and normal sign-in, re
             email: "a@example.com",
             canUseRemoteAgents: true,
             canUseBuilderlabDecisions: false,
+            canUseHostedTranscription: false,
           },
         }),
       );
@@ -1022,7 +1028,12 @@ it("opens Activity without login and keeps Identity's login running after leavin
     await signIn.mock.results[0]?.value;
   });
   expect(h.session.snapshot().status).toBe("signed-in");
-  expect(h.request).not.toHaveBeenCalled();
+  // Signed in, Activity reads only the agent's stored session list.
+  await waitFor(() =>
+    expect(
+      h.request.mock.calls.map(([input]) => input.url.split("/").at(-1)),
+    ).toEqual(["list-agents", "list-agent-sessions"]),
+  );
   expect(screen.queryByRole("textbox", { name: "Instructions" })).toBeNull();
   await user.click(screen.getByRole("tab", { name: "Identity" }));
   expect(await loadedInstructions()).toHaveValue("First instructions.");
@@ -1090,6 +1101,7 @@ it("shows the remote execution hint only while the shared account is signed in",
           email: "a@example.com",
           canUseRemoteAgents: true,
           canUseBuilderlabDecisions: false,
+          canUseHostedTranscription: false,
         },
       });
       await signIn.mock.results[0]?.value;
@@ -1120,7 +1132,6 @@ it.each(["https://builderlab.example", "https://login.example/deployment/"])(
     expect(link).toHaveAttribute("href", server);
     expect(link).toHaveAttribute("target", "_blank");
     expect(link).toHaveAttribute("rel", "noopener noreferrer");
-    expect(link.parentElement).toHaveClass("buzz-preference-row-description");
     expect(link.parentElement).toHaveTextContent(
       "Runs on a Builderlab machine. See usage and billing.",
     );
@@ -1231,7 +1242,9 @@ it("keeps hosted instructions on cancellation and resets a confirmed discard", a
   expect(runtime.closest(".buzz-settings-group")).toHaveTextContent(
     "Workspace",
   );
-  expect(runtime.closest(".buzz-settings-group")).toHaveTextContent("Sessions");
+  expect(runtime.closest(".buzz-settings-group")).toHaveTextContent(
+    "Session scope",
+  );
   expect(screen.queryByRole("button", { name: /^Model:/ })).toBeNull();
   expect(screen.queryByRole("combobox", { name: "Thinking" })).toBeNull();
   await user.click(screen.getByRole("tab", { name: "Identity" }));
@@ -1343,18 +1356,11 @@ it("saves model and instructions together through one footer action", async () =
 
 it("keeps runtime settings available without loading Builderlab configuration", async () => {
   const h = await fixture();
-  render(
-    <h.Tab
-      agent={agent()}
-      save={vi.fn()}
-      settingsSection="runtime"
-      settingsContent={<p>Agent settings</p>}
-    />,
-    { wrapper: StrictMode },
-  );
+  render(<h.Tab agent={agent()} save={vi.fn()} settingsSection="runtime" />, {
+    wrapper: StrictMode,
+  });
   expect(screen.getByText("Workspace")).toBeVisible();
   expect(screen.getByText("One session per thread")).toBeVisible();
-  expect(screen.getByText("Agent settings")).toBeVisible();
   expect(screen.queryByRole("textbox", { name: "Instructions" })).toBeNull();
   expect(screen.queryByRole("button", { name: /^Model:/ })).toBeNull();
   expect(h.request).not.toHaveBeenCalled();

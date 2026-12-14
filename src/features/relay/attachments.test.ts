@@ -7,6 +7,7 @@ import {
   validateUploadResult,
 } from "./attachments";
 import { foldMessages, parseAttachments } from "./fold";
+import { jpegDimensions } from "./attachment-limits";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -84,12 +85,17 @@ it.each([0, UPLOAD_MAX_BYTES + 1])(
   },
 );
 
-it.each(["capacity", "failed"])("preserves broker failure %s", async (code) => {
-  vi.stubGlobal("fetch", async () => Response.json({ code }, { status: 400 }));
-  await expect(
-    brokerUpload("/api/relay", origin)(file, new AbortController().signal),
-  ).rejects.toMatchObject({ code });
-});
+it.each(["capacity", "failed", "type"])(
+  "preserves broker failure %s",
+  async (code) => {
+    vi.stubGlobal("fetch", async () =>
+      Response.json({ code }, { status: 400 }),
+    );
+    await expect(
+      brokerUpload("/api/relay", origin)(file, new AbortController().signal),
+    ).rejects.toMatchObject({ code });
+  },
+);
 
 it("rejects oversized/malformed bodies and cancels response consumption", async () => {
   const cancel = vi.fn();
@@ -307,6 +313,7 @@ it("keeps filename metadata within the relay basename and UTF-8 byte rules", () 
   for (const name of [
     "folder/name\\other\u0085.pdf",
     "📎".repeat(100),
+    `${"音".repeat(90)}.m4a`,
     " /\\\u0085 ",
   ]) {
     const result = attachmentMessage("", [{ ...descriptor, name }], origin);
@@ -318,6 +325,7 @@ it("keeps filename metadata within the relay basename and UTF-8 byte rules", () 
     expect(value).not.toContain("/");
     expect(value).not.toContain("\\");
     expect(value).not.toContain("\u0085");
+    if (name.endsWith(".m4a")) expect(value).toMatch(/^音+\.m4a$/);
   }
 });
 
@@ -370,6 +378,39 @@ it("uploads prepared video bytes rather than the original, preserving the prepar
     new AbortController().signal,
   );
   expect(result.size).toBe(converted.length);
+  expect(calls).toEqual(["/api/relay/prepare-media", "/api/relay/upload"]);
+});
+
+it("converts dropped audio files and uploads them as .m4a", async () => {
+  const source = new File(
+    [new TextEncoder().encode("RIFF\0\0\0\0WAVEfmt ")],
+    "Take 3.wav",
+    { type: "audio/wav" },
+  );
+  const converted = new Uint8Array([
+    0, 0, 0, 24, 102, 116, 121, 112, 105, 115, 111, 109,
+  ]);
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    calls.push(url);
+    if (url.endsWith("/prepare-media"))
+      return new Response(converted, {
+        headers: {
+          "Content-Type": "video/mp4",
+          "Content-Length": String(converted.length),
+        },
+      });
+    expect((init.body as File).name).toBe("Take 3.m4a");
+    return Response.json({
+      ...descriptor,
+      type: "video/mp4",
+      size: converted.length,
+    });
+  });
+  await brokerUpload("/api/relay", origin)(
+    source,
+    new AbortController().signal,
+  );
   expect(calls).toEqual(["/api/relay/prepare-media", "/api/relay/upload"]);
 });
 
@@ -436,10 +477,73 @@ it.each([
     "unsupported media codec: only H.264 video and AAC audio are accepted",
     "codec",
   ],
-  [415, "unsupported container: only MP4 is accepted", "rejected"],
+  [415, "unsupported container: only MP4 is accepted", "type"],
+  [
+    415,
+    "disallowed content type: application/vnd.microsoft.portable-executable",
+    "type",
+  ],
+  [415, "unknown content type", "type"],
+  // Relays older than block/buzz#2006 answer this one with 400.
+  [400, "unknown content type", "type"],
+  // A refusal the relay does not name as a type is not called one.
+  [415, "unsupported", "rejected"],
   [422, "moov atom not at front of file (not fast-start)", "rejected"],
-])("names the relay's %i video rule: %s", async (status, error, code) => {
+  [422, "invalid image data", "rejected"],
+])("names the relay's %i content rule: %s", async (status, error, code) => {
   await expect(
     readUploadResponse(Response.json({ error }, { status })),
   ).rejects.toMatchObject({ code });
+});
+
+it("reads JPEG size only from a well-formed frame header", () => {
+  // SOF0, 8-bit, height 5000, width 6000, one component.
+  const sof = [0xff, 0xc0, 0, 11, 8, 0x13, 0x88, 0x17, 0x70, 1, 1, 0x11, 0];
+  const jpeg = (...segments: number[][]) =>
+    new Uint8Array([0xff, 0xd8, ...segments.flat()]);
+  expect(jpegDimensions(jpeg(sof))).toEqual({ width: 6000, height: 5000 });
+  const app2 = [0xff, 0xe2, 0, 6, 73, 67, 67, 95];
+  expect(jpegDimensions(jpeg(app2, sof))).toEqual({
+    width: 6000,
+    height: 5000,
+  });
+  // Too short to hold a size, zero height, and a standalone EOI.
+  expect(
+    jpegDimensions(jpeg([0xff, 0xc0, 0, 2, 8, 0x17, 0x70, 0x13, 0x88])),
+  ).toBeUndefined();
+  expect(
+    jpegDimensions(jpeg([...sof.slice(0, 5), 0, 0, ...sof.slice(7)])),
+  ).toBeUndefined();
+  expect(jpegDimensions(jpeg([0xff, 0xd9, 0, 2], sof))).toBeUndefined();
+});
+
+it("tells an image over the relay's pixel limit from an oversized file", async () => {
+  await expect(
+    readUploadResponse(
+      Response.json({ error: "image dimensions too large" }, { status: 413 }),
+    ),
+  ).rejects.toMatchObject({ code: "dimensions" });
+  await expect(
+    readUploadResponse(Response.json({ code: "dimensions" }, { status: 413 })),
+  ).rejects.toMatchObject({ code: "dimensions" });
+  await expect(
+    readUploadResponse(
+      Response.json(
+        { error: "file too large: 9 bytes (max 8)" },
+        { status: 413 },
+      ),
+    ),
+  ).rejects.toMatchObject({ code: "size" });
+});
+
+it("lets a cancellation during a 413 body read propagate", async () => {
+  const abort = new DOMException("Cancelled", "AbortError");
+  const body = new ReadableStream({
+    pull() {
+      throw abort;
+    },
+  });
+  await expect(
+    readUploadResponse(new Response(body, { status: 413 })),
+  ).rejects.toBe(abort);
 });

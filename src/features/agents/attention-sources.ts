@@ -57,9 +57,9 @@ export type AttentionProducer = Omit<AttentionSource, "run"> & {
 };
 type SourceObject = AttentionObject & { value: SourceWatch };
 export class AttentionSources {
-  private runs = new Map<
+  private registrations = new Map<
     string,
-    { object: SourceObject; stop: AbortController; done: boolean }
+    { object: SourceObject; type: string; stop: AbortController | undefined }
   >();
   constructor(
     private host: {
@@ -68,9 +68,18 @@ export class AttentionSources {
         object: SourceObject,
         text: string,
         current: () => boolean,
+        /** The relay head the run started from, if any. */
+        revision: string | undefined,
       ): void;
       completed(agent: string, object: SourceObject): boolean;
-      finish(agent: string, object: SourceObject): Promise<void>;
+      /** `revision` is the relay head the run started from, if any. */
+      finish(
+        agent: string,
+        object: SourceObject,
+        revision: string | undefined,
+      ): Promise<void>;
+      /** The relay head of `slug`, when the agent's attention is there. */
+      revision?(agent: string, slug: string): string | undefined;
     },
     private tails = new Map<string, Promise<void>>(),
   ) {}
@@ -78,9 +87,12 @@ export class AttentionSources {
     provider: string,
     source: AttentionProducer,
     agents: readonly Agent[],
+    suspended: (agent: string) => boolean = () => false,
   ) {
     const wanted = new Map<string, { agent: Agent; object: SourceObject }>();
     for (const agent of agents) {
+      // Also while its attention on the relay is not read yet
+      // (`attentionPending`): a run stops then, and starts again once it is.
       if (!agent.attentionEnabled) continue;
       for (const object of Object.values(agent.attention)) {
         const value = object.value;
@@ -98,64 +110,79 @@ export class AttentionSources {
           });
       }
     }
-    for (const [key, run] of this.runs) {
-      if (wanted.get(key)?.object === run.object) continue;
-      run.stop.abort();
-      this.runs.delete(key);
+    for (const [key, registration] of this.registrations) {
+      if (wanted.get(key)?.object === registration.object) continue;
+      this.registrations.delete(key);
+      registration.stop?.abort();
     }
     for (const [key, { agent, object }] of wanted) {
-      if (this.runs.has(key) || this.host.completed(agent.key, object))
-        continue;
-      const run = { object, stop: new AbortController(), done: false };
-      this.runs.set(key, run);
-      const emit = (text: string) => {
-        if (run.stop.signal.aborted || run.done)
-          throw new Error("This source watch is no longer running");
-        if (text.trim())
-          this.host.emit(
-            agent.key,
-            object,
-            text,
-            () => !run.stop.signal.aborted,
-          );
+      const registration = this.registrations.get(key) ?? {
+        object,
+        type: agent.type,
+        stop: undefined,
       };
-      let succeeded = false;
+      this.registrations.set(key, registration);
+      if (registration.type !== agent.type) {
+        registration.stop?.abort();
+        registration.stop = undefined;
+        registration.type = agent.type;
+      }
+      if (
+        suspended(agent.key) ||
+        registration.stop ||
+        this.host.completed(agent.key, object)
+      )
+        continue;
+      const stop = new AbortController();
+      registration.stop = stop;
+      const current = () => this.registrations.get(key) === registration;
+      let finished = false;
+      const revision = this.host.revision?.(agent.key, object.slug);
+      const emit = (text: string) => {
+        if (stop.signal.aborted || finished)
+          throw new Error("This source watch is no longer running");
+        // A harness change stops new output from the old producer. Accepted output belongs to
+        // the registration and remains valid until the watch is invalidated.
+        if (text.trim())
+          this.host.emit(agent.key, object, text, current, revision);
+      };
       const previous = this.tails.get(key);
-      const done = Promise.resolve(previous)
-        .then(async () => {
-          if (run.stop.signal.aborted || this.host.completed(agent.key, object))
+      const done = Promise.resolve(previous).then(async () => {
+        try {
+          if (stop.signal.aborted || this.host.completed(agent.key, object))
             return;
           await source.run({
             id: object.slug,
             agent: agent.key,
             watch: object.value,
-            signal: run.stop.signal,
+            signal: stop.signal,
             emit,
           });
-          succeeded = true;
-        })
-        .catch((error) => {
-          if (!run.stop.signal.aborted)
-            console.warn(`Attention source ${provider} failed`, error);
-        })
-        .finally(async () => {
-          run.done = true;
-          if (succeeded && !run.stop.signal.aborted)
+          finished = true;
+          if (!stop.signal.aborted)
             await this.host
-              .finish(agent.key, object)
+              .finish(agent.key, object, revision)
               .catch((error) =>
                 console.warn(
                   "Attention source completion was not saved",
                   error,
                 ),
               );
+        } catch (error) {
+          if (!stop.signal.aborted)
+            console.warn(`Attention source ${provider} failed`, error);
+        } finally {
+          finished = true;
           if (this.tails.get(key) === done) this.tails.delete(key);
-        });
+        }
+      });
       this.tails.set(key, done);
     }
   }
   stop() {
-    for (const run of this.runs.values()) run.stop.abort();
-    this.runs.clear();
+    const registrations = this.registrations;
+    this.registrations = new Map();
+    for (const registration of registrations.values())
+      registration.stop?.abort();
   }
 }

@@ -1,3 +1,10 @@
+import { eventDto } from "../../src/features/relay/events";
+import { createNavigationController } from "../../src/features/navigation/controller";
+import { createMemoryHistory } from "../../src/features/navigation/history";
+import {
+  forwardBody,
+  forwardTag,
+} from "../../src/features/relay/forwarded-message";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 // A second source consumer: ordinary prop changes, no caller remount keys.
 // Real React/session/outbox; local ephemeral signed events, never a live broker.
@@ -14,9 +21,9 @@ import { VideoPlayer } from "../../src/features/messages/VideoPlayer";
 import { MediaReviewViewer } from "../../src/features/messages/MediaReviewViewer";
 import { ChannelTimeline } from "../../src/features/messages/ChannelTimeline";
 import styles from "../../src/features/messages/Messages.module.css";
+import { ForwardMessageProvider } from "../../src/features/messages/ForwardMessage";
 import { createRelaySession } from "../../src/features/relay/session";
 import { PublishRejected } from "../../src/features/relay/outbox";
-import { threadReference } from "../../src/features/relay/threads";
 import {
   keypair,
   message,
@@ -24,6 +31,7 @@ import {
   profile,
   roster,
   signed,
+  threadWindowPage,
 } from "../../src/features/relay/testing";
 import type { ReadFilter, RelayEvent } from "../../src/features/relay/events";
 import type { Attachment } from "../../src/features/relay/contracts";
@@ -31,6 +39,10 @@ import "../../src/shared/styles/globals.css";
 
 const strictWindows = new URLSearchParams(location.search).has("threadWindow");
 const nestedWindow = new URLSearchParams(location.search).has("nestedWindow");
+// The thread's height in px. Without it the thread is as tall as its content
+// allows, which a journey cannot set.
+const threadHeight =
+  Number(new URLSearchParams(location.search).get("threadHeight")) || undefined;
 // A long conversation name above the thread, as an Inbox tab would supply.
 const threadParent = new URLSearchParams(location.search).has("threadParent")
   ? {
@@ -39,12 +51,8 @@ const threadParent = new URLSearchParams(location.search).has("threadParent")
       open: () => report.parentOpens++,
     }
   : undefined;
-const channelOne = strictWindows
-  ? "00000000-0000-0000-0000-000000000001"
-  : "one";
-const channelTwo = strictWindows
-  ? "00000000-0000-0000-0000-000000000002"
-  : "two";
+const channelOne = "one";
+const channelTwo = "two";
 const context = new Context();
 const plugins = createPluginManager(context, {
   bundled: [],
@@ -62,13 +70,52 @@ const replyAttachment = {
   url: "https://fixture.test/media/reply.png",
   kind: "image",
 } as const satisfies Attachment;
+const forwarded = new URLSearchParams(location.search).has("forwarded");
+const forwardSnapshot = {
+  id: "f".repeat(64),
+  channelId: "unreadable-source",
+  authorId: agent.pubkey,
+  authorName: "Original Author",
+  attachmentUrls: [
+    ...media.map(({ url }) => url),
+    "https://fixture.test/media/markdown.svg",
+  ],
+  createdAt: 1700000000,
+  mentionLabels: [{ id: "e".repeat(64), names: ["A*B*"] }],
+  content:
+    `@A*B* (${"e".repeat(64)}) [Reference](https://example.org/reference)\n\n` +
+    Array.from(
+      { length: 30 },
+      (_, index) =>
+        `Paragraph ${index + 1}: **Copied message content** with formatting.`,
+    ).join("\n\n") +
+    "\n\n![Markdown image](https://fixture.test/media/markdown.svg)",
+};
 const roots = [
   signed(viewer, {
     kind: 9,
-    content: "First root",
+    content: forwarded
+      ? forwardBody(forwardSnapshot, "A note from the forwarder")
+      : "First root",
     created_at: 1,
     tags: [
       ["h", channelOne],
+      ...(forwarded
+        ? [
+            forwardTag(forwardSnapshot),
+            [
+              "imeta",
+              "url https://fixture.test/media/forwarder.png",
+              "m image/png",
+              "filename ForwardersEvidence.png",
+            ],
+            [
+              "imeta",
+              "url https://fixture.test/media/markdown.svg",
+              "m image/svg+xml",
+            ],
+          ]
+        : []),
       ...media.map((item) => ["imeta", `url ${item.url}`, "m image/png"]),
     ],
   }),
@@ -80,8 +127,10 @@ function channelOf(event: RelayEvent) {
   if (!id) throw new Error("Missing fixture channel");
   return id;
 }
+const count = forwarded ? 1 : strictWindows ? 303 : 9;
+const markdownIndex = strictWindows ? 59 : count - 1;
 const replies = roots.flatMap((root) =>
-  Array.from({ length: strictWindows ? 303 : 60 }, (_, i) =>
+  Array.from({ length: count }, (_, i) =>
     i === 0 && root === roots[0]
       ? signed(viewer, {
           kind: 9,
@@ -96,7 +145,7 @@ const replies = roots.flatMap((root) =>
       : message(
           viewer,
           channelOf(root),
-          i === 59 && root === roots[0]
+          i === markdownIndex && root === roots[0]
             ? `## Markdown reply
 **Bold**, *italic*, and ~~done~~
 
@@ -126,7 +175,7 @@ const message = "${"wide-content-".repeat(35)}";
           10 + i,
           [
             ["e", root.id, "", "reply"],
-            ...(i === 59 && root === roots[0]
+            ...(i === markdownIndex && root === roots[0]
               ? ([
                   ["emoji", "_lead", "https://emoji.test/lead.png"],
                   ["emoji", "trail_", "https://emoji.test/trail.png"],
@@ -157,6 +206,10 @@ if (nestedWindow && nestedParent && nestedChild) {
   );
   replies.splice(293, 1, child);
 }
+// A visit to the nested child itself, as a link to that reply opens it.
+const exactChild = new URLSearchParams(location.search).has("exactChild")
+  ? replies[293]?.id
+  : undefined;
 const exactReaction = signed(viewer, {
   kind: 7,
   content: "👍",
@@ -193,6 +246,8 @@ function createClipboardGate() {
 const report = {
   pages: [] as string[],
   filters: [] as ReadFilter[],
+  // Thread window pages answered, as `filters` counts those asked for.
+  answered: 0,
   signings: [] as string[],
   publications: [] as RelayEvent[],
   links: [] as string[],
@@ -202,15 +257,20 @@ const report = {
 };
 let incoming = (_events: readonly RelayEvent[]) => {};
 let established = (_channels: string) => {};
+let liveState = (_snapshot: {
+  status: "connected" | "retrying";
+  routes: readonly [];
+}) => {};
 let holdRepair: (() => void) | undefined;
 let repairGate = false;
 let failRepair = false;
 const rejected = new Set<string>();
 let releaseOlderPage: (() => void) | undefined;
-let holdOlderPage = false;
-let failOlderPages = 0;
-let failLegacyContinuation = new URLSearchParams(location.search).has(
-  "failLegacyContinuation",
+// The thread reads the page that holds the parent of a loaded reply on its own,
+// so a journey that holds or fails that read says so before the thread opens.
+let holdOlderPage = new URLSearchParams(location.search).has("holdOlderPage");
+let failOlderPages = Number(
+  new URLSearchParams(location.search).get("failOlderPages") ?? 0,
 );
 const owner = createRelaySession({
   scope: "https://fixture.test",
@@ -219,13 +279,17 @@ const owner = createRelaySession({
   media: (url) => {
     if (url.startsWith("https://emoji.test/"))
       return "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
-    return media.some((item) => item.url === url) || url.endsWith("reply.png")
+    return media.some((item) => item.url === url) ||
+      url.endsWith("reply.png") ||
+      url.endsWith("forwarder.png")
       ? `/api/relay/media?url=${encodeURIComponent(url)}`
       : undefined;
   },
   subscribe(callbacks) {
     incoming = callbacks.receive;
     established = callbacks.established;
+    liveState = callbacks.state;
+    callbacks.state({ status: "connected", routes: [] });
     return { update() {}, retry() {}, dispose() {} };
   },
   async query(filters) {
@@ -235,7 +299,15 @@ const owner = createRelaySession({
           if (filter.kinds?.includes(39002) || filter.kinds?.includes(39000))
             return [
               roster(relay, channelOne, [viewer.pubkey]),
-              metadata(relay, channelOne, "One"),
+              metadata(
+                relay,
+                channelOne,
+                "One",
+                1700000000,
+                new URLSearchParams(location.search).has("privateForward")
+                  ? [["private"]]
+                  : [],
+              ),
               roster(relay, channelTwo, [viewer.pubkey]),
               metadata(relay, channelTwo, "Two"),
             ];
@@ -267,109 +339,39 @@ const owner = createRelaySession({
                     name === "e" && filter["#e"]?.includes(value),
                 ),
             );
-          if (filter.depth_limit) {
+          if (filter.thread_window) {
             const rootId = filter["#e"]?.[0];
             if (!rootId) throw new Error("Missing fixture thread root");
             report.pages.push(rootId);
             report.filters.push(filter);
-            if (filter.thread_window) {
-              if (holdOlderPage && filter.until !== undefined) {
-                await new Promise<void>((resolve) => {
-                  releaseOlderPage = resolve;
-                });
-                holdOlderPage = false;
-                releaseOlderPage = undefined;
-              }
-              if (filter.until !== undefined && failOlderPages > 0) {
-                failOlderPages--;
-                throw new Error("Older page failed");
-              }
-              const eligible = events
-                .filter(
-                  (event) =>
-                    threadReference(event)?.rootId === rootId &&
-                    (filter.until === undefined ||
-                      event.created_at < filter.until ||
-                      (event.created_at === filter.until &&
-                        event.id > (filter.before_id ?? ""))),
-                )
-                .sort(
-                  (a, b) =>
-                    b.created_at - a.created_at || a.id.localeCompare(b.id),
-                );
-              const page = eligible.slice(0, filter.limit);
-              const last = page.at(-1);
-              const canonical = JSON.stringify([
-                "tw",
-                1,
-                "older",
-                "fixture.test",
-                viewer.pubkey,
-                filter["#h"]?.[0],
-                rootId,
-                filter.limit,
-                100,
-                [9, 40002],
-                filter.until === undefined
-                  ? null
-                  : [filter.until, filter.before_id],
-                true,
-              ]);
-              const digest = [
-                ...new Uint8Array(
-                  await crypto.subtle.digest(
-                    "SHA-256",
-                    new TextEncoder().encode(canonical),
-                  ),
-                ),
-              ]
-                .map((byte) => byte.toString(16).padStart(2, "0"))
-                .join("");
-              return [
-                ...page,
-                signed(relay, {
-                  kind: 39007,
-                  tags: [
-                    ["d", `tw:1:${digest}`],
-                    ["h", channelOf(roots[0])],
-                    ["e", rootId],
-                  ],
-                  content: JSON.stringify({
-                    version: 1,
-                    direction: "older",
-                    has_more: eligible.length > page.length,
-                    next_cursor:
-                      eligible.length > page.length && last
-                        ? { created_at: last.created_at, id: last.id }
-                        : null,
-                  }),
-                }),
-              ];
+            if (holdOlderPage && filter.until !== undefined) {
+              await new Promise<void>((resolve) => {
+                releaseOlderPage = resolve;
+              });
+              holdOlderPage = false;
+              releaseOlderPage = undefined;
             }
-            if (failLegacyContinuation && filter.thread_cursor !== undefined) {
-              failLegacyContinuation = false;
-              throw new Error("Legacy continuation failed");
+            if (filter.until !== undefined && failOlderPages > 0) {
+              failOlderPages--;
+              throw new Error("Older page failed");
             }
-            return events
-              .filter((event) => {
-                if (threadReference(event)?.rootId !== rootId) return false;
-                return (
-                  filter.thread_cursor === undefined ||
-                  event.created_at > filter.thread_cursor ||
-                  (event.created_at === filter.thread_cursor &&
-                    event.id > (filter.thread_cursor_id ?? ""))
-                );
-              })
-              .sort(
-                (a, b) =>
-                  a.created_at - b.created_at || a.id.localeCompare(b.id),
-              )
-              .slice(0, filter.limit);
+            const page = await threadWindowPage(
+              { relay, scope: "https://fixture.test", viewer: viewer.pubkey },
+              filter,
+              events,
+            );
+            report.answered++;
+            return page;
           }
           return [];
         }),
       )
-    ).flat();
+    )
+      .flat()
+      .map((event) => (forwarded ? eventDto(event) : event));
+  },
+  openDirectMessage: async () => {
+    throw new Error("Fixture does not open DMs");
   },
   writer: {
     kinds: [5, 7, 9],
@@ -413,11 +415,43 @@ Object.assign(window, {
     releaseReconnectRepair() {
       holdRepair?.();
     },
+    dropStream() {
+      liveState({ status: "retrying", routes: [] });
+    },
+    reconnectStream() {
+      failRepair = false;
+      repairGate = false;
+      holdRepair?.();
+      liveState({ status: "connected", routes: [] });
+      established(channelOne);
+    },
     async activate() {
       await plugins.retry();
     },
     extensionsActive() {
       return extensions.inline.snapshot().map((entry) => entry.id);
+    },
+    copiedForward: { text: "", html: "" },
+    forwardClipboard() {
+      class FixtureClipboardItem {
+        constructor(readonly items: Record<string, Blob>) {}
+      }
+      Object.defineProperty(window, "ClipboardItem", {
+        configurable: true,
+        value: FixtureClipboardItem,
+      });
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          write: async (items: FixtureClipboardItem[]) => {
+            const item = items[0];
+            window.messagesFixture.copiedForward = {
+              text: await item.items["text/plain"].text(),
+              html: await item.items["text/html"].text(),
+            };
+          },
+        },
+      });
     },
     imageClipboard(outcome: "success" | "failure", mode?: "deferred") {
       const clipboardGate = createClipboardGate();
@@ -450,7 +484,7 @@ Object.assign(window, {
           ? signed(agent, {
               kind,
               content: JSON.stringify({ content }),
-              created_at: 2_000,
+              created_at: 2_001,
               tags: [
                 ["h", channelOne],
                 ["e", roots[0].id, "", "reply"],
@@ -461,6 +495,7 @@ Object.assign(window, {
             ]);
       events.push(event);
       incoming([event]);
+      return event.id;
     },
     live() {
       const event = message(viewer, channelOne, "Live reply", 1000, [
@@ -468,6 +503,20 @@ Object.assign(window, {
       ]);
       events.push(event);
       incoming([event]);
+    },
+    // The ids of a root's direct replies, in the order a thread shows them.
+    replyIds(rootId: string) {
+      return events
+        .filter(
+          (event) =>
+            (event.kind === 9 || event.kind === 40002) &&
+            event.tags.some(
+              (tag) =>
+                tag[0] === "e" && tag[1] === rootId && tag[3] === "reply",
+            ),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .map((event) => event.id);
     },
     styles,
   },
@@ -505,7 +554,7 @@ function PortraitVideoFixture() {
 function Fixture() {
   useKeyboardFocusVisibility();
   const [selected, select] = useState(0),
-    [scope, setScope] = useState("fixture"),
+    [scope, setScope] = useState(forwarded ? owner.session.scope : "fixture"),
     [tableMarkdown, setTableMarkdown] = useState(
       "| Path | Purpose |\n| --- | --- |\n| `~/.local/share/xyz.block.buzz` | App data and plugin storage |",
     ),
@@ -514,6 +563,23 @@ function Fixture() {
   const root = roots[selected];
   if (!root) throw new Error("Missing fixture selection");
   const channelId = channelOf(root);
+  const thread = (
+    <ThreadPanel
+      extensions={extensions}
+      session={owner.session}
+      scope={scope}
+      channelId={channelId}
+      channelName={channelId}
+      messageId={exactChild ?? root.id}
+      revealSelected={exactChild !== undefined}
+      close={() => select(0)}
+      parent={threadParent}
+      onOpenLink={(url) => {
+        report.links.push(url);
+        return !url.includes("unhandled");
+      }}
+    />
+  );
   return (
     <>
       <div style={{ display: "flex", width: 900, height: 240 }}>
@@ -566,7 +632,7 @@ function Fixture() {
         />
         {roots.map((root, i) => (
           <button key={root.id} type="button" onClick={() => select(i)}>
-            {root.content}
+            {forwarded && i === 0 ? "Forwarded example" : root.content}
           </button>
         ))}
         <button
@@ -589,33 +655,33 @@ function Fixture() {
       <div
         style={{
           display: "grid",
-          gridTemplateColumns: "1fr 440px",
+          gridTemplateColumns: forwarded ? "minmax(0, 1fr)" : "1fr 440px",
           height: "80vh",
         }}
       >
-        <MessageComposer
-          extensions={extensions}
-          session={owner.session}
-          scope={scope}
-          channelId={channelId}
-          channelName={channelId}
-        />
-        {!review && (
-          <ThreadPanel
+        {!forwarded && (
+          <MessageComposer
             extensions={extensions}
             session={owner.session}
             scope={scope}
             channelId={channelId}
             channelName={channelId}
-            messageId={root.id}
-            close={() => select(0)}
-            parent={threadParent}
-            onOpenLink={(url) => {
-              report.links.push(url);
-              return !url.includes("unhandled");
-            }}
           />
         )}
+        {!review &&
+          (threadHeight ? (
+            <div
+              style={{
+                display: "grid",
+                gridTemplateRows: "minmax(0, 1fr)",
+                height: threadHeight,
+              }}
+            >
+              {thread}
+            </div>
+          ) : (
+            thread
+          ))}
       </div>
       {review && (
         <MediaReviewViewer
@@ -640,6 +706,12 @@ function Fixture() {
     </>
   );
 }
+const navigationController = createNavigationController(createMemoryHistory());
+navigationController.navigation.subscribe(() => {
+  const state = navigationController.navigation.snapshot();
+  if (state.status === "opening")
+    navigationController.complete(state.attempt, { status: "opened" });
+});
 const container = document.getElementById("root");
 if (!container) throw new Error("Missing fixture container");
 createRoot(container).render(
@@ -648,7 +720,14 @@ createRoot(container).render(
       {new URLSearchParams(location.search).has("portraitVideo") ? (
         <PortraitVideoFixture />
       ) : (
-        <Fixture />
+        <ForwardMessageProvider
+          session={owner.session}
+          scope={owner.session.scope}
+          navigation={navigationController.navigation}
+          renderDialog
+        >
+          <Fixture />
+        </ForwardMessageProvider>
       )}
     </ToastProvider>
   </StrictMode>,

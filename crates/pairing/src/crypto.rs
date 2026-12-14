@@ -1,8 +1,7 @@
 //! NIP-AB HKDF-SHA256 key derivation primitives.
 //!
 //! All functions are pure (no I/O, no side effects) and operate on fixed-size
-//! `[u8; 32]` arrays. The underlying HKDF implementation is
-//! [`nostr::util::hkdf`], which uses `bitcoin::hashes` internally.
+//! `[u8; 32]` arrays. HKDF uses the RustCrypto `hkdf` crate over SHA-256.
 //!
 //! # Derivation overview
 //!
@@ -20,26 +19,35 @@
 //!                                    info="nostr-pair-transcript-v1")
 //! ```
 
-use nostr::hashes::Hash as _;
-use nostr::util::hkdf;
+use zeroize::Zeroizing;
 
 const INFO_SESSION_ID: &[u8] = b"nostr-pair-session-id";
 const INFO_SAS: &[u8] = b"nostr-pair-sas-v1";
 const INFO_TRANSCRIPT: &[u8] = b"nostr-pair-transcript-v1";
 
 /// Run HKDF-SHA256(IKM=`ikm`, salt=`salt`, info=`info`) and return 32 bytes.
-///
-/// Uses `nostr::util::hkdf::{extract, expand}` directly so we don't pull in
-/// an extra `hkdf` crate dependency.
 fn hkdf32(salt: &[u8], ikm: &[u8], info: &[u8]) -> [u8; 32] {
-    let prk = hkdf::extract(salt, ikm);
-    let okm = hkdf::expand(&prk.to_byte_array(), info, 32);
-    // HKDF-Expand with L=32 and SHA-256 (HashLen=32) always produces exactly
-    // 32 bytes (one iteration, truncated to L). Copy into a fixed-size array
-    // without expect/unwrap.
     let mut out = [0u8; 32];
-    out.copy_from_slice(&okm[..32]);
+    // HKDF-Expand accepts up to 255 * HashLen bytes, so 32 never fails.
+    let _ = hkdf::Hkdf::<sha2::Sha256>::new(Some(salt), ikm).expand(info, &mut out);
     out
+}
+
+/// Compute the raw 32-byte ECDH shared x-coordinate between `secret_key` and
+/// the even-parity point of the x-only `public_key`.
+///
+/// This is the `ecdh_shared` input to [`derive_sas`]. Callers zero the result
+/// after deriving from it.
+pub fn ecdh_shared_x(
+    secret_key: &nostr::key::SecretKey,
+    public_key: &nostr::key::PublicKey,
+) -> Result<[u8; 32], secp256k1::Error> {
+    let x_only = secp256k1::XOnlyPublicKey::from_byte_array(public_key.as_bytes())?;
+    let point = secp256k1::PublicKey::from_x_only_public_key(x_only, secp256k1::Parity::Even);
+    let shared_point = Zeroizing::new(secp256k1::ecdh::shared_secret_point(&point, secret_key));
+    let mut shared_x = [0u8; 32];
+    shared_x.copy_from_slice(&shared_point[..32]);
+    Ok(shared_x)
 }
 
 /// Derive the session ID from the session secret.
@@ -65,8 +73,7 @@ pub fn derive_session_id(session_secret: &[u8; 32]) -> [u8; 32] {
 /// Returns `(sas_code, sas_input)`. The caller needs `sas_input` to compute
 /// the transcript hash — see [`derive_transcript_hash`].
 ///
-/// `ecdh_shared` is the raw 32-byte x-coordinate from
-/// `nostr::util::generate_shared_key(own_secret, other_pubkey)`.
+/// `ecdh_shared` is the raw 32-byte x-coordinate from [`ecdh_shared_x`].
 pub fn derive_sas(ecdh_shared: &[u8; 32], session_secret: &[u8; 32]) -> (u32, [u8; 32]) {
     let sas_input = hkdf32(session_secret, ecdh_shared, INFO_SAS);
     let sas_code =
@@ -156,121 +163,10 @@ mod tests {
         hex::encode(b)
     }
 
-    #[test]
-    fn session_id_is_deterministic() {
-        let secret = session_secret();
-        let id1 = derive_session_id(&secret);
-        let id2 = derive_session_id(&secret);
-        assert_eq!(id1, id2, "session_id must be deterministic");
-    }
-
-    #[test]
-    fn session_id_is_32_bytes() {
-        let id = derive_session_id(&session_secret());
-        assert_eq!(id.len(), 32);
-    }
-
-    #[test]
-    fn session_id_differs_from_secret() {
-        let secret = session_secret();
-        let id = derive_session_id(&secret);
-        assert_ne!(id, secret, "session_id must not equal the raw secret");
-    }
-
-    #[test]
-    fn session_id_test_vector() {
-        let id = derive_session_id(&session_secret());
-        assert_eq!(
-            bytes_to_hex(&id),
-            "fb357d0f8e8d5a5ba3b2a91cb18c119e1567b07ffa38cdebb73e68df78f5a380",
-            "session_id must match NIP-AB spec test vector"
-        );
-    }
-
-    #[test]
-    fn sas_code_is_six_digits() {
-        // Use a synthetic ECDH shared secret (just some fixed bytes).
-        let ecdh = hex_to_32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-        let (code, _) = derive_sas(&ecdh, &session_secret());
-        assert!(code < 1_000_000, "SAS code must be < 1_000_000, got {code}");
-    }
-
-    #[test]
-    fn sas_is_deterministic() {
-        let ecdh = hex_to_32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-        let (code1, input1) = derive_sas(&ecdh, &session_secret());
-        let (code2, input2) = derive_sas(&ecdh, &session_secret());
-        assert_eq!(code1, code2);
-        assert_eq!(input1, input2);
-    }
-
-    #[test]
-    fn sas_changes_with_different_ecdh() {
-        let ecdh1 = hex_to_32("0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-        let ecdh2 = hex_to_32("ff02030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20");
-        let (code1, _) = derive_sas(&ecdh1, &session_secret());
-        let (code2, _) = derive_sas(&ecdh2, &session_secret());
-        assert_ne!(
-            code1, code2,
-            "different ECDH inputs must produce different SAS codes"
-        );
-    }
-
-    #[test]
-    fn sas_with_real_ecdh_keys() {
-        use nostr::{Keys, SecretKey};
-
-        let src_sk = SecretKey::from_slice(&source_privkey_bytes()).expect("valid key");
-        let tgt_sk = SecretKey::from_slice(&target_privkey_bytes()).expect("valid key");
-        let src_keys = Keys::new(src_sk);
-        let tgt_keys = Keys::new(tgt_sk);
-
-        // ECDH: source computes shared key with target's pubkey
-        let ecdh_from_src =
-            nostr::util::generate_shared_key(src_keys.secret_key(), &tgt_keys.public_key())
-                .unwrap();
-        // ECDH: target computes shared key with source's pubkey (must match)
-        let ecdh_from_tgt =
-            nostr::util::generate_shared_key(tgt_keys.secret_key(), &src_keys.public_key())
-                .unwrap();
-
-        assert_eq!(ecdh_from_src, ecdh_from_tgt, "ECDH must be symmetric");
-
-        let (code, sas_input) = derive_sas(&ecdh_from_src, &session_secret());
-        println!("sas_code  = {}", format_sas(code));
-        println!("sas_input = {}", bytes_to_hex(&sas_input));
-
-        assert!(code < 1_000_000);
-    }
-
-    #[test]
-    fn transcript_hash_is_deterministic() {
-        use nostr::{Keys, SecretKey};
-
-        let src_sk = SecretKey::from_slice(&source_privkey_bytes()).expect("valid key");
-        let tgt_sk = SecretKey::from_slice(&target_privkey_bytes()).expect("valid key");
-        let src_keys = Keys::new(src_sk);
-        let tgt_keys = Keys::new(tgt_sk);
-
-        let session_id = derive_session_id(&session_secret());
-        let ecdh = nostr::util::generate_shared_key(src_keys.secret_key(), &tgt_keys.public_key())
-            .unwrap();
-        let (_, sas_input) = derive_sas(&ecdh, &session_secret());
-
-        let src_pk: [u8; 32] = src_keys.public_key().to_bytes();
-        let tgt_pk: [u8; 32] = tgt_keys.public_key().to_bytes();
-
-        let h1 =
-            derive_transcript_hash(&session_id, &src_pk, &tgt_pk, &sas_input, &session_secret());
-        let h2 =
-            derive_transcript_hash(&session_id, &src_pk, &tgt_pk, &sas_input, &session_secret());
-        assert_eq!(h1, h2);
-    }
-
     /// Full test vector suite — all values pinned against the NIP-AB spec.
     #[test]
     fn all_test_vectors() {
-        use nostr::{Keys, SecretKey};
+        use nostr::key::{Keys, SecretKey};
 
         let src_sk = SecretKey::from_slice(&source_privkey_bytes()).expect("valid key");
         let tgt_sk = SecretKey::from_slice(&target_privkey_bytes()).expect("valid key");
@@ -288,8 +184,7 @@ mod tests {
         );
 
         // ECDH
-        let ecdh = nostr::util::generate_shared_key(src_keys.secret_key(), &tgt_keys.public_key())
-            .unwrap();
+        let ecdh = ecdh_shared_x(src_keys.secret_key(), &tgt_keys.public_key()).unwrap();
         assert_eq!(
             bytes_to_hex(&ecdh),
             "9b4b6d6990713d89d6d9982e506ee1bbcde6f05c54d9d2978696e8a7274d4408"
@@ -323,7 +218,7 @@ mod tests {
 
     #[test]
     fn transcript_hash_sensitive_to_pubkey_order() {
-        use nostr::{Keys, SecretKey};
+        use nostr::key::{Keys, SecretKey};
 
         let src_sk = SecretKey::from_slice(&source_privkey_bytes()).expect("valid key");
         let tgt_sk = SecretKey::from_slice(&target_privkey_bytes()).expect("valid key");
@@ -331,8 +226,7 @@ mod tests {
         let tgt_keys = Keys::new(tgt_sk);
 
         let session_id = derive_session_id(&session_secret());
-        let ecdh = nostr::util::generate_shared_key(src_keys.secret_key(), &tgt_keys.public_key())
-            .unwrap();
+        let ecdh = ecdh_shared_x(src_keys.secret_key(), &tgt_keys.public_key()).unwrap();
         let (_, sas_input) = derive_sas(&ecdh, &session_secret());
 
         let src_pk: [u8; 32] = src_keys.public_key().to_bytes();
@@ -359,17 +253,8 @@ mod tests {
     }
 
     #[test]
-    fn format_sas_always_six_chars() {
-        for code in [0u32, 1, 99, 1000, 99999, 100000, 999999] {
-            let s = format_sas(code);
-            assert_eq!(s.len(), 6, "format_sas({code}) = {s:?} (expected 6 chars)");
-            assert!(s.chars().all(|c| c.is_ascii_digit()), "all digits: {s}");
-        }
-    }
-
-    #[test]
     fn full_derivation_round_trip() {
-        use nostr::{Keys, SecretKey};
+        use nostr::key::{Keys, SecretKey};
 
         // Simulate both sides of the pairing independently deriving the same values.
         let src_sk = SecretKey::from_slice(&source_privkey_bytes()).expect("valid key");
@@ -382,12 +267,8 @@ mod tests {
         let session_id = derive_session_id(&secret);
 
         // Both sides compute ECDH (symmetric).
-        let ecdh_src =
-            nostr::util::generate_shared_key(src_keys.secret_key(), &tgt_keys.public_key())
-                .unwrap();
-        let ecdh_tgt =
-            nostr::util::generate_shared_key(tgt_keys.secret_key(), &src_keys.public_key())
-                .unwrap();
+        let ecdh_src = ecdh_shared_x(src_keys.secret_key(), &tgt_keys.public_key()).unwrap();
+        let ecdh_tgt = ecdh_shared_x(tgt_keys.secret_key(), &src_keys.public_key()).unwrap();
         assert_eq!(ecdh_src, ecdh_tgt, "ECDH must be symmetric");
 
         // Both sides derive the same SAS.

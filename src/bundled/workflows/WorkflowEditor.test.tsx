@@ -5,6 +5,7 @@ import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, test, vi } from "vitest";
 import { WorkflowEditor } from "./WorkflowEditor";
+import { WorkflowMentionMembers } from "./WorkflowMessageText";
 import { fixtureYaml } from "./fixtures";
 import { parse } from "yaml";
 
@@ -47,7 +48,7 @@ test("names the create switch for configuration enablement", async () => {
   const user = userEvent.setup();
   await user.click(screen.getByRole("button", { name: "Close inspector" }));
   const toggle = screen.getByRole("switch", {
-    name: "Enabled in configuration",
+    name: "Enabled",
   });
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
@@ -61,7 +62,7 @@ test("titles the dialog with the name and applies header changes only on save", 
   render(<Example onSave={save} />);
   expect(screen.getByRole("dialog", { name: "Message helper" })).toBeVisible();
   const toggle = screen.getByRole("switch", {
-    name: "Enabled in configuration",
+    name: "Enabled",
   });
   expect(toggle).not.toBeChecked();
   await user.click(toggle);
@@ -111,11 +112,10 @@ test.each([false, true])(
     );
     expect(screen.getByText("Configuration details")).toBeVisible();
     const toggle = screen.getByRole("switch", {
-      name: "Enabled in configuration",
+      name: "Enabled",
     });
-    expect(toggle).toHaveAccessibleDescription(
-      "Configuration changes apply on save. Turning off does not confirm runs have stopped or cancel active runs.",
-    );
+    // Nothing stops this switch, and the editor holds no run history here.
+    expect(toggle).not.toHaveAccessibleDescription();
     await user.click(toggle);
     expect(toggle).toBeChecked();
     expect(
@@ -154,7 +154,7 @@ test.each([
     expect(name).toBeDisabled();
     expect(name).toHaveAccessibleDescription(reason);
     const toggle = screen.getByRole("switch", {
-      name: "Enabled in configuration",
+      name: "Enabled",
     });
     expect(toggle).toHaveAttribute("aria-disabled", "true");
     expect(toggle).toHaveAccessibleDescription(reason);
@@ -164,9 +164,10 @@ test.each([
   rerender(
     <WorkflowEditor yaml={fixtureYaml} onChange={change} onSave={vi.fn()} />,
   );
-  expect(
-    screen.getByRole("switch", { name: "Enabled in configuration" }),
-  ).not.toHaveAttribute("aria-disabled", "true");
+  expect(screen.getByRole("switch", { name: "Enabled" })).not.toHaveAttribute(
+    "aria-disabled",
+    "true",
+  );
   expect(screen.getByRole("textbox", { name: "Workflow name" })).toBeEnabled();
   expect(screen.queryByText(reason)).not.toBeInTheDocument();
 });
@@ -280,9 +281,7 @@ test("YAML errors replace help, retain the draft and restore help after recovery
 
 test("a readable definition without enabled retains its default on state", () => {
   render(<Example initial={fixtureYaml.replace("enabled: false\n", "")} />);
-  expect(
-    screen.getByRole("switch", { name: "Enabled in configuration" }),
-  ).toBeChecked();
+  expect(screen.getByRole("switch", { name: "Enabled" })).toBeChecked();
 });
 
 test("valid advanced YAML stays valid when Form mode cannot represent it", async () => {
@@ -293,9 +292,7 @@ test("valid advanced YAML stays valid when Form mode cannot represent it", async
   expect(screen.getByRole("alert")).toBeInTheDocument();
   expect(yaml).not.toHaveAttribute("aria-invalid", "true");
   expect(yaml).toHaveAccessibleDescription(/Original text is kept/);
-  expect(
-    screen.getByRole("switch", { name: "Enabled in configuration" }),
-  ).toBeVisible();
+  expect(screen.getByRole("switch", { name: "Enabled" })).toBeVisible();
   expect(screen.getByRole("button", { name: "Save changes" })).toBeEnabled();
 });
 
@@ -513,4 +510,42 @@ test("opening an existing workflow focuses its heading without running or saving
   await userEvent.setup().keyboard("{Enter}");
   expect(run).not.toHaveBeenCalled();
   expect(save).not.toHaveBeenCalled();
+});
+
+test("warns while editing when the relay limits agent mentions to the owner's runs", () => {
+  const yaml = `name: Review
+trigger:
+  on: reaction_added
+steps:
+  - id: say
+    action: send_message
+    text: "@Builder review this"
+`;
+  const editor = (agentMentions?: "any" | "owner") => (
+    <WorkflowMentionMembers.Provider
+      value={[
+        {
+          pubkey: "a".repeat(64),
+          name: "Builder",
+          label: "Builder",
+          agent: true,
+        },
+      ]}
+    >
+      <WorkflowEditor
+        yaml={yaml}
+        onChange={() => {}}
+        onSave={() => {}}
+        agentMentions={agentMentions}
+      />
+    </WorkflowMentionMembers.Provider>
+  );
+  const { rerender } = render(editor("owner"));
+  expect(
+    screen.getByText(
+      /Agents you mention respond only when you start this workflow/,
+    ),
+  ).toBeInTheDocument();
+  rerender(editor());
+  expect(screen.queryByText(/Agents you mention/)).not.toBeInTheDocument();
 });

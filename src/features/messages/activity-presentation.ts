@@ -1,5 +1,7 @@
-import { useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { isStableArray } from "../../shared/freeze-array.ts";
 import type { ChannelMessage } from "../relay/contracts";
+import { useChannelActivitySubscription } from "../agents/use-channel-agent-activity";
 import type { RelaySession } from "../relay/session";
 import { requestWork, isSettledWork } from "../agents/request-work";
 import { continuesMessageGroup } from "./message-grouping";
@@ -26,6 +28,8 @@ export type ActivityPresentation = ActivityRun & {
   liveParticipants: string[];
   /** Agents whose current work or outcome this group can actually present. */
   presentedParticipants: string[];
+  /** Agents whose current work this group presents as their working cue. */
+  workingParticipants: string[];
   working: boolean;
   /** Latest recorded update belonging to a participant still working here. */
   workingUpdate: ChannelMessage | undefined;
@@ -35,55 +39,55 @@ export type ActivityRowPresentation = {
   requestId: string | undefined;
   active: boolean;
   ownsLive: boolean;
+  /** A newer message follows this row's run, so the conversation keeps its cue. */
+  followed?: boolean;
   /** Keep a failure's author visible in history shared with other agents. */
   showAuthor?: boolean;
   container: "history" | "bubble" | "standalone";
 };
-const noSubscribe = () => () => {};
-
-const sameItems = <T>(a: readonly T[], b: readonly T[]) =>
-  a.length === b.length && a.every((item, index) => item === b[index]);
-/** Whether two snapshots agree on everything a request projection in these
- * channels reads: their records, turns and local work, status and trimming. */
-function sameChannelActivity(
-  a: Snapshot | undefined,
-  b: Snapshot | undefined,
-  channels: ReadonlySet<string>,
-) {
-  if (a === b) return true;
-  if (!a || !b || a.status !== b.status || a.trimmed !== b.trimmed)
-    return false;
-  const records = (snapshot: Snapshot) =>
-    snapshot.records.filter((record) =>
-      record.channelIds.some((id) => channels.has(id)),
-    );
-  const local = (snapshot: Snapshot) =>
-    (snapshot.local ?? []).filter((work) => channels.has(work.channelId));
-  const turns = (snapshot: Snapshot) =>
-    JSON.stringify(
-      snapshot.turns.filter(
-        (turn) => !!turn.channelId && channels.has(turn.channelId),
-      ),
-    );
-  return (
-    sameItems(records(a), records(b)) &&
-    sameItems(local(a), local(b)) &&
-    turns(a) === turns(b)
-  );
+// Local work arrays are replaced on change, so index each one's published
+// messages once: every activity tick re-asks about every row.
+const publishedIndex = new WeakMap<
+  object,
+  Map<string, NonNullable<Snapshot["local"]>[number][]>
+>();
+function publishers(local: NonNullable<Snapshot["local"]>) {
+  const stable = isStableArray(local);
+  if (stable) {
+    const known = publishedIndex.get(local);
+    if (known) return known;
+  }
+  const index = new Map<string, NonNullable<Snapshot["local"]>[number][]>();
+  for (const entry of local)
+    for (const id of entry.publishedMessageIds ?? []) {
+      const entries = index.get(id);
+      if (!entries) index.set(id, [entry]);
+      else if (entries[entries.length - 1] !== entry) entries.push(entry);
+    }
+  if (stable) publishedIndex.set(local, index);
+  return index;
 }
-/** The activity snapshot, changing only when these channels' evidence does:
- * work elsewhere in the session does not re-render this conversation. */
-export function useChannelActivitySnapshot(
-  activity: Activity | undefined,
-  channels: ReadonlySet<string>,
+
+/** Requests whose local run published each row: exact causal evidence that
+ * the root-flattened reply link of a thread reply cannot carry. */
+function publishedRequests(
+  rows: readonly ChannelMessage[],
+  snapshot: Snapshot | undefined,
 ) {
-  const held = useRef<Snapshot | undefined>(undefined);
-  const read = () => {
-    const live = activity?.snapshot();
-    if (!sameChannelActivity(held.current, live, channels)) held.current = live;
-    return held.current;
-  };
-  return useSyncExternalStore(activity?.subscribe ?? noSubscribe, read, read);
+  const local = snapshot?.local ?? [];
+  const published = new Map<string, string>();
+  if (!local.length) return published;
+  const index = publishers(local);
+  for (const row of rows) {
+    const work = index
+      .get(row.id)
+      ?.find(
+        (entry) =>
+          entry.agent === row.authorId && entry.channelId === row.channelId,
+      );
+    if (work) published.set(row.id, work.messageId);
+  }
+  return published;
 }
 
 /** Status belongs to the triggering request, never to all work in its thread. */
@@ -92,6 +96,7 @@ function activityStatus(
   snapshot: Snapshot | undefined,
   agents: ReadonlySet<string> | undefined,
   requests: ReadonlyMap<string, string>,
+  causes: ReadonlyMap<string, string>,
 ) {
   const { latest, participants, followingMessage: response, requestId } = group;
   const followedByReply =
@@ -107,17 +112,17 @@ function activityStatus(
       // the coordinator having authored a message in this activity run.
       ((response.agentEnvelope || agents?.has(response.authorId)) &&
         latest.mentions.includes(response.authorId)));
-  // Only signed immediate reply links and activity IDs bind lifecycle evidence.
-  // The preceding human message/thread root is useful for layout, not proof
-  // that these updates came from that request's turn.
+  // Only causal evidence, signed immediate reply links and activity IDs bind
+  // lifecycle evidence. The preceding human message/thread root is useful for
+  // layout, not proof that these updates came from that request's turn.
   const work = snapshot
     ? participants.flatMap((agent) => {
         const ids = group.history
           .filter((row) => row.authorId === agent)
-          .flatMap((row) => [
-            row.id,
-            ...(row.replyParentId ? [row.replyParentId] : []),
-          ]);
+          .flatMap((row) => {
+            const link = causes.get(row.id) ?? row.replyParentId;
+            return [row.id, ...(link ? [link] : [])];
+          });
         return requestWork(snapshot, latest.channelId, ids).filter(
           (entry) => entry.agent === agent,
         );
@@ -167,6 +172,102 @@ function activityStatus(
   return { retired, working, outcomes };
 }
 
+/** Authors that loaded evidence shows acting as an agent. */
+const authorsOf = (list: readonly ChannelMessage[]) =>
+  new Set(
+    list
+      .filter((row) => row.audience === "agents" || row.agentEnvelope)
+      .map((row) => row.authorId),
+  );
+
+/** An agent's notice that its work failed, shown as a caption: no activity
+ * is drawn under it. */
+const failureCaption = (row: ChannelMessage) =>
+  row.notice === "execution-failure" && !row.edited && !row.attachments.length;
+
+/** For each message, the agents with a public message after it, whichever
+ * request that message answers. `rows` is one whole conversation in the order
+ * it was posted, a thread's with its root and every branch: a thread reply's
+ * link is flattened to the thread's root, so neither the link nor the level a
+ * reply is displayed at says which request it answers. */
+export function agentsPostingAfter(
+  rows: readonly ChannelMessage[],
+  agents: ReadonlySet<string> | undefined,
+) {
+  const authors = authorsOf(rows);
+  const after = new Map<string, readonly string[]>();
+  let following: readonly string[] = [];
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    if (!row || row.membership || row.audience === "agents") continue;
+    if (following.length) after.set(row.id, following);
+    if (
+      (authors.has(row.authorId) || agents?.has(row.authorId)) &&
+      !following.includes(row.authorId)
+    )
+      // Sorted, so agents taking turns to post leave each earlier message's
+      // list equal and its memoized row alone.
+      following = [...following, row.authorId].sort();
+  }
+  return after;
+}
+
+/** Where a thread shows the running work of each agent that has posted after
+ * a request. `places` maps the request to, for each such agent, the agent's
+ * latest message that is both posted after the request and displayed below
+ * it; `rows` holds those messages. `after` is `agentsPostingAfter`.
+ *
+ * `displayed` is the ids of the rows the thread mounts, from top to bottom. A
+ * branch shows under its parent, so a reply posted later can be displayed
+ * above the request, and a closed branch or a folded run mounts no row. Such a
+ * message is no place for the work: an earlier message of the agent's that is
+ * shown below the request is, and with none the agent has no entry, so its
+ * work stays under the request. */
+export function workAnchors(
+  rows: readonly ChannelMessage[],
+  agents: ReadonlySet<string> | undefined,
+  displayed: readonly string[],
+) {
+  const after = agentsPostingAfter(rows, agents);
+  const position = new Map(displayed.map((id, index) => [id, index]));
+  const places = new Map<string, ReadonlyMap<string, string>>();
+  const anchors = new Set<string>();
+  // Each author's displayed messages posted after the row at hand, latest
+  // first.
+  const posted = new Map<string, { id: string; position: number }[]>();
+  let shared: ReadonlyMap<string, string> | undefined;
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index];
+    const at = row && position.get(row.id);
+    if (!row || at === undefined) continue;
+    const place = new Map<string, string>();
+    for (const agent of after.get(row.id) ?? []) {
+      const anchor = posted
+        .get(agent)
+        ?.find((message) => message.position > at);
+      if (anchor) place.set(agent, anchor.id);
+    }
+    if (place.size) {
+      // Neighbouring requests mostly share their places: one map for them.
+      const prior = shared;
+      if (
+        prior?.size !== place.size ||
+        [...place].some(([agent, id]) => prior.get(agent) !== id)
+      ) {
+        shared = place;
+        for (const id of place.values()) anchors.add(id);
+      }
+      places.set(row.id, shared ?? place);
+    }
+    if (row.membership || row.audience === "agents" || failureCaption(row))
+      continue;
+    const messages = posted.get(row.authorId) ?? [];
+    messages.push({ id: row.id, position: at });
+    posted.set(row.authorId, messages);
+  }
+  return { after, places, rows: anchors };
+}
+
 /** Shared projection for timeline and thread; hosts own scrolling and disclosure state. */
 export function activityPresentation(
   rows: readonly ChannelMessage[],
@@ -174,43 +275,93 @@ export function activityPresentation(
   agents: ReadonlySet<string> | undefined,
   rootId?: string,
   canAbsorbFailure: (failure: ChannelMessage) => boolean = () => true,
+  /** The whole loaded conversation, when rows are one displayed level of it:
+   * a signed claim may name a request loaded at another level. */
+  loaded: readonly ChannelMessage[] = rows,
 ) {
-  const following = new Map(
-    rows.map((row, index) => [row.id, rows[index + 1]]),
-  );
-  const preceding = new Map(
-    rows.map((row, index) => [row.id, rows[index - 1]]),
-  );
+  if (
+    !rows.some(
+      (row) =>
+        row.audience === "agents" ||
+        row.agentEnvelope ||
+        agents?.has(row.authorId),
+    )
+  )
+    return {
+      groups: [] as ActivityPresentation[],
+      byRow: new Map<string, ActivityRowPresentation>(),
+      representedAgents: new Map<string, string[]>(),
+      repliedAgents: new Map<string, string[]>(),
+      replyRequests: new Map<string, string>(),
+      bubbleAnchors: new Set<string>(),
+    };
+  let positions: Map<string, number> | undefined;
+  const neighbor = (id: string, offset: -1 | 1) => {
+    positions ??= new Map(rows.map((row, index) => [row.id, index]));
+    const index = positions.get(id);
+    return index === undefined ? undefined : rows[index + offset];
+  };
+  /** The first row after `id` that is not a membership note: a note about who
+   * joined or left sits beside the work, so it does not follow it. */
+  const nextMessage = (id: string) => {
+    positions ??= new Map(rows.map((row, index) => [row.id, index]));
+    const index = positions.get(id);
+    if (index === undefined) return undefined;
+    for (let next = index + 1; next < rows.length; next++)
+      if (!rows[next]?.membership) return rows[next];
+    return undefined;
+  };
+  // Each agent row's exact request: its publishing run, else a signed claim
+  // naming a loaded human request in the same conversation.
+  const causes = publishedRequests(rows, snapshot);
   const requests = new Map<string, string>();
   if (rootId) requests.set(rootId, rootId);
   const representedAgents = new Map<string, string[]>();
   // Each request's latest public reply row per agent.
   const publicReplies = new Map<string, Map<string, string>>();
-  const activityAuthors = new Set(
-    rows
-      .filter((row) => row.audience === "agents" || row.agentEnvelope)
-      .map((row) => row.authorId),
+  const activityAuthors = authorsOf(rows);
+  const isAgent = (row: ChannelMessage) =>
+    activityAuthors.has(row.authorId) || agents?.has(row.authorId);
+  const isRequest = (row: ChannelMessage) =>
+    row.audience !== "agents" &&
+    !isAgent(row) &&
+    !row.membership &&
+    !!agents &&
+    !agents.has(row.authorId);
+  // Indexed up front: a skewed clock can order a claim before its request.
+  // An author is an agent if loaded evidence anywhere shows it acting as one.
+  const loadedAuthors = loaded === rows ? activityAuthors : authorsOf(loaded);
+  const humanRequests = new Map(
+    loaded
+      .filter((row) => isRequest(row) && !loadedAuthors.has(row.authorId))
+      .map((row) => [row.id, row]),
   );
   let request = rootId;
   for (const row of rows) {
-    const isAgent =
-      activityAuthors.has(row.authorId) || agents?.has(row.authorId);
+    const isAgentRow = isAgent(row);
+    if (isRequest(row)) request = row.id;
+    const claimed = row.request && humanRequests.get(row.request);
     if (
-      row.audience !== "agents" &&
-      !isAgent &&
-      !row.membership &&
-      agents &&
-      !agents.has(row.authorId)
+      isAgentRow &&
+      claimed &&
+      !causes.has(row.id) &&
+      claimed.channelId === row.channelId &&
+      // The same thread, the thread's own root, or both top-level.
+      (claimed.threadRootId === row.threadRootId ||
+        claimed.id === row.threadRootId)
     )
-      request = row.id;
+      causes.set(row.id, claimed.id);
     // A thread root is a scope, not necessarily the latest triggering request.
-    // Preserve explicit reply links; otherwise follow the preceding request.
-    const parentRequest = row.replyParentId
-      ? (requests.get(row.replyParentId) ?? row.replyParentId)
-      : undefined;
-    const rowRequest = isAgent ? (parentRequest ?? request) : request;
+    // Prefer causal evidence, then explicit reply links; otherwise follow the
+    // preceding request.
+    const parentRequest =
+      causes.get(row.id) ??
+      (row.replyParentId
+        ? (requests.get(row.replyParentId) ?? row.replyParentId)
+        : undefined);
+    const rowRequest = isAgentRow ? (parentRequest ?? request) : request;
     if (rowRequest) requests.set(row.id, rowRequest);
-    if (rowRequest && !row.membership && isAgent) {
+    if (rowRequest && !row.membership && isAgentRow) {
       const represented = representedAgents.get(rowRequest) ?? [];
       if (!represented.includes(row.authorId)) represented.push(row.authorId);
       representedAgents.set(rowRequest, represented);
@@ -244,7 +395,7 @@ export function activityPresentation(
   const byRow = new Map<string, ActivityRowPresentation>();
   for (const run of activityRuns(rows, requests)) {
     const end = run.at(-1);
-    const failure = end && following.get(end.id);
+    const failure = end && neighbor(end.id, 1);
     const history =
       failure?.notice === "execution-failure" &&
       !failure.edited &&
@@ -277,15 +428,16 @@ export function activityPresentation(
       latest,
       participants,
       requestId: requests.get(first.id) ?? first.threadRootId,
-      followingMessage: following.get(latest.id),
+      followingMessage: nextMessage(latest.id),
     };
     const { retired, working, outcomes } = activityStatus(
       group,
       snapshot,
       agents,
       requests,
+      causes,
     );
-    const anchor = preceding.get(first.id);
+    const anchor = neighbor(first.id, -1);
     const standalone =
       !anchor ||
       !!anchor.membership ||
@@ -308,6 +460,7 @@ export function activityPresentation(
           liveParticipants.includes(row.authorId) &&
           !retired &&
           (working.has(row.authorId) || !group.followingMessage),
+        followed: !!group.followingMessage,
         container: row.id === first.id && standalone ? "standalone" : "bubble",
         showAuthor:
           participants.length > 1 && row.notice === "execution-failure",
@@ -323,6 +476,9 @@ export function activityPresentation(
       presentedParticipants: liveParticipants.filter(
         (agent) =>
           working.has(agent) || outcomes.some((entry) => entry.agent === agent),
+      ),
+      workingParticipants: liveParticipants.filter((agent) =>
+        working.has(agent),
       ),
       working: liveParticipants.some((agent) => working.has(agent)),
       workingUpdate: history
@@ -345,17 +501,43 @@ export function activityPresentation(
     bubbleAnchors,
   };
 }
+/** Live typing belongs to the indicators. History groups only use request evidence. */
+export function useActivityHistorySnapshot(
+  activity: Activity | undefined,
+  channelId: string | undefined,
+) {
+  const subscribe = useChannelActivitySubscription(activity, channelId);
+  const read = useMemo(() => {
+    let previous: Snapshot | undefined;
+    return () => {
+      const next =
+        channelId === undefined ? undefined : activity?.snapshot(channelId);
+      if (
+        next !== previous &&
+        (!next ||
+          !previous ||
+          previous.records !== next.records ||
+          previous.turns !== next.turns ||
+          (previous.local !== next.local &&
+            (previous.local?.length || next.local?.length)) ||
+          previous.status !== next.status ||
+          previous.trimmed !== next.trimmed ||
+          !!previous.turnsTrimmed !== !!next.turnsTrimmed)
+      )
+        previous = next;
+      return previous;
+    };
+  }, [activity, channelId]);
+  return useSyncExternalStore(subscribe, read, read);
+}
+
 export function useActivityPresentation(
   rows: readonly ChannelMessage[],
   activity: Activity | undefined,
   agents: ReadonlySet<string> | undefined,
   rootId?: string,
 ) {
-  const channels = useMemo(
-    () => new Set(rows.map((row) => row.channelId)),
-    [rows],
-  );
-  const snapshot = useChannelActivitySnapshot(activity, channels);
+  const snapshot = useActivityHistorySnapshot(activity, rows[0]?.channelId);
   return useMemo(
     () => activityPresentation(rows, snapshot, agents, rootId),
     [rows, snapshot, agents, rootId],
@@ -363,8 +545,9 @@ export function useActivityPresentation(
 }
 
 /** Each activity projection allocates fresh row values. Reuse the previous ones
- * while they are equal, so memoized rows skip unrelated activity updates. */
-export function useStableRowActivity() {
+ * while they are equal, so memoized rows skip unrelated activity updates. Once
+ * `rows` changes, values for rows it no longer has (trimmed from history) go. */
+export function useStableRowActivity(rows?: readonly { id: string }[]) {
   const [stable] = useState(() => {
     const activities = new Map<string, ActivityRowPresentation>();
     const agents = new Map<string, readonly string[]>();
@@ -384,6 +567,7 @@ export function useStableRowActivity() {
           prior.requestId === next.requestId &&
           prior.active === next.active &&
           prior.ownsLive === next.ownsLive &&
+          prior.followed === next.followed &&
           prior.showAuthor === next.showAuthor &&
           prior.container === container
         )
@@ -407,7 +591,18 @@ export function useStableRowActivity() {
         agents.set(id, next);
         return next;
       },
+      keep(rows: readonly { id: string }[]) {
+        if (!activities.size && !agents.size) return;
+        const ids = new Set(rows.map((row) => row.id));
+        for (const values of [activities, agents])
+          for (const id of values.keys())
+            if (!ids.has(id.replace(/^(replied|following|anchored):/, "")))
+              values.delete(id);
+      },
     };
   });
+  useEffect(() => {
+    if (rows) stable.keep(rows);
+  }, [rows, stable]);
   return stable;
 }

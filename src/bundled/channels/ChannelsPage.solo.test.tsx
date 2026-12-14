@@ -13,9 +13,14 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
 import { createRelaySession } from "../../features/relay/session";
 import { ChatNotStarted } from "../../features/relay/channel-writes";
+import { ApiPaused } from "../../features/relay/http-admission";
+import { ChannelLifecycleUnconfirmed } from "../../features/relay/channel-lifecycle";
 import { keypair, signed } from "../../features/relay/testing";
 import type { RelayData } from "../../features/relay/service";
-import type { ChannelSummary } from "../../features/relay/contracts";
+import type {
+  ChannelList,
+  ChannelSummary,
+} from "../../features/relay/contracts";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { PageNavigation } from "../../features/navigation/service";
 import type { Navigation } from "../../features/navigation/controller";
@@ -37,7 +42,9 @@ import {
   type ReadShortcut,
 } from "./ChannelsPage";
 import { SoloWorkspaces } from "./SoloWorkspaces";
+import { forgetSoloModelPicks } from "../../features/messages/solo-model-picks";
 import type { RelaySession } from "../../features/relay/session";
+import type { RegisteredSidebarRows } from "../../features/channel-navigation/sidebar-rows-service";
 import type { ReadTarget } from "../../features/relay/read-state-model";
 
 vi.mock(
@@ -46,10 +53,19 @@ vi.mock(
 );
 
 composerDOMFixture();
+// Navigation fixtures deliberately never finish display-profile loading.
+// Ownership authority is exercised in the Solo/admin session tests.
+vi.mock("../../features/relay/solo-admins", async (original) => ({
+  ...(await original<typeof import("../../features/relay/solo-admins")>()),
+  ownedSoloAgents: vi.fn<
+    typeof import("../../features/relay/solo-admins").ownedSoloAgents
+  >(async (_profiles, _viewer, keys) => new Set(keys)),
+}));
 const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
   cleanup();
   localStorage.clear();
+  forgetSoloModelPicks();
   for (const owner of owners.splice(0)) owner.dispose();
   vi.unstubAllGlobals();
 });
@@ -75,13 +91,27 @@ function fixture({
   viewOnly = false,
   canLeave,
   preview,
+  sidebarRows,
+  member = false,
+  emptyHistory = false,
+  restored = false,
+  muted,
 }: {
+  /** Channels the viewer muted; enables sidebar mute writes when given. */
+  muted?: readonly string[];
+  sidebarRows?: readonly RegisteredSidebarRows[];
   /** Observed unread messages in this chat; fakes the read state when given. */
   unread?: number;
   /** What the read state can do on this connection. */
   capability?: "unsupported" | "read-only" | "frontier-sync";
   viewOnly?: boolean;
   canLeave?: boolean;
+  /** The viewer is a plain member; only its agent owns the conversation. */
+  member?: boolean;
+  /** The relay has no history at all, so the timeline settles empty. */
+  emptyHistory?: boolean;
+  /** Membership downloaded from disk that the relay has not confirmed yet. */
+  restored?: boolean;
   /** An unjoined reader of an open chat, including legacy admission defaults. */
   preview?: { joinRole?: "member" | "guest" };
   /** Other Solo chats listed after this one in the sidebar's Chats. */
@@ -141,6 +171,7 @@ function fixture({
     // The signed roster's roles: a creator owns the chat, a viewer is a guest.
     viewerRole: "owner",
     owners: canLeave ? [viewer.pubkey, agent] : [viewer.pubkey],
+    ...(member && { viewerRole: "member" as const, owners: [agent] }),
     ...(viewOnly && {
       readOnly: true as const,
       viewerRole: "guest" as const,
@@ -152,13 +183,19 @@ function fixture({
       ...preview,
     }),
     ...(archived && { archived }),
+    ...(restored && { cached: true as const, readOnly: true as const }),
   };
   const neighbors = others.map((other, index) => ({
     ...channel,
     id: other,
     name: `Other ${index + 1}`,
   }));
-  let list = { status: "ready" as const, channels: [channel, ...neighbors] };
+  let list: ChannelList = {
+    status: "ready",
+    channels: [channel, ...neighbors],
+  };
+  // Discovery commits, as `ChannelList.asOf`.
+  let reads = 0;
   const listListeners = new Set<() => void>();
   const emitList = () => {
     for (const listener of listListeners) listener();
@@ -167,23 +204,33 @@ function fixture({
     ...owner.session.channels.window(id),
     status: "ready" as const,
     rows: [],
+    ...(emptyHistory && { hasMore: false }),
   };
   const send = vi.fn<typeof owner.session.messages.send>(() => "d".repeat(64));
   // Like the relay, settle the roster before the confirmed action resolves.
   const run = vi.fn(
     async (action: string, _id?: string, _signal?: AbortSignal) => {
+      const { archived: _, ...restored } = channel;
       list = {
         ...list,
         channels: [
           ...(action === "archive"
             ? [{ ...channel, archived: true as const }]
-            : []),
-          ...neighbors,
+            : action === "unarchive"
+              ? [restored]
+              : []),
+          ...list.channels.filter((chat) => chat.id !== id),
         ],
       };
       emitList();
     },
   );
+  // After removal, a public channel's relay still serves it as a preview.
+  let removal:
+    | { preview?: ChannelSummary; reloading?: boolean; refused?: boolean }
+    | undefined;
+  // Access checks the page started, so absence can wait for them to settle.
+  const accessChecks: Promise<unknown>[] = [];
   // The default agent comes first, so a named agent is distinguishable from it.
   const agents = [
     { pubkey: "b".repeat(64), name: "Helper", managed: false },
@@ -238,6 +285,14 @@ function fixture({
     status: "reconciled" as const,
     completeness: "snapshot" as const,
   };
+  const preferences = muted
+    ? { ...projects, data: { ...projects.data, muted } }
+    : projects;
+  const setMute = vi.fn(async (channel: string, mute: boolean) =>
+    mute
+      ? [...(muted ?? []), channel]
+      : (muted ?? []).filter((m) => m !== channel),
+  );
   const session = {
     ...owner.session,
     profiles: {
@@ -292,16 +347,35 @@ function fixture({
       refreshRoster: vi.fn(async () => true),
       window: () => window,
       ensure() {},
+      resolve: async (
+        ids: readonly string[],
+        options?: Parameters<
+          NonNullable<typeof owner.session.channels.resolve>
+        >[1],
+      ) => {
+        const check = (async () => {
+          if (!removal) return owner.session.channels.resolve?.(ids, options);
+          if (removal.refused) throw new Error("Channel unavailable");
+          removal.reloading = false;
+        })();
+        accessChecks.push(check);
+        return check;
+      },
+      get: (channelId: string) =>
+        removal?.preview?.id === channelId && !removal.reloading
+          ? removal.preview
+          : owner.session.channels.get?.(channelId),
     },
-    soloPreferences: {
-      ...owner.session.soloPreferences,
-      snapshot: () => projects,
+    sidebarPreferences: {
+      ...owner.session.sidebarPreferences,
+      snapshot: () => preferences,
       subscribe: (listener: () => void) => {
         listeners.add(listener);
         return () => {
           listeners.delete(listener);
         };
       },
+      ...(muted ? { muteWritable: true, ensure: async () => {}, setMute } : {}),
     },
     messages: { ...owner.session.messages, send },
     unread:
@@ -349,17 +423,24 @@ function fixture({
       ),
     },
   };
-  const snapshot = {
+  let snapshot: ReturnType<RelayData["snapshot"]> = {
     status: "ready" as const,
     generation: 1,
     scope,
     viewer: viewer.pubkey,
     session,
   };
+  const relayListeners = new Set<() => void>();
   const relay: RelayData = {
     snapshot: () => snapshot,
-    subscribe: () => () => {},
+    subscribe: (listener) => {
+      relayListeners.add(listener);
+      return () => {
+        relayListeners.delete(listener);
+      };
+    },
     retry() {},
+    tryAgain() {},
     disconnect() {},
     async clearCache() {},
   };
@@ -367,6 +448,7 @@ function fixture({
   const complete = vi.fn(() => true);
   let navigation: PageNavigation = {
     entryId: "visit",
+    openingId: "visit",
     target: target?.(scope) ?? conversationTarget(scope, id),
     signal: abort.signal,
     position: () => undefined,
@@ -376,13 +458,16 @@ function fixture({
     complete,
     resolve: () => true,
   };
-  const open = vi.fn(async () => ({ status: "opened" as const }));
+  const open = vi.fn<Navigation["open"]>(async (target) => {
+    navigationSnapshot.entry.target = target;
+    return { status: "opened" as const };
+  });
   const navigationSnapshot = {
     entry: {
       id: navigation.entryId,
       target: behindSettings
         ? { version: 1, kind: "settings", scope: null }
-        : navigation.target,
+        : (navigation.target as OpenTarget),
     },
     attempt: { signal: abort.signal },
   };
@@ -401,6 +486,7 @@ function fixture({
           session={session as unknown as RelaySession}
           navigator={navigator}
           scope={scope}
+          sidebarRows={sidebarRows}
           chats={[channel, ...neighbors].map((chat) => ({
             id: chat.id,
             title: chat.name,
@@ -411,6 +497,10 @@ function fixture({
       <ChannelsPage
         relay={relay}
         panels={{
+          ui: {
+            Workspace: () => null,
+            useSplit: vi.fn(),
+          },
           ...contribution,
           register() {},
           resolve: () => undefined,
@@ -434,9 +524,11 @@ function fixture({
     /** The navigator moved this page's visit to `next`. */
     show(next: OpenTarget) {
       navigation = { ...navigation, target: next };
+      navigationSnapshot.entry.target = next;
       rendered?.rerender(<ToastProvider>{page()}</ToastProvider>);
     },
-    mountWithSidebar: () => render(page(true)),
+    mountWithSidebar: (toasts = false) =>
+      render(toasts ? <ToastProvider>{page(true)}</ToastProvider> : page(true)),
     abort,
     archive,
     read,
@@ -453,6 +545,111 @@ function fixture({
       list = { ...list, channels: [next] };
       emitList();
     },
+    updateChat(id: string, change: Partial<ChannelSummary>) {
+      list = {
+        ...list,
+        channels: list.channels.map((chat) =>
+          chat.id === id ? { ...chat, ...change } : chat,
+        ),
+      };
+      emitList();
+    },
+    /** An admin removed the viewer: the roster drops the conversation, which
+     * stays readable as a preview only when it is public. As from the store,
+     * the access check of a private one succeeds with nothing to read, unless
+     * the relay `refused` the read. `reloading`: as for a channel the store
+     * listed, the preview is served only once the page's next access check
+     * reads it again. */
+    remove(visibility: "private" | "refused" | "public", reloading = false) {
+      const { private: _, viewerRole: __, cached: ___, ...open } = channel;
+      removal =
+        visibility === "public"
+          ? {
+              preview: { ...open, members: [agent], readOnly: true },
+              reloading,
+            }
+          : { refused: visibility === "refused" };
+      list = {
+        ...list,
+        asOf: ++reads,
+        channels: list.channels.filter((chat) => chat.id !== id),
+      };
+      emitList();
+    },
+    /** A complete roster read, by default one that still lists the
+     * conversation, as confirmed by the relay. */
+    reread(listed = true) {
+      const { cached: _, readOnly: __, ...confirmed } = channel;
+      const { coverage: ___, ...rest } = list;
+      list = {
+        ...rest,
+        asOf: ++reads,
+        rosterAsOf: reads,
+        channels: [
+          ...list.channels.filter((chat) => chat.id !== id),
+          ...(listed ? [restored ? confirmed : channel] : []),
+        ],
+      };
+      emitList();
+    },
+    /** Discovery commits the list again without a complete roster read, as
+     * for live metadata of another channel. */
+    discover() {
+      list = { ...list, status: "ready", asOf: ++reads };
+      emitList();
+    },
+    /** A roster read failed; the list keeps what it had. */
+    failRead() {
+      list = { ...list, status: "error", error: "offline" };
+      emitList();
+    },
+    /** Live roster: the viewer is a member again. */
+    rejoin() {
+      removal = undefined;
+      list = {
+        ...list,
+        asOf: ++reads,
+        channels: [...list.channels.filter((chat) => chat.id !== id), channel],
+      };
+      emitList();
+    },
+    /** A roster read begins: until it completes, commits are partial. */
+    rereading() {
+      list = { ...list, coverage: "partial", asOf: ++reads };
+      emitList();
+    },
+    /** How many access checks the page has started. */
+    accessChecks: () => accessChecks.length,
+    /** Every access check the page started has settled and been applied. */
+    async accessSettled() {
+      await waitFor(() => expect(accessChecks.length).toBeGreaterThan(0));
+      await act(async () => {
+        await Promise.allSettled(accessChecks);
+      });
+    },
+    /** The roster read failed, or only part of it arrived. */
+    degrade(next: { status: "error" } | { coverage: "partial" }) {
+      list = {
+        ...list,
+        ...next,
+        channels: list.channels.filter((chat) => chat.id !== id),
+      };
+      emitList();
+    },
+    /** The relay connection hands this page a new session that lists none
+     * of this viewer's conversations yet. The generation stays, so the
+     * mounted workspace stays too. */
+    reconnect() {
+      const unlisted: ChannelList = { status: "ready", channels: [] };
+      snapshot = {
+        ...snapshot,
+        session: {
+          ...session,
+          channels: { ...session.channels, list: () => unlisted },
+        } as unknown as RelaySession,
+      };
+      for (const listener of relayListeners) listener();
+    },
     // Chat activity: a new summary object for the same chat.
     retitle(name: string) {
       list = { ...list, channels: [{ ...channel, name }] };
@@ -465,10 +662,6 @@ it("archives from the shortcut without confirmation, then opens a new Solo draft
   f.mount();
   await waitFor(() => expect(f.archive.current?.available()).toBe(true));
   await act(async () => f.archive.current?.run());
-  expect(f.session.channelLifecycle.load).toHaveBeenCalledWith(
-    id,
-    expect.any(AbortSignal),
-  );
   expect(screen.queryByRole("dialog", { name: /^Archive chat/ })).toBeNull();
   await waitFor(() => expect(f.open).toHaveBeenCalled());
   expect(f.run).toHaveBeenCalledExactlyOnceWith(
@@ -498,10 +691,6 @@ it("turns /leave into the existing channel confirmation without posting it", asy
   const dialog = await screen.findByRole("dialog", {
     name: "Leave channel: Planning",
   });
-  expect(f.session.channelLifecycle.load).toHaveBeenCalledWith(
-    id,
-    expect.any(AbortSignal),
-  );
   expect(f.send).not.toHaveBeenCalled();
   expect(editor).toHaveValue("");
   await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -509,12 +698,62 @@ it("turns /leave into the existing channel confirmation without posting it", asy
   expect(f.run).not.toHaveBeenCalled();
 });
 
-it("retires the Archive shortcut once the chat is archived", async () => {
-  const f = fixture();
-  f.mount();
-  await waitFor(() => expect(f.archive.current).toBeDefined());
-  await act(() => f.run("archive"));
-  await waitFor(() => expect(f.archive.current).toBeUndefined());
+it.each([
+  { muted: [] as string[], next: true, toast: "Muted Planning" },
+  { muted: [id], next: false, toast: "Unmuted Planning" },
+])(
+  "toggles the channel mute with /mute without posting it (muted: $next)",
+  async ({ muted, next, toast }) => {
+    const f = fixture({ type: "stream", muted });
+    f.mountWithToasts();
+    const editor = await screen.findByRole("textbox", {
+      name: "Message Planning",
+    });
+    const user = userEvent.setup();
+    await user.type(editor, "/mute{Enter}");
+    expect(await screen.findByText(toast)).toBeInTheDocument();
+    expect(
+      f.session.sidebarPreferences.setMute,
+    ).toHaveBeenCalledExactlyOnceWith(id, next);
+    expect(f.send).not.toHaveBeenCalled();
+    expect(editor).toHaveValue("");
+  },
+);
+
+it("offers Retry when a mute from /mute cannot be saved", async () => {
+  const f = fixture({ type: "stream", muted: [] });
+  vi.mocked(f.session.sidebarPreferences.setMute).mockRejectedValueOnce(
+    new Error("refused"),
+  );
+  f.mountWithToasts();
+  const editor = await screen.findByRole("textbox", {
+    name: "Message Planning",
+  });
+  const user = userEvent.setup();
+  await user.type(editor, "/mute{Enter}");
+  const failure = await screen.findByRole("dialog", {
+    name: "Couldn’t mute Planning",
+  });
+  expect(
+    within(failure).getByRole("button", { name: "Retry" }),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Muted Planning")).not.toBeInTheDocument();
+  expect(f.send).not.toHaveBeenCalled();
+});
+
+it("keeps /mute in the composer where mutes are unavailable", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  const editor = await screen.findByRole("textbox", {
+    name: "Message Planning",
+  });
+  const user = userEvent.setup();
+  await user.type(editor, "/mute{Enter}");
+  expect(
+    await screen.findByText("You can’t mute this conversation here."),
+  ).toBeInTheDocument();
+  expect(f.send).not.toHaveBeenCalled();
+  expect(editor).toHaveValue("/mute");
 });
 
 it("opens no Archive from the shortcut where the menu offers none", async () => {
@@ -822,6 +1061,38 @@ it("gives a new chat that could not be started its draft's place in Back history
   );
 });
 
+it("routes between keyed region drafts without reusing the other editor", async () => {
+  const region = "buzz.region:example:work";
+  const destination = (scope: string, key: string) =>
+    soloDraftTarget(scope, {
+      region,
+      draft: { key, context: { item: key } },
+    });
+  const f = fixture({ target: (scope) => destination(scope, "first") });
+  writeView(
+    f.scope,
+    `solo:region:${region}:draft:first:new-draft`,
+    "First intent",
+  );
+  writeView(
+    f.scope,
+    `solo:region:${region}:draft:second:new-draft`,
+    "Second intent",
+  );
+  f.mountWithToasts();
+  expect(
+    await screen.findByRole("textbox", { name: "Message your agents" }),
+  ).toHaveTextContent("First intent");
+  f.show(destination(f.scope, "second"));
+  expect(
+    await screen.findByRole("textbox", { name: "Message your agents" }),
+  ).toHaveTextContent("Second intent");
+  f.show(JSON.parse(JSON.stringify(destination(f.scope, "first"))));
+  expect(
+    await screen.findByRole("textbox", { name: "Message your agents" }),
+  ).toHaveTextContent("First intent");
+});
+
 it("keeps a written new chat in Back history when its draft cannot be saved", async () => {
   const f = fixture({ target: (scope) => soloDraftTarget(scope, { agent }) });
   const draftStorageKey = `buzz-view.v1:${JSON.stringify([f.scope, "solo:new-draft"])}`;
@@ -980,46 +1251,36 @@ it("a new Solo chat finishing behind Settings stays put and retires its draft", 
   }
 });
 
-it("sends the owner's Solo chat to its only agent without a tag, and gives it its project", async () => {
-  const f = fixture();
-  f.mount();
-  const input = await screen.findByRole("textbox", {
-    name: "Message your agents",
-  });
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add workspace" })).toBeEnabled(),
-  );
-  const user = userEvent.setup();
-  await user.click(input);
-  await user.keyboard("Untagged{Enter}");
-  // The chat's only agent is already in the pill, so no tag is needed.
-  await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
-  expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
-  expect(
-    screen.queryByText("Choose an agent to send", { selector: "[role=alert]" }),
-  ).toBeNull();
-});
-
-it("sends a guest alone with agents to the chat's only agent, who can still file the chat", async () => {
-  const f = fixture({ placed: false });
-  f.mount();
-  const input = await screen.findByRole("textbox", {
-    name: "Message your agents",
-  });
-  // A shared chat is the guest's to file in their own workspaces.
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add workspace" })).toBeEnabled(),
-  );
-  const user = userEvent.setup();
-  await user.click(input);
-  await user.keyboard("Hello team{Enter}");
-  // The chat's only agent is already in the pill, so no tag is needed.
-  await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
-  expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
-  expect(
-    screen.queryByText("Choose an agent to send", { selector: "[role=alert]" }),
-  ).toBeNull();
-});
+it.each([
+  ["the owner", true],
+  ["a guest alone with agents", false],
+] as const)(
+  "sends %s to the chat's only agent without a tag, and lets them file the chat",
+  async (_, placed) => {
+    const f = fixture({ placed });
+    f.mount();
+    const input = await screen.findByRole("textbox", {
+      name: "Message your agents",
+    });
+    // A shared chat is the guest's to file in their own workspaces.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Add workspace" }),
+      ).toBeEnabled(),
+    );
+    const user = userEvent.setup();
+    await user.click(input);
+    await user.keyboard("Hello team{Enter}");
+    // The chat's only agent is already in the pill, so no tag is needed.
+    await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
+    expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
+    expect(
+      screen.queryByText("Choose an agent to send", {
+        selector: "[role=alert]",
+      }),
+    ).toBeNull();
+  },
+);
 
 it.each([
   ["owner", true],
@@ -1200,6 +1461,241 @@ it.each([
   },
 );
 
+it.each(["Chat actions", "Actions for Planning"])(
+  "keeps a submitted delete alive from %s and reports failure with its chat name",
+  async (trigger) => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    const f = fixture({ others: [other] });
+    let reject!: (error: Error) => void;
+    const pending = new Promise<void>((_resolve, fail) => {
+      reject = fail;
+    });
+    f.run.mockImplementationOnce(() => pending);
+    f.mountWithSidebar(true);
+    const user = userEvent.setup();
+    try {
+      await user.click(await screen.findByRole("button", { name: trigger }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Delete chat" }),
+      );
+      const confirm = await screen.findByRole("button", {
+        name: "Delete chat",
+      });
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+      await waitFor(() => expect(f.run).toHaveBeenCalledOnce());
+      expect(f.open).toHaveBeenCalledExactlyOnceWith(
+        conversationTarget(f.scope, other),
+      );
+      const signal = f.run.mock.calls[0]?.[2];
+      expect(signal?.aborted).toBe(false);
+      expect(
+        f.session.channels.list().channels.some((chat) => chat.id === id),
+      ).toBe(true);
+      await act(async () => reject(new Error("Deletion refused")));
+      const failure = await screen.findByRole("dialog", {
+        name: "Delete chat failed",
+      });
+      expect(failure).toHaveTextContent("Planning: Deletion refused");
+      expect(
+        f.session.channels.list().channels.some((chat) => chat.id === id),
+      ).toBe(true);
+      expect(f.open).toHaveBeenCalledOnce();
+    } finally {
+      await act(async () => reject(new Error("Test finished")));
+    }
+  },
+);
+
+it.each([
+  ["Chat actions", "Cancel"],
+  ["Chat actions", "Retry"],
+  ["Actions for Planning", "Cancel"],
+  ["Actions for Planning", "Retry"],
+] as const)(
+  "keeps a paused Solo delete recoverable after departure from %s (%s)",
+  async (trigger, choice) => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    const f = fixture({ others: [other] });
+    f.run.mockRejectedValueOnce(new ApiPaused(0));
+    // A real route change aborts the old visit before the paused result arrives.
+    f.open.mockImplementation(async (target) => {
+      f.show(target);
+      f.abort.abort();
+      return { status: "opened" as const };
+    });
+    f.mountWithSidebar(true);
+    const user = userEvent.setup();
+    await user.click(await screen.findByRole("button", { name: trigger }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Delete chat" }),
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Delete chat" }),
+    );
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    const confirmation = screen.getByRole("dialog", {
+      name: "Delete Planning?",
+    });
+    expect(confirmation).toHaveTextContent("nothing was deleted");
+    expect(f.open).toHaveBeenCalledExactlyOnceWith(
+      conversationTarget(f.scope, other),
+    );
+    expect(
+      f.session.channels.list().channels.some((chat) => chat.id === id),
+    ).toBe(true);
+    expect(f.run).toHaveBeenCalledOnce();
+    await user.click(
+      choice === "Retry"
+        ? retry
+        : within(confirmation).getByRole("button", { name: "Cancel" }),
+    );
+    await waitFor(() => expect(confirmation).not.toBeInTheDocument());
+    if (choice === "Retry") {
+      await screen.findByRole("dialog", { name: "Chat deleted: Planning" });
+      expect(f.run).toHaveBeenCalledTimes(2);
+      expect(
+        f.session.channels.list().channels.some((chat) => chat.id === id),
+      ).toBe(false);
+    } else {
+      expect(f.run).toHaveBeenCalledOnce();
+      expect(
+        f.session.channels.list().channels.some((chat) => chat.id === id),
+      ).toBe(true);
+    }
+    expect(f.open).toHaveBeenCalledOnce();
+  },
+);
+
+it.each([
+  ["Chat actions", true],
+  ["Chat actions", false],
+  ["Actions for Planning", true],
+  ["Actions for Planning", false],
+] as const)(
+  "retires a reopened deleted chat from %s, preserving other destinations (%s)",
+  async (trigger, reopened) => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    const last = "33333333-3333-4333-8333-333333333333";
+    const f = fixture({ others: [other, last] });
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = f.run.getMockImplementation();
+    if (!run) throw new Error("Missing lifecycle fixture implementation");
+    f.run.mockImplementationOnce(async (...args) => {
+      await pending;
+      await run(...args);
+    });
+    f.mountWithSidebar(true);
+    const user = userEvent.setup();
+    try {
+      await user.click(await screen.findByRole("button", { name: trigger }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Delete chat" }),
+      );
+      await user.click(
+        await screen.findByRole("button", { name: "Delete chat" }),
+      );
+      await waitFor(() => expect(f.run).toHaveBeenCalledOnce());
+      expect(f.open).toHaveBeenCalledExactlyOnceWith(
+        conversationTarget(f.scope, other),
+      );
+      act(() => {
+        f.abort.abort();
+        f.show(conversationTarget(f.scope, reopened ? id : last));
+      });
+      await act(async () => {
+        release();
+      });
+      await screen.findByRole("dialog", { name: "Chat deleted: Planning" });
+      expect(f.open).toHaveBeenCalledTimes(reopened ? 2 : 1);
+      expect(f.open).toHaveBeenLastCalledWith(
+        conversationTarget(f.scope, other),
+      );
+    } finally {
+      await act(async () => {
+        release();
+      });
+    }
+  },
+);
+
+it.each([
+  ["Chat actions", "confirmation"],
+  ["Chat actions", "pending"],
+  ["Chat actions", "all-hidden"],
+  ["Actions for Planning", "confirmation"],
+  ["Actions for Planning", "pending"],
+  ["Actions for Planning", "all-hidden"],
+] as const)(
+  "chooses visible successors from %s on delete submission (%s)",
+  async (trigger, phase) => {
+    const other = "22222222-2222-4222-8222-222222222222";
+    const last = "33333333-3333-4333-8333-333333333333";
+    const f = fixture({
+      others: [other, last],
+      sidebarRows: [
+        {
+          version: 1,
+          id: "hide",
+          key: "fixture.rows/hide",
+          pluginId: "fixture.rows",
+          revision: "one",
+          render: (row, Default) =>
+            row.channel.lastActivityAt === 1 ? null : Default,
+        },
+      ],
+    });
+    let release = () => {};
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const run = f.run.getMockImplementation();
+    if (!run) throw new Error("Missing lifecycle fixture implementation");
+    f.run.mockImplementationOnce(async (...args) => {
+      await pending;
+      await run(...args);
+    });
+    f.mountWithSidebar();
+    const user = userEvent.setup();
+    try {
+      await user.click(await screen.findByRole("button", { name: trigger }));
+      await user.click(
+        await screen.findByRole("menuitem", { name: "Delete chat" }),
+      );
+      const dialog = await screen.findByRole("dialog", {
+        name: "Delete Planning?",
+      });
+      if (phase === "confirmation")
+        act(() => f.updateChat(other, { lastActivityAt: 1 }));
+      await user.click(
+        within(dialog).getByRole("button", { name: "Delete chat" }),
+      );
+      await waitFor(() => expect(f.run).toHaveBeenCalledOnce());
+      const successor = conversationTarget(
+        f.scope,
+        phase === "confirmation" ? last : other,
+      );
+      expect(f.open).toHaveBeenCalledExactlyOnceWith(successor);
+      if (phase !== "confirmation")
+        act(() => {
+          f.updateChat(other, { lastActivityAt: 1 });
+          if (phase === "all-hidden") f.updateChat(last, { lastActivityAt: 1 });
+        });
+      expect(screen.queryByRole("button", { name: "Other 1" })).toBeNull();
+      await act(async () => {
+        release();
+      });
+      // Completion must not navigate again, even if sidebar visibility changed.
+      expect(f.open).toHaveBeenCalledExactlyOnceWith(successor);
+    } finally {
+      release();
+    }
+  },
+);
+
 it("offers the header's chat actions from the sidebar row, plus inline Rename", async () => {
   const f = fixture();
   f.mountWithSidebar();
@@ -1231,7 +1727,7 @@ it("offers the header's chat actions from the sidebar row, plus inline Rename", 
 it("runs the header's own chat actions and returns focus to Chat actions", async () => {
   const f = fixture();
   const assign = vi.fn(async () => {});
-  Object.assign(f.session.soloPreferences, { writable: true, assign });
+  Object.assign(f.session.sidebarPreferences, { writable: true, assign });
   f.mount();
   const user = userEvent.setup();
   const trigger = await screen.findByRole("button", { name: "Chat actions" });
@@ -1253,8 +1749,8 @@ it("runs the header's own chat actions and returns focus to Chat actions", async
 
 it("reports a failed header move beside the header and retries it", async () => {
   const f = fixture();
-  const base = f.session.soloPreferences.snapshot();
-  let current: ReturnType<typeof f.session.soloPreferences.snapshot> = base;
+  const base = f.session.sidebarPreferences.snapshot();
+  let current: ReturnType<typeof f.session.sidebarPreferences.snapshot> = base;
   const listeners = new Set<() => void>();
   const publish = (next: typeof current) => {
     current = next;
@@ -1273,7 +1769,7 @@ it("reports a failed header move beside the header and retries it", async () => 
     ],
   } as unknown as typeof current;
   const retryMove = vi.fn(async () => {});
-  Object.assign(f.session.soloPreferences, {
+  Object.assign(f.session.sidebarPreferences, {
     writable: true,
     snapshot: () => current,
     subscribe: (listener: () => void) => {
@@ -1323,34 +1819,49 @@ it("returns focus to Chat actions when its confirmation is cancelled", async () 
   expect(f.open).not.toHaveBeenCalled();
 });
 
-it("keeps Chat settings in the chat actions menu, not as a separate heading button", async () => {
-  const f = fixture();
-  f.mount();
-  await screen.findByRole("button", { name: "Chat actions" });
-  expect(screen.queryByRole("button", { name: "Chat settings" })).toBeNull();
-});
-
-it("names the owner on the access controls of someone else's shared chat", async () => {
+it("names the owner in the header and marks the sidebar row Shared", async () => {
   const person = "e".repeat(64);
   const f = fixture({ placed: false, ownedBy: person, people: [person] });
   f.mountWithSidebar();
   const user = userEvent.setup();
-  // The header names the owner; the sidebar mark retains the owner avatar.
+  // The header names the owner; the sidebar row shows only the Shared mark.
   const header = await screen.findByRole("button", {
     name: "Share access to Planning, Teammate’s chat",
   });
   expect(header).toHaveTextContent("Planning");
-  expect(header).toHaveAttribute("title", "Teammate’s chat");
-  const mark = screen.getByRole("button", { name: "Teammate’s chat" });
-  expect(mark).toHaveTextContent("T");
-  await user.click(mark);
+  await user.hover(header);
+  expect(await screen.findByRole("tooltip")).toHaveTextContent(
+    "Teammate’s chat",
+  );
+  await user.unhover(header);
+  // The mark is not a control; sharing opens from the header or row menu.
+  expect(screen.getByText("Shared")).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Shared" })).toBeNull();
+  await user.click(header);
   expect(
     await screen.findByRole("dialog", { name: /Share access/ }),
   ).toBeInTheDocument();
-  // Closing returns focus to the mark, not the row's select button.
   await user.keyboard("{Escape}");
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  expect(mark).toHaveFocus();
+  expect(header).toHaveFocus();
+});
+
+it("keeps Share access in the header when an agent started the chat for one person", async () => {
+  const f = fixture({ placed: false, member: true });
+  f.session.profiles.snapshot().set(agent, { name: "Scout" });
+  f.mountWithSidebar();
+
+  const header = await screen.findByRole("button", {
+    name: "Share access to Planning, Scout’s chat",
+  });
+  expect(screen.getByRole("button", { name: /^Planning$/ })).toBeVisible();
+  expect(
+    screen.queryByRole("button", { name: /^(Shared|Scout’s chat)$/ }),
+  ).toBeNull();
+  await userEvent.click(header);
+  expect(
+    await screen.findByRole("dialog", { name: "Share access" }),
+  ).toBeVisible();
 });
 
 it.each([
@@ -1383,6 +1894,10 @@ it("marks an archived chat once and keeps only its lifecycle actions", async () 
     await screen.findByRole("region", { name: "Archived chat" }),
   ).toHaveTextContent("This chat is archived");
   expect(screen.queryByRole("textbox")).toBeNull();
+  // Solo chats keep their header mark; the channel banner is not repeated.
+  expect(
+    screen.queryByRole("region", { name: "Archived · view only" }),
+  ).toBeNull();
 });
 
 it.each([
@@ -1563,4 +2078,691 @@ it("leaves Escape to a text field outside the composer", async () => {
   field.focus();
   expect(f.read.current?.available()).toBe(false);
   field.remove();
+});
+
+const noLongerMember = /^You’re no longer a member of/;
+
+/** Fails the test on any render of the lost-membership notice, however brief. */
+function watchForLossNotice() {
+  const seen = vi.fn();
+  const observer = new MutationObserver(() => {
+    if (screen.queryByText(noLongerMember)) seen();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  return {
+    seen,
+    stop: () => observer.disconnect(),
+  };
+}
+
+it("announces a remote archive and offers Unarchive in the only visible notice", async () => {
+  const f = fixture({ type: "stream", emptyHistory: true });
+  f.mountWithToasts();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  const liveRegions = screen.getAllByRole("status");
+  act(() => f.setArchived(true));
+  const notice = await screen.findByRole("region", {
+    name: "Archived channel",
+  });
+  const message =
+    "This channel is archived. It's read-only and hidden from your sidebar.";
+  expect(within(notice).getByText(message)).toBeVisible();
+  const status = screen
+    .getAllByText(message)
+    .map((node) => node.closest('[role="status"]'))
+    .find(Boolean);
+  expect(liveRegions).toContain(status);
+  expect(
+    screen.queryByRole("region", { name: "Archived · view only" }),
+  ).toBeNull();
+  expect(await screen.findByText("No messages yet.")).toBeVisible();
+  expect(screen.queryByText("Start the conversation below.")).toBeNull();
+  const user = userEvent.setup();
+  await user.click(within(notice).getByRole("button", { name: "Unarchive" }));
+  const dialog = await screen.findByRole("dialog", {
+    name: "Unarchive channel: Planning",
+  });
+  expect(f.run).not.toHaveBeenCalled();
+  await user.click(
+    within(dialog).getByRole("button", { name: "Unarchive channel" }),
+  );
+  expect(f.run).toHaveBeenCalledExactlyOnceWith(
+    "unarchive",
+    id,
+    expect.any(AbortSignal),
+  );
+  // Restoring removes the trigger; the restored composer takes focus.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("textbox", { name: "Message Planning" }),
+    ).toHaveFocus(),
+  );
+  expect(screen.queryByRole("region", { name: "Archived channel" })).toBeNull();
+  expect(status).toBeEmptyDOMElement();
+  expect(screen.getByText("Start the conversation below.")).toBeVisible();
+});
+
+it("returns focus to Unarchive when its confirmation is cancelled", async () => {
+  fixture({ type: "stream", archived: true }).mountWithToasts();
+  const unarchive = await screen.findByRole("button", { name: "Unarchive" });
+  const user = userEvent.setup();
+  await user.click(unarchive);
+  const dialog = await screen.findByRole("dialog", {
+    name: "Unarchive channel: Planning",
+  });
+  await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(unarchive).toHaveFocus());
+});
+
+it("offers no Unarchive to a member of an archived channel", async () => {
+  fixture({ type: "stream", archived: true, member: true }).mount();
+  const notice = await screen.findByRole("region", {
+    name: "Archived channel",
+  });
+  expect(within(notice).queryByRole("button")).toBeNull();
+});
+
+it("shows only the archived pill to a preview reader without Unarchive permission", async () => {
+  fixture({ type: "stream", archived: true, preview: {} }).mount();
+  const notice = await screen.findByRole("region", {
+    name: "Archived channel",
+  });
+  expect(
+    within(notice).getByText("This channel is archived and read-only."),
+  ).toBeVisible();
+  expect(within(notice).queryByRole("button")).toBeNull();
+  expect(
+    screen.queryByRole("region", { name: "Archived · view only" }),
+  ).toBeNull();
+});
+
+it("waits for preview history before offering Join after remote unarchive", async () => {
+  const f = fixture({
+    type: "stream",
+    archived: true,
+    preview: {},
+    emptyHistory: true,
+  });
+  const channels: RelaySession["channels"] = f.session.channels;
+  const settled = channels.window(id);
+  const history = vi
+    .spyOn(channels, "window")
+    .mockReturnValue({ ...settled, status: "loading" });
+  const listeners = new Set<() => void>();
+  vi.spyOn(channels, "subscribeWindow").mockImplementation(
+    (_channelId, listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+  );
+  f.mount();
+  const archive = await screen.findByRole("region", {
+    name: "Archived channel",
+  });
+  expect(archive).toBeVisible();
+  act(() => f.setArchived(false));
+  expect(archive).toHaveAttribute("inert");
+  expect(screen.queryByRole("button", { name: /^Join$/ })).toBeNull();
+
+  act(() => {
+    history.mockReturnValue(settled);
+    for (const listener of listeners) listener();
+  });
+  expect(await screen.findByRole("button", { name: /^Join$/ })).toBeVisible();
+});
+
+it.each(["private", "public"] as const)(
+  "explains lost membership of the open %s channel and leads back to channels",
+  async (visibility) => {
+    const f = fixture({ type: "stream" });
+    f.mountWithToasts();
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    writeView(f.scope, "selected-channel", id);
+    const live = new Set(document.querySelectorAll('[role="status"]'));
+    act(() => f.remove(visibility));
+    const banner = await screen.findByRole("region", {
+      // Named as the channel was shown while joined.
+      name: "You’re no longer a member of Planning",
+    });
+    // It appears in a status that was already mounted, so it is announced.
+    expect(live.has(banner.parentElement as Element)).toBe(true);
+    expect(banner.parentElement).toHaveAttribute("role", "status");
+    expect(screen.queryByRole("textbox")).toBeNull();
+    expect(screen.queryByText("Select a channel to read it.")).toBeNull();
+    if (visibility === "public") {
+      // The preview's lower notice still offers Join.
+      const join = await screen.findByRole("region", {
+        name: "Channel preview",
+      });
+      expect(join).toHaveTextContent("Join channel to send messages");
+    } else
+      expect(
+        screen.queryByRole("region", { name: "Channel preview" }),
+      ).toBeNull();
+    await userEvent
+      .setup()
+      .click(within(banner).getByRole("button", { name: "Back to channels" }));
+    // Without a sidebar to choose a neighbor, it lands where Leave does.
+    expect(f.open).toHaveBeenCalledExactlyOnceWith({
+      version: 1,
+      kind: "page",
+      pluginId: "buzz.channels",
+      pageId: "channels",
+      route: { version: 1, params: "empty" },
+    });
+    expect(readView(f.scope, "selected-channel", null)).toBeNull();
+  },
+);
+
+it("explains lost membership of an already-archived channel opened from Search", async () => {
+  // Out of the sidebar, so its membership comes from the roster itself.
+  const f = fixture({ type: "stream", archived: true });
+  f.mountWithToasts();
+  await screen.findByRole("region", { name: "Archived channel" });
+  act(() => f.remove("private"));
+  const banner = await screen.findByRole("region", {
+    name: "You’re no longer a member of Planning",
+  });
+  expect(
+    within(banner).getByRole("button", { name: "Back to channels" }),
+  ).toBeVisible();
+  expect(screen.queryByText("Select a channel to read it.")).toBeNull();
+});
+
+// What lost membership unmounts with the channel.
+const focusOrigins = {
+  composer: () => screen.getByRole("textbox", { name: "Message Planning" }),
+  "header's Channel actions": () =>
+    screen.getByRole("button", { name: "Channel actions" }),
+  "history scroller": () =>
+    screen.getByRole("region", { name: "Channel message history" }),
+};
+// Private and refused losses replace the whole pane, so one origin each
+// covers them; a public loss keeps parts of the pane, so each origin counts.
+it.each([
+  ["composer", "private", "Back to channels"],
+  ["header's Channel actions", "refused", "Back to channels"],
+  ...(Object.keys(focusOrigins) as (keyof typeof focusOrigins)[]).map(
+    (origin) => [origin, "public", "the history"] as const,
+  ),
+] as const)(
+  "moves focus from the %s of a lost %s channel to %s",
+  async (origin, visibility, _target) => {
+    const f = fixture({ type: "stream" });
+    f.mountWithToasts();
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    const focused = focusOrigins[origin]();
+    act(() => focused.focus());
+    expect(focused).toHaveFocus();
+    act(() => f.remove(visibility));
+    const banner = await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    });
+    const history = screen.getByRole("region", { name: "Channel history" });
+    if (visibility !== "public")
+      await waitFor(() =>
+        expect(
+          within(banner).getByRole("button", { name: "Back to channels" }),
+        ).toHaveFocus(),
+      );
+    else {
+      await screen.findByRole("region", { name: "Channel preview" });
+      await waitFor(() =>
+        expect(history.contains(document.activeElement)).toBe(true),
+      );
+    }
+    expect(document.activeElement).not.toBe(document.body);
+  },
+);
+
+it("leaves focus that moved on before the lost membership notice shows", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  const composer = await screen.findByRole("textbox", {
+    name: "Message Planning",
+  });
+  const field = document.createElement("input");
+  document.body.append(field);
+  try {
+    act(() => composer.focus());
+    act(() => f.remove("private"));
+    // Elsewhere, while the access check is still pending.
+    act(() => field.focus());
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    });
+    expect(field).toHaveFocus();
+  } finally {
+    field.remove();
+  }
+});
+
+it("leaves focus that left the conversation before it lost membership", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  // Say, its sidebar row, which goes with the channel.
+  const elsewhere = document.createElement("button");
+  document.body.append(elsewhere);
+  try {
+    act(() => screen.getByRole("button", { name: "Channel actions" }).focus());
+    act(() => elsewhere.focus());
+    act(() => {
+      elsewhere.remove();
+      f.remove("private");
+    });
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    });
+    await f.accessSettled();
+    expect(document.activeElement).toBe(document.body);
+  } finally {
+    elsewhere.remove();
+  }
+});
+
+/** Focus outside the conversation, for `run`; then it goes. */
+async function withFocusElsewhere(run: (elsewhere: HTMLElement) => unknown) {
+  const elsewhere = document.createElement("button");
+  document.body.append(elsewhere);
+  try {
+    await run(elsewhere);
+  } finally {
+    elsewhere.remove();
+  }
+}
+
+/** Loses a public channel with focus elsewhere, then joins it again from
+ * its preview; the composer takes focus. */
+const joinFromItsPreview = async (f: ReturnType<typeof fixture>) => {
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  // Elsewhere, so this first loss takes no focus from the pane.
+  await withFocusElsewhere(async (elsewhere) => {
+    act(() => elsewhere.focus());
+    act(() => f.remove("public"));
+    await screen.findByRole("region", { name: "Channel preview" });
+    await f.accessSettled();
+  });
+  f.run.mockImplementationOnce(async () => f.rejoin());
+  await userEvent
+    .setup()
+    .click(
+      within(screen.getByRole("region", { name: "Channel preview" })).getByRole(
+        "button",
+        { name: "Join" },
+      ),
+    );
+  // Join hands focus to the composer once membership makes it writable.
+  await waitFor(() =>
+    expect(
+      screen.getByRole("textbox", { name: "Message Planning" }),
+    ).toHaveFocus(),
+  );
+};
+
+it.each([
+  ["joined from its preview", joinFromItsPreview],
+  [
+    "rejoined after the viewer's unconfirmed Leave took effect",
+    async (f: ReturnType<typeof fixture>) => {
+      await failLeave(f);
+      await withFocusElsewhere(async (elsewhere) => {
+        act(() => elsewhere.focus());
+        act(() => f.remove("public"));
+        await screen.findByRole("region", { name: "Channel preview" });
+        await f.accessSettled();
+      });
+      act(() => f.rejoin());
+      const composer = await screen.findByRole("textbox", {
+        name: "Message Planning",
+      });
+      act(() => composer.focus());
+    },
+  ],
+] as const)(
+  "moves focus from the composer into the history when a public channel this visit previewed, %s, is lost",
+  async (_, joinFromPreview) => {
+    const f = fixture({ type: "stream", canLeave: true });
+    f.mountWithToasts();
+    await joinFromPreview(f);
+    const header = screen.getByRole("button", { name: "Channel actions" });
+    // The visit already resolved the preview: the header and history stay,
+    // and only the composer goes.
+    act(() => f.remove("public"));
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    });
+    expect(header).toBeInTheDocument();
+    const history = screen.getByRole("region", { name: "Channel history" });
+    await waitFor(() =>
+      expect(history.contains(document.activeElement)).toBe(true),
+    );
+  },
+);
+
+it("moves focus into the history when a public channel joined from its preview is lost while that preview reloads", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await joinFromItsPreview(f);
+  await userEvent.setup().keyboard("Hello");
+  // The preview is gone until access is checked again: the notice shows
+  // first with Back to channels, then the preview's history returns.
+  act(() => f.remove("public", true));
+  await screen.findByRole("region", {
+    name: "You’re no longer a member of Planning",
+  });
+  await f.accessSettled();
+  await screen.findByRole("region", { name: "Channel preview" });
+  const history = screen.getByRole("region", { name: "Channel history" });
+  await waitFor(() =>
+    expect(history.contains(document.activeElement)).toBe(true),
+  );
+});
+
+it.each([
+  [
+    "the viewer's own unconfirmed Leave",
+    async (f: ReturnType<typeof fixture>) => {
+      await failLeave(f);
+      act(() =>
+        screen.getByRole("button", { name: "Channel actions" }).focus(),
+      );
+      act(() => f.remove("public"));
+      await screen.findByRole("region", { name: "Channel preview" });
+    },
+  ],
+  [
+    "a partial roster read",
+    async (f: ReturnType<typeof fixture>) => {
+      await screen.findByRole("textbox", { name: "Message Planning" });
+      act(() =>
+        screen.getByRole("button", { name: "Channel actions" }).focus(),
+      );
+      act(() => f.degrade({ coverage: "partial" }));
+      await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+    },
+  ],
+] as const)(
+  "forgets the focus a loss explained by %s took, once the channel is back",
+  async (_, firstLoss) => {
+    const f = fixture({ type: "stream", canLeave: true });
+    f.mountWithToasts();
+    // The header goes with the channel: the history pane takes its focus,
+    // and no notice comes to place it.
+    await firstLoss(f);
+    await f.accessSettled();
+    expect(screen.queryByText(noLongerMember)).toBeNull();
+    act(() => f.rejoin());
+    act(() => f.reread());
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    // A later loss, with focus outside the pane, owes it nothing.
+    await withFocusElsewhere(async (elsewhere) => {
+      act(() => elsewhere.focus());
+      act(() => {
+        elsewhere.remove();
+        f.remove("private");
+      });
+      await screen.findByRole("region", {
+        name: "You’re no longer a member of Planning",
+      });
+      await f.accessSettled();
+    });
+    expect(document.activeElement).toBe(document.body);
+  },
+);
+
+it("keeps the notice mounted while a later visit to the same channel rechecks access", async () => {
+  const f = fixture({ type: "stream" });
+  f.mountWithToasts();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.remove("public"));
+  const banner = await screen.findByRole("region", {
+    name: "You’re no longer a member of Planning",
+  });
+  await screen.findByRole("region", { name: "Channel preview" });
+  await f.accessSettled();
+  const removals = vi.fn();
+  const observer = new MutationObserver((records) => {
+    for (const record of records)
+      for (const node of record.removedNodes)
+        if (node === banner || node.contains(banner)) removals();
+  });
+  observer.observe(document.body, { childList: true, subtree: true });
+  try {
+    // A thread or message link opens the same channel again.
+    const again = conversationTarget(f.scope, id);
+    if (again.kind !== "conversation") throw new Error("Not a conversation");
+    const checks = f.accessChecks();
+    act(() => f.show({ ...again, messageId: "e".repeat(64) }));
+    await waitFor(() => expect(f.accessChecks()).toBeGreaterThan(checks));
+    await f.accessSettled();
+  } finally {
+    observer.disconnect();
+  }
+  expect(removals).not.toHaveBeenCalled();
+  expect(banner).toBeInTheDocument();
+});
+
+it("never shows lost membership for the viewer's own Leave, even before it navigates", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  const watch = watchForLossNotice();
+  try {
+    const user = userEvent.setup();
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    await user.click(screen.getByRole("button", { name: "Channel actions" }));
+    await user.click(
+      await screen.findByRole("menuitem", { name: "Leave channel" }),
+    );
+    const dialog = await screen.findByRole("dialog", {
+      name: "Leave channel: Planning",
+    });
+    // The relay drops the roster before the run settles and navigation follows.
+    f.run.mockImplementationOnce(async () => f.remove("public"));
+    await user.click(
+      within(dialog).getByRole("button", { name: "Leave channel" }),
+    );
+    await waitFor(() => expect(f.run).toHaveBeenCalledOnce());
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: /^Leave/ })).toBeNull(),
+    );
+  } finally {
+    watch.stop();
+  }
+  expect(watch.seen).not.toHaveBeenCalled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it.each(["Archive channel", "Leave channel"])(
+  "shows a loss that arrived behind an open %s confirmation once it is cancelled",
+  async (item) => {
+    const f = fixture({ type: "stream", canLeave: true });
+    f.mountWithToasts();
+    const user = userEvent.setup();
+    await screen.findByRole("textbox", { name: "Message Planning" });
+    await user.click(screen.getByRole("button", { name: "Channel actions" }));
+    await user.click(await screen.findByRole("menuitem", { name: item }));
+    const dialog = await screen.findByRole("dialog", {
+      name: `${item}: Planning`,
+    });
+    // Someone else removes the viewer while they are still deciding; nothing
+    // of theirs was submitted, so the loss is not their own.
+    act(() => f.remove("public"));
+    await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(
+      await screen.findByRole("region", {
+        name: "You’re no longer a member of Planning",
+      }),
+    ).toBeVisible();
+    expect(f.run).not.toHaveBeenCalled();
+  },
+);
+
+it("shows a removal during the viewer's Leave that fails before publishing", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  const user = userEvent.setup();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  await user.click(screen.getByRole("button", { name: "Channel actions" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Leave channel" }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "Leave channel: Planning",
+  });
+  // Someone else removes the viewer while Leave reads its permissions, which
+  // then refuse it: nothing was published.
+  f.run.mockImplementationOnce(async () => {
+    f.remove("private");
+    throw new Error("You can’t leave this channel.");
+  });
+  await user.click(
+    within(dialog).getByRole("button", { name: "Leave channel" }),
+  );
+  expect(await screen.findByText("Leave channel failed")).toBeVisible();
+  expect(
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    }),
+  ).toBeVisible();
+});
+
+/** Leave fails unconfirmed: the relay may still apply it. */
+async function failLeave(f: ReturnType<typeof fixture>) {
+  const user = userEvent.setup();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  await user.click(screen.getByRole("button", { name: "Channel actions" }));
+  await user.click(
+    await screen.findByRole("menuitem", { name: "Leave channel" }),
+  );
+  const dialog = await screen.findByRole("dialog", {
+    name: "Leave channel: Planning",
+  });
+  f.run.mockRejectedValueOnce(
+    new ChannelLifecycleUnconfirmed(new Error("No acknowledgement")),
+  );
+  await user.click(
+    within(dialog).getByRole("button", { name: "Leave channel" }),
+  );
+  expect(await screen.findByText("Leave channel failed")).toBeVisible();
+}
+
+it.each([
+  ["", () => {}],
+  [
+    ", even after discovery that reads no complete roster",
+    // Live metadata of another channel, an exact read: none proves absence.
+    (f: ReturnType<typeof fixture>) => f.discover(),
+  ],
+  [
+    ", even through a failed roster read",
+    (f: ReturnType<typeof fixture>) => {
+      f.failRead();
+      f.discover();
+    },
+  ],
+] as const)(
+  "keeps an unconfirmed Leave the viewer's own until the relay answers for the channel%s",
+  async (_, between) => {
+    const f = fixture({ type: "stream", canLeave: true });
+    f.mountWithToasts();
+    await failLeave(f);
+    act(() => between(f));
+    const watch = watchForLossNotice();
+    try {
+      // The relay applies the Leave after all, in its own time.
+      act(() => f.remove("public"));
+      await screen.findByRole("region", { name: "Channel preview" });
+      await f.accessSettled();
+    } finally {
+      watch.stop();
+    }
+    expect(watch.seen).not.toHaveBeenCalled();
+  },
+);
+
+it("shows a later loss once a complete roster read after an unconfirmed Leave still lists the channel", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await failLeave(f);
+  // The Leave did not take effect: the viewer is still a member.
+  act(() => f.reread());
+  // A later read is partial until it completes. The settled Leave stays
+  // settled, so a loss during that read is shown once it completes.
+  act(() => f.rereading());
+  act(() => f.remove("private"));
+  act(() => f.reread(false));
+  expect(
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    }),
+  ).toBeVisible();
+});
+
+it("shows the loss of a channel rejoined after an unconfirmed Leave took effect", async () => {
+  const f = fixture({ type: "stream", canLeave: true });
+  f.mountWithToasts();
+  await failLeave(f);
+  act(() => f.remove("public"));
+  await screen.findByRole("region", { name: "Channel preview" });
+  await f.accessSettled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
+  // Live roster events, with no complete read between them.
+  act(() => f.rejoin());
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.remove("private"));
+  expect(
+    await screen.findByRole("region", {
+      name: "You’re no longer a member of Planning",
+    }),
+  ).toBeVisible();
+});
+
+it.each([
+  ["the roster read fails", { status: "error" } as const],
+  ["the roster is incomplete", { coverage: "partial" } as const],
+])("claims no lost membership when %s", async (_, degraded) => {
+  const f = fixture({ type: "stream" });
+  f.mount();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.degrade(degraded));
+  await waitFor(() => expect(screen.queryByRole("textbox")).toBeNull());
+  await f.accessSettled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it("claims no lost membership from a new session that has not listed the channel", async () => {
+  const f = fixture({ type: "stream" });
+  f.mount();
+  await screen.findByRole("textbox", { name: "Message Planning" });
+  act(() => f.reconnect());
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("textbox", { name: "Message Planning" }),
+    ).toBeNull(),
+  );
+  await f.accessSettled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it("claims no lost membership the relay never confirmed after launch", async () => {
+  // Downloaded membership opens the channel before the live roster arrives.
+  const f = fixture({ type: "stream", restored: true });
+  f.mount();
+  await screen.findByRole("button", { name: "Channel actions" });
+  act(() => f.remove("public"));
+  await screen.findByRole("region", { name: "Channel preview" });
+  await f.accessSettled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
+});
+
+it("claims no lost membership of a Solo chat", async () => {
+  const f = fixture();
+  f.mount();
+  await screen.findByRole("button", { name: "Chat actions" });
+  act(() => f.remove("private"));
+  await f.accessSettled();
+  expect(screen.queryByText(noLongerMember)).toBeNull();
 });

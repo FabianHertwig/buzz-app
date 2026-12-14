@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PluginManifest } from "./api";
 import { createPluginRequests } from "./requests";
 import type {
@@ -58,13 +58,20 @@ function harness(
     { path: "tasks", id: "example.tasks" },
   ),
   managed?: ManagedPlugins,
+  createRequests = createPluginRequests,
 ) {
   let shown = current;
   const checkGit = vi.fn<PluginImports["checkGit"]>(async () => checked);
+  const checkPath = vi.fn<PluginImports["checkPath"]>(
+    async () => checked && { ...checked, source: "/src/plugins", commit: null },
+  );
+  const checkFolder = vi.fn<PluginImports["checkFolder"]>(async () => ({
+    revision: "example.local-2",
+  }));
   const change = vi.fn(async () => true);
-  const requests = createPluginRequests({
+  const requests = createRequests({
     catalog: () => shown,
-    imports: { checkGit } as unknown as PluginImports,
+    imports: { checkGit, checkPath, checkFolder } as unknown as PluginImports,
     change,
     error: () => null,
     managed: () => managed,
@@ -73,6 +80,8 @@ function harness(
     requests,
     agent: requests.forAgent(AGENT),
     checkGit,
+    checkPath,
+    checkFolder,
     change,
     show: (next: Catalog) => {
       shown = next;
@@ -333,6 +342,50 @@ describe("install requests", () => {
     );
   });
 
+  it("queue a local folder as the native reader resolved it", async () => {
+    const { requests, agent, checkGit, checkPath } = harness();
+    await agent.request(install({ repository: "/src/plugins/" }));
+    expect(checkPath).toHaveBeenCalledWith("/src/plugins/");
+    expect(checkGit).not.toHaveBeenCalled();
+    expect(requests.pending()[0]).toMatchObject({
+      pluginId: "example.tasks",
+      source: { folder: "/src/plugins", path: "tasks" },
+    });
+  });
+
+  it.each([
+    [{ repository: "~/plugins" }, "Enter an absolute folder path, without ~"],
+    [
+      { repository: "/src/\u0007plugins" },
+      "The folder path must not contain control characters",
+    ],
+    [
+      { repository: "/src/plugins", reference: "main" },
+      "reference and commit apply only to Git repositories",
+    ],
+  ])("refuse folder %o", async (extra, message) => {
+    const { requests, agent, checkPath } = harness();
+    await expect(agent.request(install(extra))).rejects.toThrow(message);
+    expect(checkPath).not.toHaveBeenCalled();
+    expect(requests.pending()).toEqual([]);
+  });
+
+  it("refuse a folder without built plugins", async () => {
+    const { agent, checkPath } = harness();
+    checkPath.mockResolvedValueOnce({
+      token: "",
+      source: "/src/empty",
+      commit: null,
+      candidates: [],
+      warnings: ["Selected folder: Missing file: plugin.js"],
+    });
+    await expect(
+      agent.request(install({ repository: "/src/empty" })),
+    ).rejects.toThrow(
+      "No built plugins found. Selected folder: Missing file: plugin.js",
+    );
+  });
+
   it("refuse an agent that is no longer available", async () => {
     const { requests } = harness();
     const gone = requests.forAgent({ ...AGENT, live: () => false });
@@ -367,6 +420,8 @@ describe("update, enable and remove requests", () => {
     expect(checkGit).toHaveBeenCalledWith(
       "https://example.com/plugins.git",
       "main",
+      undefined,
+      { path: "notes" },
     );
     expect(requests.pending()[0]).toMatchObject({
       id: requestId,
@@ -407,10 +462,31 @@ describe("update, enable and remove requests", () => {
     expect(checkGit).not.toHaveBeenCalled();
   });
 
+  it("queue a folder update when its saved folder has changed", async () => {
+    const { requests, agent, checkFolder, checkGit } = harness(disabled);
+    await agent.request({ action: "update", id: "example.local", reason });
+    expect(checkFolder).toHaveBeenCalledWith("example.local");
+    expect(checkGit).not.toHaveBeenCalled();
+    expect(requests.pending()[0]).toMatchObject({
+      action: "update",
+      pluginId: "example.local",
+      source: { folder: "/src", path: "." },
+    });
+  });
+
+  it("refuse a folder update when the folder has not changed", async () => {
+    const { requests, agent, checkFolder } = harness(disabled);
+    checkFolder.mockResolvedValueOnce({ revision: "example.local-1" });
+    await expect(
+      agent.request({ action: "update", id: "example.local", reason }),
+    ).rejects.toThrow("example.local is already at its folder's version");
+    expect(requests.pending()).toEqual([]);
+  });
+
   it.each([
     [
-      { action: "update", id: "example.local" },
-      "example.local was not installed from Git",
+      { action: "update", id: "example.local", reference: "main" },
+      "reference and commit apply only to Git repositories",
     ],
     [
       { action: "update", id: "buzz.channels" },
@@ -435,19 +511,45 @@ describe("update, enable and remove requests", () => {
     expect(requests.pending()).toEqual([]);
   });
 
-  it("refuse an update to the installed revision", async () => {
-    const { agent } = harness(
-      disabled,
-      preview({
+  it.each([
+    { signed: false, reference: "main", allowed: false },
+    { signed: true, reference: "main", allowed: true },
+    { signed: false, reference: "stable", allowed: true },
+  ])(
+    "requests a same-revision update only for a new signature or ref: %j",
+    async ({ signed, reference, allowed }) => {
+      const checked = preview({
         path: "notes",
         id: "example.notes",
         revision: "example.notes-1",
-      }),
-    );
-    await expect(
-      agent.request({ action: "update", id: "example.notes", reason }),
-    ).rejects.toThrow("example.notes is already at main's version");
-  });
+      });
+      checked.candidates = checked.candidates.map((candidate) => ({
+        ...candidate,
+        publisher: signed ? "a".repeat(64) : null,
+      }));
+      const { agent, requests, change } = harness(disabled, checked);
+      const request = agent.request({
+        action: "update",
+        id: "example.notes",
+        reference,
+        reason,
+      });
+      if (allowed) {
+        await expect(request).resolves.toMatchObject({
+          applied: false,
+          action: "update",
+        });
+        expect(requests.pending()).toMatchObject([
+          { source: { reference, commit: COMMIT, path: "notes" } },
+        ]);
+        expect(change).not.toHaveBeenCalled();
+      } else {
+        await expect(request).rejects.toThrow(
+          "example.notes is already at main's version",
+        );
+      }
+    },
+  );
 
   it("refuse an update when the plugin left its recorded path", async () => {
     const { agent } = harness(
@@ -462,7 +564,9 @@ describe("update, enable and remove requests", () => {
 
 describe("owner-held boundaries", () => {
   const reason = "Needed for the board";
-  const policy = (id: string): ManagedPlugins => ({
+  const policy = (
+    id: string,
+  ): Extract<ManagedPlugins, { status: "ready" }> => ({
     status: "ready",
     path: "/data/managed-plugins.json",
     source: "Example Org",
@@ -536,6 +640,72 @@ describe("owner-held boundaries", () => {
       "example.tasks follows Example Org's recommendation; install or update it from the recommendation in Settings",
     );
     expect(checkGit).not.toHaveBeenCalled();
+  });
+
+  describe("install-only recommendations", () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    });
+
+    async function configuredRequests() {
+      vi.stubEnv(
+        "VITE_BUZZ_INSTALL_ONLY_RECOMMENDATIONS",
+        JSON.stringify([{ source: "Example Org", id: "example.notes" }]),
+      );
+      vi.resetModules();
+      return (await import("./requests")).createPluginRequests;
+    }
+
+    it("queue an installed bootstrap's update for owner review", async () => {
+      const managed = policy("example.notes");
+      const { agent, requests, change } = harness(
+        undefined,
+        undefined,
+        managed,
+        await configuredRequests(),
+      );
+      const result = await agent.request({
+        action: "update",
+        id: "example.notes",
+        reason,
+      });
+      expect(result.applied).toBe(false);
+      expect(requests.pending()).toMatchObject([
+        {
+          id: result.requestId,
+          action: "update",
+          pluginId: "example.notes",
+          source: { commit: COMMIT },
+        },
+      ]);
+      expect(change).not.toHaveBeenCalled();
+      expect(requests.conflict("example.notes")).toBeUndefined();
+
+      for (const entry of managed.plugins) entry.update = "automatic";
+      expect(requests.conflict("example.notes")).toContain("recommendation");
+    });
+
+    it("still routes a missing bootstrap through the recommendation", async () => {
+      const managed = policy("example.notes");
+      for (const entry of managed.plugins) entry.state = "missing";
+      const { agent, requests } = harness(
+        catalog(),
+        undefined,
+        managed,
+        await configuredRequests(),
+      );
+      await expect(
+        agent.request({
+          action: "install",
+          repository: "owner/plugins",
+          path: "notes",
+          reason,
+        }),
+      ).rejects.toThrow("from the recommendation in Settings");
+      expect(requests.conflict("example.notes")).toContain("recommendation");
+      expect(requests.pending()).toEqual([]);
+    });
   });
 
   it("refuse to enable plugins that need admin access", async () => {

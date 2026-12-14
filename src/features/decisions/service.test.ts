@@ -26,6 +26,7 @@ function memory(initial: Record<string, string> = {}) {
   return {
     getItem: (key: string) => values.get(key) ?? null,
     setItem: (key: string, value: string) => void values.set(key, value),
+    removeItem: (key: string) => void values.delete(key),
     values,
   } as unknown as Storage & { values: Map<string, string> };
 }
@@ -96,6 +97,83 @@ it("is unavailable with no provider, and never rejects", async () => {
     backend: undefined,
     reason: "unavailable",
   });
+});
+
+it("uses the default after a plugin retires its saved provider, including after reload", async () => {
+  const storage = memory({ [DECISION_BACKEND_KEY]: "example.plugin/retired" });
+  const f = setup(storage);
+  const decide = vi.fn<DecisionProvider["decide"]>(async () => reply);
+  await f.plugin("block.builderlab", { id: "builderlab", decide });
+  expect(f.service.status()).toBe("unavailable");
+  const listener = vi.fn();
+  f.service.subscribe(listener);
+  const fiber = f.root
+    .extend({ pluginOwner: { id: "example.plugin", revision: "two" } })
+    .plugin((ctx) => ctx.decisions.retireProvider("retired"));
+  await fiber.await();
+  expect(listener).toHaveBeenCalledOnce();
+  await expect(f.service.decide(request)).resolves.toMatchObject({
+    outcome: "answered",
+    backend: "block.builderlab/builderlab",
+  });
+  expect(storage.getItem(DECISION_BACKEND_KEY)).toBeNull();
+  const reload = setup(storage);
+  await reload.plugin("block.builderlab", { id: "builderlab" });
+  expect(reload.service.backend()).toBe("block.builderlab/builderlab");
+  await f.root.fiber.dispose();
+  await reload.root.fiber.dispose();
+});
+
+it.each([
+  "example.other/retired",
+  "example.plugin/current",
+  "buzz.typesafe/typesafe",
+])(
+  "preserves the saved choice %s when a plugin retires another provider",
+  async (chosen) => {
+    const storage = memory({ [DECISION_BACKEND_KEY]: chosen });
+    const { root } = setup(storage);
+    const fiber = root
+      .extend({ pluginOwner: { id: "example.plugin", revision: "two" } })
+      .plugin((ctx) => ctx.decisions.retireProvider("retired"));
+    await fiber.await();
+    expect(storage.getItem(DECISION_BACKEND_KEY)).toBe(chosen);
+    await root.fiber.dispose();
+  },
+);
+
+it("keeps the saved provider when its retirement cannot be stored", async () => {
+  const storage = memory({ [DECISION_BACKEND_KEY]: "example.plugin/retired" });
+  storage.removeItem = () => {
+    throw new Error("Storage unavailable");
+  };
+  const { root, service, plugin } = setup(storage);
+  await plugin("example.plugin", { id: "retired" });
+  const scoped = root.extend({
+    pluginOwner: { id: "example.plugin", revision: "two" },
+  });
+  expect(() => scoped.decisions.retireProvider("retired")).toThrow(
+    "Storage unavailable",
+  );
+  expect(service.backend()).toBe("example.plugin/retired");
+  await root.fiber.dispose();
+});
+
+it("requires a plugin scope and a local provider ID for retirement", async () => {
+  const { root, service } = setup();
+  expect(() => service.retireProvider("retired")).toThrow(
+    "Only an installed plugin",
+  );
+  const scoped = root.extend({
+    pluginOwner: { id: "example.plugin", revision: "two" },
+  });
+  expect(() =>
+    scoped.decisions.retireProvider("example.other/retired"),
+  ).toThrow("Invalid decision provider ID");
+  expect(() => scoped.decisions.retireProvider("")).toThrow(
+    "Invalid decision provider ID",
+  );
+  await root.fiber.dispose();
 });
 
 it("asks the provider plugins register, through the injected ctx.decisions", async () => {
@@ -315,6 +393,51 @@ it("removes a provider when the plugin asks, before its scope ends", async () =>
   expect(service.providers()).toEqual([]);
 });
 
+it("says decisions can be answered while the provider they go to isn't waiting for setup", async () => {
+  const { root, plugin } = setup();
+  const seen: string[] = [];
+  // A consumer, as a plugin that needs decisions registers its contributions.
+  await root
+    .plugin((ctx) => {
+      ctx.inject(["decisionsAnswerable"], (scope) => {
+        seen.push(`on ${scope.decisionsAnswerable?.version}`);
+        scope.effect(() => () => void seen.push("off"));
+      });
+    })
+    .await();
+  await flush();
+  expect(seen).toEqual([]);
+  // A default install: TypeSafe registered without a key.
+  const keyless = await plugin("buzz.typesafe", {
+    id: "typesafe",
+    status: () => "needs-setup",
+  });
+  await flush();
+  expect(seen).toEqual([]);
+  const status = settable("checking");
+  const builderlab = await plugin("block.builderlab", {
+    id: "builderlab",
+    ...status,
+  });
+  await flush();
+  expect(seen).toEqual(["on 1"]);
+  // Checking and unconfirmed don't flap it; needs-setup withdraws it.
+  status.set("unconfirmed");
+  status.set("ready");
+  await flush();
+  expect(seen).toEqual(["on 1"]);
+  status.set("needs-setup");
+  await flush();
+  expect(seen).toEqual(["on 1", "off"]);
+  await keyless.dispose();
+  await plugin("buzz.typesafe", { id: "typesafe" });
+  await flush();
+  expect(seen).toEqual(["on 1", "off", "on 1"]);
+  await builderlab.dispose();
+  await flush();
+  expect(seen).toEqual(["on 1", "off", "on 1"]);
+});
+
 it("restores a saved choice once its provider registers, and survives unreadable storage", async () => {
   const { service, plugin } = setup(
     memory({ [DECISION_BACKEND_KEY]: "b/main" }),
@@ -501,4 +624,59 @@ it("stops waiting at the deadline and aborts the provider", async () => {
   });
   expect(signal?.aborted).toBe(true);
   expect(timers).toEqual([]);
+});
+
+it("cancels through caller signal before provider setup finishes without sending message context", async () => {
+  const { service, plugin } = setup();
+  let status: "checking" | "ready" = "checking";
+  const listeners = new Set<() => void>();
+  const decide = vi.fn(async () => reply);
+  await plugin("buzz.typesafe", {
+    id: "typesafe",
+    status: () => status,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
+    },
+    decide,
+  });
+  const controller = new AbortController();
+  const pending = service.decide(request, { signal: controller.signal });
+  await flush();
+  expect(decide).not.toHaveBeenCalled();
+
+  controller.abort();
+  await expect(pending).resolves.toEqual({
+    outcome: "failed",
+    backend: "buzz.typesafe/typesafe",
+    reason: "cancelled",
+  });
+  // Becoming ready later must never dispatch the abandoned request.
+  status = "ready";
+  for (const listener of listeners) listener();
+  await flush();
+  expect(decide).not.toHaveBeenCalled();
+});
+
+it("aborts an in-flight provider when the caller signal aborts", async () => {
+  const { service, plugin } = setup();
+  let providerSignal: AbortSignal | undefined;
+  await plugin("buzz.typesafe", {
+    id: "typesafe",
+    decide: (_request, options) => {
+      providerSignal = options.signal;
+      return new Promise(() => {});
+    },
+  });
+  const controller = new AbortController();
+  const pending = service.decide(request, { signal: controller.signal });
+  await flush();
+  expect(providerSignal?.aborted).toBe(false);
+  controller.abort();
+  await expect(pending).resolves.toEqual({
+    outcome: "failed",
+    backend: "buzz.typesafe/typesafe",
+    reason: "cancelled",
+  });
+  expect(providerSignal?.aborted).toBe(true);
 });

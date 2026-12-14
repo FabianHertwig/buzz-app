@@ -1,7 +1,10 @@
 // A conversation's Codex thread, read back through app-server and shown in the
 // host's turn-transcript model. Codex owns the history; nothing here is saved.
 import { isMessageTool } from "../../buzz-mcp/session-tools";
+import { readEventBody } from "../../features/agent-harness/turn-records";
 import {
+  EVENT_TAGS,
+  postedAs,
   promptSections,
   type ToolItem,
   type Transcript,
@@ -9,10 +12,16 @@ import {
   type TranscriptTurn,
 } from "../../features/agents/activity-transcript";
 import type { AgentKey } from "../../features/agents/membership";
+import type { HostFileStat } from "../../features/host/service";
 import { sessionTag, sessionTitle } from "./prompt";
+import { windowBytes } from "./steps";
 import { AppServer, Oversized, type Spawn } from "./rpc";
-import { READ_LIMIT, readFile } from "../../buzz-mcp/app-client";
-import { recordedLines, restoreRecordedTools } from "./recorded-tools";
+import { READ_LIMIT } from "../../buzz-mcp/app-client";
+import {
+  recordedLines,
+  recordedTurnStart,
+  restoreRecordedTools,
+} from "./recorded-tools";
 
 /** The latest turns shown; earlier ones stay in Codex's own history. */
 export const TURN_LIMIT = 20;
@@ -65,8 +74,16 @@ function sender(sections: readonly { body: string }[]) {
   return undefined;
 }
 
-/** The owner's request inside a Buzz turn input; other framing stays in sections. */
-function request(text: string) {
+/** The owner's request inside a Buzz turn input: its event's content, or an
+ * older input's bare `Request:` line. Other framing stays in sections. */
+function request(
+  text: string,
+  sections: readonly { tag: string; body: string }[],
+) {
+  for (const { tag, body } of sections) {
+    const event = EVENT_TAGS.has(tag) ? readEventBody(body) : undefined;
+    if (event) return event.request;
+  }
   const quoted = [...text.matchAll(/^Request: (".*")$/gm)].pop()?.[1];
   try {
     return quoted ? String(JSON.parse(quoted)) : text;
@@ -112,7 +129,7 @@ function item(
         id,
         at,
         type: "prompt",
-        text: request(raw),
+        text: request(raw, sections),
         ...(author ? { author } : {}),
         ...(from ? { authorPubkey: from } : {}),
         sections,
@@ -162,6 +179,11 @@ function item(
       });
     case "dynamicToolCall": {
       const args = (value.arguments ?? {}) as Json;
+      const output = (
+        Array.isArray(value.contentItems) ? value.contentItems : []
+      )
+        .map((part: Json) => str(part.text))
+        .join("\n");
       if (
         value.namespace === "buzz" &&
         isMessageTool(value.tool) &&
@@ -173,14 +195,12 @@ function item(
           at,
           type: "message",
           text: str(args.text),
-          posted: true,
+          ...postedAs(output),
         };
       return tool({
         title: [value.namespace, value.tool].filter(Boolean).join("."),
         input: display(value.arguments),
-        output: (Array.isArray(value.contentItems) ? value.contentItems : [])
-          .map((part: Json) => str(part.text))
-          .join("\n"),
+        output,
         ...(value.success === false ? { status: "failed" } : {}),
       });
     }
@@ -247,6 +267,7 @@ export type Lookup = Readonly<{
   /** The channel's name, as the agent named threads with it. */
   name?: string;
   root?: string;
+  community?: true;
   threadId?: string;
 }>;
 /** `legacy` threads were named without the tag, so their name alone does not
@@ -266,10 +287,11 @@ function startedFor(turns: readonly Turn[], lookup: Lookup) {
       )?.body;
       try {
         const context = JSON.parse(body ?? "") as Json;
-        return (
-          context.channel_id === lookup.channelId &&
-          (context.session_thread ?? undefined) === lookup.root
-        );
+        return lookup.community
+          ? context.session_scope === "community"
+          : context.session_scope !== "community" &&
+              context.channel_id === lookup.channelId &&
+              (context.session_thread ?? undefined) === lookup.root;
       } catch {
         return false;
       }
@@ -282,6 +304,7 @@ function startedFor(turns: readonly Turn[], lookup: Lookup) {
 async function findThreads(rpc: AppServer, lookup: Lookup): Promise<Found[]> {
   const conversation = {
     channelId: lookup.channelId,
+    ...(lookup.community ? { community: true as const } : {}),
     name: lookup.name ?? lookup.channelId,
     ...(lookup.root ? { root: lookup.root } : {}),
   };
@@ -433,56 +456,244 @@ export async function withServer<T>(
   }
 }
 
-/** Rollouts read before, by path, with the lines restoring tools reads,
- * so a read parses only what was appended since; Codex only appends. */
-const rollouts = new Map<
-  string,
-  { bytes: number; lines: Json[]; oversized?: boolean }
->();
-/** Rollouts remembered at most. */
-const ROLLOUT_LIMIT = 2;
+/** Only complete records are cached. A live final line is read again on append. */
+type RecordedWindow = { from: number; bytes: number; lines: Json[] };
+type Rollout = {
+  oldest: string;
+  file: Awaited<ReturnType<typeof rolloutStat>>;
+  content: "over-limit" | RecordedWindow;
+};
+const rollouts = new Map<string, Rollout>();
+const TAIL_BYTES = 32 << 20;
+const CACHE_RECORDS = 8192;
+const encoder = new TextEncoder();
 
-/** A rollout's lines restoring tools reads: read whole the first time or
- * when the file shrank, and then from where the last read ended. */
-async function rollout(
-  spawn: Spawn,
-  directory: string,
+/** How Buzz reads a rollout file: `host.stat` and `host.readFilePage`. */
+export type RolloutFiles = Readonly<{
+  stat: (path: string) => Promise<HostFileStat>;
+  readFilePage: (
+    path: string,
+    start: number,
+    end: number,
+  ) => Promise<Readonly<{ bytes: Uint8Array; size: number }>>;
+}>;
+
+async function rolloutStat(
+  files: RolloutFiles,
   path: string,
   signal: AbortSignal,
 ) {
-  let known = rollouts.get(path);
-  rollouts.delete(path);
-  let added: Uint8Array;
-  try {
-    added = known
-      ? await readFile(spawn, directory, path, signal, undefined, "read-from", [
-          String(known.bytes + 1),
-        ])
-      : await readFile(spawn, directory, path, signal);
-  } catch (error) {
+  const { size, fileId, mtimeMs, ctimeMs } = await files.stat(path);
+  signal.throwIfAborted();
+  return { size, id: fileId, modified: `${mtimeMs} ${ctimeMs}` };
+}
+
+const PAGE_BYTES = 32 << 20;
+
+/** The host delivers complete UTF-8 characters. Keep split records until
+ * the next newline, including a partial last record that may grow on append. */
+async function readWindow(
+  files: RolloutFiles,
+  path: string,
+  signal: AbortSignal,
+  from: number,
+  size: number,
+  align: boolean,
+  throughLine = false,
+) {
+  const count = size - from;
+  let all = new Uint8Array(0);
+  // Through a line, read on past `size` until its record ends.
+  while (
+    all.length < count ||
+    (throughLine && all.indexOf(0x0a, count - 1) < 0)
+  ) {
+    const at = from + all.length;
+    const end = throughLine ? at + PAGE_BYTES : Math.min(at + PAGE_BYTES, size);
+    const page = await files.readFilePage(path, at, end);
     signal.throwIfAborted();
-    if (!known || !/shrank/.test(String(error))) throw error;
-    known = undefined;
-    added = await readFile(spawn, directory, path, signal);
+    if (page.size < size) throw new Error(`${path} shrank`);
+    if (page.bytes.length === 0) break;
+    const joined = new Uint8Array(all.length + page.bytes.length);
+    joined.set(all);
+    joined.set(page.bytes, all.length);
+    all = joined;
   }
-  // Remembered lines are held to a full read's limit; past it only the
-  // size is kept, so later reads reject without reading it all again.
-  const total = (known?.bytes ?? 0) + added.length;
-  const oversized = known?.oversized || total > READ_LIMIT;
-  // Only whole lines are kept, so no record or character is split.
-  const end = oversized ? added.length : added.lastIndexOf(10) + 1;
-  const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
-  const lines = oversized
-    ? []
-    : [
-        ...(known?.lines ?? []),
-        ...recordedLines(decode(added.subarray(0, end))),
-      ];
-  rollouts.set(path, { bytes: (known?.bytes ?? 0) + end, lines, oversized });
-  for (const old of rollouts.keys())
-    if (rollouts.size > ROLLOUT_LIMIT) rollouts.delete(old);
-  if (oversized) throw new Error(`${path} is larger than 50 MB`);
-  return [...lines, ...recordedLines(decode(added.subarray(end)))];
+  const { skipped, bytes } = windowBytes(all, count, { align, throughLine });
+  const text = new TextDecoder().decode(bytes);
+  const end = text.lastIndexOf("\n") + 1;
+  const complete = text.slice(0, end);
+  return {
+    lines: recordedLines(complete),
+    bytes:
+      !throughLine && (!align || skipped > 0) && from + skipped < size
+        ? from + skipped + encoder.encode(complete).length
+        : undefined,
+    trailing: recordedLines(text.slice(end)),
+  };
+}
+
+/** A start in an earlier turn proves the window reaches past the shown
+ * history. A completion from an earlier turn can outlive it. */
+function firstTurn(lines: Json[], shown: Set<string>) {
+  for (const record of lines) {
+    const id = str((record.payload as Json)?.turn_id);
+    if (shown.has(id)) return "shown";
+    if (recordedTurnStart(record)) return "earlier";
+  }
+}
+
+/** A context or even a repeated start of the oldest shown turn can occur in
+ * mid-turn. Walk back to the preceding turn or EOF before accepting that cut.
+ * Include the record straddling each cut in the preceding page. */
+async function hasShownPrefix(
+  files: RolloutFiles,
+  path: string,
+  signal: AbortSignal,
+  end: number,
+  shown: Set<string>,
+) {
+  while (end > 0) {
+    const from = Math.max(0, end - (4 << 20));
+    const read = await readWindow(
+      files,
+      path,
+      signal,
+      Math.max(0, from - 1),
+      end,
+      from > 0,
+      true,
+    );
+    const owner = firstTurn(read.lines.concat(read.trailing).reverse(), shown);
+    if (owner) return owner === "shown";
+    end = from;
+  }
+  return false;
+}
+
+function windowRange(from: number, end: number, append = false) {
+  const align = !append && from > 0;
+  return { from, start: align ? from - 1 : from, end, align };
+}
+
+export function planRollout(
+  known: Rollout | undefined,
+  oldest: string,
+  file: Rollout["file"],
+) {
+  const { size } = file;
+  let held: RecordedWindow | undefined;
+  if (
+    known?.oldest === oldest &&
+    known.file.id === file.id &&
+    (size > known.file.size ||
+      (size === known.file.size && file.modified === known.file.modified))
+  ) {
+    if (known.content === "over-limit")
+      return { kind: "held", content: known.content } as const;
+    if (size - known.content.from <= READ_LIMIT) held = known.content;
+  }
+  if (held && size === held.bytes)
+    return { kind: "held", content: held } as const;
+  if (size === 0) return { kind: "empty" } as const;
+  const from = held?.bytes ?? (size <= READ_LIMIT ? 0 : size - TAIL_BYTES);
+  const range = windowRange(from, size, Boolean(held));
+  return { kind: "read", range, held } as const;
+}
+
+type Prefix = {
+  limit?: boolean;
+  cut?: boolean;
+  first?: "earlier" | "shown" | null;
+};
+
+/** Probe the maximum cut before the initial cut. Keep the first record classification across probes. */
+export function afterWindow(
+  range: ReturnType<typeof windowRange>,
+  held: RecordedWindow | undefined,
+  read: Awaited<ReturnType<typeof readWindow>>,
+  shown: Set<string>,
+  prefix: Prefix = {},
+) {
+  const { from, end: size } = range;
+  const limitStart = size - READ_LIMIT;
+  if (!held && from > 0 && from !== limitStart) {
+    const first =
+      prefix.first !== undefined
+        ? prefix.first
+        : (firstTurn(read.lines, shown) ??
+          firstTurn(read.trailing, shown) ??
+          null);
+    if (first !== "earlier") {
+      const probe = (at: "limit" | "cut", end: number) =>
+        ({ kind: "probe", at, end, first }) as const;
+      if (prefix.limit === undefined) return probe("limit", limitStart);
+      if (prefix.limit) return { kind: "limit", cache: "over-limit" } as const;
+      if (first && prefix.cut === undefined) return probe("cut", from);
+      if (!first || prefix.cut)
+        return { kind: "widen", range: windowRange(limitStart, size) } as const;
+    }
+  }
+  const lines = held ? held.lines.concat(read.lines) : read.lines;
+  const cache =
+    read.bytes !== undefined && lines.length <= CACHE_RECORDS
+      ? { from: held?.from ?? from, bytes: read.bytes, lines }
+      : undefined;
+  return { kind: "accept", lines: lines.concat(read.trailing), cache } as const;
+}
+
+async function rollout(
+  files: RolloutFiles,
+  path: string,
+  signal: AbortSignal,
+  turns: readonly TranscriptTurn[],
+) {
+  const oldest = turns[0]?.turnId;
+  if (!oldest) return [];
+  const source = [files, path, signal] as const;
+  const file = await rolloutStat(...source);
+  const known = rollouts.get(path);
+  const tooLarge = () =>
+    new Error(`The turns shown take more than 50 MB of ${path}`);
+  const plan = planRollout(known, oldest, file);
+  if (plan.kind === "held") {
+    rollouts.set(path, { oldest, file, content: plan.content });
+    if (plan.content === "over-limit") throw tooLarge();
+    return plan.content.lines;
+  }
+  rollouts.delete(path);
+  if (plan.kind === "empty") return [];
+
+  const remember = (content: Rollout["content"]) => {
+    rollouts.set(path, { oldest, file, content });
+    for (const old of rollouts.keys())
+      if (rollouts.size > 2) rollouts.delete(old);
+  };
+  let range = plan.range;
+  const readAt = ({ start, end, align }: typeof range) =>
+    readWindow(...source, start, end, align);
+  let read = await readAt(range);
+  const shown = new Set(range.align ? turns.map((turn) => turn.turnId) : []);
+  const prefix: Prefix = {};
+  for (;;) {
+    const step = afterWindow(range, plan.held, read, shown, prefix);
+    switch (step.kind) {
+      case "probe":
+        prefix.first = step.first;
+        prefix[step.at] = await hasShownPrefix(...source, step.end, shown);
+        break;
+      case "widen":
+        range = step.range;
+        read = await readAt(range);
+        break;
+      case "limit":
+        remember(step.cache);
+        throw tooLarge();
+      case "accept":
+        if (step.cache) remember(step.cache);
+        return step.lines;
+    }
+  }
 }
 
 /** The latest turns of all the conversation's threads, oldest first, from a
@@ -490,9 +701,11 @@ async function rollout(
  * this device. */
 export async function readTranscript(
   spawn: Spawn,
+  files: RolloutFiles,
   lookup: Lookup,
   signal: AbortSignal,
   name?: Names,
+  agentWorking = false,
 ): Promise<CodexTranscript | undefined> {
   return withServer(spawn, signal, async (rpc) => {
     // The saved thread is the conversation's; a found one by its name.
@@ -505,8 +718,8 @@ export async function readTranscript(
     let found = false;
     let more = false;
     let working = false;
-    // Any thread in progress keeps the rollouts' cache.
-    let active = false;
+    // A short-lived reader can report an unfinished turn as interrupted.
+    let active = agentWorking;
     const paths: string[] = [];
     for (const [threadId, legacy] of threads) {
       const read = await page(rpc, threadId, TURN_LIMIT, signal);
@@ -527,12 +740,9 @@ export async function readTranscript(
         if (!thread?.path)
           throw new Error("The local session file is unavailable.");
         paths.push(thread.path);
-        // Codex supplies the rollout in Buzz's own home. Use its directory:
-        // the desktop host rejects a relative process cwd, including ".".
-        const directory = thread.path.slice(0, thread.path.lastIndexOf("/"));
         restoreRecordedTools(
           mapped,
-          await rollout(spawn, directory, thread.path, signal),
+          await rollout(files, thread.path, signal, mapped),
         );
       } catch (error) {
         signal.throwIfAborted();
@@ -546,7 +756,7 @@ export async function readTranscript(
       }
       all.push(...mapped);
     }
-    // Once the turn ends, the next read reads its rollouts whole.
+    // Once the turn ends, the next read starts at the tail.
     if (!active) for (const path of paths) rollouts.delete(path);
     if (!found) return undefined;
     all.sort((a, b) => a.startedAt - b.startedAt);

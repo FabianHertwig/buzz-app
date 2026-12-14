@@ -11,17 +11,19 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { useState } from "react";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentDefaults } from "../agents/AgentDefaults";
 import type {
   Agents,
   RegisteredAgentType,
 } from "../../features/agents/service";
 import type { Agent } from "../../features/agents/service";
-import { fakeSpawn } from "./goose-testing";
+import { fakeSpawn, gated } from "./goose-testing";
 import { type Config, DEFAULT_CONFIG, type GooseRuntime } from "./runtime";
 import { GooseSetup } from "./setup";
+import { GooseVoiceSettings } from "./voice-settings";
 import { createTabs } from "./tabs";
+import { LIVE_READ_MS } from "../../features/agents/TranscriptPanel";
 import { GooseHistory } from "./transcript";
 import { localSessions } from "./sessions";
 import {
@@ -32,7 +34,9 @@ import { localStore } from "../../features/agents/store";
 
 /** New agent's fields read no sessions. */
 const unused = {
-  runtime: {} as GooseRuntime,
+  runtime: {
+    voiceSettings: new GooseVoiceSettings(fakeSpawn(), localStorage, () => {}),
+  } as GooseRuntime,
   history: new GooseHistory(undefined),
 };
 
@@ -215,22 +219,9 @@ async function openChoices() {
 it("keeps New agent's card to instructions; the model field shows goose's default", async () => {
   created();
   expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
-  await waitFor(() => expect(modelButton()).toHaveTextContent("Claude"));
-});
-
-it("shows the model family icon and keeps provider options text-only", async () => {
-  created();
-  await waitFor(() => expect(modelButton()).toHaveTextContent("Claude"));
-  expect(
-    modelButton().querySelector(".tabler-icon-brand-databricks"),
-  ).toBeNull();
-  expect(modelButton().querySelectorAll("svg")).toHaveLength(2);
-  const dialog = await openChoices();
-  await userEvent
-    .setup()
-    .click(within(dialog).getByRole("combobox", { name: "Provider" }));
-  const databricks = await screen.findByRole("option", { name: "Databricks" });
-  expect(databricks.querySelector(".tabler-icon-brand-databricks")).toBeNull();
+  await waitFor(() =>
+    expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
+  );
 });
 
 it("keeps provider fields visible while saving its key and selecting a model", async () => {
@@ -311,7 +302,7 @@ it("says a provider is not set up instead of offering its catalog's models", asy
   await user.click(screen.getByRole("button", { name: "Try again" }));
   await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   await waitFor(() =>
-    expect(modelButton()).toHaveTextContent("claude-opus-5-5"),
+    expect(modelButton()).toHaveAccessibleName(/claude-opus-5-5 · Default/),
   );
 });
 
@@ -343,10 +334,10 @@ it("keeps a card's model chip to the model, while its menu shows the level", asy
   ).toHaveAttribute("aria-checked", "true");
 });
 
-it("gives a card's inherited model its name's room, naming Default only in its label", async () => {
+it("keeps the inherited model and its Default source visible on a card", async () => {
   created({ modelAppearance: "glass-ghost" });
   await waitFor(() => expect(modelButton()).toBeEnabled());
-  expect(modelButton()).toHaveTextContent(/^Claude$/);
+  expect(modelButton()).toHaveTextContent(/^Claude · Default$/);
   expect(modelButton()).toHaveAccessibleName("Goose model: Claude · Default");
 });
 
@@ -422,6 +413,8 @@ it("saves a thinking level goose lists for the model, and marks one it does not"
     thinking: {
       "": { current: "medium", levels: ["off", "low", "medium", "high"] },
       "plain-model": { current: "off", levels: ["off"] },
+      // goose reports "off" when no level is set, yet sends none then.
+      "unset-model": { current: "off", levels: ["off", "low", "high"] },
     },
   });
   const { SettingsTab } = createTabs({
@@ -468,6 +461,21 @@ it("saves a thinking level goose lists for the model, and marks one it does not"
       screen.getByRole("combobox", { name: "Thinking" }),
     ).toHaveTextContent("High (unavailable)"),
   );
+
+  // An unset level reads as goose's default, not as thinking turned off.
+  rerender(
+    <SettingsTab
+      key="unset"
+      agent={agent({ ...DEFAULT_CONFIG, model: "unset-model" })}
+      save={save}
+    />,
+  );
+  const unset = screen.getByRole("combobox", { name: "Thinking" });
+  await waitFor(() => expect(unset).toHaveTextContent(/^Default$/));
+  await user.click(unset);
+  expect(
+    (await screen.findAllByRole("option")).map((option) => option.textContent),
+  ).toEqual(["Default", "Off", "Low", "High"]);
 });
 
 it("offers Create agent a Thinking row with goose's levels for the chosen model", async () => {
@@ -510,8 +518,61 @@ it("offers Create agent a Thinking row with goose's levels for the chosen model"
   await waitFor(() =>
     expect(
       screen.getByRole("combobox", { name: "Thinking" }),
-    ).toHaveTextContent("Off · Default"),
+    ).toHaveTextContent(/^Default$/),
   );
+});
+
+it("reads Thinking levels for a chosen model when goose's config names a provider but no model", async () => {
+  const fake = fakeSpawn({
+    providers: PROVIDERS,
+    defaults: { providerId: "databricks" },
+    thinking: { "plain-model": { current: "low", levels: ["low", "high"] } },
+  });
+  // A setup each, so neither reads the levels the other cached.
+  const { CreateThinking } = createTabs({
+    setup: new GooseSetup(fake),
+    ...unused,
+  });
+  const { SettingsTab } = createTabs({
+    setup: new GooseSetup(fake),
+    ...unused,
+  });
+  if (!CreateThinking) throw new Error("no Thinking field");
+  const config = { ...DEFAULT_CONFIG, model: "plain-model" };
+  const { unmount } = render(
+    <CreateThinking config={config} disabled={false} onChange={() => {}} />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("combobox", { name: "Thinking" }),
+    ).toHaveTextContent("Low · Default"),
+  );
+  unmount();
+  render(
+    <SettingsTab
+      agent={
+        {
+          key: "c".repeat(64),
+          pubkey: "c".repeat(64),
+          name: "Gander",
+          type: "buzz.goose/goose",
+          owner: "a".repeat(64),
+          config,
+        } as Agent<Config>
+      }
+      save={async () => undefined}
+    />,
+  );
+  await waitFor(() =>
+    expect(
+      screen.getByRole("combobox", { name: "Thinking" }),
+    ).toHaveTextContent(/^Low$/),
+  );
+  expect(screen.queryByText(/Could not read goose's levels/)).toBeNull();
+  const opened = fake.geese.flatMap((goose) => goose.opened);
+  expect(opened.length).toBeGreaterThanOrEqual(2);
+  for (const params of opened)
+    expect(params._meta).toMatchObject({ provider: "databricks" });
 });
 
 it("says when Create agent's Thinking cannot read goose's levels, and tries again", async () => {
@@ -621,7 +682,7 @@ it("splits Settings as the profile does: choices under Identity, the rest apart"
   expect(screen.getByRole("combobox", { name: "Thinking" })).toBeVisible();
   expect(screen.getByLabelText("Instructions")).toBeVisible();
   expect(screen.queryByLabelText("Workspace")).toBeNull();
-  expect(screen.queryByRole("combobox", { name: "Sessions" })).toBeNull();
+  expect(screen.queryByRole("combobox", { name: "Session scope" })).toBeNull();
   expect(screen.queryByLabelText("API key")).toBeNull();
   expect(screen.queryByRole("button", { name: "Test connection" })).toBeNull();
   // Save shows only once there is something to save.
@@ -631,7 +692,7 @@ it("splits Settings as the profile does: choices under Identity, the rest apart"
   expect(await screen.findByLabelText("API key")).toBeVisible();
   expect(screen.getByRole("button", { name: "Test connection" })).toBeVisible();
   expect(screen.getByLabelText("Workspace")).toBeVisible();
-  expect(screen.getByRole("combobox", { name: "Sessions" })).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Session scope" })).toBeVisible();
   expect(screen.queryByRole("combobox", { name: "Provider" })).toBeNull();
   expect(screen.queryByLabelText("Instructions")).toBeNull();
 });
@@ -836,6 +897,7 @@ function gooseHistory(ids: readonly string[] = ["s1"], page?: number) {
       title: `Gander · #general · ${sessionId}`,
       cwd: "/home/test/.buzz",
       updatedAt: "2027-01-15T08:00:00Z",
+      tags: { "buzz.agent": GANDER, "buzz.conversation": `chan/${ROOT}` },
       conversation: [
         {
           role: "user",
@@ -903,8 +965,16 @@ function activity(
     },
     sessions: () => live,
     conversations: () => world.saved,
+    source: (_agent: string, key: string) => {
+      const [channelId = key, root] = key.split("/");
+      return { channelId, ...(root ? { root } : {}) };
+    },
+    folders: () => new Map<string, string>(),
     channelLabel: (_: string, id: string) =>
       world.names?.[id] ? { name: world.names[id], kind: "stream" } : undefined,
+    notices: () => new Map(),
+    readableRows: (_: string, rows: readonly unknown[]) => rows,
+    readableTurns: (_: string, __: unknown, turns: readonly unknown[]) => turns,
     prompts: () => ({
       shown: (turns: unknown) => turns,
       sessions: () =>
@@ -946,16 +1016,11 @@ function activity(
   };
 }
 
-const searches = (fake: ReturnType<typeof fakeSpawn>) =>
+/** The `session/list` requests goose was sent. */
+const listings = (fake: ReturnType<typeof fakeSpawn>) =>
   fake.geese
     .flatMap((goose) => goose.received)
     .filter((message) => message.method === "session/list");
-/** goose's keyword searches, which read every session's messages. */
-const keyword = (fake: ReturnType<typeof fakeSpawn>) =>
-  searches(fake).filter(
-    (message) =>
-      (message.params as { _meta?: { query?: string } })._meta?.query,
-  );
 
 it("lists the agent's saved conversations and reads one's transcript by id, without searching goose", async () => {
   const fake = gooseHistory();
@@ -969,27 +1034,73 @@ it("lists the agent's saved conversations and reads one's transcript by id, with
   expect(
     await screen.findByText("Hi from goose", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(screen.getAllByText(/@Gander what's up\?/).length).toBeGreaterThan(0);
-  expect(searches(fake)).toEqual([]);
+  await user.click(screen.getByText("Request", { selector: "summary span" }));
+  expect(
+    await screen.findByText(/@Gander what's up\?/, { selector: "p" }),
+  ).toBeVisible();
+  expect(listings(fake)).toEqual([]);
 });
 
-it("searches goose's history for a conversation with no saved session only when asked", async () => {
+it("shows the window notice when a live session grows from 50 to 51 turns", async () => {
+  const prompt = (n: number) => ({
+    role: "user",
+    created: n,
+    content: [{ type: "text", text: `Request ${n}` }],
+  });
+  const conversation = Array.from({ length: 50 }, (_, i) => prompt(i + 1));
+  const fake = fakeSpawn({
+    history: [
+      {
+        sessionId: "s1",
+        title: "Session",
+        cwd: "/w",
+        updatedAt: "",
+        conversation,
+      },
+    ],
+  });
+  const key = `chan/${ROOT}`;
+  const notice = "Showing the latest 50 turns.";
+  vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+  try {
+    activity(fake, {
+      saved: [{ key, at: 1, sessions: ["s1"] }],
+      live: [{ key, at: 1, busy: true, sessionId: "s1" }],
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: /^View transcript/ }));
+    });
+    expect(screen.getAllByRole("article")).toHaveLength(50);
+    expect(screen.queryByText(notice)).toBeNull();
+    conversation.push(prompt(51));
+    await act(async () => vi.advanceTimersByTimeAsync(LIVE_READ_MS));
+    expect(screen.getByText(notice)).toBeVisible();
+    expect(screen.getAllByRole("article")).toHaveLength(50);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("finds a conversation with no saved session by its goose tags", async () => {
   const fake = gooseHistory();
   const done = vi.fn();
   activity(fake, { saved: [] }, undefined, {
     conversation: { channelId: "chan", rootId: ROOT },
     initialTranscript: { opening: 1, done },
   });
-  const search = await screen.findByRole("button", {
-    name: "Search older sessions",
-  });
-  expect(done).toHaveBeenCalledTimes(1);
-  expect(searches(fake)).toEqual([]);
-  await userEvent.setup().click(search);
   expect(
     await screen.findByText("Hi from goose", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(searches(fake)).toHaveLength(1);
+  expect(done).toHaveBeenCalledTimes(1);
+  expect(listings(fake).map((message) => message.params)).toEqual([
+    {
+      cwd: "/home/test/.buzz",
+      _meta: {
+        types: ["acp"],
+        tags: { "buzz.agent": GANDER, "buzz.conversation": `chan/${ROOT}` },
+      },
+    },
+  ]);
 });
 
 it("cancels reading goose's history when Activity is left", async () => {
@@ -1016,6 +1127,35 @@ it("cancels reading goose's history when Activity is left", async () => {
   expect(signal?.aborted).toBe(false);
   unmount();
   expect(signal?.aborted).toBe(true);
+});
+
+it("reads a transcript with the agent's fallback notices", async () => {
+  const fake = gooseHistory();
+  const history = new GooseHistory(fake);
+  const transcript = vi.spyOn(history, "transcript");
+  const notices = new Map([["turn", "Ran without the agent gateway."]]);
+  activity(
+    fake,
+    {
+      saved: [{ key: `chan/${ROOT}`, at: 1, sessions: ["s1"] }],
+      runtime: { notices: () => notices },
+    },
+    history,
+  );
+  await userEvent.setup().click(
+    screen.getByRole("button", {
+      name: "View transcript: chan · thread 11111111",
+    }),
+  );
+  await waitFor(() =>
+    expect(transcript).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.anything(),
+      expect.any(Function),
+      expect.any(Boolean),
+      notices,
+    ),
+  );
 });
 
 it("lists conversations by channel name, with running and standalone sessions, one row each", async () => {
@@ -1045,7 +1185,50 @@ it("lists conversations by channel name, with running and standalone sessions, o
   expect(
     await screen.findByText("Hi from timer", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(keyword(fake)).toEqual([]);
+  expect(listings(fake)).toEqual([]);
+});
+
+it("filters a conversation that lost its place by each turn's own source", async () => {
+  const fake = gooseHistory(["s1"]);
+  const readableTurns = vi.fn(() => []);
+  activity(fake, {
+    saved: [{ key: "lost", at: 1, sessions: ["s1"] }],
+    runtime: {
+      readableTurns,
+      source: () => ({ channelId: "" }),
+    } as unknown as Partial<GooseRuntime>,
+  });
+  const [view] = await screen.findAllByRole("button", {
+    name: /View transcript/,
+  });
+  if (!view) throw new Error("no row");
+  await userEvent.setup().click(view);
+  await waitFor(() =>
+    expect(readableTurns).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({ channelId: "", community: true }),
+      expect.anything(),
+    ),
+  );
+});
+
+it("shows a standalone watch or timer run's transcript, which is the owner's own", async () => {
+  const fake = gooseHistory(["timer"]);
+  const readableTurns = vi.fn(() => []);
+  activity(fake, {
+    saved: [],
+    ids: [{ id: "timer", at: 1, title: "Gander · timer/t" }],
+    runtime: { readableTurns } as unknown as Partial<GooseRuntime>,
+  });
+  await userEvent
+    .setup()
+    .click(
+      await screen.findByRole("button", { name: "View transcript: timer/t" }),
+    );
+  expect(
+    await screen.findByText("Hi from timer", { selector: "summary span" }),
+  ).toBeInTheDocument();
+  expect(readableTurns).not.toHaveBeenCalled();
 });
 
 it("lists a conversation with more than ten sessions once", () => {
@@ -1089,7 +1272,7 @@ it("follows the open conversation's newest session on Refresh", async () => {
   expect(
     await screen.findByText("Hi from s2", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(searches(fake)).toEqual([]);
+  expect(listings(fake)).toEqual([]);
 });
 
 it("finds a thread's conversation in its channel's saved session", async () => {
@@ -1106,7 +1289,7 @@ it("finds a thread's conversation in its channel's saved session", async () => {
   expect(
     await screen.findByText("Hi from goose", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(searches(fake)).toEqual([]);
+  expect(listings(fake)).toEqual([]);
 });
 
 it("opens a channel-scoped agent's channel from a thread, following its first save", async () => {
@@ -1120,27 +1303,22 @@ it("opens a channel-scoped agent's channel from a thread, following its first sa
       initialTranscript: { opening: 1, done: vi.fn() },
     },
   );
+  // The thread's session is not the channel's.
   expect(
-    await screen.findByText(/Buzz saved no goose session/),
+    await screen.findByText(/goose has no session for this conversation/),
   ).toBeInTheDocument();
   change({ saved: [{ key: "chan", at: 1, sessions: ["s1"] }] });
   expect(
     await screen.findByText("Hi from goose", { selector: "summary span" }),
   ).toBeInTheDocument();
-  expect(searches(fake)).toEqual([]);
 });
 
-it("searches a thread-scoped agent's thread past an empty saved channel record", async () => {
+it("finds a thread-scoped agent's thread past an empty saved channel record", async () => {
   const fake = gooseHistory();
   activity(fake, { saved: [{ key: "chan", at: 1, sessions: [] }] }, undefined, {
     conversation: { channelId: "chan", rootId: ROOT },
     initialTranscript: { opening: 1, done: vi.fn() },
   });
-  await userEvent
-    .setup()
-    .click(
-      await screen.findByRole("button", { name: "Search older sessions" }),
-    );
   expect(
     await screen.findByText("Hi from goose", { selector: "summary span" }),
   ).toBeInTheDocument();
@@ -1202,10 +1380,7 @@ it("says when goose no longer has a conversation's saved sessions", async () => 
       screen.getByRole("button", { name: "View transcript: chan · channel" }),
     );
   expect(
-    await screen.findByText(/goose no longer has the sessions Buzz saved/),
-  ).toBeInTheDocument();
-  expect(
-    screen.getByRole("button", { name: "Search older sessions" }),
+    await screen.findByText(/goose has no session for this conversation/),
   ).toBeInTheDocument();
 });
 
@@ -1370,29 +1545,57 @@ it("keeps the creation menu open when its provider finishes loading", async () =
     await screen.findByRole("menuitem", { name: "Edit configuration" }),
   ).toBeVisible();
   release();
-  await waitFor(() => expect(modelButton()).toHaveTextContent("Claude"));
+  await waitFor(() =>
+    expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
+  );
   expect(
     screen.getByRole("menuitem", { name: "Edit configuration" }),
   ).toBeVisible();
 });
 
-it("retries Goose default model discovery", async () => {
+it("keeps the default model picker usable while loading refreshed models", async () => {
+  const lmstudio = {
+    providerId: "lmstudio",
+    providerName: "LM Studio",
+    configured: true,
+    visibleInSetup: true,
+    models: [{ id: "model-a" }],
+  };
   const fake = fakeSpawn({
-    providers: PROVIDERS,
-    defaults: { providerId: "databricks", modelId: "goose-claude" },
+    providers: [lmstudio],
+    defaults: { providerId: "lmstudio", modelId: "model-a" },
   });
-  const setup = new GooseSetup(fake);
-  vi.spyOn(setup, "models")
-    .mockRejectedValueOnce(new Error("offline"))
-    .mockResolvedValue([{ id: "claude", label: "Claude" }]);
+  const listing = gated("_goose/unstable/providers/list");
+  const refresh = gated("_goose/unstable/providers/inventory/refresh");
+  const setup = new GooseSetup({
+    ...fake,
+    spawn: listing.wrap(refresh.wrap(fake.spawn)),
+  });
   const { DefaultControl } = createTabs({ setup, ...unused });
   render(<DefaultControl onConfigure={vi.fn()} />);
-  expect(await screen.findByRole("alert")).toHaveTextContent("offline");
-  fireEvent.click(screen.getByRole("button", { name: "Try again" }));
-  await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
+  await waitFor(() => expect(listing.waiting()).toHaveLength(1));
+  listing.release();
+  await waitFor(() => expect(refresh.waiting()).toHaveLength(1));
+  const trigger = await screen.findByRole("button", {
+    name: /^Goose default model:/,
+  });
+  await waitFor(() =>
+    expect(trigger).not.toHaveAttribute("aria-disabled", "true"),
+  );
+  lmstudio.models.push({ id: "model-b" });
+  refresh.release();
+  await waitFor(() => expect(listing.waiting()).toHaveLength(1));
+  const user = userEvent.setup();
+  await user.click(trigger);
+  listing.release();
+  (await screen.findByRole("menuitem", { name: "Other" })).focus();
+  await user.keyboard("{ArrowRight}");
+  expect(
+    await screen.findByRole("menuitemradio", { name: "model-b" }),
+  ).toBeInTheDocument();
 });
 
-it("preserves Goose model inheritance when only thinking changes", async () => {
+it("pins the named Goose model when choosing its thinking level", async () => {
   const fake = fakeSpawn({
     providers: PROVIDERS,
     defaults: { providerId: "databricks", modelId: "goose-claude" },
@@ -1412,7 +1615,7 @@ it("preserves Goose model inheritance when only thinking changes", async () => {
     />,
   );
   await waitFor(() =>
-    expect(modelButton()).toHaveTextContent("Claude · Default"),
+    expect(modelButton()).toHaveAccessibleName(/Claude · Default/),
   );
   await waitFor(() => expect(modelButton()).toBeEnabled());
   fireEvent.click(modelButton());
@@ -1420,7 +1623,7 @@ it("preserves Goose model inheritance when only thinking changes", async () => {
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "Claude" }));
   fireEvent.click(await screen.findByRole("menuitemradio", { name: "High" }));
   expect(onChange).toHaveBeenCalledWith(
-    expect.objectContaining({ model: "", effort: "high" }),
+    expect.objectContaining({ model: "goose-claude", effort: "high" }),
   );
 });
 
@@ -1452,9 +1655,9 @@ it("refreshes the Settings model and thinking after saving provider credentials"
   await userEvent.setup().type(key, "test-key");
   fireEvent.click(screen.getByRole("button", { name: "Save to goose" }));
   await waitFor(() =>
-    expect(screen.getByRole("button", { name: /^Model:/ })).toHaveTextContent(
-      "claude-sonnet-5-5 · Default",
-    ),
+    expect(
+      screen.getByRole("button", { name: /^Model:/ }),
+    ).toHaveAccessibleName(/claude-sonnet-5-5 · Default/),
   );
   await waitFor(() =>
     expect(screen.getByRole("button", { name: /^Model:/ })).toBeEnabled(),
@@ -1750,7 +1953,6 @@ it("shows the good saved records when others are damaged", () => {
 });
 
 it.each([
-  [{ providerId: "", modelId: "" }, false],
   [{ providerId: "databricks", modelId: "" }, false],
   [{ providerId: "", modelId: "goose-claude" }, false],
   [{ providerId: "databricks", modelId: "goose-claude" }, true],
@@ -1767,3 +1969,325 @@ it.each([
     );
   },
 );
+
+describe("Recommended", () => {
+  // A synthetic candidate on a provider the fake goose has set up.
+  const candidate = {
+    harness: "goose",
+    provider: "databricks",
+    model: "goose-model-b",
+    effort: "high",
+    label: "Model B",
+  };
+  beforeEach(() =>
+    vi.stubEnv("VITE_BUZZ_RECOMMENDED_AGENT", JSON.stringify([candidate])),
+  );
+  afterEach(() => vi.unstubAllEnvs());
+  const settings = (config: Config, supported = ["goose-model-b"]) => {
+    const fake = fakeSpawn({
+      providers: PROVIDERS,
+      defaults: { providerId: "databricks", modelId: "goose-claude" },
+      supported,
+      thinking: {
+        "goose-model-b": { current: "low", levels: ["low", "high"] },
+      },
+    });
+    const { SettingsTab } = createTabs({
+      setup: new GooseSetup(fake),
+      ...unused,
+    });
+    const save = vi.fn(async (_config: Config) => undefined);
+    render(
+      <SettingsTab
+        agent={
+          {
+            key: "c".repeat(64),
+            pubkey: "c".repeat(64),
+            name: "Agent A",
+            type: "buzz.goose/goose",
+            owner: "a".repeat(64),
+            config,
+          } as Agent<Config>
+        }
+        save={save}
+      />,
+    );
+    return { save, user: userEvent.setup() };
+  };
+  const aiSettings = () => screen.getByRole("combobox", { name: "AI setup" });
+  const choose = async (
+    user: ReturnType<typeof userEvent.setup>,
+    option: RegExp,
+  ) => {
+    await user.click(aiSettings());
+    await waitFor(() =>
+      expect(screen.getByRole("option", { selected: true })).toHaveFocus(),
+    );
+    await user.click(await screen.findByRole("option", { name: option }));
+  };
+  /** Whether a manual row is folded away, out of reach under Automatic. */
+  const folded = (name: string) =>
+    screen.getByRole("combobox", { name }).closest("[inert]") !== null;
+
+  it("drops Recommended for a manual choice, starting from the candidate", async () => {
+    const { save, user } = settings({
+      ...DEFAULT_CONFIG,
+      preset: "recommended",
+    } as Config);
+    expect(aiSettings()).toHaveTextContent("Automatic");
+    // Automatic's menu says what it found once goose has listed the model.
+    expect(screen.queryByText("Model B · High")).not.toBeInTheDocument();
+    await user.click(aiSettings());
+    const recommendation = await screen.findByRole("option", {
+      name: "Automatic",
+    });
+    expect(await screen.findByText("Model B · High")).toBeInTheDocument();
+    await waitFor(() => expect(recommendation).toHaveFocus());
+    await user.keyboard("{Escape}");
+    await waitFor(() =>
+      expect(aiSettings()).toHaveAttribute("aria-expanded", "false"),
+    );
+    await waitFor(() => expect(aiSettings()).toHaveFocus());
+    expect(aiSettings()).toHaveAccessibleDescription(
+      "Set to Model B (recommended)",
+    );
+    // Recommended owns the provider, model and thinking level; their rows
+    // wait for Manual.
+    expect(
+      screen.queryByRole("combobox", { name: "Provider" }),
+    ).not.toBeInTheDocument();
+    await choose(user, /^Custom/);
+    expect(folded("Thinking")).toBe(false);
+    expect(aiSettings()).not.toHaveAccessibleDescription();
+    // Manual starts from what Automatic ran on.
+    expect(
+      screen.getByRole("combobox", { name: "Thinking" }),
+    ).toHaveTextContent("High");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    const [config] = save.mock.calls[0] ?? [];
+    expect(config).toMatchObject({
+      provider: "databricks",
+      model: "goose-model-b",
+      effort: "high",
+    });
+    expect(config).not.toHaveProperty("preset");
+  });
+
+  it("puts a custom agent back on Recommended", async () => {
+    const { save, user } = settings({
+      ...DEFAULT_CONFIG,
+      provider: "databricks",
+      model: "own",
+      effort: "low",
+      instructions: "Be brief.",
+    });
+    expect(aiSettings()).toHaveTextContent("Custom");
+    await choose(user, /^Automatic$/);
+    expect(folded("Provider")).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    // Its own model settings go with it, so none contradicts the candidate.
+    await waitFor(() =>
+      expect(save).toHaveBeenCalledWith({
+        ...DEFAULT_CONFIG,
+        instructions: "Be brief.",
+        preset: "recommended",
+      }),
+    );
+  });
+
+  it("takes a card's model pick off Recommended", async () => {
+    vi.stubEnv(
+      "VITE_BUZZ_RECOMMENDED_AGENT",
+      JSON.stringify([
+        { ...candidate, provider: "anthropic", model: "claude-opus-5-5" },
+      ]),
+    );
+    const { changes } = created({
+      saved: { anthropic: ["ANTHROPIC_API_KEY"] },
+      modelAppearance: "glass-ghost",
+      config: { ...DEFAULT_CONFIG, preset: "recommended" } as Config,
+    });
+    const user = userEvent.setup();
+    // The card shows what the agent runs on.
+    await waitFor(() => expect(modelButton()).toBeEnabled());
+    expect(modelButton()).toHaveTextContent(/^claude-opus-5-5$/);
+    await user.click(modelButton());
+    (await screen.findByRole("menuitem", { name: "Claude" })).focus();
+    await user.keyboard("{ArrowRight}");
+    (
+      await screen.findByRole("menuitemradio", { name: "claude-opus-5-5" })
+    ).focus();
+    await user.keyboard("{ArrowRight}");
+    await user.click(await screen.findByRole("menuitemradio", { name: "Low" }));
+    expect(changes.at(-1)).toEqual({
+      ...DEFAULT_CONFIG,
+      provider: "anthropic",
+      model: "claude-opus-5-5",
+      effort: "low",
+    });
+  });
+
+  it("says when no recommended model is offered, so it runs on goose's default", async () => {
+    settings({ ...DEFAULT_CONFIG, preset: "recommended" } as Config, []);
+    expect(
+      await screen.findByText(
+        "No recommended model is available, so this uses Goose’s default.",
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it("never returns to Recommended when a manual choice is the default", async () => {
+    // Marked here, but a model chosen elsewhere synced in: Custom.
+    const { save, user } = settings({
+      ...DEFAULT_CONFIG,
+      provider: "databricks",
+      model: "own",
+      preset: "recommended",
+    } as Config);
+    expect(aiSettings()).toHaveTextContent("Custom");
+    await user.click(screen.getByRole("combobox", { name: "Provider" }));
+    await user.click(
+      await screen.findByRole("option", { name: /^From goose config/ }),
+    );
+    // The rows stay open, and the save carries no mark.
+    expect(folded("Provider")).toBe(false);
+    expect(aiSettings()).toHaveTextContent("Custom");
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]?.[0]).not.toHaveProperty("preset");
+  });
+
+  it("drops a mark left from before on any save of a Custom agent", async () => {
+    // A model synced in from elsewhere made it Custom; the mark stayed.
+    const { save, user } = settings({
+      ...DEFAULT_CONFIG,
+      model: "own",
+      preset: "recommended",
+    } as Config);
+    await user.type(
+      screen.getByRole("textbox", { name: "Instructions" }),
+      "Be brief.",
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(save).toHaveBeenCalled());
+    expect(save.mock.calls[0]?.[0]).toMatchObject({ model: "own" });
+    expect(save.mock.calls[0]?.[0]).not.toHaveProperty("preset");
+  });
+
+  it("keeps the agent's harness when another is recommended first", async () => {
+    vi.stubEnv(
+      "VITE_BUZZ_RECOMMENDED_AGENT",
+      JSON.stringify([
+        {
+          harness: "codex",
+          model: "model-a",
+          effort: "high",
+          label: "Model A",
+        },
+        candidate,
+      ]),
+    );
+    const { user } = settings({
+      ...DEFAULT_CONFIG,
+      preset: "recommended",
+    } as Config);
+    // Goose's own candidate, never Codex's.
+    await user.click(aiSettings());
+    expect(await screen.findByText("Model B · High")).toBeInTheDocument();
+    expect(screen.queryByText("Model A · High")).not.toBeInTheDocument();
+  });
+
+  it("shows today's settings in a build without a recommendation", () => {
+    vi.stubEnv("VITE_BUZZ_RECOMMENDED_AGENT", "");
+    settings({ ...DEFAULT_CONFIG, preset: "recommended" } as Config);
+    expect(
+      screen.queryByRole("combobox", { name: "AI setup" }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("combobox", { name: "Provider" }),
+    ).toBeInTheDocument();
+  });
+});
+
+it("keeps an old community transcript out of ordinary Activity selection", async () => {
+  const fake = gooseHistory();
+  activity(
+    fake,
+    {
+      saved: [
+        { key: "@community", at: 2, sessions: ["community"] },
+        { key: "chan", at: 1, sessions: ["s1"] },
+      ],
+      runtime: {
+        source: (_agent: string, key: string) =>
+          key === "@community"
+            ? { channelId: "chan", community: true }
+            : { channelId: key },
+      },
+    },
+    undefined,
+    {
+      conversation: { channelId: "chan", rootId: ROOT },
+      initialTranscript: { opening: 1, done: vi.fn() },
+    },
+  );
+  expect(
+    await screen.findByText("Hi from goose", { selector: "summary span" }),
+  ).toBeInTheDocument();
+});
+
+it("blocks an unsupported proposal effort and lets the owner clear it", async () => {
+  const model = "claude-opus-5-5";
+  const { SettingsTab } = createTabs({
+    setup: new GooseSetup(
+      fakeSpawn({
+        providers: PROVIDERS,
+        defaults: { providerId: "anthropic", modelId: model },
+        saved: new Map([["anthropic", new Set(["ANTHROPIC_API_KEY"])]]),
+        thinking: {
+          [model]: { current: "medium", levels: ["low", "medium", "high"] },
+        },
+      }),
+    ),
+    ...unused,
+  });
+  const save = vi.fn(async () => {});
+  const user = userEvent.setup();
+  render(
+    <SettingsTab
+      agent={
+        {
+          key: "c".repeat(64),
+          pubkey: "c".repeat(64),
+          name: "Gander",
+          type: "buzz.goose/goose",
+          owner: "a".repeat(64),
+          config: {
+            ...DEFAULT_CONFIG,
+            provider: "anthropic",
+            model,
+            effort: "max",
+          },
+        } as Agent<Config>
+      }
+      save={save}
+      settingsHost={{ proposedModelOrEffort: true, pendingSave: save }}
+    />,
+  );
+  const submit = screen.getByRole("button", { name: "Save" });
+  await user.click(submit);
+  expect(
+    await screen.findByText(
+      /Choose a thinking level this Goose model supports/,
+    ),
+  ).toBeVisible();
+  expect(save).not.toHaveBeenCalled();
+  await user.click(
+    screen.getByRole("button", { name: "Clear model and thinking overrides" }),
+  );
+  await user.click(submit);
+  expect(save).toHaveBeenCalledWith(
+    expect.objectContaining({ model: "", effort: "" }),
+  );
+});

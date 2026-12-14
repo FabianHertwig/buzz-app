@@ -61,6 +61,7 @@ it("keeps a guest joined and readable across admission-default changes until exp
   state.accept(roster("guest", 10));
   expect(state.channels()).toHaveLength(1);
   expect(state.get(id)).toMatchObject({
+    viewerMembership: { pubkey: viewer.pubkey, joined: true },
     viewerRole: "guest",
     joinRole: "guest",
     readOnly: true,
@@ -69,7 +70,11 @@ it("keeps a guest joined and readable across admission-default changes until exp
   expect(state.canParticipate(id)).toBe(true);
   expect(state.canWrite(id)).toBe(false);
   expect(state.suspend(id)).toBe(false);
+  // Unchanged signed state reads as the same summary; new metadata does not.
+  const guest = state.get(id);
+  expect(state.get(id)).toBe(guest);
   state.accept(details("member", 20));
+  expect(state.get(id)).not.toBe(guest);
   expect(state.get(id)).toMatchObject({
     viewerRole: "guest",
     joinRole: "member",
@@ -180,7 +185,7 @@ it("does not grant writing through a contradictory duplicate guest entry", () =>
   expect(state.canWrite(id)).toBe(false);
 });
 
-it("reads a roster once across gets and afresh when it is replaced", () => {
+it("uses the newest signed roster for membership and roles", () => {
   const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
   state.accept(details("member", 10));
   state.accept(roster("member", 10));
@@ -204,6 +209,28 @@ it("reads a roster once across gets and afresh when it is replaced", () => {
     members: [viewer.pubkey, other].sort(),
     viewerRole: "admin",
   });
+  expect(state.canWrite(id)).toBe(true);
+
+  state.accept(
+    signed(relay, {
+      kind: 39002,
+      content: "",
+      created_at: 30,
+      tags: [
+        ["d", id],
+        ["p", other, "", "member"],
+      ],
+    }),
+  );
+  state.accept(roster("member", 10));
+  expect(state.canAccess(id)).toBe(false);
+  expect(state.canParticipate(id)).toBe(false);
+  expect(state.canWrite(id)).toBe(false);
+  expect(state.get(id)).toBeUndefined();
+
+  state.accept(roster("member", 40));
+  expect(state.canWrite(id)).toBe(true);
+  expect(state.get(id)?.viewerMembership?.joined).toBe(true);
 });
 
 it("lists roster owners from the signed role hints", () => {
@@ -227,3 +254,82 @@ it("lists roster owners from the signed role hints", () => {
   );
   expect(state.get(id)?.owners).toEqual([owner.pubkey, viewer.pubkey].sort());
 });
+
+it("reuses the readable channels until a change", () => {
+  const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
+  const rosterEvent = roster("member", 10);
+  const detailsEvent = details("member", 10);
+  state.accept(detailsEvent);
+  state.accept(rosterEvent);
+  const readable = state.readable();
+  expect(readable.map((channel) => channel.id)).toEqual([id]);
+  // Catch-up hands the same events back.
+  state.accept(detailsEvent);
+  state.accept(rosterEvent);
+  expect(state.readable()).toBe(readable);
+  state.accept(roster("guest", 11));
+  expect(state.readable()).not.toBe(readable);
+  expect(state.readable()[0]).toMatchObject({ viewerRole: "guest" });
+  state.deny(id);
+  expect(state.readable()).toEqual([]);
+  state.start({ id: "started", name: "Started", members: [] });
+  expect(state.readable().map((channel) => channel.id)).toEqual(["started"]);
+  state.abandon("started");
+  expect(state.readable()).toEqual([]);
+});
+
+// Thread tabs read any confirmed listed channel without checking its members
+// again (useConversationTabs), so the joined list must never hold a preview.
+it.each([
+  { name: "live", cached: false },
+  { name: "saved", cached: true },
+])(
+  "serves a $name public channel the viewer has not joined through get() alone",
+  ({ cached }) => {
+    const viewer = keypair(),
+      relay = keypair();
+    const state = new DiscoveryState(viewer.pubkey, relay.pubkey);
+    const open = (id: string) =>
+      state.accept(
+        signed(relay, {
+          kind: 39000,
+          content: "",
+          tags: [["d", id], ["name", id], ["public"]],
+        }),
+        cached,
+      );
+    // One preview has no roster yet; the other's roster names someone else.
+    open("unlisted");
+    open("others");
+    state.accept(
+      signed(relay, {
+        kind: 39002,
+        content: "",
+        tags: [
+          ["d", "others"],
+          ["p", keypair().pubkey],
+        ],
+      }),
+      cached,
+    );
+    for (const id of ["unlisted", "others"]) {
+      expect(state.get(id)).toMatchObject({ id, readOnly: true });
+      expect(state.readable().map((channel) => channel.id)).not.toContain(id);
+      expect(state.channels().map((channel) => channel.id)).not.toContain(id);
+    }
+
+    // Joining lists it.
+    state.accept(
+      signed(relay, {
+        kind: 39002,
+        content: "",
+        created_at: 1_800_000_000,
+        tags: [
+          ["d", "others"],
+          ["p", viewer.pubkey],
+        ],
+      }),
+    );
+    expect(state.readable().map((channel) => channel.id)).toEqual(["others"]);
+  },
+);

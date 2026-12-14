@@ -6,7 +6,7 @@ import {
   useEffect,
   useRef,
   useState,
-  type CSSProperties,
+  type ComponentProps,
   type ReactNode,
   type RefObject,
 } from "react";
@@ -37,6 +37,7 @@ import { formatMediaTime } from "./media-timecode";
 import styles from "./VideoPlayer.module.css";
 import { useMediaElementSource } from "./use-media-element-source";
 import { MediaDownloadAction } from "./MediaDownloadAction";
+import { MediaContextMenu } from "./MediaContextMenu";
 
 export type VideoMarker = {
   id: string;
@@ -76,6 +77,7 @@ export function VideoControls({
   const corners = useMediaCorners();
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(0);
+  const progress = useRef<HTMLInputElement>(null);
   const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(1);
   const [muted, setMuted] = useState(false);
@@ -83,12 +85,60 @@ export function VideoControls({
   const audibleVolume = muted ? 0 : volume;
   const [rate, setRate] = useState(savedSpeed);
   const [hover, setHover] = useState<number>();
+  const speedMenu =
+    useRef<
+      NonNullable<ComponentProps<typeof MenuRoot>["actionsRef"]>["current"]
+    >(null);
+  const speedHoverMuted = useRef(false);
+  const speedOptionPress = useRef(false);
+  // Base UI's delayed hover open carries the mouse event that started the delay,
+  // so Option pressed since then is only visible from the keyboard.
+  const optionHeld = useRef(false);
+  useEffect(() => {
+    const key = (event: KeyboardEvent) => {
+      optionHeld.current = event.altKey;
+    };
+    const blur = () => {
+      optionHeld.current = false;
+    };
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("keyup", key, true);
+    window.addEventListener("blur", blur);
+    return () => {
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("keyup", key, true);
+      window.removeEventListener("blur", blur);
+    };
+  }, []);
   const [notice, setNotice] = useState<string>();
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
     let frame = 0;
-    const syncTime = () => setTime(video.currentTime);
+    let displayedSecond = -1;
+    const syncTime = () => {
+      const seconds = Number.isFinite(video.currentTime)
+        ? video.currentTime
+        : 0;
+      const length = Number.isFinite(video.duration) ? video.duration : 0;
+      const input = progress.current;
+      // The native range owns frame-by-frame progress. Re-rendering every menu
+      // and button at display refresh rate competes with the viewer entrance.
+      if (input) {
+        const max = String(length || 1);
+        if (input.max !== max) input.max = max;
+        input.value = String(Math.min(seconds, length));
+        input.style.setProperty(
+          "--progress",
+          `${length ? (seconds / length) * 100 : 0}%`,
+        );
+      }
+      const wholeSecond = Math.floor(seconds);
+      if (wholeSecond !== displayedSecond) {
+        displayedSecond = wholeSecond;
+        setTime(wholeSecond);
+      }
+    };
     const tick = () => {
       syncTime();
       frame = requestAnimationFrame(tick);
@@ -106,6 +156,7 @@ export function VideoControls({
     };
     const metadata = () => {
       setDuration(Number.isFinite(video.duration) ? video.duration : 0);
+      syncTime();
     };
     const sound = () => {
       setVolume(video.volume);
@@ -152,6 +203,16 @@ export function VideoControls({
         video.removeEventListener(event, listener);
     };
   }, [videoRef]);
+  const changeSpeed = (speed: number) => {
+    if (videoRef.current) videoRef.current.playbackRate = speed;
+    setRate(speed);
+    try {
+      localStorage.setItem(speedKey, String(speed));
+    } catch {
+      /* Playback works without storage. */
+    }
+    window.dispatchEvent(new CustomEvent(speedEvent, { detail: speed }));
+  };
   const toggle = () => {
     const video = videoRef.current;
     if (!video) return;
@@ -165,7 +226,6 @@ export function VideoControls({
     if (!videoRef.current || !duration) return;
     const next = Math.max(0, Math.min(seconds, duration));
     videoRef.current.currentTime = next;
-    setTime(next);
     // Keep authoring time and inline handoff synchronized even while paused.
     videoRef.current.dispatchEvent(new Event("timeupdate"));
   };
@@ -302,18 +362,14 @@ export function VideoControls({
           <input
             type="range"
             tabIndex={0}
+            ref={progress}
             aria-label={inline ? "Video progress" : "Video timeline"}
             aria-valuetext={`${videoTime(time)} / ${videoTime(duration)}`}
             min={0}
             max={duration || 1}
             step={0.1}
-            value={Math.min(time, duration)}
+            defaultValue={0}
             disabled={!duration}
-            style={
-              {
-                "--progress": `${duration ? (time / duration) * 100 : 0}%`,
-              } as CSSProperties
-            }
             onChange={(event) => seek(Number(event.currentTarget.value))}
           />
           {hover !== undefined && duration > 0 && (
@@ -362,7 +418,21 @@ export function VideoControls({
           {videoTime(duration)}
         </span>
         <div className={styles.speed}>
-          <MenuRoot modal={false}>
+          <MenuRoot
+            modal={false}
+            actionsRef={speedMenu}
+            onOpenChange={(open, details) => {
+              // Option held or just Option-clicked: resting on the control opens nothing.
+              if (
+                open &&
+                details.reason === "trigger-hover" &&
+                (speedHoverMuted.current ||
+                  optionHeld.current ||
+                  (details.event as MouseEvent).altKey)
+              )
+                details.cancel();
+            }}
+          >
             <MenuTrigger
               openOnHover="control"
               render={
@@ -371,6 +441,30 @@ export function VideoControls({
                 </Button>
               }
               aria-label={`Playback speed: ${rate}x`}
+              // Option-click toggles normal and double speed and leaves no menu showing.
+              // The press decides: Option down at mousedown is an Option-click whatever
+              // the release says, and Option pressed later leaves it a plain click.
+              // Hover stays muted from the press until the pointer next enters the control;
+              // a plain click or key press opens the menu at any time.
+              onMouseEnter={() => {
+                speedHoverMuted.current = false;
+              }}
+              // Only the press is kept from Base UI, which opens on mousedown: its click
+              // handler must still run to clear the pointer type recorded on pointerdown.
+              onMouseDown={(event) => {
+                speedOptionPress.current = event.altKey && event.button === 0;
+                if (!speedOptionPress.current) return;
+                event.preventBaseUIHandler();
+                speedHoverMuted.current = true;
+              }}
+              onClick={(event) => {
+                const optionPress = speedOptionPress.current;
+                speedOptionPress.current = false;
+                // Keyboard and programmatic clicks have no click count; they open the menu.
+                if (!optionPress || event.detail === 0) return;
+                changeSpeed(rate === 1 ? 2 : 1);
+                speedMenu.current?.close();
+              }}
             >
               {rate}x
             </MenuTrigger>
@@ -388,19 +482,7 @@ export function VideoControls({
             >
               <MenuRadioGroup
                 value={String(rate)}
-                onValueChange={(value) => {
-                  const speed = Number(value);
-                  if (videoRef.current) videoRef.current.playbackRate = speed;
-                  setRate(speed);
-                  try {
-                    localStorage.setItem(speedKey, String(speed));
-                  } catch {
-                    /* Playback works without storage. */
-                  }
-                  window.dispatchEvent(
-                    new CustomEvent(speedEvent, { detail: speed }),
-                  );
-                }}
+                onValueChange={(value) => changeSpeed(Number(value))}
               >
                 {speeds.map((speed) => (
                   <MenuRadioItem key={speed} value={String(speed)} closeOnClick>
@@ -418,6 +500,7 @@ export function VideoControls({
 
 export function VideoPlayer({
   source,
+  attachmentUrl,
   downloadName,
   poster,
   videoRef,
@@ -429,6 +512,7 @@ export function VideoPlayer({
   children,
 }: {
   source: string;
+  attachmentUrl?: string | undefined;
   /** Supplied only by received-attachment owners, never unsent previews. */
   downloadName?: string | undefined;
   poster?: string | undefined;
@@ -452,87 +536,94 @@ export function VideoPlayer({
     onError,
   );
   return (
-    <div
-      ref={stage}
-      className={`${styles.player} dark`}
-      data-color-mode="dark"
-      data-controls-idle={idle || undefined}
-      data-controls-revealed={downloadFeedback || undefined}
+    <MediaContextMenu
+      kind="video"
+      url={attachmentUrl}
+      source={source}
+      name={downloadName}
     >
-      <video
-        ref={videoRef}
-        {...gestures}
-        data-review-media=""
-        src={elementSource}
-        poster={poster}
-        playsInline
-        autoPlay
-        preload="auto"
-        onPlay={(event) => {
-          // A pending play request can settle after dismissal has begun.
-          if (event.currentTarget.closest("[data-review-closing]"))
-            event.currentTarget.pause();
-        }}
-        onLoadedMetadata={(event) => {
-          const element = event.currentTarget;
-          element.currentTime = Math.max(
-            0,
-            Math.min(
-              initialTime,
-              Number.isFinite(element.duration)
-                ? element.duration
-                : initialTime,
-            ),
-          );
-          onTime(element.currentTime);
-        }}
-        onTimeUpdate={(event) => onTime(event.currentTarget.currentTime)}
-        onError={(event) => {
-          if (!recoverMedia(event.currentTarget)) onError();
-        }}
-      />
-      {feedback && (
-        <div
-          key={feedback.id}
-          className={`${styles.center} ${styles.gestureFeedback}`}
-          data-video-feedback={feedback.kind}
-          data-review-chrome=""
-          aria-hidden="true"
-        >
-          {feedback.kind === "play" ? (
-            <PlayFilledIcon size={24} />
-          ) : feedback.kind === "pause" ? (
-            <PauseFilledIcon size={24} />
-          ) : feedback.kind === "speed" ? (
-            <span>2×</span>
-          ) : (
-            <>
-              {feedback.kind === "forward" ? (
-                <ArrowClockwiseIcon size={36} />
-              ) : (
-                <ArrowCounterClockwiseIcon size={36} />
-              )}
-              <span className={styles.seekAmount}>10</span>
-            </>
-          )}
-        </div>
-      )}
-      <div className={styles.reviewControls} data-review-chrome="">
-        <VideoControls
-          videoRef={videoRef}
-          {...(markers ? { markers } : {})}
-          {...(onMarker ? { onMarker } : {})}
+      <div
+        ref={stage}
+        className={`${styles.player} dark`}
+        data-color-mode="dark"
+        data-controls-idle={idle || undefined}
+        data-controls-revealed={downloadFeedback || undefined}
+      >
+        <video
+          ref={videoRef}
+          {...gestures}
+          data-review-media=""
+          src={elementSource}
+          poster={poster}
+          playsInline
+          autoPlay
+          preload="auto"
+          onPlay={(event) => {
+            // A pending play request can settle after dismissal has begun.
+            if (event.currentTarget.closest("[data-review-closing]"))
+              event.currentTarget.pause();
+          }}
+          onLoadedMetadata={(event) => {
+            const element = event.currentTarget;
+            element.currentTime = Math.max(
+              0,
+              Math.min(
+                initialTime,
+                Number.isFinite(element.duration)
+                  ? element.duration
+                  : initialTime,
+              ),
+            );
+            onTime(element.currentTime);
+          }}
+          onTimeUpdate={(event) => onTime(event.currentTarget.currentTime)}
+          onError={(event) => {
+            if (!recoverMedia(event.currentTarget)) onError();
+          }}
         />
-        {downloadName !== undefined && (
-          <MediaDownloadAction
-            source={source}
-            name={downloadName}
-            kind="video"
-            onFeedbackVisible={setDownloadFeedback}
-          />
+        {feedback && (
+          <div
+            key={feedback.id}
+            className={`${styles.center} ${styles.gestureFeedback}`}
+            data-video-feedback={feedback.kind}
+            data-review-chrome=""
+            aria-hidden="true"
+          >
+            {feedback.kind === "play" ? (
+              <PlayFilledIcon size={24} />
+            ) : feedback.kind === "pause" ? (
+              <PauseFilledIcon size={24} />
+            ) : feedback.kind === "speed" ? (
+              <span>2×</span>
+            ) : (
+              <>
+                {feedback.kind === "forward" ? (
+                  <ArrowClockwiseIcon size={36} />
+                ) : (
+                  <ArrowCounterClockwiseIcon size={36} />
+                )}
+                <span className={styles.seekAmount}>10</span>
+              </>
+            )}
+          </div>
         )}
-        {children}
+        <div className={styles.reviewControls} data-review-chrome="">
+          <VideoControls
+            videoRef={videoRef}
+            {...(markers ? { markers } : {})}
+            {...(onMarker ? { onMarker } : {})}
+          />
+          {downloadName !== undefined && (
+            <MediaDownloadAction
+              source={source}
+              name={downloadName}
+              kind="video"
+              onFeedbackVisible={setDownloadFeedback}
+            />
+          )}
+          {children}
+        </div>
       </div>
-    </div>
+    </MediaContextMenu>
   );
 }

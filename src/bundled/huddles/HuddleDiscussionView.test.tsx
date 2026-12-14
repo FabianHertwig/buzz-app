@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 import { afterEach, beforeAll, expect, it, vi, assert } from "vitest";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 stubAvatarBrowserApis();
 import { invoke } from "@tauri-apps/api/core";
@@ -88,9 +94,11 @@ it.each(["failed", "unknown"] as const)(
     );
     const { rerender } = render(view());
     if (delivery === "unknown")
-      expect(screen.getByRole("status").textContent).toContain(
-        "Retry sends the same message",
-      );
+      expect(
+        screen.getByText(/Retry sends the same message/, {
+          selector: '[role="status"]',
+        }),
+      ).toBeDefined();
     const editor = screen.getByRole("textbox");
     const retry = screen.getByRole("button", { name: "Retry" });
     retry.focus();
@@ -165,7 +173,7 @@ it("keeps a surviving focus target across load retry success and failure", () =>
   expect(document.activeElement).toBe(log);
 });
 
-it("renders Markdown and downloads the resolved attachment, without falling back when media is unavailable", () => {
+it("renders Markdown and downloads the resolved attachment, without falling back when media is unavailable", async () => {
   const value = discussion("failed");
   const url = `https://relay.example/media/${"a".repeat(64)}`;
   const source = `http://buzz-media.localhost/${encodeURIComponent(url)}`;
@@ -199,10 +207,13 @@ it("renders Markdown and downloads the resolved attachment, without falling back
   const { rerender } = render(view());
   expect(screen.getByText("Notes").tagName).toBe("STRONG");
   fireEvent.click(screen.getByRole("button", { name: "Download notes.txt" }));
-  expect(invoke).toHaveBeenCalledWith("media_download", {
-    source,
-    name: "notes.txt",
-  });
+  // The card first hears from the host that no copy is saved.
+  await waitFor(() =>
+    expect(invoke).toHaveBeenCalledWith("media_download", {
+      source,
+      name: "notes.txt",
+    }),
+  );
   const attachment = value.rows[0].attachments[0];
   assert(attachment);
   attachment.source = null;
@@ -247,4 +258,75 @@ it("routes internal links and signed mentions while leaving unbound or edited na
   mounted.rerender(view());
   expect(chip()).toBeUndefined();
   expect(screen.getByText(/@Taylor/)).toBeTruthy();
+});
+
+it("opens a message's thread in place and returns to the room", () => {
+  const value = discussion("failed");
+  const agent = "cd".repeat(32);
+  const root = "ef".repeat(32);
+  assert(value.rows[0]);
+  value.rows[0] = {
+    ...value.rows[0],
+    id: root,
+    delivery: "seen",
+    replyCount: 1,
+    participants: [agent],
+    mentionNames: { [agent]: "Robin" },
+  };
+  const openThread = vi.fn();
+  const closeThread = vi.fn();
+  const view = (next: HuddleDiscussion) => (
+    <HuddleDiscussionView
+      discussion={next}
+      composer={<textarea aria-label="Message this Huddle" />}
+      older={() => {}}
+      retry={() => {}}
+      recover={() => {}}
+      openThread={openThread}
+      closeThread={closeThread}
+    />
+  );
+  const mounted = render(view(value));
+  fireEvent.click(screen.getByRole("button", { name: /View thread: 1 reply/ }));
+  expect(openThread).toHaveBeenCalledWith(root);
+  mounted.rerender(
+    view({
+      ...value,
+      thread: root,
+      rows: [{ ...value.rows[0], replyCount: 0, participants: [] }],
+    }),
+  );
+  const back = screen.getByRole("button", { name: "Back to Huddle chat" });
+  expect(document.activeElement).toBe(back);
+  expect(screen.getByRole("log", { name: "Thread messages" })).toBeTruthy();
+  expect(
+    screen.queryByRole("textbox", { name: "Message this Huddle" }),
+  ).toBeNull();
+  expect(screen.queryByRole("button", { name: /View thread/ })).toBeNull();
+  fireEvent.click(back);
+  expect(closeThread).toHaveBeenCalledOnce();
+});
+
+it("leaves focus alone on mount and keeps thread recovery off the hidden composer", () => {
+  const outside = document.createElement("button");
+  document.body.append(outside);
+  outside.focus();
+  const value = discussion("failed");
+  const view = (next: HuddleDiscussion) => (
+    <HuddleDiscussionView
+      discussion={next}
+      composer={<textarea aria-label="Message this Huddle" />}
+      older={() => {}}
+      retry={() => {}}
+      recover={() => {}}
+    />
+  );
+  const mounted = render(view(value));
+  expect(document.activeElement).toBe(outside);
+  mounted.rerender(view({ ...value, thread: "ef".repeat(32) }));
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  expect(document.activeElement).toBe(
+    screen.getByRole("log", { name: "Thread messages" }),
+  );
+  outside.remove();
 });

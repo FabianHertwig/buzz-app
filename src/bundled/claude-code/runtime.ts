@@ -1,3 +1,31 @@
+import { readSubthread } from "../../features/relay/subthread";
+import {
+  mcpFingerprint,
+  mcpGeneration,
+  startList,
+} from "../../features/agents/mcp-servers";
+import { type ClaudeReads, claudeChanged, claudeSnapshot } from "./inherited";
+
+import { ownerInstructions } from "../../features/agent-harness/plugin-instructions";
+import {
+  ProjectSource,
+  NO_PROJECT,
+} from "../../features/agent-harness/project";
+import {
+  COMMUNITY_SESSION,
+  standaloneTurn,
+  sessionScope,
+  communityTurn,
+  scopedSessionKey,
+  scopeOfSession,
+  rememberCommunitySource,
+  sessionSource,
+} from "../../features/agent-harness/session-scope";
+import { protectionTranscript } from "./protection-transcript";
+import { compactAt } from "../../features/agents/compact-at";
+import { failureTags } from "../../features/agents/failure-words";
+import { launchModel, routeOf } from "../../features/agents/model-routes";
+import type { PRESET } from "../../features/agents/recommended";
 import { fileStore } from "../../features/agents/state";
 import type { AgentExecution } from "../../features/agents/execution";
 import { executionSpawn } from "./execution";
@@ -9,6 +37,7 @@ import { executionSpawn } from "./execution";
 // the in-process Buzz tools, signed by the agent's native-held key; the runtime
 // only reports a turn that fails.
 import type { Context } from "../../buzz-mcp/client";
+import type { InvocationSubthread } from "../../features/agents/session-admission";
 import { RESUMED_PROMPT } from "../../buzz-mcp/prompt";
 import { type Listing, respond } from "../../buzz-mcp/rpc";
 import {
@@ -16,15 +45,38 @@ import {
   addedKey,
   sessionHint,
   turnNote,
+  isFinalMessage,
 } from "../../buzz-mcp/session-tools";
 import {
   unsupportedSynced,
   unverifiedSynced,
 } from "../../features/agents/agent-config";
-import { fromOwner, workflowOf } from "../../features/agents/owner-attestation";
-import type { TranscriptTurn } from "../../features/agents/activity-transcript";
-import type { AgentReads } from "../../features/agents/reads";
-import { localStore, type AgentStore } from "../../features/agents/store";
+import {
+  mentionAuthority,
+  workflowOf,
+} from "../../features/agents/owner-attestation";
+import {
+  promptSections,
+  type TranscriptTurn,
+} from "../../features/agents/activity-transcript";
+import { type AgentReads, workflowMarked } from "../../features/agents/reads";
+import {
+  ownerLabel,
+  ownerRows,
+  ownerTurns,
+} from "../../features/agents/owner-view";
+import {
+  localStore,
+  storeMemo,
+  type AgentStore,
+} from "../../features/agents/store";
+import {
+  agentFolders,
+  conversationFolder,
+  conversationKey,
+  existingFolder,
+  startingFolder,
+} from "../../features/agents/conversation-folders";
 import type {
   Agent,
   AgentHandle,
@@ -36,28 +88,40 @@ import type {
   TurnResult,
 } from "../../features/agents/service";
 import { pubkeyOf, type AgentKey } from "../../features/agents/membership";
-import type { Host } from "../../features/host/service";
+import { hasOwnEnv } from "../agents/agent-env";
+import type { Host, HostFileWrites } from "../../features/host/service";
 import type { EventData } from "../../features/relay/events";
 import type { ChannelLabel } from "../../features/channels/channel-icon";
 import { threadReference } from "../../features/relay/thread-reference";
-import {
-  wakeAnchor,
-  wakeLands,
-} from "../../features/agent-harness/plugin-wake";
+import { turnChannel, turnOf } from "../../features/agent-harness/plugin-wake";
 import type { ClaudeModel, Settled, Spawn, ToolServer } from "./claude";
-import { appClient, readFile } from "../../buzz-mcp/app-client";
+import { type ClaudeNative, until } from "./native";
+import { appClient, readFile, relayKeyOf } from "../../buzz-mcp/app-client";
 import {
   MemoryReads,
   READ_TIMEOUT_MS,
   recentNotesSection,
 } from "../../features/agent-harness/core-memory";
 import { readAuthorNames } from "../../features/agent-harness/author-names";
-import { readProject } from "../../features/agent-harness/project";
+import {
+  readProject,
+  worksElsewhere,
+} from "../../features/agent-harness/project";
+import {
+  placeOf,
+  replacedSections,
+  sectionsOf,
+} from "../../features/agent-harness/sections/compose";
+import {
+  referencedFolders,
+  referencedSkills,
+} from "../../features/agent-harness/referenced-folders";
 import { SessionControls } from "../../features/agent-harness/session-control";
 import type {
   SessionPlace,
   SessionControlAction,
   SessionState,
+  SessionUsage,
 } from "../../features/agents/service";
 import {
   CONTEXT_LIMIT,
@@ -66,15 +130,45 @@ import {
   systemPrompt,
   turnPrompt,
 } from "./prompt";
-import { AgentSessions, localSessions, Spare } from "./sessions";
-import { protectionHistoryEntry } from "./security";
+import {
+  AgentSessions,
+  type Attribute,
+  localSessions,
+  type SavedSession,
+  Spare,
+} from "./sessions";
+import { PROTECTED, refused } from "./attribution";
+import {
+  bindSession,
+  inferenceBundle,
+  isBuzzUuid,
+  isHex64,
+  parseBinding,
+  type SessionEvent,
+  type TurnContext,
+} from "../../features/agents/gateway/contract";
+import type { EligibleRoute } from "../../features/agents/gateway/route";
 import {
   readLatestTurns,
   readSessionTitle,
   readTranscript,
+  readTranscriptPreview,
+  withNotices,
+  type ClaudeTranscript,
+  type WorkingPoll,
   type Conversation,
+  type SessionsPlace,
 } from "./transcript";
 import { sessionPrompts } from "../../features/agents/session-prompts";
+import { standaloneSessions } from "../../features/agents/standalone-sessions";
+import {
+  withLauncherSessionIds,
+  withWakes,
+} from "../../features/agents/session-usage";
+
+/** The MCP list the agent's sessions start on now, for fingerprints. */
+const mcpOf = (config: unknown, handle: unknown) =>
+  handle ? mcpFingerprint(config) : null;
 
 /** The effort levels Claude lists, which a session can switch to between
  * turns. Claude runs `max` as `xhigh` in a stream-json session, so it is not
@@ -100,6 +194,11 @@ export type Config = Readonly<{
   workspace: string;
   /** Whether each thread is its own session, or the whole channel is one. */
   scope: Scope;
+  /** The context size, in tokens, its sessions compact at; unset is
+   * Claude's own. This device's only. */
+  compactAt?: string;
+  /** On Recommended, whose model and thinking level runs replace these. */
+  preset?: typeof PRESET;
 }>;
 export const DEFAULT_CONFIG: Config = Object.freeze({
   model: "",
@@ -111,6 +210,7 @@ export const DEFAULT_CONFIG: Config = Object.freeze({
 export const config = (value: unknown): Config => ({
   ...DEFAULT_CONFIG,
   ...(value && typeof value === "object" ? (value as Partial<Config>) : {}),
+  scope: sessionScope((value as Partial<Config> | undefined)?.scope),
 });
 
 /** A saved session, for the owner's transcript list, with the channel's name
@@ -122,10 +222,32 @@ export type SavedConversation = Conversation &
     at: number;
   };
 
+/** A little over the host's grace (`STOP_GRACE`) before it kills a stopped
+ * process. */
+const STOP_WAIT_MS = 5_000;
+/** An agent's own `claude` asks for the device's environment variables and
+ * that agent's; its pinned protected copy never does. A spare, started for no
+ * agent yet, asks with none named and gets the device's alone. It keeps the
+ * `mcpSlots` it asks for, whose values it reads from its environment. */
+const agentEnv = (
+  id: string,
+  options: Parameters<Spawn>[1],
+  agent?: AgentKey,
+) => {
+  if (id !== "claude") return options;
+  const { mcpSlots, ...rest } = options ?? {};
+  return {
+    ...rest,
+    secrets: [...(options?.secrets ?? []), "agent-env" as const],
+    ...(agent && { envAgent: pubkeyOf(agent) }),
+    ...(agent && mcpSlots?.length && { mcpSlots }),
+  };
+};
 const CONVERSATION_READ_TIMEOUT_MS = 4_000;
 const CHAT = [9, 40002];
 
 type Entry = {
+  project: ProjectSource;
   protected?: boolean;
   sessions: AgentSessions;
   config: Config;
@@ -133,18 +255,33 @@ type Entry = {
   team: string;
   /** The agent's name, for its prompt; a rename restarts idle sessions. */
   name?: string;
-  /** The agent's handle from its latest delivery, for the tools to act with. */
+  /** Its `core` memory as its latest turn read it; a change restarts idle
+   * sessions, which resume with their history. */
+  memory?: string | null | undefined;
+  /** The latest delivery's handle for tools without a routed turn. */
   handle?: AgentHandle;
-  /** Where each conversation's tools default to: its latest turn's thread. */
-  contexts: Map<string, Context>;
-  /** The project folders each Solo chat's latest turn named, for its process. */
+  /** Where tools default to, with the active invocation's work handle. */
+  contexts: Map<string, { context: Context; handle: AgentHandle }>;
+  /** Records confirmed final publication by the admitted community wake. */
+  wakePublished?: () => void;
+  /** The folders each conversation's process may use: its Solo chat's
+   * latest Canvas folders and every folder its owner referenced. */
   directories: Map<string, readonly string[]>;
+  /** The folders each conversation's owner messages referenced. */
+  referenced: Map<string, readonly string[]>;
+  /** Session id → a hash of the base prompt its process was last given. */
   /** Each conversation's latest posting policy: when its turns were handed
    * over, and when all of them settled. */
   policies: Map<
     string,
     {
-      topLevel: boolean;
+      solo: boolean;
+      steerable?(model?: string, effort?: string): boolean;
+      /** The running turn's effective model and effort picks. */
+      picks?: Readonly<{
+        model?: string | undefined;
+        effort?: string | undefined;
+      }>;
       handed: Promise<unknown>;
       settled: Promise<unknown>;
       cancel(): void;
@@ -152,12 +289,19 @@ type Entry = {
   >;
 };
 
-/** Where an agent's processes run, and with which model and effort. */
-const where = ({ workspace, model, effort }: Config) => ({
-  cwd: workspace,
-  ...(model.trim() ? { model: model.trim() } : {}),
-  ...(effort ? { effort } : {}),
-});
+/** Where an agent's processes run, and with which model, effort and
+ * compaction. */
+const where = ({ workspace, model, effort, ...config }: Config) => {
+  const tokens = compactAt(config.compactAt);
+  // A saved model route picks per turn; the process starts on the default.
+  const launch = launchModel(model.trim());
+  return {
+    cwd: workspace,
+    ...(launch ? { model: launch } : {}),
+    ...(effort ? { effort } : {}),
+    ...(tokens ? { compactAt: tokens } : {}),
+  };
+};
 
 /** How Claude lists the session tools: in full up front only those marked
  * `alwaysLoad`, and the rest by name until its tool search loads them, with
@@ -172,6 +316,26 @@ const listing = (added: readonly AddedTool[]): Listing => ({
 
 /** How long a session start waits for the agent's recent notes. */
 const NOTES_WAIT_MS = 2_000;
+/** What a remote Claude agent's Activity shows instead of its transcript. */
+const REMOTE_TRANSCRIPTS =
+  "Transcripts are unavailable for remote Claude agents";
+/** The attribution notices kept for each agent, the oldest dropped first. */
+const NOTICE_LIMIT = 100;
+
+/** A turn's gateway route and frozen context, as `Delivery.gateway` has it. */
+type Gateway = Readonly<{ route: EligibleRoute; turn: TurnContext }>;
+/** The label of a base prompt that a saved session prompt got later. */
+const BASE_LABEL = "base ";
+/** The base prompt in a system prompt. */
+const baseOf = (systemPrompt: string) =>
+  promptSections(systemPrompt).find(({ tag }) => tag === "base")?.body ?? "";
+
+/** A turn's run returns once Claude has it, so this bounds only the hand-over. */
+export const HANDOVER_MS = 2 * 60_000;
+
+/** The sweep of MCP files an earlier run of the app left, started by the
+ * first local runtime: once per app, as every runtime shares the folder. */
+let swept: Promise<void> | undefined;
 
 export class ClaudeRuntime {
   private disposed = false;
@@ -205,20 +369,86 @@ export class ClaudeRuntime {
   >();
   /** Solo chats whose title was already offered to the host this app run. */
   private readonly titled = new Set<string>();
+  /** Each agent's turn notices, by the id of the message each ran from. */
+  private readonly notices = new Map<AgentKey, Map<string, string>>();
   /** Counts changes of credentials, which start processes again. */
   private credentials = 0;
+  /** How a local process reads Claude Code's own MCP servers when it
+   * starts; a remote target's are its own. */
+  private nativeMcp() {
+    const readFile = this.host.readFile?.bind(this.host);
+    if (this.target || !readFile) return {};
+    const resolve = this.host.resolveDirectory?.bind(this.host);
+    return {
+      nativeMcp: (cwd: string) => claudeSnapshot(readFile, cwd, resolve),
+    };
+  }
+  /** Where a local process's copies of Claude Code's own servers go: a file
+   * in Buzz's private folder, which only the user can open. */
+  private mcpFile() {
+    const { privateFolder, writeFile, removeFile } = this.host;
+    if (this.target || !privateFolder || !writeFile || !removeFile) return {};
+    const host = this.host;
+    return {
+      mcpFile: async (config: Readonly<Record<string, unknown>>) => {
+        const folder = await privateFolder.call(host, "claude-code-mcp");
+        // No write races the sweep of files a crash left behind.
+        await swept;
+        const path = `${folder}/${crypto.randomUUID()}.json`;
+        await writeFile.call(
+          host,
+          path,
+          new TextEncoder().encode(JSON.stringify(config)),
+        );
+        return { path, remove: () => removeFile.call(host, path) };
+      },
+    };
+  }
+  /** Whether any of this agent's running processes started with other MCP
+   * servers of Claude Code's own than its config has now: each folder they
+   * started in is read once, sharing one read of `~/.claude.json`. A folder
+   * that can't be read counts as unchanged. */
+  nativeMcpChanged(agent: AgentKey, reads?: ClaudeReads): Promise<boolean> {
+    return claudeChanged(
+      this.host.readFile?.bind(this.host),
+      (this.agents.get(agent)?.sessions.processes() ?? []).flatMap((process) =>
+        process.nativeMcp ? [process.nativeMcp] : [],
+      ),
+      this.host.resolveDirectory?.bind(this.host),
+      reads,
+    );
+  }
   /** One process started ahead of need, for any agent's next new conversation. */
   private readonly spare = new Spare(
-    (id, options) => this.spawn(id, options),
+    // Started ahead of need, it never stops a conversation to make room.
+    (id, options) => this.spawn(id, agentEnv(id, options)),
     (_conversation, message) =>
       respond(undefined, {}, message, this.added(), listing(this.added())),
     undefined,
     // A spare started with old credentials is not handed over either.
     () => JSON.stringify([addedKey(this.added()), this.credentials]),
+    async () => {
+      const check = this.checks().inheritedHeaders;
+      if (!check) throw new Error("No headers check here");
+      return check();
+    },
   );
 
   constructor(
-    private readonly host: Pick<Host, "spawn">,
+    private readonly host: Pick<
+      Host,
+      | "spawn"
+      | "resolveDirectory"
+      | "readFile"
+      | "privateFolder"
+      | "listEntries"
+    > &
+      Partial<Pick<HostFileWrites, "writeFile" | "removeFile">> & {
+        /** The host's typed calls, built once: history read with them is kept
+         * for them and shared with the agents' usage. Absent on an execution
+         * target. */
+        native?: ClaudeNative;
+      },
     /** What each agent's turns read of its community, while it can be read. */
     private readonly reads: (key: AgentKey) => AgentReads | undefined,
     /** The agent's `core` memory as the host keeps it (`Agents.core`). */
@@ -244,16 +474,101 @@ export class ClaudeRuntime {
     private readonly bound: (agent: AgentKey) => boolean = () => false,
     private readonly target?: AgentExecution,
     private readonly targetKey?: string,
-  ) {}
+    /** The agent's reads once its community is ready, for a workflow's
+     * mention that arrived while it reconnects; rejects when `signal` aborts. */
+    private readonly readyReads?: (
+      agent: AgentHandle,
+      signal: AbortSignal,
+      channelId: string | undefined,
+    ) => Promise<AgentReads | undefined>,
+    /** The agent's eligible gateway route for a session control, which has
+     * no delivery; absent while Claude declares no harness. */
+    private readonly gatewayRoute?: (
+      agent: AgentKey,
+    ) => EligibleRoute | undefined,
+  ) {
+    const { privateFolder, removeFile, listEntries } = host;
+    if (target || !privateFolder || !removeFile || !listEntries) return;
+    // Files a crash left behind, secrets and all, gone before any write.
+    swept ??= (async () => {
+      const folder = await privateFolder.call(host, "claude-code-mcp");
+      for (const name of await listEntries.call(host, folder))
+        if (name.endsWith(".json"))
+          await removeFile.call(host, `${folder}/${name}`).catch(() => {});
+    })().catch(() => {});
+  }
 
   /** A failed turn's error as its report says it, such as where to fix
    * Claude's credentials. */
   explain: (error: string) => string = (error) => error;
+  /** Whether the Usage plugin is on, asked as each one-off turn starts: only
+   * then is the turn's key kept with its session, for Usage. */
+  usageOn: () => boolean = () => false;
 
   private executionKey(agent: AgentKey, conversation: string) {
     const scope = this.reads(agent)?.scope;
     if (!scope) throw new Error("Buzz is not connected");
     return `buzz.claude-code.sessions.execution.v1:${JSON.stringify([scope, agent, conversation])}`;
+  }
+  /** The folder a plugin gave the conversation, if any. Only the local
+   * runtime keeps them; an execution target's conversations refuse one. */
+  private folder(agent: AgentKey, key: string | undefined) {
+    if (!key || this.target) return undefined;
+    const reads = this.reads(agent);
+    if (!reads) throw new Error("Buzz is not connected");
+    return reads.scope
+      ? conversationFolder(this.storage, reads.scope, agent, key)
+      : undefined;
+  }
+  /** `folder`, for a launching session, which records that a conversation
+   * without one starts in the workspace. */
+  private startFolder(agent: AgentKey, key: string | undefined) {
+    if (!key || this.target) return undefined;
+    const reads = this.reads(agent);
+    if (!reads) throw new Error("Buzz is not connected");
+    return reads.scope
+      ? startingFolder(this.storage, reads.scope, agent, key)
+      : undefined;
+  }
+  /** Where the conversation's sessions ran: its own folder, or else the
+   * agent's workspace. */
+  private place(
+    agent: AgentKey,
+    key: string,
+    workspace: string,
+  ): SessionsPlace {
+    const folder = this.reads(agent) && this.folder(agent, key);
+    return folder ? { folder } : workspace;
+  }
+  /** Where each of the agent's sessions ran, with the ids this app saved
+   * there, for its usage: its workspace and every folder its conversations
+   * were given. A one-off turn runs in the workspace, so its sessions, which
+   * `started` recorded, are listed there. */
+  sessionPlaces(agent: AgentKey, workspace: string) {
+    const scope = this.reads(agent)?.scope;
+    const folders = scope
+      ? agentFolders(this.storage, scope, agent)
+      : new Map();
+    const places = new Map<
+      string,
+      { place: SessionsPlace; saved: string[]; standalone: string[] }
+    >([
+      [
+        "",
+        {
+          place: workspace,
+          saved: [],
+          standalone: standaloneSessions(this.storage, "claude-code", agent)
+            .list()
+            .map(({ id }) => id),
+        },
+      ],
+    ]);
+    for (const folder of folders.values())
+      places.set(folder, { place: { folder }, saved: [], standalone: [] });
+    for (const saved of this.conversations(agent))
+      places.get(folders.get(saved.key) ?? "")?.saved.push(saved.sessionId);
+    return [...places.values()];
   }
   private savedSessions(agent: AgentKey) {
     return localSessions(
@@ -346,6 +661,7 @@ export class ClaudeRuntime {
           undefined,
           execution,
           saved.key,
+          this.readyReads,
         );
         runtime.subscribe(() => this.notify());
         this.remote.set(key, { agent, conversation, runtime, execution });
@@ -374,12 +690,60 @@ export class ClaudeRuntime {
       this.notify();
     }
   }
-  /** The host's own spawn, not a copy: history read with it is kept for it,
-   * and shared with the agents' usage. */
   private get spawn(): Spawn {
     const { spawn } = this.host;
     if (!spawn) throw new Error("Claude agents run only in the desktop app");
     return spawn;
+  }
+  /** The host's checks of what an agent's `claude` would start with, its
+   * own environment variables included; a spare's, for no agent, has the
+   * device's alone. None on an execution target. */
+  private checks(agent?: AgentKey) {
+    const { native } = this.host;
+    return native
+      ? {
+          inheritedHeaders: () =>
+            native.inheritedHeaders(agent && pubkeyOf(agent)),
+          platform: native.platform,
+        }
+      : {};
+  }
+  private get native(): ClaudeNative {
+    const { native } = this.host;
+    if (!native) throw new Error("Claude agents run only in the desktop app");
+    return native;
+  }
+
+  /** Makes a place when the host already runs all the processes it allows,
+   * which every plugin's processes share: stops the spare, else the
+   * conversation process of any agent that has been idle longest, and waits
+   * for it to exit, or until the host has had time to kill it. False when
+   * neither is there to stop. Idle processes
+   * would stop on their own after `IDLE_MS`; until then they hold places a
+   * new conversation needs. */
+  async room() {
+    // The spare, started ahead of need, goes before any conversation's. Both
+    // are chosen now: a wait that runs out never stops another later.
+    let stopping = this.spare.free();
+    if (!stopping) {
+      let idlest: ReturnType<AgentSessions["idlest"]>;
+      for (const entry of this.agents.values()) {
+        const candidate = entry.sessions.idlest();
+        if (candidate && (!idlest || candidate.used < idlest.used))
+          idlest = candidate;
+      }
+      if (!idlest) return false;
+      stopping = idlest.stop();
+    }
+    // A descendant holding its output can keep it from ever reporting exit;
+    // its place may still be held, so the caller then asks again.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      stopping,
+      new Promise((done) => (timer = setTimeout(done, STOP_WAIT_MS))),
+    ]);
+    clearTimeout(timer);
+    return true;
   }
 
   /** Brings the runtime in line with this type's agents: changed settings
@@ -387,11 +751,13 @@ export class ClaudeRuntime {
    * agent is here. */
   private readonly retirements = new Map<string, Promise<void>>();
   async retire(pubkey: string) {
+    this.controls.interrupt(`${pubkey}/${COMMUNITY_SESSION}`, true);
     let retiring = this.retirements.get(pubkey);
     if (!retiring) {
       retiring = (async () => {
         const entry = this.agents.get(pubkey);
         this.agents.delete(pubkey);
+        this.notices.delete(pubkey);
         for (const pending of this.opening.values())
           if (pending.agent === pubkey)
             pending.abort.abort(new Error("Claude is retired"));
@@ -466,7 +832,10 @@ export class ClaudeRuntime {
             !this.target &&
             !(this.bound(agent.key) || this.confirmedRemote.has(agent.key)),
         )
-        .map((agent) => where(this.resolveConfig(agent.config))),
+        .map((agent) => ({
+          ...where(this.resolveConfig(agent.config)),
+          ...this.nativeMcp(),
+        })),
     );
     this.notify();
   }
@@ -483,10 +852,10 @@ export class ClaudeRuntime {
       throw new Error(
         `This agent reads files only in a conversation on its execution target, not ${path}`,
       );
-    return readFile(
-      this.spawn,
-      this.resolveConfig(agent.config).workspace,
-      path,
+    if (path.trim() === "-" || !path.trim())
+      throw new Error(`Cannot read ${path}`);
+    return until(
+      this.native.readFile(path, this.resolveConfig(agent.config).workspace),
       signal,
     );
   }
@@ -512,12 +881,14 @@ export class ClaudeRuntime {
   /** `models`, saying whether Claude itself lists the current model. */
   private async catalog(agent: AgentKey) {
     const entry = this.agents.get(agent);
-    const configured = entry?.config.model.trim();
     const {
       models: listed,
       model: reported,
       effort,
     } = (await entry?.sessions.metadata()) ?? { models: [] };
+    // After the read: a settings sync during it replaces the config.
+    const saved = entry?.config.model.trim();
+    const configured = saved && launchModel(saved);
     // A turn without a pick keeps the session's effort on any model.
     const resting = (efforts: readonly Effort[]) =>
       effort && efforts.some((level) => level.id === effort) ? { effort } : {};
@@ -530,8 +901,14 @@ export class ClaudeRuntime {
         label: modelName(model.resolvedModel ?? model.value),
         efforts: offeredEfforts,
         ...resting(offeredEfforts),
+        ...(model.resolvedModel && model.resolvedModel !== model.value
+          ? { resolvedModel: model.resolvedModel }
+          : {}),
       };
     });
+    // A saved route is the current choice; the agents service lists it.
+    if (saved && routeOf(saved))
+      return { current: saved, models, listed: true };
     const current =
       offered.find(
         (model) => own === model.value || own === model.resolvedModel,
@@ -570,38 +947,59 @@ export class ClaudeRuntime {
     }
     return view;
   }
-  /** The agent's saved sessions, most recently used first. */
+  /** The agent's saved sessions its owner may see, for display. */
+  ownerConversations(agent: AgentKey): SavedConversation[] {
+    return ownerRows(this.conversations(agent), this.reads(agent));
+  }
+  /** Saved session lists, read again only once agent storage changes:
+   * `sessions` lists every agent's on each change. */
+  private savedLists?: ReturnType<typeof storeMemo<[string, SavedSession][]>>;
+  /** The agent's saved sessions, most recently used first, including those in
+   * channels only the agent can read; show them through `ownerConversations`. */
   conversations(agent: AgentKey): SavedConversation[] {
     const reads = this.reads(agent);
+    this.savedLists ??= storeMemo(this.storage);
+    const lists = this.savedLists;
     const saved =
       this.bound(agent) || this.confirmedRemote.has(agent)
-        ? this.storage
-            .keys()
-            .filter((key) =>
-              key.startsWith("buzz.claude-code.sessions.execution.v1:"),
-            )
-            .flatMap((key) => {
-              const [scope, owner] = JSON.parse(
-                key.slice("buzz.claude-code.sessions.execution.v1:".length),
-              ) as string[];
-              if (owner !== agent || scope !== reads?.scope) return [];
-              const session = this.record(this.storage.get(key) ?? "null");
-              return localSessions(
-                this.storage,
-                agent,
-                `buzz.claude-code.sessions.remote.v1:${session.key}`,
-              ).list();
-            })
-        : this.savedSessions(agent).list();
+        ? lists(
+            JSON.stringify(["execution", agent, reads?.scope ?? null]),
+            () =>
+              this.storage
+                .keys()
+                .filter((key) =>
+                  key.startsWith("buzz.claude-code.sessions.execution.v1:"),
+                )
+                .flatMap((key) => {
+                  const [scope, owner] = JSON.parse(
+                    key.slice("buzz.claude-code.sessions.execution.v1:".length),
+                  ) as string[];
+                  if (owner !== agent || scope !== reads?.scope) return [];
+                  const session = this.record(this.storage.get(key) ?? "null");
+                  return localSessions(
+                    this.storage,
+                    agent,
+                    `buzz.claude-code.sessions.remote.v1:${session.key}`,
+                  ).list();
+                }),
+          )
+        : lists(JSON.stringify(["local", agent]), () =>
+            this.savedSessions(agent).list(),
+          );
     return saved.map(([key, saved]) => {
-      const [channelId = key, root] = key.split("/");
+      const { channelId, root, ...location } = sessionSource(
+        this.storage,
+        agent,
+        key,
+      );
       return {
         key,
         agent,
         sessionId: saved.id,
+        ...location,
         channelId,
         ...(root ? { root } : {}),
-        ...reads?.channelLabel(channelId),
+        ...ownerLabel(reads, channelId),
         at: saved.at,
       };
     });
@@ -612,22 +1010,109 @@ export class ClaudeRuntime {
     workspace: string,
     working: boolean,
     signal: AbortSignal,
+    poll?: WorkingPoll,
   ) {
     if (await this.inspect?.(conversation.agent))
-      throw new Error("Transcripts are unavailable for remote Claude agents.");
-    const prompts = this.prompts(conversation.agent);
-    return readTranscript(
-      this.spawn,
+      // Where the gateway would attribute it, also say that it isn't.
+      throw new Error(
+        this.gatewayRoute?.(conversation.agent)
+          ? `${REMOTE_TRANSCRIPTS}. They aren't attributed in the agent gateway yet.`
+          : `${REMOTE_TRANSCRIPTS}.`,
+      );
+    return this.readActivity(
+      readTranscript,
+      conversation,
       workspace,
+      working,
+      signal,
+      undefined,
+      poll,
+    );
+  }
+
+  async transcriptPreview(
+    conversation: Conversation,
+    workspace: string,
+    working: boolean,
+    signal: AbortSignal,
+  ) {
+    const { agent, sessionId } = conversation;
+    const key = conversation.community
+      ? COMMUNITY_SESSION
+      : conversationKey(conversation.channelId, conversation.root);
+    const saved = () => this.savedSessions(agent).get(key)?.id;
+    if (
+      !sessionId ||
+      saved() !== sessionId ||
+      !this.host.native ||
+      this.target ||
+      this.bound(agent) ||
+      (await this.inspect?.(agent))
+    )
+      return undefined;
+    signal.throwIfAborted();
+    const preview: ClaudeTranscript | undefined = await this.readActivity(
+      readTranscriptPreview,
+      conversation,
+      workspace,
+      working,
+      signal,
+      key,
+    );
+    signal.throwIfAborted();
+    return saved() === sessionId && !this.bound(agent) ? preview : undefined;
+  }
+
+  private readActivity(
+    read: typeof readTranscript,
+    conversation: Conversation,
+    workspace: string,
+    working: boolean,
+    signal: AbortSignal,
+    key = conversation.community
+      ? COMMUNITY_SESSION
+      : conversationKey(conversation.channelId, conversation.root),
+    poll?: WorkingPoll,
+  ) {
+    const prompts = this.prompts(conversation.agent);
+    return read(
+      this.native,
+      this.place(conversation.agent, key, workspace),
       conversation,
       working,
       signal,
       (pubkey) => this.reads(conversation.agent)?.name(pubkey),
+      poll,
     ).then(
       (transcript) =>
-        transcript && { ...transcript, turns: prompts.shown(transcript.turns) },
+        transcript && {
+          ...transcript,
+          turns: withNotices(
+            prompts.shown(
+              ownerTurns(
+                transcript.turns,
+                this.reads(conversation.agent),
+                conversation,
+              ),
+            ),
+            this.notices.get(conversation.agent) ?? new Map(),
+          ),
+        },
     );
   }
+  /** Keeps a turn's notice for its Activity, by the id of the message it
+   * ran from, while the app runs. */
+  private noted(agent: AgentKey, uuid: string, notice: string) {
+    const notices = this.notices.get(agent) ?? new Map<string, string>();
+    notices.set(uuid, notice);
+    for (const oldest of notices.keys()) {
+      if (notices.size <= NOTICE_LIMIT) break;
+      notices.delete(oldest);
+    }
+    this.notices.set(agent, notices);
+    this.notify();
+  }
+
   /** The latest whole turns of a conversation's saved session, or undefined
    * when it has none to read that way. Its sessions' prompts are shown
    * once: not again on a session whose earlier turns `held` keeps. */
@@ -637,22 +1122,35 @@ export class ClaudeRuntime {
     working: boolean,
     signal: AbortSignal,
     held: readonly TranscriptTurn[],
+    poll?: WorkingPoll,
   ) {
     if (await this.inspect?.(conversation.agent)) return undefined;
     const read = await readLatestTurns(
-      this.spawn,
-      workspace,
+      this.native,
+      this.place(
+        conversation.agent,
+        conversation.community
+          ? COMMUNITY_SESSION
+          : conversationKey(conversation.channelId, conversation.root),
+        workspace,
+      ),
       conversation,
       working,
       signal,
       (pubkey) => this.reads(conversation.agent)?.name(pubkey),
+      poll,
     );
     if (!read) return undefined;
+    const readable = ownerTurns(
+      read,
+      this.reads(conversation.agent),
+      conversation,
+    );
     // Turns older than all `held` keeps are left.
     const ids = new Set(held.map((turn) => turn.turnId));
-    const turns = read.slice(
+    const turns = readable.slice(
       Math.max(
-        read.findIndex((turn) => ids.has(turn.turnId)),
+        readable.findIndex((turn) => ids.has(turn.turnId)),
         0,
       ),
     );
@@ -660,11 +1158,34 @@ export class ClaudeRuntime {
     const kept = new Set(
       held.slice(0, Math.max(at, 0)).map((t) => t.sessionId),
     );
-    return this.prompts(conversation.agent)
-      .shown(turns)
-      .map((turn, index) =>
-        kept.has(turn.sessionId) ? (turns[index] ?? turn) : turn,
-      );
+    // Decorated as a full read is, since these replace the turns it showed.
+    return withNotices(
+      this.prompts(conversation.agent)
+        .shown(turns)
+        .map((turn, index) =>
+          kept.has(turn.sessionId) ? (turns[index] ?? turn) : turn,
+        ),
+      this.notices.get(conversation.agent) ?? new Map(),
+    );
+  }
+  /** `sessions` with, for each a standalone turn started, the key it ran
+   * under. */
+  withWakes(agent: AgentKey, sessions: readonly SessionUsage[]) {
+    return withWakes(
+      sessions,
+      standaloneSessions(this.storage, "claude-code", agent).list(),
+    );
+  }
+  /** `sessions` with each one's saved gateway launcher session id, when
+   * present. */
+  withLauncherSessionIds(agent: AgentKey, sessions: readonly SessionUsage[]) {
+    const ids = new Map<string, string>();
+    for (const [, saved] of this.savedSessions(agent).list()) {
+      const binding = parseBinding(saved.gateway);
+      if (binding && !ids.has(saved.id))
+        ids.set(saved.id, binding.client_session_id);
+    }
+    return withLauncherSessionIds(sessions, ids);
   }
   /** What each of the agent's sessions started with. */
   private prompts(agent: AgentKey) {
@@ -677,29 +1198,41 @@ export class ClaudeRuntime {
     place: Readonly<{ channelId: string; root?: string }>,
     workspace: string,
     signal: AbortSignal,
+    community = false,
   ): Promise<SavedConversation | undefined> {
     if (await this.inspect?.(agent)) return undefined;
     const transcript = await readTranscript(
-      this.spawn,
-      workspace,
-      { agent, ...place },
+      this.native,
+      this.place(
+        agent,
+        community
+          ? COMMUNITY_SESSION
+          : conversationKey(place.channelId, place.root),
+        workspace,
+      ),
+      { agent, ...place, ...(community ? { community: true } : {}) },
       false,
       signal,
     );
     const last = transcript?.turns.at(-1);
     if (!last?.sessionId) return undefined;
     return {
-      key: place.root ? `${place.channelId}/${place.root}` : place.channelId,
+      key: community
+        ? COMMUNITY_SESSION
+        : place.root
+          ? `${place.channelId}/${place.root}`
+          : place.channelId,
       agent,
       sessionId: last.sessionId,
       ...place,
+      ...(community ? { community: true as const } : {}),
       at: last.endedAt ?? last.startedAt,
     };
   }
   /** The community's current name and kind for a channel, if it lists it;
    * `useOpenedSession` gives them to a session `find` returned. */
   channelLabel(agent: AgentKey, channelId: string) {
-    return this.reads(agent)?.channelLabel(channelId);
+    return ownerLabel(this.reads(agent), channelId);
   }
   subscribe(listener: () => void) {
     this.listeners.add(listener);
@@ -719,9 +1252,11 @@ export class ClaudeRuntime {
   }
   private readonly controls = new SessionControls(() => this.notify());
   private controlKey(agent: Agent, place: SessionPlace) {
-    return config(agent.config).scope === "channel" || !place.root
-      ? place.channelId
-      : `${place.channelId}/${place.root}`;
+    return scopedSessionKey(
+      place.isolated ? "thread" : config(agent.config).scope,
+      place.channelId,
+      place.root,
+    );
   }
   sessionState(agent: Agent, place: SessionPlace): SessionState {
     const key = this.controlKey(agent, place);
@@ -754,6 +1289,7 @@ export class ClaudeRuntime {
     agent: Agent,
     place: SessionPlace,
     action: SessionControlAction,
+    reset?: (change: () => Promise<void>) => Promise<void>,
   ): Promise<void> {
     const key = this.controlKey(agent, place);
     if (await this.inspect?.(agent.key)) {
@@ -778,18 +1314,21 @@ export class ClaudeRuntime {
         action,
         async (signal) => {
           if (action === "new") {
-            const held = this.remote.get(remoteKey);
-            if (held) {
-              await held.runtime.retire(agent.key);
-              await held.execution.dispose();
-            }
-            signal.throwIfAborted();
-            await this.storage.set(
-              remoteKey,
-              JSON.stringify({ key: crypto.randomUUID(), intent: "new" }),
-            );
-            this.remote.delete(remoteKey);
-            this.notify();
+            const change = async () => {
+              const held = this.remote.get(remoteKey);
+              if (held) {
+                await held.runtime.retire(agent.key);
+                await held.execution.dispose();
+              }
+              signal.throwIfAborted();
+              await this.storage.set(
+                remoteKey,
+                JSON.stringify({ key: crypto.randomUUID(), intent: "new" }),
+              );
+              this.remote.delete(remoteKey);
+              this.notify();
+            };
+            await (reset ? reset(change) : change());
             return;
           }
           const stored = await this.storage.read(remoteKey);
@@ -812,8 +1351,8 @@ export class ClaudeRuntime {
       this.target ? this.resolveConfig(agent.config) : config(agent.config),
     );
     if (action === "interrupt") {
+      if (!this.controls.compacting(control)) entry.policies.get(key)?.cancel();
       this.controls.interrupt(control);
-      entry.policies.get(key)?.cancel();
       await entry.sessions.interrupt(key);
       return;
     }
@@ -821,9 +1360,27 @@ export class ClaudeRuntime {
       throw new Error("Wait for the active turn to finish first.");
     return this.controls.run(control, action, async (signal) => {
       signal.throwIfAborted();
-      if (action === "new") await entry.sessions.forget(key);
-      else {
-        const result = await entry.sessions.compact(key);
+      if (action === "new") {
+        const change = () => entry.sessions.forget(key);
+        await (reset ? reset(change) : change());
+      } else {
+        // Under the control's own context where the gateway enables Claude;
+        // otherwise it runs on Claude's own headers, never refused.
+        const route = this.gatewayRoute?.(agent.key);
+        const result = await entry.sessions.compact(
+          key,
+          this.attribution(
+            agent.key,
+            route && {
+              route,
+              turn: controlTurn(place, config(agent.config).scope),
+            },
+            "resume",
+            warned,
+          ),
+          signal,
+        );
+        signal.throwIfAborted();
         if (!result.ok) throw new Error(result.error);
       }
       signal.throwIfAborted();
@@ -838,6 +1395,7 @@ export class ClaudeRuntime {
   }
 
   dispose() {
+    this.controls.dispose();
     this.disposed = true;
     for (const pending of this.opening.values())
       pending.abort.abort(new Error("Claude was stopped"));
@@ -854,7 +1412,14 @@ export class ClaudeRuntime {
     this.agents.clear();
   }
 
-  async run(delivery: Delivery): Promise<void> {
+  run(delivery: Delivery): Promise<void> {
+    return this.admitDelivery(delivery);
+  }
+  private async admitDelivery(
+    delivery: Delivery,
+    reserved = false,
+    admittedDeferred = false,
+  ): Promise<void> {
     const {
       trigger,
       agent,
@@ -862,6 +1427,7 @@ export class ClaudeRuntime {
       channelId,
       model,
       effort,
+      route: chooseModel,
       synced,
       team,
       workingUntil,
@@ -870,10 +1436,14 @@ export class ClaudeRuntime {
       ignored,
       signal,
       step,
+      action,
       acknowledged,
+      accepted,
       superseded,
       interruptible,
       named,
+      gateway,
+      gatewayFallback,
     } = delivery;
     const settings = this.resolveConfig(
       raw,
@@ -891,72 +1461,210 @@ export class ClaudeRuntime {
     // for the owner.
     const wake = trigger.type !== "mention" ? trigger : undefined;
     // Claude runs commands as you; mentions need owner or delegated authority.
-    if (
-      trigger.type === "mention" &&
-      !(await fromOwner(
+    if (trigger.type === "mention") {
+      // A workflow's mention waits out a reconnect; the check below decides.
+      const ready = workflowMarked(trigger.event, agent.owner)
+        ? this.readyReads
+        : undefined;
+      const reads = ready
+        ? await ready(
+            agent,
+            signal,
+            channelId ?? trigger.event.tags.find((tag) => tag[0] === "h")?.[1],
+          )
+        : this.reads(agent.key);
+      if (ready) {
+        signal.throwIfAborted();
+        if (current && !current()) return ignored?.();
+      }
+      const authority = await mentionAuthority(
         trigger.event,
         agent.owner,
-        workflowOf(this.reads(agent.key), agent.pubkey),
-      ))
-    ) {
-      ignored?.();
-      return;
+        workflowOf(reads, agent.pubkey),
+      );
+      if (authority !== "owner") return ignored?.(authority);
     }
     signal.throwIfAborted();
+    if (settings.scope === "community" && !reserved)
+      return this.controls.admit(
+        `${agent.key}/${COMMUNITY_SESSION}`,
+        delivery,
+        (accepted, deferred) => this.admitDelivery(accepted, true, deferred),
+      );
     const entry = this.entry(agent, settings);
-    entry.handle = agent;
-    entry.team = team ?? "";
+    if (
+      (settings.scope !== "community" &&
+        !entry.policies.has(COMMUNITY_SESSION)) ||
+      !entry.handle
+    ) {
+      entry.handle = agent;
+      entry.team = team ?? "";
+    }
     // A pick is the owner's for this turn; otherwise a synced effort holds.
     const kept = !model && !effort ? synced?.effort : undefined;
     const admit = async () => {
       const refused = kept && (await this.refusal(agent.key, kept));
       if (refused) throw new Error(refused);
     };
-    const event =
-      trigger.type !== "mention" ? wakeAnchor(trigger) : trigger.event;
-    const channel =
-      channelId ?? event.tags.find((tag) => tag[0] === "h")?.[1] ?? undefined;
+    const channel = turnChannel(trigger, delivery);
     if (!channel) return;
     const solo =
       (await this.reads(agent.key)?.soloChat(agent.owner, channel, signal)) ??
       false;
-    const topLevel = solo || wake?.topLevel === true;
-    if (wake && !wakeLands(wake, topLevel)) return ignored?.();
+    // Where the host placed it; this harness has no rules of its own.
+    const turn = turnOf(trigger, delivery, channel, solo);
+    if (!turn) return ignored?.();
+    const { event, topLevel } = turn;
     // Frozen with the policy: a scope change while this waits must not move
     // its prompt to another conversation than the one it is delivered to.
-    const key = await this.key(entry, agent, event, channel, topLevel);
+    const native = await this.key(
+      settings.scope,
+      agent,
+      event,
+      channel,
+      topLevel,
+    );
+    const route =
+      !topLevel && native.source.root
+        ? await delivery.routeConversation?.(
+            {
+              source: native.source,
+              conversation: {
+                channelId: channel,
+                ...(native.key === COMMUNITY_SESSION
+                  ? { community: true }
+                  : native.key !== channel
+                    ? { root: native.source.root }
+                    : {}),
+              },
+            },
+            signal,
+          )
+        : undefined;
+    const key = route
+      ? scopedSessionKey("thread", channel, route.parent)
+      : native.key;
+    const source = route
+      ? { channelId: channel, root: route.parent }
+      : native.source;
+    const replyRoot =
+      route?.parent ?? threadReference(event)?.rootId ?? event.id;
+    await rememberCommunitySource(this.storage, agent.key, key, channel);
+    const admission = (deferred: boolean) =>
+      delivery.prepareSession?.(
+        {
+          source: wake
+            ? {
+                channelId: channel,
+                ...(source.root && wake.root
+                  ? { root: route?.parent ?? wake.root }
+                  : {}),
+              }
+            : source,
+          conversation: {
+            channelId: channel,
+            ...(key === COMMUNITY_SESSION
+              ? { community: true }
+              : key !== channel
+                ? { root: replyRoot }
+                : {}),
+          },
+        },
+        deferred,
+      );
+
+    let session = delivery.session;
+    let sessionContext = delivery.sessionContext;
     signal.throwIfAborted();
     if (this.execution && (await this.inspect?.(agent.key))) {
+      if (this.folder(agent.key, key))
+        throw new Error(
+          "Conversation folders are unavailable for agents on an execution target",
+        );
       const handoff = this.controls.deliver(
         `${agent.key}/${key}`,
         async (deferred) => {
+          deferred ||= admittedDeferred;
+          const handover = deferred && AbortSignal.timeout(HANDOVER_MS);
           if (this.agents.get(agent.key) !== entry) return;
+          const admitted = await admission(deferred);
+          session = admitted?.session ?? session;
+          sessionContext = admitted?.context ?? sessionContext;
+
           const runtime = await this.connection(
             agent.key,
             key,
             deferred ? undefined : signal,
           );
-          const accepted = deferred ? runtime.target?.signal : signal;
-          if (!accepted)
+          if (reserved || !deferred) delivery.signal.throwIfAborted();
+          const lifetime = deferred ? runtime.target?.signal : signal;
+          if (!lifetime)
             throw new Error("The remote Claude lifetime is unavailable");
-          await runtime.run({ ...delivery, signal: accepted });
+          // Held work's deadline passed while it waited, so its hand-over
+          // gets its own from now; the turn itself outlives it.
+          const accepted = handover
+            ? AbortSignal.any([lifetime, handover])
+            : lifetime;
+          await runtime.run({
+            ...delivery,
+            routeConversation: async () => route,
+            ...(session ? { session } : {}),
+            ...(sessionContext ? { sessionContext } : {}),
+            signal: accepted,
+          });
         },
       );
-      if (handoff.deferred) {
+      if (handoff.deferred && !reserved) {
         workingUntil(handoff.done);
         return;
       }
       return handoff.done;
     }
+    const prior = entry.policies.get(key);
+    // A turn keeps the posting policy it was admitted with: a request in a
+    // Solo chat shared since, or the reverse, waits for its turns to settle
+    // rather than steering into them and changing their tools' context.
+    const same =
+      key === COMMUNITY_SESSION
+        ? entry.config.scope === "community" &&
+          prior?.steerable?.(model, effort) === true
+        : prior?.solo === solo;
+    const wait =
+      key === COMMUNITY_SESSION || entry.policies.has(COMMUNITY_SESSION)
+        ? Promise.all(
+            [...entry.policies.entries()].map(([other, policy]) =>
+              same && other === key ? policy.handed : policy.settled,
+            ),
+          )
+        : prior && (same ? prior.handed : prior.settled);
+    let delivered!: Promise<Settled>;
+    let interrupted = false;
+    let submitted = false;
+    // Keep an idle process available until delivery takes over.
+    const arriving = entry.sessions.incoming(key);
     const handoff = this.controls.deliver(
       `${agent.key}/${key}`,
       async (deferred) => {
+        deferred ||= admittedDeferred;
         // Accepted deferred work belongs to the captured agent lifetime, not
         // the short deadline for handing a message to the harness.
-        if (this.agents.get(agent.key) !== entry) return;
-        if (!deferred) signal.throwIfAborted();
+        if (this.agents.get(agent.key) !== entry) {
+          delivered = Promise.resolve({ ok: true });
+          return;
+        }
+        if (reserved || !deferred) signal.throwIfAborted();
+        const admitted = await admission(deferred);
+        session = admitted?.session ?? session;
+        sessionContext = admitted?.context ?? sessionContext;
+        const turnContext = [sessionContext, route?.turnContext]
+          .filter(Boolean)
+          .join("\n\n");
         // `fresh` is for a session that has been shown nothing yet.
+        let acceptProject: (() => void) | undefined;
         const prompt = async (fresh: boolean) => {
+          const wakePrompt = wake
+            ? ((await wakeText?.()) ?? wake.text)
+            : undefined;
           const turn = await this.turn(
             entry,
             agent,
@@ -966,13 +1674,16 @@ export class ClaudeRuntime {
             topLevel,
             fresh,
             solo,
+            () => !interrupted && (!current || current()),
+            route,
           );
+          acceptProject = turn.acceptProject;
           const text = turnPrompt({
             ...turn,
             agent: agent.key,
             channelLevel: topLevel && !solo,
             ...(wake
-              ? { wake: { ...wake, text: (await wakeText?.()) ?? wake.text } }
+              ? { wake: { ...wake, text: wakePrompt ?? wake.text } }
               : {}),
           });
           return {
@@ -983,125 +1694,181 @@ export class ClaudeRuntime {
                 : text,
           };
         };
-        // A turn keeps the posting policy it was admitted with: a request under
-        // the other policy waits for the conversation's turns to settle rather
-        // than steering into them and changing their tools' context.
-        const prior = entry.policies.get(key);
-        const same = prior?.topLevel === topLevel;
-        const wait = prior && (same ? prior.handed : prior.settled);
-        let delivered!: Promise<Settled>;
-        let interrupted = false;
-        const handed = (async () => {
-          await wait;
-          if (interrupted) {
-            delivered = Promise.resolve({ ok: true });
-            return;
-          }
-          const { text: prepared, contextRoot } = await prompt(false);
-          if (interrupted) {
-            delivered = Promise.resolve({ ok: true });
-            return;
-          }
-          // Plugins' notes wait until the turn is handed over, so one that
-          // fails or is cancelled before then leaves them for the next.
-          const noteRoot =
-            key === channel
-              ? undefined
-              : (threadReference(event)?.rootId ?? event.id);
-          const notes = agent.notes?.(channel, noteRoot) ?? [];
-          const text = this.review(entry, prepared, notes);
-          // A conversation's tools default to its thread; a session shared by
-          // several threads is told which to reply in instead.
-          entry.contexts.set(
-            key,
-            topLevel
-              ? { channel, ...(solo ? { topLevel } : {}) }
-              : key === channel
-                ? { channel }
-                : { channel, root: threadReference(event)?.rootId ?? event.id },
-          );
-          delivered = entry.sessions.deliver(key, text, event.created_at, {
-            current: () => !interrupted && (!current || current()),
-            ...(wake
-              ? {
-                  refresh: async (fresh = false) => {
-                    const text = this.review(
-                      entry,
-                      (await prompt(fresh)).text,
-                      notes,
-                    );
-                    return text;
-                  },
-                }
-              : {}),
-            steer: steerPrompt(text),
-            fresh: async () =>
-              this.review(entry, (await prompt(true)).text, notes),
-            ...(contextRoot ? { contextRoot } : {}),
-            activityScope: topLevel
-              ? channel
-              : (threadReference(event)?.rootId ?? event.id),
-            ...(step ? { step } : {}),
-            ...(acknowledged ? { acknowledged } : {}),
-            ...(superseded ? { superseded } : {}),
-            pick: {
-              ...(model ? { model } : {}),
-              ...(effort ? { effort } : {}),
-            },
-            admit,
-          });
-          void delivered.then(
-            (result) => {
-              if (result.undelivered)
-                agent.restoreNotes?.(channel, notes, noteRoot);
-            },
-            () => undefined,
-          );
-        })();
-        const done = handed.then(
-          () => delivered,
-          (error: unknown): Settled => ({ ok: false, error: String(error) }),
-        );
-        const policy = {
-          topLevel,
-          cancel() {
-            interrupted = true;
-            prior?.cancel();
-          },
-          handed: handed.catch(() => undefined),
-          settled: Promise.allSettled([
-            same ? prior.settled : undefined,
-            done,
-          ]).then(() => undefined),
+        await wait;
+        if (interrupted) {
+          delivered = Promise.resolve({ ok: true });
+          return;
+        }
+        const { text: prepared, contextRoot } = await prompt(false);
+        if (interrupted) {
+          delivered = Promise.resolve({ ok: true });
+          return;
+        }
+        entry.handle = agent;
+        entry.team = team ?? "";
+        // Plugins' notes wait until the turn is handed over, so one that
+        // fails or is cancelled before then leaves them for the next.
+        const noteRoot =
+          topLevel ||
+          key === channel ||
+          (key === COMMUNITY_SESSION && !source.root)
+            ? undefined
+            : replyRoot;
+        const notes = agent.notes?.(channel, noteRoot) ?? [];
+        const text = [
+          turnContext,
+          this.review(entry, prepared, notes, channel, noteRoot, key),
+        ]
+          .filter(Boolean)
+          .join("\n\n");
+        // A conversation's tools default to its thread; a session shared by
+        // several threads is told which to reply in instead. Set only once
+        // Claude takes the message, so a dropped one leaves the running turn's.
+        const context = {
+          ...(session ? { session } : {}),
+          ...(topLevel
+            ? { channel, ...(solo ? { topLevel } : {}) }
+            : key === channel || (key === COMMUNITY_SESSION && !source.root)
+              ? { channel }
+              : {
+                  channel,
+                  root: replyRoot,
+                  ...(route ? { sourceRoot: route.root } : {}),
+                }),
         };
-        entry.policies.set(key, policy);
-        void policy.settled.then(() => {
-          if (entry.policies.get(key) === policy) entry.policies.delete(key);
+        submitted = true;
+        delivered = entry.sessions.deliver(key, text, event.created_at, {
+          current: () => !interrupted && (!current || current()),
+          ...(wake
+            ? {
+                refresh: async (fresh = false) => {
+                  const text = this.review(
+                    entry,
+                    (await prompt(fresh)).text,
+                    notes,
+                    channel,
+                    noteRoot,
+                    key,
+                  );
+                  return [turnContext, text].filter(Boolean).join("\n\n");
+                },
+              }
+            : {}),
+          steer: steerPrompt(text),
+          fresh: async () =>
+            [
+              turnContext,
+              this.review(
+                entry,
+                (await prompt(true)).text,
+                notes,
+                channel,
+                noteRoot,
+                key,
+              ),
+            ]
+              .filter(Boolean)
+              .join("\n\n"),
+          ...(contextRoot ? { contextRoot } : {}),
+          activityScope: topLevel ? channel : replyRoot,
+          ...(step ? { step } : {}),
+          ...(action ? { action } : {}),
+          delivered: () => acceptProject?.(),
+          ...(acknowledged ? { acknowledged } : {}),
+          accepted: () => {
+            // A background continuation can use the tools after the prompt
+            // settles. Keep its publishing handle with the live conversation.
+            entry.contexts.set(key, { context, handle: agent });
+            accepted?.();
+          },
+          ...(superseded ? { superseded } : {}),
+          pick: {
+            ...(model ? { model } : {}),
+            ...(effort ? { effort } : {}),
+          },
+          ...(chooseModel ? { route: chooseModel } : {}),
+          admit,
+          // Mentions already show the host's fallback under the request.
+          ...this.turnAttribution(
+            agent.key,
+            gateway,
+            wake ? gatewayFallback?.notice : undefined,
+          ),
         });
-        // Deliveries keep their order: a later one waits on this handover, and
-        // one with nothing to wait for is handed over before `run` returns.
-        if (!wait) await handed;
-        // The turn outlives `run`, which the host is told so it shows it as working.
-        workingUntil(done);
-        interruptible?.(() => {
-          interrupted = true;
-          return entry.sessions.interrupt(key);
-        });
-        this.notify();
-        this.watch(done, async (error) => {
-          if (error) await this.report(agent, channel, event, error, topLevel);
-        });
-        if (solo && named)
-          void this.offerTitle(done, agent.key, key, settings.workspace, named);
+        void delivered.then(
+          (result) => {
+            if (result.undelivered)
+              agent.restoreNotes?.(channel, notes, noteRoot);
+          },
+          () => {},
+        );
       },
     );
-    if (!handoff.deferred) return handoff.done;
-    workingUntil(handoff.done);
-    void handoff.done
-      .catch((error) =>
-        this.report(agent, channel, event, String(error), topLevel),
-      )
-      .catch((error) => console.warn("Claude handover failed", error));
+    const handed = handoff.done;
+    void handed.then(arriving, arriving);
+    const done = handed.then(
+      async () => {
+        const result = await delivered;
+        return reserved && interrupted && (!submitted || result.undelivered)
+          ? { ...result, ok: false, stopped: true as const }
+          : result;
+      },
+      (error: unknown): Settled => ({ ok: false, error: String(error) }),
+    );
+    let foregroundDone = false;
+    void done.then(() => {
+      foregroundDone = true;
+    });
+    // A steer without a pick runs on the turn's own picks.
+    const picks = same
+      ? {
+          model: model ?? prior?.picks?.model,
+          effort: effort ?? prior?.picks?.effort,
+        }
+      : { model, effort };
+    const policy = {
+      solo,
+      steerable: (nextModel?: string, nextEffort?: string) =>
+        !interrupted &&
+        !foregroundDone &&
+        (!nextModel || nextModel === picks.model) &&
+        (!nextEffort || nextEffort === picks.effort),
+      picks,
+      cancel() {
+        interrupted = true;
+        prior?.cancel();
+      },
+      handed: handed.catch(() => undefined),
+      settled: Promise.allSettled([
+        wait,
+        same ? prior?.settled : undefined,
+        done,
+      ]).then(() =>
+        key === COMMUNITY_SESSION ? entry.sessions.idle(key) : undefined,
+      ),
+    };
+    entry.policies.set(key, policy);
+    void policy.settled.then(() => {
+      if (entry.policies.get(key) !== policy) return;
+      entry.policies.delete(key);
+      this.notify();
+    });
+    interruptible?.(() => {
+      interrupted = true;
+      return submitted ? entry.sessions.interrupt(key) : Promise.resolve();
+    });
+    // Deliveries keep their order: a later one waits on this handover, and
+    // one with nothing to wait for is handed over before `run` returns.
+    if (!wait && !handoff.deferred && !admittedDeferred) await handed;
+    // The turn outlives `run`, which the host is told so it shows it as working.
+    workingUntil(done);
+    this.notify();
+    this.watch(done, async (error) => {
+      if (error)
+        await this.report(agent, channel, event, error, topLevel, route);
+    });
+    if (solo && named && settings.scope !== "community")
+      void this.offerTitle(done, agent.key, key, settings.workspace, named);
   }
 
   /** After a Solo chat's turn, offers the host the title Claude Code generated
@@ -1130,8 +1897,8 @@ export class ClaudeRuntime {
       if (!session || signal.aborted) return;
       try {
         const title = await readSessionTitle(
-          this.spawn,
-          workspace,
+          this.native,
+          this.place(agent, key, workspace),
           session,
           signal,
         );
@@ -1143,39 +1910,234 @@ export class ClaudeRuntime {
     }
   }
 
-  /** Runs a standalone turn, such as a watch's or a timer's, as a one-off
-   * process: a new session that is not saved. */
-  async runOnce({
-    delivery,
-    key,
-    signal,
-    prompt,
-  }: StandaloneTurn): Promise<TurnResult> {
+  /** Runs a watch or timer outside its source conversation. Only community
+   * scope reuses a saved session. */
+  async runOnce(
+    turn: StandaloneTurn,
+    published?: () => void,
+  ): Promise<TurnResult> {
+    let answered = false;
+    try {
+      const result = await this.standalone(turn, false, () => {
+        answered = true;
+        published?.();
+      });
+      return answered ? { ok: true } : result;
+    } catch (error) {
+      if (answered) return { ok: true };
+      throw error;
+    }
+  }
+  private async standalone(
+    { delivery, key, signal, prompt }: StandaloneTurn,
+    reserved = false,
+    published = () => {},
+  ): Promise<TurnResult> {
+    const settings = this.resolveConfig(delivery.config);
+    if (settings.scope === "community" && !reserved)
+      return this.controls.wake(
+        `${delivery.agent.key}/${COMMUNITY_SESSION}`,
+        signal,
+        (signal) =>
+          this.standalone({ delivery, key, signal, prompt }, true, published),
+      );
     const { agent, team } = delivery;
     if (await this.inspect?.(agent.key)) {
-      const conversation = `once:${crypto.randomUUID()}`;
+      const shared = settings.scope === "community";
+      const conversation = shared
+        ? COMMUNITY_SESSION
+        : `once:${crypto.randomUUID()}`;
       const record = this.executionKey(agent.key, conversation);
       try {
+        signal.throwIfAborted();
         const remote = await this.connection(agent.key, conversation, signal);
-        return await remote.runOnce({ delivery, key, signal, prompt });
+        return await remote.runOnce(
+          { delivery, key, signal, prompt },
+          published,
+        );
       } finally {
-        const held = this.remote.get(record);
-        if (held) {
-          await held.runtime.retire(agent.key);
-          await held.execution.dispose();
-          this.remote.delete(record);
+        if (!shared) {
+          const held = this.remote.get(record);
+          if (held) {
+            await held.runtime.retire(agent.key);
+            await held.execution.dispose();
+            this.remote.delete(record);
+          }
+          await this.storage.set(record, null);
         }
-        await this.storage.set(record, null);
       }
     }
-    const entry = this.entry(agent, this.resolveConfig(delivery.config));
-    entry.handle = agent;
-    entry.team = team ?? "";
+    const entry = this.entry(agent, settings);
+    if (settings.scope !== "community" && !reserved)
+      return standaloneTurn(
+        entry.policies,
+        signal,
+        (signal) =>
+          this.standalone({ delivery, key, signal, prompt }, true, published),
+        () => this.notify(),
+      );
+    if (settings.scope !== "community" || !entry.handle) {
+      entry.handle = agent;
+      entry.team = team ?? "";
+    }
     const refused = await this.refusal(agent.key, delivery.synced?.effort);
     if (refused) return { ok: false, error: refused };
-    const done = entry.sessions.runOnce(key, prompt, signal);
+    if (settings.scope !== "community")
+      entry.memory = await this.core(agent.key);
+    const done =
+      settings.scope === "community"
+        ? communityTurn(
+            entry.policies,
+            signal,
+            this.controls,
+            `${agent.key}/${COMMUNITY_SESSION}`,
+            async (signal) => {
+              entry.memory = await this.core(agent.key);
+              const text = await prompt();
+              if (text === undefined || !delivery.current())
+                return { ok: true };
+              signal.throwIfAborted();
+              entry.handle = agent;
+              entry.team = team ?? "";
+              entry.directories.delete(COMMUNITY_SESSION);
+              let stopping: Promise<void> | undefined;
+              const stop = () => {
+                stopping = entry.sessions
+                  .interrupt(COMMUNITY_SESSION, true)
+                  .catch((error) =>
+                    console.error("Claude could not stop expired work", error),
+                  );
+              };
+              signal.addEventListener("abort", stop, { once: true });
+              entry.wakePublished = published;
+              try {
+                const result = await entry.sessions.deliver(
+                  COMMUNITY_SESSION,
+                  [
+                    `<context>\nScope: standalone\nSession scope: community\nAgent: ${agent.key}\n</context>\n\n${NO_PROJECT.section}\n\n${text}`,
+                    ownerInstructions(undefined, true),
+                  ]
+                    .filter(Boolean)
+                    .join("\n\n"),
+                  0,
+                  {
+                    current: () => !signal.aborted && delivery.current(),
+                    accepted: () =>
+                      entry.contexts.set(COMMUNITY_SESSION, {
+                        context: {},
+                        handle: agent,
+                      }),
+                    delivered: () =>
+                      entry.project.resolve(undefined, NO_PROJECT),
+                    ...this.turnAttribution(
+                      agent.key,
+                      delivery.gateway,
+                      delivery.gatewayFallback?.notice,
+                    ),
+                  },
+                );
+                await entry.sessions.idle(COMMUNITY_SESSION);
+                return result;
+              } finally {
+                signal.removeEventListener("abort", stop);
+                if (entry.wakePublished === published)
+                  delete entry.wakePublished;
+                await stopping;
+              }
+            },
+            () => this.notify(),
+          )
+        : entry.sessions.runOnce(
+            key,
+            prompt,
+            signal,
+            this.attribution(agent.key, delivery.gateway, "standalone", warned),
+          );
     this.notify();
     return done.finally(() => this.notify());
+  }
+
+  /** Attaches this prompt's attribution notice to its Activity entry. */
+  private turnAttribution(
+    agent: AgentKey,
+    gateway: Gateway | undefined,
+    fallback?: string,
+  ) {
+    let notice = fallback;
+    const apply = this.attribution(agent, gateway, "resume", (text) => {
+      notice = text;
+    });
+    const attribute: Attribute = (process, saved) => {
+      // A retry on another process starts from the fallback again.
+      notice = fallback;
+      return apply(process, saved);
+    };
+    return {
+      attribute,
+      submitted: (uuid: string) => {
+        if (notice) this.noted(agent, uuid, notice);
+      },
+    };
+  }
+
+  /** How a new turn sets its gateway attribution: the shared contract's
+   * bundle for `gateway` over the process's own custom headers, or, without
+   * one, the process's own headers back. Its binding is the saved one for
+   * `resume` and a fresh unsaved one for `standalone`. Anything that keeps
+   * it unattributed is `noted`; the turn always runs. */
+  private attribution(
+    agent: AgentKey,
+    gateway: Gateway | undefined,
+    event: Extract<SessionEvent, "resume" | "standalone">,
+    noted: (notice: string) => void,
+  ): Attribute {
+    return async (process, saved) => {
+      // Remote Claude is outside this rollout: its settings are never read
+      // or changed. Its Activity says so (`transcript`).
+      if (this.target) return undefined;
+      // Its pinned launch reads none of the person's settings, so no gateway.
+      if (gateway && this.agents.get(agent)?.protected) {
+        noted(PROTECTED);
+        return undefined;
+      }
+      const restore = async (notice?: string) => {
+        const failed = await process.attribute(undefined);
+        const shown = notice ?? failed;
+        if (shown) noted(shown);
+      };
+      if (!gateway) {
+        await restore();
+        return undefined;
+      }
+      const { route, turn } = gateway;
+      let bound: ReturnType<typeof bindSession>;
+      try {
+        bound = bindSession(route, saved, event);
+      } catch (error) {
+        await restore(
+          refused(error instanceof Error ? error.message : String(error)),
+        );
+        return undefined;
+      }
+      // A saved binding for someone else is never replaced here: only New
+      // session starts another.
+      if (!bound.ok) {
+        await restore(refused(bound.message));
+        return undefined;
+      }
+      const bundle = inferenceBundle(route.profile, bound.binding, turn);
+      if (!bundle.ok) {
+        await restore(refused(bundle.message));
+        return bound.binding;
+      }
+      const notice = await process.attribute({
+        origin: route.gatewayOrigin,
+        profile: route.profile,
+        headers: bundle.value,
+      });
+      if (notice) noted(notice);
+      return bound.binding;
+    };
   }
 
   /** Why a new process can't run a synced effort, which is the agent's on
@@ -1183,6 +2145,8 @@ export class ClaudeRuntime {
   private async refusal(agent: AgentKey, kept: string | undefined) {
     if (!kept) return undefined;
     const { current, models, listed } = await this.catalog(agent);
+    // A route picks its own effort each turn.
+    if (routeOf(current)) return undefined;
     const own = models.find((model) => model.id === current);
     // A model Claude doesn't list has no levels to check the effort against.
     if (!listed || !own)
@@ -1193,9 +2157,20 @@ export class ClaudeRuntime {
   }
 
   /** `text` with the notes plugins left for the turn and the Buzz tools'
-   * end-of-turn note, when there are any. */
-  private review(entry: Entry, text: string, notes: readonly string[] = []) {
-    return [text, ...notes, turnNote(entry.handle)]
+   * end-of-turn note for its conversation, when there are any. */
+  private review(
+    entry: Entry,
+    text: string,
+    notes: readonly string[],
+    channelId: string,
+    root: string | undefined,
+    key: string,
+  ) {
+    return [
+      text,
+      ...notes,
+      turnNote(entry.handle, channelId, root, key === COMMUNITY_SESSION),
+    ]
       .filter(Boolean)
       .join("\n\n");
   }
@@ -1219,6 +2194,7 @@ export class ClaudeRuntime {
     event: EventData,
     error: string,
     topLevel: boolean,
+    route?: InvocationSubthread,
   ) {
     return agent
       .publish({
@@ -1228,8 +2204,17 @@ export class ClaudeRuntime {
           ["h", channel],
           ...(topLevel
             ? []
-            : [["e", threadReference(event)?.rootId ?? event.id, "", "reply"]]),
+            : [
+                ...(route ? [["e", route.root, "", "root"]] : []),
+                [
+                  "e",
+                  route?.parent ?? threadReference(event)?.rootId ?? event.id,
+                  "",
+                  "reply",
+                ],
+              ]),
           ["p", agent.owner],
+          ...failureTags(error),
         ],
       })
       .catch((failure) =>
@@ -1240,16 +2225,25 @@ export class ClaudeRuntime {
   /** The conversation the event's turn goes to: a Solo chat or DM is one
    * conversation, as is a channel for an agent with channel scope. */
   private async key(
-    entry: Entry,
+    scope: Scope,
     agent: Pick<Agent, "key">,
     event: EventData,
     channelId: string,
     topLevel: boolean,
   ) {
     const summary = await this.reads(agent.key)?.channel(channelId);
-    return topLevel || summary?.dm === true || entry.config.scope === "channel"
-      ? channelId
-      : `${channelId}/${threadReference(event)?.rootId ?? event.id}`;
+    const root = threadReference(event)?.rootId ?? event.id;
+    return {
+      key: scopedSessionKey(
+        scope,
+        channelId,
+        topLevel || summary?.dm ? undefined : root,
+      ),
+      source: {
+        channelId,
+        ...(summary?.dm !== true ? { root } : {}),
+      },
+    };
   }
 
   /** Where the event's turn goes, and what its prompt needs. */
@@ -1262,17 +2256,29 @@ export class ClaudeRuntime {
     topLevel: boolean,
     fresh = false,
     solo = topLevel,
+    current = () => true,
+    route?: InvocationSubthread,
   ) {
     const reads = this.reads(agent.key);
-    const summary = await reads?.channel(channelId);
+    const [summary, memory] = await Promise.all([
+      reads?.channel(channelId),
+      this.core(agent.key),
+    ]);
+    // Read as each turn starts, so a change made in any conversation restarts
+    // this one's idle session on its next message.
+    entry.memory = memory;
     const dm = summary?.dm === true;
     const thread = threadReference(event);
-    const rootId = thread?.rootId ?? event.id;
+    const rootId = route?.root ?? thread?.rootId ?? event.id;
     // The conversation it was admitted to, not the scope as it is now.
-    const scope: Scope = key === channelId ? "channel" : "thread";
+    const scope: Scope = scopeOfSession(key, channelId);
     // Sharing a session does not mean it has seen every thread in the channel.
     const contextRoot =
-      scope === "channel" && !dm && !topLevel ? rootId : undefined;
+      scope === "community"
+        ? `${channelId}/${!dm && !topLevel ? rootId : "channel"}`
+        : scope === "channel" && !dm && !topLevel
+          ? rootId
+          : undefined;
     const seen = fresh ? 0 : entry.sessions.seen(key, contextRoot);
     // Read alongside the conversation: only a Solo chat's Canvas is handed over.
     const canvas = reads?.canvas?.bind(reads);
@@ -1280,20 +2286,29 @@ export class ClaudeRuntime {
     const reading = solo
       ? readProject(
           canvas && owner ? () => canvas(channelId, owner) : undefined,
+          worksElsewhere(
+            reads ? this.folder(agent.key, key) : undefined,
+            sectionsOf(entry.handle, key),
+          ),
         )
       : Promise.resolve(undefined);
     let earlier: readonly EventData[] = [];
     // A chat its owner is still creating has nothing earlier to read.
     if (reads && !summary?.starting && (thread || dm || topLevel))
       try {
+        const budget = AbortSignal.timeout(CONVERSATION_READ_TIMEOUT_MS);
         const events = await reads.read(
           thread && !topLevel
             ? [
-                { ids: [rootId], "#h": [channelId], limit: 1 },
+                {
+                  ids: [...new Set([rootId, ...(route ? [route.parent] : [])])],
+                  "#h": [channelId],
+                  limit: route ? 2 : 1,
+                },
                 { kinds: CHAT, "#h": [channelId], "#e": [rootId], limit: 200 },
               ]
             : [{ kinds: CHAT, "#h": [channelId], limit: CONTEXT_LIMIT + 1 }],
-          AbortSignal.timeout(CONVERSATION_READ_TIMEOUT_MS),
+          budget,
         );
         earlier = events
           .filter(
@@ -1306,27 +2321,64 @@ export class ClaudeRuntime {
               item.created_at <= event.created_at,
           )
           .sort((a, b) => a.created_at - b.created_at);
+        if (route && event.id !== route.parent) {
+          earlier = (
+            await readSubthread(
+              earlier,
+              { channel: channelId, root: route.root, anchor: route.parent },
+              CHAT,
+              (filters) => reads.read(filters, budget),
+            )
+          ).events;
+        }
       } catch (error) {
+        earlier = [];
         console.warn("Claude could not read the conversation", error);
       }
-    // A session already has its own replies; a new one is shown them too.
     const unseen = earlier.filter(
       (item) =>
         item.created_at > seen && (!seen || item.pubkey !== agent.pubkey),
     );
     const signingAuthority = reads?.workflowAuthority();
-    const [names, project] = await Promise.all([
+    const [names, loadedProject, folders] = await Promise.all([
       readAuthorNames(
         reads,
         [event, ...unseen.slice(-CONTEXT_LIMIT)],
         signingAuthority,
       ),
       reading,
+      referencedFolders(event, owner, reads?.scope),
     ]);
+    const commit = current();
+    const project =
+      scope === "community" && commit
+        ? entry.project.preview(channelId, solo ? loadedProject : NO_PROJECT)
+        : loadedProject;
+    const referenced = [
+      ...new Set([
+        ...(entry.referenced.get(key) ?? []),
+        ...folders.directories,
+      ]),
+    ];
+    if (commit && referenced.length) entry.referenced.set(key, referenced);
     // An unread Canvas keeps the folders the chat had, not restarting it.
-    if (project?.directories.length)
-      entry.directories.set(key, project.directories);
-    else if (project) entry.directories.delete(key);
+    const directories = [
+      ...new Set([
+        ...(project ? project.directories : (entry.directories.get(key) ?? [])),
+        ...referenced,
+      ]),
+    ];
+    if (commit) {
+      if (directories.length) entry.directories.set(key, directories);
+      else if (project) entry.directories.delete(key);
+    }
+    const section = [
+      project?.section,
+      folders.section,
+      referencedSkills(event, owner, agent.pubkey),
+    ]
+      .filter(Boolean)
+      .join("\n\n");
     return {
       key,
       event,
@@ -1337,13 +2389,24 @@ export class ClaudeRuntime {
         ...(summary?.name ? { name: summary.name } : {}),
         dm,
       },
-      ...(thread ? { thread } : {}),
+      ...(route
+        ? {
+            thread: { rootId: route.parent, parentId: route.parent },
+            sourceRoot: route.root,
+          }
+        : thread
+          ? { thread }
+          : {}),
       context: unseen,
       contextRoot,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
-      ...(project?.section ? { project: project.section } : {}),
+      ...(section ? { project: section } : {}),
+      ...(scope === "community" && project
+        ? { acceptProject: () => entry.project.resolve(channelId, project) }
+        : {}),
     };
   }
 
@@ -1362,6 +2425,7 @@ export class ClaudeRuntime {
     const existing = this.agents.get(agent);
     if (existing) return existing;
     const entry: Entry = {
+      project: new ProjectSource(),
       protected: !!protection,
       ...(name ? { name } : {}),
       config: initial,
@@ -1370,55 +2434,99 @@ export class ClaudeRuntime {
       contexts: new Map(),
       policies: new Map(),
       directories: new Map(),
+      referenced: new Map(),
     };
     // Each process reads files where it was started, and keeps the tool list
     // it was given, until it is replaced.
     const tools =
       (cwd: string): ToolServer =>
-      async (conversation, message, signal) => {
-        const handle = entry.handle;
-        const client =
+      async (conversation, message, signal, check, contextTokens) => {
+        const toolContext = conversation
+          ? entry.contexts.get(conversation)
+          : undefined;
+        const handle = toolContext?.handle ?? entry.handle;
+        const client = () =>
           handle &&
           appClient(handle, {
+            // Each message it posts carries its session's context size.
+            contextTokens: () => contextTokens,
             // Its PreToolUse hook reviews every tool, Buzz's included.
+            ...(!this.target && check ? { nativeCall: check } : {}),
             nativeToolGate: true,
-            protectionContext: async () => {
+            // Execution-target reads come from somewhere other than this
+            // desktop; suppress managed-attachment hints at publish so a
+            // remote source cannot trigger local managed cleanup. No remote
+            // deletion is added.
+            localAttachments: !this.target,
+            captureProtectionContext: async () => {
               if (!conversation)
                 throw new Error(
                   "The native Claude conversation is unavailable",
                 );
-              return entry.sessions.protectionContext(conversation);
+              return entry.sessions.captureProtectionContext(conversation);
             },
             relayAuthor: this.reads(agent)?.relayAuthor?.(),
-            signingAuthority: this.reads(agent)?.workflowAuthority(),
+            signingAuthority: relayKeyOf(this.reads(agent)),
+            searchFrom: this.reads(agent)?.searchFrom?.(),
             read: (path) =>
               this.target
                 ? this.target.readFile(path, { cwd })
-                : readFile(
-                    this.spawn,
-                    cwd,
-                    path,
-                    undefined,
-                    handle.protection?.processProtection,
-                  ),
-            memories: (slug) => this.memories(agent, slug),
+                : handle.protection
+                  ? readFile(
+                      this.spawn,
+                      cwd,
+                      path,
+                      undefined,
+                      handle.protection.processProtection,
+                    )
+                  : this.native.readFile(path, cwd),
+            memories: (slug, strong) =>
+              this.memories(agent, slug, undefined, strong),
             remembered: () => this.forget(agent),
             signal,
+            callSignal: signal,
           });
-        const context =
-          (conversation && entry.contexts.get(conversation)) || {};
-        return respond(
+        const context = toolContext?.context ?? {};
+        const published =
+          conversation === COMMUNITY_SESSION ? entry.wakePublished : undefined;
+        const reply = await respond(
           client,
           context,
           message,
           this.added(),
           listing(this.added()),
         );
+        const call = message as {
+          method?: string;
+          params?: { name?: unknown; arguments?: unknown };
+        } | null;
+        const result = (reply as { result?: { isError?: boolean } }).result;
+        if (
+          call?.method === "tools/call" &&
+          result &&
+          !result.isError &&
+          isFinalMessage(call.params?.name, call.params?.arguments)
+        )
+          published?.();
+        return reply;
       };
     const saved = this.savedSessions(agent);
     entry.sessions = new AgentSessions({
-      spawn: (id, options) => this.spawn(id, options),
-      ...(!this.target ? { spare: this.spare } : {}),
+      spawn: (id, options) => this.spawn(id, agentEnv(id, options, agent)),
+      room: () => this.room(),
+      // The spare has no agent's own variables: an agent with its own, or
+      // whose list can't be read, starts fresh. Checked at each handover.
+      ...(!this.target
+        ? {
+            spare: {
+              take: async (where: Parameters<Spare["take"]>[0]) =>
+                (await hasOwnEnv(agent)) === false &&
+                !mcpOf(entry.config, entry.handle)
+                  ? this.spare.take(where)
+                  : undefined,
+            },
+          }
+        : {}),
       strictResume: !!this.target,
       store: {
         get: (key) => {
@@ -1436,66 +2544,111 @@ export class ClaudeRuntime {
           }),
         delete: (key) => saved.delete(key),
       },
-      started: (session, text) => {
-        if (!this.target)
-          void this.prompts(agent).save(session, [{ label: "", text }]);
+      started: (session, text, once) => {
+        if (this.target) return;
+        void this.prompts(agent).save(
+          session,
+          [{ label: "", text }],
+          // A one-off turn's session is outside any conversation.
+          once ? { at: Date.now(), title: "", conversation: null } : undefined,
+        );
+        // Its transcript names no conversation, so only this says it is the
+        // agent's, for its usage; the saved prompts drop old sessions.
+        // Its key is kept only while Usage is on.
+        if (once)
+          void standaloneSessions(this.storage, "claude-code", agent).add(
+            session,
+            this.usageOn() ? once : undefined,
+          );
+      },
+      // The saved prompt shows the base sections again when a session
+      // resumes on other ones than it shows last. It is read from what is
+      // saved, so this also holds after the app starts again.
+      resumed: (session, text) => {
+        if (this.target) return;
+        const base = baseOf(text);
+        const parts = this.prompts(agent).get(session) ?? [];
+        const shown =
+          parts.filter(({ label }) => label.startsWith(BASE_LABEL)).at(-1)
+            ?.text ??
+          (parts[0] && baseOf(parts[0].text));
+        if (shown !== undefined && shown !== base)
+          void this.prompts(agent).add(session, {
+            label: `${BASE_LABEL}${new Date().toISOString()}`,
+            text: base,
+          });
       },
       onChange: () => this.notify(),
+      onClose: (key) => {
+        entry.contexts.delete(key);
+      },
       fingerprint: (key) =>
         JSON.stringify([
           key ? (entry.directories.get(key) ?? []) : [],
+          this.reads(agent) ? this.folder(agent, key) : undefined,
           entry.config.model,
           entry.config.effort,
+          entry.config.compactAt,
           entry.config.workspace,
           entry.config.instructions,
           entry.config.scope,
+          mcpOf(entry.config, entry.handle),
+          mcpGeneration(pubkeyOf(agent)),
           entry.team,
           entry.name,
+          entry.memory,
           addedKey(this.added()),
           this.credentials,
         ]),
+      // A change gives the session the new prompt at its next turn.
+      sections: (key) => replacedSections(sectionsOf(entry.handle, key)),
       launch: async (key) => {
         const { workspace, instructions, scope } = entry.config;
         const gate = entry.handle?.protection;
         if (entry.protected && !gate)
           throw new Error("The protected agent has no live policy binding");
         gate?.assertAvailable();
-        // Read once per process: a new note doesn't restart a session, and a
-        // slow read starts it without them.
+        // A conversation given its own folder starts there, never in the
+        // workspace, which stays within reach as an absolute path.
+        const assigned = await this.startFolder(agent, key);
+        const resolve = this.host.resolveDirectory?.bind(this.host);
+        const folder = assigned && (await existingFolder(resolve, assigned));
+        const home = folder && (await resolve?.(workspace));
+        // Notes are read once per process: a new note doesn't restart a
+        // session, and a slow read starts it without them. Core memory is the
+        // copy the fingerprint holds, once a turn has read it.
         const [memory, notes] = await Promise.all([
-          this.core(agent),
+          "memory" in entry ? entry.memory : this.core(agent),
           recentNotesSection((slug) =>
             this.memories(agent, slug, AbortSignal.timeout(NOTES_WAIT_MS)),
           ),
         ]);
-        const directories = key ? entry.directories.get(key) : undefined;
+        const shared = key ? entry.directories.get(key) : undefined;
+        const directories = home ? [home, ...(shared ?? [])] : shared;
+        const cwd = folder || workspace;
         const handle = entry.handle;
+        const sections = sectionsOf(handle, key);
+        // Read once: for the names the agent's servers can't take, and for
+        // the definitions the process copies.
+        // A protected launch reads none.
+        const snapshot = gate ? undefined : this.nativeMcp().nativeMcp?.(cwd);
         return {
           ...where(entry.config),
+          ...(snapshot ? { nativeMcp: () => snapshot } : {}),
+          ...this.mcpFile(),
+          cwd,
           ...(gate
             ? {
                 protection: {
                   gate,
-                  history: async (path: string, signal: AbortSignal) => {
-                    const bytes = await readFile(
+                  history: (path: string, signal: AbortSignal) =>
+                    protectionTranscript(
                       this.spawn,
                       workspace,
                       path,
                       signal,
                       gate.processProtection,
-                    );
-                    const lines = new TextDecoder().decode(bytes).split("\n");
-                    // Claude appends to its transcript as it goes, so the last
-                    // line may still be partial; the next hook reads it whole.
-                    const last = lines.pop() ?? "";
-                    const rows = lines
-                      .filter((line) => line.trim())
-                      .map((line) => JSON.parse(line) as unknown);
-                    try {
-                      if (last.trim()) rows.push(JSON.parse(last));
-                    } catch {}
-                    return rows.map(protectionHistoryEntry);
-                  },
+                    ),
                 },
               }
             : {}),
@@ -1503,12 +2656,22 @@ export class ClaudeRuntime {
           ...(handle
             ? { agent: { pubkey: handle.pubkey, relay: handle.relay } }
             : {}),
+          ...this.checks(agent),
+          ...(handle && !gate
+            ? {
+                mcp: startList(
+                  entry.config,
+                  ((await snapshot)?.servers ?? []).map((i) => i.name),
+                ),
+              }
+            : {}),
           hook: (session, event, input) =>
             this.hook(agent, session, event, input),
-          tools: tools(workspace),
+          tools: tools(cwd),
           systemPrompt: systemPrompt({
             scope,
-            cwd: workspace,
+            cwd,
+            ...(home ? { workspace: home } : {}),
             repositories: this.repositories(this.reads(agent)?.scope),
             ...(entry.name
               ? { agent: { name: entry.name, pubkey: pubkeyOf(agent) } }
@@ -1517,6 +2680,8 @@ export class ClaudeRuntime {
             team: entry.team,
             ...(memory === undefined ? {} : { memory }),
             notes,
+            sections,
+            place: placeOf(key),
           }),
         };
       },
@@ -1527,7 +2692,12 @@ export class ClaudeRuntime {
 
   /** The agent's memory, or only entry `slug`, as its community's reads give
    * it. `stop` ends the read sooner than its own limit. */
-  private memories(agent: AgentKey, slug?: string, stop?: AbortSignal) {
+  private memories(
+    agent: AgentKey,
+    slug?: string,
+    stop?: AbortSignal,
+    strong?: boolean,
+  ) {
     const reads = this.reads(agent);
     if (!reads) return Promise.reject(new Error("Buzz is not connected"));
     const limit = AbortSignal.timeout(READ_TIMEOUT_MS);
@@ -1536,6 +2706,7 @@ export class ClaudeRuntime {
       pubkeyOf(agent),
       stop ? AbortSignal.any([limit, stop]) : limit,
       slug,
+      strong,
     );
   }
   private forget(agent: AgentKey) {
@@ -1554,3 +2725,15 @@ export function modelName(model: string) {
   const name = family[0]?.toUpperCase() + family.slice(1);
   return id ? `${name} ${id[2]}${id[3] ? `.${id[3]}` : ""}` : name;
 }
+
+/** A session control's own context: its channel, and its thread only for a
+ * thread's session; it carries no message. */
+const controlTurn = (place: SessionPlace, scope: string): TurnContext =>
+  Object.freeze({
+    channel_id: isBuzzUuid(place.channelId) ? place.channelId : null,
+    message_id: null,
+    thread_id: scope !== "channel" && isHex64(place.root) ? place.root : null,
+  });
+/** A notice with no turn in Activity to show on: a compaction's or a
+ * standalone turn's. It names no setting's value. */
+const warned = (notice: string) => console.warn(notice);

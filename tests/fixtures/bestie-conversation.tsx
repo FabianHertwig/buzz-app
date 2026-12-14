@@ -7,7 +7,6 @@ import { BestieConversation } from "../../src/bundled/bestie/BestieConversation"
 import { createNavigationController } from "../../src/features/navigation/controller";
 import { createMemoryHistory } from "../../src/features/navigation/history";
 import type { PageNavigation } from "../../src/features/navigation/service";
-import { threadBinding } from "../../src/features/relay/thread-window";
 import { createRelaySession } from "../../src/features/relay/session";
 import type { RelayData } from "../../src/features/relay/service";
 import {
@@ -19,6 +18,7 @@ import {
   bounds,
   signed,
   profile,
+  threadWindowPage,
 } from "../../src/features/relay/testing";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { RobotIcon } from "../../src/shared/design-system/icons";
@@ -29,7 +29,8 @@ const viewer = keypair(),
   authority = keypair();
 const id = "11111111-1111-4111-8111-111111111111";
 const scope = `https://test.example:${viewer.pubkey}`;
-const long = new URLSearchParams(location.search).has("long");
+const search = new URLSearchParams(location.search);
+const long = search.has("long");
 const roots = [
   "Planning the day",
   "A second conversation",
@@ -51,6 +52,18 @@ const replies = roots.map((root, index) =>
     ["e", root.id, "", "reply"],
   ]),
 );
+// The agent's details message, whose brief holds back the rest.
+const findings = search.has("details")
+  ? [
+      message(
+        agent,
+        id,
+        `Findings brief\n\n${"More of the findings follow. ".repeat(30)}`,
+        1700000020,
+        [["audience", "details"]],
+      ),
+    ]
+  : [];
 const owner = createRelaySession(
   {
     viewer: viewer.pubkey,
@@ -69,35 +82,16 @@ const owner = createRelaySession(
       (
         await Promise.all(
           filters.map(async (filter) => {
-            if (filter.thread_window) {
-              const selected = roots.findIndex(
-                (root) => root.id === filter["#e"]?.[0],
+            if (filter.thread_window)
+              return threadWindowPage(
+                {
+                  relay: authority,
+                  scope: "https://test.example",
+                  viewer: viewer.pubkey,
+                },
+                filter,
+                [...roots, ...replies],
               );
-              return [
-                ...replies.slice(selected, selected + 1),
-                signed(authority, {
-                  kind: 39007,
-                  tags: [
-                    [
-                      "d",
-                      await threadBinding(
-                        filter,
-                        "https://test.example",
-                        viewer.pubkey,
-                      ),
-                    ],
-                    ["h", id],
-                    ["e", filter["#e"]?.[0] ?? ""],
-                  ],
-                  content: JSON.stringify({
-                    version: 1,
-                    direction: "older",
-                    has_more: false,
-                    next_cursor: null,
-                  }),
-                }),
-              ];
-            }
             if (filter.kinds?.includes(0))
               return [
                 profile(viewer, { name: "Avery" }),
@@ -114,6 +108,7 @@ const owner = createRelaySession(
             if (filter.top_level)
               return [
                 ...roots,
+                ...findings,
                 ...roots.map((root) =>
                   summary(authority, id, root.id, {
                     reply_count: 1,
@@ -240,7 +235,7 @@ function Fixture() {
           session={owner.session}
           scope={scope}
           channel={verifiedChannel}
-          bestie="Bestie"
+          agent={{ pubkey: agent.pubkey, name: "Bestie" }}
           icon={<RobotIcon size="1rem" />}
           host={{ relay, panels, navigation: navigator }}
           extensions={{ tools: contribution, inline: contribution }}

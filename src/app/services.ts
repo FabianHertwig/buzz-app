@@ -1,3 +1,4 @@
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { ArtifactStorageService } from "../features/artifact-storage/service";
 import { provideArtifactStoreSync } from "../features/relay/artifact-store-sync";
 import { createAdminAccess } from "../bundled/admin-access";
@@ -12,18 +13,27 @@ import { SettingsCardsService } from "../features/settings/service";
 import { IdentityNamesService } from "../features/identity-names/service";
 import { createLocalAgents } from "../features/agents/local";
 import {
+  askAgain,
   FederatedIdentityService,
   onSignedIn,
 } from "../features/federated-identity/service";
 import { HostService } from "../features/host/service";
 import { bindUnreadIndicator } from "../features/notifications/indicator-unread";
+import {
+  createCommunityUnreads,
+  type UnreadGates,
+} from "../features/notifications/community-unread";
 import { provideNavigation } from "../features/navigation/service";
+import { openPluginsForRequest } from "./plugin-request-settings";
 import {
   bindDeepLinks,
   createRejectedLinks,
 } from "../features/navigation/deep-links";
 import { bindSearchUsage } from "../features/search/usage";
-import { communityDestination } from "../features/communities/destination";
+import {
+  communityDestination,
+  resolveCommunity,
+} from "../features/communities/destination";
 import { NotificationsService } from "../features/notifications/service";
 import {
   bindMessageNotifications,
@@ -32,24 +42,44 @@ import {
 import { AccountActionsService } from "../features/account-actions/service";
 import { ShortcutsService } from "../features/shortcuts/service";
 import { DecisionsService } from "../features/decisions/service";
+import { SpeechService } from "../features/speech/service";
 import { AgentsService } from "../features/agents/service";
-import { deviceSettings } from "./device-settings";
+import { deviceSettings, provideDeviceSettings } from "./device-settings";
 import { createShortcutBindings } from "../features/shortcuts/preferences";
 import { ConversationService } from "../features/conversation/service";
 import { createAppearance } from "../shared/theme/service";
 import { createCommunities } from "../features/communities/service";
-import { createInviteIntent } from "../features/communities/invite-intent";
-import type { JoinRequest } from "../features/communities/invite-intent";
+import {
+  createInviteIntent,
+  offeredCommunity,
+} from "../features/communities/invite-intent";
+import type {
+  JoinRequest,
+  JoinForm,
+  JoinVisitState,
+} from "../features/communities/invite-intent";
+import {
+  joinBeneath,
+  withoutJoin,
+  type OpenTarget,
+} from "../features/navigation/targets";
 import {
   connectNativeTransport,
   verifyNativeStored,
 } from "../features/relay/native";
 import { createUpdates } from "../features/updates/updates";
+import { createInstallSchedule } from "../features/updates/schedule";
+import type { HuddleStatus } from "../features/huddle/service";
 import { PanelsService } from "../features/panels/service";
 import { BackdropsService } from "../features/backdrops/service";
+import { NoticesService } from "../features/notices/service";
+import { SubjectLiftService } from "../features/messages/subject-lift";
+import { createPluginUi } from "../features/plugin-ui/service";
 import { Context } from "@deepseek-ai/cordis";
 import { BrowserService } from "../features/browser/service";
 import { PagesService } from "../features/pages/service";
+import { SeenService } from "../features/seen/service";
+import { ToursService } from "../features/tours/service";
 import { SoloNavigationService } from "../features/channel-navigation/solo-navigation";
 import { SidebarRowsService } from "../features/channel-navigation/sidebar-rows-service";
 import { SidebarSectionsService } from "../features/channel-navigation/sidebar-sections-service";
@@ -60,7 +90,11 @@ import { nativeBuilderlab } from "../bundled/builderlab/session";
 import { builderlabPhone } from "../features/identity/builderlab-account";
 import { conversationFeatures } from "./conversation-features";
 import { PluginDevelopmentService } from "../features/plugin-development/service";
-import { createPluginManager } from "../plugins/manager";
+import { createPluginManager, pluginEnabled } from "../plugins/manager";
+import {
+  DRAFTS_AND_SENT,
+  hasUnsentDraft,
+} from "../features/messages/draft-places";
 import {
   createPluginInstallCore,
   createPluginInstallRequests,
@@ -95,20 +129,24 @@ export function createServices() {
   const browser = new BrowserService(ctx);
   const shortcuts = new ShortcutsService(ctx, undefined, shortcutBindings);
   const decisions = new DecisionsService(ctx);
+  const speech = new SpeechService(ctx);
   const pages = new PagesService(ctx);
   const sidebarSections = new SidebarSectionsService(ctx);
   const pluginInstallRequests = createPluginInstallRequests();
   const pluginInstallCore = createPluginInstallCore({
     plugins,
     requests: pluginInstallRequests,
-    openPlugins: () =>
-      navigation.open({ version: 1, kind: "settings", section: "plugins" }),
+    openPlugins: () => openPluginsForRequest(navigation),
   });
   createPluginInstallerService(ctx, { core: pluginInstallCore });
   const sidebarScope = new SidebarScopeService(ctx);
   const sidebarRows = new SidebarRowsService(ctx);
   const panels = new PanelsService(ctx);
   const backdrops = new BackdropsService(ctx);
+  const notices = new NoticesService(ctx);
+  new SubjectLiftService(ctx);
+  const settings = deviceSettings(appearance);
+  provideDeviceSettings(ctx, settings);
   const accountActions = new AccountActionsService(ctx);
   const conversation = new ConversationService(ctx);
   const settingsCards = new SettingsCardsService(ctx);
@@ -124,10 +162,20 @@ export function createServices() {
     identity ? connectNativeTransport : undefined,
     localActivity.reader,
     identity ? verifyNativeStored : undefined,
+    identity ? askAgain : undefined,
   );
+  const seen = new SeenService(
+    ctx,
+    communities,
+    isTauri()
+      ? (viewer, marks) => invoke<string[]>("seen_merge", { viewer, marks })
+      : undefined,
+  );
+  new ToursService(ctx, seen, identity);
   ctx.provide("communityReader", {
     snapshot: communities.snapshot,
     subscribe: communities.subscribe,
+    retained: communities.retained,
   });
   ctx.provide("knownCommunities", {
     snapshot: communities.snapshot,
@@ -142,6 +190,11 @@ export function createServices() {
     builderlabPhone(firstRunFederatedIdentity, identity),
   );
   const relay = communities.relay;
+  // Views that read a community, such as `UserStatus`, use the host's session.
+  ctx.provide(
+    "ui",
+    createPluginUi(() => relay),
+  );
   const artifactStorage = new ArtifactStorageService(ctx);
   provideArtifactStoreSync(ctx, artifactStorage);
   // Expose v2 only with the complete label/projection/frame/Destination/guard slice.
@@ -162,7 +215,30 @@ export function createServices() {
     localActivity,
     decisions,
     undefined,
-    deviceSettings(appearance),
+    settings,
+  );
+  // A scheduled install waits for agents' turns within its window, and skips
+  // the day rather than drop a call: the owner's Huddle, or a phone call whose
+  // agent voice runs here. Unsent drafts hold it the same way while Drafts &
+  // sent, which lists them after the restart, is off.
+  const installSchedule = createInstallSchedule(updates, {
+    agentsWorking: agents.isWorking,
+    draftsAtRisk: () =>
+      !pluginEnabled(plugins.snapshot().configuration, DRAFTS_AND_SENT) &&
+      hasUnsentDraft(relay.snapshot().session),
+    inCall: () =>
+      agents.inVoiceCall() ||
+      ["connecting", "connected"].includes(
+        (
+          ctx.reflect.get("huddleStatus") as HuddleStatus | undefined
+        )?.phase() ?? "idle",
+      ),
+  });
+  ctx.effect(() =>
+    plugins.protectRemoval({
+      protects: (id) => agents.protectedBy(id),
+      release: (id) => agents.releaseProtection(id),
+    }),
   );
   ctx.effect(() =>
     localAgents.bind({
@@ -182,15 +258,72 @@ export function createServices() {
     bindMessageNotifications(notifications, communities, localActivity.reader),
   );
   const inviteIntent = createInviteIntent();
+  // Every visit of one opening carries its token: the opening's in-memory
+  // state, retirement and completion follow it, not the address it started on.
+  const openJoin = (viewer: string, state: JoinVisitState) => {
+    const visit = crypto.randomUUID();
+    inviteIntent.set(visit, state);
+    const target: OpenTarget = {
+      ...joinBeneath(navigation.snapshot().entry.target),
+      join: {
+        viewer,
+        visit,
+        ...(state.community ? { community: state.community } : {}),
+      },
+    };
+    void navigation.open(target).then((result) => {
+      // A refused or cancelled opening keeps no code. A superseded one may
+      // still stand in history (Back landed first), so it keeps its state.
+      if (result.status === "failed" || result.status === "cancelled")
+        inviteIntent.delete((key) => key === visit);
+    });
+  };
   const invites = {
-    ...inviteIntent,
-    // With no code to claim, an existing membership just opens its community.
+    subscribe: inviteIntent.subscribe,
+    firstRun: inviteIntent.firstRun,
+    /** In-memory state of the join visit `target`, for its viewer only. */
+    state(target: OpenTarget, viewer: string | undefined) {
+      const state = target.join && inviteIntent.get(target.join.visit);
+      return state?.viewer === viewer ? state : undefined;
+    },
+    consume(target: OpenTarget) {
+      if (target.join) inviteIntent.consume(target.join.visit);
+    },
+    /** The form as edited in the shown opening's dialog, restored without
+     * submitting. A late report from a dialog no longer shown is ignored. */
+    edit(target: OpenTarget, form: JoinForm) {
+      const join = target.join;
+      if (
+        !join ||
+        navigation.snapshot().entry.target.join?.visit !== join.visit
+      )
+        return;
+      inviteIntent.edit(
+        join.visit,
+        {
+          viewer: join.viewer,
+          ...(join.community ? { community: join.community } : {}),
+          code: "",
+          connect: false,
+        },
+        form,
+      );
+    },
+    // The join dialog is a visit over the current one, so Back closes it and
+    // Forward reopens it. With no code to claim, an existing membership just
+    // opens its community.
     open(invite: JoinRequest, viewer: string) {
       const { memberships } = communities.snapshot();
-      const id = communityDestination(invite.community).id;
-      if (invite.code || !memberships.some((m) => m.id === id))
-        return inviteIntent.open(invite, viewer);
-      inviteIntent.clear();
+      const id = resolveCommunity(invite.community).id;
+      if (invite.code || !memberships.some((m) => m.id === id)) {
+        openJoin(viewer, {
+          viewer,
+          community: resolveCommunity(invite.community).url,
+          code: invite.code,
+          connect: invite.submitted === true,
+        });
+        return;
+      }
       // Select now, not in the navigation effect, so a link read in the
       // meantime is not discarded as a community switch.
       communities.select(id);
@@ -202,7 +335,73 @@ export function createServices() {
         scope: { viewer, communityOrigin: invite.community },
       });
     },
+    /** Join a community with no address yet, as a visit over the current one. */
+    start(viewer: string) {
+      openJoin(viewer, { viewer, code: "", connect: false });
+    },
+    /** Explicit Close: retire this opening's visits, keeping the visit beneath. */
+    close(target: OpenTarget) {
+      const join = target.join;
+      if (!join) return;
+      inviteIntent.delete((visit) => visit === join.visit);
+      navigation.dismiss(
+        (visit) => visit.join?.visit === join.visit,
+        withoutJoin(target),
+      );
+    },
+    /**
+     * A finished join: this opening's visits retire, and so does every visit
+     * that would offer this viewer the community actually joined.
+     */
+    complete(target: OpenTarget, joined: string | undefined) {
+      const join = target.join;
+      if (!join) return;
+      // What each opening offers now: its edited address, else its original.
+      const offers = (visit: string, community?: string) =>
+        !!joined &&
+        offeredCommunity(inviteIntent.get(visit), community) === joined;
+      navigation.dismiss(
+        (visit) =>
+          !!visit.join &&
+          visit.join.viewer === join.viewer &&
+          (visit.join.visit === join.visit ||
+            offers(visit.join.visit, visit.join.community)),
+        withoutJoin(target),
+      );
+      // After the dismissal, which reads each opening's state.
+      inviteIntent.delete(
+        (visit, state) =>
+          visit === join.visit ||
+          (state.viewer === join.viewer && offers(visit)),
+      );
+    },
   };
+  // An opening's state lives as long as one of its visits does: closing the
+  // view beneath it, a new branch or history's capacity releases its code.
+  const joinVisits = new Map<string, string>();
+  ctx.effect(() =>
+    navigation.subscribe(() => {
+      const { entry, retainedVisits } = navigation.snapshot();
+      const before = new Set(joinVisits.values());
+      if (entry.target.join) joinVisits.set(entry.id, entry.target.join.visit);
+      else joinVisits.delete(entry.id);
+      if (retainedVisits) {
+        const retained = new Set(retainedVisits);
+        for (const id of joinVisits.keys())
+          if (!retained.has(id)) joinVisits.delete(id);
+      }
+      for (const visit of joinVisits.values()) before.delete(visit);
+      if (before.size) inviteIntent.delete((visit) => before.has(visit));
+    }),
+  );
+  // Codes are the viewer's: another identity never inherits them.
+  let inviteViewer = communities.snapshot().viewer;
+  communities.subscribe(() => {
+    const { viewer } = communities.snapshot();
+    if (viewer === inviteViewer) return;
+    inviteViewer = viewer;
+    inviteIntent.delete((_visit, state) => state?.viewer !== viewer);
+  });
   // A community the account just created is joined as an address the person
   // already chose: the join dialog opens on it and connects at once.
   ctx.provide("communityJoin", {
@@ -233,6 +432,7 @@ export function createServices() {
   const deepLinks = {
     ...navigationHost,
     invite: invites.open,
+    firstRun: invites.firstRun,
     authorize: externalApps.open,
     rejected: rejectedLinks.reject,
     accepted: () => rejectedLinks.clear(),
@@ -278,13 +478,21 @@ export function createServices() {
         : undefined;
     }),
   );
+  const unreadGates: UnreadGates = {
+    allows: (target) => notifications.gated(target),
+    subscribe: notifications.subscribeGates,
+  };
   if (notifications.indicator.available)
     ctx.effect(() =>
-      bindUnreadIndicator(communities, notifications.indicator.setUnread, {
-        allows: (target) => notifications.gated(target),
-        subscribe: notifications.subscribeGates,
-      }),
+      bindUnreadIndicator(
+        communities,
+        notifications.indicator.setUnread,
+        unreadGates,
+        notifications.indicator.setActivity,
+      ),
     );
+  const communityUnreads = createCommunityUnreads(communities, unreadGates);
+  ctx.effect(() => communityUnreads.dispose);
   let disposal: Promise<void> | undefined;
   return {
     identity,
@@ -295,6 +503,7 @@ export function createServices() {
     navigationHost,
     shortcuts,
     decisions,
+    speech,
     agents,
     accountActions,
     shortcutBindings,
@@ -303,26 +512,31 @@ export function createServices() {
     settingsCards,
     adminAccess,
     pages,
+    seen,
     sidebarSections,
     pluginInstallRequests,
     sidebarScope,
     sidebarRows,
     panels,
     backdrops,
+    notices,
     plugins,
     federatedIdentity,
     firstRunFederatedIdentity,
     relay,
     communities,
+    communityUnreads,
     invites,
     rejectedLinks,
     deepLinks,
     externalApps,
     appearance,
     updates,
+    installSchedule,
     dispose() {
       identity?.dispose();
       appearance.dispose();
+      installSchedule.dispose();
       updates.dispose();
       shortcutBindings.dispose();
       // Start root cancellation without waiting for plugin-owned cleanup. Cordis

@@ -22,7 +22,8 @@ under `pi.durable`:
   "type": "module",
   "peerDependencies": {
     "@earendil-works/pi-ai": "*",
-    "@earendil-works/pi-durable": "*"
+    "@earendil-works/pi-durable": "*",
+    "@earendil-works/pi-schema": "*"
   },
   "pi": { "durable": ["./durable.ts"] }
 }
@@ -34,13 +35,13 @@ recursive deletes, adds a house rule to the system prompt, and adds a
 `word_count` tool:
 
 ```ts
-import { Type } from "@earendil-works/pi-ai";
 import { defineExtension, defineTool, hook, section, ToolTask } from "@earendil-works/pi-durable";
+import { obj, str } from "@earendil-works/pi-schema";
 
 const wordCount = defineTool({
   name: "word_count",
   description: "Count the words in a text",
-  parameters: Type.Object({ text: Type.String() }),
+  parameters: obj({ text: str() }),
   execute: async (args: { text: string }) => ({
     output: [{ type: "text", text: `${args.text.trim().split(/\s+/).filter(Boolean).length} words` }],
   }),
@@ -141,16 +142,13 @@ provider's `fetchModels`, so list every model in `models`.
 A provider takes the place of any with the same `id`, whether one of Pi's own
 or one from a package earlier in the list, so give yours an `id` of its own.
 
-Buzz's provider settings take only API keys. For a provider whose sign-in
-opens a browser:
-
-- Give its `auth` an `oauth` method too, which Buzz uses to refresh the
-  sign-in.
-- Sign in with `pi`: run `pi`, then `/login`. `pi` signs in only to providers
-  it has, so the package must also register the provider, with the same `id`,
-  in a `pi.extensions` entry. Pi's
-  [custom provider guide](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/custom-provider.md#provide-authentication)
-  shows how.
+A provider whose `auth` has an `oauth` method signs in from Buzz's Provider and
+model dialog: Buzz asks its questions and opens the page it gives. To sign in
+with `pi` too, run `pi`, then `/login`. `pi` signs in only to providers it has,
+so the package must also register the provider, with the same `id`, in a
+`pi.extensions` entry. Pi's
+[custom provider guide](https://github.com/earendil-works/pi/blob/main/packages/coding-agent/docs/custom-provider.md#provide-authentication)
+shows how.
 
 Buzz and `pi` share Pi's `auth.json`, so a sign-in or key saved in one works in
 both.
@@ -167,9 +165,19 @@ to `~/.pi/agent`:
 }
 ```
 
-Buzz loads only packages in a local folder. It leaves out packages that
-`pi install` fetched from npm or git, and loads nothing from packages without
-a `pi.durable` entry.
+A package published to npm needs no path. Install it with `pi`, which adds
+it to the list:
+
+```sh
+pi install npm:@example/pi-guard
+```
+
+Buzz loads it from the folder `pi install` put it in,
+`~/.pi/agent/npm/node_modules/<name>`, and `pi update` updates it there. Buzz
+never installs or updates a package itself. A package listed twice, for example
+by its `npm:` source and by its folder's path, loads once. Buzz leaves out
+packages that `pi install` fetched from git, and loads nothing from packages
+without a `pi.durable` entry.
 
 ## 4. Restart Buzz
 
@@ -200,7 +208,8 @@ package fails when:
   isn't lowercase, or a name that's already taken.
 - A provider lacks an `id`, `name`, `auth` or `getModels`, which one made
   with `createProvider` always has, or lists no models.
-- Its source isn't a local folder, or its `pi.durable` isn't a list.
+- Its source is a git URL, an `npm:` package that `pi install` hasn't
+  installed, or its `pi.durable` isn't a list.
 
 When a provider is missing from the **Provider** list, its package didn't load.
 An agent set to use it fails its next turn, with an error that names each

@@ -1,12 +1,6 @@
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { activityOf, indexContext } from "./context";
-import {
-  dayLabel,
-  matches,
-  preview,
-  sentEntries,
-  type ReadEvent,
-} from "./model";
+import { matches, preview, sentEntries, type ReadEvent } from "./model";
 
 const viewer = "a".repeat(64);
 const root = "b".repeat(64);
@@ -120,6 +114,39 @@ it("follows Buzz's thread-reference rule: last marked root and reply win, and a 
     }),
   ]);
   expect(index.byThread.get(root)).toBeUndefined();
+});
+
+it("uses relay ID order for tied messages and keeps the selected Sent edit", () => {
+  const lower = "aa".padEnd(64, "0");
+  const higher = "ab".padEnd(64, "0");
+  const messages = [event({ id: higher }), event({ id: lower })];
+  const edit = (id: string, content: string) =>
+    event({ id, kind: 40003, content, tags: [["e", lower]] });
+  const danish = new Intl.Collator("da");
+  const defaultLocale = vi
+    .spyOn(String.prototype, "localeCompare")
+    .mockImplementation(function (this: string, other: string) {
+      return danish.compare(this, other);
+    });
+  onTestFinished(() => {
+    defaultLocale.mockRestore();
+  });
+
+  expect(
+    indexContext(messages)
+      .byRoom.get("team")
+      ?.map((row) => row.id),
+  ).toEqual([lower, higher]);
+  const sent = sentEntries(
+    [
+      ...messages,
+      edit("ab".padEnd(64, "1"), "Alternate edit"),
+      edit("aa".padEnd(64, "1"), "Previously selected edit"),
+    ],
+    viewer,
+  );
+  expect(sent.map((row) => row.id)).toEqual([higher, lower]);
+  expect(sent[1]?.text).toBe("Previously selected edit");
 });
 
 it("shows sent messages as they read now: latest edit, deletions dropped, in Buzz's millisecond order", () => {
@@ -250,10 +277,4 @@ it("previews are one bounded line of words, with spoilers hidden from display an
   expect(Array.from(preview("a".repeat(2000), ""))).toHaveLength(200);
   expect(matches(preview("||secret||", ""), "Research", "research")).toBe(true);
   expect(matches(preview("||secret||", ""), "Team", "secret")).toBe(false);
-});
-
-it("labels days", () => {
-  const at = (minutesAgo: number) => (NOW - minutesAgo * 60000) / 1000;
-  expect(dayLabel(at(5), NOW)).toBe("Today");
-  expect(dayLabel(at(60 * 26), NOW)).toBe("Yesterday");
 });

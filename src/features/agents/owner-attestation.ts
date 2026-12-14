@@ -1,9 +1,11 @@
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { hexToBytes } from "nostr-tools/utils";
-import { communityDestination } from "../communities/destination";
 import type { ProfileQueries } from "../relay/profile-directory";
 import { hasEventProof, type EventData } from "../relay/events";
-import { workflowMentionOwner } from "../relay/workflow-attribution";
+import {
+  workflowMentionOwner,
+  workflowOwner,
+} from "../relay/workflow-attribution";
 import type { AgentReads } from "./reads";
 
 const KEY = /^[0-9a-f]{64}$/;
@@ -21,9 +23,35 @@ export async function attestedOwner(
   return authTagOwner(event.pubkey, tag);
 }
 
+// The same agents' tags arrive on every profile, message and archive read, and
+// the check is pure: keep each settled result, bounded, instead of verifying again.
+// A real tag's key is ~300 characters; longer ones are verified but not kept, so
+// the cache holds at most ~4 MB.
+const verified = new Map<string, string | undefined>();
+const MAX_KEY = 512;
+
 /** NIP-IA ownership: exact tag shape, clause syntax, target binding and signature.
  * Clauses are not evaluated here; archive requests check time bounds separately. */
 export async function authTagOwner(
+  target: string,
+  tag: readonly string[],
+): Promise<string | undefined> {
+  const key = JSON.stringify([target, ...tag]);
+  if (verified.has(key)) return verified.get(key);
+  let owner: string | undefined;
+  try {
+    owner = await verifyAuthTag(target, tag);
+  } catch {
+    // A failed check is not a verdict: keep it out so the next call retries.
+    return undefined;
+  }
+  if (key.length > MAX_KEY) return owner;
+  if (verified.size >= 4096) verified.clear();
+  verified.set(key, owner);
+  return owner;
+}
+
+async function verifyAuthTag(
   target: string,
   tag: readonly string[],
 ): Promise<string | undefined> {
@@ -40,21 +68,17 @@ export async function authTagOwner(
     !validConditions(conditions)
   )
     return undefined;
-  try {
-    const digest = await crypto.subtle.digest(
-      "SHA-256",
-      new TextEncoder().encode(`nostr:agent-auth:${target}:${conditions}`),
-    );
-    return schnorr.verify(
-      hexToBytes(sig),
-      new Uint8Array(digest),
-      hexToBytes(owner),
-    )
-      ? owner
-      : undefined;
-  } catch {
-    return undefined;
-  }
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode(`nostr:agent-auth:${target}:${conditions}`),
+  );
+  return schnorr.verify(
+    hexToBytes(sig),
+    new Uint8Array(digest),
+    hexToBytes(owner),
+  )
+    ? owner
+    : undefined;
 }
 
 /** NIP-IA request bounds: only created_at clauses apply to the request time. */
@@ -90,28 +114,68 @@ function satisfied(
   });
 }
 
-/** Whether this build keeps workflow messages from authorizing local agent
- * requests in `community`. The build flag lists exact canonical origins; with
- * any listed, an unknown or unreadable community is restricted too. */
-export function workflowRequestsRestricted(community: string | undefined) {
-  const restricted = (
-    import.meta.env.VITE_BUZZ_WORKFLOW_RESTRICTED_COMMUNITIES ?? ""
-  )
-    .split(" ")
-    .filter(Boolean);
-  if (!restricted.length) return false;
-  if (!community) return true;
-  try {
-    return restricted.includes(communityDestination(community).url);
-  } catch {
-    return true;
-  }
+type Tagged = Readonly<{ tags: readonly (readonly string[])[] }>;
+
+/** Whether `tags` carry exactly one `auth` tag, naming `owner`; its signature
+ * and clauses are not checked. */
+function claimsOwnerAuth(tags: Tagged["tags"], owner: string) {
+  const auth = tags.filter((tag) => tag[0] === "auth");
+  return auth.length === 1 && auth[0]?.[1] === owner;
 }
 
-/** How a mention from a relay workflow is checked: the agent's community, the
- * community's workflow key, and its creators' profiles. */
+/** Whether `event` could direct `owner`'s `agent`, from its tags and the
+ * profiles already read (`profile`), with no signature check or new read: the
+ * owner wrote it, it has one `auth` tag naming the owner, or it says a
+ * workflow posted it that names this agent as a step's mention, that the
+ * owner created, or that an agent created whose read profile has one `auth`
+ * tag naming the owner. Every mention a harness acts on, or notes as refused
+ * for a workflow the owner or a sibling created, passes it, so a tagged event
+ * that doesn't is heard as if it were untagged: watches may take it, as
+ * information, with no more authority than the same message untagged.
+ * `mentionAuthority` still decides what passes. Change both together. */
+export function mayDirect(
+  event: Pick<EventData, "pubkey"> & Tagged,
+  owner: string,
+  agent: string,
+  profile?: (
+    pubkey: string,
+  ) =>
+    | (Pick<EventData, "pubkey"> & Partial<Pick<EventData, "kind">> & Tagged)
+    | undefined,
+): boolean {
+  if (event.pubkey === owner || claimsOwnerAuth(event.tags, owner)) return true;
+  if (
+    !event.tags.some(
+      ([name, value]) => name === "buzz:workflow" && value === "true",
+    )
+  )
+    return false;
+  const creators = event.tags.flatMap(([name, value]) =>
+    name === "buzz:workflow-owner" && value ? [value] : [],
+  );
+  if (
+    creators.includes(owner) ||
+    event.tags.some(
+      ([name, value]) => name === "buzz:workflow-mention" && value === agent,
+    )
+  )
+    return true;
+  // `mentionAuthority` names a sibling's workflow only from a profile already
+  // read, so the same profile decides here.
+  return creators.some((creator) => {
+    const read = profile?.(creator);
+    return (
+      !!read &&
+      read.pubkey === creator &&
+      (read.kind === undefined || read.kind === 0) &&
+      claimsOwnerAuth(read.tags, owner)
+    );
+  });
+}
+
+/** How a mention from a relay workflow is checked: the community's workflow
+ * key, and its creators' profiles. */
 export type WorkflowCheck = {
-  community?: string | undefined;
   authority: string | undefined;
   agent: string;
   profiles?: Pick<ProfileQueries, "ensure" | "event"> | undefined;
@@ -124,7 +188,6 @@ export function workflowOf(
 ): WorkflowCheck {
   return {
     agent,
-    community: reads?.origin,
     authority: reads?.workflowAuthority(),
     profiles: reads && {
       ensure: async (ids) => {
@@ -135,33 +198,59 @@ export function workflowOf(
   };
 }
 
+/** Why a mention can't direct an agent, for a note only its owner sees:
+ * the owner's own workflow posted it without naming this agent as a step's
+ * author-written mention. */
+export type MentionRefusal = "workflow";
+
 /** Owner prompts, attested siblings, and verified relay workflow mentions
- * delegated by the owner or a profile-verified sibling to this particular agent.
- * Where the build restricts workflow requests, no workflow-marked message
- * authorizes one: its rendered text is not bound to the owner's template. */
+ * delegated by the owner or a profile-verified sibling to this particular agent. */
 export async function fromOwner(
   event: EventData,
   owner: string,
   workflow?: WorkflowCheck,
 ) {
-  const restricted = workflowRequestsRestricted(workflow?.community);
-  if (restricted && event.tags.some(([name]) => name === "buzz:workflow"))
-    return false;
+  return (await mentionAuthority(event, owner, workflow)) === "owner";
+}
+
+/** `fromOwner`'s verdict with its reason. `undefined` refuses without one:
+ * anyone else's message or workflow, or a creator that can't be read yet. */
+export async function mentionAuthority(
+  event: EventData,
+  owner: string,
+  workflow?: WorkflowCheck,
+): Promise<"owner" | MentionRefusal | undefined> {
   if (event.pubkey === owner || (await attestedOwner(event)) === owner)
-    return true;
-  const creator =
-    !restricted &&
-    workflow &&
-    workflowMentionOwner(event, workflow.authority, workflow.agent);
-  if (!creator) return false;
+    return "owner";
+  const creator = workflow && workflowOwner(event, workflow.authority);
+  if (!creator) return undefined;
+  // Only a mention that names this agent reads profiles; the reason for
+  // one that doesn't comes from those already read.
+  const named = !!workflowMentionOwner(
+    event,
+    workflow.authority,
+    workflow.agent,
+  );
+  const owned = await ownedCreator(creator, owner, workflow.profiles, named);
+  if (!owned) return undefined;
+  return named ? "owner" : "workflow";
+}
+
+/** The workflow's creator is the owner or a profile-verified sibling.
+ * Without `read`, only an already-read profile counts. */
+async function ownedCreator(
+  creator: string,
+  owner: string,
+  profiles: WorkflowCheck["profiles"],
+  read: boolean,
+): Promise<boolean> {
   if (creator === owner) return true;
-  const profiles = workflow?.profiles;
   if (!profiles?.event) return false;
   try {
-    await profiles.ensure([creator]);
+    if (read) await profiles.ensure([creator]);
     const profile = profiles.event(creator);
+    if (!profile) return false;
     return (
-      !!profile &&
       hasEventProof(profile) &&
       profile.kind === 0 &&
       profile.pubkey === creator &&

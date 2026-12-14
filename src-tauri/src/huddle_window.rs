@@ -1,5 +1,6 @@
 //! A presentation-only companion. Microphone, identity and call ownership stay in main.
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use tauri::{ipc::Channel, Manager, WebviewWindow};
 
@@ -55,6 +56,8 @@ struct Discussion {
     sending: bool,
     sent: u64,
     has_more: bool,
+    #[serde(default)]
+    thread: Option<String>,
     rows: Vec<DiscussionRow>,
 }
 #[derive(Clone, Deserialize, Serialize)]
@@ -79,6 +82,10 @@ struct DiscussionRow {
     attachment_seams: Vec<usize>,
     #[serde(default)]
     mention_references: Vec<String>,
+    #[serde(default)]
+    reply_count: u64,
+    #[serde(default)]
+    participants: Vec<String>,
     time: u64,
     delivery: String,
 }
@@ -153,6 +160,8 @@ pub(crate) enum Action {
     Send,
     Older,
     Retry,
+    OpenThread,
+    CloseThread,
     RetryMessage,
     DiscardMessage,
     Closed,
@@ -163,14 +172,34 @@ pub(crate) struct Control {
     action: Action,
     text: Option<String>,
 }
+/// What the companion's watch channel carries. The companion may not listen
+/// for app events, so a change to the saved downloads reaches it here.
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Update {
+    View(Box<View>),
+    SavedDownloads,
+}
 struct Session {
     view: View,
     actions: Channel<Control>,
-    updates: Option<Channel<View>>,
+    updates: Option<Channel<Update>>,
+    /// Which `huddle_window_open` stored it (see `owns_window`).
+    open: u64,
 }
+static OPENS: AtomicU64 = AtomicU64::new(1);
 #[derive(Default)]
 pub(crate) struct HuddleWindow(Mutex<Option<Session>>);
 impl HuddleWindow {
+    /// Tells the companion to ask again which attachments have a saved copy.
+    /// Sending evaluates JavaScript: call this off the event thread.
+    pub(crate) fn saved_downloads_changed(&self) {
+        if let Ok(slot) = self.0.lock() {
+            if let Some(updates) = slot.as_ref().and_then(|session| session.updates.as_ref()) {
+                let _ = updates.send(Update::SavedDownloads);
+            }
+        }
+    }
     /// Downloads are restricted to attachment sources supplied by the main owner.
     pub(crate) fn permits_download(&self, source: &str, name: &str) -> bool {
         self.0.lock().ok().is_some_and(|slot| {
@@ -196,6 +225,9 @@ fn require<R: tauri::Runtime>(window: &WebviewWindow<R>, label: &str) -> Result<
     } else {
         Err("Wrong Huddle window".into())
     }
+}
+fn event_id(id: &str) -> bool {
+    id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 fn validate(view: &View) -> Result<()> {
     if uuid::Uuid::parse_str(&view.id).is_err()
@@ -225,6 +257,7 @@ fn validate(view: &View) -> Result<()> {
                 .is_some_and(|t| uuid::Uuid::parse_str(t).is_err())
                 || !matches!(d.status.as_str(), "loading" | "ready" | "error")
                 || d.error.as_ref().is_some_and(|e| e.len() > 8192)
+                || d.thread.as_ref().is_some_and(|t| !event_id(t))
                 || d.rows.len() > 200
                 || d.rows.iter().any(|r| {
                     r.id.len() > 128
@@ -239,6 +272,8 @@ fn validate(view: &View) -> Result<()> {
                         || r.text.len() > 65536
                         || r.picture.as_ref().is_some_and(|p| p.len() > 8192)
                         || r.picture_url.as_ref().is_some_and(|p| p.len() > 8192)
+                        || r.participants.len() > 64
+                        || r.participants.iter().any(|p| p.len() > 128)
                 })
         })
         || view.participants.iter().any(|p| {
@@ -304,26 +339,32 @@ pub(crate) async fn huddle_window_open<R: tauri::Runtime>(
     host: tauri::State<'_, HuddleWindow>,
     view: View,
     actions: Channel<Control>,
+    requested: bool,
 ) -> Result<()> {
     require(&window, "main")?;
     validate(&view)?;
     let incoming = view.phase == "incoming";
+    let raise = raise(&view.phase, requested);
     let id = view.id.clone();
     let on_closed = closed_notice(actions.clone(), id.clone());
+    let open = OPENS.fetch_add(1, Ordering::Relaxed);
     {
         let mut slot = host.0.lock().map_err(|_| "Huddle window unavailable")?;
         let updates = slot.as_mut().and_then(|s| s.updates.take());
         if let Some(updates) = &updates {
-            let _ = updates.send(view.clone());
+            let _ = updates.send(Update::View(Box::new(view.clone())));
         }
         *slot = Some(Session {
             view,
             actions,
             updates,
+            open,
         });
     }
     let app = window.app_handle();
-    let companion = match app.get_webview_window(LABEL) {
+    let existing = app.get_webview_window(LABEL);
+    let reused = existing.is_some();
+    let companion = match existing {
         Some(existing) => existing,
         None => tauri::WebviewWindowBuilder::new(
             app,
@@ -334,19 +375,125 @@ pub(crate) async fn huddle_window_open<R: tauri::Runtime>(
         .inner_size(520.0, 560.0)
         .min_inner_size(360.0, 400.0)
         .center()
+        .focused(raise == Raise::Focus)
+        .always_on_top(raise == Raise::Ring)
         .disable_drag_drop_handler()
         .build()
         .map_err(|e| e.to_string())?,
     };
     companion.on_window_event(on_closed);
+    owns_window(app, open)?;
     // Call completion may race native window creation. It retires the session;
     // this post-build check also removes a window created after that retirement.
     if !incoming && !app.state::<crate::relay::Huddles>().contains(&id) {
         retire(app, &id);
         return Err("This Huddle has ended".into());
     }
-    companion.show().map_err(|e| e.to_string())?;
-    companion.set_focus().map_err(|e| e.to_string())
+    companion
+        .set_always_on_top(raise == Raise::Ring)
+        .map_err(|e| e.to_string())?;
+    match raise {
+        Raise::Ring => {
+            // The builder already ordered a new window front without making it
+            // key. `show()` would make it key (macOS `makeKeyAndOrderFront`) and
+            // take typing from Buzz's own main window too.
+            let showing = reused && companion.is_visible().unwrap_or(false);
+            if reused && !showing {
+                order_front_without_focus(&companion)?;
+            }
+            if announces(showing) {
+                // Best effort: the ring sound and the floating window already announce it.
+                let _ =
+                    companion.request_user_attention(Some(tauri::UserAttentionType::Informational));
+            }
+            Ok(())
+        }
+        Raise::Focus => {
+            companion.show().map_err(|e| e.to_string())?;
+            companion.set_focus().map_err(|e| e.to_string())
+        }
+    }
+}
+/// How an opened Huddle window comes to the screen.
+#[derive(Debug, PartialEq, Eq)]
+enum Raise {
+    /// An automatic ring. The person may be typing elsewhere, in another app or
+    /// in Buzz, so it floats above other windows, leaves keyboard focus where
+    /// it is and asks for attention instead.
+    Ring,
+    /// The person asked for it (Open Huddle, Join, starting a call), so it
+    /// comes to the front with focus.
+    Focus,
+}
+fn raise(phase: &str, requested: bool) -> Raise {
+    if phase == "incoming" && !requested {
+        Raise::Ring
+    } else {
+        Raise::Focus
+    }
+}
+/// A ring asks for attention (Dock bounce, taskbar flash) only when its window
+/// wasn't already on screen. Another ring into a showing window would just
+/// bounce again; its sound and the window already announce it.
+fn announces(showing: bool) -> bool {
+    !showing
+}
+/// `build()` runs with the session lock released. A renderer reload
+/// (`reset_incoming`) or a retirement in that gap clears the slot while there is
+/// no window yet to destroy, so this open's window would be left with no
+/// session, owner or expiry behind it, and a ring's would float over other apps
+/// until closed by hand. Destroy it then. A newer open owns the slot and the
+/// window, so leave both to it.
+fn owns_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>, open: u64) -> Result<()> {
+    let host = app.state::<HuddleWindow>();
+    let slot = host.0.lock().map_err(|_| "Huddle window unavailable")?;
+    match ownership(&slot, open) {
+        Ownership::Owns => Ok(()),
+        Ownership::Replaced => Err("A newer Huddle window replaced this one".into()),
+        Ownership::Orphaned => {
+            if let Some(window) = app.get_webview_window(LABEL) {
+                let _ = window.destroy();
+            }
+            Err("This Huddle has ended".into())
+        }
+    }
+}
+#[derive(Debug, PartialEq, Eq)]
+enum Ownership {
+    Owns,
+    /// A newer open stored its own session; the window is its now.
+    Replaced,
+    /// Nothing is behind the window: destroy it.
+    Orphaned,
+}
+fn ownership(slot: &Option<Session>, open: u64) -> Ownership {
+    match slot {
+        Some(session) if session.open == open => Ownership::Owns,
+        Some(_) => Ownership::Replaced,
+        None => Ownership::Orphaned,
+    }
+}
+/// Join keeps the ring window and only updates it, so the float set for the
+/// ring has to end as soon as connecting begins.
+fn leaves_ring(from: &str, to: &str) -> bool {
+    from == "incoming" && to != "incoming"
+}
+#[cfg(target_os = "macos")]
+fn order_front_without_focus<R: tauri::Runtime>(companion: &WebviewWindow<R>) -> Result<()> {
+    let window = companion.clone();
+    companion
+        .run_on_main_thread(move || {
+            if let Ok(ns_window) = window.ns_window() {
+                let ns_window: &objc2_app_kit::NSWindow = unsafe { &*ns_window.cast() };
+                ns_window.orderFront(None);
+            }
+        })
+        .map_err(|e| e.to_string())
+}
+#[cfg(not(target_os = "macos"))]
+fn order_front_without_focus<R: tauri::Runtime>(companion: &WebviewWindow<R>) -> Result<()> {
+    // Only reached for a window that isn't visible; there is no other way to show it.
+    companion.show().map_err(|e| e.to_string())
 }
 #[tauri::command]
 pub(crate) fn huddle_window_update<R: tauri::Runtime>(
@@ -367,6 +514,13 @@ pub(crate) fn huddle_window_update<R: tauri::Runtime>(
         return Ok(());
     };
     if let Some(mut view) = view {
+        if leaves_ring(&session.view.phase, &view.phase) {
+            if let Some(companion) = window.app_handle().get_webview_window(LABEL) {
+                companion
+                    .set_always_on_top(false)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
         // Activity-only patches omit the unchanged message list. Watch still
         // receives the complete cached presentation after a renderer reload.
         let patch = view.clone();
@@ -402,7 +556,7 @@ pub(crate) fn huddle_window_update<R: tauri::Runtime>(
             }
         }
         if let Some(updates) = &session.updates {
-            let _ = updates.send(patch);
+            let _ = updates.send(Update::View(Box::new(patch)));
         }
         session.view = view;
     } else {
@@ -418,13 +572,13 @@ pub(crate) fn huddle_window_update<R: tauri::Runtime>(
 pub(crate) fn huddle_window_watch<R: tauri::Runtime>(
     window: WebviewWindow<R>,
     host: tauri::State<'_, HuddleWindow>,
-    updates: Channel<View>,
+    updates: Channel<Update>,
 ) -> Result<()> {
     require(&window, LABEL)?;
     let mut slot = host.0.lock().map_err(|_| "Huddle window unavailable")?;
     let session = slot.as_mut().ok_or("This Huddle has ended")?;
     updates
-        .send(session.view.clone())
+        .send(Update::View(Box::new(session.view.clone())))
         .map_err(|e| e.to_string())?;
     session.updates = Some(updates);
     Ok(())
@@ -458,6 +612,10 @@ pub(crate) fn huddle_window_action<R: tauri::Runtime>(
                 || url.len() > 8192
         }) {
             return Err("Invalid Huddle link".into());
+        }
+    } else if matches!(action, Action::OpenThread) {
+        if text.as_ref().is_none_or(|id| !event_id(id)) {
+            return Err("Invalid Huddle thread".into());
         }
     } else if matches!(action, Action::InputDevice | Action::OutputDevice) {
         if text.as_ref().is_none_or(|id| id.len() > 4096) {
@@ -525,6 +683,65 @@ mod tests {
             assert_ne!(thread, thread::current().id());
         }
         assert!(receiver.recv().is_err());
+    }
+    #[test]
+    fn rings_float_without_focus_until_the_person_acts() {
+        // An automatic ring leaves keyboard focus where it is.
+        assert_eq!(raise("incoming", false), Raise::Ring);
+        // Open Huddle on the request, and calls the person joined or started, focus.
+        assert_eq!(raise("incoming", true), Raise::Focus);
+        for phase in ["connecting", "connected"] {
+            assert_eq!(raise(phase, false), Raise::Focus, "{phase} must take focus");
+        }
+        // Join clears the ring's float as soon as connecting begins, and only then.
+        assert!(leaves_ring("incoming", "connecting"));
+        assert!(!leaves_ring("incoming", "incoming"));
+        assert!(!leaves_ring("connecting", "connected"));
+        // A ring asks for attention only when its window wasn't already showing.
+        assert!(announces(false));
+        assert!(!announces(true));
+    }
+    #[test]
+    fn an_open_keeps_its_window_only_while_it_owns_the_session() {
+        let app = tauri::test::mock_builder()
+            .manage(HuddleWindow::default())
+            .build(crate::app_context())
+            .unwrap();
+        let id = "00000000-0000-4000-8000-000000000001";
+        let host = app.state::<HuddleWindow>();
+        let store = |open| {
+            let mut ring = view(id);
+            ring.phase = "incoming".into();
+            *host.0.lock().unwrap() = Some(Session {
+                view: ring,
+                actions: Channel::new(|_| Ok(())),
+                updates: None,
+                open,
+            });
+        };
+        let after_build = |open| ownership(&host.0.lock().unwrap(), open);
+        // Nothing happened during build(): the open keeps its window.
+        store(1);
+        assert_eq!(after_build(1), Ownership::Owns);
+        // A newer open stored its session during build(): the window is its now.
+        store(2);
+        assert_eq!(after_build(1), Ownership::Replaced);
+        // A renderer reload retired the ring during build(), before there was a
+        // window to destroy: nothing is behind the new window.
+        store(3);
+        reset_incoming(app.handle());
+        assert_eq!(after_build(3), Ownership::Orphaned);
+        // So is a call that ended (retired) during build().
+        store(4);
+        retire(app.handle(), id);
+        assert_eq!(after_build(4), Ownership::Orphaned);
+        // The post-build check fails the orphaned open before it can float.
+        tauri::WebviewWindowBuilder::new(&app, LABEL, tauri::WebviewUrl::default())
+            .build()
+            .unwrap();
+        assert!(owns_window(app.handle(), 4).is_err());
+        store(5);
+        assert!(owns_window(app.handle(), 5).is_ok());
     }
     fn view(id: &str) -> View {
         View {
@@ -607,6 +824,7 @@ mod tests {
             sending: false,
             sent: 0,
             has_more: false,
+            thread: Some("ab".repeat(32)),
             rows: vec![DiscussionRow {
                 id: "same-event".into(),
                 author_id: "ab".repeat(32),
@@ -629,6 +847,8 @@ mod tests {
                 edited: false,
                 attachment_seams: vec![3],
                 mention_references: vec!["ef".repeat(32)],
+                reply_count: 2,
+                participants: vec!["cd".repeat(32)],
                 time: 1,
                 delivery: "unknown".into(),
             }],
@@ -640,6 +860,12 @@ mod tests {
         assert_eq!(row.mention_references, vec!["ef".repeat(32)]);
         assert_eq!(row.mention_names[&"cd".repeat(32)], "Taylor");
         assert_eq!(row.attachment_seams, vec![3]);
+        assert_eq!(row.reply_count, 2);
+        assert_eq!(row.participants, vec!["cd".repeat(32)]);
+        assert_eq!(
+            decoded.discussion.as_ref().unwrap().thread.as_deref(),
+            Some("ab".repeat(32).as_str())
+        );
         assert!(!row.edited);
         let host = HuddleWindow::default();
         let source = "http://buzz-media.localhost/https%3A%2F%2Frelay.example%2Fmedia%2Faaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png";
@@ -648,6 +874,7 @@ mod tests {
             view: presentation.clone(),
             actions: Channel::new(|_| Ok(())),
             updates: None,
+            open: 0,
         });
         assert!(host.permits_download(source, "photo.png"));
         assert!(!host.permits_download(source, "other.png"));
@@ -672,6 +899,12 @@ mod tests {
         let restored: View = serde_json::from_value(serialized.clone()).unwrap();
         assert_eq!(serde_json::to_value(&restored).unwrap(), serialized);
         assert!(validate(&restored).is_ok());
+        let mut invalid = restored.clone();
+        invalid.discussion.as_mut().unwrap().thread = Some("AB".repeat(32));
+        assert!(validate(&invalid).is_err());
+        let mut invalid = restored.clone();
+        invalid.discussion.as_mut().unwrap().rows[0].participants = vec!["cd".repeat(32); 65];
+        assert!(validate(&invalid).is_err());
         let mut legacy = serialized.clone();
         legacy["discussion"]["rows"][0]
             .as_object_mut()
@@ -707,6 +940,7 @@ mod tests {
             view: view(current),
             actions: Channel::new(|_| Ok(())),
             updates: None,
+            open: 0,
         });
         retire(app.handle(), "old-call");
         assert!(host.0.lock().unwrap().is_some());
@@ -726,6 +960,7 @@ mod tests {
             view: view(id),
             actions: Channel::new(|_| Ok(())),
             updates: None,
+            open: 0,
         });
         reset_incoming(app.handle());
         assert!(host.0.lock().unwrap().is_some());
@@ -737,10 +972,41 @@ mod tests {
                 view: request,
                 actions: Channel::new(|_| Ok(())),
                 updates: None,
+                open: 0,
             });
             reset_incoming(app.handle());
             assert!(host.0.lock().unwrap().is_none());
         }
+    }
+    #[test]
+    fn saved_download_changes_reach_the_companion_on_its_watch_channel() {
+        let app = tauri::test::mock_builder()
+            .manage(HuddleWindow::default())
+            .build(crate::app_context())
+            .unwrap();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let updates = Channel::new(move |body| {
+            let tauri::ipc::InvokeResponseBody::Json(update) = body else {
+                panic!("updates are JSON");
+            };
+            sender.send(update).unwrap();
+            Ok(())
+        });
+        // Before the companion watches, there is no one to tell.
+        crate::saved_downloads::changed(app.handle());
+        let id = "00000000-0000-4000-8000-000000000001";
+        *app.state::<HuddleWindow>().0.lock().unwrap() = Some(Session {
+            view: view(id),
+            actions: Channel::new(|_| Ok(())),
+            updates: Some(updates),
+            open: 0,
+        });
+        crate::saved_downloads::changed(app.handle());
+        assert_eq!(receiver.try_recv().unwrap(), r#""savedDownloads""#);
+        assert!(receiver.try_recv().is_err());
+        // A presentation on the same channel cannot be mistaken for it.
+        let presentation = serde_json::to_value(Update::View(Box::new(view(id)))).unwrap();
+        assert_eq!(presentation["view"]["id"], id);
     }
     #[test]
     fn composer_capability_is_optional_and_requires_a_uuid() {
@@ -768,6 +1034,8 @@ mod tests {
                 "allow-huddle-window-watch",
                 "allow-huddle-window-action",
                 "allow-media-download",
+                "allow-media-download-status",
+                "allow-media-download-open",
                 "allow-clipboard-write-text",
                 { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }, { "url": "http://*" }] }
             ])

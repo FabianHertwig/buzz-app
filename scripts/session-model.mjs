@@ -1,5 +1,5 @@
 // Provider transcripts remain the source of truth. No replay or model requests.
-import { buildCodex } from "./export-codex-session.mjs";
+import { buildCodex, userRequest } from "./export-codex-session.mjs";
 import { buildClaude } from "./export-claude-session.mjs";
 import { entry } from "./session-viewer.mjs";
 import { wallTiming } from "./session-timing.mjs";
@@ -96,7 +96,7 @@ export function sessionModel(
         !hasLifecycle &&
         r.type === "response_item" &&
         p.role === "user" &&
-        /Request:/.test(JSON.stringify(p.content))
+        userRequest(p.content) !== undefined
       )
         start(`turn-${index}`, r.timestamp, true);
       if (

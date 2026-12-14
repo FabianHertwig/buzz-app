@@ -1,11 +1,15 @@
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { useSyncExternalStore } from "react";
+import type { DeviceSetting, SettingValue } from "./device-settings";
 
 export type HourCycle = "h12" | "h23";
 export type ClockPreference = {
   hourCycle: "system" | HourCycle;
   seconds: boolean;
   messageTimestamps: "show" | "hide-solo" | "hide";
+  /** Profile local times include how far ahead or behind the viewer they
+   * are, and name the zone on a line of its own. */
+  localTimeDetails: boolean;
 };
 
 const preferenceKey = "buzz-clock.v1";
@@ -16,12 +20,24 @@ let unsaved = false;
 /** The system's 24-hour setting, which the webview's locale does not reflect. */
 let system: HourCycle | undefined;
 
-function read(): ClockPreference {
+/** The saved text `current` was parsed from. */
+let parsed: string | null | undefined;
+
+function stored(): string | null {
+  try {
+    return localStorage.getItem(preferenceKey);
+  } catch {
+    return null;
+  }
+}
+
+function read(raw = stored()): ClockPreference {
+  parsed = raw;
   let saved: Record<string, unknown> = {};
   try {
-    saved = Object(JSON.parse(localStorage.getItem(preferenceKey) ?? "{}"));
+    saved = Object(JSON.parse(raw ?? "{}"));
   } catch {}
-  const { hourCycle, seconds, messageTimestamps } = saved;
+  const { hourCycle, seconds, messageTimestamps, localTimeDetails } = saved;
   return {
     hourCycle:
       hourCycle === "h12" || hourCycle === "h23" ? hourCycle : "system",
@@ -30,11 +46,17 @@ function read(): ClockPreference {
       messageTimestamps === "hide-solo" || messageTimestamps === "hide"
         ? messageTimestamps
         : "show",
+    localTimeDetails: localTimeDetails !== false,
   };
 }
 
 /** Device-local clock settings. */
 export function clockPreference(): ClockPreference {
+  // Unwatched, nothing hears another window's saves, so check for them.
+  if (current && listeners.size === 0 && !unsaved) {
+    const raw = stored();
+    if (raw !== parsed) current = read(raw);
+  }
   current ??= read();
   return current;
 }
@@ -89,8 +111,9 @@ function subscribe(listener: () => void) {
 }
 
 function key() {
-  const { hourCycle, seconds, messageTimestamps } = clockPreference();
-  return `${hourCycle} ${system} ${seconds} ${messageTimestamps}`;
+  const { hourCycle, seconds, messageTimestamps, localTimeDetails } =
+    clockPreference();
+  return `${hourCycle} ${system} ${seconds} ${messageTimestamps} ${localTimeDetails}`;
 }
 const pending = () => unsaved;
 
@@ -113,7 +136,9 @@ export function useClockPreference() {
 export function setClockPreference(change: Partial<ClockPreference>): void {
   current = { ...clockPreference(), ...change };
   try {
-    localStorage.setItem(preferenceKey, JSON.stringify(current));
+    const raw = JSON.stringify(current);
+    localStorage.setItem(preferenceKey, raw);
+    parsed = raw;
     unsaved = false;
   } catch {
     // Retain the active choice and its recovery state across settings remounts.
@@ -121,3 +146,48 @@ export function setClockPreference(change: Partial<ClockPreference>): void {
   }
   notify();
 }
+
+const clockSetting = <
+  K extends keyof ClockPreference,
+  const Key extends string,
+>(
+  field: K,
+  definition: Pick<DeviceSetting<Key>, "key" | "description" | "schema">,
+): DeviceSetting<Key> => ({
+  ...definition,
+  read: () => ({
+    value: clockPreference()[field] as SettingValue,
+    unsaved: unsaved
+      ? "This choice is active, but could not be saved on this device."
+      : null,
+  }),
+  write: (value) =>
+    setClockPreference({ [field]: value } as Partial<ClockPreference>),
+  subscribe,
+});
+
+/** The clock settings as device settings. */
+export const clockSettings = [
+  clockSetting("hourCycle", {
+    key: "clock.hour_cycle",
+    description: "12- or 24-hour times; system uses the device’s format.",
+    schema: { type: "string", enum: ["system", "h12", "h23"] },
+  }),
+  clockSetting("seconds", {
+    key: "clock.seconds",
+    description: "Shows seconds in times.",
+    schema: { type: "boolean" },
+  }),
+  clockSetting("messageTimestamps", {
+    key: "clock.message_timestamps",
+    description:
+      "Message times: show, hide in Solo chats, or hide. Hidden times stay available to screen readers.",
+    schema: { type: "string", enum: ["show", "hide-solo", "hide"] },
+  }),
+  clockSetting("localTimeDetails", {
+    key: "clock.local_time_details",
+    description:
+      "With someone’s local time on a profile, shows how far ahead or behind you they are and their time zone.",
+    schema: { type: "boolean" },
+  }),
+] as const satisfies readonly DeviceSetting[];

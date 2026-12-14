@@ -46,6 +46,7 @@ export type BackupStatus = Readonly<
         kind:
           | "busy"
           | "signed_out"
+          | "reauthentication_required"
           | "not_offered"
           | "other_key_linked"
           | "invalid_service"
@@ -110,15 +111,20 @@ export function createBackupStatus(send: Send = invoke) {
   };
 }
 
-/** A first-run backup that did not complete, with the table's copy as its message. */
+/** A first-run backup that did not complete, with the table's copy as its
+ * message. `retryable` is the table's unless the step's own Try again does
+ * more than repeat the pass, as signing in again does. */
 export class BackupError extends Error {
   readonly kind: BackupFailureKind;
   readonly retryable: boolean;
-  constructor(kind: BackupFailureKind) {
+  constructor(
+    kind: BackupFailureKind,
+    retryable: boolean = BACKUP_FAILURES[kind].retryable,
+  ) {
     super(BACKUP_FAILURES[kind].message);
     this.name = "BackupError";
     this.kind = kind;
-    this.retryable = BACKUP_FAILURES[kind].retryable;
+    this.retryable = retryable;
   }
 }
 

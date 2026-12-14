@@ -2,7 +2,7 @@
   position: relative;
   width: 100%;
   min-height: 1.5rem;
-  max-height: 12rem;
+  max-height: var(--composer-input-max-height, 12rem);
   overflow-y: auto;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
@@ -37,11 +37,11 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   background-color: var(--surface-text-selection);
   color: var(--text-on-selection);
 }
-.input:focus .token[data-editor-selected] {
+.input[data-selection-inside] .token[data-editor-selected] {
   background-color: var(--surface-text-selection);
   color: var(--text-on-selection);
 }
-.input:focus .token[data-editor-selected] * {
+.input[data-selection-inside] .token[data-editor-selected] * {
   background-color: transparent;
   color: inherit;
 }
@@ -62,7 +62,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   font: inherit;
   line-height: inherit;
 }
-.token img {
+.token img:where(:not([data-avatar-shape] img)) {
   display: inline-block;
   width: var(--size-emoji-inline);
   height: var(--size-emoji-inline);
@@ -74,7 +74,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   line-height: var(--size-emoji-line);
 }
 /* Size emoji tokens only: ProseMirror adds an img separator after a trailing token. */
-.input[data-single-emoji] .token img {
+.input[data-single-emoji] .token img:where(:not([data-avatar-shape] img)) {
   vertical-align: top;
   width: var(--size-emoji-display);
   height: var(--size-emoji-display);
@@ -94,16 +94,25 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   margin-top: calc(var(--size-emoji-display) - var(--text-body-sm));
   line-height: 0;
 }
-.input[data-emoji-images-only] .token img {
+.input[data-emoji-images-only] .token img:where(:not([data-avatar-shape] img)) {
   vertical-align: bottom;
   margin-top: calc(var(--text-body-sm) - var(--size-emoji-display));
 }
-.input[data-emoji-images-only]:focus .token[data-editor-selected] img {
+.input[data-emoji-images-only][data-selection-inside]
+  .token[data-editor-selected]
+  img {
   background-color: Highlight;
 }
 
 .input p {
   margin: 0;
+  line-height: inherit;
+}
+.markdownTable {
+  margin-block: var(--space-2);
+}
+.input:focus .markdownTable[class~="ProseMirror-selectednode"] {
+  outline: 2px solid var(--border-focus);
 }
 
 .input code {
@@ -125,6 +134,11 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   text-underline-offset: 2px;
   cursor: text;
 }
+/* The location follows its popover's title or description. */
+.skillLocation {
+  margin: var(--space-2) 0 0;
+  overflow-wrap: anywhere;
+}
 
 .input blockquote {
   margin: 0;
@@ -144,6 +158,11 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
   background: transparent;
 }
 
+/* WebKit paints a selected list's own boxes apart from its text: each marker
+   in a box of its own and the indent beside it. Only the text shows selected. */
+.input :is(ul, ol, li)::selection {
+  background-color: transparent;
+}
 .input :is(ul, ol) {
   margin: 0;
   padding-left: var(--space-6);
@@ -153,6 +172,30 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
 }
 .input ol {
   list-style: decimal;
+}
+.input ol ol {
+  list-style: lower-alpha;
+}
+.input ol ol ol {
+  list-style: lower-roman;
+}
+.input .taskItem {
+  position: relative;
+  list-style: none;
+}
+.taskItem > input {
+  position: absolute;
+  inset-inline-end: calc(100% + var(--space-1h));
+  inset-block-start: calc((1lh - 1em) / 2);
+  inline-size: 1em;
+  block-size: 1em;
+  margin: 0;
+  accent-color: var(--affordance-prominent);
+}
+.annotation {
+  text-decoration: underline wavy var(--text-danger);
+  text-decoration-skip-ink: none;
+  text-underline-offset: 3px;
 }
 .input [data-spoiler] {
   background: var(--affordance-subtle);
@@ -165,7 +208,7 @@ html[data-keyboard-navigation] .input:focus-visible:not([aria-disabled]) {
 @media (forced-colors: active) {
   .input::selection,
   .input ::selection,
-  .input:focus .token[data-editor-selected] {
+  .input[data-selection-inside] .token[data-editor-selected] {
     background-color: Highlight;
     color: HighlightText;
   }

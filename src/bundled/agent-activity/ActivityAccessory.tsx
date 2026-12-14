@@ -1,8 +1,17 @@
+import { useChannelActivitySubscription } from "../../features/agents/use-channel-agent-activity";
 import { activityTranscript } from "../../features/agents/activity-transcript";
-import { useRecordedActivityAgents } from "../../features/conversation/typing-presentation";
+import {
+  useEndCueAgents,
+  useMountedAnchors,
+  useRecordedActivityAgents,
+  useWorkAnchor,
+  useWorkHandoff,
+  useWorkPlace,
+} from "../../features/conversation/typing-presentation";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import { useProfileGeneration } from "../../features/relay/react";
 import {
+  useCallback,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -46,7 +55,11 @@ import {
 import { currentActivity } from "./current-activity";
 import { messageWork } from "./message-activity";
 import type { ActivityTurn } from "../../features/agents/activity";
-import { workStop, type WorkStopAgents } from "../../features/agents/work-stop";
+import {
+  requestStopRoot,
+  workStop,
+  type WorkStopAgents,
+} from "../../features/agents/work-stop";
 import { useWorkStops } from "../../features/agents/use-work-stops";
 import {
   requestWork,
@@ -54,6 +67,7 @@ import {
 } from "../../features/agents/request-work";
 import {
   localWorkLabel,
+  localWorkMatchesThread,
   type WorkStep,
 } from "../../features/agents/local-activity";
 import {
@@ -64,15 +78,31 @@ import styles from "./ActivityAccessory.module.css";
 import messageStyles from "../../features/messages/Messages.module.css";
 import { avatarMedia } from "../../shared/avatar-source";
 import { AgentResponsePreview } from "../../features/messages/AgentResponsePreview";
-import { RemoteAgentHint } from "../../features/messages/RemoteAgentHint";
+import {
+  AgentOwnerHint,
+  RemoteAgentHint,
+} from "../../features/messages/RemoteAgentHint";
 import { remoteWorkDetail } from "../../features/agents/execution-location";
 
 const noSubscribe = () => () => {};
+const noSnapshot = () => undefined;
 export type ActivityAgents = WorkStopAgents;
 type ActivityProps = ComposerAccessoryProps & { agents?: ActivityAgents };
 const noWork: RequestWork[] = [];
+/** A settled request that stays under its message: an error, a stop, or a
+ * finished or superseded turn with a notice about how it ran. */
+const settledOutcome = ({
+  state,
+  notice,
+}: Pick<RequestWork, "state" | "notice">) =>
+  state === "error" ||
+  state === "stopped" ||
+  ((state === "done" || state === "superseded") && !!notice);
 /** Activity belongs to the exact triggering message, not the composer. Once an
- * agent has publicly replied, its outcome follows that reply instead. */
+ * agent has publicly replied, its outcome follows that reply instead, and its
+ * work still running shows below its later messages: under one of them in a
+ * host that places it there, in the conversation's own cue in a host that
+ * shows it at the conversation's end. */
 export function ActivityAccessory(props: ActivityProps) {
   if (
     props.message?.notice === "execution-failure" &&
@@ -92,6 +122,8 @@ export function ActivityAccessory(props: ActivityProps) {
           threadRootId={request.threadRootId}
           representedAgents={undefined}
           repliedAgents={undefined}
+          followingAgents={undefined}
+          anchoredAgents={undefined}
           stoppedRequest={undefined}
           stoppedAgent={author}
           // Visibility follows the request's scope, not the reply row's layout.
@@ -100,40 +132,177 @@ export function ActivityAccessory(props: ActivityProps) {
           }
         />
       )}
+      {props.anchorsWork && author && (
+        <AnchoredWork {...props} author={author} />
+      )}
     </>
   );
 }
-/** With `stoppedAgent`, only that agent's outcome for `message`. */
-function MessageActivity(
-  props: ActivityProps & { stoppedAgent?: string; threadScoped?: boolean },
-) {
-  const { session, channelId, message, canOpen, stoppedAgent } = props;
+/** Under an agent's message, that agent's running work on each earlier
+ * request whose row has handed it here. Each stays that request's activity,
+ * with its own Stop and transcript, and is drawn as the next row of the
+ * message's group, as a second message from the agent would be. */
+function AnchoredWork(props: ActivityProps & { author: string }) {
+  const { author, ...row } = props;
+  const handed = useWorkAnchor(
+    row.session,
+    row.channelId,
+    shownInConversation(row),
+    row.message?.id,
+  );
+  // A request stays after its row takes the work back, until what showed here
+  // has left: work that ends here leaves as it does under a request.
+  const [held, setHeld] = useState(handed);
+  const requests = [
+    ...handed,
+    ...held.filter((old) => !handed.some((request) => request.id === old.id)),
+  ];
+  if (
+    requests.length !== held.length ||
+    requests.some((request, index) => request !== held[index])
+  )
+    setHeld(requests);
+  const release = useCallback(
+    (id: string) =>
+      setHeld((current) => current.filter((request) => request.id !== id)),
+    [],
+  );
+  return requests.map((request) => (
+    <MessageActivity
+      key={request.id}
+      {...row}
+      message={request}
+      threadRootId={request.threadRootId}
+      representedAgents={undefined}
+      repliedAgents={undefined}
+      followingAgents={undefined}
+      anchoredAgents={undefined}
+      stoppedRequest={undefined}
+      workingAgent={author}
+      continued={handed.includes(request) && request !== handed.at(-1)}
+      released={!handed.includes(request)}
+      onReleased={release}
+      threadScoped={
+        row.messageLayout === "thread" || !!row.message?.threadRootId
+      }
+    />
+  ));
+}
+/** The thread whose conversation shows this row's bubble. A thread's root row
+ * has no thread root of its own, but its bubble shows in that thread's
+ * conversation, so it owns that thread's indicator. */
+const shownInConversation = ({
+  threadRootId,
+  message,
+  messageLayout,
+}: {
+  threadRootId?: string | undefined;
+  message?: ActivityProps["message"] | undefined;
+  messageLayout?: ActivityProps["messageLayout"];
+}) => threadRootId ?? (messageLayout === "thread" ? message?.id : undefined);
+type MessageActivityProps = ActivityProps & {
+  stoppedAgent?: string;
+  workingAgent?: string;
+  /** More of `workingAgent`'s work shows below this, under the same message. */
+  continued?: boolean;
+  /** The request's row has taken `workingAgent`'s work back: it shows
+   * nothing new here, and `onReleased` runs once nothing is left to leave. */
+  released?: boolean;
+  onReleased?: (requestId: string) => void;
+  threadScoped?: boolean;
+};
+/** With `stoppedAgent`, only that agent's outcome for `message`; with
+ * `workingAgent`, only that agent's running work for it. */
+function MessageActivity(props: MessageActivityProps) {
+  const { session, channelId, message, released, onReleased } = props;
   const messageId = message?.id;
-  const recorded = useRecordedActivityAgents(session, channelId, messageId);
-  // Every row mounts this; only rows with work subscribe to each activity
-  // step, profile and choice change. Others read once and wait for work.
-  const hasWork = useSyncExternalStore(session.agentActivity.subscribe, () => {
+  // Every row mounts this; only rows with work mount the part that holds the
+  // activity snapshot and subscribes to each step, profile and choice change.
+  const subscribe = useChannelActivitySubscription(
+    session.agentActivity,
+    channelId,
+  );
+  const hasWork = useSyncExternalStore(subscribe, () => {
     if (!messageId) return false;
     const work = messageWork(
-      session.agentActivity.snapshot(),
+      session.agentActivity.snapshot(channelId),
       channelId,
       messageId,
     );
     return work.live.length > 0 || work.stopped.length > 0;
   });
+  const [mounted, setMounted] = useState(hasWork);
+  if (hasWork && !mounted && !released) setMounted(true);
+  const release = useCallback(() => setMounted(false), []);
+  const gone = !!released && !mounted;
+  useEffect(() => {
+    if (gone && messageId) onReleased?.(messageId);
+  }, [gone, messageId, onReleased]);
+  return mounted ? (
+    <MessageWork
+      {...props}
+      hasWork={hasWork}
+      subscribe={subscribe}
+      onIdle={release}
+    />
+  ) : null;
+}
+/** Unmounted once idle and its leave presentation ends, so no fiber of an
+ * idle row keeps a superseded activity snapshot alive. */
+function MessageWork(
+  props: MessageActivityProps & {
+    hasWork: boolean;
+    subscribe: (listener: () => void) => () => void;
+    onIdle: () => void;
+  },
+) {
+  const { session, channelId, message, canOpen, stoppedAgent } = props;
+  const { hasWork, subscribe, onIdle, workingAgent } = props;
+  const messageId = message?.id;
+  const recorded = useRecordedActivityAgents(session, channelId, messageId);
+  // An agent still working after a public message of its own shows below that
+  // message. Where is the host's choice, and a host makes one of two.
+  // With `anchoredAgents`, the work moves under the message the host places
+  // it at while that message's row is mounted, and stays here otherwise.
+  // With `followingAgents`, it moves to the cue at the end of the
+  // conversation once that cue shows it, and stays here until then.
+  const conversation = shownInConversation(props);
+  const anchored = props.anchoredAgents;
+  const places = useWorkPlace(
+    session,
+    channelId,
+    conversation,
+    messageId,
+    hasWork && !!anchored?.length,
+  );
+  const anchors = useMountedAnchors(
+    session,
+    channelId,
+    conversation,
+    hasWork && !!places?.size,
+  );
+  const following = props.followingAgents;
+  const cued = useEndCueAgents(
+    session,
+    channelId,
+    conversation,
+    hasWork && !!following?.length,
+  );
   const snapshot = useSyncExternalStore(
-    hasWork ? session.agentActivity.subscribe : noSubscribe,
-    session.agentActivity.snapshot,
+    hasWork ? subscribe : noSubscribe,
+    hasWork ? () => session.agentActivity.snapshot(channelId) : noSnapshot,
   );
   const work = useMemo(
     () =>
-      messageId && hasWork
+      messageId && snapshot
         ? messageWork(snapshot, channelId, messageId)
         : { live: noWork, stopped: noWork },
-    [snapshot, channelId, messageId, hasWork],
+    [snapshot, channelId, messageId],
   );
   const entries = [...work.live, ...work.stopped].filter((entry) => {
-    const outcome = entry.state === "error" || entry.state === "stopped";
+    if (workingAgent)
+      return entry.agent === workingAgent && entry.state === "working";
+    const outcome = settledOutcome(entry);
     return stoppedAgent
       ? outcome && entry.agent === stoppedAgent
       : !outcome || !props.repliedAgents?.includes(entry.agent);
@@ -179,22 +348,31 @@ function MessageActivity(
     const threadScoped =
       props.threadScoped ??
       (props.messageLayout === "thread" || !!message?.threadRootId);
-    if (!threadScoped) {
-      const local = (snapshot.local ?? []).filter(
+    const local = (snapshot?.local ?? []).filter(
+      (work) =>
+        work.agent === entry.agent &&
+        work.channelId === channelId &&
+        work.messageId === messageId,
+    );
+    // Live local work shows where its turn is; an outcome stays on its
+    // request, in the channel too while the request has no thread to open.
+    const outcome = settledOutcome(entry);
+    if (threadScoped && local.length && !outcome)
+      return local.some(
         (work) =>
-          work.agent === entry.agent &&
-          work.channelId === channelId &&
-          work.messageId === messageId,
+          !work.thread ||
+          localWorkMatchesThread(work, message?.threadRootId ?? messageId),
       );
+    if (!threadScoped) {
       if (local.length)
-        return local.some(
-          (work) =>
-            !work.thread &&
-            !(
-              message &&
-              message.replyCount > 0 &&
-              work.threadRootId === message.id
-            ),
+        return local.some((work) =>
+          work.thread
+            ? outcome && message?.replyCount === 0
+            : !(
+                message &&
+                message.replyCount > 0 &&
+                work.threadRootId === message.id
+              ),
         );
       const turns = activityTranscript(entry.selected.records, {
         agent: entry.agent,
@@ -215,10 +393,37 @@ function MessageActivity(
     }
     return true;
   };
-  const shown: Entry[] = entries
-    // Published replies do not end work. Only a mounted history owner can
-    // replace this indicator (via recorded), including when Stop is unavailable.
-    .filter(visible)
+  // Published replies do not end work. Only a mounted history owner can
+  // replace this indicator (via recorded), including when Stop is unavailable.
+  const present = entries.filter(visible);
+  // Only running work moves. A queued request has not started, so no later
+  // message answers it, and a failure stays on the request that failed.
+  const handoffs = present.flatMap((entry) => {
+    const anchorId =
+      entry.state === "working" && anchored?.includes(entry.agent)
+        ? places?.get(entry.agent)
+        : undefined;
+    return anchorId && anchors.has(anchorId) ? [{ entry, anchorId }] : [];
+  });
+  const handed = handoffs.map(({ entry }) => entry);
+  useWorkHandoff(
+    session,
+    channelId,
+    conversation,
+    message,
+    handoffs.map(({ entry, anchorId }) => ({ agent: entry.agent, anchorId })),
+  );
+  const shown: Entry[] = present
+    .filter(
+      (entry) =>
+        !props.released &&
+        !handed.includes(entry) &&
+        !(
+          entry.state === "working" &&
+          following?.includes(entry.agent) &&
+          cued.has(entry.agent)
+        ),
+    )
     .map((entry) => {
       const choice = choices.identities.find(
         (row) => row.pubkey === entry.agent,
@@ -233,10 +438,13 @@ function MessageActivity(
         working: entry.working,
         state: entry.state,
         reason: entry.reason,
+        ...(entry.detail ? { detail: entry.detail } : {}),
         ...(entry.step ? { step: entry.step } : {}),
         ...(entry.stoppable ? { stoppable: true } : {}),
         ...(entry.retryable ? { retryable: true } : {}),
+        ...(entry.notice ? { notice: entry.notice } : {}),
         lifecycle: entry.lifecycle,
+        invocationRootId: entry.invocationRootId,
         records: entry.selected.records,
         turns: entry.turns,
       };
@@ -288,16 +496,40 @@ function MessageActivity(
   const bubble = (
     shown.length ? shown : (leaving ?? (ended ? retained.current : []))
   ).filter((entry) => !recorded.has(entry.agent));
-  if (!bubble.length) return null;
-  const primary = bubble[0];
-  if (!primary) return null;
-  const compact = bubble.every((entry) =>
-    ["error", "stopped"].includes(entry.state),
+  const idle = (!hasWork || !!props.released) && !bubble.length;
+  useEffect(() => {
+    if (idle) onIdle();
+  }, [idle, onIdle]);
+  // This message still presents the work it handed to an anchor row, which
+  // shows the same request: the conversation's cue stays out throughout.
+  const claim = (
+    entry: Pick<Entry, "agent" | "lifecycle" | "turns">,
+    shared: boolean,
+  ) => (
+    <TypingReplacement
+      shared={shared}
+      requestId={
+        entry.lifecycle ||
+        entry.turns.some((turn) =>
+          turn.triggeringEventIds?.includes(messageId ?? ""),
+        )
+          ? messageId
+          : undefined
+      }
+      key={entry.agent}
+      {...props}
+      agent={entry.agent}
+    />
   );
-  return (
+  const handedClaims = handed.map((entry) => claim(entry, true));
+  const primary = bubble[0];
+  const compact = bubble.every(settledOutcome);
+  const view = primary && (
     <section
       ref={section}
-      className={`${styles.root} buzz-arrive`}
+      // Work that moves under the agent's message was already showing: it
+      // takes its new place without arriving again, and leaves as any other.
+      className={`${styles.root} buzz-arrive ${workingAgent ? styles.joined : ""} ${workingAgent && shown.length ? styles.moved : ""}`}
       data-message-activity=""
       data-arrive="grow"
       data-leaving={shown.length ? undefined : ""}
@@ -307,12 +539,23 @@ function MessageActivity(
     >
       <AgentResponsePreview
         name={primary.name}
+        pubkey={primary.agent}
+        canOpenProfile={props.canOpen}
+        openProfile={props.open}
         bylineHint={
-          <RemoteAgentHint
-            session={session}
-            viewer={session.viewer}
-            pubkey={primary.agent}
-          />
+          <>
+            <RemoteAgentHint
+              session={session}
+              viewer={session.viewer}
+              pubkey={primary.agent}
+            />
+            <AgentOwnerHint
+              session={session}
+              viewer={session.viewer}
+              pubkey={primary.agent}
+              resolveName={resolveName}
+            />
+          </>
         }
         participants={bubble.map((entry) => ({
           id: entry.agent,
@@ -321,15 +564,26 @@ function MessageActivity(
         }))}
         picture={avatarMedia(primary.picture, session.media)}
         layout={props.messageLayout}
+        // Under its agent's own message, the work is the next row of that
+        // message's group, and keeps that form while it leaves.
+        continues={
+          workingAgent ? (shown.length ? "live" : "leaving") : undefined
+        }
+        stackNext={props.continued}
       >
-        {shown.map((entry) => (
-          <TypingReplacement
-            shared
-            key={entry.agent}
-            {...props}
-            agent={entry.agent}
-          />
-        ))}
+        {/* The request's own row claims the work an anchor row shows. */}
+        {!workingAgent &&
+          shown.map((entry) =>
+            claim(
+              entry,
+              // A settled outcome is not working, so it leaves the cue alone,
+              // as does running work the cue is to show below the agent's
+              // later message. A queued request's acknowledgement stays its
+              // own cue.
+              entry.state === "waiting" ||
+                (entry.working && !following?.includes(entry.agent)),
+            ),
+          )}
         <ActivityBubble
           key={`${channelId}:${message?.id ?? ""}`}
           {...props}
@@ -340,6 +594,12 @@ function MessageActivity(
         />
       </AgentResponsePreview>
     </section>
+  );
+  return (
+    <>
+      {handedClaims}
+      {view}
+    </>
   );
 }
 
@@ -352,14 +612,30 @@ type Entry = {
   working: boolean;
   state: RequestWork["state"];
   reason: string | undefined;
+  detail?: string;
   step?: WorkStep;
   stoppable?: boolean;
   retryable?: boolean;
+  notice?: string;
   lifecycle: boolean;
+  invocationRootId: string | undefined;
   records: ReturnType<typeof activityRecords>;
   turns: readonly ActivityTurn[];
 };
 
+/** Keyboard focus that was inside a bubble removed while its work was still
+ * showing. Work that moves, from under its request to under its agent's
+ * message or from that message to the agent's next, mounts a bubble for the
+ * same request before the task ends: that bubble takes the focus, on the same
+ * control where it has one. */
+let movedFocus:
+  | {
+      session: object;
+      channelId: string;
+      requestId: string;
+      control: string | null;
+    }
+  | undefined;
 function ActivityBubble({
   entries,
   interactive,
@@ -374,7 +650,25 @@ function ActivityBubble({
   onRetried: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  useLayoutEffect(() => {
+    if (entries.length === 1 && !compact) setExpanded(false);
+  }, [entries.length, compact]);
   const message = props.message;
+  const openActivity = (entry: Entry) => {
+    const target = profileActivityViewTarget(entry.agent);
+    return (
+      !!target &&
+      props.canOpen(target) &&
+      openProfileTranscript(
+        target,
+        props.open,
+        undefined,
+        entry.invocationRootId
+          ? { channelId: props.channelId, rootId: entry.invocationRootId }
+          : undefined,
+      )
+    );
+  };
   const controls = new Map(
     entries.flatMap((entry) => {
       const control =
@@ -384,7 +678,12 @@ function ActivityBubble({
           {
             channelId: props.channelId,
             messageId: message.id,
-            threadRootId: message.threadRootId ?? message.id,
+            threadRootId: requestStopRoot(
+              entry,
+              entry.records,
+              props.channelId,
+              message.threadRootId ?? message.id,
+            ),
           },
           props.session.agentActivity,
           agents,
@@ -415,6 +714,14 @@ function ActivityBubble({
   };
   const trigger = useRef<HTMLButtonElement>(null);
   const popup = useRef<HTMLDivElement>(null);
+  const controlsRoot = useRef<HTMLDivElement>(null);
+  const restoreFocusOnRemoval = useCallback((node: HTMLElement | null) => {
+    if (!node) return;
+    return () => {
+      if (node.contains(node.ownerDocument.activeElement))
+        trigger.current?.focus({ preventScroll: true });
+    };
+  }, []);
   const stoppedFocus = useRef<HTMLElement | null>(null);
   useLayoutEffect(() => {
     const source = stoppedFocus.current;
@@ -429,31 +736,72 @@ function ActivityBubble({
   const retirement = useRef({
     interactive,
     onFocusedRemoval: props.onFocusedRemoval,
+    session: props.session,
+    channelId: props.channelId,
+    requestId: message?.id,
   });
   useLayoutEffect(() => {
     retirement.current = {
       interactive,
       onFocusedRemoval: props.onFocusedRemoval,
+      session: props.session,
+      channelId: props.channelId,
+      requestId: message?.id,
     };
   });
-  useLayoutEffect(
-    () => () => {
-      // Published content removes this preview immediately, without a leave phase.
-      // Ordinary completion uses the existing interactive=false handoff below.
-      if (!retirement.current.interactive) return;
+  useLayoutEffect(() => {
+    const moved = movedFocus;
+    const own = retirement.current;
+    if (
+      moved &&
+      moved.session === own.session &&
+      moved.channelId === own.channelId &&
+      moved.requestId === own.requestId
+    ) {
+      movedFocus = undefined;
+      (
+        [...(controlsRoot.current?.querySelectorAll("button") ?? [])].find(
+          (button) => button.getAttribute("aria-label") === moved.control,
+        ) ?? trigger.current
+      )?.focus({ preventScroll: true });
+    }
+    return () => {
+      // Published content and moved work remove this preview immediately,
+      // without a leave phase. Ordinary completion uses the existing
+      // interactive=false handoff below.
+      const { interactive, session, channelId, requestId, onFocusedRemoval } =
+        retirement.current;
+      if (!interactive) return;
       const focused = trigger.current?.ownerDocument.activeElement;
       if (
-        focused &&
-        (trigger.current?.contains(focused) || popup.current?.contains(focused))
+        !focused ||
+        !(
+          controlsRoot.current?.contains(focused) ||
+          trigger.current?.contains(focused) ||
+          popup.current?.contains(focused)
+        )
       )
-        retirement.current.onFocusedRemoval?.();
-    },
-    [],
-  );
+        return;
+      if (requestId) {
+        const moved = {
+          session,
+          channelId,
+          requestId,
+          control: focused.getAttribute("aria-label"),
+        };
+        movedFocus = moved;
+        // Past this task, a new bubble is new work, not this one moving.
+        queueMicrotask(() => {
+          if (movedFocus === moved) movedFocus = undefined;
+        });
+      }
+      onFocusedRemoval?.();
+    };
+  }, []);
   useLayoutEffect(() => {
     if (interactive) return;
     const source = popup.current;
-    const button = trigger.current;
+    const button = controlsRoot.current ?? trigger.current;
     const document = (source ?? button)?.ownerDocument;
     const active = document?.activeElement;
     setExpanded(false);
@@ -491,6 +839,7 @@ function ActivityBubble({
                 : entry.state,
           ...(entry.reason ? { error: entry.reason } : {}),
           ...(entry.step ? { step: entry.step } : {}),
+          ...(entry.notice ? { notice: entry.notice } : {}),
         })
       : entry.state === "error"
         ? "failed"
@@ -516,7 +865,9 @@ function ActivityBubble({
       ? [currentPreview.title, currentPreview.detail]
           .filter(Boolean)
           .join(" · ")
-      : undefined;
+      : entries.length === 1
+        ? current?.remoteStatus
+        : undefined;
   const avatars = (group: Entry[]) => (
     <AvatarStack
       size="mini"
@@ -539,12 +890,13 @@ function ActivityBubble({
             />
           )}
           {entries
-            .filter((entry) => entry.state === "stopped")
+            .filter((entry) => entry.state !== "error" && settledOutcome(entry))
             .map((entry) => (
               <ActivityOutcome
                 key={entry.agent}
-                state="stopped"
+                state={entry.state}
                 name={entries.length > 1 ? entry.name : undefined}
+                notice={entry.notice}
               />
             ))}
         </span>
@@ -566,8 +918,46 @@ function ActivityBubble({
     </span>
   );
   if (!entries.length) return null;
+  const stopAction = (entry: Entry) => {
+    const control = controls.get(entry.agent);
+    if (!control) return null;
+    const stopping = stops.has(control.key);
+    return (
+      <Button
+        size="sm"
+        variant="plain"
+        aria-label={`Stop ${entry.name}`}
+        loading={stopping}
+        tabIndex={interactive ? undefined : -1}
+        onClick={(event) => {
+          event.stopPropagation();
+          if (!interactive) return;
+          if (
+            event.currentTarget ===
+            event.currentTarget.ownerDocument.activeElement
+          )
+            stoppedFocus.current = event.currentTarget;
+          stop(control, entry.name);
+        }}
+      >
+        <OctagonIcon className={styles.stopIcon} aria-hidden="true" />
+        <span>Stop</span>
+      </Button>
+    );
+  };
+  const activityLabel = `View agent activity: ${entries
+    .map((entry) => {
+      const control = controls.get(entry.agent);
+      const status =
+        control && stops.has(control.key) ? "Stopping…" : label(entry);
+      return `${entry.name}, ${entry.remoteStatus ? "remote, " : ""}${status}`;
+    })
+    .join("; ")}`;
+  const single = entries.length === 1 ? entries[0] : undefined;
+  const singleControl = single && controls.get(single.agent);
+  const singleStopping = !!singleControl && stops.has(singleControl.key);
   const details = (
-    <div className={styles.previews}>
+    <div ref={restoreFocusOnRemoval} className={styles.previews}>
       {entries.map((entry) => {
         // Opens the agent's Activity on this message's transcript.
         const target = profileActivityViewTarget(entry.agent);
@@ -580,7 +970,15 @@ function ActivityBubble({
           <div key={entry.agent} className={styles.previews}>
             {compact && (
               <p className="text-body-sm">
-                {activityOutcomeReason(entry.state, entry.reason)}
+                {/* A notice says how the turn ran, kept beside its outcome. */}
+                {[
+                  entry.state === "done" || entry.state === "superseded"
+                    ? undefined
+                    : activityOutcomeReason(entry.state, entry.reason),
+                  entry.notice,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
               </p>
             )}
             <NavigationCard>
@@ -589,12 +987,7 @@ function ActivityBubble({
                 aria-label={`View activity for ${entry.name}`}
                 disabled={!target || !props.canOpen(target)}
                 onClick={() => {
-                  if (
-                    target &&
-                    props.canOpen(target) &&
-                    openProfileTranscript(target, props.open)
-                  )
-                    setExpanded(false);
+                  if (openActivity(entry)) setExpanded(false);
                 }}
                 icon={
                   <ActivityAvatar
@@ -668,31 +1061,19 @@ function ActivityBubble({
                   />
                 </span>
               ) : control ? (
-                <span className={styles.action}>
-                  <Button
-                    size="sm"
-                    variant="plain"
-                    aria-label={`Stop ${entry.name}`}
-                    loading={stopping}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (
-                        event.currentTarget ===
-                        event.currentTarget.ownerDocument.activeElement
-                      )
-                        stoppedFocus.current = event.currentTarget;
-                      stop(control, entry.name);
-                    }}
-                  >
-                    <OctagonIcon
-                      className={styles.stopIcon}
-                      aria-hidden="true"
-                    />
-                    <span>Stop</span>
-                  </Button>
-                </span>
+                <span className={styles.action}>{stopAction(entry)}</span>
               ) : undefined}
             </NavigationCard>
+            {entry.lifecycle && entry.state === "error" && entry.detail && (
+              // The whole error, local to this device: the row and the
+              // channel show only a summary.
+              <details className={styles.errorDetail}>
+                <summary className="text-body-sm text-secondary">
+                  Details
+                </summary>
+                <pre>{entry.detail}</pre>
+              </details>
+            )}
           </div>
         );
       })}
@@ -715,43 +1096,71 @@ function ActivityBubble({
     );
   return (
     <PopoverRoot
-      open={expanded}
-      onOpenChange={(open) => setExpanded(interactive && open)}
+      open={!single && expanded}
+      onOpenChange={(open) => setExpanded(!single && interactive && open)}
     >
-      <PopoverTrigger
-        openOnHover={interactive && "preview"}
-        {...(!interactive
-          ? {
-              "aria-haspopup": undefined,
-              "aria-expanded": undefined,
-              "aria-controls": undefined,
+      <div
+        ref={controlsRoot}
+        className={`${messageStyles.activityBubbleControls} ${singleControl ? styles.overlayControls : ""}`}
+        data-activity-controls=""
+      >
+        <PopoverTrigger
+          openOnHover={!single && interactive && "preview"}
+          {...(!interactive || single
+            ? {
+                "aria-haspopup": undefined,
+                "aria-expanded": undefined,
+                "aria-controls": undefined,
+              }
+            : {})}
+          onClick={(event) => {
+            if (!interactive) {
+              event.preventBaseUIHandler();
+              return;
             }
-          : {})}
-        onClick={(event) => {
-          if (!interactive) {
-            event.preventBaseUIHandler();
-            return;
+            if (single) {
+              event.preventBaseUIHandler();
+              openActivity(single);
+            }
+          }}
+          render={
+            <button
+              ref={trigger}
+              tabIndex={interactive ? undefined : -1}
+              type="button"
+              className={messageStyles.activityBubbleTrigger}
+              data-activity-summary=""
+              aria-label={activityLabel}
+            >
+              {singleControl ? (
+                <span className={styles.overlayContent}>
+                  {singleStopping ? (
+                    <ShimmerText active>Stopping…</ShimmerText>
+                  ) : (
+                    content
+                  )}
+                </span>
+              ) : (
+                content
+              )}
+            </button>
           }
-        }}
-        render={
-          <button
-            ref={trigger}
-            tabIndex={interactive ? undefined : -1}
-            type="button"
-            className={messageStyles.activityBubbleTrigger}
-            data-activity-summary=""
-            aria-label={`View agent activity: ${entries.map((entry) => `${entry.name}, ${entry.remoteStatus ? "remote, " : ""}${label(entry)}`).join("; ")}`}
+        />
+        {single && singleControl && (
+          <span
+            ref={restoreFocusOnRemoval}
+            className={styles.inlineStop}
+            data-stopping={singleStopping || undefined}
+            data-focus-handoff-skip
           >
-            {content}
-          </button>
-        }
-      />
+            {stopAction(single)}
+          </span>
+        )}
+      </div>
       <PopoverPopup
         ref={popup}
         finalFocus={() =>
-          retirement.current.interactive
-            ? trigger.current?.parentElement
-            : false
+          retirement.current.interactive ? trigger.current : false
         }
         side="top"
         padding="list"
@@ -767,10 +1176,11 @@ function ActivityBubble({
  * main's existing presentation rather than disappearing without a bubble. */
 export function ActivityTypingReplacement(props: ComposerAccessoryProps) {
   // Subscribe to which agents are replaced, not every observer frame.
-  const agents = useSyncExternalStore(
-    props.session.agentActivity.subscribe,
-    () => replacedAgents(props),
+  const subscribe = useChannelActivitySubscription(
+    props.session.agentActivity,
+    props.channelId,
   );
+  const agents = useSyncExternalStore(subscribe, () => replacedAgents(props));
   return (
     <>
       {agents
@@ -783,7 +1193,7 @@ export function ActivityTypingReplacement(props: ComposerAccessoryProps) {
   );
 }
 function replacedAgents(props: ComposerAccessoryProps) {
-  const activity = props.session.agentActivity.snapshot();
+  const activity = props.session.agentActivity.snapshot(props.channelId);
   const ids = [
     ...(props.threadRootId ? [props.threadRootId] : []),
     ...(activity.local ?? [])
@@ -817,17 +1227,17 @@ function TypingReplacement({
   message,
   messageLayout,
   agent,
+  requestId,
   shared = false,
 }: ComposerAccessoryProps & {
   agent: string;
+  requestId?: string | undefined;
   /** Only the live bubble shares its registration. It shows the agent working,
-   * so the conversation shows no second cue (presence). */
+   * so the conversation shows no second cue (presence) while this message is
+   * its latest. */
   shared?: boolean;
 }) {
-  // A thread's root row has no thread root of its own, but its bubble shows in
-  // that thread's conversation, so it owns that thread's indicator.
-  const shownIn =
-    threadRootId ?? (messageLayout === "thread" ? message?.id : undefined);
+  const shownIn = shownInConversation({ threadRootId, message, messageLayout });
   useActivityTypingReplacement(
     {
       session,
@@ -835,6 +1245,9 @@ function TypingReplacement({
       threadRootId: shownIn,
       pubkey: agent,
       presence: shared,
+      requestId,
+      liveBubble: true,
+      messageId: message?.id,
     },
     shared,
   );

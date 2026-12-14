@@ -60,7 +60,11 @@ it("classifies a legacy generated room across restart without granting parent or
   expect(owner.get(room)?.parentChannelId).toBeUndefined();
   expect(owner.canAccess(room)).toBe(true);
   const restored = new DiscoveryState(admin.pubkey, relay.pubkey);
-  for (const event of owner.savedEvents()) restored.accept(event, true);
+  for (const event of Array.from(
+    owner.savedChannels().values(),
+    ({ events }) => events,
+  ).flat())
+    restored.accept(event, true);
   expect(restored.get(room)).toMatchObject({ huddle: true, readOnly: true });
   expect(restored.get(room)?.parentChannelId).toBeUndefined();
   owner.accept(
@@ -132,7 +136,11 @@ it("restores signed proof with cached membership, without granting write access"
   const owner = state();
   owner.accept(receipt());
   const restored = new DiscoveryState(admin.pubkey, relay.pubkey);
-  for (const event of owner.savedEvents()) restored.accept(event, true);
+  for (const event of Array.from(
+    owner.savedChannels().values(),
+    ({ events }) => events,
+  ).flat())
+    restored.accept(event, true);
   expect(restored.get(room)).toMatchObject({
     huddle: true,
     parentChannelId: parent,

@@ -251,7 +251,14 @@ describe("Mesh agent runtime", () => {
       },
     );
     query.mockResolvedValueOnce([
-      { ...EVENT, id: "9".repeat(64), content: "root", created_at: 0 },
+      {
+        ...EVENT,
+        id: "9".repeat(64),
+        content: "root",
+        created_at: 0,
+        // Another agent's text the owner's account relayed.
+        tags: [...EVENT.tags, ["relayed-from", "d".repeat(64)]],
+      },
       {
         ...EVENT,
         pubkey: AGENT,
@@ -265,7 +272,11 @@ describe("Mesh agent runtime", () => {
       expect.objectContaining({ lease: "L1" }),
       [
         { role: "system", content: "summarize" },
-        { role: "user", content: "[aaaaaaaa] root" },
+        {
+          role: "user",
+          content:
+            "[aaaaaaaa relaying agent dddddddd, not your owner's own words] root",
+        },
         { role: "assistant", content: "earlier answer" },
         { role: "user", content: "[aaaaaaaa] hello" },
       ],
@@ -508,7 +519,7 @@ describe("Mesh agent runtime", () => {
 
   it("gives Buzz access automatic response delivery guidance", () => {
     const tools = instructions(meshAgentConfig({ prompt: "be brief" }));
-    expect(tools).not.toContain("## Posting Conventions");
+    expect(tools).not.toContain("## Audience");
     expect(tools).toContain("final prose response is automatically delivered");
     expect(tools).not.toContain("Engineering Discipline");
     expect(tools).not.toContain("pass `final: true`");

@@ -1,7 +1,16 @@
-import { localActivity, localWorkLabel } from "./local-activity";
+import {
+  localActivity,
+  localWorkLabel,
+  localWorkMatchesThread,
+  localWorkRoot,
+} from "./local-activity";
 import type { RelaySession } from "../relay/session";
 import type { TypingEntry } from "../relay/typing";
-import { activityTranscript, type ToolItem } from "./activity-transcript";
+import {
+  activityTranscript,
+  buzzToolTitle,
+  type ToolItem,
+} from "./activity-transcript";
 
 type Snapshot = ReturnType<RelaySession["agentActivity"]["snapshot"]>;
 const verbs: Record<string, string> = {
@@ -31,7 +40,10 @@ function toolLabel(tool: ToolItem): string {
     : undefined;
   const kind = local ?? tool.kind;
   const verb =
-    (Object.hasOwn(verbs, kind) ? verbs[kind] : undefined) ?? "Running a tool";
+    (Object.hasOwn(verbs, kind) ? verbs[kind] : undefined) ??
+    // A Buzz tool is the one kind=other tool with a label of its own.
+    buzzToolTitle(tool) ??
+    "Running a tool";
   // Compact UI never displays raw arguments, commands, or full local paths.
   let path = tool.paths[0];
   if (!path && local && kind !== "execute") {
@@ -165,10 +177,10 @@ export function currentActivity(
             (row) =>
               row.agent === agent &&
               row.channelId === channelId &&
-              (!threadRootId || row.threadRootId === threadRootId) &&
+              (!threadRootId || localWorkMatchesThread(row, threadRootId)) &&
               (row.state === "working" || row.state === "waiting"),
           )
-          .map((row) => row.threadRootId),
+          .map((row) => localWorkRoot(row) ?? null),
       ),
     ];
     agents.set(agent, {
@@ -178,4 +190,40 @@ export function currentActivity(
     });
   }
   return agents;
+}
+
+/** Each request an agent is working on in one conversation, as its exact
+ * trigger IDs. As in currentActivity, the agent's local requests here
+ * supersede its remote turns. */
+export function workingRequests(
+  snapshot: Snapshot | undefined,
+  agent: string,
+  channelId: string,
+  threadRootId?: string,
+  includeThreads = true,
+): string[][] {
+  const local = (snapshot?.local ?? []).filter(
+    (row) =>
+      row.agent === agent &&
+      row.channelId === channelId &&
+      (threadRootId
+        ? localWorkMatchesThread(row, threadRootId)
+        : includeThreads || !row.thread),
+  );
+  if (local.length)
+    return local
+      .filter((row) => row.state === "working" || row.state === "waiting")
+      .map((row) => [row.messageId]);
+  if (snapshot?.status !== "listening") return [];
+  return snapshot.turns
+    .filter(
+      (turn) =>
+        turn.agent === agent &&
+        turn.state === "working" &&
+        turn.channelId === channelId &&
+        (threadRootId
+          ? turn.threadRootId === threadRootId
+          : includeThreads || !turn.threadRootId),
+    )
+    .map((turn) => [...(turn.triggeringEventIds ?? [])]);
 }

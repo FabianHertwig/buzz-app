@@ -1,9 +1,11 @@
 // NIP-AP config history (plan §7): offset pages of one artifact's revisions,
 // every chain segment they form, the cause of each gap, diffs and revert.
 // Display only: history never decides artifact state (§3.2).
+import { notesOf } from "./plugin-notes";
 import { retryRead } from "../relay/read-retry";
 import type { EventData, RelayEvent } from "../relay/events";
 import { type SettingsSchema, syncedSettings } from "./agent-config";
+import { routedSettings } from "./synced-route";
 import {
   ARTIFACT_KIND,
   artifactOp,
@@ -13,6 +15,7 @@ import {
   type Expected,
   type SnapshotRead,
 } from "./agent-config-artifacts";
+import type { ConfigHistory } from "./service";
 
 /** Revisions per page: well under the relay's 1,000 so each "Load older"
  * stays a short list. The offset ceiling is the relay's (`buzz-core`
@@ -250,14 +253,58 @@ export type FieldChange = Readonly<{
 
 /** Settings fields that differ between two `buzz.agent.settings` revisions. */
 export function settingsDiff(before: string, after: string): FieldChange[] {
-  const fields = (content: string) =>
-    (parse(content)?.settings ?? {}) as Record<string, unknown>;
+  // A route shows as the model it is in a config.
+  const fields = (content: string) => {
+    const body = parse(content) ?? {};
+    return {
+      ...routedSettings(body, (body.settings ?? {}) as Record<string, string>),
+      ...mcpFields(body.mcpServers),
+    } as Record<string, unknown>;
+  };
   const a = fields(before);
   const b = fields(after);
   return [...new Set([...Object.keys(a), ...Object.keys(b)])]
     .sort()
     .filter((field) => JSON.stringify(a[field]) !== JSON.stringify(b[field]))
     .map((field) => ({ field, before: a[field], after: b[field] }));
+}
+
+/** Each MCP server as what it runs and the names of its values,
+ * argv kept whole, and the harness's own servers turned on, so any change
+ * to the list shows. A value never does: none is in the list. A new values
+ * slot shows as its values being replaced. */
+function mcpFields(list: unknown): Record<string, string> {
+  const { servers, enabledInherited } = (list ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(servers)) return {};
+  const strings = (v: unknown) =>
+    Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
+  const on = strings(enabledInherited);
+  return Object.fromEntries([
+    ...servers.flatMap((s: Record<string, unknown>) =>
+      typeof s?.name === "string"
+        ? [
+            [
+              `MCP server ${s.name}`,
+              [
+                s.enabled === false ? "(off)" : "",
+                s.transport === "http"
+                  ? String(s.url)
+                  : JSON.stringify([s.command, ...strings(s.args)]),
+                ...strings(s.transport === "http" ? s.headers : s.env).map(
+                  (n) => `${s.transport === "http" ? "header" : "env"} ${n}`,
+                ),
+                typeof s.slot === "string" ? `values ${s.slot}` : "",
+              ]
+                .filter(Boolean)
+                .join(" "),
+            ],
+          ]
+        : [],
+    ),
+    ...(on.length
+      ? [["Harness MCP servers turned on", [...on].sort().join(", ")]]
+      : []),
+  ]);
 }
 
 const parse = (content: string) => {
@@ -275,6 +322,9 @@ const parse = (content: string) => {
 export type SettingsCheck = Readonly<{
   agentType: string;
   schema: SettingsSchema;
+  /** The agent's owner: a revert to another member's revision drops the MCP
+   * servers it carries, so the owner never signs them. */
+  owner: string;
 }>;
 
 /** Why a revision isn't config this client could start, or undefined. A
@@ -298,6 +348,17 @@ export function revisionProblem(
     settings.schema,
   );
   return "problem" in checked ? checked.problem : undefined;
+}
+
+export function incompatibleSettings(history: ConfigHistory | undefined) {
+  const track = history?.sides.find(({ side }) => side === "settings");
+  return Boolean(
+    !history?.settingsProblem &&
+      history?.settings &&
+      track?.head &&
+      artifactOp(track.head) !== "delete" &&
+      revisionProblem(track.expected, track.head, history.settings),
+  );
 }
 
 const ENVELOPE = new Set(["ar", "d", "h", "type", "title", "op", "prev"]);
@@ -326,6 +387,20 @@ export function revertTemplate(
       ...parse(target.content),
       name: parse(base.content)?.name,
     });
+  // Going back keeps the head's plugin notes: a plugin's memory of the agent
+  // isn't a setting to undo.
+  const reverted = parse(content);
+  if (expected.type === "buzz.agent.settings" && reverted) {
+    const { pluginNotes: _, mcpServers, ...rest } = reverted;
+    // A deleted or unreadable head has none to keep: the target's stay.
+    const current = restore ? undefined : parse(head.content);
+    const notes = notesOf(current ?? reverted);
+    content = JSON.stringify({
+      ...rest,
+      ...(target.pubkey === settings?.owner && { mcpServers }),
+      ...(notes && { pluginNotes: notes }),
+    });
+  }
   const template = artifactTemplate({
     ...expected,
     op: restore ? "restore" : "update",

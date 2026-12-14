@@ -1,3 +1,4 @@
+import { ARTIFACT_KIND } from "../agents/agent-config-artifacts";
 import { assert, afterEach, expect, it, vi } from "vitest";
 import {
   connectBrokerTransport,
@@ -9,8 +10,14 @@ import {
   ReadStateTimestampRejected,
   READ_STATE_TIMESTAMP_REFUSAL,
 } from "./read-state-host";
-import { PublishRejected } from "./outbox";
-import { hostSigner, keypair, signed } from "./testing";
+import { PublishNotSent, PublishRejected } from "./outbox";
+import {
+  hostSigner,
+  keypair,
+  nativeSignatureChecks,
+  signed,
+  verifyTestSignatures,
+} from "./testing";
 const key = keypair();
 afterEach(() => vi.unstubAllGlobals());
 it.each([
@@ -42,12 +49,6 @@ it.each([
     status: 503,
     sent: false,
     error: `${READ_STATE_TIMESTAMP_REFUSAL}\nprivate`,
-    expired: false,
-  },
-  {
-    status: 429,
-    sent: false,
-    error: "rate-limited: quota exceeded; retry in 17s",
     expired: false,
   },
   {
@@ -99,6 +100,100 @@ it("publishes the unchanged signed event bytes through the host's /events reques
     controller.signal,
   );
 });
+it("sends a message while task artifacts wait for native HTTP capacity", async () => {
+  const started: string[] = [];
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const transport = await connectSignedTransport(
+    hostSigner(key, async (_url, body) => {
+      const event = JSON.parse(body) as { id: string; kind: number };
+      started.push(event.id);
+      if (event.kind === ARTIFACT_KIND) await held;
+      return Response.json({ accepted: true, event_id: event.id });
+    }),
+    "https://publication-priority.test",
+    "relay",
+  );
+  assert.exists(transport.writer);
+  const writer = transport.writer;
+  const signal = new AbortController().signal;
+  const artifacts = Array.from({ length: 5 }, (_, index) =>
+    signed(key, { kind: ARTIFACT_KIND, content: String(index), tags: [] }),
+  );
+  const results = artifacts.map((event) => writer.publish(event, signal));
+  try {
+    const chat = signed(key, {
+      kind: 9,
+      content: "priority message",
+      tags: [["h", "c"]],
+    });
+    await writer.publish(chat, signal);
+    expect(started).toEqual([
+      ...artifacts.slice(0, 4).map((event) => event.id),
+      chat.id,
+    ]);
+    release();
+    await Promise.all(results);
+    expect(started.at(-1)).toBe(artifacts[4]?.id);
+  } finally {
+    release();
+    await Promise.allSettled(results);
+  }
+});
+
+it.each([
+  [429, { error: "rate-limited: quota exceeded; retry in 5s" }, true],
+  [
+    503,
+    { error: "rate-limited: shared admission unavailable", sent: false },
+    true,
+  ],
+  [429, { error: "rate-limited: quota exceeded; retry in 5s" }, false],
+] as const)(
+  "keeps the HTTP refusal (%s) and scopes its cooldown (migration=%s)",
+  async (status, refusal, scoped) => {
+    const regular = signed(key, {
+      kind: 9,
+      content: "hello",
+      tags: [["h", "c"]],
+    });
+    const migration = signed(key, {
+      kind: 9000,
+      content: "",
+      tags: [
+        ["h", "c"],
+        ["p", "c".repeat(64)],
+        ["migration", "slack"],
+      ],
+    });
+    const request = vi.fn(async (_url: string, body: string) =>
+      JSON.parse(body).id === migration.id
+        ? Response.json(refusal, {
+            status,
+            ...(scoped ? { headers: { "Retry-After": "5" } } : {}),
+          })
+        : Response.json({ accepted: true, event_id: regular.id }),
+    );
+    const transport = await connectSignedTransport(
+      hostSigner(key, request),
+      `https://${scoped ? "migration" : "shared"}.example.org`,
+      "relay",
+    );
+    assert.exists(transport.writer);
+    const signal = new AbortController().signal;
+    const failure = await transport.writer
+      .publish(migration, signal)
+      .catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(PublishNotSent);
+    expect(failure).toHaveProperty("message", refusal.error);
+    const ordinary = transport.writer.publish(regular, signal);
+    if (scoped) await expect(ordinary).resolves.toBe("");
+    else await expect(ordinary).rejects.toThrow(/^Relay requests paused/);
+    expect(request).toHaveBeenCalledTimes(scoped ? 2 : 1);
+  },
+);
 it("distinguishes explicit rejection from invalid or missing delivery receipts", async () => {
   const event = signed(key, { kind: 9, content: "hello", tags: [["h", "c"]] });
   const transport = await connectSignedTransport(
@@ -165,14 +260,12 @@ it.each([
   },
 );
 it.each([
-  [400, {}],
   [403, { error: 7 }],
   [422, { error: "" }],
   [404, "not an object"],
   // A gateway or VPN edge can answer these statuses with JSON `{error}`; text
   // without a NIP-01 prefix is not the relay's, so it is never shown.
   [403, { error: "Forbidden by proxy" }],
-  [400, { error: "Plain relay text" }],
   [401, { error: "Relay request failed (401)" }],
 ])(
   "falls back to the status summary when a %s refusal has no relay text: %j",
@@ -353,7 +446,8 @@ it("saves the viewer's config artifacts when the broker admits kind 45010", asyn
     content: "{}",
     tags: [],
   });
-  let returned = artifact;
+  let returned = artifact,
+    refuse = false;
   const fetcher = vi.fn(async (url: string) => {
     if (url.endsWith("/session"))
       return Response.json({
@@ -362,7 +456,11 @@ it("saves the viewer's config artifacts when the broker admits kind 45010", asyn
         writeKinds: [9, 45010],
       });
     if (url.endsWith("/sign")) return Response.json(returned);
-    return Response.json({ accepted: true, event_id: artifact.id });
+    return Response.json({
+      accepted: !refuse,
+      event_id: artifact.id,
+      message: refuse ? "rate-limited: try later" : "",
+    });
   });
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
@@ -379,6 +477,14 @@ it("saves the viewer's config artifacts when the broker admits kind 45010", asyn
     "/api/relay/sign",
     "/api/relay/publish",
   ]);
+  refuse = true;
+  const refused = await writer
+    .publish(saved, signal)
+    .catch((error: unknown) => error);
+  expect(writer.isNotSent?.(refused)).toBe(true);
+  expect(writer.isNotSent?.(new Error((refused as Error).message))).toBe(false);
+  expect(writer.isNotSent?.(new PublishRejected("denied"))).toBe(false);
+  refuse = false;
   // Only this viewer's artifacts.
   await expect(
     writer.sign({ kind: 9, content: "", tags: [], created_at: 1 }, signal),
@@ -546,6 +652,7 @@ it("uses each signed transport's own origin for protected media, never a deploym
     request: async () => {
       throw new Error("not requesting");
     },
+    verifySignatures: verifyTestSignatures,
   };
   const a = await connectSignedTransport(
     signer,
@@ -575,7 +682,7 @@ it("presence validates whole snapshots before omission means Offline; busy is no
     tags: [["p", author]],
   });
   let response = () => Response.json([event]);
-  const fetcher = vi.fn(async (url: string) =>
+  const fetcher = vi.fn(async (url: string, init?: RequestInit) =>
     url.endsWith("/session")
       ? Response.json({
           viewer: key.pubkey,
@@ -583,7 +690,9 @@ it("presence validates whole snapshots before omission means Offline; busy is no
           live: true,
           presence: true,
         })
-      : response(),
+      : url.endsWith("/verify-signatures")
+        ? Response.json(nativeSignatureChecks(JSON.parse(String(init?.body))))
+        : response(),
   );
   vi.stubGlobal("fetch", fetcher);
   const transport = await connectBrokerTransport();
@@ -665,7 +774,7 @@ it.each(["busy", '{"status":"busy"}', "{custom-status", '{"status":42}'])(
       tags: [["p", online]],
     });
     let events = [customEvent, onlineEvent];
-    vi.stubGlobal("fetch", async (url: string) =>
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) =>
       Response.json(
         url.endsWith("/session")
           ? {
@@ -674,7 +783,9 @@ it.each(["busy", '{"status":"busy"}', "{custom-status", '{"status":42}'])(
               live: true,
               presence: true,
             }
-          : events,
+          : url.endsWith("/verify-signatures")
+            ? nativeSignatureChecks(JSON.parse(String(init?.body)))
+            : events,
       ),
     );
     const transport = await connectBrokerTransport();
@@ -819,4 +930,125 @@ it("searches profile names through the host's signed /profiles/search request", 
   await expect(
     transport.searchProfiles("wes", 40, 2, controller.signal, "foreground"),
   ).rejects.toThrow();
+});
+
+it("broker transport chunks /verify-signatures requests, exposes verifyStored, and fails closed on host errors", async () => {
+  const relay = keypair();
+  const peer = keypair();
+  const presence = signed(relay, {
+    kind: 20001,
+    content: "online",
+    tags: [["p", peer.pubkey]],
+  });
+  const stored = signed(peer, { kind: 9, content: "cached", tags: [] });
+  const verifyCalls: {
+    claims: unknown[];
+    credentials: RequestCredentials | undefined;
+    signal: AbortSignal | null | undefined;
+  }[] = [];
+  let queryReply: unknown[] = [];
+  let verifyResponse: (
+    body: { claims: unknown[] },
+    signal?: AbortSignal | null,
+  ) => Response | Promise<Response> = (body) =>
+    Response.json(nativeSignatureChecks(body));
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.endsWith("/session"))
+        return Response.json({
+          viewer: key.pubkey,
+          relayAuthor: relay.pubkey,
+          live: true,
+          presence: true,
+        });
+      if (url.endsWith("/verify-signatures")) {
+        const body = JSON.parse(String(init?.body)) as { claims: unknown[] };
+        verifyCalls.push({
+          claims: body.claims,
+          credentials: init?.credentials,
+          signal: init?.signal,
+        });
+        return verifyResponse(body, init?.signal);
+      }
+      if (url.endsWith("/query")) return Response.json(queryReply);
+      if (url.endsWith("/presence-snapshot")) return Response.json([presence]);
+      throw new Error(`unexpected fetch ${url}`);
+    }),
+  );
+  const transport = await connectBrokerTransport();
+  assert.exists(transport.verifyStored);
+  assert.exists(transport.presenceSnapshot);
+
+  expect(await transport.verifyStored([stored])).toEqual([stored]);
+  expect(
+    await transport.presenceSnapshot(
+      [peer.pubkey],
+      new AbortController().signal,
+    ),
+  ).toEqual(new Map([[peer.pubkey, "online"]]));
+  expect(verifyCalls).toHaveLength(2);
+  expect(verifyCalls.every((c) => c.credentials === "same-origin")).toBe(true);
+
+  // Batches larger than 1024 unique claims chunk into bounded broker requests.
+  const bulk = Array.from({ length: 1025 }, (_, i) =>
+    signed(peer, { kind: 9, content: `bulk-${i}`, tags: [] }),
+  );
+  verifyCalls.length = 0;
+  verifyResponse = (body) => Response.json(body.claims.map(() => true));
+  expect(await transport.verifyStored(bulk)).toHaveLength(1025);
+  expect(verifyCalls.map((c) => c.claims.length)).toEqual([1024, 1]);
+
+  // Broker HTTP failure and malformed responses fail closed as ReadError.
+  const fresh = () =>
+    signed(peer, { kind: 9, content: crypto.randomUUID(), tags: [] });
+  verifyResponse = () =>
+    Response.json({ error: "verifier failed" }, { status: 500 });
+  await expect(transport.verifyStored([fresh()])).rejects.toMatchObject({
+    name: "ReadError",
+    status: 500,
+  });
+  for (const malformed of [{ ok: true }, [], [true, true], ["true"]]) {
+    verifyResponse = () => Response.json(malformed);
+    await expect(transport.verifyStored([fresh()])).rejects.toMatchObject({
+      name: "ReadError",
+      kind: "invalid-response",
+    });
+  }
+
+  // A 403 from the local verifier must surface as unavailable, never as channel denial.
+  queryReply = [fresh()];
+  verifyResponse = () =>
+    Response.json({ error: "Origin rejected" }, { status: 403 });
+  await expect(
+    transport.query([{ kinds: [9], limit: 1 }], new AbortController().signal),
+  ).rejects.toMatchObject({
+    name: "ReadError",
+    kind: "unavailable",
+    status: 403,
+  });
+
+  // Cancelling a query aborts an in-flight /verify-signatures request immediately.
+  queryReply = [fresh()];
+  const queryCancel = new AbortController();
+  let verifySignal: AbortSignal | null | undefined;
+  verifyResponse = (_body, signal) => {
+    verifySignal = signal;
+    return new Promise<Response>((_resolve, reject) => {
+      signal?.addEventListener(
+        "abort",
+        () =>
+          reject(signal.reason ?? new DOMException("Aborted", "AbortError")),
+        { once: true },
+      );
+    });
+  };
+  const pending = transport.query(
+    [{ kinds: [9], limit: 1 }],
+    queryCancel.signal,
+  );
+  await vi.waitFor(() => expect(verifySignal).toBeDefined());
+  queryCancel.abort(new DOMException("Read cancelled", "AbortError"));
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(verifySignal?.aborted).toBe(true);
 });

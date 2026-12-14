@@ -35,7 +35,7 @@ export function createAudioSettings(
   };
   const refresh = async () => {
     const version = ++revision;
-    update({ loading: true, error: undefined });
+    update({ loading: true });
     try {
       const devices = await media.enumerateDevices();
       if (closed || revision !== version) return;
@@ -55,6 +55,7 @@ export function createAudioSettings(
         inputs: choices("audioinput", "Microphone"),
         outputs: choices("audiooutput", "Speaker"),
         loading: false,
+        error: undefined,
       });
     } catch {
       if (revision === version)

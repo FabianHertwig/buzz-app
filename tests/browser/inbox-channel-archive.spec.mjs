@@ -32,14 +32,16 @@ test("excludes a channel-archived conversation across reload without clearing lo
   ).toBeVisible();
   await expect(rows.getByRole("img", { name: "Unread" })).toHaveCount(0);
   await rows.getByRole("button", { name: /^Open / }).click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Mark unread" }).click();
+  await page.getByRole("menuitem", { name: "Mark as unread" }).click();
   await expect(rows.getByRole("img", { name: "Unread" })).toBeVisible();
 
   // Navigate to ordinary Channels without earning another Inbox read.
   await openPage(page, "Messages");
+  // The marked-unread conversation needs the viewer, so its row's name ends
+  // with the unread count; the channel id names the row either way.
   await page
     .getByRole("navigation", { name: "Subscribed channels" })
-    .getByRole("button", { name: "Lifecycle channel", exact: true })
+    .locator(`button[data-channel-id="${channel}"]`)
     .click();
   await openChannelDetails(page);
   await page
@@ -82,8 +84,10 @@ test("excludes a channel-archived conversation across reload without clearing lo
     })
     .click();
   await expect(
-    page.getByRole("region", { name: "Archived channel", exact: true }),
-  ).toHaveText("This channel is archived");
+    page
+      .getByRole("region", { name: "Archived channel", exact: true })
+      .getByText(/^This channel is archived\b/),
+  ).toBeVisible();
   await expect(
     page.getByRole("textbox", {
       name: "Message #Lifecycle channel",

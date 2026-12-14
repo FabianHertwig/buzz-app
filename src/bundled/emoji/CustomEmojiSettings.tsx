@@ -1,7 +1,10 @@
+import { FfmpegInstall } from "../../features/messages/FfmpegInstall";
+import { UploadError } from "../../features/relay/attachments";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import {
   useCallback,
   useEffect,
+  useInsertionEffect,
   useLayoutEffect,
   useRef,
   useState,
@@ -26,8 +29,13 @@ import { Input } from "../../shared/design-system/ui/Input";
 import { InputGroup } from "../../shared/design-system/ui/InputGroup";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
 import { ToastNotice } from "../../shared/design-system/ui/Toast";
+import { scrollParent } from "../diffs/LazyDiffViewer";
 import { CustomEmoji } from "./CustomEmoji";
 import styles from "./Emoji.module.css";
+
+/** Rows mounted at a time: each is an image, so a community's thousands at
+ * once stall the tab and every keystroke that widens the search. */
+const EMOJI_PAGE = 256;
 
 const message = (reason: unknown, fallback: string) =>
   reason instanceof Error && reason.message ? reason.message : fallback;
@@ -81,16 +89,30 @@ function Editor({
     canAuthor ? "add" : "mine",
   );
   const [query, setQuery] = useState("");
+  // Rows shown per view; a new search starts again from the first page.
+  const [pages, setPages] = useState<
+    Partial<Record<"mine" | "community", { needle: string; count: number }>>
+  >({});
   const [removing, setRemoving] = useState<string>();
   const [removeError, setRemoveError] = useState("");
   const [removed, setRemoved] = useState<string>();
-  const browseRef = useRef<HTMLFieldSetElement>(null);
+  const browseRefs = useRef<
+    Partial<Record<"mine" | "community", HTMLFieldSetElement | null>>
+  >({});
+  const listRefs = useRef<
+    Partial<Record<"mine" | "community", HTMLUListElement | null>>
+  >({});
   const removeFocus = useRef<HTMLButtonElement | null>(null);
+  const moreFocus = useRef<{
+    view: "mine" | "community";
+    trigger: HTMLButtonElement;
+    index: number;
+  } | null>(null);
   const [name, setName] = useState("");
   const [image, setImage] = useState<{ url: string; filename: string }>();
   const [uploading, setUploading] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
+  const [error, setError] = useState<string | File>("");
   const [added, setAdded] = useState<string>();
   const input = useRef<HTMLInputElement>(null);
   const uploadButton = useRef<HTMLButtonElement>(null);
@@ -120,8 +142,23 @@ function Editor({
         document.activeElement === document.body ||
         document.activeElement === trigger
       )
-        (trigger.isConnected ? trigger : browseRef.current)?.focus();
+        (trigger.isConnected ? trigger : browseRefs.current.mine)?.focus();
       removeFocus.current = null;
+    }
+    const more = moreFocus.current;
+    if (more) {
+      if (
+        !more.trigger.isConnected &&
+        document.activeElement === document.body
+      ) {
+        const row = listRefs.current[more.view]?.children[more.index];
+        const target =
+          row instanceof HTMLElement
+            ? (row.querySelector<HTMLElement>("button:not(:disabled)") ?? row)
+            : browseRefs.current[more.view];
+        target?.focus({ preventScroll: true });
+      }
+      moreFocus.current = null;
     }
   });
   const nameRef = useRef(name);
@@ -163,7 +200,11 @@ function Editor({
       if (suggested && !nameRef.current.trim()) setName(suggested);
     } catch (reason) {
       if (!controller.signal.aborted && live())
-        setError(message(reason, "Failed to upload emoji image."));
+        setError(
+          reason instanceof UploadError && reason.code === "ffmpeg"
+            ? file
+            : message(reason, "Failed to upload emoji image."),
+        );
     } finally {
       if (uploadController.current === controller)
         uploadController.current = null;
@@ -206,6 +247,20 @@ function Editor({
   }
 
   const preview = image && session.media(image.url);
+  const uploadError =
+    error instanceof File ? (
+      <FfmpegInstall
+        file={error}
+        disabled={uploading || saving || !!removing}
+        retry={() => void choose(error)}
+      />
+    ) : (
+      error && (
+        <p role="alert" className="error">
+          {error}
+        </p>
+      )
+    );
   const uploadAction = (
     <Button
       ref={uploadRef}
@@ -292,11 +347,7 @@ function Editor({
               You already have :{normalized}: — saving will replace its image.
             </p>
           )}
-          {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
-          )}
+          {uploadError}
           {image && (
             <div
               ref={actionsRef}
@@ -332,11 +383,7 @@ function Editor({
           action={uploadAction}
         />
       )}
-      {!image && error && (
-        <p role="alert" className="error">
-          {error}
-        </p>
-      )}
+      {!image && uploadError}
     </form>
   ) : null;
   const ownShortcodes = new Set(catalog.mine.map((emoji) => emoji.shortcode));
@@ -352,9 +399,19 @@ function Editor({
     const entries = showingCommunity
       ? community.filter((emoji) => emoji.shortcode.includes(needle))
       : catalog.mine;
+    const page = pages[view];
+    const viewNeedle = showingCommunity ? needle : "";
+    const count = page?.needle === viewNeedle ? page.count : EMOJI_PAGE;
+    const showMore = () =>
+      setPages((current) => ({
+        ...current,
+        [view]: { needle: viewNeedle, count: count + EMOJI_PAGE },
+      }));
     return (
       <fieldset
-        ref={showingCommunity ? undefined : browseRef}
+        ref={(node) => {
+          browseRefs.current[view] = node;
+        }}
         tabIndex={-1}
         aria-label={showingCommunity ? "Community emoji" : "My emojis"}
         className="grid min-w-0 gap-2"
@@ -407,9 +464,18 @@ function Editor({
           )
         ) : (
           <SettingsGroup>
-            <ul className="grid gap-2 py-3">
-              {entries.map((emoji) => (
-                <li key={emoji.shortcode} className="flex items-center gap-3">
+            <ul
+              ref={(node) => {
+                listRefs.current[view] = node;
+              }}
+              className="grid gap-2 py-3"
+            >
+              {entries.slice(0, count).map((emoji) => (
+                <li
+                  key={emoji.shortcode}
+                  tabIndex={-1}
+                  className="flex items-center gap-3"
+                >
                   <CustomEmoji emoji={emoji} media={session.media} />
                   <span className="min-w-0 flex-1 truncate text-body-sm">
                     :{emoji.shortcode}:
@@ -428,6 +494,15 @@ function Editor({
                 </li>
               ))}
             </ul>
+            {entries.length > count && (
+              <MoreEmoji
+                more={(trigger, focused) => {
+                  if (focused)
+                    moreFocus.current = { view, trigger, index: count };
+                  showMore();
+                }}
+              />
+            )}
           </SettingsGroup>
         )}
       </fieldset>
@@ -474,5 +549,49 @@ function Editor({
         />
       )}
     </>
+  );
+}
+
+/** Shows the next page when pressed or when scrolled near. */
+function MoreEmoji({
+  more,
+}: {
+  more(trigger: HTMLButtonElement, focused: boolean): void;
+}) {
+  const button = useRef<HTMLButtonElement>(null);
+  const onMore = useRef(more);
+  useInsertionEffect(() => {
+    onMore.current = more;
+  });
+  useEffect(() => {
+    const element = button.current;
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        const target = button.current;
+        if (target && entries.some((entry) => entry.isIntersecting))
+          onMore.current(target, document.activeElement === target);
+      },
+      // A view ahead, so the next rows are usually there before they're seen.
+      { root: scrollParent(element), rootMargin: "100% 0px" },
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className="pb-3">
+      <Button
+        ref={button}
+        size="sm"
+        onClick={(event) =>
+          more(
+            event.currentTarget,
+            document.activeElement === event.currentTarget,
+          )
+        }
+      >
+        Show more emoji
+      </Button>
+    </div>
   );
 }

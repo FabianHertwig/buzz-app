@@ -2,7 +2,11 @@ import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
 import { ToastProvider } from "../../src/shared/design-system/ui/Toast";
 import { createRoot } from "react-dom/client";
-import { ChannelMembersButton } from "../../src/bundled/channels/ChannelMembersDialog";
+import { useRef, useState } from "react";
+import {
+  ChannelMembersButton,
+  ChannelMembersDialog,
+} from "../../src/bundled/channels/ChannelMembersDialog";
 import { createRelaySession } from "../../src/features/relay/session";
 import { localAgentsFixture } from "../../src/features/agents/local-testing";
 import { PublishRejected } from "../../src/features/relay/outbox";
@@ -18,21 +22,40 @@ import {
 } from "../../src/features/relay/testing";
 import "../../src/shared/styles/globals.css";
 
+// Enough destinations to exercise backward focus through a sticky Channels group.
+const soloDestinations = new URLSearchParams(location.search).has(
+  "solo-channels",
+)
+  ? Array.from({ length: 18 }, (_, index) => ({
+      id: `destination-${index}`,
+      name: `Destination ${String(index + 1).padStart(2, "0")}`,
+    }))
+  : [];
 const solo = new URLSearchParams(location.search).has("solo");
+const plugin = new URLSearchParams(location.search).has("plugin");
 const administration =
-  new URLSearchParams(location.search).has("administration") || solo;
+  new URLSearchParams(location.search).has("administration") || solo || plugin;
 const rejectRemoval = new URLSearchParams(location.search).has(
   "reject-removal",
 );
+const lateArchives = new URLSearchParams(location.search).has("late-archives");
+let releaseArchives = () => {};
+const archivesReady = new Promise<void>((resolve) => {
+  releaseArchives = resolve;
+});
 const viewer = keypair();
 const relay = keypair();
 const person = keypair();
+const memberSearch = new URLSearchParams(location.search).has("member-search");
 const candidates = new URLSearchParams(location.search).has("multiple")
   ? [1, 2, 3].map((index) => ({
       key: keypair(),
       name: `Morgan Field Tester ${index}`,
     }))
-  : [{ key: person, name: "Morgan" }];
+  : [
+      { key: person, name: "Morgan" },
+      ...(memberSearch ? [{ key: keypair(), name: "Morgan Visitor" }] : []),
+    ];
 const candidateProfiles = candidates.map(({ key, name }) =>
   profile(key, { name }),
 );
@@ -44,13 +67,15 @@ const namesReady = new Promise<void>((resolve) => {
 let namesRequested = false;
 const additions: string[] = [];
 const channelId = "11111111-1111-4111-8111-111111111111";
-// Only the scroll-dismissal journey needs an overflowing roster.
-const scrollMembers = new URLSearchParams(location.search).has("scroll")
-  ? Array.from({ length: 16 }, (_, index) => ({
-      key: keypair(),
-      name: `Member ${index + 1}`,
-    }))
-  : [];
+// Overflow for scroll dismissal, or a second page for one-group paging.
+const peopleScale = new URLSearchParams(location.search).has("people-scale");
+const scrollMembers =
+  new URLSearchParams(location.search).has("scroll") || peopleScale
+    ? Array.from({ length: peopleScale ? 60 : 16 }, (_, index) => ({
+        key: keypair(),
+        name: `Member ${index + 1}`,
+      }))
+    : [];
 // Real owner signatures for the opt-in search workload, not a mocked verifier.
 const invitationScale = new URLSearchParams(location.search).has(
   "invitation-scale",
@@ -71,13 +96,16 @@ const inventory =
 const lastPageAlone = new URLSearchParams(location.search).has(
   "last-page-alone",
 );
+const shortPanel = new URLSearchParams(location.search).has("short-panel");
 const searchScale =
-  new URLSearchParams(location.search).has("search-scale") || lastPageAlone;
+  new URLSearchParams(location.search).has("search-scale") ||
+  lastPageAlone ||
+  shortPanel;
 const idleOverlap = new URLSearchParams(location.search).has("idle-overlap");
 const managed =
   searchScale || idleOverlap
     ? Array.from(
-        { length: idleOverlap ? 2 : lastPageAlone ? 51 : 60 },
+        { length: shortPanel ? 1 : idleOverlap ? 2 : lastPageAlone ? 51 : 60 },
         (_, index) => ({
           key: keypair(),
           name: `Agent ${index + 1}`,
@@ -111,7 +139,7 @@ const managedProfiles = await Promise.all(
 const visitor = new URLSearchParams(location.search).has("visitor");
 const members = [
   ...(visitor ? [] : [viewer.pubkey]),
-  ...(administration && !solo ? [person.pubkey] : []),
+  ...(administration && !solo && !plugin ? [person.pubkey] : []),
   ...scrollMembers.map(({ key }) => key.pubkey),
   ...(idleOverlap ? [] : managed.map(({ key }) => key.pubkey)),
 ];
@@ -138,16 +166,39 @@ const { session: sharedSession } = createRelaySession(
     viewer: viewer.pubkey,
     scope: "https://relay.example.test",
     relayAuthor: relay.pubkey,
+    ...(lateArchives ? { archiveAuthority: relay.pubkey } : {}),
+    ...(new URLSearchParams(location.search).has("editable-access")
+      ? {
+          channelDetails: {
+            sign: async (template: import("nostr-tools").EventTemplate) =>
+              signed(viewer, template),
+            publish: async () => {},
+          },
+        }
+      : {}),
     media: () => {
       searchWork.images++;
       return undefined;
     },
     readAgentLibrary: async () => ({ definitions: [], identities: inventory }),
     query: async (filters) => {
+      if (
+        lateArchives &&
+        filters.some((filter) => filter.kinds?.includes(13535))
+      ) {
+        await archivesReady;
+        return [
+          signed(relay, {
+            kind: 13535,
+            content: "",
+            tags: [["-"], ["p", person.pubkey]],
+          }),
+        ];
+      }
       if (filters.some((filter) => filter.search)) {
         // The roster-only workload must not introduce a new identity: random
         // npub suffix collisions legitimately change every row's key label.
-        if (invitationScale || searchScale) return [];
+        if ((invitationScale || searchScale) && !memberSearch) return [];
         return candidateProfiles;
       }
       if (holdNames && filters.some((filter) => filter.kinds?.includes(0))) {
@@ -155,6 +206,33 @@ const { session: sharedSession } = createRelaySession(
         await namesReady;
       }
       return [
+        ...soloDestinations.flatMap((destination) => [
+          signed(relay, {
+            kind: 39000,
+            content: "",
+            tags: [
+              ["d", destination.id],
+              ["t", "stream"],
+              ["name", destination.name],
+            ],
+          }),
+          signed(relay, {
+            kind: 39002,
+            content: "",
+            tags: [
+              ["d", destination.id],
+              ["p", viewer.pubkey, "", "owner"],
+            ],
+          }),
+          signed(relay, {
+            kind: 39001,
+            content: "",
+            tags: [
+              ["d", destination.id],
+              ["p", viewer.pubkey, "owner"],
+            ],
+          }),
+        ]),
         ...(administration
           ? [
               signed(relay, {
@@ -199,7 +277,7 @@ const { session: sharedSession } = createRelaySession(
           ],
         }),
         profile(viewer, { name: "Carl" }),
-        ...candidateProfiles,
+        ...(plugin ? [] : candidateProfiles),
         ...scrollProfiles,
         ...managedProfiles,
       ].filter((event) =>
@@ -213,7 +291,19 @@ const { session: sharedSession } = createRelaySession(
               signed(viewer, template),
             publish: async (event) => {
               publishStarted();
-              await held;
+              if (plugin) {
+                const key = event.tags.find(([tag]) => tag === "p")?.[1];
+                if (!key) throw new Error("Missing added identity");
+                additions.push(key);
+                await new Promise<void>((resolve, reject) => {
+                  pendingAdditions.set(key, {
+                    confirm: resolve,
+                    reject: () =>
+                      reject(new PublishRejected("Addition rejected")),
+                  });
+                });
+                members.push(key);
+              } else await held;
               if (rejectRemoval)
                 throw new PublishRejected("Permission changed");
               // A removal takes the member it names off the roster.
@@ -296,14 +386,50 @@ session.channels.ensureList();
 const root = document.getElementById("root");
 if (!root) throw new Error("Missing fixture root");
 function Fixture() {
+  const [open, setOpen] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   return (
     <ToastProvider>
-      <ChannelMembersButton
-        session={session}
-        channelId={channelId}
-        canOpenLink={() => true}
-        onOpenLink={() => true}
-      />
+      {plugin ? (
+        <>
+          <button type="button" ref={trigger} onClick={() => setOpen(true)}>
+            Access
+          </button>
+          {open && (
+            <ChannelMembersDialog
+              session={session}
+              channelId={channelId}
+              trigger={trigger}
+              close={() => setOpen(false)}
+              shareLink="buzz://plugin?id=example.records&record=design"
+              memberActions={{
+                canAdd: true,
+                pending: false,
+                async change(change, signal) {
+                  await session.memberAdministration.run(
+                    channelId,
+                    change,
+                    signal,
+                  );
+                  const state =
+                    session.memberAdministration.snapshot(channelId);
+                  if (state.operation?.status !== "confirmed") {
+                    await session.memberAdministration.refresh(channelId);
+                    throw new Error(state.error ?? "Addition unconfirmed");
+                  }
+                },
+              }}
+            />
+          )}
+        </>
+      ) : (
+        <ChannelMembersButton
+          session={session}
+          channelId={channelId}
+          canOpenLink={() => true}
+          onOpenLink={() => true}
+        />
+      )}
     </ToastProvider>
   );
 }
@@ -315,6 +441,7 @@ Object.assign(window, {
     published,
     namesRequested: () => namesRequested,
     releaseNames: () => releaseNames(),
+    releaseArchives: () => releaseArchives(),
     additions,
     confirm: () => releasePublish(),
     settleAddition: (index: number, rejected = false) => {

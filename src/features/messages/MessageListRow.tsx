@@ -1,11 +1,20 @@
 import type { ComponentProps, ReactNode } from "react";
-import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
+import {
+  bool,
+  node,
+  pluginProps,
+} from "../../shared/design-system/plugin-props";
+import {
+  NavigationItem,
+  pluginNavigationRow,
+} from "../../shared/design-system/ui/NavigationItem";
 import styles from "./MessageListRow.module.css";
 
 /** Activity's message-row composition, also used for your drafts and sent messages.
  * Reading, draft continuation and delivery evidence stay with each caller. */
 export function MessageListRow({
   avatar,
+  avatarBadge,
   sender,
   source,
   time,
@@ -15,10 +24,12 @@ export function MessageListRow({
   ...props
 }: {
   avatar: ReactNode;
+  /** Sits on the avatar's corner, such as a conversation's other senders. */
+  avatarBadge?: ReactNode;
   sender: ReactNode;
   source: ReactNode;
   time: ReactNode;
-  preview: string;
+  preview: ReactNode;
   previewId?: string | undefined;
   unread?: boolean;
 } & Omit<
@@ -28,7 +39,14 @@ export function MessageListRow({
   return (
     <NavigationItem
       {...props}
-      icon={<span className={styles.rowAvatar}>{avatar}</span>}
+      icon={
+        <span className={styles.rowAvatar}>
+          {avatar}
+          {avatarBadge && (
+            <span className={styles.avatarBadge}>{avatarBadge}</span>
+          )}
+        </span>
+      }
       label={
         <span className={styles.content}>
           <span className={styles.heading}>
@@ -62,7 +80,12 @@ export function MessageListRow({
       }
       trailing={
         unread ? (
-          <span className={styles.unreadSlot} role="img" aria-label="Unread">
+          <span
+            className={styles.unreadSlot}
+            role="img"
+            aria-label="Unread"
+            data-inbox-unread=""
+          >
             <span className={styles.unreadDot} />
           </span>
         ) : (
@@ -72,3 +95,14 @@ export function MessageListRow({
     />
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof MessageListRow>>()({
+  ...pluginNavigationRow,
+  avatar: node.or(null),
+  avatarBadge: node,
+  sender: node.or(null),
+  source: node.or(null),
+  time: node.or(null),
+  preview: node.or(null),
+  unread: bool.or(false),
+});

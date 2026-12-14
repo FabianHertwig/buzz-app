@@ -36,16 +36,30 @@ const reviewers = [
 export const profiles = new Map<string, Profile>([
   [workflowOwner.pubkey, { name: "Wes" }],
   [reader, { name: "Alex Morgan", picture: "https://fixture.test/avatar" }],
-  [teammate, { name: "Sam Rivera" }],
-  [agent, { name: "Studio assistant", isAgent: true }],
+  [
+    teammate,
+    { name: "Sam Rivera", picture: "https://fixture.test/teammate-avatar" },
+  ],
+  [
+    agent,
+    {
+      name: "Studio assistant",
+      isAgent: true,
+      picture: "https://fixture.test/agent-avatar",
+    },
+  ],
   ...reviewers.map(({ name, pubkey }) => [pubkey, { name }] as const),
 ]);
 export const artwork = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#e9e8e4"/><circle cx="460" cy="100" r="48" fill="#cda97c"/><path d="M0 360L180 120L390 360M210 360L425 180L640 360" fill="#859e89"/></svg>')}`;
+const teammateAvatar = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="#cda97c"/><circle cx="48" cy="38" r="18" fill="#f4ece2"/><path d="M16 96a32 30 0 0 1 64 0z" fill="#f4ece2"/></svg>')}`;
+const agentAvatar = `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" fill="#3b6fd8"/><path d="M38 34L24 48l14 14M58 34l14 14-14 14" fill="none" stroke="#fff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/></svg>')}`;
 export const media = (url: string) => {
   if (url.endsWith("/panorama"))
     return `data:image/svg+xml,${encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="1"><path d="M0 .5H1000" stroke="#859e89"/></svg>')}`;
   if (url.includes("/gif-")) return animatedGif;
   if (url.endsWith("/video")) return video;
+  if (url.endsWith("/teammate-avatar")) return teammateAvatar;
+  if (url.endsWith("/agent-avatar")) return agentAvatar;
   if (url.endsWith("/avatar")) return avatar;
   if (url.endsWith("/landscape") || url.endsWith("/poster")) return artwork;
   if (url.endsWith("/notes")) return "https://example.com/design-notes.txt";
@@ -97,6 +111,73 @@ const references =
   "@Sam Rivera and @Studio assistant — check [the design notes](https://example.com/notes), [PR #42](https://github.com/block/buzz/pull/42), and [#design](buzz://channel/gallery).\n\nRaw service link: https://github.com/block/buzz/issues/42\n\n||The surprise is in the [release notes](https://example.com/release).||";
 const patch =
   "diff --git a/greeting.ts b/greeting.ts\n--- a/greeting.ts\n+++ b/greeting.ts\n@@ -1 +1 @@\n-const greeting = 'Hello';\n+const greeting = 'Welcome';\n";
+const reactionAuthorId = (index: number) =>
+  index.toString(16).padStart(2, "0").repeat(32);
+const readOnlyReactionAuthors = Array.from({ length: 12 }, (_, index) =>
+  reactionAuthorId(index),
+);
+const reactionEvents = (prefix: string, authors: readonly string[]) =>
+  authors.map((authorId, index) => ({ id: `${prefix}-${index}`, authorId }));
+const readOnlyReactions = [
+  {
+    content: "👀",
+    events: [
+      ...reactionEvents("attention", readOnlyReactionAuthors),
+      { id: "attention-repeat", authorId: reactionAuthorId(0) },
+    ],
+  },
+  {
+    content: "👍",
+    events: reactionEvents("approval", readOnlyReactionAuthors.slice(0, 3)),
+  },
+  {
+    content: "🎉",
+    events: reactionEvents("celebration", readOnlyReactionAuthors.slice(0, 4)),
+  },
+  {
+    content: ":party:",
+    emoji: { shortcode: "party", url: "https://fixture.test/media/avatar" },
+    events: reactionEvents("party-image", readOnlyReactionAuthors.slice(0, 2)),
+  },
+  {
+    content: ":party:",
+    emoji: { shortcode: "party", url: "https://fixture.test/media/party" },
+    events: reactionEvents("party-text", readOnlyReactionAuthors.slice(0, 1)),
+  },
+  {
+    content:
+      ":celebrating_the_quarterly_release_readiness_milestone_together_:",
+    emoji: {
+      shortcode:
+        "celebrating_the_quarterly_release_readiness_milestone_together_",
+      url: "https://fixture.test/media/long-shortcode-unavailable",
+    },
+    events: reactionEvents(
+      "long-shortcode",
+      readOnlyReactionAuthors.slice(0, 5),
+    ),
+  },
+  {
+    content: "✅",
+    events: reactionEvents("check", readOnlyReactionAuthors),
+  },
+  {
+    content: "🔥",
+    events: reactionEvents("fire", readOnlyReactionAuthors),
+  },
+  {
+    content: "💡",
+    events: reactionEvents("idea", readOnlyReactionAuthors),
+  },
+  {
+    content: "🚀",
+    events: reactionEvents("launch", readOnlyReactionAuthors),
+  },
+  {
+    content: "💙",
+    events: reactionEvents("heart", readOnlyReactionAuthors),
+  },
+];
 export const groups: Group[] = [
   {
     id: "agent-coordination",
@@ -134,6 +215,28 @@ export const groups: Group[] = [
               authorId: agent,
               audience: "agents",
               mentions: [teammate],
+            },
+          ),
+        ],
+      },
+      {
+        id: "relayed-message",
+        title: "Relayed from another chat",
+        description:
+          "Another agent's message, relayed by its owner, reads as that agent's collapsed line. Opening it shows the text and who it was sent as and to.",
+        rows: [
+          message(
+            "relayed-message",
+            "@Sam Rivera Message from Studio assistant (relayed as the owner)\n\nRebase the icon fix on main before review; the grouping change landed there this morning.",
+            {
+              mentions: [teammate],
+              relayedFrom: {
+                agent,
+                channelId: "gallery",
+                notice:
+                  "@Sam Rivera Message from Studio assistant (relayed as the owner)",
+                verified: true,
+              },
             },
           ),
         ],
@@ -606,6 +709,37 @@ export const groups: Group[] = [
       ),
     ],
   },
+
+  {
+    id: "charts",
+    title: "Charts",
+    description:
+      "Fenced buzz-chart JSON drawn by the bundled plugin inside the host code frame.",
+    examples: [
+      single(
+        "chart-line",
+        "Series chart",
+        "Two series follow the first chart colors; a data table sits below.",
+        '```buzz-chart\n{"version":1,"type":"line","title":"Weekly reviews","x":"week","y":"reviews","series":"team","data":[{"week":1,"reviews":8,"team":"Web"},{"week":2,"reviews":11,"team":"Web"},{"week":3,"reviews":9,"team":"Web"},{"week":1,"reviews":5,"team":"Relay"},{"week":2,"reviews":6,"team":"Relay"},{"week":3,"reviews":10,"team":"Relay"}],"source":{"name":"Example data"}}\n```',
+        { authorId: agent },
+      ),
+      single(
+        "chart-pie",
+        "ECharts option",
+        "Slices cycle through the four series colors.",
+        '```buzz-chart\n{"version":2,"title":"Review time","height":280,"option":{"series":[{"type":"pie","radius":["40%","70%"],"data":[{"name":"Waiting","value":45},{"name":"Reviewing","value":30},{"name":"Fixing","value":15},{"name":"Merging","value":10}]}]}}\n```',
+        { authorId: agent },
+      ),
+      single(
+        "chart-invalid",
+        "Invalid chart",
+        "The validation error and the source replace the chart.",
+        '```buzz-chart\n{"version":1,"type":"bar"}\n```',
+        { authorId: agent },
+      ),
+    ],
+  },
+
   {
     id: "conversation",
     title: "Conversation context",
@@ -636,6 +770,26 @@ export const groups: Group[] = [
           })),
         },
       ),
+      {
+        id: "read-only-reactions",
+        title: "Read-only grouped reactions",
+        description:
+          "A local message row with many fictional reactions and a stable neighbor.",
+        rows: [
+          message(
+            "read-only-reactions-main",
+            "A short update with reactions.",
+            {
+              reactions: readOnlyReactions,
+            },
+          ),
+          message(
+            "read-only-reactions-next",
+            "The next message remains separate.",
+            { authorId: teammate },
+          ),
+        ],
+      },
       single(
         "thread",
         "Thread summary",
@@ -852,41 +1006,6 @@ export const groups: Group[] = [
     ],
   },
   {
-    id: "delivery",
-    title: "Delivery states",
-    description:
-      "Feedback appears after the existing 10-second grace period. Accepted is not the same as confirmed in history; several pending states intentionally share the same copy.",
-    examples: [
-      ...(["sending", "accepted", "unknown", "failed", "seen"] as const).map(
-        (delivery) =>
-          single(
-            `delivery-${delivery}`,
-            delivery === "seen"
-              ? "Confirmed in history"
-              : delivery.charAt(0).toUpperCase() + delivery.slice(1),
-            delivery === "seen"
-              ? "Confirmed messages have no delivery notice."
-              : delivery === "failed" || delivery === "unknown"
-                ? "Retry is available. The demo retries locally and resets with the gallery."
-                : "Shown after the grace period with confirmation still outstanding.",
-            "I’ve sent the updated mockups.",
-            { delivery },
-          ),
-      ),
-      single(
-        "delivery-detail",
-        "Unconfirmed with details",
-        "Additional delivery context appears beside the retry action.",
-        "Please review when you have a moment.",
-        {
-          delivery: "unknown",
-          deliveryError:
-            "Connection interrupted. Reconnect to confirm delivery.",
-        },
-      ),
-    ],
-  },
-  {
     id: "activity",
     title: "Membership activity",
     description:
@@ -961,6 +1080,52 @@ export const groups: Group[] = [
               }),
             ),
           },
+        ],
+      },
+    ],
+  },
+  {
+    id: "framed-cards",
+    title: "Cards that own their surface",
+    description:
+      "A renderer that draws its own frame keeps the gap between ungrouped rows from its grouped neighbours.",
+    examples: [
+      {
+        id: "card-then-grouped",
+        title: "Card, then the same author",
+        description: "The next message is grouped under the card.",
+        rows: [
+          message("card-question", "Rename the view?"),
+          message("card-question-after", "Dispatched a task from this thread."),
+        ],
+      },
+      {
+        id: "card-after-bubble",
+        title: "Card under the same author's bubble",
+        description: "The card is grouped under a message bubble.",
+        rows: [
+          message("card-intro", "One decision before I start."),
+          message("card-continued", "Rename the view?"),
+        ],
+      },
+      {
+        id: "card-then-card",
+        title: "Two cards in a row",
+        description: "Two grouped cards sit one ungrouped row gap apart.",
+        rows: [
+          message("card-pair-first", "Rename the view?"),
+          message("card-pair-second", "Archive the old one?"),
+        ],
+      },
+      {
+        id: "card-then-other",
+        title: "Card, then another author",
+        description: "Another author's row already has the full gap.",
+        rows: [
+          message("card-other", "Rename the view?"),
+          message("card-other-reply", "Keep the current name.", {
+            authorId: teammate,
+          }),
         ],
       },
     ],

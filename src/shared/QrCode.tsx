@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
+import { useColorMode } from "./color-mode";
 
 export type QrVariant = "light" | "dark";
 
@@ -9,22 +10,9 @@ export type QrVariant = "light" | "dark";
 export const renderQrCode = (value: string, variant: QrVariant) =>
   invoke<string>("qr_code", { value, variant });
 
-const colorMode = (): QrVariant =>
-  document.documentElement.dataset.colorMode === "dark" ? "dark" : "light";
-
-function subscribeColorMode(listener: () => void) {
-  const observer = new MutationObserver(listener);
-  observer.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["data-color-mode"],
-  });
-  return () => observer.disconnect();
-}
-
 /** The QR variant for the app's current color mode: light dots on black in
  * dark mode, dark dots on white otherwise. Follows a mode change. */
-export const useQrVariant = () =>
-  useSyncExternalStore(subscribeColorMode, colorMode);
+export const useQrVariant = (): QrVariant => useColorMode();
 
 /** A native QR code SVG at its fixed scannable size; the SVG paints its own
  * background. Reduced motion drops its reveal animation. */

@@ -5,8 +5,6 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ReactElement,
-  type ComponentProps,
   type ReactNode,
 } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
@@ -22,24 +20,83 @@ import { MessageMarkdown } from "../../features/messages/MessageMarkdown";
 import { useReferenceDirectory } from "../../features/messages/ReferenceText";
 import { channelIcon } from "../../features/channels/channel-icon";
 import {
+  generalAccessOptions,
+  generalAccessValue,
+  type GeneralAccess,
+} from "../../features/channels/general-access";
+import {
   GearIcon,
   CircleNotchIcon,
   CaretRightIcon,
+  CheckIcon,
   CopyIcon,
+  LockIcon,
   PencilSimpleIcon,
+  SparklesIcon,
 } from "../../shared/design-system/icons/index";
+import { Button } from "../../shared/design-system/ui/Button";
+import { IconButton } from "../../shared/design-system/ui/IconButton";
+import { PreferenceRow } from "../../shared/design-system/ui/PreferenceRow";
+import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
+import { SwitchPreferenceRow } from "../../shared/design-system/ui/SwitchPreferenceRow";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
-import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import { Panel } from "../../shared/design-system/ui/Panel";
 import { PanelHeader } from "../../shared/design-system/ui/PanelHeader";
-import { Switch } from "../../shared/design-system/ui/Switch";
 import styles from "./Channels.module.css";
 import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
 import {
   ChannelDetailsEditor,
   type ChannelDetailsAction,
 } from "./ChannelDetailsEditor";
+import { channelDurationLabel } from "./ChannelDurationField";
 import { writeClipboardText } from "../../shared/clipboard";
+import { useCopyFeedback } from "../../shared/CopyFeedback";
+import { diagnosticsAvailable } from "../../features/developer/mode";
+
+const MAX_DATE_SECONDS = 8_640_000_000_000;
+const editPencil = (
+  <PencilSimpleIcon size={16} className="text-subtle" aria-hidden="true" />
+);
+
+function formatCreatedDate(unixSeconds: number): string | undefined {
+  if (
+    !Number.isFinite(unixSeconds) ||
+    unixSeconds <= 0 ||
+    unixSeconds > MAX_DATE_SECONDS
+  )
+    return undefined;
+  const date = new Date(unixSeconds * 1000);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const sameYear = date.getFullYear() === new Date().getFullYear();
+  return new Intl.DateTimeFormat(undefined, {
+    month: "short",
+    day: "numeric",
+    ...(sameYear ? {} : { year: "numeric" }),
+  }).format(date);
+}
+
+function channelSubtitle(channel: ChannelSummary) {
+  const parts: string[] = [];
+  if (
+    (channel.channelType === "stream" || channel.channelType === "forum") &&
+    channel.visibility
+  )
+    parts.push(
+      generalAccessOptions[
+        generalAccessValue({
+          visibility: channel.visibility,
+          joinRole: channel.joinRole,
+        })
+      ].label,
+    );
+  if (channel.archived) parts.push("Archived");
+  const created =
+    typeof channel.createdAt === "number"
+      ? formatCreatedDate(channel.createdAt)
+      : undefined;
+  if (created) parts.push(`Created ${created}`);
+  return parts.length > 0 ? parts.join(" · ") : undefined;
+}
 
 export function ChannelSettingsPanel({
   channel,
@@ -72,6 +129,7 @@ export function ChannelSettingsPanel({
 }) {
   const tabbed = !!usePanelTabHost();
   const header = useRef<HTMLDivElement>(null);
+  const descriptionEditButton = useRef<HTMLButtonElement>(null);
   const panelId = useId();
   useEffect(() => {
     if (tabbed) return;
@@ -80,9 +138,11 @@ export function ChannelSettingsPanel({
       ?.focus({ preventScroll: true });
   }, [tabbed]);
   const ChannelIcon = channelIcon(channel);
+  const isGroupChannel =
+    channel?.channelType === "stream" || channel?.channelType === "forum";
   const editable =
-    channel &&
-    (channel.channelType === "stream" || channel.channelType === "forum") &&
+    !!channel &&
+    isGroupChannel &&
     !channel.readOnly &&
     !channel.cached &&
     !channel.archived;
@@ -90,112 +150,163 @@ export function ChannelSettingsPanel({
     edit?: ChannelDetailsAction,
     editStatus?: ReactNode,
     loading = false,
-  ) => (
-    <Panel
-      as="aside"
-      aria-label="Channel settings"
-      aria-busy={loading}
-      onKeyDown={(event) => {
-        // Shift+Escape is Mark all as read, not a dismissal.
-        // Portalled menus and cards bubble here through React but own their Escape.
-        if (
-          event.key === "Escape" &&
-          !event.shiftKey &&
-          !event.defaultPrevented &&
-          event.currentTarget.contains(event.target as Node)
-        ) {
-          event.stopPropagation();
-          close();
-        }
-      }}
-    >
-      <div ref={header} className={styles.settingsPanel}>
-        {!tabbed && (
-          <PanelHeader
-            title={
-              <Tabs
-                variant="navigation"
-                label="Panel tabs"
-                value="settings"
-                onValueChange={() => {}}
-                items={[
-                  {
-                    value: "settings",
-                    label: "Channel settings",
-                    icon: <GearIcon size="1rem" />,
-                    panelId,
-                    onClose: close,
-                  },
-                ]}
-              />
-            }
-          />
-        )}
-        <div
-          id={tabbed ? undefined : panelId}
-          {...(!tabbed
-            ? { role: "tabpanel", "aria-labelledby": `${panelId}-tab` }
-            : {})}
-          className={styles.settingsContent}
-        >
-          {channel && (
-            <>
-              <div className={styles.settingsIdentity}>
-                <span className={styles.settingsIcon}>
-                  <ChannelIcon size={32} aria-hidden="true" />
-                </span>
-                <h3
-                  className={`text-heading text-primary ${styles.settingsTitle}`}
-                  aria-label={channel.name}
-                >
-                  {edit ? (
-                    <button
-                      type="button"
-                      className={styles.settingsTitleAction}
-                      aria-label="Edit channel name"
-                      disabled={edit.pending}
-                      aria-busy={edit.pending}
-                      aria-description={channel.name}
-                      aria-haspopup="dialog"
-                      onClick={(event) => edit.open(event.currentTarget)}
-                    >
-                      <span>
-                        {channel.name}
-                        {"\u2060"}
-                        <span
-                          className={styles.settingsTitlePencil}
-                          aria-hidden="true"
-                        >
-                          {edit.pending ? (
-                            <CircleNotchIcon
-                              size={16}
-                              className="motion-safe:animate-spin"
-                            />
-                          ) : (
-                            <PencilSimpleIcon size={16} />
-                          )}
+  ) => {
+    const showDescription =
+      !!channel &&
+      channel.channelType !== "solo" &&
+      channel.channelType !== "dm" &&
+      !!(channel.description || edit);
+    const canEditDescription = !!edit && !edit.pending;
+    const subtitle = channel ? channelSubtitle(channel) : undefined;
+    const showAccess =
+      !!channel?.visibility &&
+      !!openMembers &&
+      isGroupChannel &&
+      !channel.cached &&
+      !channel.archived &&
+      (channel.readOnly || details?.available);
+    const showDuration =
+      !!channel &&
+      isGroupChannel &&
+      !channel.cached &&
+      !channel.archived &&
+      !channel.metadataPending &&
+      (channel.ttlSeconds !== undefined ||
+        channel.visibility !== undefined ||
+        !!edit);
+    const showAutoJoin =
+      editable &&
+      channel.channelType === "stream" &&
+      channel.visibility === "public" &&
+      !!lifecycle &&
+      !!membership;
+    const durationValue =
+      channel?.ttlSeconds !== undefined
+        ? channelDurationLabel(channel.ttlSeconds)
+        : "Ongoing";
+    return (
+      <Panel
+        as="aside"
+        aria-label="Channel settings"
+        aria-busy={loading}
+        onKeyDown={(event) => {
+          // Shift+Escape is Mark all as read, not a dismissal.
+          // Portalled menus and cards bubble here through React but own their Escape.
+          if (
+            event.key === "Escape" &&
+            !event.shiftKey &&
+            !event.defaultPrevented &&
+            event.currentTarget.contains(event.target as Node)
+          ) {
+            event.stopPropagation();
+            close();
+          }
+        }}
+      >
+        <div ref={header} className={styles.settingsPanel}>
+          {!tabbed && (
+            <PanelHeader
+              title={
+                <Tabs
+                  variant="navigation"
+                  label="Panel tabs"
+                  value="settings"
+                  onValueChange={() => {}}
+                  items={[
+                    {
+                      value: "settings",
+                      label: "Channel settings",
+                      icon: <GearIcon size="1rem" />,
+                      panelId,
+                      onClose: close,
+                    },
+                  ]}
+                />
+              }
+            />
+          )}
+          <div
+            id={tabbed ? undefined : panelId}
+            {...(!tabbed
+              ? { role: "tabpanel", "aria-labelledby": `${panelId}-tab` }
+              : {})}
+            className={styles.settingsContent}
+          >
+            {channel && (
+              <>
+                <div className={styles.settingsIdentity}>
+                  <span className={styles.settingsIcon}>
+                    <ChannelIcon size={32} aria-hidden="true" />
+                  </span>
+                  <h3
+                    className={`text-heading text-primary ${styles.settingsTitle}`}
+                    aria-label={channel.name}
+                  >
+                    {edit ? (
+                      <button
+                        type="button"
+                        className={styles.settingsTitleAction}
+                        aria-label="Edit channel name"
+                        disabled={edit.pending}
+                        aria-busy={edit.pending}
+                        aria-description={channel.name}
+                        aria-haspopup="dialog"
+                        onClick={(event) => edit.open(event.currentTarget)}
+                      >
+                        <span>
+                          {channel.name}
+                          {"\u2060"}
+                          <span
+                            className={styles.settingsTitlePencil}
+                            aria-hidden="true"
+                          >
+                            {edit.pending ? (
+                              <CircleNotchIcon
+                                size={16}
+                                className="motion-safe:animate-spin"
+                              />
+                            ) : (
+                              editPencil
+                            )}
+                          </span>
                         </span>
-                      </span>
-                    </button>
-                  ) : (
-                    channel.name
-                  )}
-                </h3>
-              </div>
-              <dl className={styles.settingsDetails}>
-                {channel.channelType !== "solo" &&
-                  channel.channelType !== "dm" && (
-                    <SettingsDetail
-                      label="Description"
-                      value={
-                        channel.description === undefined
-                          ? "Not available"
-                          : channel.description || "No description"
-                      }
-                      content={
-                        channel.description &&
-                        session &&
-                        onOpenLink && (
+                      </button>
+                    ) : (
+                      channel.name
+                    )}
+                  </h3>
+                  {showDescription && (
+                    <div
+                      className={styles.settingsHeroDescription}
+                      data-editable={edit ? "" : undefined}
+                    >
+                      {/* biome-ignore lint/a11y/useKeyWithClickEvents: The adjacent edit button is the keyboard path for this pointer shortcut. */}
+                      {/* biome-ignore lint/a11y/noStaticElementInteractions: Keep the description and its Markdown controls outside the edit button. */}
+                      <div
+                        className={styles.settingsDescription}
+                        data-editable={canEditDescription || undefined}
+                        onClick={
+                          canEditDescription
+                            ? (event) => {
+                                const { currentTarget, target } = event;
+                                // Links, Markdown controls, and text selection keep their own behavior.
+                                if (
+                                  event.defaultPrevented ||
+                                  !(target instanceof Element) ||
+                                  !currentTarget.contains(target) ||
+                                  target.closest(
+                                    'a, button, input, [role="link"], [role="button"]',
+                                  ) ||
+                                  currentTarget.ownerDocument.getSelection()
+                                    ?.isCollapsed === false
+                                )
+                                  return;
+                                descriptionEditButton.current?.click();
+                              }
+                            : undefined
+                        }
+                      >
+                        {channel.description && session && onOpenLink ? (
                           <ChannelDescription
                             channelId={channel.id}
                             content={channel.description}
@@ -204,55 +315,100 @@ export function ChannelSettingsPanel({
                             onOpenLink={onOpenLink}
                             canOpenLink={canOpenLink}
                           />
-                        )
-                      }
-                      valueClassName={styles.settingsDescription}
-                      labelOnly
-                      actionLabel="Edit"
-                      loading={edit?.pending}
-                      onOpen={
-                        edit
-                          ? (trigger) => edit.open(trigger, "description")
-                          : undefined
-                      }
-                    />
+                        ) : channel.description ? (
+                          channel.description
+                        ) : (
+                          <span className={styles.settingsEmptyDescription}>
+                            {channel.description === undefined
+                              ? "Not available"
+                              : "No description"}
+                          </span>
+                        )}
+                      </div>
+                      {edit && (
+                        <IconButton
+                          ref={descriptionEditButton}
+                          aria-label="Edit description"
+                          title="Edit description"
+                          variant="ghost"
+                          size="sm"
+                          hint="familiar"
+                          aria-haspopup="dialog"
+                          loading={edit.pending}
+                          disabled={edit.pending}
+                          icon={editPencil}
+                          onClick={(event) =>
+                            edit.open(event.currentTarget, "description")
+                          }
+                        />
+                      )}
+                    </div>
                   )}
-                {editable &&
-                  channel.channelType === "stream" &&
-                  channel.visibility === "public" &&
-                  lifecycle &&
-                  membership && (
-                    <AutoJoinSetting
-                      key={`auto-join:${channel.id}`}
-                      channel={channel}
-                      lifecycle={lifecycle}
-                      membership={membership}
-                    />
+                  {subtitle && (
+                    <p className={styles.settingsHeroMeta}>{subtitle}</p>
                   )}
-                {channel.members && (
-                  <SettingsDetail
-                    label="Members"
-                    value={String(channel.members.length)}
-                    trailingIcon={
-                      <CaretRightIcon size={16} aria-hidden="true" />
-                    }
-                    onOpen={openMembers}
-                  />
+                </div>
+                {(channel.members ||
+                  showAccess ||
+                  showDuration ||
+                  showAutoJoin) && (
+                  <SettingsGroup>
+                    {channel.members && (
+                      <SettingsRow
+                        label="Members"
+                        value={String(channel.members.length)}
+                        onOpen={openMembers}
+                      />
+                    )}
+                    {showAccess && channel.visibility && openMembers && (
+                      <AccessRow
+                        access={generalAccessValue({
+                          visibility: channel.visibility,
+                          joinRole: channel.joinRole,
+                        })}
+                        canChange={!!edit}
+                        onOpen={openMembers}
+                      />
+                    )}
+                    {showDuration && (
+                      <SettingsRow
+                        label="Duration"
+                        value={durationValue}
+                        actionLabel="Edit"
+                        loading={edit?.pending}
+                        onOpen={
+                          edit
+                            ? (trigger) => edit.open(trigger, "duration")
+                            : undefined
+                        }
+                      />
+                    )}
+                    {showAutoJoin && (
+                      <AutoJoinSetting
+                        key={`auto-join:${channel.id}`}
+                        channel={channel}
+                        lifecycle={lifecycle}
+                        membership={membership}
+                      />
+                    )}
+                  </SettingsGroup>
                 )}
-                <ChannelIdDetail key={channel.id} id={channel.id} />
-              </dl>
-            </>
-          )}
-          {editStatus}
-          {setupTools}
-          <details className={styles.settingsDiagnostics}>
-            <summary>Diagnostics</summary>
-            <div className={styles.settingsTools}>{children}</div>
-          </details>
+              </>
+            )}
+            {editStatus}
+            {setupTools}
+            {channel && <ChannelIdFooter key={channel.id} id={channel.id} />}
+            {diagnosticsAvailable && (
+              <details className={styles.settingsDiagnostics}>
+                <summary>Diagnostics</summary>
+                <div className={styles.settingsTools}>{children}</div>
+              </details>
+            )}
+          </div>
         </div>
-      </div>
-    </Panel>
-  );
+      </Panel>
+    );
+  };
   return editable && details?.available ? (
     <ChannelDetailsEditor
       channel={channel}
@@ -295,8 +451,6 @@ function AutoJoinSetting({
   if (error && !!channel.autoJoin === error.enabled) setError(undefined);
   const operation = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => operation.current?.abort(), []);
-  const control = useId();
-  const description = useId();
   const alert = useId();
   if (!managesCommunity(role)) return null;
   const disabled = pending || !lifecycle.available;
@@ -335,36 +489,25 @@ function AutoJoinSetting({
       if (!controller.signal.aborted) setPending(false);
     }
   };
-  // A row of the details list: the label is its term, and the description,
-  // switch and any error are its definition.
   return (
-    <div
-      className={styles.settingsSwitch}
-      data-disabled={disabled || undefined}
-    >
-      <dt>
-        <label htmlFor={control}>Starter channel for new members</label>
-      </dt>
-      <dd>
-        <span id={description}>
-          New community members are added to this channel automatically.
-        </span>
-        <Switch
-          id={control}
-          aria-label="Starter channel for new members"
-          aria-describedby={error ? `${description} ${alert}` : description}
-          checked={!!channel.autoJoin}
-          disabled={disabled}
-          aria-busy={pending || undefined}
-          onCheckedChange={(enabled) => void toggle(enabled)}
-        />
-        {error && (
+    <SwitchPreferenceRow
+      icon={<SparklesIcon size={16} />}
+      label="Starter channel"
+      description="New community members are added to this channel automatically."
+      aria-label="Starter channel for new members"
+      aria-describedby={error ? alert : undefined}
+      checked={!!channel.autoJoin}
+      disabled={disabled}
+      aria-busy={pending || undefined}
+      onCheckedChange={(enabled) => void toggle(enabled)}
+      feedback={
+        error && (
           <p id={alert} role="alert" className="text-danger">
             {error.message}
           </p>
-        )}
-      </dd>
-    </div>
+        )
+      }
+    />
   );
 }
 
@@ -410,144 +553,124 @@ function ChannelDescription({
   );
 }
 
-/** A native button's hit area covers the row without nesting controls or losing list semantics. */
-function SettingsDetail({
-  label,
-  value,
-  content,
-  valueClassName,
-  feedback,
-  actionLabel,
-  actionIcon = <PencilSimpleIcon size={14} />,
-  trailingIcon,
+/** Shows who can access the channel; Members changes it for people who can edit. */
+function AccessRow({
+  access,
+  canChange,
   onOpen,
-  hasPopup = "dialog",
-  disabled = false,
-  loading = false,
-  labelOnly = false,
-  renderAction = (action) => action,
 }: {
-  label: string;
-  /** Plain value; also describes a whole-row action. */
-  value: string;
-  /** Rendered in place of `value` when present. */
-  content?: ReactNode;
-  valueClassName?: string | undefined;
-  feedback?: ReactNode;
-  actionLabel?: string | undefined;
-  actionIcon?: ReactNode;
-  trailingIcon?: ReactNode;
-  hasPopup?: "dialog" | false;
-  disabled?: boolean;
-  loading?: boolean | undefined;
-  /** Only the label opens the action, so the value's own links stay usable. */
-  labelOnly?: boolean;
-  renderAction?(action: ReactElement<ComponentProps<"button">>): ReactNode;
-  onOpen?: ((trigger: HTMLButtonElement) => void) | undefined;
+  access: GeneralAccess;
+  canChange: boolean;
+  onOpen(trigger: HTMLButtonElement): void;
 }) {
+  const { label } = generalAccessOptions[access];
   return (
-    <div>
-      <dt>
-        {onOpen
-          ? renderAction(
-              <button
-                type="button"
-                className={
-                  labelOnly
-                    ? `${styles.settingsDetailAction} ${styles.settingsLabelAction}`
-                    : styles.settingsDetailAction
-                }
-                aria-label={
-                  actionLabel
-                    ? `${actionLabel} ${label.toLowerCase()}`
-                    : `View ${label.toLowerCase()}`
-                }
-                aria-description={labelOnly ? undefined : value}
-                aria-haspopup={hasPopup}
-                disabled={loading}
-                aria-busy={loading || undefined}
-                aria-disabled={disabled || undefined}
-                onClick={(event) => {
-                  if (!disabled && !loading) onOpen(event.currentTarget);
-                }}
-              >
-                <span className={styles.settingsDetailLabel}>
-                  <span>{label}</span>
-                  {!trailingIcon && (
-                    <span
-                      className={styles.settingsDetailIcon}
-                      aria-hidden="true"
-                    >
-                      {loading ? (
-                        <CircleNotchIcon
-                          size={14}
-                          className="motion-safe:animate-spin"
-                        />
-                      ) : (
-                        actionIcon
-                      )}
-                    </span>
-                  )}
-                </span>
-                {trailingIcon}
-              </button>,
-            )
-          : label}
-      </dt>
-      <dd className={valueClassName}>
-        {content || value}
-        {feedback}
-      </dd>
-    </div>
+    <SettingsRow
+      label="Access"
+      value={label}
+      valueIcon={
+        access === "private" ? (
+          <LockIcon size={14} aria-hidden="true" />
+        ) : undefined
+      }
+      actionLabel="Change"
+      onOpen={canChange ? onOpen : undefined}
+    />
   );
 }
 
-function ChannelIdDetail({ id }: { id: string }) {
-  const [state, setState] = useState<"idle" | "copying" | "copied" | "failed">(
-    "idle",
+/** Displays a setting and makes the whole row actionable when it can open a dialog. */
+function SettingsRow({
+  label,
+  value,
+  valueIcon,
+  actionLabel,
+  loading = false,
+  onOpen,
+}: {
+  label: string;
+  value: string;
+  valueIcon?: ReactNode;
+  actionLabel?: string | undefined;
+  loading?: boolean | undefined;
+  onOpen?: ((trigger: HTMLButtonElement) => void) | undefined;
+}) {
+  const trailing = (
+    <span className={styles.settingsRowValue}>
+      {valueIcon}
+      <span>{value}</span>
+      {onOpen && (
+        <span className={styles.settingsRowChevron} aria-hidden="true">
+          {loading ? (
+            <CircleNotchIcon size={14} className="motion-safe:animate-spin" />
+          ) : (
+            <CaretRightIcon size={16} />
+          )}
+        </span>
+      )}
+    </span>
   );
-  const [feedbackOpen, setFeedbackOpen] = useState(false);
-  async function copy() {
-    setFeedbackOpen(false);
-    setState("copying");
-    try {
-      await writeClipboardText(id);
-      setState("copied");
-      setFeedbackOpen(true);
-    } catch {
-      setState("failed");
+  if (!onOpen) {
+    return <PreferenceRow title={label} trailing={trailing} />;
+  }
+  return (
+    <PreferenceRow
+      title={label}
+      loading={loading}
+      aria-label={
+        actionLabel
+          ? `${actionLabel} ${label.toLowerCase()}`
+          : `View ${label.toLowerCase()}`
+      }
+      aria-description={value}
+      aria-haspopup="dialog"
+      onClick={(event) => onOpen(event.currentTarget)}
+      trailing={trailing}
+    />
+  );
+}
+
+function ChannelIdFooter({ id }: { id: string }) {
+  const { copied, pending, copy, status } = useCopyFeedback();
+  const [failed, setFailed] = useState(false);
+  async function handleCopy() {
+    setFailed(false);
+    if ((await copy(() => writeClipboardText(id))) === "failed") {
+      setFailed(true);
     }
   }
   return (
-    <SettingsDetail
-      label="Channel ID"
-      value={id}
-      valueClassName={styles.settingsId}
-      feedback={
-        state === "failed" && (
+    <div className={styles.settingsFooter}>
+      <Button
+        variant="ghost"
+        size="row"
+        shape="control"
+        aria-label="Copy channel id"
+        aria-description={id}
+        aria-haspopup="false"
+        disabled={pending}
+        focusableWhenDisabled
+        onClick={() => void handleCopy()}
+      >
+        <span className={styles.settingsFooterContent}>
+          <span className={styles.settingsFooterCopy}>
+            <span>Channel ID</span>
+            <span className={styles.settingsFooterValue}>{id}</span>
+          </span>
+          <span className={styles.settingsDetailIcon} aria-hidden="true">
+            {copied ? <CheckIcon size={14} /> : <CopyIcon size={14} />}
+          </span>
+        </span>
+      </Button>
+      {status}
+      {failed && (
+        <div className={styles.settingsFooterError}>
           <p role="alert" className="text-danger">
-            Couldn’t copy channel ID. Try again.
+            Couldn’t copy channel ID. Copy it below or try again.
           </p>
-        )
-      }
-      actionLabel="Copy"
-      actionIcon={<CopyIcon size={14} />}
-      hasPopup={false}
-      disabled={state === "copying"}
-      onOpen={() => void copy()}
-      renderAction={(action) => (
-        <Tooltip
-          open={state === "copied" && feedbackOpen}
-          closeOnClick={false}
-          onOpenChange={(open) => {
-            if (!open) setFeedbackOpen(false);
-          }}
-          disableHoverablePopup
-          content={<span role="status">Channel ID copied</span>}
-        >
-          {action}
-        </Tooltip>
+          <code className={styles.settingsFooterFallback}>{id}</code>
+        </div>
       )}
-    />
+    </div>
   );
 }

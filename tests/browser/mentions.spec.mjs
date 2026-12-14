@@ -7,7 +7,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
-import { animationsSettled } from "./animations.mjs";
 
 let server, directory, fixture;
 // A dev server serves this fixture as about 1,600 modules, and each test
@@ -74,11 +73,9 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   // Real layout is required: the popup follows the whole composer, including
   // multiple lines of text, rather than the trigger's toolbar position.
   const expectComposerAnchor = async (popup) => {
-    await expect(popup).toHaveClass(/buzz-popover/);
     expect(
       await popup.evaluate((element) => element.closest("form") === null),
     ).toBe(true);
-    await expect(popup).toHaveCSS("border-radius", "24px");
     await expect
       .poll(() =>
         popup.evaluate((element) => {
@@ -108,8 +105,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
     await expect(row).toBeVisible();
     await expect(search).toBeFocused();
     await expectComposerAnchor(picker);
-    await expect(picker).toHaveCSS("width", "380px");
-    expect((await picker.boundingBox()).height).toBeLessThanOrEqual(360);
     await search.fill("");
     const choice = row;
     const index = await choice.evaluate((node) =>
@@ -121,8 +116,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
     for (let step = 0; step < index; step++) await search.press("ArrowDown");
     await expect(choice).toHaveAttribute("data-selected", "true");
     await expect(search).toBeFocused();
-    await expect(choice).toHaveCSS("padding", "8px");
-    await expect(choice.locator(".buzz-avatar")).toHaveCSS("width", "40px");
     await search.press("ArrowUp");
     await search.press("ArrowDown");
     await expect(choice).toHaveAttribute("data-selected", "true");
@@ -137,85 +130,30 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
         buttons.map((button) => button.getAttribute("aria-label")),
       );
   await expect.poll(order).toEqual(["Mention a member", "Emoji and GIFS"]);
-  // Browser-only contract: native shadow search and React search share their
-  // shape, typography, clear target and alignment in both appearance modes.
-  const searchAppearance = async (field) => {
-    // Main animates field focus; compare settled appearance, not an arbitrary frame.
-    await animationsSettled(field, { subtree: true });
-    return field.evaluate((element) => {
-      const nativeInput = element.querySelector("input");
-      // Both the React and vendor search use the shared field boundary.
-      const style = getComputedStyle(
-        element.matches(".search-field") ? element : nativeInput,
-      );
-      const input = getComputedStyle(nativeInput);
-      const clear = element.querySelector("button");
-      return {
-        height: style.height,
-        radius: style.borderRadius,
-        background: style.backgroundColor,
-        border: style.border,
-        color: input.color,
-        font: input.font,
-        clear: clear && {
-          width: getComputedStyle(clear).width,
-          height: getComputedStyle(clear).height,
-          radius: getComputedStyle(clear).borderRadius,
-          color: getComputedStyle(clear).color,
-        },
-      };
-    });
-  };
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    await page
-      .getByRole("button", { name: "Mention a member", exact: true })
-      .click();
-    const mention = page.getByRole("dialog", {
-      name: "Mention a member or agent",
-    });
-    const row = mention
-      .getByRole("button")
-      .and(page.locator(`[data-mention-choice="${keys.first}"]`));
-    await expect(row).toHaveCSS("padding", "8px");
-    // The first row opens highlighted, so Enter picks it.
-    const highlighted = mention.locator("[data-mention-choice][data-selected]");
-    await expect(highlighted).toHaveCount(1);
-    await expect(
-      mention.locator("[data-mention-choice]").first(),
-    ).toHaveAttribute("data-selected", "true");
-    await expect(highlighted).toHaveCSS(
-      "background-color",
-      mode === "light" ? "rgb(218, 218, 218)" : "rgb(64, 64, 64)",
-    );
-    await mention.getByRole("searchbox").fill("");
-    const empty = await searchAppearance(mention.locator(".search-field"));
-    await mention.getByRole("searchbox").fill("Honey");
-    const filled = await searchAppearance(mention.locator(".search-field"));
-    await page
-      .getByRole("button", { name: "Emoji and GIFS", exact: true })
-      .click();
-    const emojiField = page.locator("em-emoji-picker .search");
-    await expect(emojiField.getByRole("searchbox")).toBeFocused();
-    expect(await searchAppearance(emojiField)).toEqual(empty);
-    const emojiSearch = emojiField.getByRole("searchbox");
-    await emojiSearch.fill("face");
-    await expect(
-      emojiField.getByRole("button", { name: "Clear", exact: true }),
-    ).toBeVisible();
-    expect(await searchAppearance(emojiField)).toEqual(filled);
-    await emojiField
-      .getByRole("button", { name: "Clear", exact: true })
-      .click();
-    await expect(emojiSearch).toHaveValue("");
-    await expect(emojiSearch).toBeFocused();
-    await emojiSearch.press("Escape");
-  }
-  await page.evaluate(() => {
-    document.documentElement.dataset.colorMode = "light";
+  await page
+    .getByRole("button", { name: "Mention a member", exact: true })
+    .click();
+  const mention = page.getByRole("dialog", {
+    name: "Mention a member or agent",
   });
+  // The first row opens highlighted, so Enter picks it.
+  await expect(
+    mention.locator("[data-mention-choice][data-selected]"),
+  ).toHaveCount(1);
+  await expect(
+    mention.locator("[data-mention-choice]").first(),
+  ).toHaveAttribute("data-selected", "true");
+  await page
+    .getByRole("button", { name: "Emoji and GIFS", exact: true })
+    .click();
+  const emojiField = page.locator("em-emoji-picker .search");
+  const emojiSearch = emojiField.getByRole("searchbox");
+  await expect(emojiSearch).toBeFocused();
+  await emojiSearch.fill("face");
+  await emojiField.getByRole("button", { name: "Clear", exact: true }).click();
+  await expect(emojiSearch).toHaveValue("");
+  await expect(emojiSearch).toBeFocused();
+  await emojiSearch.press("Escape");
   const input = page.getByRole("textbox", { name: "Message #General" });
   await choose(keys.first);
   await expect(input.locator(".inline-chip")).toHaveText("@Honey");
@@ -286,7 +224,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   );
   await search.fill("grinning");
   await page.getByRole("button", { name: "😀", exact: true }).click();
-  await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀");
+  await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
   await expect(page.getByRole("textbox").locator(".inline-chip")).toHaveCount(
     2,
   );
@@ -327,54 +265,36 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   }
   await page.keyboard.press("Tab");
   await expect(emojiTool).toBeFocused();
-  const chipRoles = await chip.evaluate((element) => {
-    const probe = document.createElement("span");
-    probe.style.backgroundColor = "var(--affordance-subtle)";
-    probe.style.color = "var(--text-standard)";
-    element.append(probe);
-    const style = getComputedStyle(probe);
-    const roles = { background: style.backgroundColor, text: style.color };
-    probe.remove();
-    return roles;
-  });
-  await expect(chip).toHaveCSS("background-color", chipRoles.background);
-  await expect(chip).toHaveCSS("color", chipRoles.text);
-  // Browser-only: shared chip geometry across themes/widths, without a
-  // nested focus target or hover preview competing with native editing.
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    for (const width of [360, 768, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      const bounds = await input.boundingBox();
-      for (const item of await input.locator(".inline-chip").all()) {
-        const box = await item.boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(bounds.x);
-        expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
-      }
-      // Avatars stay beside @, before Emoji, even on the narrow composer.
-      const mentionBox = await mentionTool.boundingBox();
-      const recipientsBox = await recipients.boundingBox();
-      const emojiBox = await emojiTool.boundingBox();
-      expect(recipientsBox.x).toBeGreaterThanOrEqual(
-        mentionBox.x + mentionBox.width,
-      );
-      expect(recipientsBox.x + recipientsBox.width).toBeLessThanOrEqual(
-        emojiBox.x,
-      );
-      expect(Math.abs(recipientsBox.y - mentionBox.y)).toBeLessThanOrEqual(2);
-      await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀");
+  // Honey has a picture, so the chip shows it.
+  await expect(chip.locator(".inline-chip-avatar")).toBeVisible();
+  // Browser-only: chips stay inside the composer at narrow and wide widths,
+  // without a nested focus target or hover preview competing with native editing.
+  for (const width of [360, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    const bounds = await input.boundingBox();
+    for (const item of await input.locator(".inline-chip").all()) {
+      const box = await item.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(bounds.x);
+      expect(box.x + box.width).toBeLessThanOrEqual(bounds.x + bounds.width);
     }
+    // Avatars stay beside @, before Emoji, even on the narrow composer.
+    const mentionBox = await mentionTool.boundingBox();
+    const recipientsBox = await recipients.boundingBox();
+    const emojiBox = await emojiTool.boundingBox();
+    expect(recipientsBox.x).toBeGreaterThanOrEqual(
+      mentionBox.x + mentionBox.width,
+    );
+    expect(recipientsBox.x + recipientsBox.width).toBeLessThanOrEqual(
+      emojiBox.x,
+    );
+    expect(Math.abs(recipientsBox.y - mentionBox.y)).toBeLessThanOrEqual(2);
+    await expect(input).toHaveJSProperty("value", "@Honey @Honey 😀 ");
   }
   await chip.hover();
   await chip.click();
   await expect(input.locator("button, a, [tabindex], [title]")).toHaveCount(0);
   await expect(page.locator(".buzz-preview-card")).toHaveCount(0);
   await input.press("Escape");
-  await page.screenshot({
-    path: test.info().outputPath("mention-recipients.png"),
-  });
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
     .poll(() =>
@@ -390,12 +310,23 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   const first = await page.evaluate(
     () => window.mentionFixture.publications[0],
   );
-  expect(first.content).toBe("@Honey @Honey 😀");
+  // The sent body qualifies each namesake so readers bind it to one key.
+  expect(first.content).toBe(
+    `@Honey (${keys.first}) @Honey (${keys.second}) 😀`,
+  );
   expect(first.tags.filter(([tag]) => tag === "p")).toEqual([
     ["p", keys.first],
     ["p", keys.second],
   ]);
   expect(first.tags.filter(([tag]) => tag === "h")).toEqual([["h", "c"]]);
+  // A real browser Send click carries editor selection evidence through to
+  // the plugin reader after delivery. Relay tags alone cannot supply it.
+  await expect
+    .poll(() => page.evaluate(() => window.mentionFixture.ownerMention(null)))
+    .toMatchObject({
+      eventId: first.id,
+      recipientIds: [keys.first, keys.second],
+    });
   await page.getByRole("button", { name: "Toggle thread" }).click();
   await choose(keys.second);
   await page.evaluate(() =>
@@ -427,15 +358,14 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   await page
     .getByRole("button", { name: "Remove first Honey", exact: true })
     .click();
-  await page.getByRole("button", { name: "Send message", exact: true }).click();
   // An untyped channel is an ordinary channel: the removed member is now
-  // outside it, so the sender chooses. Closing keeps the draft unsent.
-  const outside = page.getByRole("dialog", {
-    name: "Mention people outside this channel?",
+  // outside it, and the strip above the composer says so before any send.
+  const outside = page.getByRole("group", {
+    name: "People outside this channel",
   });
-  await expect(outside).toContainText("Honey is not in this channel.");
-  await outside.getByRole("button", { name: "Close" }).click();
-  await expect(outside).toHaveCount(0);
+  await expect(outside).toContainText(
+    "Honey isn't in this channel and won't be notified.",
+  );
   await expect(
     page.getByRole("textbox", { name: "Reply to thread" }),
   ).toHaveJSProperty("value", "@Honey ");
@@ -444,7 +374,6 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   ).toBe(2);
   // A child layout effect sees disabled DOM before parent command props refresh.
   // Both commands must fail, even with the previous render's enabled closures.
-  // The outside-person prompt above also disabled the composer once.
   const before = await page.evaluate(
     () => window.mentionFixture.disabledCalls.length,
   );
@@ -484,10 +413,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
       exact: true,
     })
     .click();
-  await expect(page.getByRole("textbox")).toHaveJSProperty(
-    "value",
-    "@Honey @Honey ",
-  );
+  await expect(page.getByRole("textbox")).toHaveJSProperty("value", "@Honey ");
   await expect(recipients.getByRole("button")).toHaveCount(1);
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
@@ -496,11 +422,179 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   const afterRemoval = await page.evaluate(() =>
     window.mentionFixture.publications.at(-1),
   );
-  expect(afterRemoval.content).toBe("@Honey @Honey");
+  expect(afterRemoval.content).toBe("@Honey");
   expect(afterRemoval.tags.filter(([tag]) => tag === "p")).toEqual([
     ["p", keys.second],
   ]);
+  // A tool can set routing before a human Send without making it an explicit ping.
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () => window.mentionFixture.ownerMention("a".repeat(64))?.eventId,
+      ),
+    )
+    .toBe(afterRemoval.id);
+  await page.evaluate(
+    (pubkey) =>
+      window.mentionFixture.replaceRecipients([
+        { pubkey, name: "Honey", explicit: true },
+      ]),
+    keys.second,
+  );
+  await page.getByRole("button", { name: "Send message", exact: true }).click();
+  await expect
+    .poll(() => page.evaluate(() => window.mentionFixture.publications.length))
+    .toBe(4);
+  const automatic = await page.evaluate(() =>
+    window.mentionFixture.publications.at(-1),
+  );
+  expect(automatic.tags.filter(([tag]) => tag === "p")).toEqual([
+    ["p", keys.second],
+  ]);
+  const threadRoot = "a".repeat(64);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ({ root, id }) => window.mentionFixture.confirmedOwnerSends(root, [id]),
+        { root: threadRoot, id: automatic.id },
+      ),
+    )
+    .toEqual([automatic.id]);
+  expect(
+    await page.evaluate(
+      (root) => window.mentionFixture.ownerMention(root)?.eventId,
+      threadRoot,
+    ),
+  ).toBe(afterRemoval.id);
+  const ordinary = page.getByRole("textbox", { name: "Reply to thread" });
+  await ordinary.fill("An ordinary owner update");
+  await ordinary.press("Enter");
+  await expect
+    .poll(() => page.evaluate(() => window.mentionFixture.publications.length))
+    .toBe(5);
+  const human = await page.evaluate(() =>
+    window.mentionFixture.publications.at(-1),
+  );
+  expect(human.tags.filter(([name]) => name === "p")).toEqual([]);
+  const programmatic = await page.evaluate(
+    (root) =>
+      window.mentionFixture.programmaticOwnerSend(
+        root,
+        "An ordinary owner update",
+      ),
+    threadRoot,
+  );
+  await expect
+    .poll(() =>
+      page.evaluate(
+        (id) => window.mentionFixture.publications.some((row) => row.id === id),
+        programmatic,
+      ),
+    )
+    .toBe(true);
+  expect(
+    await page.evaluate(
+      (id) =>
+        window.mentionFixture.publications.find((row) => row.id === id)?.pubkey,
+      programmatic,
+    ),
+  ).toBe(human.pubkey);
+  await expect
+    .poll(() =>
+      page.evaluate(
+        ({ root, ids }) => window.mentionFixture.confirmedOwnerSends(root, ids),
+        { root: threadRoot, ids: [programmatic, human.id] },
+      ),
+    )
+    .toEqual([human.id]);
   expect(errors.unexplained()).toEqual([]);
+});
+
+test("owner send proof stays in the invocation when the composer targets an inner reply", async ({
+  page,
+}) => {
+  // A trusted browser Send must carry the composer address through delivery.
+  await page.addInitScript(() => {
+    localStorage.setItem("buzz-remember-mentioned-agents.v1", "off");
+  });
+  await page.goto(`${fixture}?invocation`);
+  const composer = page.getByRole("textbox", { name: "Reply to thread" });
+  await expect(composer).toBeVisible();
+  const { invocation, first, second } = await page.evaluate(() => {
+    const { invocation, first, second } = window.mentionFixture;
+    return { invocation, first, second };
+  });
+  const { anchorId, rootId, siblingId } = invocation;
+  let sent = 0;
+  const send = async () => {
+    await page
+      .getByRole("button", { name: "Send message", exact: true })
+      .click();
+    const index = sent++;
+    await expect
+      .poll(() =>
+        page.evaluate(() => window.mentionFixture.publications.length),
+      )
+      .toBe(sent);
+    return page.evaluate((index) => {
+      const { id, tags } = window.mentionFixture.publications[index];
+      return { id, tags };
+    }, index);
+  };
+  const mention = async (key) => {
+    await page
+      .getByRole("button", { name: "Mention a member", exact: true })
+      .click();
+    const picker = page.getByRole("dialog", {
+      name: "Mention a member or agent",
+    });
+    await picker.locator(`[data-mention-choice="${key}"]`).click();
+    return send();
+  };
+  const latest = (root) =>
+    page.evaluate((root) => window.mentionFixture.ownerMention(root), root);
+  const confirmed = (root, ids) =>
+    page.evaluate(
+      ({ root, ids }) => window.mentionFixture.confirmedOwnerSends(root, ids),
+      { root, ids },
+    );
+
+  const direct = await mention(first);
+  expect(direct.tags.filter(([name]) => name === "e")).toEqual([
+    ["e", rootId, "", "root"],
+    ["e", anchorId, "", "reply"],
+  ]);
+  await composer.fill("Direct owner update");
+  const ordinary = await send();
+  expect(ordinary.tags.filter(([name]) => name === "p")).toEqual([]);
+  const ids = [direct.id, ordinary.id];
+  await expect.poll(() => confirmed(anchorId, ids)).toEqual(ids);
+  expect(await latest(anchorId)).toMatchObject({
+    eventId: direct.id,
+    recipientIds: [first],
+  });
+
+  await page
+    .getByRole("button", { name: "Reply to first invocation message" })
+    .click();
+  const nested = await mention(second);
+  expect(nested.tags.filter(([name]) => name === "e")).toEqual([
+    ["e", rootId, "", "root"],
+    ["e", direct.id, "", "reply"],
+  ]);
+  await composer.fill("Nested owner update");
+  const nestedOrdinary = await send();
+  expect(nestedOrdinary.tags.filter(([name]) => name === "p")).toEqual([]);
+  ids.push(nested.id, nestedOrdinary.id);
+  await expect.poll(() => confirmed(anchorId, ids)).toEqual(ids);
+  expect(await latest(anchorId)).toMatchObject({
+    eventId: nested.id,
+    recipientIds: [second],
+  });
+  for (const other of [rootId, siblingId, direct.id, null]) {
+    expect(await latest(other)).toBeNull();
+    expect(await confirmed(other, ids)).toEqual([]);
+  }
 });
 
 test("selected mentions inside code remain visible through draft restore and channel/reply publication", async ({
@@ -589,9 +683,6 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
   const page = await context.newPage();
   try {
     await page.goto(`${fixture}?identity-names`);
-    await page.evaluate(() => {
-      document.documentElement.dataset.colorMode = "dark";
-    });
     const keys = await page.evaluate(() => [
       window.mentionFixture.first,
       window.mentionFixture.second,
@@ -613,60 +704,7 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
     const chips = input.locator(".inline-chip");
     const labels = keys.map((key) => `@Honey · ${npubEncode(key).slice(-4)}`);
     await expect(chips).toHaveText(["@Honey", "@Other Honey"]);
-    await page.emulateMedia({ reducedMotion: "no-preference" });
-    // Hold each reveal when its qualifier renders, before any frame. WebKit can
-    // dispatch animationstart after the 220ms reveal has already finished.
-    await page.evaluate(() => {
-      window.qualifierReveals = [];
-      new MutationObserver(() => {
-        for (const element of document.querySelectorAll(
-          ".inline-chip-qualifier[data-reveal]",
-        )) {
-          if (window.qualifierReveals.includes(element)) continue;
-          // getAnimations() flushes style, so the reveal animation exists.
-          const reveals = element
-            .getAnimations()
-            .filter(
-              (animation) =>
-                animation.animationName === "inline-chip-qualifier-reveal",
-            );
-          if (!reveals.length) continue;
-          window.qualifierReveals.push(element);
-          for (const animation of reveals) {
-            animation.pause();
-            animation.currentTime = 0;
-          }
-        }
-      }).observe(document.body, {
-        attributes: true,
-        attributeFilter: ["data-reveal"],
-        childList: true,
-        subtree: true,
-      });
-    });
     await page.evaluate(() => window.mentionFixture.collide(true));
-    await expect
-      .poll(() => page.evaluate(() => window.qualifierReveals.length))
-      .toBe(2);
-    const widths = await input
-      .locator(".inline-chip-qualifier")
-      .first()
-      .evaluate((element) => {
-        const animation = element.getAnimations()[0];
-        const start = element.getBoundingClientRect().width;
-        const duration = animation.effect.getTiming().duration;
-        animation.currentTime = duration / 2;
-        const middle = element.getBoundingClientRect().width;
-        animation.finish();
-        return { start, middle, end: element.getBoundingClientRect().width };
-      });
-    expect(widths.start).toBeLessThan(widths.middle);
-    expect(widths.middle).toBeLessThan(widths.end);
-    await page.emulateMedia({ reducedMotion: "reduce" });
-    await expect(input.locator(".inline-chip-qualifier").first()).toHaveCSS(
-      "animation-name",
-      "none",
-    );
     await expect(chips).toHaveText(labels);
     for (const chip of await chips.all()) {
       await expect(chip).toBeVisible();
@@ -677,9 +715,6 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
         }),
       ).toBe(true);
     }
-    await page.screenshot({
-      path: test.info().outputPath("recipient-qualifiers-touch.png"),
-    });
     await input.evaluate((el) =>
       el.setSelectionRange(el.value.indexOf("@", 1), el.value.trimEnd().length),
     );

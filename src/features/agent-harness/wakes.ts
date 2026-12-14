@@ -9,6 +9,7 @@ import {
   watchPrompt,
 } from "./attention-prompt";
 import type { AgentHandle, Trigger, TurnResult } from "../agents/service";
+import { pluginInstructions } from "./plugin-instructions";
 
 export type WakeTrigger = Exclude<
   Trigger,
@@ -39,7 +40,7 @@ export async function wake(
   if (!current()) return { ok: true };
   try {
     const result = await runOnce(`${trigger.type}/${id}`, () =>
-      wakePrompt(agent, trigger, id, current),
+      wakePrompt(agent, trigger, id, current, { standalone: true }),
     );
     if (!result.ok)
       console.warn(
@@ -53,13 +54,17 @@ export async function wake(
   }
 }
 
-/** The prompt for a wake as its watch or timer now is, with the end-of-turn
- * review, or undefined when it should no longer run. */
+/** Builds the wake prompt, or returns undefined when the wake should no longer run.
+ * Standalone wakes include plugin instructions and the Attention review. */
 export async function wakePrompt(
   agent: AgentHandle,
   trigger: WakeTrigger,
   id: string,
   stillCurrent: () => boolean,
+  {
+    standalone = false,
+    includeReview = standalone,
+  }: Readonly<{ standalone?: boolean; includeReview?: boolean }> = {},
 ) {
   const { attention } = agent;
   if (!stillCurrent()) return undefined;
@@ -96,6 +101,7 @@ export async function wakePrompt(
             conversation: !!current.channel,
             event: trigger.event,
             ...(trigger.classifier ? { classifier: trigger.classifier } : {}),
+            owner: agent.owner,
           })
         : trigger.type === "catch-up"
           ? catchUpPrompt({
@@ -105,6 +111,7 @@ export async function wakePrompt(
               conversation: !!current.channel,
               events: trigger.events,
               skipped: !!trigger.skipped,
+              owner: agent.owner,
             })
           : timerPrompt({
               id,
@@ -115,5 +122,12 @@ export async function wakePrompt(
               conversation: current.type === "timer" && !!current.channel,
             });
   // Asked again: the attention can change while it is read.
-  return stillCurrent() ? `${text}\n\n${ATTENTION_REVIEW}` : undefined;
+  if (!stillCurrent()) return undefined;
+  return [
+    text,
+    standalone ? pluginInstructions(agent.instructions?.()) : undefined,
+    includeReview ? ATTENTION_REVIEW : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n\n");
 }

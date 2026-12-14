@@ -23,7 +23,6 @@ function DraftSettings({
   save,
   settingsSection,
   settingsHost,
-  settingsContent,
 }: AgentViewProps<{ reply: string }>) {
   const form = useId();
   const [value, setValue] = useState(agent.config.reply);
@@ -55,7 +54,6 @@ function DraftSettings({
         />
       </label>
       {error && <p role="alert">{error}</p>}
-      {settingsSection !== "identity" && settingsContent}
       <AgentSaveButton
         form={form}
         disabled={
@@ -101,6 +99,7 @@ function editingFixture(split: boolean, save = vi.fn(async () => {})) {
       classifier: () => "unavailable",
       memberships: () => [],
       configHistory: () => undefined,
+      memoryEditable: () => false,
       addedTabs: () => [],
       registerTab: () => {},
       controlAttention: () => {},
@@ -410,6 +409,7 @@ it.each(["here", "hosted"] as const)(
             subscribe: () => () => {},
             memberships: () => [],
             configHistory: () => undefined,
+            memoryEditable: () => false,
             addedTabs: () => [],
             registerTab: () => {},
             controlAttention: () => {},
@@ -459,49 +459,6 @@ it.each(["here", "hosted"] as const)(
   },
 );
 
-it("leaves History out of the agent page tabs", () => {
-  const agent: Agent = {
-    key: "a".repeat(64),
-    pubkey: "a".repeat(64),
-    name: "Ada",
-    place: "here",
-    type: "test",
-    owner: "c".repeat(64),
-    relay: "wss://example.com",
-    config: {},
-    attention: {},
-    skipped: {},
-    timers: {},
-    attentionEnabled: true,
-  };
-  const history = { read: async () => [], sides: [], revise: vi.fn() };
-  render(
-    <AgentTabs
-      agents={
-        {
-          save: vi.fn(),
-          configHistory: () => history,
-          addedTabs: () => [],
-          registerTab: () => {},
-          controlAttention: () => {},
-          snapshot: () => ({ agents: [agent] }),
-          subscribe: () => () => {},
-        } as unknown as Agents
-      }
-      agent={agent}
-      type={undefined}
-      channels={[]}
-      memories={undefined}
-      settingsHost={{ typeControl: () => <p>Provider</p> }}
-      settingsContent={<p>Agent settings</p>}
-    />,
-    { wrapper: ToastProvider },
-  );
-  expect(
-    screen.queryByRole("tab", { name: "History" }),
-  ).not.toBeInTheDocument();
-});
-
 it("places plugin tabs after Activity and before Settings", () => {
   const { props } = editingFixture(true);
   const Page = () => <p />;
@@ -524,6 +481,7 @@ it("places plugin tabs after Activity and before Settings", () => {
       agents={
         {
           ...props.agents,
+          memoryEditable: () => false,
           addedTabs: () => [
             {
               id: "watching",
@@ -563,4 +521,133 @@ it("restores Settings on the first commit without briefly selecting Identity", (
   }
   render(<Probe />);
   expect(selected).toEqual(["Settings"]);
+});
+
+function recoveryFixture(split = false) {
+  const { props } = editingFixture(split);
+  const expected = {
+    channel: "9b353519-f4fe-4757-aef4-bec6cc0ae54c",
+    d: "settings",
+    type: "buzz.agent.settings" as const,
+  };
+  const head = {
+    kind: 45010,
+    id: "broken",
+    pubkey: props.agent.pubkey,
+    sig: "",
+    created_at: 1,
+    tags: [
+      ["ar", "1"],
+      ["h", expected.channel],
+      ["d", expected.d],
+      ["type", expected.type],
+      ["op", "create"],
+      ["title", "Agent settings"],
+    ],
+    content: JSON.stringify({
+      version: 1,
+      agentType: props.agent.type,
+      settings: { scope: "community" },
+    }),
+  };
+  const history = {
+    read: async () => [],
+    sides: [{ side: "settings", expected, head, version: 1 }],
+    settings: {
+      agentType: props.agent.type,
+      schema: { scope: ["thread", "channel"] },
+    },
+  };
+  return {
+    ...props,
+    agent: {
+      ...props.agent,
+      configProblem:
+        'These agent settings aren\'t compatible with this version of Buzz: Setting "scope" has an unsupported value',
+    },
+    agents: {
+      ...props.agents,
+      configHistory: () => history,
+    } as unknown as Agents,
+    settingsContent: (
+      <button type="button" aria-label="Previous versions">
+        History
+      </button>
+    ),
+  };
+}
+
+it("forgets a recovery focus request when its navigation is kept", async () => {
+  const user = userEvent.setup();
+  const recovering = recoveryFixture();
+  const view = render(
+    <AgentTabs {...recovering} settingsHost={{ pendingSave: vi.fn() }} />,
+  );
+  await user.click(screen.getByRole("button", { name: "Previous Versions" }));
+  await user.click(await screen.findByRole("button", { name: "Keep editing" }));
+  view.rerender(<AgentTabs {...recovering} />);
+  const settings = screen.getByRole("tab", { name: "Settings" });
+  await user.click(settings);
+  expect(settings).toHaveAttribute("aria-selected", "true");
+  expect(settings).toHaveFocus();
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.getByRole("tab", { name: "Settings" })).toHaveFocus();
+});
+
+it("focuses previous versions after discarding changes to open recovery", async () => {
+  const user = userEvent.setup();
+  render(
+    <AgentTabs
+      {...recoveryFixture()}
+      settingsHost={{ pendingSave: vi.fn() }}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Previous Versions" }));
+  await user.click(
+    await screen.findByRole("button", { name: "Discard changes" }),
+  );
+  expect(screen.getByRole("tab", { name: "Settings" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(
+    screen.getByRole("button", { name: "Previous versions" }),
+  ).toHaveFocus();
+});
+
+it.each([false, true])(
+  "disables the recovery link until a save finishes (split %s)",
+  async (split) => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const saving = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    render(
+      <AgentTabs
+        {...recoveryFixture(split)}
+        settingsHost={{ pendingSave: () => saving }}
+      />,
+    );
+    await user.click(screen.getByRole("button", { name: "Save" }));
+    try {
+      expect(
+        screen.getByRole("button", { name: "Previous Versions" }),
+      ).toBeDisabled();
+    } finally {
+      await act(async () => finish());
+    }
+    expect(
+      screen.getByRole("button", { name: "Previous Versions" }),
+    ).toBeEnabled();
+  },
+);
+
+it("shows the host's rows once, on Settings, for a type without split settings", async () => {
+  const user = userEvent.setup();
+  const { props } = editingFixture(false);
+  render(<AgentTabs {...props} />);
+  expect(screen.queryByText("Agent settings")).toBeNull();
+  await user.click(screen.getByRole("tab", { name: "Settings" }));
+  expect(screen.getAllByText("Agent settings")).toHaveLength(1);
 });

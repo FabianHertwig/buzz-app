@@ -12,6 +12,10 @@ import {
   splitListItemKeepMarks,
 } from "prosemirror-schema-list";
 import {
+  joinBackward,
+  joinForward,
+  joinTextblockBackward,
+  joinTextblockForward,
   lift,
   setBlockType,
   wrapIn,
@@ -20,11 +24,13 @@ import {
 } from "prosemirror-commands";
 import type { Command } from "prosemirror-state";
 import type { ResolvedPos } from "prosemirror-model";
+import type { EditorView } from "prosemirror-view";
 import {
   composerSchema as schema,
   projectComposerDocument,
 } from "./composer-document";
 import type { BlockFormat } from "./composer-dom";
+import type { ComposerMarkdownMode } from "./composer-markdown";
 
 export function activeBlockFormats(state: EditorState): BlockFormat[] {
   const selection =
@@ -378,7 +384,7 @@ export function composerCodeFence(
   return tr.setStoredMarks([]);
 }
 
-/** The typed character that completes a list or quote prefix. */
+/** The typed character that completes a block prefix. */
 export const composerPrefixDelimiters: ReadonlySet<string> = new Set([" "]);
 // A block prefix filling the caret's line up to the typed space, as CommonMark
 // reads it: a bullet marker, one to nine digits with a dot or parenthesis, or a
@@ -387,13 +393,14 @@ export const composerPrefixDelimiters: ReadonlySet<string> = new Set([" "]);
 // and each number with a dot; the sent text renders the same either way.
 // A typed Unicode bullet is a convenience alias, serialized as Markdown `- `.
 const PREFIX = /^(?:([-*+•])|(\d{1,9})[.)]|>) $/;
+const DOCUMENT_HEADING_PREFIX = /^#{1,6} $/;
 // Positions to read before the caret: the widest prefix and its space, plus the
 // character before them, so the cheap check sees whether the line starts there.
 const PREFIX_WINDOW = 12;
 
 /** Typing the space after a lone `- `, `1. ` or `> ` marker turns the caret's
- * line into a list item or quoted paragraph at once, producing the node the
- * toolbar toggle would: prose after the caret on that line becomes the block's
+ * line into a list item or quoted paragraph at once. In documents, one to six
+ * hashes and a space open a heading. Prose after the caret becomes the block's
  * content, and the paragraph's other lines stay where they are. Inside a quote
  * the markers nest a list or a second quote; inside a list item a marker of
  * the item's own list kind, typed as the only text of an item after the first,
@@ -405,6 +412,7 @@ const PREFIX_WINDOW = 12;
 export function composerBlockPrefix(
   state: EditorState,
   typed: string,
+  mode: ComposerMarkdownMode = "chat",
 ): Transaction | undefined {
   const { $from, empty } = state.selection;
   if (!composerPrefixDelimiters.has(typed) || !empty) return;
@@ -417,13 +425,18 @@ export function composerBlockPrefix(
   );
   const newline = window.lastIndexOf("\n");
   if (newline < 0 && offset > PREFIX_WINDOW) return;
-  const match = PREFIX.exec(window.slice(newline + 1));
+  const line = window.slice(newline + 1);
+  const heading =
+    mode === "document" ? DOCUMENT_HEADING_PREFIX.exec(line) : null;
+  const match = heading ?? PREFIX.exec(line);
   if (!match) return;
-  const kind = match[1]
-    ? "bullet_list"
-    : match[2]
-      ? "ordered_list"
-      : "blockquote";
+  const kind = heading
+    ? "heading"
+    : match[1]
+      ? "bullet_list"
+      : match[2]
+        ? "ordered_list"
+        : "blockquote";
   // Nesting converts where the schema can hold the shape the timeline reads
   // from the sent text. A paragraph in the document or in a quote wraps, so
   // `> ` inside a quote nests a second quote as `> > inner` renders. A list
@@ -434,7 +447,9 @@ export function composerBlockPrefix(
   // in a list's first item, or one beside the item's prose stays literal text
   // that still nests once sent: the timeline shows a quote or list inside that
   // item where the composer shows the marker.
-  const sink = $from.node($from.depth - 1).type === schema.nodes.list_item;
+  const sink =
+    kind !== "heading" &&
+    $from.node($from.depth - 1).type === schema.nodes.list_item;
   if (
     sink &&
     ($from.node($from.depth - 2).type !== schema.nodes[kind] ||
@@ -493,18 +508,175 @@ export function composerBlockPrefix(
   } else {
     isolate(tr);
     const command =
-      kind === "blockquote"
-        ? wrapIn(schema.nodes.blockquote)
-        : wrapInList(
-            schema.nodes[kind],
-            kind === "ordered_list" ? { order: Number(match[2]) } : null,
-          );
+      kind === "heading"
+        ? setBlockType(schema.nodes.heading, { level: match[0].length - 1 })
+        : kind === "blockquote"
+          ? wrapIn(schema.nodes.blockquote)
+          : wrapInList(
+              schema.nodes[kind],
+              kind === "ordered_list" ? { order: Number(match[2]) } : null,
+            );
     if (!apply(tr, command)) return;
   }
   // The marker's own marks (an explicit Bold typing mode) continue into the
   // block, as the typed prose already carried them.
   return marks.length ? tr.setStoredMarks(marks) : tr;
 }
+
+/** A caret leaving a code block by an arrow key, past the edge of the block in
+ * that direction, lands in an empty paragraph opened there when no textblock
+ * lies beyond, as Enter on the block's empty last line opens one below it.
+ * Elsewhere the native caret motion already leaves the block. The caller
+ * decides that the caret is at the block's edge in the key's direction. */
+export function composerCodeBlockExit(
+  state: EditorState,
+  forward: boolean,
+): Transaction | undefined {
+  const { $head, empty } = state.selection;
+  if (!empty || !$head.parent.type.spec.code) return;
+  const edge = forward ? $head.after() : $head.before();
+  const $edge = state.doc.resolve(edge);
+  if (Selection.findFrom($edge, forward ? 1 : -1, true)) return;
+  const index = $edge.index();
+  if (!$edge.parent.canReplaceWith(index, index, schema.nodes.paragraph))
+    return;
+  const tr = state.tr.insert(edge, schema.nodes.paragraph.create());
+  return tr
+    .setSelection(TextSelection.create(tr.doc, edge + 1))
+    .setStoredMarks([]);
+}
+
+function atTextblockEdge(
+  state: EditorState,
+  forward: boolean,
+  view?: EditorView,
+): ResolvedPos | null {
+  const { $from, empty } = state.selection;
+  if (!empty) return null;
+  const atEdge = view
+    ? view.endOfTextblock(forward ? "forward" : "backward", state)
+    : forward
+      ? $from.parentOffset === $from.parent.content.size
+      : $from.parentOffset === 0;
+  return atEdge ? $from : null;
+}
+
+function findCut($pos: ResolvedPos, forward: boolean): ResolvedPos | null {
+  if ($pos.parent.type.spec.isolating) return null;
+  for (let i = $pos.depth - 1; i >= 0; i--) {
+    const parent = $pos.node(i);
+    const hasSibling = forward
+      ? $pos.index(i) + 1 < parent.childCount
+      : $pos.index(i) > 0;
+    if (hasSibling) {
+      return $pos.doc.resolve(forward ? $pos.after(i + 1) : $pos.before(i + 1));
+    }
+    if (parent.type.spec.isolating) break;
+  }
+  return null;
+}
+
+function isListType(type: ResolvedPos["parent"]["type"]): boolean {
+  return (
+    type === schema.nodes.bullet_list || type === schema.nodes.ordered_list
+  );
+}
+
+function joinListsAt(tr: Transaction, pos: number): void {
+  const $join = tr.doc.resolve(pos);
+  const before = $join.nodeBefore;
+  const after = $join.nodeAfter;
+  if (
+    before &&
+    after &&
+    before.type === after.type &&
+    isListType(before.type) &&
+    before.canReplace(before.childCount, before.childCount, after.content) &&
+    $join.parent.canReplace($join.index(), $join.index() + 1)
+  ) {
+    tr.join($join.pos);
+  }
+}
+
+function joinAdjacentLists(tr: Transaction, listDepth: number): void {
+  const { $from } = tr.selection;
+  if ($from.depth < listDepth) return;
+  joinListsAt(tr, $from.after(listDepth));
+}
+
+/** Delete on a blank line directly above a list or quote removes the line, as
+ * Backspace on it does, instead of pulling the first item out of its wrapper. */
+function deleteBlankLineBefore(
+  state: EditorState,
+  $from: ResolvedPos,
+  dispatch?: (tr: Transaction) => void,
+): boolean {
+  const parent = $from.node(-1);
+  const index = $from.index(-1);
+  if (
+    $from.parent.content.size ||
+    $from.depth < 1 ||
+    !parent.canReplace(index, index + 1)
+  )
+    return false;
+  if (dispatch) {
+    const from = $from.before();
+    const tr = state.tr.delete(from, $from.after());
+    tr.setSelection(Selection.near(tr.doc.resolve(from)));
+    joinListsAt(tr, from);
+    dispatch(tr.scrollIntoView());
+  }
+  return true;
+}
+
+function joinAcrossBoundary(
+  state: EditorState,
+  forward: boolean,
+  dispatch?: (tr: Transaction) => void,
+  view?: EditorView,
+): boolean {
+  const $from = atTextblockEdge(state, forward, view);
+  if (!$from) return false;
+  const $cut = findCut($from, forward);
+  if ($cut?.nodeBefore?.isTextblock && $cut.nodeAfter?.isTextblock) {
+    return (forward ? joinForward : joinBackward)(state, dispatch, view);
+  }
+  if (
+    forward &&
+    $cut &&
+    $cut.pos === $from.after() &&
+    deleteBlankLineBefore(state, $from, dispatch)
+  )
+    return true;
+  const listDepth = $cut ? $cut.depth + 1 : undefined;
+  return (forward ? joinTextblockForward : joinTextblockBackward)(
+    state,
+    dispatch
+      ? (tr) => {
+          if (listDepth !== undefined) joinAdjacentLists(tr, listDepth);
+          dispatch(tr);
+        }
+      : undefined,
+    view,
+  );
+}
+
+const liftBlockAtStart: Command = (state, dispatch, view) => {
+  const $from = atTextblockEdge(state, false, view);
+  if (!$from || $from.depth < 2 || $from.index(-1) !== 0) return false;
+  const parent = $from.node(-1).type;
+  if (parent === schema.nodes.list_item)
+    return liftListItem(schema.nodes.list_item)(state, dispatch);
+  if (parent === schema.nodes.blockquote) return lift(state, dispatch);
+  return false;
+};
+
+export const composerJoinBackward: Command = (state, dispatch, view) =>
+  liftBlockAtStart(state, dispatch, view) ||
+  joinAcrossBoundary(state, false, dispatch, view);
+
+export const composerJoinForward: Command = (state, dispatch, view) =>
+  joinAcrossBoundary(state, true, dispatch, view);
 
 /** A line break continues the block; an empty last line exits it. The host
  * owns when Enter sends or requests a line break. */
@@ -528,10 +700,34 @@ export function composerBlockLineBreak(
   if (
     formats.some((name) => name === "bullet_list" || name === "ordered_list")
   ) {
-    return apply(tr, splitListItemKeepMarks(schema.nodes.list_item)) ||
-      apply(tr, liftListItem(schema.nodes.list_item))
-      ? tr
-      : undefined;
+    const item = schema.nodes.list_item;
+    if (apply(tr, splitListItemKeepMarks(item))) {
+      const { $from: caret } = tr.selection;
+      if (
+        caret.depth >= 2 &&
+        caret.node(-1).type === item &&
+        caret.node(-1).attrs.checked === true
+      ) {
+        // Splitting inherits attributes, including for a caret in the middle
+        // of the label. Only the original task keeps its completion state.
+        const itemStart = caret.before(-1);
+        const splitAtStart =
+          $from.parent.content.size > 0 &&
+          $from.parentOffset === 0 &&
+          $from.index(-1) === 0;
+        const previous = splitAtStart
+          ? tr.doc.resolve(itemStart).nodeBefore
+          : null;
+        const newItemStart =
+          previous?.type === item ? itemStart - previous.nodeSize : itemStart;
+        const marks = tr.storedMarks;
+        tr.setNodeAttribute(newItemStart, "checked", false).setStoredMarks(
+          marks,
+        );
+      }
+      return tr;
+    }
+    return apply(tr, liftListItem(item)) ? tr : undefined;
   }
   if (formats.includes("blockquote")) {
     return apply(tr, empty && !$from.parent.content.size ? lift : splitBlock)

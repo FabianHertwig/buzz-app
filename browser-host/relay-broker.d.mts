@@ -2,11 +2,13 @@ import type { Plugin } from "vite";
 export function relayBrokerPlugin(options?: {
   archiveFile?: string;
   authorizedViewer?: string | undefined;
+  browserOrigin?: string | undefined;
   agentLibrary?: () => Promise<
     import("../src/features/agents/library").AgentLibrary
   >;
   relayUrl?: string | undefined;
   communityAliases?: string | undefined;
+  relayPolicy?: string | undefined;
   identity?: () => Uint8Array;
   authority?: (
     fetch: typeof globalThis.fetch,

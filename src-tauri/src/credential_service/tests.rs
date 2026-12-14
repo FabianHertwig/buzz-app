@@ -731,6 +731,31 @@ async fn ordinary_events_are_signed_as_built() {
 }
 
 #[tokio::test]
+async fn artifact_signing_uses_the_cached_relay_frame_limit() {
+    let fixture = fixture();
+    fixture.service.0.artifact_limits.lock().unwrap().insert(
+        "https://relay.example".into(),
+        Arc::new(tokio::sync::Mutex::new(Some((
+            Instant::now() + Duration::from_secs(60),
+            Some(1024),
+        )))),
+    );
+    let (_issued, token) = bound(&fixture).await;
+    let artifact = |content: String| {
+        json!({
+            "kind": 45010, "created_at": now(), "tags": [["h", "channel"]], "content": content
+        })
+        .to_string()
+    };
+    let small = artifact("small draft".into());
+    let reply = ask(&fixture, &token, "sign_event", &[&small]).await;
+    assert_eq!(reply.0, StatusCode::OK);
+    let large = artifact("x".repeat(1024));
+    let reply = ask(&fixture, &token, "sign_event", &[&large]).await;
+    assert_eq!(error(&reply), (StatusCode::BAD_REQUEST, "invalid_request"));
+}
+
+#[tokio::test]
 async fn sensitive_and_unknown_kinds_are_not_signed() {
     let fixture = fixture();
     let (_issued, token) = bound(&fixture).await;
@@ -950,7 +975,9 @@ fn the_policy_binds_each_proof_to_the_community() {
 #[test]
 fn every_kind_has_one_class() {
     let classes = |kind| classify(kind, &[], NOW, NOW, RELAY);
-    for kind in [7, 9, 30174, 20001, 24200, 40002, 41010, 45010, 46020, 1621] {
+    for kind in [
+        7, 9, 30174, 20001, 24200, 40002, 40010, 40011, 41010, 45010, 46020, 1621,
+    ] {
         assert_eq!(classes(kind), Verdict::Sign, "{kind}");
     }
     for kind in [

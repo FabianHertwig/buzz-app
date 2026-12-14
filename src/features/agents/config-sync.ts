@@ -33,6 +33,8 @@ const RETRIES = 3;
 const RETRY_MS = 1_000;
 /** The app reader caps pages at 500 (`relay/reader.ts`), below the relay clamp. */
 export const DISCOVERY_PAGE = 500;
+/** Channels per batched confirm read: two events each stay within that page. */
+export const CONFIRM_BATCH = DISCOVERY_PAGE / 2;
 
 export type ConfigFeed = Readonly<{
   read: SnapshotRead;
@@ -528,17 +530,9 @@ export function createConfigSync(
       let events: readonly RelayEvent[] = [];
       let failed: unknown;
       try {
-        events = await snapshot(entry, [
-          // Addressable by (kind, relay key, d): one current event each, so a
-          // full page of 1 is the complete answer.
-          ...[39000, 39002].map((kind) => ({
-            kinds: [kind],
-            authors: [feed.relayAuthor],
-            "#d": [id],
-            limit: 1,
-            consistency: "strong" as const,
-          })),
-        ]);
+        events = (await confirmRead(entry)).filter(
+          (event) => tag(event, "d") === id,
+        );
       } catch (error) {
         failed = error;
       }
@@ -560,8 +554,118 @@ export function createConfigSync(
     return mine;
   }
 
-  /** Strongly reread which config channels name the owner, so one created
-   * while disconnected still reaches the caller. */
+  /** Confirms asked for in one turn: a connection or set confirms every bound
+   * channel at once, so they share one strong read instead of one each. */
+  type Waiter = {
+    entry: Bound;
+    resolve(events: readonly RelayEvent[]): void;
+    reject(error: unknown): void;
+  };
+  let confirmBatch: Waiter[] = [];
+  /** One bound channel's waiters of a turn: they share its answer. */
+  type Group = { entry: Bound; waiters: Waiter[] };
+  /** Aborts a batched read, which no one binding owns, on dispose. */
+  const lifetime = new AbortController();
+
+  /** The strong relay-signed metadata and roster read for `entry`, batched
+   * with the other confirms of this turn. */
+  function confirmRead(entry: Bound): Promise<readonly RelayEvent[]> {
+    return new Promise((resolve, reject) => {
+      if (!confirmBatch.length) queueMicrotask(flushConfirms);
+      confirmBatch.push({ entry, resolve, reject });
+    });
+  }
+
+  function flushConfirms() {
+    const batch = confirmBatch;
+    confirmBatch = [];
+    // Waiters by channel; a retired binding's confirm reads nothing.
+    const byChannel = new Map<string, Group>();
+    for (const waiter of batch) {
+      if (!alive(waiter.entry)) {
+        waiter.resolve([]);
+        continue;
+      }
+      const id = waiter.entry.binding.channel;
+      const group = byChannel.get(id);
+      if (group) group.waiters.push(waiter);
+      else byChannel.set(id, { entry: waiter.entry, waiters: [waiter] });
+    }
+    const groups = [...byChannel.values()];
+    for (let i = 0; i < groups.length; i += CONFIRM_BATCH)
+      void readConfirms(groups.slice(i, i + CONFIRM_BATCH));
+  }
+
+  /** Addressable by (kind, relay key, d): one current event each, so a page
+   * of two per channel is the complete answer. */
+  const pairFilter = (channels: readonly string[]): ReadFilter => ({
+    kinds: [39000, 39002],
+    authors: [feed.relayAuthor],
+    "#d": channels,
+    limit: 2 * channels.length,
+    consistency: "strong",
+  });
+
+  const answer = (
+    waiters: readonly Waiter[],
+    read: Promise<readonly RelayEvent[]>,
+  ) =>
+    read.then(
+      (events) => {
+        for (const waiter of waiters) waiter.resolve(events);
+      },
+      (error: unknown) => {
+        for (const waiter of waiters) waiter.reject(error);
+      },
+    );
+
+  /** One channel's waiters, read under its binding's own abort signal. */
+  const alone = ({ entry, waiters }: Group) =>
+    void answer(
+      waiters,
+      snapshot(entry, [pairFilter([entry.binding.channel])]),
+    );
+
+  /** A cancelled read (a drop, an access change, dispose) is not retried:
+   * the next connection confirms again. */
+  const cancelled = (error: unknown) =>
+    disposed || readErrorKind(error) === "cancelled";
+
+  async function readConfirms(groups: readonly Group[]) {
+    const [only] = groups;
+    if (groups.length === 1 && only) return alone(only);
+    const waiters = groups.flatMap((group) => group.waiters);
+    const channels = groups.map((group) => group.entry.binding.channel);
+    const read = () =>
+      feed.read([pairFilter(channels)], { signal: lifetime.signal });
+    let events: readonly RelayEvent[];
+    try {
+      // One retry before splitting, so a passing failure costs one more read,
+      // not one per channel.
+      events = await read().catch((error: unknown) => {
+        if (cancelled(error)) throw error;
+        return read();
+      });
+    } catch (error) {
+      if (cancelled(error)) {
+        for (const waiter of waiters) waiter.reject(error);
+        return;
+      }
+      // One failed read must not stale every channel: each still bound is
+      // asked alone, so a failure reaches only the channels it still hits.
+      for (const group of groups)
+        if (alive(group.entry)) alone(group);
+        else for (const waiter of group.waiters) waiter.resolve([]);
+      return;
+    }
+    for (const waiter of waiters) waiter.resolve(events);
+  }
+
+  /** Reread which config channels name the owner on each connection, so one
+   * created while disconnected reaches the caller. Best effort: a replica
+   * read, since every client reconnects at once after a relay restart. A
+   * channel the replica lacks yet waits for the next connection, as one
+   * created while connected does. */
   async function rediscover() {
     const started = round;
     try {
@@ -577,7 +681,6 @@ export function createConfigSync(
               "#P": [owner],
               "#t": Object.keys(TYPES),
               limit: DISCOVERY_PAGE,
-              consistency: "strong",
               ...(until === undefined ? {} : { until }),
             },
           ],
@@ -713,13 +816,7 @@ export function createConfigSync(
     if (event.pubkey !== feed.relayAuthor) return;
     const entry = bound.get(tag(event, "d") ?? "");
     if (!entry) return;
-    const lost =
-      event.kind === 39000
-        ? event.tags.some(
-            ([key, value]) => key === "archived" && value === "true",
-          )
-        : !tagValues(event, "p").includes(owner);
-    if (!lost) {
+    if (!lost(event)) {
       if (event.kind === 39002) listeners.roster?.(entry.binding.channel);
       return;
     }
@@ -727,11 +824,22 @@ export function createConfigSync(
     if (event.kind === 39000) listeners.discovery?.(event);
   }
 
+  /** Metadata that archives the channel, or a roster without the owner. */
+  const lost = (event: RelayEvent) =>
+    event.kind === 39000
+      ? event.tags.some(
+          ([key, value]) => key === "archived" && value === "true",
+        )
+      : !tagValues(event, "p").includes(owner);
+
   function discovered(event: RelayEvent) {
     if (disposed || event.pubkey !== feed.relayAuthor) return;
-    const id = tag(event, "d");
-    if (id && bound.has(id)) return roster(event);
-    listeners.discovery?.(event);
+    const entry = bound.get(tag(event, "d") ?? "");
+    if (!entry) return listeners.discovery?.(event);
+    // A replica can still hold an archive that a strong confirm has seen
+    // undone: only a confirm retires the binding.
+    if (lost(event))
+      void confirm(entry).catch((error) => failure(entry, error));
   }
 
   function unbind(entry: Bound) {
@@ -756,6 +864,7 @@ export function createConfigSync(
     },
     dispose() {
       disposed = true;
+      lifetime.abort();
       for (const entry of bound.values()) entry.abort.abort();
       bound.clear();
       view?.stop();

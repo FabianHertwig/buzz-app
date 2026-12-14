@@ -2,8 +2,15 @@
 // conversations (the `self_handoff` tool), as a harness takes it: in its
 // conversation's session, the way it takes a mention there, but told who woke
 // it and that what the wake says is not a message.
-import type { ConversationWake, Trigger } from "../agents/service";
+import type {
+  ConversationWake,
+  Delivery,
+  MentionPlacement,
+  Trigger,
+  TurnPlace,
+} from "../agents/service";
 import type { EventData } from "../relay/events";
+import { threadReference } from "../relay/thread-reference";
 
 export type { ConversationWake } from "../agents/service";
 export type PluginTrigger = Extract<Trigger, { type: "plugin" }>;
@@ -27,6 +34,90 @@ export const wakeAnchor = (wake: ConversationWake): EventData => ({
   ],
 });
 
+/** A mention placed in another message's thread: the same event, with that
+ * thread as its own. Local only, like a wake's anchor: the signed mention is
+ * what authority is checked on, before this. */
+export const placedAnchor = <E extends EventData>(
+  event: E,
+  root: string,
+): E => ({
+  ...event,
+  tags: [
+    ...event.tags.filter(([name]) => name !== "e"),
+    ["e", root, "", "reply"],
+  ],
+});
+
+type Addressed = Extract<Trigger, { type: "mention" }> | ConversationWake;
+
+/** The one rule for where a turn lives. The host applies it once and sends
+ * the answer as `Delivery.place`; `turnOf` applies it for a host that sent
+ * none. `flat`: the channel's own turns are at its top level (a Solo chat).
+ * A mention goes where a plugin placed it, else its thread, or a thread on
+ * it; a wake where it says. Undefined: a wake with nowhere to go. */
+export function placeOf(
+  trigger: Addressed,
+  channel: string,
+  flat: boolean,
+  placement?: MentionPlacement,
+): TurnPlace | undefined {
+  if (flat) return { channel, topLevel: true };
+  if (trigger.type === "mention") {
+    if (placement)
+      return "topLevel" in placement
+        ? { channel, topLevel: true }
+        : { channel, root: placement.root };
+    const { event } = trigger;
+    return { channel, root: threadReference(event)?.rootId ?? event.id };
+  }
+  if (trigger.topLevel === true) return { channel, topLevel: true };
+  if (trigger.root) return { channel, root: trigger.root };
+  return undefined;
+}
+
+/** The channel a turn is in, before its place is known. */
+export const turnChannel = (
+  trigger: Addressed,
+  delivery: Pick<Delivery, "place" | "channelId">,
+) =>
+  delivery.place?.channel ??
+  delivery.channelId ??
+  (trigger.type === "mention"
+    ? trigger.event.tags.find((tag) => tag[0] === "h")?.[1]
+    : trigger.channel);
+
+/** What a harness takes from a delivery, so it implements no placement of
+ * its own: the turn's place (`Delivery.place`, or `placeOf` for a host that
+ * sent none, with the harness's own `flat` read), whether it is at the top
+ * level, and the event it routes, reads and replies by, which is in that
+ * place: the mention, in the placed thread when it was placed in another, or
+ * a wake's anchor. Undefined when the turn has nowhere to go. */
+export function turnOf(
+  trigger: Addressed,
+  delivery: Pick<Delivery, "place" | "placement">,
+  channel: string,
+  flat: boolean,
+):
+  | Readonly<{ place: TurnPlace; event: EventData; topLevel: boolean }>
+  | undefined {
+  const place =
+    delivery.place ?? placeOf(trigger, channel, flat, delivery.placement);
+  if (!place) return undefined;
+  const topLevel = "topLevel" in place;
+  if (trigger.type !== "mention")
+    return { place, topLevel, event: wakeAnchor(trigger) };
+  const { event } = trigger;
+  const native = threadReference(event)?.rootId ?? event.id;
+  return {
+    place,
+    topLevel,
+    event:
+      "root" in place && place.root !== native
+        ? placedAnchor(event, place.root)
+        : event,
+  };
+}
+
 /** Whether a wake has a conversation to go to. One with no thread goes only to
  * a Solo chat or an explicitly channel-addressed subscription. Other plugin
  * wakes require a thread, so they never answer at the synthetic anchor. */
@@ -34,12 +125,19 @@ export const wakeLands = (wake: ConversationWake, topLevel: boolean) =>
   !!wake.root || topLevel || wake.topLevel === true;
 
 /** `text` that is not Buzz's own: its lines cannot open the turn's event or
- * steer section, which a turn with a wake in place of its event has none of. */
+ * steer section, which a turn with a wake in place of its event has none of.
+ * Nor can it open or close, anywhere in a line, a base section's wrapper or
+ * the block that updates the base sections. */
 export const unframed = (text: string) =>
-  text.replace(
-    /(?<![^\n])<(buzz-event|new-message-arrived-while-you-were-working)>/g,
-    "<\\$1>",
-  );
+  text
+    .replace(
+      /(?<![^\n])<(buzz-event|new-message-arrived-while-you-were-working)(?![\w-])/g,
+      "<\\$1",
+    )
+    .replace(
+      /<(\/?)(owner-section|plugin-section|base-section-updates)\b/gi,
+      "<\\$1$2",
+    );
 
 /** The section a wake's turn has in place of `<buzz-event>`. */
 export function wakeSection(wake: ConversationWake) {

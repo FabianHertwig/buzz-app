@@ -1,6 +1,6 @@
 import { expect, it } from "vitest";
 import { activityPresentation } from "./activity-presentation";
-import { activityRuns } from "./activity-groups";
+import { activityRuns, relayedRuns } from "./activity-groups";
 import type { ChannelMessage } from "../relay/contracts";
 
 const activity = (
@@ -80,23 +80,25 @@ it("folds consecutive activity into one preview and includes different agents in
   expect(activityRuns(rows)).toEqual([rows]);
 });
 
-it.each(["human", "agent", "membership"])(
-  "keeps ordinary messages and membership notices outside groups: %s",
+it.each(["human", "agent", "membership", "agents thread title"])(
+  "keeps ordinary messages, membership notices and thread titles outside groups: %s",
   (kind) => {
     const before = run("before"),
       after = run("after");
     const { audience: _audience, ...ordinary } = activity("separator");
     const separator =
-      kind === "membership"
-        ? {
-            ...ordinary,
-            membership: {
-              type: "member_joined" as const,
-              actor: "human",
-              target: "human",
-            },
-          }
-        : { ...ordinary, authorId: kind };
+      kind === "agents thread title"
+        ? activity("separator", { threadTitle: true })
+        : kind === "membership"
+          ? {
+              ...ordinary,
+              membership: {
+                type: "member_joined" as const,
+                actor: "human",
+                target: "human",
+              },
+            }
+          : { ...ordinary, authorId: kind };
     expect(activityRuns([...before, separator, ...after])).toEqual([
       before,
       after,
@@ -465,3 +467,52 @@ it.each(["working", "waiting", "error"] as const)(
       expect(projection.byRow.get(step.id)?.ownsLive).toBe(true);
   },
 );
+
+it("folds two or more consecutive verified relayed messages in one conversation and day", () => {
+  const relayed = (
+    id: string,
+    patch: Partial<ChannelMessage> = {},
+  ): ChannelMessage =>
+    publicMessage(id, {
+      authorId: "owner",
+      relayedFrom: { agent: "zerk", verified: true },
+      ...patch,
+    });
+  const ids = (rows: ChannelMessage[]) =>
+    relayedRuns(rows).map((run) => run.ids);
+  expect(ids([relayed("a"), relayed("b"), relayed("c")])).toEqual([
+    ["a", "b", "c"],
+  ]);
+  // One relayed message stays its own line.
+  expect(ids([relayed("a")])).toEqual([]);
+  // Any other row breaks the run, as do unverified claims and agent-only rows.
+  for (const breaker of [
+    publicMessage("x"),
+    activity("x"),
+    relayed("x", { relayedFrom: { agent: "zerk", verified: false } }),
+    { ...relayed("x"), audience: "agents" as const },
+    relayed("x", { replyCount: 2 }),
+  ])
+    expect(
+      ids([relayed("a"), relayed("b"), breaker, relayed("c"), relayed("d")]),
+    ).toEqual([
+      ["a", "b"],
+      ["c", "d"],
+    ]);
+  expect(ids([relayed("a"), relayed("b", { threadRootId: "root" })])).toEqual(
+    [],
+  );
+  // The first unread message starts its own run.
+  expect(
+    relayedRuns(
+      [relayed("a"), relayed("b"), relayed("c"), relayed("d")],
+      "c",
+    ).map((run) => run.ids),
+  ).toEqual([
+    ["a", "b"],
+    ["c", "d"],
+  ]);
+  expect(
+    ids([relayed("a"), relayed("b", { createdAt: 100 + 2 * 24 * 60 * 60 })]),
+  ).toEqual([]);
+});

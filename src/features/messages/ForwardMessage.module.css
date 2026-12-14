@@ -4,15 +4,33 @@
   display: flex;
   flex-direction: column;
   gap: var(--space-4);
-  margin-top: calc(-1 * var(--space-3));
 }
 
-.preview {
+/* The note fills the dialog's width, aligned with the preview below. */
+.note > [data-composer-dock] {
+  width: auto;
+  margin: 0;
+  inset-inline-start: 0;
+}
+
+.privacy {
   display: flex;
-  flex-direction: column;
+  align-items: flex-start;
   gap: var(--space-2);
-  padding: var(--space-3);
-  border: 1px solid var(--border-standard);
-  border-radius: var(--radius-lg);
-  background: var(--surface-inset);
+}
+.privacy > svg {
+  flex-shrink: 0;
+  margin-top: var(--space-half);
+}
+
+.composerPreview {
+  position: relative;
+  width: 32.5rem;
+  max-width: 100%;
+}
+.removeForward {
+  position: absolute;
+  top: var(--space-1);
+  right: var(--space-1);
+  z-index: 1;
 }

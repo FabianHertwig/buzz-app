@@ -1,6 +1,9 @@
 import { expect, it, vi } from "vitest";
 import type { ActivityTurn } from "../../features/agents/activity";
-import { requestActivity, requestActivityState } from "./request-activity";
+import {
+  requestActivity,
+  requestActivityState,
+} from "../../features/agents/request-activity";
 const request = "a".repeat(64),
   agent = "b".repeat(64);
 const row = (

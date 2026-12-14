@@ -1,0 +1,1 @@
+Before planning or editing in a repository, read its root and path-local `AGENTS.md`; the workspace `AGENTS.md` doesn't replace them. Treat its product, architecture and vision docs as design constraints, read the relevant ones before non-trivial plans, and surface any conflict with them.

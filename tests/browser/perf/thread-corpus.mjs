@@ -1,6 +1,6 @@
 import { finalizeEvent, generateSecretKey, getPublicKey } from "nostr-tools";
 
-// The long-thread workload in docs/channels.md#targets: a weekly-update thread
+// The long-thread workload in docs/performance.md#thread-scrolling-targets: a weekly-update thread
 // filling the strict window's full history (10 initial replies plus nine pages
 // of 50). Text, timestamps and structure are fixed; keys are ephemeral. Bodies
 // mix plain prose, Markdown lists, mentions and links, and their lengths follow
@@ -100,4 +100,29 @@ export function populateThread(app, { replies = THREAD_REPLIES } = {}) {
     );
   }
   return root;
+}
+
+// What the relay was asked for is the harnesses' measure of loaded history: it
+// is the same for every build, however many rows that build mounts. `pages` is
+// the thread pages requested; `complete` is whether one of them reaches the
+// oldest reply. `from` counts only what was asked after that many queries.
+export function threadHistory(
+  app,
+  root,
+  replies = app.inboxWindow.replies,
+  from = 0,
+) {
+  const pages = app.report.queries
+    .slice(from)
+    .map(({ filter }) => filter)
+    .filter((filter) => filter.thread_window && filter["#e"]?.[0] === root.id);
+  return {
+    pages: pages.length,
+    complete: pages.some(
+      ({ until, limit }) =>
+        replies.filter(
+          (reply) => until === undefined || reply.created_at < until,
+        ).length <= limit,
+    ),
+  };
 }

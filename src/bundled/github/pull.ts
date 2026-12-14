@@ -1,6 +1,6 @@
 // A pull request as one checklist, read and changed through `gh`: the state
-// someone needs to decide whether to merge, without the comments and logs
-// their agents read for them.
+// someone needs to decide whether to merge. Its conversation is read apart,
+// in pull-timeline.ts.
 import {
   summarizeRollup,
   type CheckSummary,
@@ -23,6 +23,15 @@ export type PullChecklist = Readonly<{
   head: string;
   base: string;
   state: "open" | "draft" | "merged" | "closed";
+  /** How much the diff changes, as GitHub counts it. A base rewritten under
+   * the same head changes the diff, and these with it. */
+  size?:
+    | Readonly<{
+        files?: number | undefined;
+        additions?: number | undefined;
+        deletions?: number | undefined;
+      }>
+    | undefined;
   checks: CheckSummary;
   review: Readonly<{
     decision: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
@@ -47,6 +56,7 @@ export type PullChecklist = Readonly<{
   queued: boolean;
   methods: readonly MergeMethod[];
   method: MergeMethod;
+  /** The repository allows auto-merge and the viewer may turn it on. */
   canEnableAutoMerge: boolean;
   canDisableAutoMerge: boolean;
   autoMerge?:
@@ -62,7 +72,7 @@ export type PullView = Readonly<{
 /** What the panel reads of a pull request's repository, beside the pull
  * request, in the store's query. */
 export const PANEL_REPOSITORY_FIELDS =
-  "viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed";
+  "viewerDefaultMergeMethod mergeCommitAllowed squashMergeAllowed rebaseMergeAllowed autoMergeAllowed";
 /** What the panel reads of the pull request itself. */
 export const PANEL_PULL_FIELDS = `id title body bodyHTML createdAt updatedAt mergedAt
       author{login avatarUrl} mergedBy{login}
@@ -87,6 +97,7 @@ export type PullData = {
     mergeCommitAllowed?: boolean;
     squashMergeAllowed?: boolean;
     rebaseMergeAllowed?: boolean;
+    autoMergeAllowed?: boolean;
     pullRequest: {
       id: string;
       title: string;
@@ -259,6 +270,11 @@ export function parsePull(
       head: pull.headRefOid,
       base: pull.baseRefName,
       state,
+      size: {
+        files: pull.changedFiles,
+        additions: pull.additions,
+        deletions: pull.deletions,
+      },
       checks: summarizeRollup(
         nodes,
         nodes.length >= (contexts?.totalCount ?? 0),
@@ -294,7 +310,8 @@ export function parsePull(
         preferred && methods.includes(preferred)
           ? preferred
           : (methods[0] ?? "MERGE"),
-      canEnableAutoMerge: !!pull.viewerCanEnableAutoMerge,
+      canEnableAutoMerge:
+        !!repository.autoMergeAllowed && !!pull.viewerCanEnableAutoMerge,
       canDisableAutoMerge: !!pull.viewerCanDisableAutoMerge,
       autoMerge: pull.autoMergeRequest
         ? {

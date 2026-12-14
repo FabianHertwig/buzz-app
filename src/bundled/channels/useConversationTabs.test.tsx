@@ -19,6 +19,7 @@ import type { RelayData } from "../../features/relay/service";
 import type {
   ChannelLauncherProps,
   PanelContext,
+  PanelProps,
   Panels,
   RegisteredPanel,
 } from "../../features/panels/service";
@@ -30,7 +31,7 @@ import {
   useChannelTabState,
   type TabPane,
 } from "./useChannelTabState";
-import { useConversationTabs } from "./useConversationTabs";
+import { historyPanel, useConversationTabs } from "./useConversationTabs";
 import {
   claimProfileTranscript,
   openProfileTranscript,
@@ -66,88 +67,94 @@ vi.mock("../../features/messages/MessageComposer", () => ({
 }));
 
 afterEach(cleanup);
-it("keeps a profile's content mounted while its version address changes", () => {
-  const channels = [{ id: "alpha", name: "Alpha" }];
-  const session = {
-    viewer: "viewer",
-    channels: { list: () => ({ channels }), window: () => ({ rows: [] }) },
-  } as unknown as RelaySession;
-  const panel: RegisteredPanel = {
-    key: "buzz.profiles/profile",
-    id: "profile",
-    pluginId: "buzz.profiles",
-    revision: "1",
-    title: "Profile",
-    matches: () => true,
-    component: ({ target }) => (
-      <section aria-label="Profile reader">
-        <input aria-label="Profile draft" />
-        <output>{target}</output>
-      </section>
-    ),
-  };
-  const available = [panel];
-  const panels = {
-    snapshot: () => available,
-    subscribe: () => () => {},
-  } as unknown as Panels;
-  const relay = {
-    snapshot: () => ({ status: "ready", session }),
-  } as unknown as RelayData;
-  let workspace!: ReturnType<typeof useConversationTabs>;
-  function Harness() {
-    const state = useChannelTabState(session, "alpha");
-    workspace = useConversationTabs({
-      profiles: new Map(),
-      state,
-      relay,
-      session,
-      panels,
-      current: channels[0],
-      channels,
-      scope: "scope:viewer",
-      conversationIcon: () => null,
-      leadingIds: [],
-      continuingVisit: true,
-      isLive: () => true,
-      openLink: () => false,
-    });
-    return (
-      <PanelWorkspace
-        label="Channel tabs"
-        value={workspace.selectedTab}
-        select={state.select}
-        items={workspace.items}
-      />
+it.each(["buzz.profiles/profile", "example.profiles/enriched"])(
+  "%s keeps a profile's content mounted while its version address changes",
+  (key) => {
+    const channels = [{ id: "alpha", name: "Alpha" }];
+    const session = {
+      viewer: "viewer",
+      channels: { list: () => ({ channels }), window: () => ({ rows: [] }) },
+    } as unknown as RelaySession;
+    const panel: RegisteredPanel = {
+      key,
+      id: "profile",
+      pluginId: "buzz.profiles",
+      revision: "1",
+      title: "Profile",
+      matches: () => true,
+      component: Object.assign(
+        ({ target }: PanelProps) => (
+          <section aria-label="Profile reader">
+            <input aria-label="Profile draft" />
+            <output>{target}</output>
+          </section>
+        ),
+        { profileHistory: true },
+      ),
+    };
+    const available = [panel];
+    const panels = {
+      snapshot: () => available,
+      subscribe: () => () => {},
+    } as unknown as Panels;
+    const relay = {
+      snapshot: () => ({ status: "ready", session }),
+    } as unknown as RelayData;
+    let workspace!: ReturnType<typeof useConversationTabs>;
+    function Harness() {
+      const state = useChannelTabState(session, "alpha");
+      workspace = useConversationTabs({
+        profiles: new Map(),
+        state,
+        relay,
+        session,
+        panels,
+        current: channels[0],
+        channels,
+        scope: "scope:viewer",
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => true,
+        openLink: () => false,
+      });
+      return (
+        <PanelWorkspace
+          label="Channel tabs"
+          value={workspace.selectedTab}
+          select={state.select}
+          items={workspace.items}
+        />
+      );
+    }
+    render(<Harness />);
+    const base = `buzz:agent-profile:${"a".repeat(64)}`;
+    const open = (target: string) =>
+      act(() => workspace.open({ channelId: "alpha", panel, target }));
+    open(base);
+    const reader = screen.getByLabelText("Profile reader");
+    const draft = screen.getByRole("textbox", { name: "Profile draft" });
+    fireEvent.change(draft, { target: { value: "keep this" } });
+    reader.scrollTop = 636;
+    for (const target of [
+      `${base}#versions`,
+      `${base}#version=instructions/${"b".repeat(64)}`,
+      `${base}#versions`,
+    ]) {
+      open(target);
+      expect(screen.getByLabelText("Profile reader")).toBe(reader);
+      expect(reader.scrollTop).toBe(636);
+      expect(draft).toHaveValue("keep this");
+      expect(reader).toHaveTextContent(target);
+      expect(workspace.items).toHaveLength(1);
+    }
+    open(`buzz:agent-profile:${"c".repeat(64)}`);
+    expect(screen.getByLabelText("Profile reader")).not.toBe(reader);
+    expect(screen.getByRole("textbox", { name: "Profile draft" })).toHaveValue(
+      "",
     );
-  }
-  render(<Harness />);
-  const base = `buzz:agent-profile:${"a".repeat(64)}`;
-  const open = (target: string) =>
-    act(() => workspace.open({ channelId: "alpha", panel, target }));
-  open(base);
-  const reader = screen.getByLabelText("Profile reader");
-  const draft = screen.getByRole("textbox", { name: "Profile draft" });
-  fireEvent.change(draft, { target: { value: "keep this" } });
-  reader.scrollTop = 636;
-  for (const target of [
-    `${base}#versions`,
-    `${base}#version=instructions/${"b".repeat(64)}`,
-    `${base}#versions`,
-  ]) {
-    open(target);
-    expect(screen.getByLabelText("Profile reader")).toBe(reader);
-    expect(reader.scrollTop).toBe(636);
-    expect(draft).toHaveValue("keep this");
-    expect(reader).toHaveTextContent(target);
-    expect(workspace.items).toHaveLength(1);
-  }
-  open(`buzz:agent-profile:${"c".repeat(64)}`);
-  expect(screen.getByLabelText("Profile reader")).not.toBe(reader);
-  expect(screen.getByRole("textbox", { name: "Profile draft" })).toHaveValue(
-    "",
-  );
-});
+  },
+);
 
 it("closing a main thread selects the adjacent app and keeps focus in its pane", async () => {
   const channels = [{ id: "alpha", name: "Alpha" }];
@@ -301,7 +308,7 @@ it("retained offline tabs can close and open threads without activating connecte
     channels: {
       list: () => ({ channels }),
       window: () => ({
-        rows: [{ id: "root", content: "Original message title" }],
+        rows: [{ id: "root", content: "\\#weekly was **better**" }],
       }),
     },
   } as unknown as RelaySession;
@@ -353,7 +360,7 @@ it("retained offline tabs can close and open threads without activating connecte
     h.result.current.workspace.items.find(
       (tab) => tab.id === "thread:alpha:hint",
     )?.label;
-  expect(label()).toBe("Original message title");
+  expect(label()).toBe("#weekly was better");
   // A given name replaces the root's text until it is cleared.
   act(() => {
     channelTabs(session).rename("alpha", "root", "Launch plan");
@@ -362,7 +369,7 @@ it("retained offline tabs can close and open threads without activating connecte
   act(() => {
     channelTabs(session).rename("alpha", "root", "");
   });
-  expect(label()).toBe("Original message title");
+  expect(label()).toBe("#weekly was better");
   const staleOpen = h.result.current.workspace.openConversationThread;
   const staleCloseAll = h.result.current.workspace.closeAllTabs;
   h.unmount();
@@ -535,7 +542,11 @@ it.each([
   },
 );
 
-it.each(["buzz.profiles/profile", "buzz.github/object"])(
+it.each([
+  "buzz.profiles/profile",
+  "buzz.github/object",
+  "example.profiles/enriched",
+])(
   "%s replaces transient details, preserves explicit pushes, and reports X without visiting its neighbour",
   (key) => {
     const channels = [{ id: "alpha", name: "Alpha" }];
@@ -543,7 +554,15 @@ it.each(["buzz.profiles/profile", "buzz.github/object"])(
       viewer: "viewer",
       channels: { list: () => ({ channels }) },
     } as unknown as RelaySession;
-    const panel = { key, title: "Content" } as RegisteredPanel;
+    const panel = {
+      key,
+      id: "content",
+      pluginId: "example.profiles",
+      revision: "1",
+      matches: () => true,
+      title: "Content",
+      component: Object.assign(() => null, { profileHistory: true }),
+    } as RegisteredPanel;
     const available = [panel];
     const panels = {
       snapshot: () => available,
@@ -574,8 +593,20 @@ it.each(["buzz.profiles/profile", "buzz.github/object"])(
         onClosePanel,
       }),
     );
-    const first = { channelId: "alpha", panel, target: "content:first" };
-    const second = { ...first, target: "content:second" };
+    const profile = key === "example.profiles/enriched";
+    const first = {
+      channelId: "alpha",
+      panel,
+      target: profile
+        ? `buzz:agent-profile:${"a".repeat(64)}`
+        : "content:first",
+    };
+    const second = {
+      ...first,
+      target: profile
+        ? `buzz:agent-profile:${"b".repeat(64)}`
+        : "content:second",
+    };
     act(() => h.result.current.open(first));
     act(() => h.result.current.open(second));
     expect(h.result.current.items).toHaveLength(1);
@@ -756,7 +787,6 @@ it("a keyboard move focuses the placed tab at once and never takes focus back la
 
 it("the current verified read-only preview owns its thread host, but unrelated previews do not", () => {
   const current = { id: "preview", name: "Public", readOnly: true as const };
-  const other = { id: "other", name: "Other public", readOnly: true as const };
   const session = {
     viewer: "viewer",
     channels: { list: () => ({ channels: [] }), window: () => ({ rows: [] }) },
@@ -779,7 +809,8 @@ it("the current verified read-only preview owns its thread host, but unrelated p
         session,
         panels,
         current: { ...current, ...(cached ? { cached: true } : {}) },
-        channels: [other],
+        // A preview never enters the joined channel list.
+        channels: [],
         scope: "scope:viewer",
         conversationIcon: () => null,
         leadingIds: [],
@@ -1276,12 +1307,18 @@ it.each(["side", "main"] as const)(
   },
 );
 
-it("opens a linked thread from a readable channel through one stable opener", () => {
+it("opens a linked thread only from a readable channel, and not after unmount", () => {
   setThreadPlacementPreference("main");
   const channels = [
     { id: "alpha", name: "Alpha" },
     { id: "beta", name: "Beta" },
-    { id: "gone", name: "Gone", archived: true as const },
+    // Saved membership the relay has not confirmed is not readable yet.
+    {
+      id: "gone",
+      name: "Gone",
+      cached: true as const,
+      readOnly: true as const,
+    },
   ];
   const session = {
     viewer: "viewer",
@@ -1349,9 +1386,179 @@ it("opens a linked thread from a readable channel through one stable opener", ()
       revealRequest: 2,
       focusRequest: undefined,
     });
-    expect(h.result.current.workspace.openLinkedThread).toBe(open);
     h.unmount();
     expect(open("beta", "later", "later")).toBe(false);
+  } finally {
+    setThreadPlacementPreference("side");
+  }
+});
+
+it.each([
+  ["a literal hashtag", "#garden", "#garden"],
+  ["an escaped hashtag", "\\#garden", "#garden"],
+  [
+    "a linked channel label",
+    "[#garden](https://example.test/garden)",
+    "#garden",
+  ],
+  ["GFM strikethrough", "~~garden~~", "garden"],
+  [
+    "single- and double-tilde strikethrough",
+    "~garden~ and ~~orchard~~",
+    "garden and orchard",
+  ],
+  ["strikethrough in code", "`~~garden~~`", "~~garden~~"],
+  ["strikethrough before a spoiler", "~~<div>~~ ||secret||", "<div> [Spoiler]"],
+  [
+    "a link whose URL crosses the preview cutoff",
+    `[#garden](https://example.test/${"x".repeat(4090)})`,
+    "#garden",
+  ],
+  [
+    "an ordered-looking link label whose URL crosses the preview cutoff",
+    `[1. Plan](https://example.test/${"x".repeat(4090)})`,
+    "1. Plan",
+  ],
+  [
+    "a strikethrough-wrapped link whose URL crosses the preview cutoff",
+    `~~[#garden](https://example.test/${"x".repeat(4090)})~~`,
+    "#garden",
+  ],
+  [
+    "a leading BOM before a link whose URL crosses the preview cutoff",
+    `\uFEFF[#garden](https://example.test/${"x".repeat(4090)})`,
+    "#garden",
+  ],
+  ["a Markdown heading", "## garden", "garden"],
+  ["an empty root message", "", "Thread · Alpha"],
+  [
+    "the existing 80-character truncation",
+    "x".repeat(90),
+    `${"x".repeat(79)}…`,
+  ],
+] as const)(
+  "renders the generated thread tab for %s",
+  (_, content, expected) => {
+    setThreadPlacementPreference("main");
+    const channels = [{ id: "alpha", name: "Alpha" }];
+    const channelList = { channels };
+    const rootWindow = { rows: [{ id: "root", content }] };
+    const session = {
+      viewer: "viewer",
+      channels: {
+        list: () => channelList,
+        window: () => rootWindow,
+      },
+    } as unknown as RelaySession;
+    const panelSnapshot: RegisteredPanel[] = [];
+    const panels = {
+      snapshot: () => panelSnapshot,
+      subscribe: () => () => {},
+    } as unknown as Panels;
+    const relaySnapshot = { status: "ready", session } as const;
+    const relay = {
+      snapshot: () => relaySnapshot,
+    } as unknown as RelayData;
+    let workspace!: ReturnType<typeof useConversationTabs>;
+    function Harness() {
+      const state = useChannelTabState(session, "alpha");
+      workspace = useConversationTabs({
+        profiles: new Map(),
+        state,
+        relay,
+        session,
+        panels,
+        current: channels[0],
+        channels,
+        scope: "scope:viewer",
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => true,
+        openLink: () => false,
+        mainPane: true,
+      });
+      return (
+        <PanelWorkspace
+          main
+          label="Channel tabs"
+          value={workspace.selectedMain}
+          select={(id) =>
+            state.selectMain(id === "conversation" ? undefined : id)
+          }
+          items={[
+            { id: "conversation", label: "Conversation", content: null },
+            ...workspace.mainItems.map((item) => ({ ...item, content: null })),
+          ]}
+        />
+      );
+    }
+    try {
+      render(<Harness />);
+      act(() => {
+        expect(workspace.openLinkedThread("alpha", "root", "root")).toBe(true);
+      });
+      expect(screen.getByRole("tab", { name: expected })).toBeVisible();
+    } finally {
+      setThreadPlacementPreference("side");
+    }
+  },
+);
+
+it("updates a cached thread-tab label when its root content changes", () => {
+  setThreadPlacementPreference("main");
+  const channels = [{ id: "alpha", name: "Alpha" }];
+  const channelList = { channels };
+  let rootContent = "#garden";
+  const rootWindow = {
+    get rows() {
+      return [{ id: "root", content: rootContent }];
+    },
+  };
+  const session = {
+    viewer: "viewer",
+    channels: {
+      list: () => channelList,
+      window: () => rootWindow,
+    },
+  } as unknown as RelaySession;
+  const panelSnapshot: RegisteredPanel[] = [];
+  const panels = {
+    snapshot: () => panelSnapshot,
+    subscribe: () => () => {},
+  } as unknown as Panels;
+  const relaySnapshot = { status: "ready", session } as const;
+  const relay = { snapshot: () => relaySnapshot } as unknown as RelayData;
+  const h = renderHook(() => {
+    const state = useChannelTabState(session, "alpha");
+    const workspace = useConversationTabs({
+      profiles: new Map(),
+      state,
+      relay,
+      session,
+      panels,
+      current: channels[0],
+      channels,
+      scope: "scope:viewer",
+      conversationIcon: () => null,
+      leadingIds: [],
+      continuingVisit: true,
+      isLive: () => true,
+      openLink: () => false,
+      mainPane: true,
+    });
+    return workspace;
+  });
+  try {
+    act(() => {
+      expect(h.result.current.openLinkedThread("alpha", "root", "root")).toBe(
+        true,
+      );
+    });
+    expect(h.result.current.mainItems[0]?.label).toBe("#garden");
+    rootContent = "#orchard";
+    h.rerender();
+    expect(h.result.current.mainItems[0]?.label).toBe("#orchard");
   } finally {
     setThreadPlacementPreference("side");
   }
@@ -1556,9 +1763,7 @@ it.each(["main", "side"] as const)(
       paneOpen: false,
     });
     expect(beta.tabs.map((tab) => tab.id)).toEqual(["thread:beta:kept"]);
-    const closedSnapshot = state;
     act(() => expect(workspace.closeAllTabs()).toBe(false));
-    expect(state).toBe(closedSnapshot);
     expect(onCloseThread).toHaveBeenCalledTimes(1);
     expect(onCloseThread.mock.calls[0]?.[0]).toMatchObject({
       messageId: "first",
@@ -1830,7 +2035,6 @@ it.each([
     expect(onCloseThread).toHaveBeenCalledTimes(kept === "First" ? 0 : 1);
     expect(beta.tabs.map((item) => item.id)).toEqual(["thread:beta:other"]);
     // Nothing else is left to close; the repeat changes nothing.
-    const closedSnapshot = state;
     act(() =>
       expect(
         workspace.closeOtherTabs(
@@ -1838,7 +2042,6 @@ it.each([
         ),
       ).toBe(false),
     );
-    expect(state).toBe(closedSnapshot);
     if (kept !== "First") return;
     // With nothing else to close, an inactive kept thread is still selected.
     act(() => state.selectMain(undefined));
@@ -2101,6 +2304,7 @@ it("a hidden retained thread tab's rows re-render for new panels, not channel-li
       snapshot: () => undefined,
       subscribe: () => () => {},
       attention: () => ({ unread: false }),
+      threadReadThrough: () => -1,
     },
   } as unknown as RelaySession;
   let available: RegisteredPanel[] = [];
@@ -2171,7 +2375,7 @@ it("a hidden retained thread tab's rows re-render for new panels, not channel-li
   expect(rowOpeners.get(`${roots.r1}:reply`)?.("https://example.com/")).toBe(
     true,
   );
-  expect(latest).toHaveBeenCalledWith("https://example.com/");
+  expect(latest).toHaveBeenCalledWith("https://example.com/", "side");
   expect(first).not.toHaveBeenCalled();
   // Rows decide which links are openable while rendering, so new panels reach them.
   available = [{ key: "app", title: "App" } as RegisteredPanel];
@@ -2180,3 +2384,506 @@ it("a hidden retained thread tab's rows re-render for new panels, not channel-li
   });
   expect(rowRenders).toContain(`${roots.r1}:reply`);
 });
+
+it("keeps contextual, unrelated and malformed plugin targets out of profile history", () => {
+  const panel = {
+    key: "example.profiles/enriched",
+    id: "enriched",
+    pluginId: "example.profiles",
+    revision: "1",
+    title: "Profile",
+    matches: () => true,
+    component: Object.assign(() => null, { profileHistory: true }),
+  } as RegisteredPanel;
+  const entry = {
+    panel,
+    channelId: "alpha",
+    target: `buzz:agent-profile:${"a".repeat(64)}`,
+  };
+  expect(historyPanel(entry)).toBe(true);
+  expect(
+    historyPanel({
+      ...entry,
+      channelContext: {
+        scope: "scope",
+        channelId: "alpha",
+        channelName: "Alpha",
+        viewer: "viewer",
+        relayUrl: "https://relay.example.org",
+      },
+    }),
+  ).toBe(false);
+  for (const target of [
+    "https://example.org",
+    "nostr:invalid",
+    "buzz:agent-profile:invalid",
+  ])
+    expect(historyPanel({ ...entry, target })).toBe(false);
+  expect(
+    historyPanel({
+      ...entry,
+      target: profileActivityViewTarget("a".repeat(64)) ?? "",
+    }),
+  ).toBe(true);
+});
+
+it("does not treat an unmarked catch-all as a native profile history reader", () => {
+  const panel = {
+    key: "example/catch-all",
+    id: "catch-all",
+    pluginId: "example",
+    revision: "1",
+    title: "Catch all",
+    matches: () => true,
+    component: () => null,
+  } as RegisteredPanel;
+  expect(
+    historyPanel({
+      panel,
+      channelId: "alpha",
+      target: `buzz:agent-profile:${"a".repeat(64)}`,
+    }),
+  ).toBe(false);
+});
+
+// Recovery and the live roster read, as the session reports them.
+const rosterRead = (state: string, recovering = false, transient?: true) => {
+  const recovery = { recovering, shown: false };
+  const live = { roster: { state, ...(transient && { transient }) } };
+  return {
+    recovery: { subscribe: () => () => {}, snapshot: () => recovery },
+    live: { subscribe: () => () => {}, snapshot: () => live },
+  };
+};
+
+// The message placeholders a body shows while it waits for its channel.
+const waiting = () => document.querySelector('[aria-busy="true"]');
+
+it.each([
+  // The reported cold start: the open channel's saved membership on a
+  // connected session, before its live roster arrives.
+  {
+    name: "the open channel awaiting relay confirmation",
+    kind: "thread",
+    current: { cached: true as const, readOnly: true as const },
+    loading: "Loading thread…",
+  },
+  {
+    name: "another channel awaiting relay confirmation",
+    kind: "thread",
+    listed: { cached: true as const, readOnly: true as const },
+    loading: "Loading thread…",
+  },
+  {
+    name: "a conversation awaiting relay confirmation",
+    kind: "conversation",
+    listed: { cached: true as const, readOnly: true as const },
+    loading: "Loading conversation…",
+  },
+  {
+    name: "a channel missing from a failed list that recovery is retrying",
+    kind: "thread",
+    list: "error",
+    roster: rosterRead("error", true, true),
+    loading: "Loading thread…",
+  },
+  {
+    // Recovery is busy with another source; a denial is not retried.
+    name: "a channel missing from a failed list that is not retried",
+    kind: "thread",
+    list: "error",
+    roster: rosterRead("error", true),
+    text: "This conversation didn’t load.",
+  },
+  {
+    name: "a channel missing from a list Buzz cannot read without a connection",
+    kind: "thread",
+    list: "idle",
+    roster: rosterRead("idle"),
+    cachedOnly: true,
+    text: "This conversation may appear once Buzz reconnects.",
+  },
+  // A cold start: the list is ready from restored events, or from one page
+  // of a longer read, before the relay has answered with a complete roster.
+  {
+    name: "a channel missing from a restored list whose roster read is pending",
+    kind: "thread",
+    loading: "Loading thread…",
+  },
+  {
+    name: "a channel missing from a restored list while recovery retries the roster",
+    kind: "thread",
+    roster: rosterRead("deferred", true),
+    loading: "Loading thread…",
+  },
+  // The relay's answer for the channel itself needs no complete roster read.
+  {
+    name: "a channel the relay denied on one page of a roster still being read",
+    kind: "thread",
+    coverage: "partial",
+    revoked: true,
+    text: "This conversation is no longer available.",
+  },
+  {
+    name: "a channel missing from a restored list whose roster read failed",
+    kind: "thread",
+    roster: rosterRead("error"),
+    text: "This conversation didn’t load.",
+  },
+  // A settled read ends the placeholder even when it decided nothing.
+  {
+    name: "a channel missing from a roster read that hit its cap",
+    kind: "thread",
+    coverage: "partial",
+    roster: rosterRead("verified"),
+    text: "This conversation didn’t load.",
+  },
+  {
+    name: "a channel missing from a list no relay serves",
+    kind: "conversation",
+    list: "unavailable",
+    text: "This conversation didn’t load.",
+  },
+  {
+    name: "saved membership while Buzz is not connected",
+    kind: "thread",
+    current: { cached: true as const, readOnly: true as const },
+    cachedOnly: true,
+    text: "This conversation will appear once Buzz reconnects.",
+  },
+  {
+    name: "a Solo chat with denied viewer membership and retained peers",
+    kind: "conversation",
+    listed: {
+      channelType: "solo",
+      members: ["viewer"],
+      viewerMembership: { pubkey: "viewer", joined: false },
+    },
+    text: "This conversation is no longer available.",
+  },
+  {
+    name: "an archived channel",
+    kind: "conversation",
+    listed: { archived: true as const, readOnly: true as const },
+    text: "This conversation is archived.",
+  },
+  {
+    name: "a channel the viewer is a guest of",
+    kind: "conversation",
+    listed: { readOnly: true as const, viewerRole: "guest" as const },
+    text: "You have read-only access to this conversation.",
+  },
+  {
+    name: "a channel missing from a complete list",
+    kind: "thread",
+    rosterAsOf: 1,
+    roster: rosterRead("verified"),
+    text: "This conversation is no longer available.",
+  },
+  // Once a roster read has completed, a later refresh revokes nothing by
+  // omission, so the channel stays gone whatever the refresh is doing.
+  {
+    name: "a channel missing after a complete read while recovery retries a refresh",
+    kind: "thread",
+    list: "error",
+    coverage: "partial",
+    rosterAsOf: 1,
+    roster: rosterRead("error", true),
+    text: "This conversation is no longer available.",
+  },
+] as {
+  name: string;
+  kind: "thread" | "conversation";
+  current?: object;
+  listed?: object;
+  list?: string;
+  coverage?: "partial";
+  rosterAsOf?: number;
+  roster?: ReturnType<typeof rosterRead>;
+  cachedOnly?: true;
+  revoked?: true;
+  loading?: string;
+  text?: string;
+}[])(
+  "a $kind tab without a usable channel explains $name",
+  ({
+    kind,
+    current,
+    listed,
+    list = "ready",
+    coverage,
+    rosterAsOf,
+    roster = rosterRead("pending"),
+    cachedOnly,
+    revoked,
+    loading,
+    text,
+  }) => {
+    const channel = { id: "target", name: "Target" };
+    const channels = listed ? [{ ...channel, ...listed }] : [];
+    const snapshot = {
+      status: list,
+      channels,
+      ...(coverage && { coverage }),
+      ...(rosterAsOf && { rosterAsOf }),
+    };
+    const session = {
+      viewer: "viewer",
+      ...roster,
+      channels: {
+        list: () => snapshot,
+        subscribeList: () => () => {},
+        window: () => ({ rows: [] }),
+        ...(cachedOnly && { cachedOnly }),
+        ...(revoked && { revoked: () => true }),
+      },
+    } as unknown as RelaySession;
+    const emptyPanels: RegisteredPanel[] = [];
+    const panels = {
+      snapshot: () => emptyPanels,
+      subscribe: () => () => {},
+    } as unknown as Panels;
+    const relay = {
+      snapshot: () => ({ status: "ready", session }),
+    } as unknown as RelayData;
+    const h = renderHook(() => {
+      const state = useChannelTabState(session, "target");
+      const workspace = useConversationTabs({
+        profiles: new Map(),
+        state,
+        relay,
+        session,
+        panels,
+        current: current && { ...channel, ...current },
+        channels,
+        scope: "scope:viewer",
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => true,
+        openLink: () => false,
+      });
+      return { state, workspace };
+    });
+    act(() =>
+      kind === "thread"
+        ? h.result.current.state.openThreadTab("target", "root", "root")
+        : h.result.current.state.setTabs(() => [
+            { id: "conversation:target", kind, channelId: "target" },
+          ]),
+    );
+    const { workspace } = h.result.current;
+    // No thread is mounted, so nothing is read for an unusable channel.
+    expect(workspace.hosts).toHaveLength(0);
+    expect(workspace.items).toHaveLength(1);
+    vi.useFakeTimers();
+    onTestFinished(() => void vi.useRealTimers());
+    render(workspace.items[0]?.content);
+    // Only a wait shows the placeholders, which name it after a quiet delay;
+    // a settled reason is plain text, stated at once.
+    expect(!!waiting()).toBe(!!loading);
+    expect(!!screen.queryByRole("status")).toBe(!loading);
+    act(() => void vi.advanceTimersByTime(1000));
+    expect(screen.getByRole("status")).toHaveTextContent(loading ?? text ?? "");
+  },
+);
+
+// The reported cold start: a restored thread tab waits on saved membership,
+// then shows its thread once the relay confirms the open channel.
+it("a thread tab hosts its thread once the relay confirms saved membership", () => {
+  let current: { id: string; name: string; cached?: true; readOnly?: true } = {
+    id: "target",
+    name: "Target",
+    cached: true,
+    readOnly: true,
+  };
+  const restored = { status: "ready", channels: [current] };
+  const session = {
+    viewer: "viewer",
+    ...rosterRead("pending"),
+    channels: {
+      list: () => restored,
+      subscribeList: () => () => {},
+      window: () => ({ rows: [] }),
+    },
+  } as unknown as RelaySession;
+  const emptyPanels: RegisteredPanel[] = [];
+  const panels = {
+    snapshot: () => emptyPanels,
+    subscribe: () => () => {},
+  } as unknown as Panels;
+  const relay = {
+    snapshot: () => ({ status: "ready", session }),
+  } as unknown as RelayData;
+  const h = renderHook(() => {
+    const state = useChannelTabState(session, "target");
+    const workspace = useConversationTabs({
+      profiles: new Map(),
+      state,
+      relay,
+      session,
+      panels,
+      current: current as never,
+      channels: [current as never],
+      scope: "scope:viewer",
+      conversationIcon: () => null,
+      leadingIds: [],
+      continuingVisit: true,
+      isLive: () => true,
+      openLink: () => false,
+    });
+    return { state, workspace };
+  });
+  act(() => h.result.current.state.openThreadTab("target", "root", "root"));
+  expect(h.result.current.workspace.hosts).toHaveLength(0);
+  const body = render(h.result.current.workspace.items[0]?.content);
+  expect(waiting()).not.toBeNull();
+  body.unmount();
+
+  current = { id: "target", name: "Target" };
+  h.rerender();
+  expect(h.result.current.workspace.hosts).toHaveLength(1);
+  render(h.result.current.workspace.items[0]?.content);
+  expect(waiting()).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
+});
+
+// A host that follows neither the list nor the roster read, as a Bestie
+// conversation, never re-renders the tab: its body settles on its own.
+it("a tab body follows the list and the roster read without its host", () => {
+  let list: object = { status: "ready", channels: [] };
+  let roster = { state: "pending" };
+  const listeners = new Set<() => void>();
+  const follow = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
+  const recovery = { recovering: false, shown: false };
+  const session = {
+    viewer: "viewer",
+    recovery: { subscribe: () => () => {}, snapshot: () => recovery },
+    live: { subscribe: follow, snapshot: () => ({ roster }) },
+    channels: {
+      list: () => list,
+      subscribeList: follow,
+      window: () => ({ rows: [] }),
+    },
+  } as unknown as RelaySession;
+  const emptyPanels: RegisteredPanel[] = [];
+  const panels = {
+    snapshot: () => emptyPanels,
+    subscribe: () => () => {},
+  } as unknown as Panels;
+  const relay = {
+    snapshot: () => ({ status: "ready", session }),
+  } as unknown as RelayData;
+  const h = renderHook(() => {
+    const state = useChannelTabState(session, "target");
+    const workspace = useConversationTabs({
+      profiles: new Map(),
+      state,
+      relay,
+      session,
+      panels,
+      current: undefined,
+      channels: [],
+      scope: "scope:viewer",
+      conversationIcon: () => null,
+      leadingIds: [],
+      continuingVisit: true,
+      isLive: () => true,
+      openLink: () => false,
+    });
+    return { state, workspace };
+  });
+  act(() => h.result.current.state.openThreadTab("target", "root", "root"));
+  render(h.result.current.workspace.items[0]?.content);
+  expect(waiting()).not.toBeNull();
+
+  // The relay answers with a complete roster that omits the channel.
+  act(() => {
+    list = { status: "ready", channels: [], rosterAsOf: 1 };
+    roster = { state: "verified" };
+    for (const listener of listeners) listener();
+  });
+  const gone = () =>
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This conversation is no longer available.",
+    );
+  gone();
+
+  // A later refresh republishes the list as partial: on each page, on a live
+  // event mid-pass, and when it fails and is read again. None revokes by
+  // omission, so the tab neither waits again nor says it didn't load.
+  const publish = (status: string, state: string) =>
+    act(() => {
+      list = { status, channels: [], coverage: "partial", rosterAsOf: 1 };
+      roster = { state };
+      for (const listener of listeners) listener();
+    });
+  publish("ready", "pending");
+  gone();
+  publish("error", "error");
+  gone();
+  publish("loading", "pending");
+  gone();
+  publish("ready", "pending");
+  gone();
+});
+
+// The thread panel replaces the composer with the channel's own notice, so a
+// thread is readable in a tab wherever its channel is, whichever is open.
+it.each([
+  { name: "an archived", listed: { archived: true, readOnly: true } },
+  { name: "a guest", listed: { readOnly: true, viewerRole: "guest" } },
+])(
+  "a thread tab for $name channel other than the open one hosts its thread",
+  ({ listed }) => {
+    const other = { id: "other", name: "Other", ...listed };
+    const session = {
+      viewer: "viewer",
+      channels: {
+        list: () => ({ status: "ready", channels: [other] }),
+        window: () => ({ rows: [] }),
+      },
+    } as unknown as RelaySession;
+    const emptyPanels: RegisteredPanel[] = [];
+    const panels = {
+      snapshot: () => emptyPanels,
+      subscribe: () => () => {},
+    } as unknown as Panels;
+    const relay = {
+      snapshot: () => ({ status: "ready", session }),
+    } as unknown as RelayData;
+    const h = renderHook(() => {
+      const state = useChannelTabState(session, "open");
+      const workspace = useConversationTabs({
+        profiles: new Map(),
+        state,
+        relay,
+        session,
+        panels,
+        current: { id: "open", name: "Open" },
+        channels: [other as never],
+        scope: "scope:viewer",
+        conversationIcon: () => null,
+        leadingIds: [],
+        continuingVisit: true,
+        isLive: () => true,
+        openLink: () => false,
+      });
+      return { state, workspace };
+    });
+    // A linked thread opens as a tab; a conversation tab still needs a composer.
+    expect(h.result.current.workspace.canOpenConversation("other")).toBe(false);
+    act(() => {
+      expect(
+        h.result.current.workspace.openLinkedThread("other", "root", "root"),
+      ).toBe(true);
+    });
+    expect(h.result.current.workspace.hosts).toHaveLength(1);
+    expect(h.result.current.workspace.items[0]?.label).not.toBe(
+      "Unavailable conversation",
+    );
+  },
+);

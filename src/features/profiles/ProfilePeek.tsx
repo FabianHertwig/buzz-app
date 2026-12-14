@@ -14,13 +14,16 @@ import {
   cloneElement,
   type ReactElement,
   type FocusEvent,
+  type RefObject,
 } from "react";
 import { PreviewCard } from "../../shared/design-system/ui/PreviewCard";
 import { AgentAvatar } from "../agents/AgentAvatar";
 import { usePresenceStatus } from "../presence/react";
+import { useMessageDensity } from "../../shared/theme/message-density";
 import type { RelaySession } from "../relay/session";
 import { UserStatusDisplay } from "../user-status/StatusDisplay";
 import { ProfileBackdrop } from "./ProfileBackdrop";
+import { ProfileLocalTime } from "./ProfileLocalTime";
 import styles from "./ProfilePeek.module.css";
 import {
   otherVerifiedName,
@@ -64,6 +67,186 @@ function OtherName({
   ) : null;
 }
 
+/** Their shared local time, read only while the preview is open. */
+function LocalTime({
+  session,
+  pubkey,
+}: {
+  session: RelaySession;
+  pubkey: string;
+}) {
+  const timeZone = useSyncExternalStore(
+    session.profiles.subscribe,
+    () => session.profiles.snapshot().get(pubkey)?.tz,
+  );
+  return (
+    <ProfileLocalTime
+      timeZone={timeZone}
+      className="text-caption text-secondary"
+    />
+  );
+}
+
+/** Mounted only while the preview portal is open so closed timeline rows never
+ * subscribe to presence or DM message-open state. */
+function ProfilePeekContent({
+  open,
+  name,
+  picture,
+  pubkey,
+  agent,
+  session,
+  channelId,
+  viewer,
+  profileButton,
+  focusRegion,
+  openProfile,
+  onOpen,
+  onClose,
+  openingRef,
+}: {
+  open: boolean;
+  name: string;
+  picture: string | undefined;
+  pubkey: string;
+  agent: boolean;
+  session: RelaySession | undefined;
+  channelId: string;
+  viewer: string | undefined;
+  profileButton: RefObject<HTMLButtonElement | null>;
+  focusRegion: {
+    onFocus: () => void;
+    onBlur: (event: FocusEvent<HTMLElement>) => void;
+  };
+  openProfile: () => void;
+  onOpen(target: string): boolean;
+  onClose: () => void;
+  openingRef: RefObject<boolean>;
+}) {
+  const [hoveredAction, setHoveredAction] = useState<"profile" | "message">();
+  const [wasOpen, setWasOpen] = useState(open);
+  if (open !== wasOpen) {
+    setWasOpen(open);
+    if (open) setHoveredAction(undefined);
+  }
+  const presence = usePresenceStatus(
+    open ? session?.presence : undefined,
+    pubkey,
+    true,
+  );
+  const message = useProfileMessage({
+    session,
+    pubkey,
+    viewer,
+    agent,
+    enabled: open,
+    onOpened(link) {
+      if (!onOpen(link))
+        throw new Error("Could not open the conversation. Try again.");
+      onClose();
+    },
+  });
+  openingRef.current = message.opening;
+  useEffect(
+    () => () => {
+      openingRef.current = false;
+    },
+    [openingRef],
+  );
+  return (
+    <div className={styles.content} {...focusRegion}>
+      <div className={styles.lockup} data-no-picture={!picture || undefined}>
+        <div className={styles.backdrop}>
+          <ProfileBackdrop src={picture} />
+        </div>
+        <div className={styles.artwork}>
+          <div className={styles.portrait}>
+            <AgentAvatar
+              session={session}
+              agentPubkey={pubkey}
+              channelId={channelId}
+              src={picture}
+              alt=""
+              fallback={name}
+              size="fill"
+              shape={agent ? "squircle" : "circle"}
+              statusBadge={presence === "unknown" ? undefined : presence}
+            />
+          </div>
+        </div>
+        <div className={styles.identity}>
+          <div className={`${styles.name} text-label-sm`}>
+            {agent && <RobotIcon aria-label="Agent" size={14} />}
+            {name}
+          </div>
+          {session && <OtherName session={session} pubkey={pubkey} />}
+          {session && <LocalTime session={session} pubkey={pubkey} />}
+          {session && (
+            <UserStatusDisplay
+              session={session}
+              userId={pubkey}
+              size="caption"
+            />
+          )}
+        </div>
+      </div>
+      <div
+        className={styles.actions}
+        data-hovered-action={hoveredAction}
+        onPointerLeave={() => setHoveredAction(undefined)}
+      >
+        <IconButton
+          ref={profileButton}
+          data-profile-action="profile"
+          onPointerEnter={(event) => {
+            if (event.pointerType !== "touch") setHoveredAction("profile");
+          }}
+          size="sm"
+          shape="round"
+          variant="subtle"
+          aria-label="View profile"
+          onClick={openProfile}
+          icon={
+            <span className={styles.actionContent}>
+              {agent ? <RobotIcon size={16} /> : <UserIcon size={16} />}
+              <span className={styles.actionText} aria-hidden="true">
+                Profile
+              </span>
+            </span>
+          }
+        />
+        {message.available && (
+          <IconButton
+            size="sm"
+            shape="round"
+            variant="subtle"
+            data-profile-action="message"
+            onPointerEnter={(event) => {
+              if (event.pointerType !== "touch") setHoveredAction("message");
+            }}
+            aria-label="Message"
+            loading={message.opening}
+            onClick={() => void message.open()}
+            icon={
+              <span className={styles.actionContent}>
+                <ChatCircleIcon size={16} />
+                <span className={styles.actionText} aria-hidden="true">
+                  Message
+                </span>
+              </span>
+            }
+          />
+        )}
+      </div>
+      {message.error && (
+        <p role="alert" className="text-body-sm text-danger">
+          {message.error}
+        </p>
+      )}
+    </div>
+  );
+}
+
 /** A lightweight look at the same identity the avatar opens in the profile panel. */
 export function ProfilePeek({
   trigger,
@@ -79,8 +262,10 @@ export function ProfilePeek({
   onFocusChange,
 }: ProfilePeekProps) {
   const [open, setOpen] = useState(false);
-  const [hoveredAction, setHoveredAction] = useState<"profile" | "message">();
+  const compact = useMessageDensity() === "compact";
+  const [handedOff, setHandedOff] = useState(false);
   const profileButton = useRef<HTMLButtonElement>(null);
+  const openingRef = useRef(false);
   const returningFromProfile = useRef<"pending" | "returned" | null>(null);
   const [watchReturnPointer, setWatchReturnPointer] = useState(false);
   const pointerLeft = useRef(false);
@@ -126,26 +311,10 @@ export function ProfilePeek({
       onFocusChange?.(false);
     },
   };
-  const presence = usePresenceStatus(
-    open ? session?.presence : undefined,
-    pubkey,
-    true,
-  );
-  const message = useProfileMessage({
-    session,
-    pubkey,
-    viewer,
-    agent,
-    enabled: open,
-    onOpened(channelId) {
-      if (!onOpen(`buzz://channel/${encodeURIComponent(channelId)}`))
-        throw new Error("Could not open the conversation. Try again.");
-      setOpen(false);
-    },
-  });
   const openProfile = () => {
     const avatar = document.getElementById(triggerId);
     avatar?.focus();
+    setHandedOff(true);
     setOpen(false);
     returningFromProfile.current = "pending";
     pointerLeft.current = !avatar?.matches(":hover");
@@ -179,10 +348,13 @@ export function ProfilePeek({
       open={open}
       onOpenChange={(next, details) => {
         // Crossing an avatar on the active toolbar's safe pointer route must
-        // not put a new preview between the message and its actions.
+        // not put a new preview between the message and its actions. A compact
+        // row reveals its actions anywhere in the row, avatar included, so
+        // there they do not mark a route.
         const avatar = document.getElementById(triggerId);
         if (
           next &&
+          !compact &&
           details.reason === "trigger-hover" &&
           document.activeElement !== avatar &&
           avatar?.closest("[data-actions-revealed]")
@@ -204,107 +376,38 @@ export function ProfilePeek({
             return;
           }
         }
-        if (!next && message.opening && details.reason === "trigger-hover") {
+        if (!next && openingRef.current && details.reason === "trigger-hover") {
           details.cancel();
           return;
         }
-        if (next) setHoveredAction(undefined);
+        if (next) {
+          setHandedOff(false);
+        }
         setOpen(next);
       }}
       side="right"
-      className={styles.card ?? ""}
+      className={[styles.card, handedOff && styles.handedOff]
+        .filter(Boolean)
+        .join(" ")}
       aria-label={`${name} profile preview`}
       actionRef={profileButton}
     >
-      <div className={styles.content} {...focusRegion}>
-        <div className={styles.lockup} data-no-picture={!picture || undefined}>
-          <div className={styles.backdrop}>
-            <ProfileBackdrop src={picture} />
-          </div>
-          <div className={styles.artwork}>
-            <div className={styles.portrait}>
-              <AgentAvatar
-                session={session}
-                agentPubkey={pubkey}
-                channelId={channelId}
-                src={picture}
-                alt=""
-                fallback={name}
-                size="fill"
-                shape={agent ? "squircle" : "circle"}
-                statusBadge={presence === "unknown" ? undefined : presence}
-              />
-            </div>
-          </div>
-          <div className={styles.identity}>
-            <div className={`${styles.name} text-label-sm`}>
-              {agent && <RobotIcon aria-label="Agent" size={14} />}
-              {name}
-            </div>
-            {session && <OtherName session={session} pubkey={pubkey} />}
-            {session && (
-              <UserStatusDisplay
-                session={session}
-                userId={pubkey}
-                size="caption"
-              />
-            )}
-          </div>
-        </div>
-        <div
-          className={styles.actions}
-          data-hovered-action={hoveredAction}
-          onPointerLeave={() => setHoveredAction(undefined)}
-        >
-          <IconButton
-            ref={profileButton}
-            data-profile-action="profile"
-            onPointerEnter={(event) => {
-              if (event.pointerType !== "touch") setHoveredAction("profile");
-            }}
-            size="sm"
-            shape="round"
-            variant="subtle"
-            aria-label="View profile"
-            onClick={openProfile}
-            icon={
-              <span className={styles.actionContent}>
-                {agent ? <RobotIcon size={16} /> : <UserIcon size={16} />}
-                <span className={styles.actionText} aria-hidden="true">
-                  Profile
-                </span>
-              </span>
-            }
-          />
-          {message.available && (
-            <IconButton
-              size="sm"
-              shape="round"
-              variant="subtle"
-              data-profile-action="message"
-              onPointerEnter={(event) => {
-                if (event.pointerType !== "touch") setHoveredAction("message");
-              }}
-              aria-label="Message"
-              loading={message.opening}
-              onClick={() => void message.open()}
-              icon={
-                <span className={styles.actionContent}>
-                  <ChatCircleIcon size={16} />
-                  <span className={styles.actionText} aria-hidden="true">
-                    Message
-                  </span>
-                </span>
-              }
-            />
-          )}
-        </div>
-        {message.error && (
-          <p role="alert" className="text-body-sm text-danger">
-            {message.error}
-          </p>
-        )}
-      </div>
+      <ProfilePeekContent
+        open={open}
+        name={name}
+        picture={picture}
+        pubkey={pubkey}
+        agent={agent}
+        session={session}
+        channelId={channelId}
+        viewer={viewer}
+        profileButton={profileButton}
+        focusRegion={focusRegion}
+        openProfile={openProfile}
+        onOpen={onOpen}
+        onClose={() => setOpen(false)}
+        openingRef={openingRef}
+      />
     </PreviewCard>
   );
 }

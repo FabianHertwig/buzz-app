@@ -207,11 +207,116 @@ describe("diff", () => {
       { field: "model", before: "a", after: "b" },
       { field: "scope", before: undefined, after: "x" },
     ]);
+    expect(
+      settingsDiff(
+        settings({ model: "a" }),
+        JSON.stringify({
+          version: 1,
+          settings: { model: "" },
+          modelRoute: "auto-balanced",
+        }),
+      ),
+    ).toEqual([{ field: "model", before: "a", after: "route:auto-balanced" }]);
+  });
+
+  it("shows what each MCP server runs, never its values", () => {
+    const withMcp = (servers: object[]) =>
+      JSON.stringify({
+        version: 1,
+        settings: {},
+        mcpServers: { servers, enabledInherited: [] },
+      });
+    const docs = {
+      name: "docs",
+      enabled: true,
+      slot: "0".repeat(16),
+      transport: "http",
+      headers: ["TOKEN"],
+    };
+    const tool = {
+      name: "tool",
+      enabled: true,
+      slot: "1".repeat(16),
+      transport: "stdio",
+      env: [],
+    };
+    expect(
+      settingsDiff(
+        withMcp([
+          { ...docs, url: "https://a" },
+          { ...tool, command: "run", args: ["-x"] },
+        ]),
+        withMcp([
+          { ...docs, url: "https://b" },
+          { ...tool, enabled: false, command: "run", args: ["-x"] },
+        ]),
+      ),
+    ).toEqual([
+      {
+        field: "MCP server docs",
+        before: `https://a header TOKEN values ${"0".repeat(16)}`,
+        after: `https://b header TOKEN values ${"0".repeat(16)}`,
+      },
+      {
+        field: "MCP server tool",
+        before: `["run","-x"] values ${"1".repeat(16)}`,
+        after: `(off) ["run","-x"] values ${"1".repeat(16)}`,
+      },
+    ]);
+  });
+
+  it("shows argument boundaries, value names, new values and harness servers turned on", () => {
+    const withMcp = (server: object, enabledInherited: string[] = []) =>
+      JSON.stringify({
+        version: 1,
+        settings: {},
+        mcpServers: { servers: [server], enabledInherited },
+      });
+    const tool = {
+      name: "tool",
+      enabled: true,
+      slot: "1".repeat(16),
+      transport: "stdio",
+      command: "run",
+      args: ["a b"],
+      env: ["TOKEN"],
+    };
+    const field = (before: string, after: string) =>
+      settingsDiff(before, after).map((c) => c.field);
+    expect(
+      field(withMcp(tool), withMcp({ ...tool, args: ["a", "b"] })),
+    ).toEqual(["MCP server tool"]);
+    expect(field(withMcp(tool), withMcp({ ...tool, env: ["KEY"] }))).toEqual([
+      "MCP server tool",
+    ]);
+    expect(
+      field(withMcp(tool), withMcp({ ...tool, slot: "2".repeat(16) })),
+    ).toEqual(["MCP server tool"]);
+    expect(settingsDiff(withMcp(tool), withMcp(tool, ["github"]))).toEqual([
+      {
+        field: "Harness MCP servers turned on",
+        before: undefined,
+        after: "github",
+      },
+    ]);
   });
 });
 
 describe("revert", () => {
   const expected = { channel, d, type: "buzz.agent.instructions" as const };
+
+  it("drops transport tags from an agent-signed head and target", () => {
+    const transport = [
+      ["auth", "agent attestation"],
+      ["ms", "123"],
+      ["client-id", "agent"],
+    ];
+    const old = rev("r0", undefined, { tags: transport });
+    const head = rev("r1", "r0", { tags: [...transport, ["client", "kept"]] });
+    const names = revertTemplate(expected, head, old).tags.map(([n]) => n);
+    expect(names).toContain("client");
+    for (const [name] of transport) expect(names).not.toContain(name);
+  });
 
   it("publishes the old snapshot as op=update on the current head", () => {
     const old = rev("r0", undefined, {
@@ -288,12 +393,119 @@ describe("revert", () => {
     expect(template2.tags).toContainEqual(["title", "Old"]);
   });
 
+  it("keeps the head's plugin notes when settings are reverted", () => {
+    const settingsExpected = {
+      ...expected,
+      type: "buzz.agent.settings" as const,
+    };
+    const settings = (id: string, prev: string | undefined, body: object) =>
+      rev(id, prev, {
+        type: "buzz.agent.settings",
+        title: "Agent settings",
+        content: JSON.stringify({ version: 1, settings: {}, ...body }),
+      });
+    const check = {
+      agentType: "goose",
+      schema: {},
+      owner: "c".repeat(64),
+    } as const;
+    const note = (tag: string) => ({ "org.example": { data: 1, tag } });
+    const notesIn = (template: { content: string; tags: string[][] }) => ({
+      notes: JSON.parse(template.content).pluginNotes,
+      tags: template.tags.filter((tag) => tag[0] === "note"),
+    });
+    // The head's notes win over the target's...
+    expect(
+      notesIn(
+        revertTemplate(
+          settingsExpected,
+          settings("r1", "r0", { pluginNotes: note("new") }),
+          settings("r0", undefined, { pluginNotes: note("old") }),
+          check,
+        ),
+      ),
+    ).toEqual({
+      notes: note("new"),
+      tags: [["note", "org.example", "new"]],
+    });
+    // ...and are kept going back to a revision before any note...
+    expect(
+      notesIn(
+        revertTemplate(
+          settingsExpected,
+          settings("r1", "r0", { pluginNotes: note("new") }),
+          settings("r0", undefined, {}),
+          check,
+        ),
+      ).notes,
+    ).toEqual(note("new"));
+    // ...and a head with none brings none back.
+    expect(
+      notesIn(
+        revertTemplate(
+          settingsExpected,
+          settings("r1", "r0", {}),
+          settings("r0", undefined, { pluginNotes: note("old") }),
+          check,
+        ),
+      ),
+    ).toEqual({ notes: undefined, tags: [] });
+    // Restoring deleted settings keeps the notes they had.
+    const deleted = rev("r2", "r1", {
+      op: "delete",
+      content: "",
+      type: "buzz.agent.settings",
+      title: "Agent settings",
+    });
+    expect(
+      notesIn(
+        revertTemplate(
+          settingsExpected,
+          deleted,
+          settings("r1", "r0", { pluginNotes: note("old") }),
+          check,
+        ),
+      ),
+    ).toEqual({ notes: note("old"), tags: [["note", "org.example", "old"]] });
+  });
+
+  it("brings back MCP servers only from a revision the owner published", () => {
+    const settingsExpected = {
+      ...expected,
+      type: "buzz.agent.settings" as const,
+    };
+    const mcpServers = { servers: [], enabledInherited: ["github"] };
+    const target = (pubkey: string) => ({
+      ...rev("r0", undefined, {
+        type: "buzz.agent.settings",
+        content: JSON.stringify({ version: 1, settings: {}, mcpServers }),
+      }),
+      pubkey,
+    });
+    const head = rev("r1", "r0", {
+      type: "buzz.agent.settings",
+      content: JSON.stringify({ version: 1, settings: {} }),
+    });
+    const owner = "c".repeat(64);
+    const check = { agentType: "goose", schema: {}, owner } as const;
+    const reverted = (pubkey: string) =>
+      JSON.parse(
+        revertTemplate(settingsExpected, head, target(pubkey), check).content,
+      ).mcpServers;
+    expect(reverted(owner)).toEqual(mcpServers);
+    expect(reverted("a".repeat(64))).toBeUndefined();
+  });
+
   it("checks settings against the plugin schema before reverting", () => {
     const settingsExpected = {
       ...expected,
       type: "buzz.agent.settings" as const,
     };
-    const check = { agentType: "goose", schema: { model: "string" } } as const;
+    const check = {
+      agentType: "goose",
+      schema: { model: "string" },
+      owner: "c".repeat(64),
+    } as const;
     const settings = (id: string, prev: string | undefined, body: object) =>
       rev(id, prev, {
         type: "buzz.agent.settings",

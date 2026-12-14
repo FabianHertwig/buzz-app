@@ -44,6 +44,7 @@ fn undiscovered(adapter_base: String, relay: &str) -> FederatedIdentity {
 
 /// Signed in as a@example.com, through a loopback adapter that renews the
 /// session once, into b@example.com (see `renew_for_test`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) async fn renewing_into_another_account() -> FederatedIdentity {
     let (base, _server) = tests::adapter(vec![
         serde_json::json!({"session_token":"other-session-token","expires_at":"2099-02-01T00:00:00Z"}),
@@ -60,6 +61,7 @@ pub(crate) struct Gate {
     pub(crate) resume: Arc<tokio::sync::Notify>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// Pauses the next renewal after its retirement is recorded, before it installs.
     pub(crate) fn gate_install_for_test(&self) -> Gate {
@@ -398,12 +400,14 @@ pub(crate) fn reply(status: &str, body: &str) -> String {
 }
 
 /// A configured session still restoring, as at launch; [`FederatedIdentity::finish_restore_for_test`] signs it in.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn restoring() -> FederatedIdentity {
     tests::at_adapter(
         Arc::new(tests::Memory::default()),
         "http://127.0.0.1:9".into(),
     )
 }
+#[cfg_attr(not(unix), allow(dead_code))]
 impl FederatedIdentity {
     /// The restore found the saved session, as `restore` does: signed in.
     pub(crate) fn finish_restore_for_test(&self) {
@@ -411,4 +415,53 @@ impl FederatedIdentity {
         self.install_session(&mut state, tests::record());
         state.restored = true;
     }
+    /// [`Self::finish_restore_for_test`], for a session with `email`.
+    pub(crate) fn finish_restore_as_for_test(&self, email: &str) {
+        let mut session = tests::record();
+        Arc::get_mut(&mut session).unwrap().record.email = Some(email.into());
+        let mut state = self.state();
+        self.install_session(&mut state, session);
+        state.restored = true;
+    }
+    /// The restore found no saved session, as after one expired and was
+    /// removed in an earlier run: signed out, with no sign-out recorded.
+    pub(crate) fn finish_restore_signed_out_for_test(&self) {
+        let mut state = self.state();
+        state.snapshot.status = Status::SignedOut;
+        state.restored = true;
+    }
+}
+
+/// An issuer answering each connection with the next raw reply, after its
+/// delay; yields every request head and body it read.
+pub(crate) async fn scripted_issuer(
+    replies: Vec<(std::time::Duration, String)>,
+) -> (String, tokio::task::JoinHandle<Vec<String>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/mount", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        for (delay, reply) in replies {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                let mut byte = [0];
+                socket.read_exact(&mut byte).await.unwrap();
+                head.push(byte[0]);
+            }
+            seen.push(String::from_utf8(head).unwrap());
+            tokio::time::sleep(delay).await;
+            let _ = socket.write_all(reply.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+        seen
+    });
+    (base, task)
+}
+pub(crate) fn raw(status: &str, extra: &str, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
 }

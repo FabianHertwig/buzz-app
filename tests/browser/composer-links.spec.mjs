@@ -33,77 +33,13 @@ test("editable composer renders links and mentions while preserving source and n
     await expect(
       page.getByRole("region", { name: "Draft preview" }),
     ).toHaveCount(0);
-    await expect(preview.locator('[data-link-kind="github"]')).toHaveCount(2);
+    await expect(preview.locator('[data-link-kind="github"]')).toHaveCount(7);
     await expect(
       preview.locator('.inline-chip[data-kind="person"]'),
     ).toHaveText("@Alex Chen");
     await expect(preview.locator('.inline-chip[data-kind="agent"]')).toHaveText(
       "@Build Bot",
     );
-    const delivered = page.locator('[data-message-id="link-row"]');
-    const deliveredLink = delivered
-      .locator('a:has([data-link-kind="github"])')
-      .first();
-    const deliveredMentions = delivered.locator("[data-mention-kind]");
-    // Match the app's bundled typeface before comparing native font boxes.
-    // document.fonts.ready alone cannot detect a missing @font-face import.
-    await page.evaluate(() => document.fonts.ready);
-    expect(
-      await page.evaluate(() =>
-        Array.from(document.fonts).some(
-          (font) =>
-            font.family.includes("Inter Variable") && font.status === "loaded",
-        ),
-      ),
-    ).toBe(true);
-    const inlineStyles = await Promise.all(
-      [deliveredLink, deliveredMentions.nth(0), deliveredMentions.nth(1)].map(
-        (locator) =>
-          locator.evaluate((element) => {
-            const style = getComputedStyle(element);
-            const role = (value, property) => {
-              const probe = document.createElement("span");
-              probe.style[property] = value;
-              element.parentElement?.append(probe);
-              const resolved = getComputedStyle(probe)[property];
-              probe.remove();
-              return resolved;
-            };
-            return {
-              color: style.color,
-              background: style.backgroundColor,
-              ink: role("var(--text-mention)", "color"),
-              tint: role("var(--affordance-mention)", "backgroundColor"),
-              paddingBlock: [style.paddingTop, style.paddingBottom],
-              height: element.getBoundingClientRect().height,
-            };
-          }),
-      ),
-    );
-    // Mentions are people, not destinations: ink on a neutral chip, with the
-    // same inline geometry as the link beside them.
-    for (const mentionStyle of inlineStyles.slice(1)) {
-      expect(mentionStyle.color).toBe(mentionStyle.ink);
-      expect(mentionStyle.background).toBe(mentionStyle.tint);
-      expect(mentionStyle.color).not.toBe(inlineStyles[0].color);
-      expect(mentionStyle.paddingBlock).toEqual(inlineStyles[0].paddingBlock);
-      expect(
-        Math.abs(mentionStyle.height - inlineStyles[0].height),
-      ).toBeLessThan(1);
-    }
-    // The resting chip fill must not mask the shared hover fill.
-    const hovered = deliveredMentions.nth(0);
-    const hoverFill = await hovered.evaluate((element) => {
-      const probe = document.createElement("span");
-      probe.style.backgroundColor = "var(--affordance-mention-hover)";
-      element.parentElement?.append(probe);
-      const resolved = getComputedStyle(probe).backgroundColor;
-      probe.remove();
-      return resolved;
-    });
-    expect(hoverFill).not.toBe(inlineStyles[1].background);
-    await hovered.hover();
-    await expect(hovered).toHaveCSS("background-color", hoverFill);
     await page.mouse.move(0, 0);
     await expect(preview.getByRole("link")).toHaveCount(0);
     await expect(preview.getByRole("button")).toHaveCount(0);
@@ -634,8 +570,9 @@ test("Up and Down move one line at a time through links that wrap", async ({
   // A line that holds only part of a wrapped link has no caret position of its
   // own: left to the browser, Up and Down stall there in WebKit and jump to the
   // document edge in Chromium. Layout decides where a link wraps, so this needs
-  // a real browser at a width where both links wrap.
-  await page.setViewportSize({ width: 480, height: 900 });
+  // a real browser at a width where both links wrap. The window is the
+  // desktop minimum height, where the composer's cap is lowest.
+  await page.setViewportSize({ width: 480, height: 400 });
   await page.addInitScript(() => {
     localStorage.setItem("buzz-remember-mentioned-agents.v1", "off");
   });

@@ -39,12 +39,7 @@ function setup(mode: Mode = "nip50") {
   };
   return { owner, live, wire, query, searchProfiles, person, revoke };
 }
-// Browsing ("") never uses name search, so endpoint cases search by name.
-const cases = [
-  ["nip50", ""],
-  ["endpoint", "Person"],
-] as const;
-describe.each(cases)("%s directory", (mode, text) => {
+describe.each(["nip50", "endpoint"] as const)("%s directory", (mode) => {
   it.each(["pending", "resolved"] as const)(
     "retries one %s directory page invalidated by signed access loss",
     async (ordering) => {
@@ -80,6 +75,12 @@ describe.each(cases)("%s directory", (mode, text) => {
       }
     },
   );
+});
+// Recovery boundaries live in `directoryReadOnce`, around however the page is
+// read, so one mode carries them; the endpoint mode keeps its own wiring above.
+describe("directory recovery boundaries", () => {
+  const mode: Mode = "nip50";
+  const text = "";
   it.each(["access", "caller", "dispose", "cache", "disconnect"] as const)(
     "does not retry a recovered directory page again after %s",
     async (boundary) => {

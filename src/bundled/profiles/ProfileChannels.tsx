@@ -1,5 +1,5 @@
 import type { Navigation } from "../../features/navigation/controller";
-import { useChannelList } from "../../features/relay/react";
+import { useChannelRoster } from "../../features/relay/react";
 import type { RelaySession } from "../../features/relay/session";
 import { Button } from "../../shared/design-system/ui/Button";
 import { NavigationItem } from "../../shared/design-system/ui/NavigationItem";
@@ -20,7 +20,7 @@ export function ProfileChannels({
   viewer: string | undefined;
   navigation: Navigation | undefined;
 }) {
-  const list = useChannelList(session.channels);
+  const list = useChannelRoster(session.channels);
   const channels = (
     list.status === "ready" || list.status === "error" ? list.channels : []
   ).filter(
@@ -79,7 +79,7 @@ export function ProfileChannels({
               ? `No matching channels with a known visible type; other memberships could not be classified.${list.coverage === "partial" ? " More channels may exist outside the loaded list." : ""}`
               : list.coverage === "partial"
                 ? "No matching channels in the loaded list; more channels may exist."
-                : "No visible channels with verified membership for this identity."}
+                : "No channels found."}
           </p>
         )}
         {!!channels.length && (

@@ -26,6 +26,7 @@ import inlineStyles from "../../shared/InlineReference.module.css";
 import { apply as applyLinks } from "../links/index";
 import { apply } from "./index";
 import { PullLink } from "./PullLink";
+import { GitPullRequestApprovedIcon } from "../../shared/design-system/icons/index";
 import { issueIcons, stateIcons } from "./pull-state-view";
 import type { PullState, PullStates } from "./pull-states";
 
@@ -52,8 +53,11 @@ function fakeStates(initial?: PullState | "failed") {
       };
     }),
     get: () => value,
+    observe: () => () => {},
     readAt: () => undefined,
     read: () => Promise.reject(new Error("Links do not read")),
+    diff: () => Promise.reject(new Error("Links do not read")),
+    diffDrops: () => 0,
     unwatch,
     set(next: PullState | "failed" | undefined) {
       value = next;
@@ -64,11 +68,15 @@ function fakeStates(initial?: PullState | "failed") {
 const glyph = (
   Icon:
     | (typeof stateIcons)[keyof typeof stateIcons]
-    | (typeof issueIcons)[keyof typeof issueIcons],
+    | (typeof issueIcons)[keyof typeof issueIcons]
+    | typeof GitPullRequestApprovedIcon,
 ) =>
   renderToStaticMarkup(
     <Icon aria-hidden="true" className={inlineStyles.icon} />,
   );
+/* The approved glyph's mask id comes from useId, so it differs per render. */
+const withoutIds = (markup: string | undefined) =>
+  markup?.replace(/id="[^"]*"|url\(#[^)]*\)/g, "");
 const icon = (container: HTMLElement) =>
   container.querySelector("[data-pr-state]");
 
@@ -112,6 +120,54 @@ it("shows the authored label with the plain pull request glyph until read, then 
   // A removed link leaves the anchor undescribed.
   unmount();
   expect(describe).toHaveBeenLastCalledWith(undefined);
+});
+
+it("checks an open pull request's glyph only when approved, and says when changes are requested", () => {
+  const states = fakeStates();
+  const describe = vi.fn();
+  const { container } = render(
+    <LinkDescriptionContext value={describe}>
+      <PullLink url={pull} states={states} />
+    </LinkDescriptionContext>,
+  );
+  for (const [state, Icon, words] of [
+    [
+      { state: "open", review: "approved" },
+      GitPullRequestApprovedIcon,
+      "Pull request, open, approved",
+    ],
+    // A draft cannot merge, approved or not, so it keeps the draft glyph.
+    [
+      { state: "draft", review: "approved" },
+      stateIcons.draft,
+      "Pull request, draft, approved",
+    ],
+    [
+      { state: "draft", review: "changes requested", checks: "failure" },
+      stateIcons.draft,
+      "Pull request, draft, changes requested, checks failing",
+    ],
+    // Not yet approved, or read without gh: nothing about reviews.
+    [{ state: "open" }, stateIcons.open, "Pull request, open"],
+    // Once merged or closed, its reviews no longer matter.
+    [
+      { state: "merged", review: "approved" },
+      stateIcons.merged,
+      "Pull request, merged",
+    ],
+    [
+      { state: "closed", review: "changes requested" },
+      stateIcons.closed,
+      "Pull request, closed",
+    ],
+  ] as const) {
+    act(() => states.set(state));
+    expect(icon(container)).toHaveAttribute("title", words);
+    expect(describe).toHaveBeenLastCalledWith(words);
+    expect(withoutIds(icon(container)?.innerHTML)).toBe(
+      withoutIds(glyph(Icon)),
+    );
+  }
 });
 
 it("shows an issue link's authored label with the plain issue glyph until read, then each state's own", () => {
@@ -199,11 +255,13 @@ function renderers() {
     conversation: {
       registerChatIcon: () => {},
       registerChatMenu: () => {},
+      registerMessageAction: () => {},
       registerLink: register("buzz.github"),
     },
     relay: {},
     agents: { addTool: () => {} },
     inject: () => {},
+    provide: () => {},
   } as never);
   const [links, github] = found;
   if (!links || !github) throw new Error("expected both renderers");
@@ -229,7 +287,7 @@ const message = (
     </ToastProvider>,
   );
 
-it("takes pull request and issue links from Links, which keeps the rest of GitHub and stands in without it", async () => {
+it("takes repository, pull request, issue and commit links from Links, which keeps the rest of GitHub and stands in without it", async () => {
   const { links, github } = renderers();
   expect(resolveLink(pull, [links, github])).toBe(github);
   for (const url of [issue, `${issue}?q=1`, `${issue}/`, issueCased])
@@ -240,6 +298,11 @@ it("takes pull request and issue links from Links, which keeps the rest of GitHu
   for (const url of [
     "https://github.com/block/buzz-app",
     "https://github.com/block/buzz-app/commit/abcdef1",
+  ])
+    expect(resolveLink(url, [links, github])).toBe(github);
+  for (const url of [
+    "https://github.com/block",
+    "https://github.com/block/buzz-app/blob/main/README.md",
     `${issue}#issuecomment-1`,
     `${issue}/timeline`,
   ])
@@ -259,7 +322,6 @@ it("takes pull request and issue links from Links, which keeps the rest of GitHu
   const anchor = screen.getByRole("link", { name: "Fix the lab" });
   expect(anchor).toHaveAttribute("href", pull);
   expect(anchor).toHaveAttribute("data-link-renderer", "buzz.github/pull");
-  expect(anchor.className).toBe(inlineStyles.link);
   expect(icon(both.container)).toHaveAttribute("data-pr-state", "unknown");
   await waitFor(() =>
     expect(icon(both.container)).toHaveAttribute("data-pr-state", "open"),

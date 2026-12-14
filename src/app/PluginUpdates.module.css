@@ -1,0 +1,40 @@
+/* The top-bar update action and its dismiss button share one joined
+ * capsule. With a pointer, the dismiss shows over the capsule's end on hover
+ * or focus, and the label truncates under it, so the top bar never moves. */
+.action {
+  flex: none;
+}
+
+/* The hidden copy holds the label's resting width; the visible text has no
+ * width of its own, so it fills that width and truncates. */
+.label {
+  display: inline-grid;
+  min-inline-size: 0;
+  max-inline-size: 12rem;
+  overflow: hidden;
+}
+.label::before {
+  content: attr(data-text) / "";
+  grid-area: 1 / 1;
+  block-size: 0;
+  overflow: hidden;
+  visibility: hidden;
+  white-space: nowrap;
+}
+.label > span {
+  grid-area: 1 / 1;
+  contain: inline-size;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  /* Split, not :is(): WebKit keys focus invalidation by the compound that
+     holds :focus-within, and a bare one restyles the whole subtree of every
+     ancestor on each focus change. */
+  .action:hover .label > span,
+  .action:focus-within .label > span {
+    padding-inline-end: calc(var(--space-4) + var(--space-1));
+  }
+}

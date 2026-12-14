@@ -47,7 +47,7 @@ const MESH_EXTENSIONS: readonly PlatformExtension[] = [
 export function meshGooseEnv(
   baseUrl: string,
   root: string,
-): Record<string, string> {
+): Record<string, string | null> {
   const url = new URL(baseUrl);
   const path = url.pathname.replace(/^\/+|\/+$/g, "");
   return {
@@ -57,6 +57,10 @@ export function meshGooseEnv(
     OPENAI_BASE_PATH: `${path}/chat/completions`,
     // The loopback route takes no key; goose needs one to start the provider.
     OPENAI_API_KEY: "mesh-local",
+    // TODO: enable goose's tool deferral for mesh once it is tested there.
+    // Until then, unset the lookup deferral that `ENV` turns on for goose.
+    GOOSE_TOOL_DEFERRAL: null,
+    GOOSE_TOOL_DEFERRAL_ALWAYS_LOAD: null,
   };
 }
 
@@ -118,20 +122,26 @@ export class MeshGoose {
         return delivery.agent.remember(slug, body, after);
       },
     };
+    // The turn's one session, as its latest tool call reported it.
+    let contextTokens: number | undefined;
     const client = appClient(guarded, {
+      // Each message it posts carries its session's context size.
+      contextTokens: () => contextTokens,
       read: (path) => readFile(this.deps.spawn, cwd, path, signal),
       signal,
       check: () => {
         if (delivery.current && !delivery.current())
           throw new Error("Agent turn ended");
       },
-      memories: (slug) =>
-        this.deps.memories?.(delivery.agent.key, signal, slug) ??
+      memories: (slug, strong) =>
+        this.deps.memories?.(delivery.agent.key, signal, slug, strong) ??
         Promise.resolve({ entries: [], partial: false }),
       remembered: () => this.deps.remembered?.(delivery.agent.key),
     });
-    const tools: ToolServer = (_conversation, message) =>
-      respond(client, context, message);
+    const tools: ToolServer = (_conversation, message, _signal, tokens) => {
+      contextTokens = tokens;
+      return respond(client, context, message);
+    };
 
     const id = crypto.randomUUID();
     const saved: Saved = {

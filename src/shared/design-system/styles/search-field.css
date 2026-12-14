@@ -18,7 +18,7 @@
   letter-spacing: var(--text-body-sm--letter-spacing);
 }
 
-.search-field:has([data-search-clear]) {
+.search-field:has(.search-field-actions, [data-search-clear]) {
   padding-right: var(--space-1);
 }
 
@@ -50,9 +50,10 @@
 
 html[data-keyboard-navigation] .search-field:has(input:focus-visible),
 :host([data-keyboard-navigation]) .search-field:has(input:focus-visible) {
-  /* Unresolved visible-focus gap: this cancels the ring with no perimeter
-     replacement. See DESIGN.md § Focus appearance. */
+  /* A text field shows keyboard focus as its border, not a ring. See
+     DESIGN.md § Focus appearance. */
   outline: none;
+  border-color: var(--border-focus);
 }
 
 .search-field input[type="search"]::placeholder {
@@ -101,7 +102,8 @@ html[data-keyboard-navigation]
 :host([data-keyboard-navigation])
   .search-field:not([data-variant="palette"])
   [data-search-clear]:focus-visible {
-  outline: none;
+  /* Keep Clear's ring inside the field's edge. */
+  outline-offset: 0;
 }
 
 .search-field:has(input:disabled) {
@@ -142,7 +144,9 @@ html[data-keyboard-navigation]
   color: var(--text-metadata);
 }
 
-.search-field[data-variant="palette"] [data-search-clear] {
+/* Small controls in the palette field, such as Clear, a field action or a
+   chosen filter, overhang its line rather than make it taller. */
+.search-field[data-variant="palette"] .buzz-button[data-size="sm"] {
   margin-block: calc(-1 * var(--space-half));
 }
 
@@ -150,4 +154,28 @@ html[data-keyboard-navigation]
   display: flex;
   flex-shrink: 0;
   order: 2;
+}
+
+/* Compact: a small, muted filter for dense surfaces such as popovers. A quiet
+   fill instead of a frame; the frame appears only while you type in it. */
+.search-field[data-variant="compact"] {
+  min-height: var(--size-control-sm);
+  padding: 0 var(--space-2);
+  gap: var(--space-1h);
+  border-color: transparent;
+  background: var(--affordance-subtle);
+}
+.search-field[data-variant="compact"]:has(input:focus) {
+  border-color: var(--border-standard);
+}
+.search-field[data-variant="compact"]:has(
+  .search-field-actions,
+  [data-search-clear]
+) {
+  padding-right: var(--space-half);
+}
+.search-field[data-variant="compact"] [data-search-clear] {
+  flex-basis: var(--space-6);
+  width: var(--space-6);
+  height: var(--space-6);
 }

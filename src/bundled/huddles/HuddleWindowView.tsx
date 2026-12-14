@@ -239,6 +239,8 @@ function HuddleWindowContent({ view, act, error }: WindowProps) {
                 recover={(id, dismiss) =>
                   act(dismiss ? "discardMessage" : "retryMessage", id)
                 }
+                openThread={(id) => act("openThread", id)}
+                closeThread={() => act("closeThread")}
               />
             </aside>
           )}

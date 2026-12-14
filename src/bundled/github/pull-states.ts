@@ -10,7 +10,12 @@ import {
   loadGitHubDetails,
   type GitHubDetails,
 } from "./data";
-import { GhUnavailable, GitHubError, type GitHubCli } from "./gh";
+import {
+  GhUnavailable,
+  GitHubError,
+  type GitHubCli,
+  type GitHubDiff,
+} from "./gh";
 import {
   PANEL_PULL_FIELDS,
   PANEL_REPOSITORY_FIELDS,
@@ -44,6 +49,13 @@ export const PULL_RETAIN_MS = 15 * 60_000;
 export const FEEDBACK_READ = 100;
 /** Characters of each feedback body kept. */
 export const BODY_CHARS = 1_000;
+/** Pull requests asked of GitHub in one request. Their checks are costly to
+ * gather: a few dozen in one can outlast GitHub's own deadline, which then
+ * answers with a gateway error rather than with any of them. */
+export const PULLS_PER_READ = 10;
+/** Pull request diffs kept for showing again, up to 1 MB each
+ * (MAX_DIFF_CHARS); the most recently asked for are kept. */
+export const KEPT_DIFFS = 4;
 
 /** What a reader wants of a pull request. Every level has its state:
  * - `state`: its title, draft, merged or closed, checks and conflicts, as
@@ -94,20 +106,40 @@ export type PullState = Readonly<{
   /** The head commit's combined checks, when read with `gh`. */
   checks?: "success" | "failure" | "pending" | undefined;
   conflicts?: boolean | undefined;
-  /** The head commit, when read with `gh`, as are `settled` and `failed`. */
+  /** Its reviews, when read with `gh`: approved as the repository requires,
+   * a code owner's approval too where one is required, or changes
+   * requested. */
+  review?: "approved" | "changes requested" | undefined;
+  /** The head commit, when read with `gh`, as are `settled`, `running` and
+   * `failed`. */
   head?: string | undefined;
   /** Whether every check on the head is done, and none is still expected. */
   settled?: boolean | undefined;
+  /** Whether a check on the head is still running or expected, even where
+   * one that failed already makes the combined checks a failure. */
+  running?: boolean | undefined;
   /** The names of the head's checks that failed. */
   failed?: readonly string[] | undefined;
   /** At `feedback`, with `gh`: the signed-in account, which agents use too,
    * every feedback id listed, newest reviews and comments, and the text of
-   * those read so far. */
+   * those read so far; with what a watch needs to tell the pull request is
+   * ready to merge, or has stopped being on its way. */
   feedback?:
     | Readonly<{
         viewer: string;
         ids: readonly string[];
         items: readonly Feedback[];
+        /** GitHub's mergeStateStatus: CLEAN, BLOCKED, BEHIND, DIRTY, … */
+        merge?: string | undefined;
+        /** GitHub's reviewDecision, such as `APPROVED`; absent where no
+         * review is required. */
+        decision?: string | undefined;
+        /** Auto-merge is on, or it is in the merge queue. */
+        autoMerge?: true | undefined;
+        queued?: true | undefined;
+        /** Unresolved review threads; absent when more threads were open
+         * than one read lists. */
+        unresolved?: number | undefined;
       }>
     | undefined;
   /** At `details`. */
@@ -193,6 +225,11 @@ export type PullStates = Readonly<{
     level?: PullLevel,
     options?: Readonly<{ polling?: Polling; wantsText?: WantsText }>,
   ): () => void;
+  /** Calls `listener` after any read records a changed state, for any pull
+   * request or issue, or a change in why reading it again failed (failing,
+   * failing otherwise, or no longer failing). Unlike `watch`, it keeps nothing current
+   * and reads nothing: an observer sees only what readers had read anyway. */
+  observe(listener: () => void): () => void;
   /** Its latest state, kept when a later read fails; `"failed"` when it was
    * never read or `url` is neither a pull request's nor an issue's, or
    * undefined before the first read. */
@@ -216,6 +253,18 @@ export type PullStates = Readonly<{
       interactive?: boolean;
     },
   ): Promise<PullRead>;
+  /** The diff of the pull request `url` names, between `pull`'s base and
+   * head, read once for everyone who asks while it is kept: until its head,
+   * base or size as last read changes, nobody has watched or asked for it in
+   * a while, or other diffs were asked for since. Readers asking while it is
+   * read share the read; one that failed is read again. A kept diff is
+   * dropped when any read of its pull request fails, so none is shown past a
+   * failed read. Throws where diffs cannot be read. */
+  diff(url: string, pull: Parameters<GitHubDiff>[0]): Promise<string>;
+  /** How many times the diff kept for `url` was dropped because a read of it
+   * failed; its watchers are told. Whoever shows that diff reads it again
+   * when this changes, so it is not left on screen. */
+  diffDrops(url: string): number;
 }>;
 
 type Rollup = "SUCCESS" | "FAILURE" | "ERROR" | "PENDING" | "EXPECTED";
@@ -227,6 +276,11 @@ type StateData = {
   isDraft: boolean;
   mergeStateStatus?: string;
   headRefOid?: string;
+  reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED" | null;
+  latestOpinionatedReviews?: {
+    nodes?: ({ state?: string } | null)[];
+    pageInfo?: { hasNextPage?: boolean };
+  };
   commits?: {
     nodes?: ({
       commit?: {
@@ -239,6 +293,12 @@ type StateData = {
   };
   reviews?: { nodes?: ({ id?: string; comments?: Ids } | null)[] };
   comments?: Ids;
+  isInMergeQueue?: boolean;
+  autoMergeRequest?: object | null;
+  reviewThreads?: {
+    totalCount?: number;
+    nodes?: ({ isResolved?: boolean } | null)[];
+  };
 };
 type IssueData = {
   state: "OPEN" | "CLOSED";
@@ -272,7 +332,10 @@ const FAILED = new Set([
   "STALE",
 ]);
 
+// The panel reads the same reviews with its details, and GraphQL refuses one
+// field asked for twice with different arguments.
 const STATE = `state title isDraft mergeStateStatus headRefOid
+reviewDecision latestOpinionatedReviews(first:50){nodes{state} pageInfo{hasNextPage}}
 commits(last:1){nodes{commit{statusCheckRollup{state contexts(first:100){totalCount nodes{
 __typename
 ... on CheckRun{name status conclusion}
@@ -281,7 +344,9 @@ const ISSUE = "state stateReason title";
 // Every inline comment, a reply on an old thread too, comes with a newly
 // submitted review; pending ones are not yet sent.
 const FEEDBACK = `reviews(last:50,states:[APPROVED,CHANGES_REQUESTED,COMMENTED,DISMISSED]){nodes{id comments(first:100){nodes{id}}}}
-comments(last:50){nodes{id}}`;
+comments(last:50){nodes{id}}
+reviewDecision isInMergeQueue autoMergeRequest{mergeMethod}
+reviewThreads(last:100){totalCount nodes{isResolved}}`;
 const TEXT = `query($ids:[ID!]!){nodes(ids:$ids){__typename id
 ... on PullRequestReview{author{__typename login} state body url}
 ... on IssueComment{author{__typename login} body url}
@@ -304,8 +369,55 @@ function idsOf(pull: StateData) {
   ];
 }
 
+/** How far `pull` is on its way to merging, as a watch follows it. */
+function mergingOf(pull: StateData) {
+  return {
+    merge: pull.mergeStateStatus,
+    decision: pull.reviewDecision ?? undefined,
+    ...(pull.autoMergeRequest && { autoMerge: true as const }),
+    ...(pull.isInMergeQueue && { queued: true as const }),
+    ...unresolvedOf(pull.reviewThreads),
+  };
+}
+
+/** How many review threads are open, when that is known: threads beyond
+ * those listed are older, so when none listed is open, they may be. A partial
+ * answer without them says nothing. */
+function unresolvedOf(threads: StateData["reviewThreads"]) {
+  if (!threads) return {};
+  const listed = threads.nodes ?? [];
+  const unresolved = listed.filter((thread) => !thread?.isResolved).length;
+  const complete = (threads.totalCount ?? 0) <= listed.length;
+  return unresolved > 0 || complete ? { unresolved } : {};
+}
+
+/** What `pull`'s reviews come to. GitHub decides only where the repository
+ * requires reviews; elsewhere each reviewer's latest verdict does, as
+ * GitHub's own page shows it. */
+function reviewOf(pull: StateData): PullState["review"] {
+  const verdicts = (pull.latestOpinionatedReviews?.nodes ?? []).map(
+    (review) => review?.state,
+  );
+  switch (pull.reviewDecision) {
+    case "APPROVED":
+      return "approved";
+    case "CHANGES_REQUESTED":
+      return "changes requested";
+    case "REVIEW_REQUIRED":
+      return undefined;
+  }
+  if (verdicts.includes("CHANGES_REQUESTED")) return "changes requested";
+  /* A later page could hold a "changes requested" this one lacks. */
+  const everyVerdictRead =
+    !pull.latestOpinionatedReviews?.pageInfo?.hasNextPage;
+  return everyVerdictRead && verdicts.includes("APPROVED")
+    ? "approved"
+    : undefined;
+}
+
 /** The state in `pull`, an alias's answer, without its feedback or details. */
 function stateOf(pull: StateData): PullState {
+  const review = reviewOf(pull);
   const rollup = pull.commits?.nodes?.[0]?.commit?.statusCheckRollup;
   const contexts = (rollup?.contexts?.nodes ?? []).filter(
     (node): node is Node => !!node && typeof node === "object",
@@ -335,6 +447,7 @@ function stateOf(pull: StateData): PullState {
     title: pull.title,
     checks: checksOf(rollup?.state),
     conflicts: pull.mergeStateStatus === "DIRTY",
+    ...(review && { review }),
     ...(pull.headRefOid && {
       head: pull.headRefOid,
       settled:
@@ -344,6 +457,9 @@ function stateOf(pull: StateData): PullState {
         // here.
         rollup?.contexts?.totalCount === contexts.length &&
         !["PENDING", "EXPECTED"].includes(str(rollup?.state)),
+      running:
+        checks.some((check) => !check.done) ||
+        ["PENDING", "EXPECTED"].includes(str(rollup?.state)),
       failed: checks
         .filter((check) => check.failed)
         .map((check) => check.name || "unnamed check"),
@@ -424,11 +540,43 @@ type Asked = Readonly<{
   listed: readonly string[];
 }>;
 
-/** All of `urls`, canonical pull request and issue URLs, in one GitHub
- * request, and the text of feedback not yet held in another: each one's
- * state, or an error for one GitHub could not read, as is an issue's URL
- * that numbers a pull request. Throws when it answered for none. */
+/** All of `urls`, canonical pull request and issue URLs, in requests of
+ * PULLS_PER_READ at most, and the text of feedback not yet held in another:
+ * each one's state, or an error for one GitHub could not read, as is an
+ * issue's URL that numbers a pull request, or one whose request failed.
+ * Throws when it answered for none. */
 async function readStates(
+  gh: GitHubCli,
+  urls: readonly string[],
+  asks: (url: string) => Asked,
+  signal: AbortSignal,
+): Promise<(PullState | Error)[]> {
+  const pages: (readonly string[])[] = [];
+  for (let at = 0; at < urls.length; at += PULLS_PER_READ)
+    pages.push(urls.slice(at, at + PULLS_PER_READ));
+  const read = await Promise.allSettled(
+    pages.map((page) => readPage(gh, page, asks, signal)),
+  );
+  const [first] = read;
+  if (
+    first?.status === "rejected" &&
+    read.every((page) => page.status === "rejected")
+  )
+    throw first.reason;
+  const states = pages.flatMap((page, i) => {
+    const result = read[i];
+    if (result?.status === "fulfilled") return result.value;
+    const reason: unknown = result?.reason;
+    return page.map(() =>
+      reason instanceof Error ? reason : new Error(String(reason)),
+    );
+  });
+  await readText(gh, urls, states, asks, signal);
+  return states;
+}
+
+/** One request of `readStates`. */
+async function readPage(
   gh: GitHubCli,
   urls: readonly string[],
   asks: (url: string) => Asked,
@@ -486,7 +634,7 @@ async function readStates(
     return {
       ...state,
       ...(feedback && {
-        feedback: { viewer, ids: idsOf(pull), items: held },
+        feedback: { viewer, ids: idsOf(pull), items: held, ...mergingOf(pull) },
       }),
       ...(details &&
         reference && {
@@ -497,7 +645,6 @@ async function readStates(
         }),
     };
   });
-  await readText(gh, urls, states, asks, signal);
   return states;
 }
 
@@ -621,8 +768,10 @@ const same = (a: PullState | "failed" | undefined, b: PullState | "failed") =>
     a.title === b.title &&
     a.checks === b.checks &&
     a.conflicts === b.conflicts &&
+    a.review === b.review &&
     a.head === b.head &&
     a.settled === b.settled &&
+    a.running === b.running &&
     sameList(a.failed, b.failed) &&
     JSON.stringify(a.feedback) === JSON.stringify(b.feedback) &&
     JSON.stringify(a.details) === JSON.stringify(b.details));
@@ -671,7 +820,10 @@ const allText: WantsText = () => true;
  * A read asked for joins the next one, shown or not, unless what is held is
  * recent enough. What a level adds is held while someone asks for it; a pull
  * request nobody watches or asks for is forgotten after a while. */
-export function createPullStates(gh: GitHubCli | undefined): PullStates {
+export function createPullStates(
+  gh: GitHubCli | undefined,
+  readDiff?: GitHubDiff | undefined,
+): PullStates {
   const listeners = new Map<string, Set<Listener>>();
   const states = new Map<string, PullState | "failed">();
   /** Why each that could not be read last time could not. */
@@ -686,6 +838,72 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
   /** Not polled again before then: after GitHub answered for none, or while
    * a public read is not yet earned. */
   const notBefore = new Map<string, number>();
+  /** The diffs kept, by pull request, the longest unasked first; each with
+   * what it was read for, when it was last asked for, and how to stop its
+   * read when it is read again. */
+  const diffs = new Map<
+    string,
+    {
+      key: string;
+      diff: Promise<string>;
+      at: number;
+      controller: AbortController;
+    }
+  >();
+  /** Whether the diff kept for `url` is past keeping: nobody has watched,
+   * polled or asked for it in a while. */
+  const diffExpired = (url: string, at: number, now: number) =>
+    !listeners.has(url) &&
+    !requests.has(url) &&
+    Math.max(at, polledAt.get(url) ?? 0) <= now - PULL_RETAIN_MS;
+  /** Drops `url`'s kept diff once nobody has watched, polled or asked for it
+   * in a while, before a new watcher or reader would keep it. */
+  const dropExpiredDiff = (url: string, now: number) => {
+    const kept = diffs.get(url);
+    if (kept && diffExpired(url, kept.at, now)) diffs.delete(url);
+  };
+  /** See `diffDrops`. */
+  const drops = new Map<string, number>();
+  /** Drops the diffs kept for `urls`, as a read of their pull requests
+   * failed: whoever shows one is told, and reads it again. One with nothing
+   * kept is left be, so a pull request that keeps failing is told once. */
+  const dropDiffs = (urls: Iterable<string>) => {
+    for (const url of [...urls]) {
+      const kept = diffs.get(url);
+      if (!kept) continue;
+      diffs.delete(url);
+      // Its read in flight is no longer wanted either.
+      kept.controller.abort();
+      drops.set(url, (drops.get(url) ?? 0) + 1);
+      for (const listener of listeners.get(url) ?? [])
+        try {
+          listener.notify();
+        } catch (error) {
+          console.warn("A pull request reader failed", error);
+        }
+    }
+  };
+  /** Drops idle diffs on time, those nobody watches or reads, so their text
+   * is not held for good where no poll would forget it. */
+  let sweepTimer: ReturnType<typeof setTimeout> | undefined;
+  const sweepLater = () => {
+    clearTimeout(sweepTimer);
+    sweepTimer = undefined;
+    const idle = [...diffs].filter(
+      ([url]) => !listeners.has(url) && !requests.has(url),
+    );
+    if (!idle.length) return;
+    const next = Math.min(
+      ...idle.map(([url, { at }]) => Math.max(at, polledAt.get(url) ?? 0)),
+    );
+    sweepTimer = setTimeout(
+      () => {
+        for (const url of [...diffs.keys()]) dropExpiredDiff(url, Date.now());
+        sweepLater();
+      },
+      Math.max(0, next + PULL_RETAIN_MS - Date.now()),
+    );
+  };
   /** Those to read at once, for a level they do not hold yet. */
   const needed = new Set<string>();
   /** The reads readers wait for, by pull request. */
@@ -717,8 +935,12 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
   let scheduled = false;
   /** How many pull requests readers asked for the read in flight has. */
   let asking = 0;
-  /** Tells whoever watches `urls` that their states were recorded. */
-  const notify = (urls: readonly string[]) => {
+  /** Those told of every change, who keep nothing read (see `observe`). */
+  const observers = new Set<() => void>();
+  /** Tells whoever watches `urls`, and every observer, that their states
+   * were recorded; observers also hear of a change in why `failing` could not
+   * be read again, which watchers do not. */
+  const notify = (urls: readonly string[], failing: readonly string[] = []) => {
     // One reader that throws neither fails the read nor keeps it from
     // the rest.
     for (const url of urls)
@@ -727,6 +949,15 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
           listener.notify();
         } catch (error) {
           console.warn("A pull request reader failed", error);
+        }
+    // Observers are other plugins' code: one that throws must not fail this
+    // read or keep the rest from hearing of it.
+    if (urls.length || failing.length)
+      for (const observer of [...observers])
+        try {
+          observer();
+        } catch (error) {
+          (globalThis.reportError ?? console.error)(error);
         }
   };
   const watchedAt = (url: string, level: PullLevel) =>
@@ -763,19 +994,24 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
   };
   /** Forgets the pull requests nobody has watched or asked for in a while. */
   const forget = (now: number) => {
-    for (const url of new Set([...polledAt.keys(), ...states.keys()]))
-      if (
-        !listeners.has(url) &&
-        !requests.has(url) &&
-        (polledAt.get(url) ?? 0) <= now - PULL_RETAIN_MS
-      ) {
-        states.delete(url);
-        errors.delete(url);
-        unreadable.delete(url);
-        readAt.delete(url);
-        polledAt.delete(url);
-        notBefore.delete(url);
-        needed.delete(url);
+    for (const url of new Set([
+      ...polledAt.keys(),
+      ...states.keys(),
+      ...diffs.keys(),
+    ]))
+      if (!listeners.has(url) && !requests.has(url)) {
+        const diff = diffs.get(url);
+        if (diff && diffExpired(url, diff.at, now)) diffs.delete(url);
+        if ((polledAt.get(url) ?? 0) <= now - PULL_RETAIN_MS) {
+          states.delete(url);
+          errors.delete(url);
+          unreadable.delete(url);
+          readAt.delete(url);
+          polledAt.delete(url);
+          notBefore.delete(url);
+          needed.delete(url);
+          drops.delete(url);
+        }
       }
   };
   /** The next poll, when a watched pull request is next due. Public reads
@@ -904,6 +1140,7 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
       // One that timed out still records what it read, and what it could not.
       if (current.signal.aborted) return;
       const changed: string[] = [];
+      const failing: string[] = [];
       for (const [i, url] of reading.entries()) {
         // Those a public poll could not afford wait for the next read earned,
         // all together, so the longest unread of them takes it whenever each
@@ -931,13 +1168,18 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         polledAt.set(url, now);
         notBefore.delete(url);
         if (plannedAll(url)) needed.delete(url);
+        const failed = errors.get(url)?.message;
         if (error) {
           errors.set(url, error);
           unreadable.add(url);
+          // Whatever failed, its diff is not shown again until read again;
+          // not for one left unread while reads are public.
+          if (asks(url).publicly || !readsPublic()) dropDiffs([url]);
         } else {
           errors.delete(url);
           unreadable.delete(url);
         }
+        if (error?.message !== failed) failing.push(url);
         const at = readAt.get(url) ?? now;
         for (const { resolve } of asked.get(url)?.waiting ?? [])
           resolve({ state, readAt: at, error });
@@ -947,7 +1189,7 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         states.set(url, state);
         changed.push(url);
       }
-      notify(changed);
+      notify(changed, failing);
       reason = new GitHubRateLimited(publicEarnedTo + PUBLIC_READ_EARNED_MS);
     } catch (error) {
       reason = error;
@@ -956,11 +1198,17 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
       // reads wait for the limit to lift.
       if (current.signal.aborted) return;
       const failure = error instanceof Error ? error : new Error(String(error));
+      const failing = reading.filter(
+        (url) => errors.get(url)?.message !== failure.message,
+      );
       for (const url of reading) {
         errors.set(url, failure);
         polledAt.set(url, now);
         if (plannedAll(url)) needed.delete(url);
       }
+      // Nor theirs.
+      dropDiffs(reading);
+      notify([], failing);
     } finally {
       // A reader not answered gets what is held, with why it was not read
       // again; only one with nothing held is refused.
@@ -979,6 +1227,7 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         controller = undefined;
         if (requests.size) schedule();
         else if (listeners.size) later();
+        sweepLater();
       }
     }
   }
@@ -999,6 +1248,8 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
       } catch (error) {
         // Offline or signed out for now; gh is tried again next public read.
         if (!(error instanceof GhUnavailable)) throw error;
+        // Nor any, while gh cannot read them; not for a read since stopped.
+        if (!signal.aborted) dropDiffs(diffs.keys());
         publicUntil = Date.now() + PULL_SLOW_REFRESH_MS;
         // GitHub may still be refusing public reads from the last time: only
         // those someone in the app asked for try it.
@@ -1061,6 +1312,7 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
       };
       let set = listeners.get(url);
       if (!set) {
+        dropExpiredDiff(url, Date.now());
         set = new Set();
         if (!listeners.size)
           document.addEventListener("visibilitychange", returned);
@@ -1076,6 +1328,10 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         set.delete(listener);
         if (set.size) return;
         listeners.delete(url);
+        // Kept for a while after its last watcher leaves, polled or not.
+        const kept = diffs.get(url);
+        if (kept) kept.at = Date.now();
+        sweepLater();
         if (listeners.size) return;
         document.removeEventListener("visibilitychange", returned);
         clearTimeout(timer);
@@ -1084,6 +1340,14 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         if (requests.size || asking) return;
         controller?.abort();
         controller = undefined;
+      };
+    },
+    observe(listener) {
+      // Its own wrapper, so one listener observing twice is two observers.
+      const observer = () => listener();
+      observers.add(observer);
+      return () => {
+        observers.delete(observer);
       };
     },
     get(url) {
@@ -1116,6 +1380,7 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
       return new Promise((resolve, reject) => {
         let request = requests.get(url);
         if (!request) {
+          dropExpiredDiff(url, Date.now());
           request = {
             levels: new Set(),
             wantsText: [],
@@ -1130,6 +1395,54 @@ export function createPullStates(gh: GitHubCli | undefined): PullStates {
         request.waiting.push({ resolve, reject });
         schedule();
       });
+    },
+    diff(raw, pull) {
+      const url = keyOf(raw);
+      if (!url || !readDiff)
+        return Promise.reject(new GhUnavailable("Reading diffs needs gh"));
+      const now = Date.now();
+      const key = JSON.stringify([
+        // GitHub's names ignore case, as the store's keys do.
+        pull.repository.toLowerCase(),
+        pull.base,
+        pull.head,
+        pull.merged,
+        held(url)?.checklist?.size,
+      ]);
+      const kept = diffs.get(url);
+      diffs.delete(url);
+      if (kept?.key === key && !diffExpired(url, kept.at, now)) {
+        kept.at = now;
+        diffs.set(url, kept);
+        return kept.diff;
+      }
+      // Read again: the read it replaces is no longer wanted.
+      kept?.controller.abort();
+      // Shared, so no one reader's leaving cancels it: a panel closed while
+      // it reads ignores the answer, and the next one opened takes it.
+      const controller = new AbortController();
+      const diff = readDiff(pull, controller.signal).catch((error: unknown) => {
+        // A read since replaced or dropped says nothing; one pushed out of
+        // what is kept still does.
+        if (controller.signal.aborted) throw error;
+        if (diffs.get(url)?.diff === diff) diffs.delete(url);
+        // Nor the rest, while gh cannot read them. Its own reader already
+        // shows why.
+        if (error instanceof GhUnavailable)
+          dropDiffs([...diffs.keys()].filter((other) => other !== url));
+        throw error;
+      });
+      diffs.set(url, { key, diff, at: now, controller });
+      for (const old of diffs.keys()) {
+        if (diffs.size <= KEPT_DIFFS) break;
+        diffs.delete(old);
+      }
+      sweepLater();
+      return diff;
+    },
+    diffDrops(raw) {
+      const url = keyOf(raw);
+      return url ? (drops.get(url) ?? 0) : 0;
     },
   };
 }

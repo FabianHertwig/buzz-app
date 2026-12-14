@@ -2,6 +2,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
+import { ReadError } from "../relay/errors";
 import { createRelaySession } from "../relay/session";
 import { eventDto, type RelayEvent } from "../relay/events";
 import type { LiveCallbacks } from "../relay/live";
@@ -308,6 +309,21 @@ it("workflow views start lazy and purge to unavailable before any channel/operat
   await loading;
   expect(definitions.snapshot().status).toBe("ready");
   expect(history.snapshot().status).toBe("idle");
+});
+it("retries a transient definition read failure quietly", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0);
+  const h = setup();
+  h.emit([roster(relay, channelId, [viewer.pubkey], 1)]);
+  const definitions = h.session.workflows.definitions(channelId);
+  const loading = definitions.refresh();
+  await vi.waitFor(() => expect(h.pending).toHaveLength(1));
+  h.next().fail(new ReadError("unavailable", "Relay read failed (503)", 503));
+  await vi.waitFor(() => expect(h.pending).toHaveLength(1));
+  expect(definitions.snapshot().status).toBe("loading");
+  h.next().respond([definition]);
+  await loading;
+  expect(definitions.snapshot().status).toBe("ready");
+  vi.restoreAllMocks();
 });
 it("authoritative revocation clears all saved and structured data before callbacks, rejects late results and denies fresh views", async () => {
   const h = setup();

@@ -1,3 +1,5 @@
+import { pluginProps, str } from "../plugin-props";
+import type { ComponentProps } from "react";
 /** One quiet capsule per chord; spoken key names remain available to assistive technology. */
 export function KeyboardShortcut({
   text,
@@ -15,3 +17,8 @@ export function KeyboardShortcut({
     </kbd>
   );
 }
+
+export const plugin = pluginProps<ComponentProps<typeof KeyboardShortcut>>()({
+  text: str.or(""),
+  label: str.from("label", "text").or(""),
+});

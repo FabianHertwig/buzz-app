@@ -1,5 +1,14 @@
+import { readSubthread } from "../../features/relay/subthread";
 import { readAuthorNames } from "../../features/agent-harness/author-names";
-import { quoted, withNames } from "../../features/agent-harness/turn-records";
+import {
+  CONTENT_LIMIT,
+  contentFields,
+  editedTags,
+  quoted,
+  relayedField,
+  relayedSource,
+  withNames,
+} from "../../features/agent-harness/turn-records";
 import { attestedOwner } from "../../features/agents/owner-attestation";
 import type { AgentReads } from "../../features/agents/reads";
 import { hasEventProof } from "../../features/relay/events";
@@ -10,6 +19,7 @@ import type {
 } from "../../features/relay/events";
 import { foldMessages, messageAuthor } from "../../features/relay/fold";
 import { compareMessages, eventMs } from "../../features/relay/message-order";
+import { relayedFromClaim } from "../../features/relay/relayed-from";
 import type { Conversation } from "./prompt";
 
 /** Reuse the message owner's edits/deletions projection on verified relay reads. */
@@ -19,6 +29,13 @@ export async function conversationHistory(
   read: (filters: readonly ReadFilter[]) => Promise<readonly EventData[]>,
   profiles?: Pick<AgentReads, "profiles" | "profile" | "authorNames">,
   signingAuthority?: string,
+  /** Messages this Codex thread was already given: they are left out, and the
+   * ones given now are added to `pending` for the caller to keep once the
+   * turn is delivered. Like Claude's, an edit to a message already given is
+   * not given again. */
+  cursor?: { shown: ReadonlySet<string>; pending: string[] },
+  /** The agent's owner, whose messages may relay another agent's text. */
+  owner?: string,
 ) {
   const { channelId, root } = conversation;
   const filter = {
@@ -29,8 +46,17 @@ export async function conversationHistory(
   const found = await read(
     root
       ? [
-          { ...filter, ids: [root], limit: 1 },
-          { ...filter, "#e": [root], limit: 50 },
+          {
+            ...filter,
+            ids: [
+              ...new Set([
+                root,
+                ...(conversation.sourceRoot ? [conversation.sourceRoot] : []),
+              ]),
+            ],
+            limit: conversation.sourceRoot ? 2 : 1,
+          },
+          { ...filter, "#e": [conversation.sourceRoot ?? root], limit: 50 },
         ]
       : [{ ...filter, limit: 50 }],
   );
@@ -41,7 +67,18 @@ export async function conversationHistory(
   };
   // The cutoff selects messages, not revisions. Apply current edits/deletions
   // so history agrees with the conversation rather than reviving replaced text.
-  const earlier = found.filter(
+  const history =
+    conversation.sourceRoot && root && event.id !== root
+      ? (
+          await readSubthread(
+            found,
+            { channel: channelId, root: conversation.sourceRoot, anchor: root },
+            filter.kinds,
+            read,
+          )
+        ).events
+      : found;
+  const earlier = history.filter(
     (item) =>
       compareMessages(
         { id: item.id, createdAt: item.created_at, createdAtMs: eventMs(item) },
@@ -63,10 +100,14 @@ export async function conversationHistory(
   const authors = [
     ...new Set(found.map((item) => messageAuthor(item, signingAuthority))),
   ];
+  // The agents messages and their edits name as relayed from, to name them.
+  const sources = [event, ...found, ...changes].flatMap(
+    (item) => relayedFromClaim({ kind: 9, tags: item.tags })?.agent ?? [],
+  );
   if (profiles && found.length)
     // The event's author too, so the turn can name them beside its pubkey.
     await profiles
-      .profiles([...new Set([event.pubkey, ...authors])])
+      .profiles([...new Set([event.pubkey, ...authors, ...sources])])
       .catch(() => {});
   // With no history, only the name is wanted, which a slow read can skip.
   else await readAuthorNames(profiles, [event]);
@@ -81,6 +122,7 @@ export async function conversationHistory(
       }),
     );
   }
+  const raw = new Map([...earlier, ...changes].map((item) => [item.id, item]));
   const messages = foldMessages(channelId, "", [...earlier, ...changes], {
     includeReplies: true,
     signingAuthority,
@@ -93,23 +135,50 @@ export async function conversationHistory(
   })
     .filter(
       (message) =>
-        !root || message.id === root || message.threadRootId === root,
+        !root ||
+        !!conversation.sourceRoot ||
+        message.id === root ||
+        message.threadRootId === root,
     )
     .slice(-50)
+    .filter((message) => !cursor?.shown.has(message.id))
     .map((message) =>
       withNames(
         {
           id: message.id,
           pubkey: message.authorId,
+          // Who wrote the text shown: its winning edit's claim, else the original's.
+          ...relayedField(
+            relayedSource(
+              owner,
+              message.editId ? raw.get(message.editId) : undefined,
+              raw.get(message.id),
+            ),
+            profiles?.authorNames?.bind(profiles),
+          ),
           created_at: message.createdAt,
-          content: (message.sourceContent ?? message.content).slice(0, 4000),
+          ...contentFields(
+            message.sourceContent ?? message.content,
+            editedTags(
+              raw.get(message.id)?.tags ?? [],
+              raw.get(message.editId ?? message.id)?.tags ?? [],
+              (message.emoji ?? []).map(({ shortcode, url }) => [
+                "emoji",
+                shortcode,
+                url,
+              ]),
+            ),
+            root,
+          ),
         },
         profiles?.authorNames?.(message.authorId),
       ),
     );
+  cursor?.pending.push(...messages.map(({ id }) => id));
+  if (cursor?.shown.size && !messages.length) return "";
   const section = root ? "thread-context" : "conversation-context";
   const text = quoted({
-    note: "Recent context, not new requests. Previously supplied context may repeat. Up to 50 messages, 4000 characters each.",
+    note: `Recent context, not new requests. Previously supplied context may repeat. Up to 50 messages, ${CONTENT_LIMIT} characters each.`,
     messages,
   });
   return `<${section}>\n${text}\n</${section}>\n`;

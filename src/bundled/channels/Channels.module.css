@@ -40,26 +40,63 @@
 .panelStack > * {
   --secondary-panel-width: initial;
 }
-.sidebar,
 .conversation {
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Focus moving into an inline sheet's popup must not scroll the pane. */
+  overflow: clip;
   display: flex;
   flex-direction: column;
 }
 .soloConversation {
   container: solo-conversation / inline-size;
 }
-.sidebar {
-  /* Figma specifies true Semibold for unread rows, rather than the legacy 500 alias. */
-  --type-weight-semibold: 600;
-  --sidebar-padding: var(--space-2);
-  --sidebar-padding-end: var(--sidebar-padding);
-  --channel-row-radius: var(--radius-control);
-  --sidenav-emoji-size: 0.8125rem;
-  padding-inline: var(--sidebar-padding) var(--sidebar-padding-end);
+/* A workspace's main reader and the page's aside (WorkspaceRow). Isolated, a
+   floating aside stacks over the reader, never over a narrow dock. */
+.workspaceRow {
+  position: relative;
+  isolation: isolate;
+  display: flex;
+  height: 100%;
+  min-width: 0;
+  min-height: 0;
+  /* Clip, not hidden: a sheet over the composer that brings its content into
+     view must not scroll the reader out of place. */
+  overflow: clip;
+}
+.workspaceReader {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+/* The page's aside, from the history's top over its end edge, beside its
+   scrollbar, and at most to the reader's bottom. Docked, it runs beside the
+   composer; floating, it paints over the composer's end. It draws nothing
+   itself: its content draws its card, sizes to it, and scrolls itself when
+   taller. Only that content takes pointer input, so the wheel beside or below
+   it scrolls the history. */
+.workspaceAside {
+  position: absolute;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  inset-block-start: var(--aside-top, 0px);
+  inset-inline-end: var(--aside-scrollbar, 0px);
+  max-block-size: calc(100% - var(--aside-top, 0px));
+  max-inline-size: 100%;
+  pointer-events: none;
+}
+/* Above the reader's composer dock (z-index 2). */
+.workspaceAside[data-workspace-aside="floating"] {
+  z-index: 3;
+}
+.workspaceAside > * {
+  min-block-size: 0;
+  pointer-events: auto;
+}
+.workspaceAside[hidden] {
+  display: none;
 }
 .conversation
   :is(
@@ -69,40 +106,19 @@
   /* An open pane shares the selected tab fill, rather than a held press. */
   --interaction-pressed: var(--affordance-subtle);
 }
-.sidebarFilter {
-  flex: 0 0 auto;
-  padding: var(--space-3) 0 0;
-  min-width: 0;
-}
-.sidebarBody {
-  display: flex;
-  flex-direction: column;
-  flex: 1;
-  min-height: 0;
-}
 .destinations {
   display: flex;
   flex-direction: column;
   gap: var(--space-half);
   margin-bottom: var(--space-3);
 }
-.sidebarFilter > .destinations {
-  margin-bottom: calc(var(--space-3) + var(--space-2));
-}
-@media (hover: hover) and (pointer: fine) {
-  .sidebar [data-icon-variant="ghost"]:hover:not([data-disabled]) {
-    background: var(--affordance-panel-hover);
-  }
-}
-.sidebar
-  [data-icon-variant="ghost"]:is(:active, [aria-expanded="true"]):not(
-    [data-disabled]
-  ) {
-  background: var(--affordance-panel-hover);
-}
 .sidebarIcon > :is(svg, img) {
   max-width: 100%;
   max-height: 100%;
+}
+.unifiedChatName {
+  --session-row-inset: calc(var(--space-2) + var(--space-half));
+  --session-action-size: calc(var(--space-6) + var(--space-1));
 }
 .sidebarIcon {
   display: inline-grid;
@@ -110,6 +126,10 @@
   height: 1.125rem;
   flex: 0 0 1.125rem;
   place-items: center;
+}
+.contributionCardBody {
+  max-height: min(24rem, 50vh);
+  overflow-y: auto;
 }
 .contributionNavigationItem {
   width: 100%;
@@ -130,109 +150,26 @@
     flex: 0 1 auto;
   }
 }
-.channelListFrame {
-  position: relative;
-  /* Bring the scrollbar near the divider without clipping its native thumb. */
-  width: calc(100% + 6px);
-  min-width: 0;
-  min-height: calc(var(--space-6) + var(--space-5) + var(--space-1) + 1px);
-  flex: 1;
-  overflow: hidden;
-}
-.channelList {
-  width: 100%;
-  height: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  overflow-y: auto;
-  /* Paint positioned rows with the scrolled contents; otherwise WebKit gives
-     each row a proxy layer that lags behind fast scrolls. */
-  isolation: isolate;
-  padding-block: var(--sidebar-padding);
-  scrollbar-gutter: stable;
-  scrollbar-width: thin;
-  scrollbar-color: transparent transparent;
-}
-/* Global destinations share the channel list's row geometry. */
-.channelList,
-.sidebarFilter {
-  --channel-row-fill-start: var(--space-1);
-  --channel-row-fill-end: calc(var(--space-1) + 6px);
-}
-.sidebarFilter {
-  /* No scrollbar frame extension here, so the end fill omits its 6px. */
-  --channel-row-fill-end: var(--space-1);
-}
-/* Wrapped channel rows paint on the wrapper; direct destination and Solo chat
-   rows paint on the navigation item itself, so shorten them to the fill and
-   measure their padding from that painted edge. As in ChannelSidebarRow, icons
-   start 4px and trailing content ends 6px inside the pill. */
-.channelList [data-variant="row"],
-.sidebarFilter [data-variant="row"] {
-  width: calc(
-    100% -
-    var(--channel-row-fill-start) -
-    var(--channel-row-fill-end)
-  );
-  margin-inline: var(--channel-row-fill-start) var(--channel-row-fill-end);
-  padding-inline: calc(var(--space-2) - var(--channel-row-fill-start))
-    calc(var(--space-1) + var(--space-half));
-}
-.channelList [data-variant="row"][data-inset],
-.sidebarFilter [data-variant="row"][data-inset] {
-  padding-inline-start: calc(
-    var(--space-2) +
-    var(--space-6) -
-    var(--channel-row-fill-start)
-  );
-}
-.channelList:is(:hover, :focus-within) {
-  scrollbar-color: var(--scrollbar-thumb-quiet) transparent;
-}
-.channelList::-webkit-scrollbar {
-  width: 5px;
-}
-.channelList::-webkit-scrollbar-thumb {
-  border-block: 0;
-  border-inline: 2px 0;
-  border-style: solid;
-  border-color: transparent;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  background-clip: padding-box;
-  transition: background-color 90ms cubic-bezier(0.23, 1, 0.32, 1);
-}
-.channelList:is(:hover, :focus-within)::-webkit-scrollbar-thumb {
-  background: var(--scrollbar-thumb-quiet);
-  background-clip: padding-box;
-}
-.channelListContent {
-  width: 100%;
-  min-width: 0;
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: var(--space-half);
-  padding-block-end: var(--sidebar-padding);
-}
-/* Inset Retry like a row, so its focus ring stays inside the scrollport. */
-.channelListContent > button {
-  align-self: flex-start;
-  margin-inline-start: var(--channel-row-fill-start);
-}
 /* Keep the prominent unread cue while matching the timeline reveal motion.
    The cue floats over the list, so its quiet fill uses the floating control
    recipe; the panel's subtle fill nearly matches the sidebar in both themes. */
 .unreadEdge {
   @apply interaction-floating;
+  --unread-edge-inline-start: var(--space-1);
+  --unread-edge-inline-end: calc(var(--space-1) + var(--sidebar-padding-end));
   position: absolute;
-  left: 50%;
+  inset-inline: var(--unread-edge-inline-start) var(--unread-edge-inline-end);
+  margin-inline: auto;
   display: grid;
-  transform: translateX(-50%) translateY(2px) scale(0.97);
+  transform: translateY(2px) scale(0.97);
   z-index: 3;
   isolation: isolate;
   width: max-content;
-  max-width: calc(100% - var(--space-2));
+  max-width: calc(
+    100% -
+    var(--unread-edge-inline-start) -
+    var(--unread-edge-inline-end)
+  );
   /* Button owns the fill; a second backing makes its soft edge muddy. */
   box-shadow: var(--shadow-sm);
   border-radius: var(--radius-capsule);
@@ -250,7 +187,7 @@
   visibility: visible;
   pointer-events: auto;
   opacity: 1;
-  transform: translateX(-50%) translateY(0) scale(1);
+  transform: translateY(0) scale(1);
   filter: blur(0);
   transition-duration: var(--duration-state);
   transition-delay: 0s;
@@ -258,7 +195,7 @@
 @media (prefers-reduced-motion: reduce) {
   .unreadEdge,
   .unreadEdge[data-visible="true"] {
-    transform: translateX(-50%);
+    transform: none;
     filter: none;
     transition-property: opacity, visibility;
   }
@@ -298,63 +235,107 @@
   margin-inline-start: calc(-1 * var(--space-1h));
 }
 .unreadEdge[data-edge="above"] {
-  top: var(--space-3);
+  top: calc(var(--space-3) + var(--unread-edge-top-offset, 0px));
 }
 .unreadEdge[data-edge="below"] {
   bottom: var(--space-3);
 }
+.unreadEdge[data-edge="below"][data-lifted] {
+  bottom: calc(var(--space-3) + var(--sidebar-floating-action-clearance));
+}
+.unreadEdge[data-preview-limit="0"] .unreadDmPreviews,
+.unreadEdge[data-preview-limit="1"] .unreadDmAvatar:nth-child(n + 2),
+.unreadEdge[data-preview-limit="2"] .unreadDmAvatar:nth-child(n + 3) {
+  display: none;
+}
+.unreadEdge[data-edge="below"] [class~="buzz-button-label"] {
+  flex-wrap: wrap;
+}
+.unreadEdge[data-edge][data-beside-action] {
+  --unread-edge-inline-start: var(--sidebar-floating-action-clearance);
+  top: auto;
+  bottom: calc(var(--space-2) + (var(--size-control) - var(--space-6)) / 2);
+}
+.unreadEdge[data-share-action-row="split"] {
+  --unread-row-split: calc(
+    (
+      100% +
+      var(--sidebar-floating-action-clearance) -
+      var(--sidebar-padding-end) -
+      var(--space-1)
+    ) /
+    2
+  );
+}
+.unreadEdge[data-edge="above"][data-share-action-row="split"] {
+  --unread-edge-inline-start: calc(var(--unread-row-split) + var(--space-1));
+}
+.unreadEdge[data-edge="below"][data-share-action-row="split"] {
+  --unread-edge-inline-end: calc(
+    100% -
+    var(--unread-row-split) +
+    var(--space-1)
+  );
+}
+.unreadEdge[data-beside-action] > [class~="buzz-button"] {
+  padding-inline: var(--space-1);
+}
+.unreadEdge[data-edge="above"][data-share-action-row="stacked"] {
+  top: var(--space-half);
+  bottom: auto;
+}
+.unreadEdge[data-edge="below"][data-share-action-row="stacked"] {
+  bottom: var(--space-half);
+}
+.unreadEdge[data-share-action-row="stacked"] > [class~="buzz-button"] {
+  min-block-size: var(--sidebar-stacked-cue-height);
+  padding-block: var(--space-half);
+}
+.unreadEdge[data-beside-action] [class~="buzz-button-label"] {
+  flex-wrap: nowrap;
+}
+.unreadEdge[data-beside-action] :is(.unreadDmPreviews, .unreadEdgeSuffix) {
+  display: none;
+}
+/* Sections carry no outside margin: the sidebar's list spaces its cards
+   (SidebarFrame's --sidebar-card-gap), however each card is wrapped. */
 .channelSection {
   position: relative;
   flex-shrink: 0;
-}
-.channelSection + .channelSection {
-  margin-top: var(--space-4);
 }
 .channelSection[data-drop-target] {
   border-radius: var(--radius-row);
   background: var(--affordance-panel-hover);
 }
-.createSectionSlot + .channelSection {
-  margin-top: 0;
+/* On the tint, a section is its own card (its surface is Panel's). Cards keep
+   their content height, let drop lines into the gap, and sit a small gap apart. */
+[data-sidebar-cards] .channelSection[data-sidebar-card] {
+  height: auto;
+  overflow: visible;
+  /* Titles and rows start 16px in, clear of the card's round corners. */
+  padding: var(--space-1) var(--space-2);
+  --affordance-panel-hover: var(--affordance-sidebar-hover);
 }
-.createSectionHitArea {
-  position: absolute;
-  inset: calc(-1 * var(--space-4)) 0 0;
-  pointer-events: none;
-}
-.createSectionReveal {
-  overflow: hidden;
-}
-.createSectionDrop {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: center;
-  gap: var(--space-1);
-  /* Match the avatar uploader's compact 80px drop area at the default scale. */
-  min-height: calc(5 * var(--space-4));
-  margin-bottom: var(--space-4);
-  padding: var(--space-2);
-  border: 2px solid transparent;
-  border-radius: var(--radius-control);
-  background: var(--surface-inset);
-  color: var(--text-subtle);
-  text-align: center;
-  transition: background-color var(--duration-state) var(--easing-state);
-}
-.createSectionDrop > svg {
-  flex-shrink: 0;
-}
-.createSectionDrop[data-drop-target] {
-  border-color: var(--text-standard);
-  border-style: dashed;
-  background: var(--affordance-subtle-hover);
-  color: var(--text-standard);
+/* Drop lines sit in the middle of the list's gap between cards. */
+[data-sidebar-cards] .channelSection {
+  --sidebar-section-gap: var(--sidebar-card-gap);
+  /* Cards slide smoothly to open a landing gap. */
+  transition: translate var(--duration-fast) var(--easing-state);
 }
 @media (prefers-reduced-motion: reduce) {
-  .createSectionDrop {
+  [data-sidebar-cards] .channelSection {
     transition: none;
   }
+}
+/* The pages card has no grip, but keeps the room a grip adds under the last
+   row. */
+[data-sidebar-cards]
+  .channelSection[data-sidebar-section="pages"]
+  > .sectionContent {
+  padding-block-end: var(--space-1);
+}
+[data-sidebar-cards] .channelSection[data-sidebar-card][data-drop-target] {
+  border-radius: var(--radius-container);
 }
 [data-channel-dragging],
 .channelSection[data-section-dragging] {
@@ -365,9 +346,9 @@
   content: "";
   position: absolute;
   inset-inline: 0;
-  height: calc(var(--space-1) / 2 + 1px);
+  height: var(--size-drop-line);
   border-radius: var(--radius-pill);
-  background: var(--border-accent);
+  background: var(--border-drop-line);
   pointer-events: none;
 }
 .channelSection[data-drop-edge="before"]::before {
@@ -377,6 +358,51 @@
 .channelSection[data-drop-edge="after"]::before {
   bottom: calc(var(--space-2) * -1);
   transform: translateY(50%);
+}
+/* Between cards the line sits in the middle of the gap. */
+[data-sidebar-cards] .channelSection[data-drop-edge="before"]::before {
+  top: calc(var(--sidebar-section-gap) / -2);
+}
+[data-sidebar-cards] .channelSection[data-drop-edge="after"]::before {
+  bottom: calc(var(--sidebar-section-gap) / -2);
+}
+/* A card the list can measure draws its landing line from the list instead
+   (CardDropLine): the cards below the gap slide down to give it room. */
+[data-sidebar-cards] .channelSection[data-drop-line]::before {
+  content: none;
+}
+[data-sidebar-cards] [data-drop-shift] {
+  translate: 0 var(--space-2);
+}
+/* A moved card's header, drawn as a collapsed card around the header's own
+   box (the overlay takes the header's size); it lifts with the panel shadow. */
+.cardDragOverlay {
+  block-size: calc(100% + 2 * var(--space-1));
+  margin: calc(-1 * var(--space-1)) calc(-1 * var(--space-2));
+  cursor: grabbing;
+}
+/* A card grabbed by its body shows a header as tall as its own content. */
+.cardDragOverlay[data-fit] {
+  block-size: auto;
+}
+.cardDragHeader {
+  padding: var(--space-1) var(--space-2);
+}
+.cardDropLine {
+  position: fixed;
+  z-index: 1;
+  block-size: var(--space-4);
+  pointer-events: none;
+}
+.cardDropLine::before {
+  content: "";
+  position: absolute;
+  inset-inline: var(--space-3);
+  top: 50%;
+  height: var(--size-drop-line);
+  border-radius: var(--radius-pill);
+  background: var(--border-drop-line);
+  transform: translateY(-50%);
 }
 .channelDragOverlay {
   display: flex;
@@ -399,15 +425,15 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* The highlighted destination replaces the preview while it accepts the drop. */
-body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
-  visibility: hidden;
-}
 /* The heading row is the design system's NavigationSectionHeading; this module
    keeps only the section's own label content and unread emphasis. */
 .sectionLabel {
   display: inline-flex;
   align-items: center;
+  min-width: 0;
+}
+.sectionNameEditor {
+  flex: 1 1 auto;
   min-width: 0;
 }
 .sectionTitle {
@@ -416,14 +442,11 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   overflow: hidden;
   white-space: nowrap;
 }
-.scopeSectionTitle {
-  color: var(--text-standard);
-}
-/* Collapsed headings stand in for their hidden rows, using the same unread
-   evidence as the sidebar edge cues. Muted destinations stay quiet. */
+/* Collapsed headings stand in for their hidden rows: bold for backlog or for
+   anything that needs you. Muted destinations stay quiet. */
 .channelSection:has(
     > .sectionContent
-      :is([data-channel-unread], [data-channel-activity]):not(
+      :is([data-channel-unread], [data-channel-needs-you]):not(
         [data-channel-muted]
       )
   )
@@ -451,15 +474,15 @@ body:has([data-create-section-drop][data-drop-target]) .channelDragOverlay {
   flex: 0 0 var(--space-4);
   place-items: center;
   color: var(--text-subtle);
-  transition: transform 160ms ease-out;
+  transition:
+    transform 160ms ease-out,
+    var(--navigation-heading-hover-transition, opacity 0s);
+  /* Decorative: a click lands on the summary itself, so WebKit's Tab starts
+     from the heading rather than from the icon inside it. */
+  pointer-events: none;
 }
 details:not([open]) > summary .sectionChevron {
   transform: rotate(-90deg);
-}
-@media (hover: none) {
-  .channelList {
-    scrollbar-color: var(--scrollbar-thumb-quiet) transparent;
-  }
 }
 .preferenceNotice {
   padding: var(--space-2);
@@ -480,23 +503,29 @@ details:not([open]) > summary .sectionChevron {
 .timelinePlaceholder {
   flex: 1;
 }
+/* The loading mark fills the timeline's slot, so it sits centered in it. */
+.timelineLoading {
+  display: flex;
+  flex-direction: column;
+}
 .panelStack {
+  /* A saved width is in pixels; the conversation's minimum follows the interface size. */
   width: max(
     var(--split-floor, 19.75rem),
-    var(--secondary-panel-width, var(--split-default, calc(100cqw / 2.1)))
+    min(
+      var(--secondary-panel-width, var(--split-default, calc(100cqw / 2.1))),
+      100cqw -
+      20rem
+    )
   );
   position: relative;
-  border-inline-start: 1px solid var(--border-standard);
   grid-column: 2;
   min-width: 0;
   min-height: 0;
   display: grid;
   grid-auto-rows: minmax(0, 1fr);
-}
-.panelStack
-  > :not([inert], [hidden], [data-panel-resize])
-  ~ :not([inert], [hidden], [data-panel-resize]) {
-  border-block-start: 1px solid var(--border-standard);
+  /* Stacked panels are separate cards too. */
+  row-gap: var(--space-1);
 }
 .retainedPanel[hidden] {
   display: none;
@@ -582,7 +611,7 @@ details:not([open]) > summary .sectionChevron {
   .board,
   .board:has(> [data-panel-dock]:not([hidden], [data-closing])) {
     grid-template-columns: minmax(0, 1fr);
-    overflow: hidden;
+    overflow: clip;
   }
   .panelStack > [data-panel-resize] {
     display: none;
@@ -597,6 +626,7 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    border-radius: var(--radius-container);
     box-shadow: var(--elevation-dock);
   }
 }
@@ -605,7 +635,7 @@ details:not([open]) > summary .sectionChevron {
   .board,
   .board:has(> [data-panel-dock]:not([hidden], [data-closing])) {
     grid-template-columns: minmax(0, 1fr);
-    overflow: hidden;
+    overflow: clip;
   }
   .panelStack > [data-panel-resize] {
     display: none;
@@ -620,6 +650,7 @@ details:not([open]) > summary .sectionChevron {
     inset: 0 0 0 auto;
     width: min(26.25rem, 100%);
     z-index: 2;
+    border-radius: var(--radius-container);
     box-shadow: var(--elevation-dock);
   }
 }
@@ -628,12 +659,11 @@ details:not([open]) > summary .sectionChevron {
   .board,
   .board:has(> [data-panel-dock]:not([hidden], [data-closing])) {
     grid-template-columns: minmax(0, 1fr);
-    overflow: hidden;
+    overflow: clip;
   }
   .panelStack {
     grid-column: 1 / -1;
     width: 100%;
-    border-inline-start: 0;
   }
   .roster {
     font-size: var(--text-caption);
@@ -649,19 +679,19 @@ details:not([open]) > summary .sectionChevron {
 }
 .settingsContent {
   overflow: auto;
-  padding: var(--space-5);
+  padding: var(--space-4);
   display: flex;
   flex-direction: column;
-  gap: var(--space-6);
+  gap: var(--space-4);
   font-size: var(--text-body-sm);
   line-height: var(--text-body-sm--line-height);
   letter-spacing: var(--text-body-sm--letter-spacing);
 }
 .settingsIdentity {
   display: flex;
-  align-items: center;
   flex-direction: column;
-  gap: var(--space-4);
+  align-items: center;
+  gap: var(--space-1);
   padding-block: var(--space-5);
   text-align: center;
   overflow-wrap: anywhere;
@@ -672,7 +702,7 @@ details:not([open]) > summary .sectionChevron {
 .settingsTitleAction {
   display: inline-block;
   max-width: 100%;
-  /* Reserve both sides equally; only the trailing space contains artwork. */
+  /* Reserve equal space so the name stays centered beside its pencil. */
   padding: 0 calc(var(--space-4) + var(--space-2));
   border: 0;
   background: transparent;
@@ -689,11 +719,7 @@ details:not([open]) > summary .sectionChevron {
   width: 0;
   height: 1em;
   vertical-align: middle;
-  opacity: 0;
-  transform: translateX(calc(-1 * var(--space-1)));
-  transition:
-    opacity var(--duration-state) var(--easing-state),
-    transform var(--duration-state) var(--easing-state);
+  color: var(--text-subtle);
 }
 .settingsTitlePencil > svg {
   position: absolute;
@@ -701,142 +727,142 @@ details:not([open]) > summary .sectionChevron {
   top: 50%;
   transform: translateY(-50%);
 }
-.settingsTitleAction[aria-busy="true"] .settingsTitlePencil,
-.settingsTitleAction:hover .settingsTitlePencil,
-.settingsTitleAction:focus-visible .settingsTitlePencil {
-  opacity: 1;
-  transform: translateX(0);
-}
-@media (hover: none) {
-  .settingsTitlePencil {
-    opacity: 1;
-    transform: none;
-  }
+.settingsHeroMeta {
+  color: var(--text-subtle);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
 }
 .settingsIcon {
   display: grid;
   place-items: center;
+  flex-shrink: 0;
   width: 4.5rem;
   height: 4.5rem;
+  margin-block-end: var(--space-3);
   border-radius: var(--radius-pill);
   background: var(--affordance-prominent);
   color: var(--text-on-prominent);
 }
-.settingsDetails {
-  border: 1px solid var(--border-standard);
-  border-radius: var(--radius-card);
-}
-.settingsDetails > div {
-  position: relative;
-  padding: var(--space-4);
-}
-.settingsDetails > div:first-child {
-  border-start-start-radius: inherit;
-  border-start-end-radius: inherit;
-}
-.settingsDetails > div:last-child {
-  border-end-start-radius: inherit;
-  border-end-end-radius: inherit;
-}
-.settingsDetails
-  > div:has(.settingsDetailAction:not(.settingsLabelAction):hover) {
-  background: var(--affordance-panel-hover);
-}
-.settingsDetails
-  > div:has(.settingsDetailAction:not(.settingsLabelAction):active) {
-  background: var(--affordance-subtle-pressed);
-}
-.settingsDetailAction {
-  display: flex;
+.settingsHeroDescription {
+  display: grid;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-3);
+  justify-content: center;
   width: 100%;
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  text-align: start;
+  color: var(--text-subtle);
+}
+.settingsDescription {
+  min-width: 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.settingsDescription[data-editable] {
   cursor: pointer;
 }
-.settingsDetailLabel {
+.settingsDescription > :first-child {
+  margin-top: 0;
+  line-height: inherit;
+}
+.settingsHeroDescription[data-editable] {
+  /* Mirror the edit button's width so short and wrapped text stay centered. */
+  grid-template-columns:
+    var(--size-control-sm) minmax(0, max-content)
+    var(--size-control-sm);
+}
+.settingsHeroDescription[data-editable] > .settingsDescription {
+  grid-column: 2;
+}
+.settingsEmptyDescription {
+  color: var(--text-metadata);
+}
+.settingsRowValue {
   display: inline-flex;
   align-items: center;
-  gap: var(--space-2);
+  gap: var(--space-1);
+  color: var(--text-subtle);
+  flex-shrink: 0;
+}
+.settingsRowChevron {
+  display: inline-flex;
+  color: var(--text-subtle);
 }
 .settingsDetailIcon {
   display: inline-flex;
   color: var(--text-subtle);
-  opacity: 0;
-  transform: translateX(calc(-1 * var(--space-1)));
-  transition:
-    opacity var(--duration-state) var(--easing-state),
-    transform var(--duration-state) var(--easing-state);
 }
-.settingsDetailAction[aria-busy="true"] .settingsDetailIcon,
-.settingsDetailAction:hover .settingsDetailIcon,
-.settingsDetailAction:focus-visible .settingsDetailIcon,
-.settingsDetails > div:hover .settingsLabelAction .settingsDetailIcon {
-  opacity: 1;
-  transform: translateX(0);
+html[data-keyboard-navigation] .settingsTitleAction:focus-visible {
+  border-radius: var(--radius-control);
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
 }
-@media (hover: none) {
-  .settingsDetailIcon {
-    opacity: 1;
-    transform: none;
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .settingsTitlePencil,
-  .settingsTitleAction:hover .settingsTitlePencil,
-  .settingsTitleAction:focus-visible .settingsTitlePencil,
-  .settingsDetailIcon,
-  .settingsDetailAction:hover .settingsDetailIcon,
-  .settingsDetailAction:focus-visible .settingsDetailIcon,
-  .settingsDetails > div:hover .settingsLabelAction .settingsDetailIcon {
-    transform: none;
-    transition: none;
-  }
-}
-.settingsDetailAction:focus-visible {
-  outline: none;
-}
-.settingsDetailAction:not(.settingsLabelAction)::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-}
-/* The value holds its own links, so only the label opens the editor. Its
-   24px target overhangs the label's line box without moving the row. */
-.settingsLabelAction {
-  width: fit-content;
-  min-height: var(--space-6);
-  margin-block: calc((1lh - var(--space-6)) / 2);
-}
-.settingsDetails > div + div {
-  border-top: 1px solid var(--border-standard);
-}
-.settingsDetails dd {
-  margin: var(--space-1) 0 0;
+.settingsUnavailable {
   color: var(--text-subtle);
 }
-/* The switch trails its description; an error spans the row below both. */
-.settingsSwitch > dd {
+.settingsLifecycleActions {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--space-2);
+}
+.settingsFooter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-block-start: var(--space-3);
+  border-block-start: 1px solid var(--border-standard);
+}
+.settingsFooterContent {
+  display: flex;
   align-items: center;
-  gap: var(--space-1) var(--space-3);
+  justify-content: space-between;
+  gap: var(--space-2);
+  width: 100%;
+  min-width: 0;
+  color: var(--text-metadata);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
+  font-weight: var(--type-weight-normal);
 }
-.settingsSwitch > dd > [role="alert"] {
-  grid-column: 1 / -1;
+.settingsFooter button:hover .settingsFooterContent,
+.settingsFooter button:focus-visible .settingsFooterContent {
+  color: var(--text-subtle);
 }
-.settingsSwitch[data-disabled] > dt {
-  color: var(--text-unavailable);
+.settingsFooterCopy {
+  display: inline-flex;
+  align-items: baseline;
+  gap: var(--space-2);
+  min-width: 0;
+  flex: 1;
 }
-.settingsId {
+.settingsFooterCopy > span:first-child {
+  flex-shrink: 0;
+}
+.settingsFooterValue {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--font-mono);
+}
+.settingsFooterError {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  padding-inline: var(--space-4);
+}
+.settingsFooterError > p {
+  margin: 0;
+}
+.settingsFooterFallback {
+  display: block;
+  min-width: 0;
+  color: var(--text-subtle);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: var(--text-caption--line-height);
+  letter-spacing: var(--text-caption--letter-spacing);
   overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
 }
 .settingsDiagnostics > summary {
   cursor: pointer;
@@ -878,8 +904,8 @@ details:not([open]) > summary .sectionChevron {
   align-items: center;
   gap: var(--space-2);
 }
-.priorityDot,
-.threadActivityDot {
+/* A conversation that needs you: a DM, a mention or a followed reply. */
+.needsYouDot {
   display: block;
   margin-inline-start: auto;
   flex-shrink: 0;
@@ -887,9 +913,6 @@ details:not([open]) > summary .sectionChevron {
   height: 0.375rem;
   border-radius: 50%;
   background: var(--affordance-prominent-mark);
-}
-.threadActivityDot {
-  cursor: help;
 }
 .activityStale {
   margin: 0;
@@ -934,6 +957,15 @@ details:not([open]) > summary .sectionChevron {
   display: flex;
   margin-left: auto;
   gap: var(--space-1h);
+}
+/* Installed plugins draw their own launcher icons; the host's stroke keeps the row a set. */
+.pluginLauncher {
+  display: contents;
+}
+.pluginLauncher svg,
+.pluginLauncher svg * {
+  /* biome-ignore lint/complexity/noImportantStyles: Plugin icons may set an inline stroke-width. */
+  stroke-width: 2 !important;
 }
 .channelDrawer {
   --panel-motion-exit-duration: 0ms;
@@ -1049,15 +1081,6 @@ details:not([open]) > summary .sectionChevron {
   margin-block: calc(-1 * var(--space-1));
 }
 
-.settingsDescription {
-  white-space: pre-wrap;
-  overflow-wrap: anywhere;
-}
-/* The dd spaces the value from its label and sets the values' line height. */
-.settingsDescription > :first-child {
-  margin-top: 0;
-  line-height: inherit;
-}
 .detailsEditor {
   display: grid;
   gap: var(--space-4);
@@ -1090,43 +1113,21 @@ details:not([open]) > summary .sectionChevron {
   min-height: 0;
 }
 
-/* Hovered and selected rows take the row's paired ink, so navigation text
-   follows the fill instead of staying gray on an accent row. Selection has
-   its own ink: in dark mode it carries the accent on a neutral fill.
-   A row owner (a channel row or Solo chat row with its attached actions)
-   holds exactly one row, so hovering its actions still inks that row.
-   Structural selectors such as `:hover > * > row` also match a hovered
-   list and would ink every row in it. */
-.sidebar [data-variant="row"]:hover,
-.sidebar
-  :is([data-channel-sidebar-row], [data-solo-menu-id]):hover
-  [data-variant="row"]:not([data-selected]) {
-  color: var(--text-row);
-}
-.sidebar [data-variant="row"][data-selected],
-.sidebar
-  :is([data-channel-sidebar-row], [data-solo-menu-id])[data-selected]
-  [data-variant="row"] {
-  color: var(--text-row-selected);
-}
-
-/* A selected destination carries its fill's ink. Small status/count badges
-   use a quieter paired surface so working never resembles the overflow glyph. */
-.sidebar [data-selected],
-.sidebar
-  :is([data-channel-sidebar-row], [data-solo-menu-id]):has(
-    [aria-current="page"]
-  ) {
-  --text-standard: var(--text-row-selected);
-}
-.sidebar [data-selected] :is(.dmCount, .typing, .thinkingBadge) {
+/* Small status/count badges on a selected sidebar destination use a quieter
+   paired surface so working never resembles the overflow glyph. */
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; avoids [class~=] attribute invalidation across every classed element in the sidebar. */
+:global(.buzz-sidebar-navigation)
+  [data-selected]
+  :is(.dmCount, .typing, .thinkingBadge) {
   background: var(--surface-row-selected-detail);
   color: var(--text-row-selected-detail);
 }
-.sidebar [data-selected] .typing > span {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .typing > span {
   background: currentColor;
 }
-.sidebar [data-selected] :is(.priorityDot, .threadActivityDot) {
+/* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+:global(.buzz-sidebar-navigation) [data-selected] .needsYouDot {
   background: var(--text-row-selected);
 }
 
@@ -1142,4 +1143,154 @@ details:not([open]) > summary .sectionChevron {
   flex-direction: column;
   min-height: 0;
   min-width: 0;
+}
+
+/* A card shows every row until its grip is moved, and clips the rest; dragging
+   down reveals them. Its own formatting context keeps the last row's margin
+   inside the full height. */
+.cardRows {
+  position: relative;
+  display: flow-root;
+  /* Clip, not hidden: rows past the edge can never be scrolled into view
+     inside the card, by focus or otherwise. */
+  overflow: clip;
+}
+/* The open conversation, when it sorts past the edge, shows under the last row
+   (or at the start of a new tile line) instead, until another opens. */
+.cardRows [data-card-pinned] {
+  position: absolute;
+  inset-block-start: var(--card-pin-top);
+  inset-inline: 0;
+}
+[data-card-display="icons"] .cardRows [data-card-pinned] {
+  inset-inline-end: auto;
+}
+/* The pinned row takes the place of the first row past the edge, which then
+   shows through only once a drag puts the pinned row back. */
+.cardRows[data-card-has-pinned] [data-card-clipped] {
+  visibility: hidden;
+}
+/* A card shown as icons: every row as an identity tile, wrapping. Room above
+   the first line only, so the grip sits right under the last line, as it sits
+   under the last row of a list card. */
+.cardTiles {
+  padding-block-start: var(--space-half);
+}
+/* Holds the rows and the line for unread past the edge. */
+.cardBody {
+  display: flow-root;
+}
+/* Releases and key steps settle onto a whole row; the drag itself follows the
+   pointer exactly. */
+.cardRows:not([data-resizing]) {
+  transition: max-height var(--duration-fast) var(--easing-enter);
+}
+/* The tour's tidy trims every card slowly, as a show. */
+.cardRows[data-card-showcase]:not([data-resizing]) {
+  transition-duration: var(--card-trim-duration, var(--duration-showcase));
+  transition-timing-function: var(--easing-settle);
+}
+/* The grip sits in the card's bottom edge and appears on hover. */
+.cardResize {
+  position: relative;
+  height: var(--space-2);
+  margin: 0 0 calc(-1 * var(--space-1));
+  padding: 0;
+  border: 0;
+  background: transparent;
+  /* An open hand at rest, a closed one while dragging, like the card grab. */
+  cursor: grab;
+  touch-action: none;
+}
+.cardResize[data-resizing] {
+  cursor: grabbing;
+}
+.cardResize::after {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 3.5rem;
+  height: 0.1875rem;
+  border-radius: var(--radius-pill);
+  background: var(--border-focus);
+  content: "";
+  opacity: 0;
+  pointer-events: none;
+  transform: translate(-50%, -50%) scaleX(calc(40 / 56));
+  transition:
+    background-color var(--duration-fast) var(--easing-state),
+    opacity var(--duration-fast) var(--easing-state),
+    transform var(--duration-fast) var(--easing-enter);
+}
+/* A card with rows past its edge keeps a quiet handle at rest; hover, focus or
+   a drag darken it. A card showing every row hides it until then. */
+.cardResize[data-more]::after {
+  background: var(--border-standard);
+  opacity: 1;
+}
+@media (hover: hover) and (pointer: fine) {
+  .cardResize:hover::after {
+    background: var(--border-focus);
+    opacity: 1;
+    transform: translate(-50%, -50%) scaleX(1);
+  }
+}
+.cardResize:focus-visible::after,
+.cardResize[data-resizing]::after {
+  background: var(--border-focus);
+  opacity: 1;
+  transform: translate(-50%, -50%) scaleX(1);
+}
+.cardResize:focus-visible {
+  outline: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .cardRows:not([data-resizing]),
+  .cardResize::after {
+    transition: none;
+  }
+}
+
+/* See all sits after the last visible conversation. */
+.cardSeeMore {
+  display: flow-root;
+}
+.subnavHost:empty {
+  display: none;
+}
+/* The subnav: the card itself, filling the list's second page
+   (SidebarListPage), with the card's own surface and padding. */
+.cardPage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+/* The subnav's name is its back button, led by a back chevron. */
+.subnavBack {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+}
+.cardPageRows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scroll-padding-block-end: var(--sidebar-scroll-tail, 0px);
+  scrollbar-width: thin;
+}
+
+/* The card fills the frame. Its last row can scroll clear of the floating
+   action through trailing space on the card's own surface. */
+.cardPageRows::after {
+  content: "";
+  display: block;
+  block-size: var(--sidebar-scroll-tail, 0px);
+}
+
+/* Match Base UI ContextMenuTrigger's touch-callout suppression on portaled rows. */
+.rowContext {
+  -webkit-touch-callout: none;
 }

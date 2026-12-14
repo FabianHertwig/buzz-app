@@ -14,6 +14,11 @@
 //!   file's name, or null if it failed. A `just desktop` build with a pinned
 //!   viewer plays media from its dev server's relay broker instead, whose
 //!   media URLs on that origin are named the same way.
+//! - An image shows its `buzz-media` URL, which only the app serves. WebKit
+//!   downloads in its network process, which fails that URL as unsupported.
+//!   Buzz leaves a menu download of one (Download Image, or Download Linked
+//!   File on a message image) to fail without a delegate, and downloads the
+//!   same blob from the loopback listener instead.
 //! - `<video>` and `<audio>` play from the tokened loopback listener
 //!   (`relay::media_stream`). Copy … Address, Open … in New Window and
 //!   Share… would hand that URL, token included, to the clipboard, a window
@@ -30,10 +35,11 @@ use std::{
     cell::{OnceCell, RefCell},
     collections::HashSet,
     path::{Path, PathBuf},
+    ptr::NonNull,
     sync::OnceLock,
 };
 
-use block2::Block;
+use block2::{Block, RcBlock};
 use objc2::{
     define_class, msg_send,
     rc::{Retained, Weak},
@@ -43,7 +49,7 @@ use objc2::{
 use objc2_app_kit::{NSEvent, NSMenu, NSUserInterfaceItemIdentification};
 use objc2_foundation::{
     MainThreadMarker, NSData, NSError, NSHTTPURLResponse, NSObjectProtocol, NSProgressReporting,
-    NSString, NSURLResponse, NSURL,
+    NSString, NSURLRequest, NSURLResponse, NSURL,
 };
 use objc2_web_kit::{WKDownload, WKDownloadDelegate, WKWebView};
 use tauri::Emitter as _;
@@ -92,7 +98,7 @@ struct Downloads {
     app: tauri::AppHandle,
     directory: PathBuf,
     /// The loopback listener's base URL, from which `<video>` and `<audio>`
-    /// load.
+    /// load and an image is downloaded.
     stream: Option<String>,
     /// The dev server Buzz loads its pages from, whose relay broker serves
     /// media when a viewer is pinned.
@@ -147,10 +153,8 @@ define_class!(
 
         #[unsafe(method(downloadDidFinish:))]
         fn did_finish(&self, download: &WKDownload) {
-            let name = self
-                .release(download)
-                .and_then(|path| Some(path.file_name()?.to_string_lossy().into_owned()));
-            self.notify(Some(name.unwrap_or_default()));
+            let name = self.release(download).as_deref().and_then(file_name);
+            notify(&self.ivars().app, Some(name.unwrap_or_default()));
         }
 
         #[unsafe(method(download:didFailWithError:resumeData:))]
@@ -165,7 +169,7 @@ define_class!(
             if let Some(partial) = self.release(download) {
                 remove_partial(&partial);
             }
-            self.notify(None);
+            notify(&self.ivars().app, None);
         }
     }
 );
@@ -173,12 +177,9 @@ define_class!(
 impl DownloadDelegate {
     /// The Downloads name for `download`, if it is of relay media.
     fn name(&self, download: &WKDownload) -> Option<String> {
-        let source = unsafe { download.originalRequest() }?
-            .URL()?
-            .absoluteString()?;
         let downloads = self.ivars();
         media_name(
-            &source.to_string(),
+            &source_of(download)?,
             downloads.stream.as_deref(),
             downloads.dev.as_ref(),
         )
@@ -194,15 +195,22 @@ impl DownloadDelegate {
             .remove(&path)
             .then_some(path)
     }
+}
 
-    /// Tells the main window a download saved as `name`, or failed. Never
-    /// its URL, which holds the listener's token.
-    fn notify(&self, name: Option<String>) {
-        let _ = self
-            .ivars()
-            .app
-            .emit_to("main", "media-menu-download", name);
-    }
+/// The URL `download` loads.
+fn source_of(download: &WKDownload) -> Option<String> {
+    let request = unsafe { download.originalRequest() }?;
+    Some(request.URL()?.absoluteString()?.to_string())
+}
+
+fn file_name(path: &Path) -> Option<String> {
+    Some(path.file_name()?.to_string_lossy().into_owned())
+}
+
+/// Tells the main window a download saved as `name`, or failed. Never its
+/// URL, which may hold the listener's token.
+fn notify(app: &tauri::AppHandle, name: Option<String>) {
+    let _ = app.emit_to("main", "media-menu-download", name);
 }
 
 /// Whether a download whose response declared `expected` bytes, or -1
@@ -377,12 +385,35 @@ unsafe extern "C-unwind" fn context_menu_did_create_download(
         return;
     };
     if_main(webview, |main| {
-        // Any other download keeps no delegate, and WebKit cancels it as before.
-        let delegate = main
-            .downloads
-            .as_ref()
-            .filter(|delegate| delegate.name(download).is_some());
-        if let Some(delegate) = delegate {
+        let Some(delegate) = main.downloads.as_ref() else {
+            return;
+        };
+        let loopback = source_of(download)
+            .and_then(|source| loopback_source(&source, delegate.ivars().stream.as_deref()?));
+        if let Some(loopback) = loopback {
+            // The network process fails this download, which keeps no
+            // delegate: it cannot load `buzz-media`. Cancelling it races that
+            // failure, and WebKit kills a network process that reports a
+            // download the app has dropped. The listener serves the same image.
+            let Some(url) = NSURL::URLWithString(&NSString::from_str(&loopback)) else {
+                return notify(&delegate.ivars().app, None);
+            };
+            let delegate = delegate.clone();
+            let attach = RcBlock::new(move |download: NonNull<WKDownload>| {
+                // SAFETY: WebKit passes the download it started.
+                let download = unsafe { download.as_ref() };
+                unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&*delegate))) };
+            });
+            unsafe {
+                webview.startDownloadUsingRequest_completionHandler(
+                    &NSURLRequest::requestWithURL(&url),
+                    &attach,
+                );
+            }
+        } else if delegate.name(download).is_some() {
+            // Any other download keeps no delegate, and WebKit cancels it as
+            // before. Without a listener an image's fails, which the delegate
+            // reports.
             unsafe { download.setDelegate(Some(ProtocolObject::from_ref(&**delegate))) };
         }
     });
@@ -465,10 +496,28 @@ fn hidden_items(items: &[Item], saves: bool) -> Vec<usize> {
     hidden
 }
 
+/// The loopback URL that serves the relay media `source` names, if it is the
+/// `buzz-media` URL an image shows: the listener's base URL, `stream`, then
+/// the source's path without preview cache directives, as the page builds
+/// a `<video>`'s. Reject a loopback URL a URL parser would rewrite (dot
+/// segments, `\`, dropped or escaped characters): WebKit would then request
+/// a different path from the one checked here.
+fn loopback_source(source: &str, stream: &str) -> Option<String> {
+    let path = source.strip_prefix("buzz-media://localhost/")?;
+    crate::relay::download_target(source)?;
+    let loopback = format!("{stream}{path}");
+    let mut url = Url::parse(&loopback).ok()?;
+    if url.as_str() != loopback {
+        return None;
+    }
+    url.set_query(None);
+    Some(url.to_string())
+}
+
 /// The Downloads name for a menu download of relay media: the loopback URL
-/// a `<video>` or `<audio>` plays, which ends in its `buzz-media` path, the
-/// `buzz-media` URL an image shows, or the `dev` server's broker media URL.
-/// Any other source has none.
+/// a `<video>` or `<audio>` plays or an image is downloaded from, which ends
+/// in its `buzz-media` path, the `buzz-media` URL an image shows, or the
+/// `dev` server's broker media URL. Any other source has none.
 fn media_name(source: &str, stream: Option<&str>, dev: Option<&Url>) -> Option<String> {
     let path = stream
         .and_then(|base| source.strip_prefix(base))
@@ -483,18 +532,21 @@ fn media_name(source: &str, stream: Option<&str>, dev: Option<&Url>) -> Option<S
 }
 
 /// The encoded relay URL a media URL of the `dev` server's relay broker,
-/// `/api/relay[/<community>]/media?url=<target>`, loads.
+/// `/api/relay[/<community>]/media?url=<target>`, loads, with an optional
+/// no-store directive for a draft preview.
 fn broker_target(source: &str, dev: &Url) -> Option<String> {
     let url = Url::parse(source).ok()?;
     let segments: Vec<&str> = url.path_segments()?.collect();
     let mut query = url.query_pairs();
     let (key, target) = query.next()?;
+    let cache = query.next();
     (url.origin() == dev.origin()
         && matches!(
             segments[..],
             ["api", "relay", "media"] | ["api", "relay", _, "media"]
         )
         && key == "url"
+        && cache.is_none_or(|(key, value)| key == "cache" && value == "no-store")
         && query.next().is_none()
         && url.fragment().is_none())
     .then(|| {
@@ -590,6 +642,21 @@ mod tests {
         percent_encoding::utf8_percent_encode(url, percent_encoding::NON_ALPHANUMERIC).to_string()
     }
 
+    /// As the page's `encodeURIComponent` encodes a `buzz-media` path.
+    fn page_encode(url: &str) -> String {
+        const COMPONENT: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+            .remove(b'-')
+            .remove(b'_')
+            .remove(b'.')
+            .remove(b'!')
+            .remove(b'~')
+            .remove(b'*')
+            .remove(b'\'')
+            .remove(b'(')
+            .remove(b')');
+        percent_encoding::utf8_percent_encode(url, COMPONENT).to_string()
+    }
+
     #[test]
     fn menu_downloads_are_named_only_for_relay_media() {
         let base = "http://127.0.0.1:4321/token/";
@@ -603,10 +670,16 @@ mod tests {
                 media_name(&format!("{base}{video}"), Some(base), dev),
                 Some(format!("{hash}.mp4"))
             );
-            assert_eq!(
-                media_name(&format!("buzz-media://localhost/{image}"), Some(base), dev),
-                Some(format!("{hash}.png"))
-            );
+            for query in ["", "?channel=c", "?cache=no-store"] {
+                assert_eq!(
+                    media_name(
+                        &format!("buzz-media://localhost/{image}{query}"),
+                        Some(base),
+                        dev
+                    ),
+                    Some(format!("{hash}.png"))
+                );
+            }
             for source in [
                 format!("{base}{video}?download"),
                 format!("{base}{}", encode("https://relay.test/other.mp4")),
@@ -621,6 +694,92 @@ mod tests {
     }
 
     #[test]
+    fn only_a_buzz_media_image_source_maps_to_the_loopback_listener() {
+        let base = "http://127.0.0.1:4321/token/";
+        let hash = "a".repeat(64);
+        let image = encode(&format!("https://relay.test/media/{hash}.png"));
+        let loopback = loopback_source(&format!("buzz-media://localhost/{image}"), base).unwrap();
+        assert_eq!(loopback, format!("{base}{image}"));
+        for query in ["?channel=c", "?cache=no-store"] {
+            assert_eq!(
+                loopback_source(&format!("buzz-media://localhost/{image}{query}"), base),
+                Some(format!("{base}{image}")),
+            );
+        }
+        // The restarted download is named as the image's own URL was.
+        assert_eq!(
+            media_name(&loopback, Some(base), None),
+            Some(format!("{hash}.png"))
+        );
+        // The page's own encoding, which leaves `.` as it is.
+        let page = format!("https%3A%2F%2Frelay.test%2Fmedia%2F{hash}.png");
+        assert_eq!(
+            loopback_source(&format!("buzz-media://localhost/{page}"), base),
+            Some(format!("{base}{page}"))
+        );
+        // Every shape of relay media, in either encoding, behind a listener
+        // token of any base64url character: the source's path, unchanged.
+        let base = "http://127.0.0.1:49152/Zm9v-YmFy_QUJD/";
+        for target in [
+            format!("https://relay.test/media/{hash}"),
+            format!("https://relay.test/media/{hash}.webp"),
+            format!("https://relay.test/media/{hash}.thumb.jpg"),
+            format!("https://relay.example.org:8443/media/{hash}.jpeg"),
+            format!("https://xn--bcher-kva.example.org/media/{hash}.thumb.webp"),
+        ] {
+            for path in [encode(&target), page_encode(&target)] {
+                assert_eq!(
+                    loopback_source(&format!("buzz-media://localhost/{path}"), base),
+                    Some(format!("{base}{path}")),
+                    "{path}"
+                );
+            }
+        }
+        for source in [
+            // A path WebKit would resolve to another one: `download_target`
+            // checks the relay URL with dot segments already removed.
+            format!("buzz-media://localhost/../{image}"),
+            format!("buzz-media://localhost/%2e%2e/{image}"),
+            format!("buzz-media://localhost/.%2E/{image}"),
+            format!("buzz-media://localhost/./{image}"),
+            format!("buzz-media://localhost/%2E/{image}"),
+            format!("buzz-media://localhost/other/../{image}"),
+            format!("buzz-media://localhost/../../{page}"),
+            // `\` separates segments only in the loopback URL.
+            format!("buzz-media://localhost/https:\\\\relay.test\\..\\..\\..\\media\\{hash}.png"),
+            // Characters a URL drops or escapes.
+            format!("buzz-media://localhost/{image} "),
+            format!("buzz-media://localhost/\t{image}"),
+            // Another host, a port or credentials.
+            format!("buzz-media://example.test/{image}"),
+            format!("buzz-media://localhost.example.test/{image}"),
+            format!("buzz-media://localhost:4321/{image}"),
+            format!("buzz-media://user@localhost/{image}"),
+            // A query or fragment.
+            format!("buzz-media://localhost/{image}?download"),
+            format!("buzz-media://localhost/{image}?cache=reload"),
+            format!("buzz-media://localhost/{image}#t=1"),
+            // A target that is not relay media.
+            format!(
+                "buzz-media://localhost/{}",
+                encode("https://relay.test/other.png")
+            ),
+            format!(
+                "buzz-media://localhost/{}",
+                encode(&format!("https://relay.test/media/{hash}.png?x=1"))
+            ),
+            format!("buzz-media://localhost/{}", encode("file:///etc/passwd")),
+            "buzz-media://localhost/".to_owned(),
+            // Another scheme: a loopback download is never restarted.
+            format!("{base}{image}"),
+            format!("http://buzz-media.localhost/{image}"),
+            format!("https://relay.test/media/{hash}.png"),
+        ] {
+            assert_eq!(loopback_source(&source, base), None, "{source}");
+        }
+    }
+
+    #[test]
     fn dev_broker_media_is_named_only_on_the_dev_servers_origin() {
         let dev = Url::parse("http://localhost:10175").unwrap();
         let hash = "a".repeat(64);
@@ -631,6 +790,7 @@ mod tests {
         );
         for source in [
             format!("{community}/media?url={video}"),
+            format!("{community}/media?url={video}&cache=no-store"),
             format!("http://localhost:10175/api/relay/media?url={video}"),
         ] {
             assert_eq!(
@@ -650,6 +810,7 @@ mod tests {
             format!("{community}/media"),
             format!("{community}/media?target={video}"),
             format!("{community}/media?url={video}&download"),
+            format!("{community}/media?url={video}&cache=reload"),
             format!("{community}/media?url={video}#t=1"),
             // Another route.
             format!("{community}/upload?url={video}"),

@@ -22,6 +22,25 @@ const closingPopup =
   ':is([role="menu"], [role="dialog"], [role="alertdialog"], [role="listbox"])[data-closed]';
 
 /**
+ * True when focus has already moved outside `popup` (and any closing popup)
+ * to another element, so closing `popup` should not pull focus back.
+ */
+export function focusMovedAwayFromPopup(
+  popup: Element | null,
+  target?: unknown,
+): boolean {
+  const doc = popup?.ownerDocument ?? document;
+  const active = doc.activeElement;
+  return (
+    active instanceof HTMLElement &&
+    active !== doc.body &&
+    active !== target &&
+    !popup?.contains(active) &&
+    !active.closest(closingPopup)
+  );
+}
+
+/**
  * Keep an explicit `finalFocus` from pulling focus back after the user moved it.
  *
  * Base UI returns focus when a popup finishes closing. For the default `true`
@@ -54,15 +73,7 @@ export function useFinalFocusUnlessMoved(
           : typeof finalFocus === "object"
             ? finalFocus.current
             : finalFocus;
-      const doc = popup.current?.ownerDocument ?? document;
-      const active = doc.activeElement;
-      const moved =
-        active instanceof HTMLElement &&
-        active !== doc.body &&
-        active !== target &&
-        !popup.current?.contains(active) &&
-        !active.closest(closingPopup);
-      return moved ? false : target;
+      return focusMovedAwayFromPopup(popup.current, target) ? false : target;
     },
     [finalFocus],
   );

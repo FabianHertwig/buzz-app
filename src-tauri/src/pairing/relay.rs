@@ -1,6 +1,8 @@
 use buzz_pairing::{session::KIND_PAIRING, PairingSession};
 use futures_util::{SinkExt, StreamExt};
-use nostr_pairing::{Event, JsonUtil};
+use nostr::event::{Event, IntoEventBuilder};
+use nostr::nips::nip42::ClientAuthentication;
+use nostr::types::RelayUrl;
 use std::time::Duration;
 use tokio_tungstenite::{tungstenite::Message, MaybeTlsStream, WebSocketStream};
 use url::Url;
@@ -10,9 +12,11 @@ pub(super) type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 // Other app clients enable a second Rustls provider. Choose ours per connection,
 // rather than relying on process-global feature inference or changing other clients.
 pub(super) fn tls_connector() -> Result<tokio_tungstenite::Connector, String> {
-    let roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let mut roots =
+        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
     let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        rustls::crypto::aws_lc_rs::default_provider(),
     ))
     .with_safe_default_protocol_versions()
     .map_err(|_| "Couldn’t initialize the secure pairing connection.")?
@@ -24,6 +28,7 @@ pub(super) fn tls_connector() -> Result<tokio_tungstenite::Connector, String> {
 }
 
 pub(super) fn community(input: &str) -> Result<Url, String> {
+    crate::relay_policy::allowed(input)?;
     let mut url = Url::parse(input).map_err(|_| "Enter a secure community URL.")?;
     if input.len() > 2048
         || !matches!(url.scheme(), "https" | "wss")
@@ -125,7 +130,7 @@ pub(super) async fn connect(relay: &Url, limit: Duration) -> Result<Socket, Stri
 pub(super) async fn send(socket: &mut Socket, event: &Event) -> Result<(), String> {
     socket
         .send(Message::Text(
-            format!("[\"EVENT\",{}]", event.as_json()).into(),
+            serde_json::json!(["EVENT", event]).to_string().into(),
         ))
         .await
         .map_err(|_| "The pairing connection closed. Try again.".into())
@@ -156,16 +161,19 @@ impl Authentication {
                     .as_str()
                     .ok_or("Couldn’t authenticate pairing.")?;
                 let event = session
-                    .sign_event(nostr_pairing::EventBuilder::auth(
-                        challenge,
-                        nostr_pairing::RelayUrl::parse(relay.as_str())
-                            .map_err(|_| "Unsupported pairing address.")?,
-                    ))
+                    .sign_event(
+                        ClientAuthentication::new(
+                            challenge,
+                            RelayUrl::parse(relay.as_str())
+                                .map_err(|_| "Unsupported pairing address.")?,
+                        )
+                        .into_event_builder(),
+                    )
                     .map_err(|_| "Couldn’t authenticate pairing.")?;
                 self.id = Some(event.id.to_hex());
                 socket
                     .send(Message::Text(
-                        format!("[\"AUTH\",{}]", event.as_json()).into(),
+                        serde_json::json!(["AUTH", event]).to_string().into(),
                     ))
                     .await
                     .map_err(|_| "Couldn’t authenticate pairing.")?;

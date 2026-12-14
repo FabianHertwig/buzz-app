@@ -3,9 +3,13 @@ import { test, expect } from "./fixture.mjs";
 
 // A real same-origin HTTP server holds icon responses. Browser route interception
 // would hide per-origin connection starvation and cannot prove server arrival.
-test.use({ iconCongestion: true });
+// Saved communities beyond primary and secondary. Every connected one holds a
+// real live stream, so badge sessions must leave the origin room too. Eight
+// communities in all exceed the six connections a browser allows per origin.
+const saved = 6;
+test.use({ iconCongestion: saved });
 
-test("held saved-community icons leave a connection for foreground traffic", async ({
+test("held saved-community icons and live streams leave a connection for foreground traffic", async ({
   page,
   app,
 }) => {
@@ -13,7 +17,7 @@ test("held saved-community icons leave a connection for foreground traffic", asy
     await page.goto(app.origin);
     const rail = await openCommunityPicker(page);
     await expect(
-      rail.getByRole("button", { name: "Switch to Saved 5" }),
+      rail.getByRole("button", { name: `Switch to Saved ${saved - 1}` }),
     ).toBeVisible();
     await expect
       .poll(() => app.iconCongestion.iconRequests.length)
@@ -33,5 +37,7 @@ test("held saved-community icons leave a connection for foreground traffic", asy
   } finally {
     app.iconCongestion.release();
   }
-  await expect.poll(() => app.iconCongestion.iconRequests.length).toBe(8);
+  await expect
+    .poll(() => app.iconCongestion.iconRequests.length)
+    .toBe(saved + 2);
 });

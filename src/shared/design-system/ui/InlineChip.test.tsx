@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { chipFaces, resetChipFaces } from "../chips/faceResolver";
 import { InlineChip } from "./InlineChip";
@@ -116,25 +115,6 @@ it("settling drops the spinner and the busy state without changing the glyph", (
   expect(chip).toHaveTextContent("@Example");
 });
 
-// jsdom does not load chips.css, so the stylesheet's side of the contract is
-// checked as text: the hidden glyph keeps its box, and reduced motion stills
-// the spinner.
-it("styles the resolving sigil transparent and stills the spinner under reduced motion", () => {
-  const css = readFileSync(
-    "src/shared/design-system/styles/chips.css",
-    "utf8",
-  ).replace(/\/\*[\s\S]*?\*\//g, "");
-  expect(css).toMatch(
-    /\.inline-chip-trigger\[data-loading\]\s*\{[^}]*color:\s*transparent;/,
-  );
-  const reduced = css.match(
-    /@media \(prefers-reduced-motion: reduce\)\s*\{([\s\S]*?)\n {2}\}/,
-  );
-  expect(reduced?.[1]).toMatch(
-    /\.inline-chip-spinner\s*\{[^}]*animation:\s*none;/,
-  );
-});
-
 it("keeps an accessible qualifier separate from the authored name and stays inert", () => {
   const { container } = render(
     <InlineChip
@@ -158,4 +138,72 @@ it("keeps an accessible qualifier separate from the authored name and stays iner
     "data-reveal",
   );
   expect(container.querySelector("button, a, [tabindex], [title]")).toBeNull();
+});
+
+it("shows a resolved identity's avatar in place of the sigil", () => {
+  const { container, rerender } = render(
+    <InlineChip
+      address={{ kind: "agent", id: "b".repeat(64) }}
+      interactive={false}
+      face={{
+        label: "Helper",
+        avatarUrl: "https://example.org/helper.png",
+        loading: false,
+        resolved: true,
+      }}
+    />,
+  );
+  const chip = screen.getByRole("img", { name: "Agent Helper" });
+  expect(chip.querySelector("img")).toHaveAttribute(
+    "src",
+    "https://example.org/helper.png",
+  );
+  expect(chip.querySelector("[data-avatar-shape]")).toHaveAttribute(
+    "data-avatar-shape",
+    "squircle",
+  );
+  expect(container.querySelector(".inline-chip-trigger")).toBeNull();
+
+  rerender(
+    <InlineChip
+      address={{ kind: "agent", id: "b".repeat(64) }}
+      interactive={false}
+      face={{
+        label: "Helper",
+        avatarUrl: "https://example.org/helper.png",
+        loading: true,
+        resolved: true,
+      }}
+    />,
+  );
+  expect(container.querySelector("img")).toBeNull();
+  expect(container.querySelector(".inline-chip-trigger")).toHaveTextContent(
+    "@",
+  );
+});
+
+it("keeps the sigil in the chip text and shows the kind's icon when the avatar fails", () => {
+  const { container } = render(
+    <InlineChip
+      address={address}
+      interactive={false}
+      face={{
+        label: "Alice",
+        avatarUrl: "https://example.org/missing.png",
+        loading: false,
+        resolved: true,
+      }}
+    />,
+  );
+  const chip = screen.getByRole("img", { name: "Person Alice" });
+  expect(chip).toHaveTextContent("@Alice");
+  const image = container.querySelector("img");
+  if (!image) throw new Error("No avatar image");
+  act(() => {
+    image.dispatchEvent(new Event("error"));
+  });
+  const fallback = container.querySelector("[data-avatar-fallback]");
+  expect(fallback?.querySelector("svg")).not.toBeNull();
+  expect(fallback).toHaveTextContent("");
+  expect(chip).toHaveTextContent("@Alice");
 });

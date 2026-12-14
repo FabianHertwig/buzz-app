@@ -3,6 +3,8 @@ import { Context } from "@deepseek-ai/cordis";
 import { PluginRuntime } from "../../plugins/runtime";
 import { PagesService } from "../pages/service";
 import { PanelsService } from "./service";
+import { PanelWorkspace, usePanelTabTitle } from "./PanelWorkspace";
+import { usePluginPanelSplit } from "./usePanelSplit";
 import { ConversationService } from "../conversation/service";
 import { SettingsCardsService } from "../settings/service";
 import { ShortcutsService } from "../shortcuts/service";
@@ -234,6 +236,7 @@ it("keeps the specific panel ahead of a catch-all after it is disabled and re-en
 });
 
 it("validates and freezes launcher metadata without changing target resolution", async () => {
+  const rowEligible = () => true;
   const root = new Context();
   root.provide("pluginStatus", {
     isActive: () => true,
@@ -280,16 +283,59 @@ it("validates and freezes launcher metadata without changing target resolution",
       {},
       { label: "", eligible: () => true },
       { label: "Usage", eligible: true },
+      ...[
+        null,
+        {},
+        { text: " " },
+        { text: "x".repeat(41) },
+        { text: "A\nB" },
+        { text: "Usage", eligible: true },
+      ].map((rowButton) => ({
+        label: "Usage",
+        eligible: () => true,
+        rowButton,
+      })),
     ]) {
       expect(() =>
         ctx.panels.register({ ...base, channelMenu } as never),
       ).toThrow("channel menu");
     }
     const launcher = { icon: "/icon.png", target: "" };
-    const channelMenu = { label: "Usage", eligible: () => true };
-    ctx.panels.register({ ...base, launcher, channelMenu });
+    const channelMenu = {
+      label: "Usage",
+      eligible: () => true,
+      rowButton: { text: "Usage", eligible: rowEligible },
+    };
+    for (const linkMenu of [
+      null,
+      {},
+      { label: " " },
+      { label: "x".repeat(121) },
+      { label: "Open\nSite" },
+      { label: "Open\u202eSite" },
+      { label: "Open Site", icon: {} },
+    ]) {
+      expect(() => ctx.panels.register({ ...base, linkMenu } as never)).toThrow(
+        "link menu",
+      );
+    }
+    let label = "Open Notes";
+    const icon = () => null;
+    ctx.panels.register({
+      ...base,
+      launcher,
+      channelMenu,
+      linkMenu: {
+        get label() {
+          return label;
+        },
+        icon,
+      },
+    });
+    label = "mutated";
     launcher.icon = "/mutated.png";
     channelMenu.label = "mutated";
+    channelMenu.rowButton.text = "mutated";
   });
   await fiber.await();
   expect(panels.snapshot()[0]?.launcher).toEqual({
@@ -299,6 +345,15 @@ it("validates and freezes launcher metadata without changing target resolution",
   expect(Object.isFrozen(panels.snapshot()[0]?.launcher)).toBe(true);
   expect(panels.snapshot()[0]?.channelMenu?.label).toBe("Usage");
   expect(Object.isFrozen(panels.snapshot()[0]?.channelMenu)).toBe(true);
+  expect(panels.snapshot()[0]?.channelMenu?.rowButton).toEqual({
+    text: "Usage",
+    eligible: rowEligible,
+  });
+  expect(Object.isFrozen(panels.snapshot()[0]?.channelMenu?.rowButton)).toBe(
+    true,
+  );
+  expect(panels.snapshot()[0]?.linkMenu?.label).toBe("Open Notes");
+  expect(Object.isFrozen(panels.snapshot()[0]?.linkMenu)).toBe(true);
   expect(panels.resolve("")).toBeUndefined();
   await fiber.dispose();
   expect(panels.snapshot()).toEqual([]);
@@ -340,4 +395,36 @@ it("opens a requested target only through a page showing its channel", async () 
   expect(seen).toHaveLength(2);
   stop();
   expect(panels.requestOpen(request)).toBe(false);
+});
+
+it("injects the host workspace and hooks into installed plugins", async () => {
+  const root = new Context();
+  const runtime = new PluginRuntime(root, async () => ({
+    inject: ["panels"],
+    apply(ctx) {
+      expect(ctx.panels.ui).toBe(panels.ui);
+      expect(ctx.panels.ui.Workspace).toBe(PanelWorkspace);
+      expect(ctx.panels.ui.useSplit).toBe(usePluginPanelSplit);
+      ctx.panels.register({
+        id: "reader",
+        title: "Reader",
+        matches: () => true,
+        component: () => null,
+      });
+    },
+  }));
+  const panels = new PanelsService(root);
+  try {
+    expect(panels.useTabTitle).toBe(usePanelTabTitle);
+    runtime.reconcile([{ ...plugin("example.reader"), source: "external" }]);
+    await flush();
+    expect(panels.snapshot()).toHaveLength(1);
+    runtime.reconcile([]);
+    await flush();
+    expect(panels.snapshot()).toHaveLength(0);
+    expect(panels.ui.Workspace).toBe(PanelWorkspace);
+  } finally {
+    await runtime.dispose();
+    await root.fiber.dispose();
+  }
 });

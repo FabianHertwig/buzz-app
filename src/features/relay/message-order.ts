@@ -6,12 +6,27 @@ const MAX_LEAD_MS = 5000;
  * rollback) the chain restarts at the clock. Well inside the relay's ±900s. */
 const MAX_OWN_LEAD_MS = 60_000;
 
-/** Sub-second send order: `ms` is a canonical 0–999 offset within the signed second. */
+const SUB_SECOND = /^(0|[1-9]\d{0,2})$/;
+const sendOffsets = new WeakMap<
+  readonly (readonly string[])[],
+  { createdAt: number; ms: number }
+>();
+
+/** Sub-second send order: `ms` is a canonical 0–999 offset within the signed second.
+ * Sorts compare events many times, so the answer is kept per tag list. */
 export function eventMs(event: Pick<EventData, "created_at" | "tags">) {
+  const known = sendOffsets.get(event.tags);
+  if (known?.createdAt === event.created_at) return known.ms;
   const value = event.tags.find(([name]) => name === "ms")?.[1];
-  const offset = value && /^(0|[1-9]\d{0,2})$/.test(value) ? Number(value) : 0;
-  return event.created_at * 1000 + offset;
+  const offset = value && SUB_SECOND.test(value) ? Number(value) : 0;
+  const ms = event.created_at * 1000 + offset;
+  sendOffsets.set(event.tags, { createdAt: event.created_at, ms });
+  return ms;
 }
+
+/** Code-unit order for lowercase hex event IDs, matching the relay's query order. */
+export const compareIds = (a: string, b: string) =>
+  a < b ? -1 : a > b ? 1 : 0;
 
 /** The one rendered message order: effective ms ascending, then event id ascending. */
 export function compareMessages(
@@ -20,7 +35,7 @@ export function compareMessages(
 ) {
   return (
     (a.createdAtMs ?? a.createdAt * 1000) -
-      (b.createdAtMs ?? b.createdAt * 1000) || a.id.localeCompare(b.id)
+      (b.createdAtMs ?? b.createdAt * 1000) || compareIds(a.id, b.id)
   );
 }
 

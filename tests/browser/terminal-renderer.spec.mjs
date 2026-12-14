@@ -529,6 +529,7 @@ test("real xterm batches synchronized redraws, recovers an unfinished frame and 
 test("real xterm retains output across detach, handles input and resize, and does not reserve absent shortcuts", async ({
   page,
 }) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   const root = fileURLToPath(new URL("../../", import.meta.url));
   const server = await createServer({
     root,

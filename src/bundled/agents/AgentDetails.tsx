@@ -12,10 +12,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
-import {
-  usePanelTabHost,
-  usePanelTabTitle,
-} from "../../features/panels/PanelWorkspace";
+import { usePanelTabTitle } from "../../features/panels/PanelWorkspace";
 import {
   AgentSaveFooter,
   useAgentSaveState,
@@ -40,9 +37,9 @@ import {
   inSeveral,
 } from "../../features/agents/AgentManage";
 import {
+  CheckIcon,
   CopyIcon,
   DotsThreeIcon,
-  XIcon,
 } from "../../shared/design-system/icons";
 import { Button } from "../../shared/design-system/ui/Button";
 import { Avatar } from "../../shared/design-system/ui/Avatar";
@@ -53,6 +50,10 @@ import {
   PopoverPopup,
 } from "../../shared/design-system/ui/Popover";
 import type { CommunityReader } from "../../features/communities/service";
+import {
+  communityDestination,
+  RelayPolicyError,
+} from "../../features/communities/destination";
 import { communityPresentation } from "../../features/communities/community-icon";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
@@ -80,11 +81,22 @@ import { AgentTabs } from "./AgentTabs";
 import type { HistoryPresentation } from "../../features/agents/history-presentation";
 import { AgentConfigHistoryRow } from "../../features/agents/AgentConfigHistoryRow";
 import { useAgentSettingsHost } from "./AgentSettingsHost";
+import { AgentEnvironment } from "./AgentEnvironment";
+import { AgentMcpServers } from "./AgentMcpServers";
+
+/** The bundled harnesses that start an agent with its own variables. */
+const OWN_ENV_TYPES = new Set([
+  "buzz.claude-code",
+  "buzz.codex",
+  "buzz.goose",
+  "buzz.pi",
+]);
 import styles from "./AgentsPage.module.css";
 import { PackedAgentAvatar } from "./PackedAgentAvatar";
 import { ProfileBackdrop } from "../../features/profiles/ProfileBackdrop";
 import hero from "../../features/profiles/ProfileHero.module.css";
 import { writeClipboardText } from "../../shared/clipboard";
+import { useCopyFeedback } from "../../shared/CopyFeedback";
 import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLink";
 
 export function AgentDetails({
@@ -133,7 +145,6 @@ export function AgentDetails({
 }) {
   const ProfileActions = type?.ProfileActions ?? Fragment;
   const { pack, src: backdrop } = useAgentPortraitSource(agent, agent.relay);
-  const tabbed = !!usePanelTabHost();
   const reducedMotion = useReducedMotion();
   const identityTransition = {
     duration:
@@ -221,7 +232,7 @@ export function AgentDetails({
         ?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')
         ?.focus();
   }, [footerVisible]);
-  const [copied, setCopied] = useState(false);
+  const { copied, copy, status } = useCopyFeedback();
   const [editingIdentity, setEditingIdentity] = useState(false);
   const identityMenu = useRef<HTMLButtonElement>(null);
   const [editingName, setEditingName] = useState(false);
@@ -289,11 +300,6 @@ export function AgentDetails({
   const [copyError, setCopyError] = useState("");
   const npub = canonicalPublicKey(agent.pubkey);
   const settings = useAgentSettingsHost({ agents, agent, type, types });
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1500);
-    return () => clearTimeout(timer);
-  }, [copied]);
   return (
     <AgentSaveFooter
       value={{
@@ -308,16 +314,8 @@ export function AgentDetails({
         ),
       }}
     >
-      <div className={styles.build}>
+      <div className={styles.build} data-full-bleed="">
         <div ref={content} className={styles.detailsScroll}>
-          {!tabbed && (
-            <IconButton
-              aria-label="Close"
-              size="sm"
-              icon={<XIcon size={16} />}
-              onClick={onRemoved}
-            />
-          )}
           <motion.aside
             className={`${hero.hero} ${hero.panelHero} ${styles.identityCard}`}
             aria-label={`${agent.name} identity`}
@@ -347,7 +345,7 @@ export function AgentDetails({
                     }
             }
           >
-            <ProfileBackdrop src={backdrop}>
+            <ProfileBackdrop src={backdrop} panelArtwork>
               {pack && <PackedAgentAvatar avatar={pack} fit="cover" />}
             </ProfileBackdrop>
             <motion.div
@@ -539,24 +537,33 @@ export function AgentDetails({
                         </code>
                       }
                       trailing={
-                        <IconButton
-                          aria-label={copied ? "Copied" : "Copy public key"}
-                          size="sm"
-                          icon={<CopyIcon size={16} aria-hidden="true" />}
-                          disabled={!npub}
-                          onClick={() => {
-                            if (!npub) return;
-                            setCopyError("");
-                            void Promise.resolve()
-                              .then(() => writeClipboardText(npub))
-                              .then(() => setCopied(true))
-                              .catch(() =>
-                                setCopyError(
-                                  "Could not copy the public key. Try again.",
-                                ),
+                        <>
+                          <IconButton
+                            aria-label="Copy public key"
+                            size="sm"
+                            icon={
+                              copied ? (
+                                <CheckIcon size={16} aria-hidden="true" />
+                              ) : (
+                                <CopyIcon size={16} aria-hidden="true" />
+                              )
+                            }
+                            disabled={!npub}
+                            onClick={() => {
+                              if (!npub) return;
+                              setCopyError("");
+                              void copy(() => writeClipboardText(npub)).then(
+                                (result) => {
+                                  if (result === "failed")
+                                    setCopyError(
+                                      "Could not copy the public key. Try again.",
+                                    );
+                                },
                               );
-                          }}
-                        />
+                            }}
+                          />
+                          {status}
+                        </>
                       }
                     />
                     {agent.place === "here" && (
@@ -638,6 +645,26 @@ export function AgentDetails({
                       {copyError}
                     </p>
                   )}
+                  {agent.place === "here" &&
+                    !agent.protection &&
+                    type?.mcpServers && (
+                      <AgentMcpServers
+                        agents={agents}
+                        agent={agent}
+                        capability={type.mcpServers}
+                        restartAgent={() => agents.restartAgent(agent.pubkey)}
+                      />
+                    )}
+                  {agent.place === "here" &&
+                    !agent.protection &&
+                    type &&
+                    OWN_ENV_TYPES.has(type.pluginId) && (
+                      <AgentEnvironment
+                        agent={agent.pubkey}
+                        restartAgent={() => agents.restartAgent(agent.pubkey)}
+                        openSettings={openSettings}
+                      />
+                    )}
                 </div>
               }
             />
@@ -673,7 +700,16 @@ function SharedSettingsNotice({
   );
   const memberships = agents
     .memberships(agent.pubkey)
-    .filter((membership) => !membership.deleting)
+    .filter((membership) => {
+      if (membership.deleting) return false;
+      try {
+        communityDestination(membership.origin);
+        return true;
+      } catch (error) {
+        if (error instanceof RelayPolicyError) return false;
+        throw error;
+      }
+    })
     .sort((a, b) => Number(b.key === agent.key) - Number(a.key === agent.key));
   if (memberships.length < 2) return null;
   const items = memberships.map(({ origin }) => ({

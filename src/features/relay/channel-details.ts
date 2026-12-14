@@ -1,6 +1,7 @@
 import { regionLabels } from "../solo/region-labels";
 import { getEventHash, verifyEvent } from "nostr-tools";
 import type { RelayReader } from "./reader";
+import type { ChannelQueries, ChannelSummary } from "./contracts";
 import { retryRead } from "./read-retry";
 import type { RelayWriter } from "./transport";
 import type { RelayEvent } from "./events";
@@ -11,6 +12,8 @@ import {
   detailsTemplate,
   sameLabels,
   validateDetailsDraft,
+  summaryAccess,
+  type ChannelAccess,
   type ChannelDetails,
   type ChannelDetailsDraft,
 } from "./channel-details-protocol";
@@ -20,23 +23,68 @@ import { SOLO_NAMED_LABEL, soloLabels } from "../solo/labels";
 export type DetailsAttempt = Readonly<{
   draft: ChannelDetailsDraft;
   status: "saving" | "unconfirmed";
+  automaticName?: true;
 }>;
+type ChannelNames = Pick<ChannelQueries, "get" | "subscribeList">;
+
 export interface ChannelDetailsCapability {
   readonly available: boolean;
   load(id: string, signal?: AbortSignal): Promise<ChannelDetails>;
+  /** Present when this capability's edit rule matches the summary's, so access
+   * can show without a read. Absent, callers read details. */
+  summaryAccess?(channel: ChannelSummary): ChannelAccess | undefined;
   save(
     base: ChannelDetails,
     draft: ChannelDetailsDraft,
     signal?: AbortSignal,
     /** Checked synchronously right before publishing; false publishes nothing. */
     active?: () => boolean,
+    /** Name edit from this session, either automatic or from the Solo editor. */
+    rename?: ChannelNames | "automatic",
   ): Promise<void>;
-  check(id: string, signal?: AbortSignal): Promise<void>;
+  /** An in-memory revision of a matching title change initiated here. */
+  localRename?(id: string, name: string): number | undefined;
+  check(id: string, signal?: AbortSignal): Promise<ChannelDetails | undefined>;
   snapshot(id: string): DetailsAttempt | undefined;
   subscribe(listener: () => void): () => void;
 }
 const uncertain =
   "The change may have been saved. Check its status before trying again.";
+
+function matchesDetails(details: ChannelDetails, draft: ChannelDetailsDraft) {
+  return (
+    details.name === draft.name &&
+    details.description === draft.description &&
+    details.visibility === draft.visibility &&
+    details.ttlSeconds === draft.ttlSeconds &&
+    (draft.joinRole === undefined || details.joinRole === draft.joinRole) &&
+    (draft.labels === undefined ||
+      sameLabels(draft.labels, details.labels ?? []))
+  );
+}
+
+function onlyAutomaticNameChanged(before: RelayEvent, after: RelayEvent) {
+  // A rename can refresh the derived expiry deadline or add an empty about
+  // tag. Compare the configured lifetime and all other signed metadata.
+  const otherTags = (event: RelayEvent) =>
+    event.tags
+      .filter(
+        (tag) =>
+          tag[0] !== "name" &&
+          tag[0] !== "ttl_deadline" &&
+          !(
+            tag.length === 2 &&
+            ((tag[0] === "t" && tag[1] === SOLO_NAMED_LABEL) ||
+              (tag[0] === "about" && tag[1] === ""))
+          ),
+      )
+      .map((tag) => JSON.stringify(tag))
+      .sort();
+  return (
+    before.content === after.content &&
+    JSON.stringify(otherTags(before)) === JSON.stringify(otherTags(after))
+  );
+}
 
 /** Session owns uncertain intent through panel close/reopen; no automatic publication retry. */
 export function createChannelDetails({
@@ -59,10 +107,45 @@ export function createChannelDetails({
 }) {
   let closed = false;
   const attempts = new Map<string, DetailsAttempt>();
+  const automaticSaves = new Map<string, Promise<void>>();
+  const automaticRevisions = new Map<
+    string,
+    { before: string; after: string }
+  >();
+  const manualNames = new Map<
+    string,
+    { name: string; previous?: string | undefined; revision: number }
+  >();
+  let renameRevision = 0;
+  let unsubscribeNames: (() => void) | undefined;
   const controllers = new Set<AbortController>();
   const listeners = new Set<() => void>();
   function emit() {
     for (const listener of listeners) listener();
+  }
+  function forgetManualName(id: string) {
+    manualNames.delete(id);
+    if (!manualNames.size) {
+      unsubscribeNames?.();
+      unsubscribeNames = undefined;
+    }
+  }
+  function rememberManualName(
+    channels: ChannelNames,
+    id: string,
+    previous: string,
+    name: string,
+  ) {
+    if (channels.get?.(id)?.name !== previous) return;
+    manualNames.set(id, { name, previous, revision: ++renameRevision });
+    unsubscribeNames ??= channels.subscribeList(() => {
+      for (const [id, rename] of manualNames) {
+        const current = channels.get?.(id)?.name;
+        if (current === rename.name) rename.previous = undefined;
+        else if (current === undefined || current !== rename.previous)
+          forgetManualName(id);
+      }
+    });
   }
   function assertAccess(id: string) {
     if (closed || !canAccess(id))
@@ -118,23 +201,17 @@ export function createChannelDetails({
     acceptDiscovery([metadata]);
     signal.throwIfAborted();
     assertAccess(id);
-    if (
-      details.name !== draft.name ||
-      details.description !== draft.description ||
-      details.visibility !== draft.visibility ||
-      details.ttlSeconds !== draft.ttlSeconds ||
-      (draft.joinRole !== undefined && details.joinRole !== draft.joinRole) ||
-      (draft.labels !== undefined &&
-        JSON.stringify([...new Set(draft.labels)].sort()) !==
-          JSON.stringify([...(details.labels ?? [])].sort()))
-    )
-      throw new Error(uncertain);
-    attempts.delete(id);
-    emit();
+    if (!matchesDetails(details, draft)) throw new Error(uncertain);
+    return { details, metadata };
   }
   const capability: ChannelDetailsCapability = Object.freeze({
     available: !!reader && !!writer,
+    localRename(id: string, name: string) {
+      const rename = manualNames.get(id);
+      return rename?.name === name ? rename.revision : undefined;
+    },
     snapshot: (id: string) => attempts.get(id),
+    summaryAccess,
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => {
@@ -163,22 +240,33 @@ export function createChannelDetails({
           const attempt = attempts.get(id);
           if (attempt?.status !== "unconfirmed")
             throw new Error("No unconfirmed change to check.");
-          await confirm(id, attempt.draft, signal);
+          const { details } = await confirm(id, attempt.draft, signal);
+          if (attempts.get(id) !== attempt) return;
+          attempts.delete(id);
+          emit();
+          return details;
         },
         caller,
       );
     },
     async save(
       base: ChannelDetails,
-      input: ChannelDetailsDraft,
+      edit: ChannelDetailsDraft,
       caller?: AbortSignal,
       active?: () => boolean,
+      rename?: ChannelNames | "automatic",
     ) {
       const id = lifecycleChannelId(base.channelId);
       if (!writer || !reader)
         throw new Error("Channel editing is unavailable on this connection.");
+      const automaticName = rename === "automatic";
+      const manualRename = automaticName ? undefined : rename;
+      const automaticSave = manualRename && automaticSaves.get(id);
+      if (automaticSave) await automaticSave;
+      caller?.throwIfAborted();
       if (attempts.has(id))
         throw new Error("Check the previous change before saving again.");
+      const input = automaticName ? { ...base, name: edit.name } : edit;
       validateDetailsDraft(input);
       // Renaming a Solo chat records that its title is chosen, not automatic.
       const chosenName =
@@ -216,25 +304,59 @@ export function createChannelDetails({
         throw channelIdentityUnsupported();
       let publicationStarted = false;
       let phase = "Could not verify current channel access";
-      attempts.set(id, Object.freeze({ draft, status: "saving" }));
+      let releaseAutomatic!: () => void;
+      if (automaticName)
+        automaticSaves.set(
+          id,
+          new Promise((resolve) => {
+            releaseAutomatic = resolve;
+          }),
+        );
+      const saving: DetailsAttempt = Object.freeze({
+        draft,
+        status: "saving",
+        ...(automaticName ? { automaticName: true } : {}),
+      });
+      attempts.set(id, saving);
       emit();
       try {
         await owned(
           id,
           async (signal) => {
-            const authorize = async () => {
-              const { details } = await read(id, signal);
+            const authorize = async (
+              version: string,
+              allowAutomatic = false,
+            ) => {
+              const fresh = await read(id, signal);
+              const { details } = fresh;
               if (!details.canEdit)
                 throw new Error(
                   "You no longer have permission to edit this channel.",
                 );
-              if (details.version !== base.version)
+              const automatic = allowAutomatic && automaticRevisions.get(id);
+              if (
+                details.version !== version &&
+                !(
+                  automatic &&
+                  automatic.before === version &&
+                  automatic.after === details.version
+                )
+              )
                 throw new Error(
                   "Channel details changed. Reload details before saving your edits.",
                 );
+              return fresh;
             };
-            await authorize();
-            const template = detailsTemplate(id, draft, base);
+            const { details: current, metadata } = await authorize(
+              base.version,
+              !!manualRename && chosenName,
+            );
+            if (
+              current.version !== base.version &&
+              matchesDetails(current, draft)
+            )
+              return;
+            const template = detailsTemplate(id, draft, current);
             phase = "Could not sign the channel change";
             const signed = await writer.sign(structuredClone(template), signal);
             signal.throwIfAborted();
@@ -249,22 +371,44 @@ export function createChannelDetails({
             )
               throw new Error("Signer changed the channel details command.");
             phase = "Could not recheck channel access after signing";
-            await authorize();
+            await authorize(current.version);
             signal.throwIfAborted();
             if (active?.() === false)
               throw new DOMException("Channel edit cancelled", "AbortError");
+            if (manualRename && chosenName)
+              rememberManualName(manualRename, id, current.name, draft.name);
             publicationStarted = true;
             await writer.publish(signed, signal);
-            await confirm(id, draft, signal);
+            const saved = await confirm(id, draft, signal);
+            if (
+              automaticName &&
+              onlyAutomaticNameChanged(metadata, saved.metadata)
+            ) {
+              automaticRevisions.set(id, {
+                before: base.version,
+                after: saved.details.version,
+              });
+              // Keep recent automatic names available to editors that opened before them.
+              if (automaticRevisions.size > 256) {
+                const oldest = automaticRevisions.keys().next().value;
+                if (oldest !== undefined) automaticRevisions.delete(oldest);
+              }
+            }
           },
           caller,
         );
+        attempts.delete(id);
       } catch (error) {
         if (publicationStarted && !(error instanceof PublishRejected)) {
           if (!closed)
-            attempts.set(id, Object.freeze({ draft, status: "unconfirmed" }));
+            attempts.set(
+              id,
+              Object.freeze({ ...saving, status: "unconfirmed" }),
+            );
           throw new Error(uncertain);
         }
+        if (publicationStarted && manualRename && chosenName)
+          forgetManualName(id);
         attempts.delete(id);
         if (error instanceof Error && error.name === "AbortError") throw error;
         if (!publicationStarted)
@@ -274,6 +418,10 @@ export function createChannelDetails({
           );
         throw error;
       } finally {
+        if (automaticName) {
+          automaticSaves.delete(id);
+          releaseAutomatic();
+        }
         emit();
       }
     },
@@ -290,6 +438,9 @@ export function createChannelDetails({
       closed = true;
       cancel();
       attempts.clear();
+      unsubscribeNames?.();
+      manualNames.clear();
+      automaticRevisions.clear();
       listeners.clear();
     },
   };
