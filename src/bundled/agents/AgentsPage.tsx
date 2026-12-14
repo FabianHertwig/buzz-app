@@ -102,6 +102,7 @@ import { SettingsSectionLink } from "../../features/navigation/SettingsSectionLi
 import {
   BrainIcon,
   CheckIcon,
+  CircleNotchIcon,
   DotsThreeIcon,
   DownloadIcon,
   GearIcon,
@@ -136,6 +137,11 @@ import {
 import { PanelHeader } from "../../shared/design-system/ui/PanelHeader";
 import { SplitButton } from "../../shared/design-system/ui/SplitButton";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
+import { SearchField } from "../../shared/design-system/ui/SearchField";
+import {
+  sharedCatalog,
+  useSharedCatalog,
+} from "../../features/agents/shared-catalog";
 import { Textarea } from "../../shared/design-system/ui/Textarea";
 import { Tooltip } from "../../shared/design-system/ui/Tooltip";
 import {
@@ -221,6 +227,13 @@ export function AgentsPage({
   const [tab, setTab] = useState<Tab>("yours");
   const [sharedSelection, setSharedSelection] =
     useState<SharedAgentSelection>();
+  // The Marketplace's search, kept as you switch tabs.
+  const [marketplaceQuery, setMarketplaceQuery] = useState("");
+  const catalog = useSharedCatalog(
+    connection.status === "ready"
+      ? sharedCatalog(connection.session)
+      : undefined,
+  );
   const sharedTrigger = useRef<HTMLButtonElement | null>(null);
   const shared =
     connection.status === "ready" &&
@@ -917,6 +930,29 @@ export function AgentsPage({
             toolbarAction &&
             !(tab === "teams" && editing) &&
             (tab === "teams" ? newTeamMenu : newAgentMenu)}
+          {tab === "marketplace" && connection.status === "ready" && (
+            <div className={styles.marketplaceSearch}>
+              <SearchField
+                variant="capsule"
+                label="Search Marketplace"
+                placeholder="Name, creator, or what it does"
+                value={marketplaceQuery}
+                onValueChange={setMarketplaceQuery}
+                trailing={
+                  marketplaceQuery.trim() ? (
+                    <span className="grid w-7 place-items-center">
+                      {catalog.loading && (
+                        <CircleNotchIcon
+                          size={16}
+                          className="motion-safe:animate-spin"
+                        />
+                      )}
+                    </span>
+                  ) : undefined
+                }
+              />
+            </div>
+          )}
         </div>
         <section
           id={`agents-${tab}`}
@@ -928,6 +964,7 @@ export function AgentsPage({
           ) : tab === "marketplace" ? (
             <AgentBrowse
               relay={relay}
+              query={marketplaceQuery}
               selectedId={shared?.agent.id}
               onSelect={(selection, trigger) => {
                 sharedTrigger.current = trigger;

@@ -4758,6 +4758,47 @@ it("keeps active Team drags out of the Solo row context", async () => {
   fireEvent.pointerUp(document);
 });
 
+it("selects a channel row whose click drifts, and moves it only on a longer pull", async () => {
+  const saved: SidebarPreferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [],
+  };
+  const preferences = createSidebarPreferencesStore({
+    available: true,
+    read: async () => saved,
+    write: async () => saved,
+    writeStar: async () => [],
+  });
+  await preferences.queries.ensure();
+  const h = fixture(preferences.queries);
+  render(h.view("alpha"));
+  const beta = await screen.findByRole("button", { name: "beta" });
+  const press = (x: number) => {
+    const down = new MouseEvent("pointerdown", {
+      bubbles: true,
+      button: 0,
+      clientX: 10,
+      clientY: 10,
+    });
+    Object.defineProperty(down, "isPrimary", { value: true });
+    fireEvent(beta, down);
+    fireEvent.pointerMove(document, { clientX: x, clientY: 10 });
+    fireEvent.pointerUp(document, { clientX: x, clientY: 10 });
+    fireEvent.click(beta);
+  };
+
+  press(18);
+  expect(h.navigator.open).toHaveBeenCalledWith(
+    expect.objectContaining({ kind: "conversation", channelId: "beta" }),
+  );
+  vi.mocked(h.navigator.open).mockClear();
+
+  press(30);
+  expect(h.navigator.open).not.toHaveBeenCalled();
+});
+
 it("keeps create-and-move focus pending until the new group slot commits", async () => {
   let finish!: () => void;
   const heldWrite = new Promise<void>((resolve) => {

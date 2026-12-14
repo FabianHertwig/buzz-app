@@ -141,7 +141,7 @@ mod test_executable;
 use buzzodz_plugins::{
     imports::{
         check_saved_folder, prepare_folder, prepare_saved_folder, prepare_upload, Candidate,
-        FolderUpload, PreparedImport, Preview,
+        FolderUpload, PreparedImport, Preview, ReviewedUrlUpdate,
     },
     Catalog, InstallationResult, Manager,
 };
@@ -550,11 +550,16 @@ async fn plugin_import_git(
 #[tauri::command]
 async fn plugin_import_url(
     imports: tauri::State<'_, Imports>,
+    manager: tauri::State<'_, PluginManager>,
     url: String,
     sha256: String,
+    reviewed_update: Option<ReviewedUrlUpdate>,
 ) -> Result<Option<Preview>, String> {
+    let review = reviewed_update
+        .map(|review| manager.0.clone().map(|m| (m, review)))
+        .transpose()?;
     let download = plugin_url::download(url.clone());
-    import_url(imports.inner().clone(), url, sha256, download).await
+    import_url(imports.inner().clone(), url, sha256, review, download).await
 }
 
 // Downloads while holding the import slot, as a Git clone does, so a review the
@@ -563,11 +568,16 @@ async fn import_url(
     imports: Imports,
     url: String,
     sha256: String,
+    review: Option<(Manager, ReviewedUrlUpdate)>,
     download: impl std::future::Future<Output = Result<Vec<u8>, String>> + Send + 'static,
 ) -> Result<Option<Preview>, String> {
     prepare_import(imports, move || {
         let bytes = tauri::async_runtime::block_on(download)?;
-        buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes).map(Some)
+        let prepared = buzzodz_plugins::imports::prepare_url(&url, &sha256, bytes)?;
+        match review {
+            Some((manager, review)) => prepared.review_url_update(&manager, review).map(Some),
+            None => Ok(Some(prepared)),
+        }
     })
     .await
 }
@@ -880,6 +890,7 @@ fn commands<R: tauri::Runtime>() -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Sen
         media_lift_subject,
         subject_lift::media_lift_subject_supported,
         clipboard::clipboard_write_text,
+        clipboard::clipboard_read_pasted_image,
         media_stream_base,
         get_os_idle_seconds,
         system_clock::system_hour_cycle,
@@ -1575,6 +1586,7 @@ mod tests {
             imports.clone(),
             "https://plugins.example.org/a.json".into(),
             "ab".repeat(32),
+            None,
             // The download runs inside the slot, so its start shows the slot
             // is held. Polling the slot instead could take it at the moment the
             // download tried to, and the download would then fail as busy.

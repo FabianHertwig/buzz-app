@@ -28,6 +28,7 @@ import type {
   SoloChannelGroupProps,
   SoloRowControl,
 } from "./solo-navigation-contract";
+import { headerCreateAction } from "./header-create-action";
 import { placeAfterName } from "./place-after-name";
 import { RegionDestinationContext } from "./SoloDestination";
 import { SoloDisclosure } from "./SoloDisclosure";
@@ -78,6 +79,8 @@ type TeamRowGroup = Readonly<{
   controls: readonly TeamRowControlShape[] | undefined;
   /** Where the row shows the controls, a sibling of its button. */
   controlSlot: HTMLElement | undefined;
+  /** The owner's `tileAttention`, for the channel's tile. */
+  attention: string | undefined;
 }>;
 type TeamRowEntry = {
   owners: TeamRowOwner[];
@@ -87,6 +90,7 @@ type TeamRowEntry = {
     shapes: readonly TeamRowControlShape[];
   }[];
   controlSlots: HTMLElement[];
+  attention: { owner: TeamRowOwner; text: string }[];
   snapshot?: TeamRowGroup;
 };
 const teamRowStores = new WeakMap<
@@ -105,7 +109,8 @@ function createTeamRowGroups() {
       entry.owners.length +
         entry.slots.length +
         entry.controls.length +
-        entry.controlSlots.length
+        entry.controlSlots.length +
+        entry.attention.length
     ) {
       // The first group keeps the row; the newest mounted row shows it.
       const owner = entry.owners[0];
@@ -116,13 +121,16 @@ function createTeamRowGroups() {
           owner &&
           entry.controls.find((controls) => controls.owner === owner)?.shapes,
         controlSlot: entry.controlSlots.at(-1),
+        attention:
+          owner &&
+          entry.attention.find((attention) => attention.owner === owner)?.text,
       };
     } else entries.delete(id);
     for (const listener of [...(listeners.get(id) ?? [])]) listener();
   };
   const hold = <T,>(
     id: string,
-    key: "owners" | "slots" | "controls" | "controlSlots",
+    key: "owners" | "slots" | "controls" | "controlSlots" | "attention",
     item: T,
   ) => {
     const entry = entries.get(id) ?? {
@@ -130,6 +138,7 @@ function createTeamRowGroups() {
       slots: [],
       controls: [],
       controlSlots: [],
+      attention: [],
     };
     entries.set(id, entry);
     (entry[key] as T[]).push(item);
@@ -161,6 +170,8 @@ function createTeamRowGroups() {
     ) => hold(id, "controls", { owner, shapes }),
     showControls: (id: string, slot: HTMLElement) =>
       hold(id, "controlSlots", slot),
+    attention: (id: string, owner: TeamRowOwner, text: string) =>
+      hold(id, "attention", { owner, text }),
   };
 }
 
@@ -190,6 +201,11 @@ export const TeamRowControlsContext = createContext<
   Readonly<{ space: ReactNode; slot: ReactNode }> | undefined
 >(undefined);
 
+/** Why a Team channel's tile needs the viewer, from its group's `tileAttention`. */
+export const TeamRowTileAttentionContext = createContext<string | undefined>(
+  undefined,
+);
+
 /** Returns focus to a channel's Team row, or to a surviving heading when a
  * contribution hid the row. */
 function focusTeamRow(channelId: string, section: string) {
@@ -216,10 +232,13 @@ function focusTeamRow(channelId: string, section: string) {
 export function TeamRowChannelGroup({
   session,
   channelId,
+  tiled = false,
   children,
 }: {
   session: RelaySession;
   channelId: string;
+  /** The row is a tile in a card shown as icons. */
+  tiled?: boolean;
   children: ReactNode;
 }) {
   const [group, store] = useTeamRowGroup(session, channelId);
@@ -276,6 +295,13 @@ export function TeamRowChannelGroup({
     [shapes, controlSlot],
   );
   if (!group?.owner) return children;
+  // A tile has no room for the group: without a slot, it stays unmounted.
+  if (tiled)
+    return (
+      <TeamRowTileAttentionContext value={group.attention}>
+        {children}
+      </TeamRowTileAttentionContext>
+    );
   return (
     <div className={styles.teamRow} data-team-row-channel-group={channelId}>
       <TeamRowControlsContext value={controls}>
@@ -448,6 +474,14 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     if (eligible(latest))
       rowControls.find((control) => control.id === id)?.onActivate();
   };
+  const tileAttention = props.tileAttention || undefined;
+  useLayoutEffect(
+    () =>
+      tileAttention
+        ? teamRows?.attention(props.channelId, owner, tileAttention)
+        : undefined,
+    [teamRows, props.channelId, owner, tileAttention],
+  );
   // The Actions menu runs a control through the row's owner.
   useLayoutEffect(() => {
     owner.activate = rowControls.length ? activateControl : undefined;
@@ -456,7 +490,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     teamRows && (!teamRow?.owner || teamRow.owner === owner)
       ? teamRow?.slot
       : undefined;
-  // The disclosure and New task leave with the group: return focus to its row.
+  // The disclosure and create action leave with the group: return focus to its row.
   // A move to the region removes them before this cleanup runs, so track focus.
   const slotFocus = useRef<{ destination: boolean }>(undefined);
   useLayoutEffect(() => {
@@ -511,29 +545,33 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     session.channels
       .list()
       .channels.find((item) => item.id === props.channelId);
-  // New task keeps its channel rules: a live, unarchived channel the viewer
+  // The create action keeps its channel rules: a live, unarchived channel the viewer
   // can write to. Starting a chat from a message needs only a writer.
   const writable = (item: ChannelSummary) =>
     canStartLinkedChat(session) &&
     !item.cached &&
     !item.archived &&
     !item.readOnly;
-  const newTask =
-    props.onNewTask && writable(channel)
-      ? () => {
-          const latest = current();
-          if (eligible(latest) && latest && writable(latest))
-            props.onNewTask?.();
+  const sourceCreateAction = headerCreateAction(props);
+  const createAction =
+    sourceCreateAction && writable(channel)
+      ? {
+          label: sourceCreateAction.label,
+          onActivate: () => {
+            const latest = current();
+            if (eligible(latest) && latest && writable(latest))
+              sourceCreateAction.onActivate();
+          },
         }
       : undefined;
-  const newTaskButton = newTask && (
+  const createButton = createAction && (
     <IconButton
       size="compact"
-      data-solo-channel-new-task=""
-      aria-label={`New task in ${channel.name}`}
-      title="New task"
+      data-solo-channel-create-action=""
+      aria-label={`${createAction.label} in ${channel.name}`}
+      title={createAction.label}
       icon={<PlusIcon size={15} strokeWidth={2.5} />}
-      onClick={newTask}
+      onClick={() => createAction.onActivate()}
     />
   );
   const inTeamRow = !!teamRows && (!teamRow?.owner || teamRow.owner === owner);
@@ -590,7 +628,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
           createPortal(
             <>
               {disclosure}
-              {newTaskButton}
+              {createButton}
               {/* Rows read the region's sidebar measurements. */}
               <div
                 className={`${styles.teamRowBody} ${rowStyles.sidebarContents}`}
@@ -639,7 +677,6 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
           }}
           actions={
             <>
-              {newTaskButton}
               <ChannelHeaderMenu
                 key={channel.id}
                 channel={channel}
@@ -656,7 +693,11 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                   )
                 }
                 startChat={
-                  newTask && <MenuItem onClick={newTask}>New task</MenuItem>
+                  createAction && (
+                    <MenuItem onClick={() => createAction.onActivate()}>
+                      {createAction.label}
+                    </MenuItem>
+                  )
                 }
                 afterDetails={(close) =>
                   props.headerMenuActions?.map((action) => {
@@ -713,6 +754,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                   })
                 }
               />
+              {createButton}
             </>
           }
         >

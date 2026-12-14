@@ -138,6 +138,11 @@ mod items {
         buzz_credential_store::compare_session(SERVICE, account, expected, replacement)
             .map_err(error)
     }
+    /// While the result lives, Keychain calls fail instead of showing a prompt.
+    #[cfg(target_os = "macos")]
+    pub(super) fn quiet() -> Option<impl Sized> {
+        security_framework::os::macos::keychain::SecKeychain::disable_user_interaction().ok()
+    }
     pub(super) fn delete(_: &Path, account: &str) -> Result<(), &'static str> {
         match buzz_credential_store::delete_session(SERVICE, account) {
             Ok(()) | Err(buzz_credential_store::Error::Absent) => Ok(()),
@@ -214,6 +219,10 @@ pub(crate) mod items {
         with(root, |items| {
             items.remove(account);
         })
+    }
+    #[cfg(target_os = "macos")]
+    pub(super) fn quiet() -> Option<impl Sized> {
+        Some(())
     }
 }
 
@@ -497,10 +506,9 @@ impl Store for SecureStore {
 /// before bundles: same profile and deployment scoping, its own key.
 pub(crate) fn agent_grant_key(account: &str, owner: &str, agent: &str) -> String {
     use sha2::{Digest, Sha256};
-    format!(
-        "{:x}",
-        Sha256::digest(format!("agent-grant\0{account}\0{owner}\0{agent}"))
-    )
+    hex::encode(Sha256::digest(format!(
+        "agent-grant\0{account}\0{owner}\0{agent}"
+    )))
 }
 
 pub(crate) fn root() -> Result<PathBuf, &'static str> {
@@ -546,18 +554,25 @@ pub(crate) fn remove_all(root: PathBuf) -> Result<(), String> {
         };
         let _transaction = store.lock()?;
         // A bound session's device key is named only by its record, which the
-        // delete below removes, so retire the key first. This is best effort:
-        // a Keychain that refuses the delete must not stop Sign out of Buzz,
-        // and leaves an unused key. An unreadable slot still wipes; it needs
-        // neither its schema nor read permission.
-        let session = store
-            .bundle()
-            .ok()
-            .and_then(|(_, mut bundle)| bundle.session.take())
-            .map(Zeroizing::new);
-        if let Some(session) = session {
-            if let Err(error) = super::retire_stored_key(session.as_bytes()) {
-                eprintln!("A wiped sign-in's device key was not removed: {error}");
+        // delete below removes, so retire the key first. Only macOS stores
+        // device keys, so only macOS reads the record. This is best effort:
+        // a Keychain that refuses the read or the delete must not stop Sign out
+        // of Buzz, and leaves an unused key. The read never prompts: it runs
+        // before any window, and an item another signed copy wrote must not
+        // show a Keychain dialog. An unreadable slot still wipes; the delete
+        // needs neither its schema nor read permission.
+        #[cfg(target_os = "macos")]
+        {
+            let _quiet = items::quiet();
+            let session = store
+                .bundle()
+                .ok()
+                .and_then(|(_, mut bundle)| bundle.session.take())
+                .map(Zeroizing::new);
+            if let Some(session) = session {
+                if let Err(error) = super::retire_stored_key(session.as_bytes()) {
+                    eprintln!("A wiped sign-in's device key was not removed: {error}");
+                }
             }
         }
         // The boot owner's durable pending sign-out fences all app activity.

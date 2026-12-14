@@ -1,11 +1,25 @@
-import { parseOpenTarget, type OpenTarget } from "../navigation/targets";
+import type { Navigation } from "../navigation/controller";
+import {
+  parseOpenTarget,
+  type NavigationScope,
+  type OpenTarget,
+} from "../navigation/targets";
 import type { PagesReader } from "./service";
 
 type ConversationTarget = Extract<OpenTarget, { kind: "conversation" }>;
 
+type Route = NonNullable<ReturnType<PagesReader["snapshot"]>[number]["route"]>;
+const claimsThreadOpen = (route: Route | undefined) =>
+  !!route?.resolveMessageLink && route.offerThreadOpens === true;
+
 /** Whether a page may claim a message link when it is offered one. */
 export const claimsMessageLinks = (pages: PagesReader) =>
   pages.snapshot().some((page) => page.route?.resolveMessageLink);
+
+/** Whether a page may claim a thread the viewer opens, which only pages that
+ * opt in with `offerThreadOpens` are offered. */
+export const claimsThreadOpens = (pages: PagesReader) =>
+  pages.snapshot().some((page) => claimsThreadOpen(page.route));
 
 export async function offerMessageLink(
   pages: PagesReader,
@@ -17,6 +31,8 @@ export async function offerMessageLink(
   resolve: (target: OpenTarget) => boolean,
 ) {
   const { channelId, messageId, scope } = target;
+  // A thread the viewer opened goes only to pages that asked for one.
+  const threadOpen = target.messageLink === "thread";
   if (!messageId) return;
   const link = Object.freeze({ channelId, messageId, scope, threadRootId });
   // A provider that does not answer must leave time for ordinary presentation.
@@ -31,7 +47,11 @@ export async function offerMessageLink(
   );
   for (const page of candidates) {
     const route = page.route;
-    if (!route?.resolveMessageLink || !pages.snapshot().includes(page))
+    if (
+      !route?.resolveMessageLink ||
+      (threadOpen && !claimsThreadOpen(route)) ||
+      !pages.snapshot().includes(page)
+    )
       continue;
     if (budget.aborted || performance.now() >= deadline || !live()) return;
     const removed = new AbortController();
@@ -78,4 +98,56 @@ export async function offerMessageLink(
       removed.abort();
     }
   }
+}
+
+/** A thread the viewer chose from messages Buzz already holds, such as an
+ * Activity row, so its root is known without reading it again. */
+export type ChosenThread = Readonly<{
+  scope: NavigationScope;
+  channelId: string;
+  messageId: string;
+  threadRootId: string;
+}>;
+
+/** Offers a chosen thread to pages before a view that opens it in place,
+ * such as Activity's tabs, which make no visit a page could claim. */
+export type ThreadClaims = Readonly<{
+  /** Whether a page may claim a thread; without one, open it at once. */
+  available(): boolean;
+  /** Resolves true when a page claimed the thread and its page opened.
+   * `claimed` runs when a page claims it, before its page opens and
+   * replaces the view that offered it. */
+  offer(
+    thread: ChosenThread,
+    live: () => boolean,
+    signal: AbortSignal,
+    claimed?: () => void,
+  ): Promise<boolean>;
+}>;
+
+export function threadClaims(
+  pages: PagesReader,
+  navigation: Pick<Navigation, "open">,
+): ThreadClaims {
+  return {
+    available: () => claimsThreadOpens(pages),
+    async offer({ threadRootId, ...link }, live, signal, onClaim) {
+      let claimed = false;
+      await offerMessageLink(
+        pages,
+        { version: 1, kind: "conversation", ...link, messageLink: "thread" },
+        threadRootId,
+        live,
+        signal,
+        1000,
+        (target) => {
+          claimed = true;
+          onClaim?.();
+          void navigation.open(target);
+          return true;
+        },
+      );
+      return claimed;
+    },
+  };
 }

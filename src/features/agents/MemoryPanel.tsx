@@ -1,9 +1,10 @@
 import { Accordion } from "../../shared/design-system/ui/Accordion";
 import { SettingsGroup } from "../../shared/design-system/ui/SettingsGroup";
 import { Header } from "../../shared/design-system/ui/Header";
-// The app's read-only view of an agent's memory. Every agent type keeps its
-// memory the same way, encrypted to the owner, so the app shows it once: `core`
-// (what each run is given) first, then the slugs the agent reads on demand.
+// The app's view of an agent's memory. Every agent type keeps its memory the
+// same way, encrypted to the owner, so the app shows it once: `core` (what
+// each run is given) first, then the slugs the agent reads on demand. It is
+// read-only unless an `editor` is given; see MemoryEditing.
 import { useReducedMotion } from "motion/react";
 import {
   type ReactNode,
@@ -31,6 +32,9 @@ import { useToastNotification } from "../../shared/design-system/ui/Toast";
 import {
   ArrowsClockwiseIcon,
   BrainIcon,
+  PencilSimpleIcon,
+  PlusIcon,
+  TrashIcon,
   ThinkingHighIcon,
   CircleNotchIcon,
 } from "../../shared/design-system/icons/index";
@@ -55,6 +59,13 @@ import {
   sharedComponents,
 } from "../markdown/MarkdownDocument";
 import type { MarkdownProfile } from "../markdown/profiles";
+import { Button } from "../../shared/design-system/ui/Button";
+import {
+  MemoryDeleteDialog,
+  MemoryEditDialog,
+  type MemoryEdit,
+  type MemoryEditor,
+} from "./MemoryEditing";
 
 export type AgentMemories = RelaySession["agentMemories"];
 export type MemoryLinks = {
@@ -181,19 +192,32 @@ export function MemoryPanel({
   communities,
   agents,
   links,
+  editor,
 }: {
   agent: Agent;
   memories: AgentMemories | undefined;
   communities?: CommunityReader | undefined;
   agents: AgentScopeReader;
   links?: MemoryLinks | undefined;
+  /** Lets the owner edit the memory; absent, it is read-only. */
+  editor?: MemoryEditor | undefined;
 }) {
   const community = useAgentScopeCommunity(agent, agents, communities);
   const { snapshot, refreshing, refresh } = useMemory(memories, agent.pubkey);
   const reducedMotion = useReducedMotion();
+  const [editing, setEditing] = useState<MemoryEdit>();
+  const [deleting, setDeleting] = useState<MemoryEntry>();
   const { status, listing } = snapshot;
   const core = listing?.entries.find((entry) => entry.slug === "core");
   const rest = listing?.entries.filter((entry) => entry.slug !== "core") ?? [];
+  // Only over a complete listing, so a new name is checked against all.
+  const editable = editor && status === "ready" && !listing?.partial;
+  const edit = editable
+    ? (entry: MemoryEntry) => setEditing({ entry })
+    : undefined;
+  const remove = editable
+    ? (entry: MemoryEntry) => setDeleting(entry)
+    : undefined;
   const canRefresh =
     memories &&
     (status !== "ready" || listing?.partial) &&
@@ -229,6 +253,19 @@ export function MemoryPanel({
             entries={core ? [core] : []}
             emptyIcon={<ThinkingHighIcon size={24} aria-hidden="true" />}
             refreshing={refreshing}
+            edit={edit}
+            actions={
+              editable &&
+              !core && (
+                <IconButton
+                  aria-label="Add core memory"
+                  title="Add core memory"
+                  icon={<PlusIcon />}
+                  size="xs"
+                  onClick={() => setEditing({ slug: "core" })}
+                />
+              )
+            }
           />
           <MemorySection
             title="Memories"
@@ -240,6 +277,19 @@ export function MemoryPanel({
             entries={rest}
             emptyIcon={<BrainIcon size={24} aria-hidden="true" />}
             refreshing={refreshing}
+            edit={edit}
+            remove={remove}
+            actions={
+              editable && (
+                <IconButton
+                  aria-label="New memory"
+                  title="New memory"
+                  icon={<PlusIcon />}
+                  size="xs"
+                  onClick={() => setEditing({})}
+                />
+              )
+            }
           />
           {status === "loading" ? (
             <div
@@ -292,6 +342,26 @@ export function MemoryPanel({
           {refreshButton}
         </div>
       )}
+      {editor && editing && (
+        <MemoryEditDialog
+          edit={editing}
+          editor={editor}
+          close={(saved) => {
+            setEditing(undefined);
+            if (saved) refresh();
+          }}
+        />
+      )}
+      {editor && deleting && (
+        <MemoryDeleteDialog
+          entry={deleting}
+          editor={editor}
+          close={(deleted) => {
+            setDeleting(undefined);
+            if (deleted) refresh();
+          }}
+        />
+      )}
     </div>
   );
 }
@@ -304,6 +374,9 @@ function MemorySection({
   emptyIcon,
   refreshing = false,
   links,
+  actions,
+  edit,
+  remove,
 }: {
   title: string;
   description: string;
@@ -312,6 +385,9 @@ function MemorySection({
   emptyIcon: ReactNode;
   refreshing?: boolean;
   links?: MemoryLinks | undefined;
+  actions?: ReactNode;
+  edit?: ((entry: MemoryEntry) => void) | undefined;
+  remove?: ((entry: MemoryEntry) => void) | undefined;
 }) {
   const ordered = [...entries].sort(
     (left, right) =>
@@ -329,6 +405,7 @@ function MemorySection({
             </span>
           }
           subtitle={description}
+          actions={actions || undefined}
         />
       </div>
       <div
@@ -338,7 +415,13 @@ function MemorySection({
       >
         {entries.length ? (
           ordered.map((entry) => (
-            <MemoryAccordion key={entry.slug} entry={entry} links={links} />
+            <MemoryAccordion
+              key={entry.slug}
+              entry={entry}
+              links={links}
+              edit={edit}
+              remove={remove}
+            />
           ))
         ) : (
           <div className={styles.empty}>
@@ -358,9 +441,13 @@ function MemorySection({
 function MemoryAccordion({
   entry,
   links,
+  edit,
+  remove,
 }: {
   entry: MemoryEntry;
   links?: MemoryLinks | undefined;
+  edit?: ((entry: MemoryEntry) => void) | undefined;
+  remove?: ((entry: MemoryEntry) => void) | undefined;
 }) {
   useClockFormat();
   return (
@@ -405,13 +492,41 @@ function MemoryAccordion({
                   </span>
                 </span>
               ),
-              content: <MemoryBody body={entry.body} links={links} />,
+              content: (
+                <>
+                  <MemoryBody body={entry.body} links={links} />
+                  {edit && (
+                    <div className="mt-3 flex justify-end gap-2">
+                      {remove && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => remove(entry)}
+                        >
+                          <TrashIcon aria-hidden="true" />
+                          Delete
+                        </Button>
+                      )}
+                      <Button size="sm" onClick={() => edit(entry)}>
+                        <PencilSimpleIcon aria-hidden="true" />
+                        Edit
+                      </Button>
+                    </div>
+                  )}
+                </>
+              ),
             },
           ]}
         />
       </ContextMenuTrigger>
       <MenuPopup>
         <MemoryCopyMenu entry={entry} />
+        {edit && <MenuItem onClick={() => edit(entry)}>Edit</MenuItem>}
+        {remove && (
+          <MenuItem tone="danger" onClick={() => remove(entry)}>
+            Delete
+          </MenuItem>
+        )}
       </MenuPopup>
     </ContextMenuRoot>
   );

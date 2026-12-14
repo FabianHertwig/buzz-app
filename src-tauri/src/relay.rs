@@ -91,10 +91,13 @@ pub(crate) fn parse_origin(value: &str) -> Result<Url> {
 
 fn request_url(community: &str, path: &str, method: &str) -> Result<Url> {
     let allowed = match method {
-        "GET" => matches!(path, "/" | "/api/join-policy") || invite_list(path),
+        "GET" => {
+            matches!(path, "/" | "/api/join-policy") || invite_list(path) || activity_read(path)
+        }
         "POST" => matches!(
             path,
             "/query"
+                | "/buzz/v1/me/read-state"
                 | "/events"
                 | "/api/invites"
                 | "/api/invites/revoke"
@@ -128,10 +131,48 @@ fn invite_list(path: &str) -> bool {
     })
 }
 
-/// Whether `relay_http` signs a request: every write, and the invite list,
-/// which is an owner/admin-only read.
+/// `GET /buzz/v1/me/activity` with the query this client sends: a page
+/// (`limit` and `before`, either optional) or a `since` read. The relay owns
+/// the cursor and marker; this bounds their syntax only.
+fn activity_read(path: &str) -> bool {
+    let Some(query) = path.strip_prefix("/buzz/v1/me/activity?") else {
+        return false;
+    };
+    let mut seen = Vec::new();
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            return false;
+        };
+        if !activity_param(name, value) || seen.contains(&name) {
+            return false;
+        }
+        seen.push(name);
+    }
+    let since_alone = !seen.contains(&"since") || seen.len() == 1;
+    !seen.is_empty() && since_alone
+}
+
+/// One list-read parameter: a page size, an opaque base64url cursor, or a
+/// `since` marker of digits and dots.
+fn activity_param(name: &str, value: &str) -> bool {
+    let bounded = |max: usize, allowed: fn(u8) -> bool| {
+        (1..=max).contains(&value.len()) && value.bytes().all(allowed)
+    };
+    match name {
+        "limit" => {
+            bounded(3, |b| b.is_ascii_digit())
+                && (1..=500).contains(&value.parse::<u16>().unwrap_or(0))
+        }
+        "before" => bounded(512, |b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "since" => bounded(64, |b| b.is_ascii_digit() || b == b'.'),
+        _ => false,
+    }
+}
+
+/// Whether `relay_http` signs a request: every write, the invite list,
+/// which is an owner/admin-only read, and the viewer's own read state.
 fn signed_http(method: &str, path: &str) -> bool {
-    method == "POST" || invite_list(path)
+    method == "POST" || invite_list(path) || activity_read(path)
 }
 
 fn workflow_uuid(value: &str) -> bool {
@@ -549,15 +590,12 @@ pub(crate) struct SignatureClaim {
 /// BIP-340 checks off the webview's main thread; one result per claim, in order.
 #[tauri::command]
 pub(crate) async fn relay_verify_signatures(claims: Vec<SignatureClaim>) -> Result<Vec<bool>> {
-    tauri::async_runtime::spawn_blocking(move || {
-        let secp = secp256k1::Secp256k1::verification_only();
-        claims.iter().map(|claim| signs(&secp, claim)).collect()
-    })
-    .await
-    .map_err(|_| "Signature verification could not complete".into())
+    tauri::async_runtime::spawn_blocking(move || claims.iter().map(signs).collect())
+        .await
+        .map_err(|_| "Signature verification could not complete".into())
 }
 
-fn signs(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, claim: &SignatureClaim) -> bool {
+fn signs(claim: &SignatureClaim) -> bool {
     let (Ok(id), Ok(pubkey), Ok(sig)) = (
         nostr::event::EventId::from_hex(&claim.id),
         claim.pubkey.parse::<secp256k1::XOnlyPublicKey>(),
@@ -565,7 +603,7 @@ fn signs(secp: &secp256k1::Secp256k1<secp256k1::VerifyOnly>, claim: &SignatureCl
     ) else {
         return false;
     };
-    secp.verify_schnorr(&sig, id.as_bytes(), &pubkey).is_ok()
+    sig.verify(id.as_bytes(), &pubkey).is_ok()
 }
 
 fn verify_signature(event: &serde_json::Value) -> Result<()> {
@@ -647,7 +685,11 @@ const CANCELLED_READ: u16 = 499;
 /// Searches and reads the renderer may abandon. A dispatched write may already
 /// have reached the relay, so it is never cancelled. Mirrors `nativeRelayRequest`.
 fn cancellable_read(method: &str, path: &str) -> bool {
-    method == "POST" && matches!(path, "/query" | "/profiles/search" | "/gifs/search")
+    match method {
+        "POST" => matches!(path, "/query" | "/profiles/search" | "/gifs/search"),
+        "GET" => activity_read(path),
+        _ => false,
+    }
 }
 
 /// The upload registry's semantics: a cancel may overtake its read IPC.
@@ -929,7 +971,7 @@ async fn send_authorized(
     if authenticated {
         let payload = body
             .as_ref()
-            .map(|body| format!("{:x}", Sha256::digest(body.as_bytes())));
+            .map(|body| hex::encode(Sha256::digest(body.as_bytes())));
         let auth = host
             .sign(EventTemplate {
                 kind: 27235,

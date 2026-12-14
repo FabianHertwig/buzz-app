@@ -6,6 +6,7 @@ import type { ArtifactSummaryFilter } from "../relay/artifact-summaries";
 import { agentAudience } from "../relay/audience";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelayEvent } from "../relay/events";
+import type { VerifiedProfileAuthority } from "../relay/verified-profile";
 import { verifiedSubthreadReplyAnchors } from "../relay/subthread";
 import { threadReference } from "../relay/thread-reference";
 import type { AttentionValue } from "./attention";
@@ -59,6 +60,8 @@ export type RunnerHandleHost = {
     signal: AbortSignal,
     gateway?: boolean,
   ): Promise<boolean>;
+  /** The agent's community's verified-profile authority now. */
+  verifiedProfileAuthority?(agent: Agent): VerifiedProfileAuthority | undefined;
   /** A running agent, in any community. */
   agent(key: AgentKey): Agent | undefined;
   /** Whether the agent is in the event's channel, or undefined while its
@@ -546,6 +549,7 @@ export function createRunnerHandle(
           AbortSignal.any([lifetime, signal]),
           gateway,
         )) ?? false,
+      verifiedProfileAuthority: () => host.verifiedProfileAuthority?.(agent),
       agentTypes: () => host.agentTypes(),
       // Drafts outlive the run's handover deadline, as a turn still working may
       // submit one, but not the agent or its type.

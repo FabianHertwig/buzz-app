@@ -108,6 +108,18 @@ export const soloRegionFixture: BundledPlugin = {
       const teamRowReadOnly = new URL(location.href).searchParams.has(
         "team-row-read-only",
       );
+      const teamRowTiles = new URL(location.href).searchParams.has(
+        "team-row-tiles",
+      );
+      // A plugin that hides a row, as one does for channels it shows itself.
+      const hiddenRow =
+        new URL(location.href).searchParams.get("team-row-hide") ?? "beta";
+      if (teamRowTiles)
+        ctx.reflect.get("sidebarRows")?.register({
+          version: 1,
+          id: "hide-row",
+          render: (row, Default) => (row.id === hiddenRow ? null : Default),
+        });
       const channelMenuAction = new URL(location.href).searchParams.has(
         "channel-menu-action",
       );
@@ -155,9 +167,12 @@ export const soloRegionFixture: BundledPlugin = {
               id={workspace.id}
               selected={selected === workspace.id}
               onSelect={() => select(workspace.id)}
-              onNewTask={() => {
-                if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
-                else select(undefined);
+              headerCreateAction={{
+                label: "New doc",
+                onActivate: () => {
+                  if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
+                  else select(undefined);
+                },
               }}
               headerLeading={
                 leadingHeader && workspace.id === "work" ? summary : undefined
@@ -205,13 +220,16 @@ export const soloRegionFixture: BundledPlugin = {
         const [expanded, setExpanded] = useState(false);
         const [selected, select] = useState(false);
         const [openControl, setOpenControl] = useState<string>();
-        const [creatingTask, setCreatingTask] = useState(false);
+        const [loggingCall, setLoggingCall] = useState(false);
         const summary = useHeaderSummary("Alpha");
         if (!ui.ChannelGroup) return null;
         return (
           <ui.ChannelGroup
             channelId={id}
             {...(teamRowChannelGroup ? { placement: "team-row" as const } : {})}
+            {...(teamRowTiles && id === "alpha"
+              ? { tileAttention: "2 tasks need you" }
+              : {})}
             selected={selected}
             onSelect={() => {
               select(true);
@@ -225,14 +243,14 @@ export const soloRegionFixture: BundledPlugin = {
                       icon: (
                         <Avatar
                           alt=""
-                          fallback="Lead agent"
+                          fallback="Contact"
                           size="fill"
                           shape="squircle"
                         />
                       ),
-                      text: "Lead",
-                      label: `Open Lead: ${id} Lead`,
-                      menuItem: { label: "Open Lead" },
+                      text: "Contact",
+                      label: `Open contact: ${id}`,
+                      menuItem: { label: "Open contact" },
                       selected: openControl === "agent",
                       onActivate: () => {
                         select(false);
@@ -263,12 +281,15 @@ export const soloRegionFixture: BundledPlugin = {
             {...(teamRowReadOnly
               ? {}
               : {
-                  onNewTask: () => {
-                    select(false);
-                    if (teamRowChannelGroup) {
-                      setExpanded(true);
-                      setCreatingTask(true);
-                    }
+                  headerCreateAction: {
+                    label: "Log call",
+                    onActivate: () => {
+                      select(false);
+                      if (teamRowChannelGroup) {
+                        setExpanded(true);
+                        setLoggingCall(true);
+                      }
+                    },
                   },
                 })}
             headerLeading={
@@ -305,7 +326,7 @@ export const soloRegionFixture: BundledPlugin = {
             }
           >
             <button type="button">Channel task</button>
-            {creatingTask && <input aria-label="New task title" />}
+            {loggingCall && <input aria-label="Call summary" />}
           </ui.ChannelGroup>
         );
       }

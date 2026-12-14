@@ -28,7 +28,11 @@ import {
 } from "./MessageMarkdown";
 import { placeholder } from "./placeholder-characters";
 import type { AgentLibrary } from "../agents/library";
-import { checkedHandle, profileMentionNames } from "./profile-mentions";
+import {
+  checkedHandle,
+  checkedNames,
+  profileMentionNames,
+} from "./profile-mentions";
 import {
   channelForLink,
   channelLinkLabel,
@@ -67,7 +71,12 @@ export const withMentionedIds = (
 
 /** Each signed identity and the names it binds by, as the binder lists
  * them from profiles and agents. */
-type Labels = { id: string; names: string[]; handle?: string | undefined }[];
+type Labels = {
+  id: string;
+  names: string[];
+  handle?: string | undefined;
+  verified: string[];
+}[];
 
 function mentionLabels(
   ids: readonly string[],
@@ -77,6 +86,7 @@ function mentionLabels(
   return [...new Set(ids)].map((id) => ({
     id,
     handle: checkedHandle(profiles.get(id)),
+    verified: checkedNames(profiles.get(id)),
     names: [
       ...profileMentionNames(profiles.get(id)),
       ...agents

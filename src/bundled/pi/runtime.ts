@@ -2090,6 +2090,7 @@ export class PiRuntime {
       context: unseen,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(projectContext ? { project: projectContext } : {}),
       ...(scope === "community" && project && entry

@@ -1,7 +1,7 @@
 import { hostComposerProvenance } from "../messages/mention-draft";
 import { sendWithOwnerMentions } from "../relay/owner-mentions";
 import { AvatarStack } from "../../shared/design-system/ui/AvatarStack";
-import { agentUnavailable, canMessageAgent } from "../agents/choices";
+import { agentUnavailable } from "../agents/choices";
 import { avatarMedia } from "../../shared/avatar-source";
 import { useChannelWindow } from "../relay/react";
 import type { ChannelSummary } from "../relay/contracts";
@@ -424,8 +424,7 @@ export function NewMessage({
       session.agentChoices
         .snapshot()
         // Forward-looking: neither archived nor being deleted.
-        .selectable.filter(canMessageAgent)
-        .map((agent) => agent.pubkey),
+        .selectable.map((agent) => agent.pubkey),
     );
     if (
       recipients.some(

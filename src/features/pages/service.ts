@@ -55,6 +55,9 @@ export type Page = Readonly<{
       link: AdmittedMessageLink,
       signal: AbortSignal,
     ): JsonValue | undefined | Promise<JsonValue | undefined>;
+    /** Also offer `resolveMessageLink` the threads the viewer opens in Buzz,
+     * not only the links they activate. Requires `resolveMessageLink`. */
+    offerThreadOpens?: boolean;
   }>;
   /** This page acknowledges its own domain reveal rather than just successful mounting. */
   handlesNavigation?: boolean;
@@ -336,7 +339,10 @@ export class PagesService extends Service implements Pages {
         page.route.version < 1 ||
         typeof page.route.validate !== "function" ||
         (page.route.resolveMessageLink !== undefined &&
-          typeof page.route.resolveMessageLink !== "function"))
+          typeof page.route.resolveMessageLink !== "function") ||
+        (page.route.offerThreadOpens !== undefined &&
+          (typeof page.route.offerThreadOpens !== "boolean" ||
+            page.route.resolveMessageLink === undefined)))
     )
       throw new Error("Invalid page route contract");
     return this.contributions.register(

@@ -1189,7 +1189,7 @@ describe("pasting a bare URL over a selection", () => {
     );
   });
 
-  it("keeps bold and mention tokens inside the new link", () => {
+  it("keeps bold inside the new link", () => {
     const bold = selectNotes();
     act(() => {
       bold.input.setSelectionRange(10, 17);
@@ -1200,17 +1200,116 @@ describe("pasting a bare URL over a selection", () => {
     expect(bold.markdown()).toBe(
       `Check the [**release** notes](${url}) before Friday`,
     );
+  });
 
-    const h = mount("Check the ");
+  // A linked "@Honey" reads as a mention but opens the URL, so the link
+  // leaves out mentions at the selection's edges and never covers one.
+  it.each([
+    ["the mention alone", 4, 10, `Ask ${url} today`, false],
+    [
+      "a mention and the text after it",
+      4,
+      16,
+      `Ask @Honey [today](${url})`,
+      true,
+    ],
+    ["text, a mention and a space", 0, 11, `[Ask](${url}) @Honey today`, true],
+    ["the text after a mention", 11, 16, `Ask @Honey [today](${url})`, true],
+  ])(
+    "never links a mention when %s is selected",
+    (_name, from, to, expected, kept) => {
+      const h = mount("Ask ");
+      const honey = { pubkey: "a".repeat(64), name: "Honey" };
+      act(() => h.input.insertText("", honey));
+      act(() => h.input.insertText("today"));
+      expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+      act(() => h.input.setSelectionRange(from, to));
+      paste(h.input, url);
+      expect(h.markdown()).toBe(expected);
+      expect(h.draft().recipients).toEqual(
+        kept ? [{ ...honey, start: 4, end: 10 }] : [],
+      );
+    },
+  );
+
+  it("pastes text over a mention between words, and keeps Cmd+K off mentions", () => {
+    const h = mount("Ask ");
     const honey = { pubkey: "a".repeat(64), name: "Honey" };
     act(() => h.input.insertText("", honey));
-    act(() => h.input.insertText("notes before Friday"));
-    const recipients = h.draft().recipients;
-    expect(recipients).toEqual([{ ...honey, start: 10, end: 16 }]);
-    act(() => h.input.setSelectionRange(10, 22));
+    act(() => h.input.insertText("today"));
+    act(() => h.input.setSelectionRange(4, 10));
+    expect(h.input.editLink()).toBeNull();
+    act(() => h.input.setSelectionRange(0, 16));
+    expect(h.input.editLink()).toBeNull();
     paste(h.input, url);
-    expect(h.markdown()).toBe(`Check the [@Honey notes](${url}) before Friday`);
-    expect(h.draft().recipients).toEqual(recipients);
+    expect(h.markdown()).toBe(`${url} `);
+  });
+
+  it("removes, but never re-targets, an older link that covers a mention", () => {
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    const link = [{ type: "literal" }, { type: "link", attrs: { href: url } }];
+    const h = mount({
+      text: "Ask @Honey today",
+      recipients: [{ ...honey, start: 4, end: 10 }],
+      document: {
+        version: 1,
+        content: {
+          type: "doc",
+          content: [
+            {
+              type: "paragraph",
+              content: [
+                { type: "text", text: "Ask " },
+                {
+                  type: "token",
+                  attrs: { source: "@Honey", recipient: honey },
+                  marks: link,
+                },
+                { type: "text", text: " today", marks: link },
+              ],
+            },
+          ],
+        },
+      },
+    } as never);
+    expect(h.markdown()).toBe(`Ask [@Honey today](${url})`);
+    act(() => h.input.setSelectionRange(12, 12));
+    const edit = h.input.editLink();
+    expect(edit?.existing).toBe(true);
+    act(() =>
+      expect(edit?.save("@Honey today", "https://other.example/")).toBe(false),
+    );
+    act(() => expect(h.input.editLink()?.remove()).toBe(true));
+    expect(h.markdown()).toBe("Ask @Honey today");
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+  });
+
+  it("keeps a mention typed inside a link out of the link", () => {
+    const h = mount("Ask today", { links: true });
+    act(() => h.input.setSelectionRange(0, 9));
+    act(() => h.input.editLink()?.save("Ask today", url));
+    act(() => h.input.setSelectionRange(4, 4));
+    const honey = { pubkey: "a".repeat(64), name: "Honey" };
+    act(() => h.input.insertText("", honey));
+    expect(h.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(h.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
+
+    // A typed mention the host settles later splits the link the same way.
+    const typed = mount("Ask today", { links: true });
+    act(() => typed.input.setSelectionRange(0, 9));
+    act(() => typed.input.editLink()?.save("Ask today", url));
+    act(() => typed.input.setSelectionRange(4, 4));
+    act(() => typed.input.insertText("@Honey"));
+    act(() => typed.input.setSelectionRange(10, 10));
+    let id: string | false = false;
+    act(() => {
+      id = typed.input.insertPendingMention("Honey", { start: 4, end: 10 });
+    });
+    act(() =>
+      expect(typed.input.settlePendingMention(id as string, honey)).toBe(true),
+    );
+    expect(typed.markdown()).toBe(`[Ask ](${url})@Honey[ today](${url})`);
+    expect(typed.draft().recipients).toEqual([{ ...honey, start: 4, end: 10 }]);
   });
 
   it("re-targets a fully selected link and splits a partially selected one", () => {
@@ -2066,6 +2165,23 @@ it("starts an ordered list at the typed number and continues it with Shift+Enter
   act(() => h.input.reset(saved));
   expect(h.input.querySelector(":scope > ol")).toHaveAttribute("start", "3");
   expect(h.markdown()).toBe("3. third\n4. fourth\n\noutside");
+});
+
+it("takes an item out of its list with Backspace at its start instead of merging it into the item above", async () => {
+  for (const marker of ["- ", "1. "]) {
+    const h = mount();
+    await h.user.keyboard(`${marker}first{Shift>}{Enter}{/Shift}{Backspace}`);
+    expect(h.input.querySelectorAll("li")).toHaveLength(1);
+    expect(h.input.querySelector(":scope > p")).not.toBeNull();
+    await h.user.keyboard("outside");
+    expect(h.input.querySelector(":scope > p")).toHaveTextContent("outside");
+    expect(h.markdown()).toBe(`${marker}first\n\noutside`);
+  }
+  // A nested item moves out one level, to its parent list.
+  const nested = mount();
+  await nested.user.keyboard("- first{Shift>}{Enter}{/Shift}{Tab}{Backspace}");
+  expect(nested.input.querySelector("ul ul")).toBeNull();
+  expect(nested.input.querySelectorAll(":scope > ul > li")).toHaveLength(2);
 });
 
 it("opens a list from a marker typed on the second line, after the first line's paragraph", async () => {

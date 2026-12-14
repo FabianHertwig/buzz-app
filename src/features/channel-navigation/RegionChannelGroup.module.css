@@ -5,7 +5,7 @@
 
 @container solo-channel-group (max-width: 9rem) {
   .teamRow
-    [data-solo-channel-new-task]:not(
+    [data-solo-channel-create-action]:not(
       [data-has-metadata] *,
       [data-reserve-space] *:focus
     ) {
@@ -14,7 +14,7 @@
 }
 
 @container solo-channel-group (max-width: 12rem) {
-  .group [data-solo-channel-new-task]:not(:focus) {
+  .group [data-solo-channel-create-action]:not(:focus) {
     display: none;
   }
 
@@ -24,7 +24,7 @@
 }
 
 @media (hover: none) {
-  .group [data-solo-channel-new-task] {
+  .group [data-solo-channel-create-action] {
     display: none;
   }
 }
@@ -70,7 +70,7 @@
     --team-row-accessory-hold: var(--sidebar-action-hover-duration, 0s);
   }
 
-  .teamRowSlot > [data-solo-channel-new-task] {
+  .teamRowSlot > [data-solo-channel-create-action] {
     position: absolute;
     z-index: 2;
     inset-block-start: calc(-1 * var(--space-half));
@@ -88,23 +88,31 @@
     }
   }
 
-  /* Keep the native Actions button at the edge when the task action is present.
-     The task action sits right beside it: Actions is the row's compact action
-     size, inset by the row fill's end. */
-  :where(.teamRow:has(> :first-child > [data-channel-row-action]))
-    > .teamRowSlot
-    > [data-solo-channel-new-task] {
-    inset-inline-end: calc(
-      var(--channel-row-fill-end, 0%) +
-      var(--space-6) +
-      var(--space-1)
-    );
+  /* The create action follows Actions, as in group headings, so it keeps the
+     edge and Actions moves in beside it. Narrow rows hide it: Actions stays put. */
+  @container solo-channel-group (width > 9rem) {
+    :where(.teamRow:has(> :first-child > [data-channel-row-action]))
+      > .teamRowSlot
+      > [data-solo-channel-create-action] {
+      inset-inline-end: var(--channel-row-fill-end, 0%);
+    }
+
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-create-action])
+      > :first-child
+      > [data-channel-row-action] {
+      inset-inline-end: calc(
+        var(--channel-row-fill-end, 0%) +
+        var(--size-control-sm)
+      );
+    }
   }
 
   /* On the row's pill the action darkens instead of gaining its own fill. */
   .teamRow
     > .teamRowSlot
-    > [data-solo-channel-new-task]:is(:hover, :active):not([data-disabled]) {
+    > [data-solo-channel-create-action]:is(:hover, :active):not(
+      [data-disabled]
+    ) {
     background: transparent;
     color: var(--text-navigation);
   }
@@ -143,12 +151,15 @@
     opacity: 0;
   }
 
+  /* An open Actions menu holds this state after the pointer moves into it,
+     so the badges stay hidden instead of returning under the moved button. */
   .teamRow:has(
     > :first-child:hover,
+    > [data-action-menu-open],
     > .teamRowSlot > :not(.teamRowBody):hover,
     :focus-visible
   ) {
-    & > .teamRowSlot > [data-solo-channel-new-task] {
+    & > .teamRowSlot > [data-solo-channel-create-action] {
       --team-row-task-fade-duration: 0s;
       opacity: 1;
     }
@@ -159,7 +170,7 @@
   }
 
   @container solo-channel-group (width > 9rem) {
-    .teamRow:has(> .teamRowSlot > [data-solo-channel-new-task]) {
+    .teamRow:has(> .teamRowSlot > [data-solo-channel-create-action]) {
       /* Let the plus and ellipsis fade before restoring the title and badges. */
       & > :first-child [data-channel-id] {
         transition:
@@ -176,6 +187,7 @@
 
       &:has(
           > :first-child:hover,
+          > [data-action-menu-open],
           > .teamRowSlot > :not(.teamRowBody):hover,
           :focus-visible
         )
@@ -204,6 +216,7 @@
 
   .teamRow:has(
       > :first-child:hover,
+      > [data-action-menu-open],
       > .teamRowSlot > :not(.teamRowBody):hover,
       > :first-child :focus-visible,
       > .teamRowSlot > :not(.teamRowBody):focus-visible
@@ -261,7 +274,7 @@
 }
 
 /* The controls sit over their space, beside the row's button, not inside it.
-   They stack above the resting, invisible New task, which shares their place. */
+   They stack above the resting, invisible create action, which shares their place. */
 
 [data-channel-sidebar-row] > .controlSlot {
   position: absolute;

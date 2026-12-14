@@ -61,7 +61,9 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Clip, not hidden: a sheet over the composer that brings its content into
+     view must not scroll the reader out of place. */
+  overflow: clip;
 }
 .workspaceReader {
   flex: 1;

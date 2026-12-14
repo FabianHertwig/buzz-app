@@ -242,7 +242,10 @@ export function useRowProfiles(
   // identity then, so memoized rows do not all re-render for each page.
   const last = useRef<ReadonlyMap<string, Profile>>(undefined);
   const selection = useMemo(
-    () => selectProfiles(queries, ids ? ids.split(":") : [], last.current),
+    () =>
+      selectProfiles(queries, ids ? ids.split(":") : [], {
+        previous: last.current,
+      }),
     [queries, ids],
   );
   const profiles = useSyncExternalStore(

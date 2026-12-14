@@ -78,6 +78,24 @@ import { RESUME_READ_AGE } from "./live";
 import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 type Listener = () => void;
+// Windows replace their event arrays and never edit one in place, so an index
+// per array stays right for as long as that array is held.
+const eventIndexes = new WeakMap<
+  readonly RelayEvent[],
+  ReadonlyMap<string, RelayEvent>
+>();
+function eventIndex(events: readonly RelayEvent[]) {
+  const index = eventIndexes.get(events);
+  if (!index) {
+    // A repeated ID keeps its first row, as a linear search would.
+    const built = new Map<string, RelayEvent>();
+    for (const event of events)
+      if (!built.has(event.id)) built.set(event.id, event);
+    eventIndexes.set(events, built);
+    return built;
+  }
+  return index;
+}
 type WindowState = {
   projection: MessageProjection;
   traffic: Map<string, RelayEvent>;
@@ -556,6 +574,8 @@ export function createChannelStore(
       (head.notices ? listByteSize(head.notices) : 0),
   );
   const windows = new Map<string, WindowState>();
+  let retainedRevision = 0;
+  let retainedSeen = new Map<string, readonly RelayEvent[]>();
   const tails = new ByteLru<{
     events: readonly RelayEvent[];
     preview?: string | undefined;
@@ -627,6 +647,35 @@ export function createChannelStore(
   function savedMetadata(id: string) {
     return pendingMetadata.has(id) ? (true as const) : undefined;
   }
+  function previewOf(id: string) {
+    return (
+      windows.get(id)?.preview ??
+      tails.peek(id)?.preview ??
+      messagePreview(heads.peek(id)?.rows)
+    );
+  }
+  /** Live traffic moves only the previews of the channels it reaches. Patch
+   * those rows rather than rebuild the list for each message. A changed
+   * roster still rebuilds it. */
+  function setPreviews(ids: ReadonlySet<string>) {
+    if ((discovery?.revision ?? 0) !== publishedDiscoveryRevision)
+      return setList(list);
+    const patched = new Map<string, ChannelSummary>();
+    for (const channel of list.channels) {
+      if (!ids.has(channel.id)) continue;
+      const preview = previewOf(channel.id);
+      if (preview !== channel.preview)
+        patched.set(channel.id, Object.freeze({ ...channel, preview }));
+    }
+    if (!patched.size) return;
+    list = Object.freeze({
+      ...list,
+      channels: publishStable(
+        list.channels.map((channel) => patched.get(channel.id) ?? channel),
+      ),
+    });
+    notify(listListeners);
+  }
   function setList(next: ChannelList, discoveryChanged = false) {
     const previous = new Map(
       list.channels.map((channel) => [channel.id, channel]),
@@ -637,10 +686,7 @@ export function createChannelStore(
     const channels = next.channels.map((channel) => {
       const pending = metadataPending(channel.id);
       const metadataCached = savedMetadata(channel.id);
-      const preview =
-        windows.get(channel.id)?.preview ??
-        tails.peek(channel.id)?.preview ??
-        messagePreview(heads.peek(channel.id)?.rows);
+      const preview = previewOf(channel.id);
       const old = previous.get(channel.id);
       return old &&
         old.name === channel.name &&
@@ -5061,7 +5107,7 @@ export function createChannelStore(
         tails.set(channelId, next, tailBytes(next));
       }
     }
-    setList(list);
+    setPreviews(changedChannels);
   }
   /** Re-evaluate retained channel inputs at the session's access boundary, not
    * only the revoked channel: an auxiliary may reference several channels. */
@@ -5207,6 +5253,8 @@ export function createChannelStore(
     canAccess: authorized,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
+    /** A reader has this conversation's timeline mounted. */
+    watched: (id: string) => !!windowListeners.get(id)?.size,
     unlisted,
     purgeAccess,
     denyChannel,
@@ -5573,10 +5621,28 @@ export function createChannelStore(
       state.grantKept ??= rowIds(state);
     },
     retainedChannels: () => [...windows.keys()],
+    /** Changes whenever a window's retained events may differ from the last
+     * call: windows replace their event arrays, so array identity is enough. */
+    retainedRevision() {
+      let changed = retainedSeen.size !== windows.size;
+      if (!changed)
+        for (const [id, state] of windows)
+          if (retainedSeen.get(id) !== state.events) {
+            changed = true;
+            break;
+          }
+      if (changed) {
+        retainedRevision++;
+        retainedSeen = new Map(
+          [...windows].map(([id, state]) => [id, state.events]),
+        );
+      }
+      return retainedRevision;
+    },
     retainedEvent(id: string) {
       for (const state of windows.values()) {
         if (!authorized(state.channelId)) continue;
-        const event = state.events.find((candidate) => candidate.id === id);
+        const event = eventIndex(state.events).get(id);
         if (event) return event;
       }
     },

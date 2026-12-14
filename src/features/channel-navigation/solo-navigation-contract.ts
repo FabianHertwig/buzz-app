@@ -102,6 +102,8 @@ export type SoloRegionHandle = Readonly<{
   teamRowChannelGroups: true;
   /** `ui.ChannelGroup` renders `rowControls` in Team-row placement. */
   teamRowControls: true;
+  /** A Team-row group stays out of a channel tile, which shows `tileAttention`. */
+  teamRowTiles: true;
   /** The same device state as component props, available before mount. */
   state(binding: SoloRegionBinding): SoloRegionProps["state"];
   /** Open New chat for this region. Its first send creates the chat with this
@@ -139,6 +141,9 @@ export type SoloRegionProps = Readonly<{
     ChannelGroup?: ComponentType<SoloChannelGroupProps>;
     /** Workspace and ChannelGroup accept entries for their Solo overflow menus. */
     headerMenuActions?: true;
+    /** Workspace and ChannelGroup accept `headerCreateAction`. Older hosts take
+     * only the deprecated `onNewTask`. */
+    headerCreateAction?: true;
     Chats?: ComponentType<Readonly<{ all?: boolean }>>;
     /** All ordinary chats without workspace chrome; keeps host rows and filing. */
     ChatList?: ComponentType;
@@ -171,6 +176,14 @@ export type SoloRowControl = Readonly<{
   /** Render the intact control in a non-interactive anchor, e.g. a hover card. */
   wrapControls?(controls: ReactNode): ReactNode;
 }>;
+/** A plugin's create action in a Workspace or ChannelGroup header: a compact
+ * plus button among the header's actions, and an item in its Actions menu. */
+export type SoloHeaderCreateAction = Readonly<{
+  /** Short menu text and tooltip, such as "New doc". The button's accessible
+   * name reads "<label> in <workspace or channel name>". */
+  label: string;
+  onActivate(): void;
+}>;
 export type SoloHeaderMenuAction = Pick<
   SoloRegionAction,
   "id" | "label" | "onSelect"
@@ -183,7 +196,14 @@ export type SoloChannelGroupProps = Readonly<{
   controls: string;
   disclosureLabel: string;
   onToggle(): void;
-  /** Offered only while the host permits starting a chat from this channel. */
+  /** Offered only while the viewer can write to this live, unarchived
+   * channel. The host checks again before it calls `onActivate`. In Team-row
+   * placement the host shows only the button, which narrow rows hide, and adds
+   * no Actions menu item. */
+  headerCreateAction?: SoloHeaderCreateAction | undefined;
+  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
+   * true. Shown as a create action labelled "New task"; ignored when
+   * `headerCreateAction` is set. */
   onNewTask?(): void;
   headerLeading?: SoloHeaderLeading | undefined;
   /** Team-row placement only: controls after the channel name, in order. Other placements ignore them. */
@@ -198,15 +218,24 @@ export type SoloChannelGroupProps = Readonly<{
   headerAccessory?: ReactNode;
   /** Compact, non-interactive content shown in place of quiet header actions. */
   headerMetadata?: ReactNode;
-  /** Shows the disclosure, task action and content with the channel's Team
+  /** Shows the disclosure, create action and content with the channel's Team
    * sidebar row, which stays the heading, instead of in the region. */
   placement?: "team-row";
+  /** Team-row placement only. A card shown as icons draws the channel as a
+   * tile without the group: no disclosure, create action, row controls or
+   * content. While this is set, the tile shows a dot and gives this text, e.g.
+   * "2 tasks need you", in its hint and accessible description. */
+  tileAttention?: string | undefined;
   children?: ReactNode;
 }>;
 export type SoloWorkspaceProps = Readonly<{
   id: string;
   selected?: boolean;
   onSelect?(): void;
+  headerCreateAction?: SoloHeaderCreateAction | undefined;
+  /** @deprecated Use `headerCreateAction` where `ui.headerCreateAction` is
+   * true. Shown as a create action labelled "New task"; ignored when
+   * `headerCreateAction` is set. */
   onNewTask?(): void;
   headerLeading?: SoloHeaderLeading | undefined;
   headerMenuActions?: readonly SoloHeaderMenuAction[] | undefined;
@@ -280,6 +309,48 @@ export type SoloNavigation = Readonly<{
   independentWorkspaces?: true;
   workspaces: SoloWorkspaces;
   registerSource(source: SoloRegionSource): SoloRegionHandle;
+  /** `registerWorkspaceCreateAction` exists. Absent on older hosts, whose
+   * workspace New menus keep only the host's own items. */
+  workspaceCreateActions?: true;
+  /** Adds an item to each workspace section's New menu while the plugin runs.
+   * Returns a function that removes it sooner. */
+  registerWorkspaceCreateAction?(action: SoloWorkspaceCreateAction): () => void;
+}>;
+/** Where a create action runs. Only workspace sections offer contributed
+ * actions; another kind would need its own opt-in on the action. */
+export type SoloWorkspaceCreatePlace = Readonly<{
+  kind: "workspace";
+  /** The workspace's ID, as in `workspaces.snapshot()`. */
+  id: string;
+  /** The workspace's name as the sidebar shows it. */
+  name: string;
+}>;
+/** An item in a workspace section's New menu, listed before the host's New
+ * chat, New channel and New DM. */
+export type SoloWorkspaceCreateAction = Readonly<{
+  /** Unique within the plugin. */
+  id: string;
+  /** Short menu text, such as "New doc". The split button's primary reads
+   * "<label> in <workspace>". At most 40 characters. */
+  label: string;
+  /** Decorative artwork for the split button's primary: an `svg` element,
+   * such as a Tabler icon, which the host sizes like its own. */
+  icon: ReactElement;
+  /** Offer this as the primary until the person picks another item from the
+   * menu. Among preferred actions the first in menu order wins. */
+  preferred?: boolean | undefined;
+  /** Menu order among contributed actions, lower first; default 0. Ties fall
+   * to the plugin and action IDs. */
+  order?: number | undefined;
+  /** Starts the action. Show your own errors; the host only logs a rejection. */
+  run(
+    input: Readonly<{
+      binding: SoloRegionBinding;
+      place: SoloWorkspaceCreatePlace;
+      /** The button or menu anchor to return focus to. */
+      trigger: HTMLElement;
+    }>,
+  ): void | Promise<void>;
 }>;
 
 export type SoloWorkspaceSnapshot = Readonly<{

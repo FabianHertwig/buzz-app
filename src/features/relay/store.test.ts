@@ -1664,6 +1664,27 @@ describe("channel store", () => {
     ]);
     store.dispose();
   });
+  it("changes its retained revision whenever a window's events may differ, and only then", async () => {
+    const { queries, store, next } = setup(2);
+    const first = store.retainedRevision();
+    expect(store.retainedRevision()).toBe(first);
+    queries.ensure("b");
+    const read = next();
+    // A window that has not loaded yet still counts as retained.
+    const opened = store.retainedRevision();
+    expect(opened).not.toBe(first);
+    const loaded = message(alice, "b", "hello", 1);
+    read.respond([
+      loaded,
+      bounds(relay, "b", "head", { has_more: false, next_cursor: null }),
+    ]);
+    await flush();
+    const after = store.retainedRevision();
+    expect(after).not.toBe(opened);
+    expect(queries.window("b").rows.map((row) => row.id)).toEqual([loaded.id]);
+    expect(store.retainedRevision()).toBe(after);
+    store.dispose();
+  });
   it("evicts the least recently ensured window beyond capacity, aborting its request and rejecting late results", async () => {
     const { queries, store, next, pending } = setup(2);
     const evicted = vi.fn();

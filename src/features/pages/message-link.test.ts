@@ -1,6 +1,10 @@
 import { expect, it, vi } from "vitest";
 import type { OpenTarget } from "../navigation/targets";
-import { offerMessageLink } from "./message-link";
+import {
+  claimsMessageLinks,
+  claimsThreadOpens,
+  offerMessageLink,
+} from "./message-link";
 import type { RegisteredPage } from "./service";
 
 it("ignores a result whose resolver or validator used the time reserved for Channels", async () => {
@@ -47,4 +51,62 @@ it("ignores a result whose resolver or validator used the time reserved for Chan
   } finally {
     vi.useRealTimers();
   }
+});
+
+it("offers a thread the viewer opens only to pages that opt in, and a link to every resolver", async () => {
+  const messageId = "f".repeat(64);
+  const scope = {
+    viewer: "a".repeat(64),
+    communityOrigin: "https://relay.example",
+  };
+  const page = (id: string, offerThreadOpens?: boolean): RegisteredPage => ({
+    pluginId: "example",
+    id,
+    key: `example/${id}`,
+    revision: "one",
+    title: id,
+    component: () => null,
+    route: {
+      version: 1,
+      validate: () => true,
+      resolveMessageLink: vi.fn(() => undefined),
+      ...(offerThreadOpens !== undefined && { offerThreadOpens }),
+    },
+  });
+  const linksOnly = page("links");
+  const declined = page("declined", false);
+  const threads = page("threads", true);
+  const reader = (list: RegisteredPage[]) => ({
+    snapshot: () => list,
+    subscribe: () => () => {},
+  });
+  expect(claimsMessageLinks(reader([linksOnly, declined]))).toBe(true);
+  expect(claimsThreadOpens(reader([linksOnly, declined]))).toBe(false);
+  expect(claimsThreadOpens(reader([linksOnly, threads]))).toBe(true);
+  const offer = (messageLink: true | "thread") =>
+    offerMessageLink(
+      reader([linksOnly, declined, threads]),
+      {
+        version: 1,
+        kind: "conversation",
+        channelId: "alpha",
+        messageId,
+        scope,
+        messageLink,
+      },
+      messageId,
+      () => true,
+      new AbortController().signal,
+      1000,
+      () => true,
+    );
+  const asked = () =>
+    [linksOnly, declined, threads].filter(
+      (candidate) =>
+        vi.mocked(candidate.route?.resolveMessageLink)?.mock.calls.length,
+    );
+  await offer("thread");
+  expect(asked()).toEqual([threads]);
+  await offer(true);
+  expect(asked()).toEqual([linksOnly, declined, threads]);
 });

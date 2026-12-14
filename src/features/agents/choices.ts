@@ -38,7 +38,7 @@ type Choice = AgentLibrarySnapshot["identities"][number] & {
   /** A managed agent's type on this machine; it grants no control. */
   type?: string;
   managedName?: string;
-  /** Additional DM eligibility from completed owned hosted-agent records. */
+  /** Runs as a completed owned hosted agent, so no machine needs to set it up. */
   messageable?: true;
   /** Its Delete started here: kept for existing content, never offered. */
   deleting?: true;
@@ -82,11 +82,6 @@ export function agentUnavailable(
   );
 }
 
-export function canMessageAgent(
-  agent: Pick<Choice, "managed" | "messageable">,
-) {
-  return agent.managed || agent.messageable === true;
-}
 type SelectionSource = boolean | "templates";
 type TemplateChoices = Pick<AgentLibrarySnapshot, "status" | "error"> & {
   identities: readonly Choice[];

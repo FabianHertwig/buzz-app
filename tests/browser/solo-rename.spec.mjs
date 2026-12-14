@@ -125,10 +125,10 @@ for (const variant of [
     await expect(title).toHaveAttribute("aria-current", "page");
     await expect(toggle).toHaveAttribute("aria-expanded", "false");
     const actions = header.getByRole("button", { name: "Actions for Work" });
-    const newTaskItem = page.getByRole("menuitem", { name: "New task" });
+    const createItem = page.getByRole("menuitem", { name: "New doc" });
     await actions.focus();
     await page.keyboard.press("Enter");
-    await expect(newTaskItem).toBeFocused();
+    await expect(createItem).toBeFocused();
     await page.keyboard.press("Enter");
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await toggle.click();
@@ -140,8 +140,8 @@ for (const variant of [
     await expect(
       page.getByRole("menuitem", { name: "Workspace settings" }),
     ).toBeVisible();
-    // The menu offers New task at each width.
-    await expect(newTaskItem).toBeVisible();
+    // The menu offers the create action at each width.
+    await expect(createItem).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(title).not.toHaveAttribute("aria-current", "page");
     await title.focus();
