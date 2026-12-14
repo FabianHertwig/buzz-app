@@ -79,6 +79,17 @@ export interface AppearanceSnapshot {
   readonly error: string | null;
 }
 
+/** Saves one appearance value on this device; false when storage refuses it. */
+function saveSetting(host: Window | undefined, key: string, value: string) {
+  try {
+    if (!host) return false;
+    host.localStorage.setItem(key, value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createAppearance(
   host: Window | undefined = typeof window === "undefined" ? undefined : window,
 ) {
@@ -366,14 +377,9 @@ export function createAppearance(
           preference !== "system")
       )
         return;
-      let error: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(APPEARANCE_KEY, preference);
-      } catch {
-        error =
-          "This appearance is active, but could not be saved on this device. Try again.";
-      }
+      const error = saveSetting(host, APPEARANCE_KEY, preference)
+        ? null
+        : "This appearance is active, but could not be saved on this device. Try again.";
       state = { ...state, preference, mode: resolvedMode(preference), error };
       notify();
     },
@@ -382,98 +388,71 @@ export function createAppearance(
       const fontScale = parseFontScale(
         Math.min(MAX_FONT_SCALE, Math.max(MIN_FONT_SCALE, value)),
       );
-      let fontError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(FONT_SCALE_KEY, String(fontScale));
-      } catch {
-        fontError =
-          "This interface size is active, but could not be saved on this device. Try again.";
-      }
+      const fontError = saveSetting(host, FONT_SCALE_KEY, String(fontScale))
+        ? null
+        : "This interface size is active, but could not be saved on this device. Try again.";
       state = { ...state, fontScale, fontError };
       notify();
     },
     setFontFamily(value: FontFamily) {
       if (disposed) return;
       const fontFamily = parseFontFamily(value);
-      let fontFamilyError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(FONT_FAMILY_KEY, fontFamily);
-      } catch {
-        fontFamilyError =
-          "This font is active, but could not be saved on this device. Try again.";
-      }
+      const fontFamilyError = saveSetting(host, FONT_FAMILY_KEY, fontFamily)
+        ? null
+        : "This font is active, but could not be saved on this device. Try again.";
       state = { ...state, fontFamily, fontFamilyError };
       notify();
     },
     setMessageWidth(value: MessageWidth) {
       if (disposed) return;
       const messageWidth = parseMessageWidth(value);
-      let messageWidthError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(MESSAGE_WIDTH_KEY, messageWidth);
-      } catch {
-        messageWidthError =
-          "This message width is active, but could not be saved on this device. Try again.";
-      }
+      const messageWidthError = saveSetting(
+        host,
+        MESSAGE_WIDTH_KEY,
+        messageWidth,
+      )
+        ? null
+        : "This message width is active, but could not be saved on this device. Try again.";
       state = { ...state, messageWidth, messageWidthError };
       notify();
     },
     setAccent(value: Accent) {
       if (disposed) return;
       const accent = parseAccent(value);
-      let accentError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(ACCENT_KEY, accent);
-      } catch {
-        accentError =
-          "This accent color is active, but could not be saved on this device. Try again.";
-      }
+      const accentError = saveSetting(host, ACCENT_KEY, accent)
+        ? null
+        : "This accent color is active, but could not be saved on this device. Try again.";
       state = { ...state, accent, accentError };
       notify();
     },
     setContrast(value: Contrast) {
       if (disposed) return;
       const contrast = parseContrast(value);
-      let contrastError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(CONTRAST_KEY, contrast);
-      } catch {
-        contrastError =
-          "This vibe level is active, but could not be saved on this device. Try again.";
-      }
+      const contrastError = saveSetting(host, CONTRAST_KEY, contrast)
+        ? null
+        : "This vibe level is active, but could not be saved on this device. Try again.";
       state = { ...state, contrast, contrastError };
       notify();
     },
     setDensity(value: MessageDensity) {
       if (disposed) return;
       const density = parseMessageDensity(value);
-      let densityError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(DENSITY_KEY, density);
-      } catch {
-        densityError =
-          "This message density is active, but could not be saved on this device. Try again.";
-      }
+      const densityError = saveSetting(host, DENSITY_KEY, density)
+        ? null
+        : "This message density is active, but could not be saved on this device. Try again.";
       state = { ...state, density, densityError };
       notify();
     },
     setAvatarSize(value: MessageAvatarSize) {
       if (disposed) return;
       const avatarSize = parseMessageAvatarSize(value);
-      let avatarSizeError: string | null = null;
-      try {
-        if (!host) throw new Error("No browser storage");
-        host.localStorage.setItem(MESSAGE_AVATAR_SIZE_KEY, avatarSize);
-      } catch {
-        avatarSizeError =
-          "This profile picture size is active, but could not be saved on this device. Try again.";
-      }
+      const avatarSizeError = saveSetting(
+        host,
+        MESSAGE_AVATAR_SIZE_KEY,
+        avatarSize,
+      )
+        ? null
+        : "This profile picture size is active, but could not be saved on this device. Try again.";
       state = { ...state, avatarSize, avatarSizeError };
       notify();
     },
