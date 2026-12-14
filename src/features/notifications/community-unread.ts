@@ -4,7 +4,7 @@ import type { RelayData } from "../relay/service";
 import type { ChannelSummary } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import { viewerMember } from "../relay/membership";
-import { rowUnread } from "../relay/unread";
+import { rowUnread, type ThreadActivitySnapshot } from "../relay/unread";
 import type { ReadTarget } from "../relay/read-state-model";
 import type { OpenTarget } from "../navigation/targets";
 import type { ActivityState } from "../relay/activity-store";
@@ -56,7 +56,8 @@ function withoutLeftOut(
   const left = new Set<string>();
   for (const row of state.rows.values()) {
     if (scope.counts(row.channelId)) continue;
-    if (row.kind === "channel") left.add(row.channelId);
+    // Any kind of conversation (a solo chat too) can hold a mention.
+    left.add(row.channelId);
     if (row.unread) counts[row.kind] = Math.max(0, counts[row.kind] - 1);
   }
   for (const channelId of left)
@@ -75,7 +76,7 @@ type Preferences = ReturnType<RelaySession["sidebarPreferences"]["snapshot"]>;
  * relay's total drops a mention once its scope is read). Never its other
  * attention: thread replies and DMs are in other totals. */
 function leftOutMentions(
-  session: RelaySession,
+  activity: ThreadActivitySnapshot,
   rows: ActivityState["rows"],
   channelId: string,
 ) {
@@ -83,7 +84,6 @@ function leftOutMentions(
     const row = rows.get(key);
     return !row || row.unread || row.muted;
   };
-  const activity = session.unread.activity(channelId);
   const timeline = ["channel", "dm", "solo"]
     .map((kind) => `${kind}:${channelId}`)
     .find((key) => rows.has(key));
@@ -98,12 +98,16 @@ function leftOutMentions(
 /** The session's unread from the relay, when it serves `/buzz/v1` and its
  * list has loaded, counting only `channels` and, until mutes have moved,
  * leaving out channels muted in preferences; `stale` when the last read
- * failed. Computed once per relay snapshot, preferences and roster: one store
- * change wakes every channel's subscription, and each would walk every row. */
+ * failed. Computed once per relay snapshot, preferences and roster, and for
+ * as long as the evidence it read for left-out channels is unchanged: one
+ * store change wakes every channel's subscription, and each would walk every
+ * row. */
 function relayCounter(session: RelaySession) {
   let last:
     | {
         key: readonly unknown[];
+        /** The activity evidence the value read, by channel. */
+        evidence: readonly (readonly [string, ThreadActivitySnapshot])[];
         value: { state: CommunityUnread; stale: boolean } | undefined;
       }
     | undefined;
@@ -118,19 +122,25 @@ function relayCounter(session: RelaySession) {
     if (!relay || !channels.size) return;
     if (session.channels.list().rosterAsOf === undefined) return;
     const key = [relay, preferences, roster];
-    if (last?.key.every((value, index) => value === key[index]))
+    if (
+      last?.key.every((value, index) => value === key[index]) &&
+      last.evidence.every(([id, read]) => session.unread.activity(id) === read)
+    )
       return last.value;
     const muted = new Set(preferences.data?.muted ?? []);
+    const evidence: [string, ThreadActivitySnapshot][] = [];
     const state = relayCommunityUnread(relay, {
       counts: (channelId) =>
         channels.has(channelId) && (relay.mutesMoved || !muted.has(channelId)),
-      mentions: (channelId) =>
-        channels.has(channelId)
-          ? 0
-          : leftOutMentions(session, relay.rows, channelId),
+      mentions: (channelId) => {
+        if (channels.has(channelId)) return 0;
+        const read = session.unread.activity(channelId);
+        evidence.push([channelId, read]);
+        return leftOutMentions(read, relay.rows, channelId);
+      },
     });
     const value = state && { state, stale: relay.status === "stale" };
-    last = { key, value };
+    last = { key, evidence, value };
     return value;
   };
 }
