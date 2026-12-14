@@ -18,6 +18,7 @@ const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
   for (const owner of owners.splice(0)) owner.dispose();
   vi.useRealTimers();
+  vi.unstubAllEnvs();
 });
 
 const CHANNEL = "other";
@@ -28,8 +29,10 @@ const saved = (unread: boolean) => ({
   totals: totals({ channel: unread ? 1 : 0 }),
 });
 
-/** A session on a relay that serves `/buzz/v1`, started from a saved list. */
-function setup(storage = memoryStorage(saved(true))) {
+/** A session on a relay that serves `/buzz/v1`, started from a saved list,
+ * in a build that takes unread from it unless `flag` says otherwise. */
+function setup(storage = memoryStorage(saved(true)), flag = "1") {
+  vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", flag);
   const viewer = keypair();
   const relayKey = keypair();
   const peer = keypair();
@@ -119,6 +122,19 @@ it("marking a channel read shows at once and waits for the carryover to send", a
   expect(h.session.relayActivity?.snapshot().totals?.channel).toBe(0);
   // NIP-RS has not been carried over yet, so the mark is held.
   expect(h.relay.writes()).toEqual([]);
+});
+
+it("a build without the flag never reads or writes /buzz/v1, though the relay serves it", async () => {
+  vi.useFakeTimers();
+  const h = setup(memoryStorage(saved(true)), "");
+  expect(h.session.relayActivity).toBeUndefined();
+  expect(h.snapshot().row).toBeUndefined();
+  // Starting, reading the channel and reconnecting touch nothing.
+  await h.session.unread.markChannelRead(CHANNEL);
+  h.state({ status: "connected", routes: [] });
+  h.establish(undefined, { route: "membership", continuous: false });
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(h.relay.sent).toEqual([]);
 });
 
 it("without /buzz/v1 the session has no relay list and unread is NIP-RS alone", () => {
@@ -276,4 +292,30 @@ it("a reply to your message in a thread the list lacks reads the list soon, once
   live(message(h.peer, CHANNEL, "reply", 25, [["e", theirs.id, "", "reply"]]));
   await vi.advanceTimersByTimeAsync(4_000);
   expect(h.relay.reads()).toHaveLength(reads + 1);
+});
+
+it("a reply that tags you in someone else's thread reads the list soon, though you never wrote in it", async () => {
+  vi.useFakeTimers();
+  const h = setup(memoryStorage(saved(false)));
+  h.relay.read({ rows: [], totals: null, marker: "100.5" });
+  await vi.advanceTimersByTimeAsync(10_000);
+  const reads = h.relay.reads().length;
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: CHANNEL });
+  const theirs = message(h.peer, CHANNEL, "theirs", 20);
+  live(theirs);
+  h.relay.read({
+    rows: [threadRow(theirs.id, CHANNEL)],
+    totals: totals({ thread: 1 }),
+    marker: "101.0",
+  });
+  live(
+    message(h.peer, CHANNEL, "what do you think", 21, [
+      ["e", theirs.id, "", "reply"],
+      ["p", h.viewer.pubkey],
+    ]),
+  );
+  await vi.advanceTimersByTimeAsync(4_000);
+  expect(h.relay.reads()).toHaveLength(reads + 1);
+  expect(h.relay.reads().at(-1)?.path).toBe("/me/activity?since=100.5");
 });
