@@ -303,6 +303,7 @@ test("an applied mark's returned row wins over replaying the mark", async () => 
 });
 
 test("a read asked for while owed marks go out runs after them", async () => {
+  vi.useFakeTimers();
   const { relay, store } = loaded();
   await store.sync();
   store.settleCarryover();
@@ -318,6 +319,7 @@ test("a read asked for while owed marks go out runs after them", async () => {
   // The owed retry is held while the send's read runs, and a read is asked
   // for meanwhile.
   relay.write(applied(1));
+  await vi.advanceTimersByTimeAsync(1_000);
   await vi.waitFor(() => expect(writes.waiting()).toBe(true));
   relay.read({ rows: [], marker: "102.0" });
   const asked = store.sync();
@@ -691,6 +693,7 @@ test("an unknown mark gives way to a later one for its scope applied in the same
 });
 
 test("an unknown mark stays owed when a later one for its scope does not cover it", async () => {
+  vi.useFakeTimers();
   const { relay, store } = loaded();
   await store.sync();
   store.settleCarryover();
@@ -713,7 +716,8 @@ test("an unknown mark stays owed when a later one for its scope does not cover i
     { type: "mark_through", target, messageId: hex("d") },
     { type: "mark_through", target, messageId: hex("e") },
   ]);
-  await vi.waitFor(() => expect(relay.writes()).toHaveLength(2));
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(relay.writes()).toHaveLength(2);
   expect(relay.writes()[1]?.body).toMatchObject({
     intents: [
       { type: "mark_read", message_id: hex("a") },
@@ -1422,6 +1426,7 @@ test("retain keeps a write in flight from restoring a lost channel's row, and st
 });
 
 test("retain keeps an owed retry in flight from coming back owed", async () => {
+  vi.useFakeTimers();
   const { relay, store, storage } = loaded([
     conversationRow(CHANNEL, { unread: false }),
   ]);
@@ -1437,6 +1442,7 @@ test("retain keeps an owed retry in flight from coming back owed", async () => {
   await sending;
   // The retry follows the read the send asked for.
   relay.write(unknown);
+  await vi.advanceTimersByTimeAsync(1_000);
   await vi.waitFor(() => expect(writes.waiting()).toBe(true));
   relay.read(firstPage([]));
   store.retain(() => false);
@@ -1753,4 +1759,23 @@ test("a mark made while a start adopts a closed window's marks goes after them",
       ],
     },
   ]);
+});
+
+test("marks close together share the read that brings their totals", async () => {
+  vi.useFakeTimers();
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const reads = relay.reads().length;
+  relay.read({ rows: [], totals: totals(), marker: "101.0" });
+  for (const id of ["a", "b", "c"]) {
+    relay.write(applied(1));
+    await store.send(
+      [markThrough].map((mark) => ({ ...mark, messageId: hex(id) })),
+    );
+  }
+  expect(relay.writes()).toHaveLength(3);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(relay.reads()).toHaveLength(reads + 1);
+  expect(store.snapshot().totals).toEqual(totals());
 });

@@ -99,6 +99,9 @@ const NO_INTENTS = "[]";
  * up to twice it with jitter, so replies close together share one read and
  * the people one message tags don't all read at once. */
 const UNLISTED_READ_MS = 2_000;
+/** The read that brings a mark's totals waits this long, so marks close
+ * together share one. */
+const WRITTEN_READ_MS = 1_000;
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
@@ -685,6 +688,7 @@ export class ActivityStore {
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private unlistedTimer: ReturnType<typeof setTimeout> | undefined;
+  private writtenTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
   /** The read in flight, until it has installed its answer: a write's
    * answer lands after it, never under a stale copy. */
@@ -1157,7 +1161,17 @@ export class ActivityStore {
       this.giveWay(replaced(batch, outcomes));
     };
     await this.serial(epoch, job, () => undefined);
-    void this.sync();
+    this.readWritten();
+  }
+
+  /** One `since` read soon brings the totals the marks sent meanwhile
+   * changed; their rows came back with each write. */
+  private readWritten() {
+    if (this.writtenTimer) return;
+    this.writtenTimer = setTimeout(() => {
+      this.writtenTimer = undefined;
+      void this.sync();
+    }, WRITTEN_READ_MS);
   }
 
   /** A retry still unknown after its one resend gives way to a newer mark
@@ -1332,6 +1346,7 @@ export class ActivityStore {
     this.storage.windows?.close(this.window);
     clearTimeout(this.retryTimer);
     clearTimeout(this.unlistedTimer);
+    clearTimeout(this.writtenTimer);
     this.lifetime.abort();
     this.pending.open();
     this.listeners.clear();
