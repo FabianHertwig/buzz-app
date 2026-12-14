@@ -37,7 +37,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
     id: "picker",
     title: "Mentions",
     order: -10,
-    placement: "end",
     component: ({
       session,
       scope,

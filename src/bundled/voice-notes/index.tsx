@@ -11,6 +11,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     id: "recorder",
     title: "Voice Notes",
     order: 10,
+    placement: "end",
     component: ({ session, disabled, capture, focus }) =>
       session.attachments && capture ? (
         <IconButton
