@@ -34,13 +34,17 @@ afterEach(() => {
 const CHANNEL = "other";
 const INSTALLS = 6;
 /** What the store saved; without `list`, only the flags (as after a clear). */
-const saved = (carried: boolean, list: boolean) => ({
+const saved = (list: boolean) =>
+  list
+    ? {
+        v: 1,
+        marker: "100.5",
+        rows: [conversationRow(CHANNEL, { unread: false, preview: hex("a") })],
+        totals: totals({}),
+      }
+    : undefined;
+const savedFlags = (carried: boolean) => ({
   v: 1,
-  ...(list && {
-    marker: "100.5",
-    rows: [conversationRow(CHANNEL, { unread: false, preview: hex("a") })],
-    totals: totals({}),
-  }),
   carried,
   mutesMoved: carried,
 });
@@ -147,7 +151,7 @@ function setup(carried: boolean, listReads = 10, savedList = true) {
     },
     {
       readStateFloor: () => 0,
-      activityStorage: memoryStorage(saved(carried, savedList)),
+      activityStorage: memoryStorage(saved(savedList), savedFlags(carried)),
       readStateStorage: {
         capture: async () => structuredClone(journal),
         async update(change) {

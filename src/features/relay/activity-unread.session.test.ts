@@ -25,8 +25,6 @@ const saved = (unread: boolean) => ({
   marker: "100.5",
   rows: [conversationRow(CHANNEL, { unread, preview: hex("a") })],
   totals: totals({ channel: unread ? 1 : 0 }),
-  carried: false,
-  mutesMoved: false,
 });
 
 /** A session on a relay that serves `/buzz/v1`, started from a saved list. */
@@ -80,6 +78,8 @@ function setup(storage = memoryStorage(saved(true))) {
     ...owner,
     relay,
     peer,
+    viewer,
+    relayKey,
     receive,
     snapshot,
     establish: (...args: Parameters<LiveCallbacks["established"]>) =>
@@ -177,4 +177,33 @@ it("a reconnect reads the relay list `since`, even when the stream resumed", asy
   await vi.advanceTimersByTimeAsync(10_000);
   expect(h.relay.reads()).toHaveLength(reads + 1);
   expect(h.relay.reads().at(-1)?.path).toBe("/me/activity?since=100.5");
+});
+
+it("only a mention bumps the live mention total, not a DM, agent chatter or attribution tag", () => {
+  const h = setup(memoryStorage(saved(false)));
+  const DM = "dm-channel";
+  h.receive([
+    roster(h.relayKey, DM, [h.viewer.pubkey, h.peer.pubkey], 10),
+    metadata(h.relayKey, DM, DM, 10, [["t", "dm"]]),
+  ]);
+  const mentions = () =>
+    h.session.relayActivity?.snapshot().totals?.mention ?? -1;
+  const live = (event: RelayEvent) =>
+    h.receive([event], { phase: "live", channelId: event.tags[0]?.[1] ?? "" });
+  const tagged = [["p", h.viewer.pubkey]];
+  // A DM p-tags its recipient.
+  live(message(h.peer, DM, "hi", 20, tagged));
+  // A message for agents is quiet, even when it tags you.
+  live(message(h.peer, CHANNEL, "x", 21, [...tagged, ["audience", "agents"]]));
+  // The relay's workflow output tags its owner for attribution only.
+  live(
+    message(h.relayKey, CHANNEL, "run", 22, [
+      ...tagged,
+      ["buzz:workflow", "true"],
+      ["buzz:workflow-owner", h.viewer.pubkey],
+    ]),
+  );
+  expect(mentions()).toBe(0);
+  live(message(h.peer, CHANNEL, "hey you", 23, tagged));
+  expect(mentions()).toBe(1);
 });

@@ -42,10 +42,19 @@ export type ActivityState = Readonly<{
   healed: boolean;
 }>;
 
+/** Whether the carryover and mute move ran, kept apart from the list: a
+ * corrupt or forgotten list never loses them, and they only ever turn on. */
+export interface ActivityFlagStorage {
+  load(): unknown;
+  save(value: unknown): void;
+}
+
 export interface ActivityStorage {
   load(): unknown;
   save(value: unknown): void;
+  /** Forgets the list only, never `flags`. */
   clear(): void;
+  flags: ActivityFlagStorage;
 }
 
 /** The first-page fill stops after this many pages; a list this long is
@@ -89,37 +98,36 @@ function retryAfter(response: Response, now: number) {
   return Number.isFinite(date) ? Math.max(0, date - now) : 0;
 }
 
-type Saved = Readonly<{
-  /** Absent when only the flags survived a `clear`. */
-  page: ActivityPage | undefined;
+/** The saved list, parsed again as a relay page, or undefined when it is
+ * missing or unreadable (the next start reads page one). */
+function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
+  try {
+    const raw = storage.load() as Record<string, unknown> | undefined;
+    if (raw?.v !== 1 || typeof raw.marker !== "string") return;
+    return parseActivityPage({
+      rows: raw.rows,
+      totals: raw.totals,
+      marker: raw.marker,
+    });
+  } catch {
+    return;
+  }
+}
+
+type Flags = Readonly<{
   carried: boolean;
   mutesMoved: boolean;
   healed: boolean;
 }>;
 
-/** The saved list, parsed again as a relay page, or undefined when it is
- * missing or unreadable (the next start reads page one). */
-function loadSaved(storage: ActivityStorage): Saved | undefined {
-  try {
-    const raw = storage.load() as Record<string, unknown> | undefined;
-    if (raw?.v !== 1) return;
-    const page =
-      typeof raw.marker === "string"
-        ? parseActivityPage({
-            rows: raw.rows,
-            totals: raw.totals,
-            marker: raw.marker,
-          })
-        : undefined;
-    return {
-      page,
-      carried: raw.carried === true,
-      mutesMoved: raw.mutesMoved === true,
-      healed: raw.healed === true,
-    };
-  } catch {
-    return;
-  }
+/** The saved flags; any that can't be read are off. */
+function loadFlags(storage: ActivityFlagStorage): Flags {
+  const raw = storage.load() as Record<string, unknown> | null | undefined;
+  return {
+    carried: raw?.carried === true,
+    mutesMoved: raw?.mutesMoved === true,
+    healed: raw?.healed === true,
+  };
 }
 
 export type ActivityStoreOptions = Readonly<{
@@ -237,6 +245,12 @@ class ActivityList {
       : this.conversationKey(intent.target.channelId);
   }
 
+  /** The preview of the row `intent` targets, if listed. */
+  previewOf(intent: ReadIntent) {
+    const key = this.targetKey(intent);
+    return key ? this.rows.get(key)?.preview : undefined;
+  }
+
   /** Applies `intent` to its row, if listed; returns the row before. */
   intend(intent: ReadIntent) {
     const key = this.targetKey(intent);
@@ -342,6 +356,14 @@ function replaced(
   return gone;
 }
 
+/** A message's `created_at`, when known here. */
+export type TimeOf = (messageId: string) => number | undefined;
+
+type MarkedAt = Readonly<{
+  createdAt: number | undefined;
+  shown: ActivityRow["preview"] | undefined;
+}>;
+
 /** Marks from `send` the relay has not answered yet: held until the
  * carryover settles (the contract's step 4), then in flight, or owed a
  * retry. Snapshots show them over the relay's rows, so a read never undoes
@@ -349,6 +371,9 @@ function replaced(
 class PendingMarks {
   shown: ReadIntent[] = [];
   private queued: ReadIntent[] = [];
+  /** Each `mark_through`'s message time, when known here, and its row's
+   * preview when it was made, which stands in only without that time. */
+  private readonly seen = new Map<ReadIntent, MarkedAt>();
   private release: (() => void) | undefined;
   gate: Promise<void>;
 
@@ -360,7 +385,13 @@ class PendingMarks {
         });
   }
 
-  add(intents: readonly ReadIntent[]) {
+  add(intents: readonly ReadIntent[], list: ActivityList, timeOf: TimeOf) {
+    for (const intent of intents)
+      if (intent.type === "mark_through")
+        this.seen.set(intent, {
+          createdAt: timeOf(intent.messageId),
+          shown: list.previewOf(intent),
+        });
     this.shown.push(...intents);
     this.queued.push(...intents);
   }
@@ -376,14 +407,33 @@ class PendingMarks {
   settle(intents: readonly ReadIntent[]) {
     const done = new Set(intents);
     this.shown = this.shown.filter((intent) => !done.has(intent));
+    for (const intent of done) this.seen.delete(intent);
   }
 
   /** `list`, or a copy of it with every pending mark applied. */
   over(list: ActivityList) {
     if (!this.shown.length) return list;
     const view = list.clone();
-    for (const intent of this.shown) view.intend(intent);
+    for (const intent of this.shown)
+      if (this.covers(intent, view)) view.intend(intent);
     return view;
+  }
+
+  /** A `mark_through` reads its row only while the row's preview is the
+   * message it marked, or older: a message that came after it, held or in
+   * flight, is still unread. Without the marked message's time, what the row
+   * showed when marked stands in for it. Seconds tie between different
+   * messages, so a tie with another message is newer. */
+  private covers(intent: ReadIntent, view: ActivityList) {
+    if (intent.type !== "mark_through") return true;
+    const preview = view.previewOf(intent);
+    if (!preview || preview.id === intent.messageId) return true;
+    const { createdAt, shown } = this.seen.get(intent) ?? {};
+    if (createdAt !== undefined) return preview.createdAt < createdAt;
+    return (
+      !!shown &&
+      (preview.id === shown.id || preview.createdAt < shown.createdAt)
+    );
   }
 
   open() {
@@ -395,6 +445,7 @@ class PendingMarks {
   clear() {
     this.shown = [];
     this.queued = [];
+    this.seen.clear();
   }
 }
 
@@ -451,12 +502,13 @@ export class ActivityStore {
     this.storage = storage;
     this.now = now ?? Date.now;
     this.random = random ?? Math.random;
-    const saved = loadSaved(storage);
-    this.list = new ActivityList(saved?.page);
-    this.status = saved?.page ? "ready" : "empty";
-    this.carried = saved?.carried ?? false;
-    this.mutesMoved = saved?.mutesMoved ?? false;
-    this.healed = saved?.healed ?? false;
+    const page = loadSaved(storage);
+    this.list = new ActivityList(page);
+    this.status = page ? "ready" : "empty";
+    const flags = loadFlags(storage.flags);
+    this.carried = flags.carried;
+    this.mutesMoved = flags.mutesMoved;
+    this.healed = flags.healed;
     this.carriedBefore = this.carried;
     this.pending = new PendingMarks(this.carried);
     this.confirmed = unreadKeys(this.list);
@@ -513,9 +565,18 @@ export class ActivityStore {
       marker: this.list.marker,
       rows: this.list.wire(),
       totals: this.list.totals,
-      carried: this.carried,
-      mutesMoved: this.mutesMoved,
-      healed: this.healed,
+    });
+  }
+
+  /** Saves the flags, keeping any another window saved on: an older window
+   * still holding them off never turns them back off. */
+  private persistFlags() {
+    const saved = loadFlags(this.storage.flags);
+    this.storage.flags.save({
+      v: 1,
+      carried: this.carried || saved.carried,
+      mutesMoved: this.mutesMoved || saved.mutesMoved,
+      healed: this.healed || saved.healed,
     });
   }
 
@@ -575,7 +636,9 @@ export class ActivityStore {
   private async readAndApply(): Promise<ActivityRow[]> {
     const epoch = this.epoch;
     const started = ++this.clock;
-    const list = this.list;
+    // A copy: what arrives meanwhile (`observe`) is replayed onto what the
+    // relay returned, never mixed into the list the read starts from.
+    const list = this.list.clone();
     const live: LiveSeen[] = [];
     this.live = live;
     try {
@@ -772,10 +835,11 @@ export class ActivityStore {
    * that is owed a retry, or that went out with another call's batch. */
   send = async (
     intents: readonly ReadIntent[],
+    timeOf: TimeOf = () => undefined,
   ): Promise<readonly IntentOutcome[]> => {
     const unknown = () => intents.map(() => "unknown" as const);
     if (this.closed || !intents.length) return unknown();
-    this.pending.add(intents);
+    this.pending.add(intents, this.list, timeOf);
     this.emit();
     await this.pending.gate;
     const batch = this.pending.take();
@@ -811,6 +875,8 @@ export class ActivityStore {
     if (!gone.size) return;
     this.pending.settle([...gone]);
     this.owed = this.owed.filter((intent) => !gone.has(intent));
+    // Subscribers may hold a snapshot that still shows them.
+    this.emit();
   }
 
   /** `carry_unread` and `set_state` only: never held, and each outcome comes
@@ -849,7 +915,7 @@ export class ActivityStore {
   settleCarryover() {
     if (this.closed || this.carried) return;
     this.carried = true;
-    this.persist();
+    this.persistFlags();
     this.pending.open();
     this.emit();
   }
@@ -857,7 +923,7 @@ export class ActivityStore {
   settleMutes() {
     if (this.closed || this.mutesMoved) return;
     this.mutesMoved = true;
-    this.persist();
+    this.persistFlags();
     this.emit();
   }
 
@@ -865,15 +931,15 @@ export class ActivityStore {
   settleHeal() {
     if (this.closed || this.healed) return;
     this.healed = true;
-    this.persist();
+    this.persistFlags();
     this.emit();
   }
 
   /** Access changed: forget the list. Reads and writes in flight are dropped
    * when they land, and the next read starts from page one. Whether the
-   * carryover, mute move and self-heal ran is kept, saved too: they are
-   * already on the relay, and running them again would carry stale NIP-RS
-   * unread. */
+   * carryover, mute move and self-heal ran is kept, and stays saved in its
+   * own key: they are already on the relay, and running them again would
+   * carry stale NIP-RS unread. */
   clear() {
     this.epoch++;
     this.list = new ActivityList();
@@ -884,13 +950,6 @@ export class ActivityStore {
     this.confirmed = new Set();
     this.wrote.clear();
     this.storage.clear();
-    const flags = {
-      carried: this.carried,
-      mutesMoved: this.mutesMoved,
-      healed: this.healed,
-    };
-    if (Object.values(flags).some(Boolean))
-      this.storage.save({ v: 1, ...flags });
     this.failures = 0;
     this.retryAt = 0;
     clearTimeout(this.retryTimer);
@@ -911,10 +970,9 @@ export class ActivityStore {
 export const createActivityStore = (options: ActivityStoreOptions) =>
   new ActivityStore(options);
 
-/** `localStorage` under one partition; a full or blocked store keeps the list
- * in memory only. */
-export function browserActivityStorage(scope: string): ActivityStorage {
-  const key = activityStorageKey(scope);
+/** One `localStorage` key; a full or blocked store keeps its value in memory
+ * only. */
+function localStorageKey(key: string) {
   return {
     load() {
       try {
@@ -923,7 +981,7 @@ export function browserActivityStorage(scope: string): ActivityStorage {
         return;
       }
     },
-    save(value) {
+    save(value: unknown) {
       try {
         localStorage.setItem(key, JSON.stringify(value));
       } catch {
@@ -931,32 +989,37 @@ export function browserActivityStorage(scope: string): ActivityStorage {
       }
     },
     clear() {
-      purgeActivityStorage(scope);
+      try {
+        localStorage.removeItem(key);
+      } catch {
+        // Unavailable storage holds nothing to forget.
+      }
     },
   };
 }
+
 const activityStorageKey = (scope: string) => `buzz-activity-v2:${scope}`;
+const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
+
+/** The list and its flags under one partition. */
+export function browserActivityStorage(scope: string): ActivityStorage {
+  const flags = localStorageKey(activityFlagsKey(scope));
+  return {
+    ...localStorageKey(activityStorageKey(scope)),
+    flags: { load: flags.load, save: flags.save },
+  };
+}
 
 /** Clear cache and an access refusal: forget the saved rows, previews and
  * marker, so the next connect reads page one, but keep whether the carryover,
  * mute move and self-heal ran, as `clear` does: running them again would
  * carry stale NIP-RS unread. */
 export function forgetActivityList(scope: string) {
-  const storage = browserActivityStorage(scope);
-  const saved = loadSaved(storage);
-  storage.clear();
-  if (!saved) return;
-  const flags = {
-    carried: saved.carried,
-    mutesMoved: saved.mutesMoved,
-    healed: saved.healed,
-  };
-  if (Object.values(flags).some(Boolean)) storage.save({ v: 1, ...flags });
+  browserActivityStorage(scope).clear();
 }
+
+/** Sign-out and partition erase: the list and its flags. */
 export function purgeActivityStorage(scope: string) {
-  try {
-    localStorage.removeItem(activityStorageKey(scope));
-  } catch {
-    // Unavailable storage holds nothing to forget.
-  }
+  localStorageKey(activityStorageKey(scope)).clear();
+  localStorageKey(activityFlagsKey(scope)).clear();
 }

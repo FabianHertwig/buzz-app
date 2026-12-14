@@ -1,5 +1,9 @@
 import { afterEach, expect, test, vi } from "vitest";
-import { browserActivityStorage, createActivityStore } from "./activity-store";
+import {
+  browserActivityStorage,
+  createActivityStore,
+  purgeActivityStorage,
+} from "./activity-store";
 import { relayPartition } from "./partition";
 import { purgeRelayCache } from "./partition-purge";
 import {
@@ -542,7 +546,8 @@ test("clear keeps the carryover, mute and heal flags, saved, for a restart", asy
   expect(store.readThisStart()).toBe(true);
   store.clear();
   expect(store.readThisStart()).toBe(false);
-  expect(storage.value).toEqual({
+  expect(storage.value).toBeUndefined();
+  expect(storage.flags.value).toEqual({
     v: 1,
     carried: true,
     mutesMoved: false,
@@ -557,10 +562,64 @@ test("clear keeps the carryover, mute and heal flags, saved, for a restart", asy
   expect(restarted.carriedBefore).toBe(true);
 });
 
+test("a corrupt saved list keeps the flags", () => {
+  const storage = memoryStorage(
+    { v: 1, marker: "1.0", rows: [{ kind: "channel" }], totals: totals() },
+    { v: 1, carried: true, mutesMoved: true },
+  );
+  const store = createActivityStore({ host: scriptedRelay().host, storage });
+  expect(store.snapshot()).toMatchObject({
+    status: "empty",
+    carried: true,
+    mutesMoved: true,
+  });
+});
+
+test("flags set before the list has a marker are saved", () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createActivityStore({ host: relay.host, storage });
+  store.settleCarryover();
+  store.settleMutes();
+  expect(storage.value).toBeUndefined();
+  const restarted = createActivityStore({ host: relay.host, storage });
+  expect(restarted.snapshot()).toMatchObject({
+    carried: true,
+    mutesMoved: true,
+  });
+});
+
+test.each([
+  ["carryover", "settleCarryover", "settleMutes"],
+  ["mute move", "settleMutes", "settleCarryover"],
+] as const)(
+  "a second window still holding the %s flag off never saves it back off",
+  (_, first, second) => {
+    const relay = scriptedRelay();
+    const storage = memoryStorage();
+    const older = createActivityStore({ host: relay.host, storage });
+    const newer = createActivityStore({ host: relay.host, storage });
+    newer[first]();
+    older[second]();
+    expect(storage.flags.value).toEqual({
+      v: 1,
+      carried: true,
+      mutesMoved: true,
+      healed: false,
+    });
+  },
+);
+
 test("an unknown mark gives way to a later one for its scope applied in the same drain", async () => {
+  vi.useFakeTimers();
   const { relay, store } = loaded();
   await store.sync();
   store.settleCarryover();
+  // A subscriber holds each snapshot, as a hook does, and a read backoff
+  // keeps the store from emitting again by itself.
+  store.subscribe(() => void store.snapshot());
+  relay.read({}, { status: 429, headers: { "retry-after": "3600" } });
+  await store.sync();
   const target = { channelId: CHANNEL };
   relay.write({
     outcomes: [{ status: "unknown", retryable: true }, "applied"],
@@ -629,6 +688,50 @@ const live = (id: string, createdAt: number) => ({
   own: false,
 });
 
+test("a second window still holding the heal flag off never saves it back off", () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const older = createActivityStore({ host: relay.host, storage });
+  const newer = createActivityStore({ host: relay.host, storage });
+  newer.settleHeal();
+  older.settleCarryover();
+  expect(storage.flags.value).toEqual({
+    v: 1,
+    carried: true,
+    mutesMoved: false,
+    healed: true,
+  });
+});
+
+/** Holds every read until `release`; `waiting` says one is held. */
+function holdReads(relay: ReturnType<typeof scriptedRelay>) {
+  const request = relay.host.request;
+  const held: (() => void)[] = [];
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined) await new Promise<void>((go) => held.push(go));
+    return request(path, body, signal);
+  };
+  return {
+    waiting: () => held.length > 0,
+    release: () => {
+      for (const go of held.splice(0)) go();
+    },
+  };
+}
+
+/** Reads, with `message` arriving while the read is in flight. */
+async function readDuring(
+  store: ReturnType<typeof createActivityStore>,
+  reads: ReturnType<typeof holdReads>,
+  message: ReturnType<typeof live>,
+) {
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.observe(message);
+  reads.release();
+  await reading;
+}
+
 /** CHANNEL's row as the relay answers it: read, with this preview. */
 const readRow = (id: string, createdAt: number) => ({
   ...conversationRow(CHANNEL, { unread: false }),
@@ -641,14 +744,8 @@ test("a live message that lands during a read stays applied after it", async () 
   ]);
   const reads = holdRequests(relay, "read");
   const unread = () => store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread;
-  /** Reads, with `message` arriving while the read is in flight. */
-  const during = async (message: ReturnType<typeof live>) => {
-    const reading = store.sync();
-    await vi.waitFor(() => expect(reads.waiting()).toBe(true));
-    store.observe(message);
-    reads.release();
-    await reading;
-  };
+  const during = (message: ReturnType<typeof live>) =>
+    readDuring(store, reads, message);
   // The first page was read before the message arrived.
   await during(live(hex("c"), 1796742900));
   expect(unread()).toBe(true);
@@ -682,7 +779,118 @@ test("a live message that lands during a read stays applied after it", async () 
   expect(unread()).toBe(true);
 });
 
-test("Clear cache forgets the saved list but keeps the carryover and mute flags", async () => {
+test("a held mark does not hide a message that arrives after it", async () => {
+  const { relay, store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  const row = (id: string) => store.snapshot().rows.get(id);
+  // The carryover has not settled, so the mark is held and shown.
+  void store.send([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: hex("a"),
+    },
+  ]);
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(false);
+  // A newer message arrives live.
+  store.observe(live(hex("c"), 1796742900));
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+  // A read that returns a newer preview for the marked row shows it too.
+  relay.read({
+    rows: [
+      { ...conversationRow(CHANNEL), preview: preview(hex("d"), 1796743000) },
+    ],
+    totals: totals({ channel: 1 }),
+    marker: "101.0",
+  });
+  await store.sync();
+  expect(row(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+test("a held mark through an older message leaves the row's newer preview unread", async () => {
+  // Scrolled up: the row shows hex("a") at 1796742805, and the reader marks
+  // through an earlier message.
+  const { store } = loaded([conversationRow(CHANNEL)]);
+  await store.sync();
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("9"),
+      },
+    ],
+    () => 1796742700,
+  );
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
+
+test("a held mark made before its row is listed reads the row once it arrives", async () => {
+  // The marked message (an agents message, say) is newer than the preview
+  // page one brings.
+  const relay = scriptedRelay();
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  void store.send(
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: hex("9"),
+      },
+    ],
+    () => 1796742900,
+  );
+  relay.read(firstPage([conversationRow(CHANNEL)]));
+  await store.sync();
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(false);
+});
+
+const preview = (id: string, createdAt: number) => ({
+  id,
+  pubkey: OTHER,
+  created_at: createdAt,
+});
+
+test("a read does not keep a phantom unread DM or drop a live one", async () => {
+  const dm = (unread: boolean) => conversationRow(DM, { kind: "dm", unread });
+  const relay = scriptedRelay();
+  relay.read(firstPage([dm(true)], { totals: totals({ dm: 1 }) }));
+  const store = createActivityStore({
+    host: relay.host,
+    storage: memoryStorage(),
+  });
+  await store.sync();
+  const reads = holdReads(relay);
+  const during = (message: ReturnType<typeof live>) =>
+    readDuring(store, reads, { ...message, channelId: DM });
+  const state = () => ({
+    unread: store.snapshot().rows.get(`dm:${DM}`)?.unread,
+    dm: store.snapshot().totals?.dm,
+  });
+  // Your own reply during a read answered from before it, which carries
+  // another change: the DM is read, with no phantom unread in the total.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals({ dm: 1 }),
+    marker: "101.0",
+  });
+  await during({ ...live(hex("e"), 1796743000), pubkey: ME, own: true });
+  expect(state()).toEqual({ unread: false, dm: 0 });
+  // Then a DM that arrives during a read answered from before it is neither
+  // lost from the row nor the total.
+  relay.read({
+    rows: [conversationRow(CHANNEL, { unread: false })],
+    totals: totals({ dm: 0 }),
+    marker: "102.0",
+  });
+  await during(live(hex("c"), 1796743100));
+  expect(state()).toEqual({ unread: true, dm: 1 });
+});
+
+test("Clear cache forgets the saved list but keeps the carryover, mute and heal flags", async () => {
   const values = new Map<string, string>();
   vi.stubGlobal("localStorage", {
     getItem: (key: string) => values.get(key) ?? null,
@@ -700,19 +908,17 @@ test("Clear cache forgets the saved list but keeps the carryover and mute flags"
     marker: "100.5",
     rows: [conversationRow(CHANNEL)],
     totals: totals({ channel: 1 }),
-    carried: true,
-    mutesMoved: false,
-    healed: true,
   });
+  storage.flags.save({ v: 1, carried: true, mutesMoved: false, healed: true });
   await purge();
-  expect(storage.load()).toEqual({
+  expect(storage.load()).toBe(null);
+  expect(storage.flags.load()).toEqual({
     v: 1,
     carried: true,
     mutesMoved: false,
     healed: true,
   });
-  // With neither flag set, nothing is left.
-  storage.save({ v: 1, marker: "1.0", rows: [], totals: totals() });
-  await purge();
-  expect(storage.load()).toBe(null);
+  // Erasing the partition forgets the flags too.
+  purgeActivityStorage(relayPartition(origin, ME));
+  expect(values.size).toBe(0);
 });

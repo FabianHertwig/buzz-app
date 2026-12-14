@@ -790,7 +790,7 @@
       "expect": []
     },
     {
-      "name": "C6 the relay does not list the thread",
+      "name": "C6 a thread the relay has no row for yet is still carried",
       "rows": [
         {
           "kind": "channel",
@@ -834,7 +834,15 @@
         }
       ],
       "expect_mutes": [],
-      "expect": []
+      "expect": [
+        {
+          "type": "carry_unread",
+          "target": {
+            "channel_id": "a5f83450-f4a9-41a6-8190-73d99d534a8e",
+            "root_id": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+          }
+        }
+      ]
     },
     {
       "name": "C7 mutes move first, only for listed conversations not muted yet",

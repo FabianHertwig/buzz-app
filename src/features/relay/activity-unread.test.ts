@@ -34,6 +34,7 @@ const inboxItem = (channelId: string, rootId?: string) =>
     target: rootId
       ? { kind: "thread", channelId, rootId }
       : { kind: "channel", channelId },
+    messageIds: [hex("e")],
     unreadCount: 1,
     manual: false,
   }) as unknown as InboxItem;
@@ -98,6 +99,7 @@ function nipRs() {
       dispose() {},
     }),
     markChannelRead: vi.fn(ok),
+    markTimelineRead: vi.fn(ok),
     markAllChannelsRead: vi.fn(async () => []),
     markUnreadLocal: vi.fn(ok),
     clearUnreadLocal: vi.fn(ok),
@@ -116,7 +118,7 @@ const ROWS = [
 async function setup(
   events: RelayEvent[] = [],
   rows: unknown[] = ROWS,
-  saved?: unknown,
+  savedFlags?: unknown,
 ) {
   const relay = scriptedRelay();
   relay.read({
@@ -127,13 +129,13 @@ async function setup(
   });
   const store = createActivityStore({
     host: relay.host,
-    storage: memoryStorage(saved),
+    storage: memoryStorage(undefined, savedFlags),
   });
   const sent: ReadIntent[][] = [];
   const send = store.send;
-  store.send = async (intents) => {
+  store.send = async (intents, timeOf) => {
     sent.push([...intents]);
-    return send(intents);
+    return send(intents, timeOf);
   };
   const base = nipRs();
   const byId = new Map(events.map((event) => [event.id, event]));
@@ -153,6 +155,28 @@ async function setup(
     loaded: () => store.sync(),
   };
 }
+
+test("reading an older message while scrolled up leaves the row's newer message unread", async () => {
+  // The unread row shows hex("a") at 1796742805; the reader reads an earlier
+  // message, held behind the carryover.
+  const older = message(peer, CHANNEL, "earlier", 1796742700);
+  const h = await setup(
+    [older],
+    [conversationRow(CHANNEL, { unread: true, preview: hex("a") })],
+  );
+  await h.loaded();
+  await h.unread.markTimelineRead(CHANNEL, [older.id]);
+  expect(h.sent).toEqual([
+    [
+      {
+        type: "mark_through",
+        target: { channelId: CHANNEL },
+        messageId: older.id,
+      },
+    ],
+  ]);
+  expect(h.store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+});
 
 test("before the list loads, NIP-RS answers unchanged", async () => {
   const h = await setup();
@@ -177,9 +201,10 @@ test("rows read on the relay leave the Inbox and thread list", async () => {
   expect(h.unread.inbox()).toBe(h.unread.inbox());
   const channel = { kind: "channel", channelId: CHANNEL } as const;
   expect(h.unread.snapshot(channel)).toBe(h.unread.snapshot(channel));
+  // The timeline is read; the one unread thread is the channel's attention.
   expect(h.unread.snapshot(channel).row).toEqual({
-    observedCount: 0,
-    attentionCount: 0,
+    observedCount: 1,
+    attentionCount: 1,
     threadCount: 1,
     markedCount: 0,
   });
@@ -359,10 +384,11 @@ test("a channel's top-level fields follow its relay row too", async () => {
       : local(target),
   );
   await h.loaded();
-  // Read on the relay, though local evidence shows 3: Mark as unread shows.
+  // The timeline is read on the relay, though local evidence shows 3: only
+  // the unread thread counts, not the local backlog.
   expect(
     h.unread.snapshot({ kind: "channel", channelId: CHANNEL }),
-  ).toMatchObject({ observedCount: 0, attentionCount: 0, manual: "none" });
+  ).toMatchObject({ observedCount: 1, attentionCount: 1, manual: "none" });
   // Unread on the relay with no local evidence: Mark as read shows, Escape
   // stops there, and an archived DM appears.
   // Coverage stays local: the timeline's reading gate and the community
@@ -676,4 +702,187 @@ test("one unsubscribe leaves the same listener on its other targets", async () =
   const live = liveMessage(message(peer, CHANNEL, "hello", 50), me.pubkey);
   if (live) h.store.observe(live);
   expect(listener).toHaveBeenCalled();
+});
+
+const threadItem = (id: string, rootId: string, messageIds: string[]) =>
+  ({
+    ...inboxItem(CHANNEL, rootId),
+    id,
+    messageIds,
+  }) as InboxItem;
+
+test("a mention that roots a read thread stays in the Inbox while its timeline row is unread", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: true }),
+      threadRow(ROOT_A, CHANNEL, { unread: false }),
+    ],
+  );
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      // The root itself mentions you, so it is a timeline message too.
+      threadItem("root-mention", ROOT_A, [ROOT_A, hex("e")]),
+      // Replies alone are read with their thread.
+      threadItem("replies", ROOT_A, [hex("e")]),
+    ],
+  });
+  await h.loaded();
+  expect(h.unread.inbox().items.map((item) => item.id)).toEqual([
+    "root-mention",
+  ]);
+});
+
+test("a reply whose root is unknown follows its thread row, not the timeline's", async () => {
+  const reply = message(peer, CHANNEL, "reply", 5, [
+    ["p", me.pubkey],
+    ["e", ROOT_A, "", "root"],
+    ["e", ROOT_A, "", "reply"],
+  ]);
+  const gone = message(peer, CHANNEL, "reply", 6, [
+    ["p", me.pubkey],
+    ["e", ROOT_B, "", "root"],
+    ["e", ROOT_B, "", "reply"],
+  ]);
+  const h = await setup(
+    [reply, gone],
+    [
+      conversationRow(CHANNEL, { unread: true }),
+      threadRow(ROOT_A, CHANNEL, { unread: true }),
+      threadRow(ROOT_B, CHANNEL, { unread: false }),
+    ],
+  );
+  const unknownRoot = (id: string, messageId: string) =>
+    ({
+      ...inboxItem(CHANNEL),
+      id,
+      target: { kind: "message", channelId: CHANNEL, messageId },
+      messageId,
+      messageIds: [messageId],
+      rootUnknown: true,
+    }) as InboxItem;
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [unknownRoot("unread", reply.id), unknownRoot("read", gone.id)],
+  });
+  await h.loaded();
+  expect(h.unread.inbox().items.map((item) => item.id)).toEqual(["unread"]);
+});
+
+test("an item led by a reply whose root is unknown stays while its timeline row is unread", async () => {
+  // A DM item holds an unread top-level message and a reply in a thread the
+  // relay lists as read; the reply leads the item.
+  const top = message(peer, DM, "top", 4);
+  const reply = message(peer, DM, "reply", 5, [
+    ["e", ROOT_B, "", "root"],
+    ["e", ROOT_B, "", "reply"],
+  ]);
+  const h = await setup(
+    [top, reply],
+    [
+      conversationRow(DM, { kind: "dm", unread: true }),
+      threadRow(ROOT_B, DM, { unread: false }),
+    ],
+  );
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      {
+        ...inboxItem(DM),
+        target: { kind: "channel", channelId: DM },
+        messageId: reply.id,
+        messageIds: [reply.id, top.id],
+        rootUnknown: true,
+      } as InboxItem,
+    ],
+  });
+  await h.loaded();
+  expect(h.unread.inbox().items).toHaveLength(1);
+});
+
+test("mark all read also clears muted rows whose mention still counts", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: false, muted: true }),
+      conversationRow(DM, { kind: "dm", unread: false, muted: true }),
+      threadRow(ROOT_B, CHANNEL, { unread: true, preview: hex("b") }),
+    ],
+  );
+  const local = h.base.snapshot.bind(h.base);
+  // The muted DM has no attention locally; the muted channel has one mention.
+  vi.spyOn(h.base, "snapshot").mockImplementation((target) =>
+    target.channelId === DM
+      ? { ...local(target), attentionCount: 0 }
+      : local(target),
+  );
+  await h.loaded();
+  await h.unread.markAllChannelsRead();
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL },
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
+test("a channel read also clears its muted threads whose mention still counts", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: false }),
+      { ...threadRow(ROOT_A, CHANNEL, { unread: false }), state: "muted" },
+    ],
+  );
+  await h.loaded();
+  await h.unread.markChannelRead(CHANNEL);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL },
+    { channelId: CHANNEL, rootId: ROOT_A },
+  ]);
+});
+
+test("an unread thread counts for its channel while the timeline is read", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(CHANNEL, { unread: false }),
+      threadRow(ROOT_A, CHANNEL, { unread: true }),
+      threadRow(ROOT_B, CHANNEL, { unread: true }),
+      conversationRow(DM, { kind: "dm", unread: false }),
+      threadRow(hex("5"), DM, { unread: false }),
+    ],
+  );
+  await h.loaded();
+  const channel = h.unread.snapshot({ kind: "channel", channelId: CHANNEL });
+  // Observed equals attention, so a channel is not bold for thread attention
+  // alone, and Mark as read, Escape and an archived DM see the thread.
+  expect(channel).toMatchObject({ observedCount: 2, attentionCount: 2 });
+  expect(channel.row).toMatchObject({ observedCount: 2, attentionCount: 2 });
+  expect(h.unread.snapshot({ kind: "channel", channelId: DM })).toMatchObject({
+    observedCount: 0,
+    attentionCount: 0,
+  });
+});
+
+test("mentions leave a channel's activity once its timeline is read on the relay", async () => {
+  const mention = {
+    channelId: CHANNEL,
+    messageId: hex("e"),
+    authorId: peer.pubkey,
+    createdAt: 5,
+    preview: "hi",
+  };
+  const h = await setup();
+  const local = h.base.activity.bind(h.base);
+  vi.spyOn(h.base, "activity").mockImplementation((channelId) => ({
+    ...local(channelId),
+    mentions: [{ ...mention, channelId }],
+  }));
+  await h.loaded();
+  // CHANNEL is read on the relay; the DM is unread.
+  expect(h.unread.activity(CHANNEL).mentions).toEqual([]);
+  expect(h.unread.activity(DM).mentions).toHaveLength(1);
 });

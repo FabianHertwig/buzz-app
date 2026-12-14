@@ -66,6 +66,7 @@ function fakeSession() {
   let listStatus = "loading";
   const unread = new Map<string, Partial<UnreadSnapshot>>();
   const activity = new Map<string, Partial<ThreadActivitySnapshot>>();
+  const activitySnapshots = new Map<string, ThreadActivitySnapshot>();
   let liveStatus = "connected";
   const ensure = vi.fn(async () => {});
   const prefs = signal(),
@@ -102,13 +103,22 @@ function fakeSession() {
       // One listener per channel, as the real capability holds them.
       subscribe: (_target: unknown, listener: () => void) =>
         rows.subscribe(() => listener()),
-      activity: (channelId: string) => ({
-        channelId,
-        items: [],
-        coverage: "observed",
-        freshness: "observed",
-        ...activity.get(channelId),
-      }),
+      // A snapshot keeps its identity until its evidence changes, as the
+      // real capability's does.
+      activity: (channelId: string) => {
+        let snapshot = activitySnapshots.get(channelId);
+        if (!snapshot) {
+          snapshot = {
+            channelId,
+            items: [],
+            coverage: "observed",
+            freshness: "observed",
+            ...activity.get(channelId),
+          } as ThreadActivitySnapshot;
+          activitySnapshots.set(channelId, snapshot);
+        }
+        return snapshot;
+      },
       ensure,
     },
   } as unknown as RelaySession;
@@ -152,6 +162,7 @@ function fakeSession() {
     },
     activity(id: string, snapshot: Partial<ThreadActivitySnapshot>) {
       activity.set(id, snapshot);
+      activitySnapshots.delete(id);
       rows.emit();
     },
     preferences(next: typeof preferences) {
@@ -851,4 +862,51 @@ it("on /buzz/v1, a left-out channel takes off only its unread mentions, once the
   fake.join("a", "c");
   // c's channel and thread rows go, and two of its three mentions.
   expect(published()).toEqual({ unread: true, attention: 1 });
+});
+
+it("on /buzz/v1, a left-out solo chat's mentions come off too", () => {
+  const state = relayState(relayTotals({ solo: 1, mention: 3 }), [
+    { kind: "solo", channelId: "s", unread: true },
+  ]);
+  const scope = {
+    counts: () => false,
+    mentions: (id: string) => (id === "s" ? 2 : 0),
+  };
+  expect(relayCommunityUnread(state, scope)).toEqual({
+    unread: true,
+    attention: 1,
+  });
+});
+
+it("on /buzz/v1, a left-out channel's mentions come off once its evidence arrives", () => {
+  const fake = fakeSession();
+  const state: ActivityState = {
+    status: "ready",
+    totals: relayTotals({ channel: 1, mention: 1 }),
+    carried: true,
+    mutesMoved: true,
+    healed: true,
+    rows: new Map([
+      [
+        "channel:c",
+        {
+          kind: "channel",
+          id: "c",
+          channelId: "c",
+          unread: true,
+        } as ActivityRow,
+      ],
+    ]),
+  };
+  Object.assign(fake.session, {
+    relayActivity: { snapshot: () => state, subscribe: () => () => {} },
+  });
+  const published = observe(fake, (id) => id === "a");
+  fake.join("a", "c");
+  // The relay's list loaded before the repair filled c: nothing to subtract.
+  expect(published()).toEqual({ unread: true, attention: 1 });
+  // The repair finds c's mention. No relay, preference or roster change.
+  const mention = { channelId: "c", messageId: "m", authorId: "p" };
+  fake.activity("c", { mentions: [mention as never] });
+  expect(published()).toEqual({ unread: false, attention: 0 });
 });

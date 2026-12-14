@@ -157,6 +157,9 @@ test.each(vectors.carry.map((vector) => [vector.name, vector] as const))(
         vector.channels.map((entry) => ({ id: entry.id, dm: entry.dm })),
       confirmed: () => true,
       muted: () => muted,
+      // The vectors' NIP-RS evidence decides every channel, so no relay
+      // preview is ever weighed against the viewer.
+      viewer: "",
     };
     expect(muteIntents(muted, store).map(intentWire)).toEqual(
       vector.expect_mutes,
@@ -167,14 +170,15 @@ test.each(vectors.carry.map((vector) => [vector.name, vector] as const))(
 
 const READ = 1796742805;
 const savedList = (flags: Record<string, boolean>) =>
-  memoryStorage({
-    v: 1,
-    marker: "1.0",
-    rows: [conversationRow(CHANNEL), conversationRow(DM, { kind: "dm" })],
-    totals: totals({ channel: 1, dm: 1 }),
-    mutesMoved: true,
-    ...flags,
-  });
+  memoryStorage(
+    {
+      v: 1,
+      marker: "1.0",
+      rows: [conversationRow(CHANNEL), conversationRow(DM, { kind: "dm" })],
+      totals: totals({ channel: 1, dm: 1 }),
+    },
+    { v: 1, mutesMoved: true, ...flags },
+  );
 
 function healSource(
   status: "reconciled" | "error" = "reconciled",
@@ -225,7 +229,7 @@ test("on a later start the heal waits out its jitter, marks once and is saved", 
     ],
   ]);
   expect(store.snapshot().healed).toBe(true);
-  expect(storage.value).toMatchObject({ carried: true, healed: true });
+  expect(storage.flags.value).toMatchObject({ carried: true, healed: true });
   await heal.run();
   const restarted = createActivityStore({ host: relay.host, storage });
   relay.read(since);
