@@ -700,9 +700,15 @@ pub fn policies(slots: &[SecretSlot]) -> Vec<(String, String)> {
 
 /// One slot's saved row as a form saw it: what a later save of that slot
 /// must still find. Other rows may change freely.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Fingerprint(Seen);
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The digest covers the value, so it is never printed.
+impl std::fmt::Debug for Fingerprint {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Fingerprint(..)")
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
 enum Seen {
     /// The row's key and value; `None` when it has none.
     Row(Option<[u8; 32]>),

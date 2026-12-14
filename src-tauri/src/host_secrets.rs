@@ -1461,7 +1461,8 @@ pub(crate) async fn plugin_host_secret_submit<R: Runtime>(
 }
 
 /// A submission's token and value, checked where it arrived. Only a valid
-/// value is copied, once, into memory this process clears.
+/// value is copied, once, into memory this process clears. The webview's and
+/// the IPC layer's own copies of the body are freed without being cleared.
 fn submitted<'a>(
     body: &tauri::ipc::InvokeBody,
     headers: &'a tauri::http::HeaderMap,
