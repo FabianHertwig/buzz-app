@@ -936,6 +936,40 @@ test("a write answered after a read moved the marker is read again from where it
   expect(store.snapshot().totals?.channel).toBe(1);
 });
 
+test("a write sent while page one loads, answered after it, reads page one again", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  store.clear();
+  const old = conversationRow(DM, { kind: "dm", unread: false });
+  const flagged = conversationRow(DM, { kind: "dm" });
+  const writes = holdWrites(relay);
+  relay.write(applied(1, [old]));
+  const sending = store.send([
+    { type: "mark_through", target: { channelId: DM }, messageId: hex("a") },
+  ]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // The POST commits, another device flags the DM, and page one lists the
+  // flag under a marker past it before the POST's answer lands.
+  relay.read(firstPage([flagged], { marker: "101.0" }));
+  void store.sync();
+  // The held mark shows over the flag meanwhile; the read installs anyway.
+  await vi.waitFor(() => expect(relay.reads()).toHaveLength(2));
+  relay.read(firstPage([flagged], { marker: "102.0" }));
+  writes.release();
+  await sending;
+  await vi.waitFor(() =>
+    expect(relay.reads().map((read) => read.path)).toEqual([
+      "/me/activity?limit=500",
+      "/me/activity?limit=500",
+      "/me/activity?limit=500",
+    ]),
+  );
+  await vi.waitFor(() =>
+    expect(store.snapshot().rows.get(`dm:${DM}`)?.unread).toBe(true),
+  );
+});
+
 test("a write answered while a read is in flight lands over what the read returns", async () => {
   const { relay, store } = loaded();
   await store.sync();

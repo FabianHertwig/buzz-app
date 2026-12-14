@@ -842,11 +842,11 @@ export class ActivityStore {
    * since it was sent may hold a newer change to one of them, such as another
    * device's flag, under a marker past it, so the next `since` would skip it.
    * Going back to the marker the write was sent at re-delivers it; rows are
-   * idempotent. With no marker then, nothing was listed to be newer. */
+   * idempotent. Sent with no marker, as page one was loading, going back
+   * means reading page one again. */
   private rewind(marker: string | null) {
     // No marker now is already the furthest back: page one comes next.
-    if (marker === null || this.list.marker === null) return;
-    if (this.list.marker === marker) return;
+    if (this.list.marker === null || this.list.marker === marker) return;
     this.list.marker = marker;
     void this.sync();
   }
