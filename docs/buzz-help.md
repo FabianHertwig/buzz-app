@@ -388,7 +388,8 @@ and `raw.githubusercontent.com` for public listings.
 The Marketplace also lists the plugins in the community's own store. To put one
 there, add your plugin from a folder, then choose **Submit to community store**
 from its menu in **Manage plugins**. The community's owner approves or declines
-it in the Marketplace under **Waiting for approval**.
+it in the Marketplace under **Waiting for approval**, or at the top of
+**Activity**, where each waiting plugin has **Approve** and **Decline**.
 
 The Notes reader is no longer bundled. When it becomes available in the
 Marketplace, install and enable it on desktop to restore **Shared notes**.

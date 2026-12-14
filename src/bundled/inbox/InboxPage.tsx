@@ -21,6 +21,7 @@ import type { Navigation } from "../../features/navigation/controller";
 import type { NavigationScope } from "../../features/navigation/targets";
 import type { PageNavigation } from "../../features/navigation/service";
 import { reactionRows } from "./reaction-rows";
+import { StoreApprovals } from "./StoreApprovals";
 import { routeOf } from "./route";
 import {
   hasUnread,
@@ -1116,6 +1117,7 @@ function InboxList({
               });
             }}
           >
+            <StoreApprovals session={session} />
             {!rows.length &&
               (inbox.status === "ready" || feed.status === "ready") &&
               !loading &&

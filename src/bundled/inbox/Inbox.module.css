@@ -195,3 +195,52 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+
+.approvals {
+  list-style: none;
+  margin: 0;
+  padding: 0 var(--space-row-gap) var(--space-2);
+}
+
+.approval {
+  display: flex;
+  min-width: 0;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius-row);
+  background: var(--interaction-selected);
+}
+
+.approval + .approval {
+  margin-top: var(--space-1);
+}
+
+.approvalText {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: var(--space-1);
+}
+
+.approvalTime,
+.approvalNote {
+  color: var(--text-subtle);
+}
+
+.approvalTime {
+  margin-inline-start: var(--space-2);
+}
+
+.approvalManifest {
+  max-block-size: 16rem;
+  margin: var(--space-1) 0 0;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.approvalActions {
+  display: flex;
+  flex-shrink: 0;
+  gap: var(--space-2);
+}

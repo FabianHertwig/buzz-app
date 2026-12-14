@@ -41,6 +41,15 @@ const tag = (event: StoreEvent, name: string) =>
 const address = (store: Store) =>
   `${ANNOUNCEMENT}:${store.announcement.pubkey}:${STORE}`;
 
+/** Everything sent to a store and decided in it, for a live view of what waits. */
+export const storeActivity = (store: Store) => [
+  {
+    kinds: [SUBMISSION, MERGED, DECLINED],
+    "#a": [address(store)],
+    limit: MAX_SUBMISSIONS * 3,
+  },
+];
+
 const deletes = (deletion: StoreEvent, announcement: StoreEvent) =>
   deletion.kind === 5 &&
   deletion.pubkey === announcement.pubkey &&
