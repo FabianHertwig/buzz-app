@@ -290,22 +290,21 @@ const unreadThreads = (base: UnreadCapability, channelId: string) =>
 const threadStored = (state: ReadState, channelId: string, rootId: string) =>
   effectiveFrontier(state, `thread:${rootId}`, channelId) !== undefined;
 
-/** `set_state` for each conversation the relay lists, other than a thread,
- * whose muted flag differs from sidebar preferences: muted where preferences
- * mute it, default where they do not. Preferences are what this client
- * follows, so the relay row is brought to them, in both directions. */
+/** `set_state` muted for each conversation the relay lists, other than a
+ * thread, that sidebar preferences mute and its row does not. Never default:
+ * a mute the relay holds that preferences lack was set elsewhere (the phone
+ * writes it only to the relay), and the move must not undo it. */
 export function muteIntents(
   muted: ReadonlySet<string>,
   store: ActivityStore,
 ): SetState[] {
   return [...store.snapshot().rows.values()]
-    .filter(
-      (row) => row.kind !== "thread" && muted.has(row.channelId) !== row.muted,
-    )
+    .filter((row) => row.kind !== "thread" && muted.has(row.channelId))
+    .filter((row) => !row.muted)
     .map((row) => ({
       type: "set_state",
       target: { channelId: row.channelId },
-      state: muted.has(row.channelId) ? "muted" : "default",
+      state: "muted",
     }));
 }
 
@@ -452,14 +451,16 @@ function refreshFor(moved: false | "evidence", store: ActivityStore) {
   return moved === "evidence" ? store.sync() : Promise.resolve();
 }
 
-/** After mutes have moved, sidebar preferences stay the source of truth for
- * mute: on each trigger the relay's listed rows are brought to them with
- * `set_state` (`muteIntents`), in both directions. The preference is still
- * written, so the NIP-RS path keeps working; the relay never writes back to
- * it here. Nothing is remembered between runs, so a change made while this
- * client was closed, or one whose outcome was lost with it, is found in the
- * rows. A write whose outcome is unknown is sent again after a backoff, and
- * one more trigger meanwhile waits for it. */
+/** After mutes have moved, the relay's mute is the one that stays: a row the
+ * relay lists as muted is never set back to default because sidebar
+ * preferences differ (they may simply never have heard of a mute set
+ * elsewhere). Only a change made to preferences here, after this follower
+ * first saw them, is sent with `set_state`, and only for a conversation whose
+ * row is not already as the change wants it. What the preferences held when
+ * first seen is the baseline each change is measured from; it moves forward
+ * per channel once the relay has answered. A change whose outcome is unknown
+ * is sent again after a backoff. The preference is still written, so the
+ * NIP-RS path keeps working; the relay never writes back to it here. */
 export function followMutes(
   store: ActivityStore,
   muted: () => ReadonlySet<string> | undefined,
@@ -482,10 +483,13 @@ class MuteFollower {
   private running = false;
   private again = false;
   private failures = 0;
-  /** The state the relay refused (blocked or invalid) for a channel whose
-   * row still differs from preferences: asked again only when preferences
-   * change, so a row that cannot change is not written on every run. */
-  private refused = new Map<string, SetState["state"]>();
+  /** The preference mutes as last seen settled: first seen, then moved
+   * forward channel by channel as changes are sent or found already so. */
+  private baseline: Set<string> | undefined;
+  /** Channels whose last write's outcome is unknown: the relay may hold
+   * either state, so each is checked against its row until one is known,
+   * even when preferences have gone back to the baseline. */
+  private readonly unsettled = new Set<string>();
   private waiting: ReturnType<typeof setTimeout> | undefined;
   private closed = false;
 
@@ -511,23 +515,53 @@ class MuteFollower {
     clearTimeout(this.waiting);
   }
 
-  /** The writes that bring the relay's rows to preferences, once both are
-   * known and mutes have moved. */
+  private settle(channelId: string, state: SetState["state"]) {
+    this.unsettled.delete(channelId);
+    if (state === "muted") this.baseline?.add(channelId);
+    else this.baseline?.delete(channelId);
+  }
+
+  /** The writes for preference changes since the baseline, once the relay's
+   * rows are known and mutes have moved. */
   private changes() {
     const muted = this.muted();
-    if (!muted || !relayListsMoved(this.store.snapshot())) return [];
-    const differing = muteIntents(muted, this.store);
-    this.refused = new Map(
-      differing
-        .filter(
-          (change) =>
-            this.refused.get(change.target.channelId) === change.state,
-        )
-        .map((change) => [change.target.channelId, change.state]),
+    if (!muted) return [];
+    this.baseline ??= new Set(muted);
+    const snapshot = this.store.snapshot();
+    if (!relayListsMoved(snapshot)) return [];
+    const rows = [...snapshot.rows.values()];
+    this.dropUnlisted(muted, rows);
+    return rows.flatMap((row) => this.change(row, muted));
+  }
+
+  /** An unmute made here for a conversation the relay lists no row for needs
+   * no write: it has no mute to undo, and a row that comes later may carry one
+   * set elsewhere, which this change must not undo. A mute stays owed. */
+  private dropUnlisted(
+    muted: ReadonlySet<string>,
+    rows: readonly ActivityRow[],
+  ) {
+    const listed = new Set(
+      rows.filter((row) => row.kind !== "thread").map((row) => row.channelId),
     );
-    return differing.filter(
-      (change) => !this.refused.has(change.target.channelId),
-    );
+    for (const channelId of this.baseline ?? [])
+      if (!muted.has(channelId) && !listed.has(channelId))
+        this.baseline?.delete(channelId);
+  }
+
+  /** The write for one row's preference change, if it has one. A change the
+   * row already shows needs no write and settles at once. */
+  private change(row: ActivityRow, muted: ReadonlySet<string>): SetState[] {
+    const { channelId } = row;
+    const wanted = muted.has(channelId);
+    const changed =
+      wanted !== this.baseline?.has(channelId) || this.unsettled.has(channelId);
+    if (row.kind === "thread" || !changed) return [];
+    const state = wanted ? "muted" : "default";
+    if (wanted !== row.muted)
+      return [{ type: "set_state", target: { channelId }, state }];
+    this.settle(channelId, state);
+    return [];
   }
 
   private start(changes: readonly SetState[]) {
@@ -543,13 +577,17 @@ class MuteFollower {
   private async send(changes: readonly SetState[]) {
     const outcomes = await this.store.carry(changes).catch(() => []);
     if (this.closed) return;
-    const lost = (index: number) =>
-      !outcomes[index] || outcomes[index] === "unknown";
-    changes.forEach((change, index) => {
-      if (outcomes[index] === "blocked" || outcomes[index] === "invalid")
-        this.refused.set(change.target.channelId, change.state);
+    let lost = false;
+    changes.forEach(({ target, state }, index) => {
+      const outcome = outcomes[index];
+      if (outcome && outcome !== "unknown")
+        this.settle(target.channelId, state);
+      else {
+        lost = true;
+        this.unsettled.add(target.channelId);
+      }
     });
-    if (!changes.some((_, index) => lost(index))) {
+    if (!lost) {
       this.failures = 0;
       return;
     }

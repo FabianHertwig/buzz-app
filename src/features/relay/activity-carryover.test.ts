@@ -3,12 +3,11 @@ import {
   carryIntents,
   createCarryover,
   evidenceReady,
-  followMutes,
   nipRsSettled,
   type CarryoverSource,
 } from "./activity-carryover";
-import type { IntentOutcome } from "./activity-api";
 import { type ActivityStore, createActivityStore } from "./activity-store";
+import { loadedStore, QUIET, rows } from "./activity-carryover-fixture";
 import {
   applied,
   CHANNEL,
@@ -26,8 +25,6 @@ import { EMPTY_READ_STATE, type ReadState } from "./read-state-model";
 import type { UnreadCapability, UnreadSnapshot } from "./unread";
 
 afterEach(() => vi.useRealTimers());
-
-const QUIET = "b1c2d3e4-f5a6-4b7c-8d9e-0f1a2b3c4d5e";
 
 type Evidence = Readonly<{
   sampled?: true | undefined;
@@ -113,21 +110,6 @@ function source(
   };
 }
 
-async function loadedStore(rows: unknown[]) {
-  const relay = scriptedRelay();
-  const storage = memoryStorage();
-  relay.read({ rows, totals: totals(), next: null, marker: "1.0" });
-  const store = createActivityStore({ host: relay.host, storage });
-  await store.sync();
-  return { relay, store, storage };
-}
-
-const rows = [
-  conversationRow(CHANNEL, { unread: false }),
-  conversationRow(DM, { kind: "dm", unread: false }),
-  conversationRow(QUIET, { unread: false }),
-  threadRow(ROOT, CHANNEL, { unread: false }),
-];
 // CHANNEL and DM have NIP-RS state; QUIET has none.
 const stored: ReadState = {
   frontiers: { [CHANNEL]: 5, [DM]: 5 },
@@ -168,8 +150,13 @@ test("a listed thread with no relay row yet is carried", async () => {
   ]);
 });
 
-test("mutes move first, then the carryover, each once", async () => {
-  const { relay, store } = await loadedStore(rows);
+test("mutes move first, then the carryover, each once, and a relay mute preferences lack stays", async () => {
+  // CHANNEL is muted on the relay only (set elsewhere): the move sends DM's
+  // mute from preferences and never a default for CHANNEL.
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { unread: false, muted: true }),
+    ...rows.slice(1),
+  ]);
   const base = nipRs({ [CHANNEL]: true });
   const carryover = createCarryover(source(base, stored, new Set([DM])), store);
   relay.write(applied(1));
@@ -252,58 +239,6 @@ test("an unknown outcome is sent again; still unknown, the carryover backs off",
   await carryover.run();
   expect(sent()).toEqual([2, 1, 1, 2]);
   expect(store.snapshot().carried).toBe(true);
-});
-
-test("a mute or unmute after the move is sent as set_state", async () => {
-  const { relay, store } = await loadedStore([
-    conversationRow(CHANNEL, { muted: true }),
-    conversationRow(DM, { kind: "dm" }),
-  ]);
-  store.settleMutes();
-  let muted = new Set([CHANNEL]);
-  const changed = followMutes(store, () => muted);
-  relay.write(applied(2));
-  muted = new Set([DM]);
-  changed();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    {
-      intents: [
-        {
-          type: "set_state",
-          target: { channel_id: CHANNEL },
-          state: "default",
-        },
-        { type: "set_state", target: { channel_id: DM }, state: "muted" },
-      ],
-    },
-  ]);
-});
-
-test("a mute change made while the move runs is sent once it is done", async () => {
-  const { relay, store } = await loadedStore([
-    conversationRow(CHANNEL, { muted: true }),
-  ]);
-  let muted = new Set([CHANNEL]);
-  const changed = followMutes(store, () => muted);
-  // Unmuted before the move settles: nothing goes yet.
-  muted = new Set();
-  changed();
-  store.settleMutes();
-  relay.write(applied(1));
-  changed();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    {
-      intents: [
-        {
-          type: "set_state",
-          target: { channel_id: CHANNEL },
-          state: "default",
-        },
-      ],
-    },
-  ]);
 });
 
 test("NIP-RS is settled once a fetch has loaded it, or when the relay has no NIP-RS", () => {
@@ -878,239 +813,4 @@ test("an account with no NIP-RS state moves without waiting for evidence", async
   await createCarryover(source(base, EMPTY_READ_STATE, new Set()), store).run();
   expect(relay.writes()).toEqual([]);
   expect(store.snapshot().carried).toBe(true);
-});
-
-test("a mute whose outcome is unknown is sent again after a backoff", async () => {
-  vi.useFakeTimers();
-  const { relay, store } = await loadedStore(rows);
-  store.settleMutes();
-  let muted = new Set<string>();
-  const changed = followMutes(
-    store,
-    () => muted,
-    () => 1,
-  );
-  const unknown = { status: "unknown", retryable: true };
-  relay.write({ outcomes: [unknown] });
-  for (let read = 0; read < 4; read++)
-    relay.read({ rows: [], totals: null, marker: "1.0" });
-  muted = new Set([CHANNEL]);
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes()).toHaveLength(1);
-  // Another trigger during the backoff sends nothing.
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes()).toHaveLength(1);
-  // After it, the same mute goes again, and once applied it is not resent.
-  relay.write(applied(1));
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    {
-      intents: [
-        { type: "set_state", target: { channel_id: CHANNEL }, state: "muted" },
-      ],
-    },
-    {
-      intents: [
-        { type: "set_state", target: { channel_id: CHANNEL }, state: "muted" },
-      ],
-    },
-  ]);
-  changed();
-  await vi.advanceTimersByTimeAsync(5000);
-  expect(relay.writes()).toHaveLength(2);
-  changed.dispose();
-});
-
-test("a mute reversed while its outcome is unknown is sent again as reversed", async () => {
-  vi.useFakeTimers();
-  const { relay, store } = await loadedStore(rows);
-  store.settleMutes();
-  let muted = new Set<string>();
-  const changed = followMutes(
-    store,
-    () => muted,
-    () => 1,
-  );
-  // The relay applied the mute but the answer was lost; the read that follows
-  // the write shows the mute.
-  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
-  relay.read({
-    rows: [conversationRow(CHANNEL, { muted: true })],
-    totals: totals(),
-    marker: "1.1",
-  });
-  for (let read = 0; read < 3; read++)
-    relay.read({ rows: [], totals: null, marker: "1.1" });
-  muted = new Set([CHANNEL]);
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  // Unmuted during the backoff: the relay row says muted, so it is unmuted.
-  muted = new Set();
-  changed();
-  relay.write(applied(1));
-  await vi.advanceTimersByTimeAsync(2000);
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    {
-      intents: [
-        { type: "set_state", target: { channel_id: CHANNEL }, state: "muted" },
-      ],
-    },
-    {
-      intents: [
-        {
-          type: "set_state",
-          target: { channel_id: CHANNEL },
-          state: "default",
-        },
-      ],
-    },
-  ]);
-  // Applied, so it is not sent again.
-  await vi.advanceTimersByTimeAsync(10_000);
-  expect(relay.writes()).toHaveLength(2);
-  changed.dispose();
-});
-
-const setState = (channel: string, state: "muted" | "default") => ({
-  type: "set_state",
-  target: { channel_id: channel },
-  state,
-});
-
-test("a follower brings relay rows to preferences in both directions, once", async () => {
-  // A client that wrote preferences but not set_state, while this one was
-  // closed, unmuted CHANNEL and muted DM; QUIET agrees; threads are skipped.
-  const { relay, store } = await loadedStore([
-    conversationRow(CHANNEL, { muted: true }),
-    conversationRow(DM, { kind: "dm" }),
-    conversationRow(QUIET, { muted: true }),
-    threadRow(ROOT, DM),
-  ]);
-  store.settleMutes();
-  const changed = followMutes(store, () => new Set([DM, QUIET]));
-  relay.write(applied(2));
-  changed();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    { intents: [setState(CHANNEL, "default"), setState(DM, "muted")] },
-  ]);
-  // The rows now agree: another trigger sends nothing.
-  changed();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(relay.writes()).toHaveLength(1);
-  changed.dispose();
-});
-
-test("a restart reconciles a mute whose outcome was unknown when the last session ended", async () => {
-  vi.useFakeTimers();
-  const { relay, store, storage } = await loadedStore(rows);
-  store.settleMutes();
-  const first = followMutes(
-    store,
-    () => new Set([CHANNEL]),
-    () => 1,
-  );
-  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
-  relay.read({ rows: [], totals: null, marker: "1.0" });
-  first();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes()).toHaveLength(1);
-  // The client quits; what it had in memory is lost, and the relay row
-  // still shows the channel unmuted.
-  first.dispose();
-  relay.read({ rows, totals: totals(), next: null, marker: "1.0" });
-  const restarted = createActivityStore({ host: relay.host, storage });
-  relay.write(applied(1));
-  const second = followMutes(restarted, () => new Set([CHANNEL]));
-  // The saved list is not what the relay lists now: nothing goes before a read.
-  second();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes()).toHaveLength(1);
-  await restarted.sync();
-  second();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    { intents: [setState(CHANNEL, "muted")] },
-    { intents: [setState(CHANNEL, "muted")] },
-  ]);
-  second.dispose();
-});
-
-test("an unmute is sent once, not again as time passes", async () => {
-  vi.useFakeTimers();
-  const { relay, store } = await loadedStore([
-    conversationRow(CHANNEL, { muted: true }),
-  ]);
-  store.settleMutes();
-  let muted = new Set([CHANNEL]);
-  const changed = followMutes(
-    store,
-    () => muted,
-    () => 1,
-  );
-  relay.write(applied(1));
-  muted = new Set();
-  changed();
-  await vi.advanceTimersByTimeAsync(20 * 60_000);
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    { intents: [setState(CHANNEL, "default")] },
-  ]);
-  changed.dispose();
-});
-
-test("a change the relay refuses is not sent again until preferences change", async () => {
-  vi.useFakeTimers();
-  const { relay, store } = await loadedStore(rows);
-  store.settleMutes();
-  let muted = new Set([CHANNEL]);
-  const changed = followMutes(
-    store,
-    () => muted,
-    () => 1,
-  );
-  relay.write({ outcomes: ["blocked"], rows: [] });
-  for (let read = 0; read < 4; read++)
-    relay.read({ rows: [], totals: null, marker: "1.0" });
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  changed();
-  await vi.advanceTimersByTimeAsync(10 * 60_000);
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes()).toHaveLength(1);
-  // Another channel's change still goes, without the refused one.
-  muted = new Set([CHANNEL, DM]);
-  relay.write(applied(1));
-  changed();
-  await vi.advanceTimersByTimeAsync(0);
-  expect(relay.writes().map((request) => request.body)).toEqual([
-    { intents: [setState(CHANNEL, "muted")] },
-    { intents: [setState(DM, "muted")] },
-  ]);
-  changed.dispose();
-});
-
-test("a mute follower disposed while a mute is in flight schedules no retry", async () => {
-  vi.useFakeTimers();
-  let answer: ((outcomes: IntentOutcome[]) => void) | undefined;
-  const store = {
-    snapshot: () => ({
-      mutesMoved: true,
-      refreshed: true,
-      status: "ready",
-      rows: new Map([["channel:c", { kind: "channel", channelId: CHANNEL }]]),
-    }),
-    carry: () =>
-      new Promise<IntentOutcome[]>((resolve) => {
-        answer = resolve;
-      }),
-  } as unknown as ActivityStore;
-  const changed = followMutes(store, () => new Set([CHANNEL]));
-  changed();
-  changed.dispose();
-  answer?.(["unknown"]);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(vi.getTimerCount()).toBe(0);
 });
