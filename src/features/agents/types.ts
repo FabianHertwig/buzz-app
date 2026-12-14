@@ -2129,11 +2129,11 @@ export type Agents = {
    * of that session, ending with the turn that message `event` (its id)
    * began, steered or was posted in, so it knows what it knew then and
    * nothing later. The session in `source` is unchanged, and the two go on
-   * apart. `target` is the owner's own Solo chat without a session; give it
-   * the folder `source` has, if any, first (`assignConversationFolder`): a
-   * harness finds a session by the folder it ran in. Only the session is
-   * copied: no messages, members, Canvas, files or instructions, and both
-   * conversations still work in the same folder. Kept on this device until
+   * apart. `target` is the owner's own Solo chat without a session. It is
+   * given the folder `source` has, if any: a harness finds a session by the
+   * folder it ran in. Only the session is copied: no messages, members,
+   * Canvas, files or instructions, and both conversations work in the same
+   * folder. Kept on this device until
    * that first turn. Rejects when `canForkSession` is false, a turn is
    * running in `source`, `target` already has a session, or `event` is not
    * in the session's history on this device, which a harness may delete

@@ -173,11 +173,9 @@ with the turn that message `eventId` began, steered or was posted in, so it
 knows what it knew then and nothing later. The session in `source` is left as
 it is, and the two go on apart. `source` and `target` name conversations as
 session controls do (`{ channelId, root? }`). `target` must be the owner's own
-Solo chat with no session yet; when `ctx.agents.conversationFolder(agent,
-source)` returns a folder, give `target` the same one first with
-`assignConversationFolder`. Only the session is copied: no messages, members,
-Canvas, files or instructions, and both conversations still work in the same
-folder. The copy is kept on this device until that first turn. Check
+Solo chat with no session yet. It is given the folder `source` has, if any.
+Only the session is copied: no messages, members, Canvas, files or
+instructions, and both conversations work in the same folder. The copy is kept on this device until that first turn. Check
 `ctx.agents.canForkSession?.(agent, source) === true` before offering it:
 false means the agent's harness cannot copy a session (only Claude Code
 does), the agent is protected or on an execution target, or it runs in another

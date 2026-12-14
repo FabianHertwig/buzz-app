@@ -4901,12 +4901,24 @@ export class AgentsService extends Service implements Agents {
       const fork = type.sessionControls?.fork;
       if (current?.type !== agent.type || !this.types().includes(type) || !fork)
         throw new Error("The agent's harness changed. Try again.");
-      await fork(
-        current,
-        this.sessionPlace(current, type, source),
-        this.sessionPlace(current, type, target),
-        event,
-      );
+      const from = this.sessionPlace(current, type, source);
+      const to = this.sessionPlace(current, type, target);
+      // A harness finds a session by the folder it ran in, so the copy
+      // starts where its source did. Refused for a target that began in
+      // the workspace or has another folder.
+      if (type.conversationFolders) {
+        const { scope, conversation } = this.folderPlace(key, from);
+        const folder = storedFolder(this.storage, scope, key, conversation);
+        if (folder)
+          await assignFolder(
+            this.storage,
+            scope,
+            key,
+            this.folderPlace(key, to).conversation,
+            folder,
+          );
+      }
+      await fork(current, from, to, event);
     });
   }
 

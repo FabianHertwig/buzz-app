@@ -6200,8 +6200,12 @@ it("copies a session only into the owner's own Solo chat, and only where the har
     NonNullable<NonNullable<AgentType<Config>["sessionControls"]>["fork"]>
   >(async () => {});
   const controls = { state: () => "idle" as const, run: async () => {} };
-  const f = await setup({ sessionControls: { ...controls, fork } });
+  const f = await setup({
+    sessionControls: { ...controls, fork },
+    conversationFolders: true,
+  });
   await f.service.create({ type: "example/echo", name: "Echo" });
+  f.ctx.provide("host", { resolveDirectory: async (path: string) => path });
   const source = { channelId: channel };
   const target = { channelId: "11111111-1111-4111-8111-111111111111" };
   const event = "e".repeat(64);
@@ -6224,7 +6228,10 @@ it("copies a session only into the owner's own Solo chat, and only where the har
     f.service.forkSession(bot, source, target, "not an id"),
   ).rejects.toThrow("named by its id");
   expect(fork).not.toHaveBeenCalled();
+  await f.plugin.agents.assignConversationFolder(bot, source, "/work/tree");
   await f.service.forkSession(bot, source, target, event);
+  // The copy starts in the folder its source ran in.
+  expect(f.service.conversationFolder(bot, target)).toBe("/work/tree");
   expect(fork).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({ key: bot }),
     source,
