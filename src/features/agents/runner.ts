@@ -4417,6 +4417,10 @@ export class AgentRunners {
         ]
           .filter(Boolean)
           .join("\n\n");
+        // Read again for each tool call; read now so a community that
+        // disconnected during startup starts no model turn.
+        const authority = () => prototype.authority(configured);
+        authority();
         signal.throwIfAborted();
         // Handed over: the model turn runs to the standalone deadline.
         working.hold(
@@ -4425,7 +4429,7 @@ export class AgentRunners {
             return runAttentionPrototype(
               complete,
               handle,
-              () => prototype.authority(configured),
+              authority,
               context,
               instructions,
               turn,

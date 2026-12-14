@@ -1192,6 +1192,39 @@ describe("the disabled Attention runner prototype", () => {
     expect(await published(f.native, 9)).toEqual([]);
   });
 
+  it("starts no model turn when the community disconnects before handover", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const error = vi.spyOn(console, "error");
+    onTestFinished(() => error.mockRestore());
+    const complete = vi.fn<NonNullable<ReturnType<AttentionPrototypeRoute>>>(
+      async () => undefined,
+    );
+    let disconnect = () => {};
+    const route = vi.fn(() => {
+      disconnect();
+      return complete;
+    });
+    const f = await setup({ attentionPrototypeRoute: route });
+    disconnect = f.fail;
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    const { channel: _destination, ...timer } = prototypeTimer(1000);
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": timer,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() =>
+      expect(
+        complete.mock.calls.length + runFailures(error.mock.calls).length,
+      ).toBeGreaterThan(0),
+    );
+    expect(complete).not.toHaveBeenCalled();
+    expect(await published(f.native, 9)).toEqual([]);
+  });
+
   it("keeps a wake in a Solo chat at its top level", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     let finished: readonly { result: { ok: boolean } }[] = [];
