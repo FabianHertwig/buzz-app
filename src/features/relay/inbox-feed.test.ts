@@ -15,10 +15,10 @@ import {
   type ReadJournal,
 } from "./read-state-storage";
 import { matchesEvent } from "./projection";
-// @ts-expect-error Production Node codec with disposable test identities.
 import {
   decodeReadState,
   signReadState,
+  // @ts-expect-error Production Node codec with disposable test identities.
 } from "../../../browser-host/read-state.mjs";
 
 // General #e reads return an empty terminal page. The ordinary #p response is

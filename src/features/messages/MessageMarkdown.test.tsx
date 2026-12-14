@@ -41,6 +41,9 @@ import { messageEditText } from "./message-edit";
 import { buzzCopyDocument } from "./composer-clipboard";
 import { projectComposerDocument } from "./composer-document";
 import { createRelaySession } from "../relay/session";
+import { keypair, message, metadata, roster } from "../relay/testing";
+import { matchesEvent } from "../relay/projection";
+import type { LiveCallbacks } from "../relay/live";
 import { createAgentDirectory } from "../identity-names/testing";
 import { bindNames } from "../identity-names/service";
 import {
@@ -2778,4 +2781,124 @@ it("binds everyone only with its original audience marker, outside code and esca
   expect(
     render(content, { patch: { channelMention: "people", edited: true } }),
   ).not.toContain("Alerted the people in this channel");
+});
+
+it("keeps everyone addressed after reloading recipient history and respects mute with personal precedence", async () => {
+  const viewer = keypair(),
+    alice = keypair(),
+    relay = keypair();
+  const now = Math.floor(Date.now() / 1000);
+  const plain = message(alice, "room", "@everyone", now, [
+    ["mention-all", "people"],
+  ]);
+  const mixed = message(alice, "room", "@everyone personal", now, [
+    ["mention-all", "people"],
+    ["p", viewer.pubkey],
+  ]);
+  const events = [plain, mixed];
+  function start() {
+    let receive!: LiveCallbacks["receive"];
+    const owner = createRelaySession({
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      channelMentionEvidence: true,
+      activityApi: {
+        request: async () =>
+          Response.json({
+            rows: events.map((event) => ({
+              kind: "mention",
+              id: event.id,
+              channel_id: "room",
+              mention_kind: "channel",
+              audience: "people",
+            })),
+            next: null,
+          }),
+      },
+      query: async (filters) =>
+        events.filter((event) =>
+          filters.some((filter) => matchesEvent(event, filter)),
+        ),
+      media: () => undefined,
+      decodeSidebarPreferences: async () => ({
+        sections: [],
+        assignments: {},
+        starred: [],
+        muted: [],
+        sort: {},
+      }),
+      writeSidebarMute: async ({ muted }) => (muted ? ["room"] : []),
+      subscribe(callbacks) {
+        receive = callbacks.receive;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    });
+    receive([
+      roster(relay, "room", [viewer.pubkey, alice.pubkey], now - 1),
+      metadata(relay, "room", "Room", now - 1, [["t", "stream"]]),
+    ]);
+    return { ...owner, receive };
+  }
+  function show(session: ReturnType<typeof createRelaySession>["session"]) {
+    return renderDom(
+      <>
+        {events.map((event) => (
+          <MessageMarkdown
+            key={event.id}
+            {...props(event.content, {
+              session,
+              patch: {
+                id: event.id,
+                channelId: "room",
+                authorId: alice.pubkey,
+                channelMention: "people",
+              },
+            })}
+          />
+        ))}
+      </>,
+    );
+  }
+  const first = start();
+  let mounted: ReturnType<typeof renderDom> | undefined;
+  try {
+    first.receive(events, { phase: "live", channelId: "room" });
+    mounted = show(first.session);
+    expect(
+      screen
+        .getAllByTitle("Alerted the people in this channel")
+        .every((chip) => chip.hasAttribute("data-mention-self")),
+    ).toBe(true);
+  } finally {
+    mounted?.unmount();
+    first.dispose();
+  }
+  const restarted = start();
+  try {
+    mounted = show(restarted.session);
+    await act(async () => {
+      await restarted.session.sidebarPreferences.ensure();
+      await restarted.session.inboxFeed.ensure();
+    });
+    const chips = () =>
+      screen.getAllByTitle("Alerted the people in this channel");
+    expect(chips()[0]).toHaveAttribute("data-mention-self");
+    expect(chips()[1]).toHaveAttribute("data-mention-self");
+    // Hydrating recipients must not replay live channel attention.
+    expect(
+      restarted.session.unread.attention("room", plain.id).category,
+    ).not.toBe("channel-wide");
+    await act(async () => {
+      await restarted.session.sidebarPreferences.setMute("room", true);
+    });
+    expect(chips()[0]).not.toHaveAttribute("data-mention-self");
+    expect(chips()[1]).toHaveAttribute("data-mention-self");
+    await act(async () => {
+      await restarted.session.sidebarPreferences.setMute("room", false);
+    });
+    expect(chips()[0]).toHaveAttribute("data-mention-self");
+  } finally {
+    mounted?.unmount();
+    restarted.dispose();
+  }
 });

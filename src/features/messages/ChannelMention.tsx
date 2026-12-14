@@ -30,6 +30,8 @@ export function ChannelMention({
         { kind: "message", channelId, messageId },
         listener,
       );
+      // Durable recipient evidence can arrive without changing live counts.
+      const stopInbox = unread.subscribeInbox(listener);
       // A read message has zero counts in both states, so its unread snapshot
       // alone cannot announce a mute or viewer-classification change.
       const sidebar =
@@ -40,17 +42,14 @@ export function ChannelMention({
       const stopProfile = session?.profiles.subscribe(listener);
       return () => {
         stop();
+        stopInbox();
         stopMute?.();
         stopProfile?.();
       };
     },
     () => {
       if (!channelId || !messageId || !unread) return false;
-      const attention = unread.attention(channelId, messageId);
-      return (
-        attention.status === "eligible" &&
-        (attention.category === "channel-wide" || attention.mentioned === true)
-      );
+      return unread.mentionAddressed(channelId, messageId);
     },
     () => false,
   );

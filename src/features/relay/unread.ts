@@ -197,6 +197,9 @@ export interface UnreadCapability {
     messageId: string,
     threadReadThrough?: number,
   ): MessageAttention;
+  /** Display-only mention identity, including durable recipients and current mute
+   * preferences. Never use this as a source of live alerts or badge counts. */
+  mentionAddressed(channelId: string, messageId: string): boolean;
   subscribe(target: ReadTarget, listener: () => void): () => void;
   activity(channelId: string): ThreadActivitySnapshot;
   subscribeActivity(channelId: string, listener: () => void): () => void;
@@ -1292,6 +1295,20 @@ export function createUnread({
    * broadcasts, which the timeline shows apart from their thread. */
   function priority(entry: Evidence, dm: boolean) {
     return !!category(entry, dm) || channelWide(entry) || entry.broadcast;
+  }
+  function mentionAddressed(channelId: string, messageId: string): boolean {
+    if (closed || !allowed(channelId)) return false;
+    indexEvidence();
+    const entry = byId.get(messageId);
+    if (
+      !entry ||
+      entry.channelId !== channelId ||
+      entry.event.pubkey === viewer ||
+      entry.quiet
+    )
+      return false;
+    const kind = category(entry, isDm(channelId), true);
+    return !!kind && (kind === "channel-wide" || entry.mentioned);
   }
   function attention(
     channelId: string,
@@ -3238,6 +3255,7 @@ export function createUnread({
     },
     snapshot,
     attention,
+    mentionAddressed,
     subscribe(target, listener) {
       snapshot(target);
       const key = keyFor(target),
