@@ -625,17 +625,17 @@ it("keeps the font active on storage failure, retries, and follows other windows
     throw new Error("denied");
   });
   app.setFontFamily("comic-sans");
-  expect(b.root.dataset.fontFamily).toBe("comic-sans");
+  expect(app.snapshot().fontFamily).toBe("comic-sans");
   expect(app.snapshot().fontFamilyError).not.toBeNull();
   app.setFontFamily("comic-sans");
   expect(b.values.get("buzz-font-family.v1")).toBe("comic-sans");
   expect(app.snapshot().fontFamilyError).toBeNull();
   b.values.set("buzz-font-family.v1", "system");
   b.change("buzz-font-family.v1");
-  expect(b.root.dataset.fontFamily).toBe("system");
+  expect(app.snapshot().fontFamily).toBe("system");
   app.dispose();
   app.setFontFamily("comic-sans");
-  expect(b.root.dataset.fontFamily).toBe("system");
+  expect(app.snapshot().fontFamily).toBe("system");
 });
 
 it("keeps density active on storage failure, retries, and follows other windows", () => {

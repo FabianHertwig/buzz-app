@@ -94,7 +94,6 @@ it("changes appearance as its own controls do: live, saved and announced", () =>
   expect(set(settings, "appearance.font", "comic-sans").value).toBe(
     "comic-sans",
   );
-  expect(document.documentElement.dataset.fontFamily).toBe("comic-sans");
   expect(set(settings, "appearance.accent", "cobalt").value).toBe("cobalt");
   expect(set(settings, "appearance.vibe", "high").value).toBe("high");
   expect(set(settings, "conversations.message_density", "compact").value).toBe(

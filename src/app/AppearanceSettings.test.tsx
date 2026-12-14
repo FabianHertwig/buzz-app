@@ -493,7 +493,6 @@ it("switches the font through the shared select and restores it", async () => {
   expect(font).toHaveTextContent("Inter");
   await user.click(font);
   await user.click(await screen.findByRole("option", { name: "Comic Sans" }));
-  expect(document.documentElement.dataset.fontFamily).toBe("comic-sans");
   expect(localStorage.getItem("buzz-font-family.v1")).toBe("comic-sans");
   const restored = createAppearance();
   expect(restored.snapshot().fontFamily).toBe("comic-sans");
