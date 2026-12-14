@@ -1,4 +1,4 @@
-import { expect, test, vi } from "vitest";
+import { afterEach, expect, test, vi } from "vitest";
 import type { ReadIntent } from "./activity-api";
 import { createActivityStore } from "./activity-store";
 import { createActivityUnread, liveMessage } from "./activity-unread";
@@ -381,6 +381,32 @@ test("a DM with an unread reply stays unread when its timeline or another thread
   expect(unreadIds(h.unread)).toEqual(["timeline-first", "thread-first"]);
 });
 
+test("a DM flagged unread on its timeline from another device shows unread and opens the DM, even when its last message was a reply", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(DM, { kind: "dm", unread: true }),
+      threadRow(ROOT_A, DM, { unread: false }),
+    ],
+  );
+  // Read here, so no unread message: the item shows its latest reply's thread.
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      {
+        ...inboxItem(DM),
+        rootId: ROOT_A,
+        threadOnly: true,
+        unreadCount: 0,
+      } as InboxItem,
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([DM]);
+  expect(h.unread.inbox().items[0]).not.toHaveProperty("threadOnly");
+});
+
 test("live messages count only the relay's eligible kinds", () => {
   const event = message(peer, CHANNEL, "hello", 5);
   expect(liveMessage(event, me.pubkey)?.channelId).toBe(CHANNEL);
@@ -432,6 +458,19 @@ test("mark all read sends one mark per unread row", async () => {
   ]);
 });
 
+test("mark all read in one workspace leaves the other workspaces unread and unwritten", async () => {
+  const h = await setup();
+  await h.loaded();
+  const workspace = new Set([CHANNEL]);
+  await h.unread.markAllChannelsRead(workspace);
+  // The DM is unread on the relay but outside the workspace: no mark, and
+  // the local sweep is told to leave it.
+  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(workspace);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
 test("mark unread from a reply flags its thread from that message", async () => {
   const reply = message(peer, CHANNEL, "reply", 5, [
     ["e", ROOT_A, "", "root"],
@@ -458,7 +497,10 @@ test("mark unread from a reply flags its thread from that message", async () => 
 test("dwell reads only messages that tag you; bottom dwell marks through", async () => {
   const plain = message(peer, CHANNEL, "hello", 5);
   const mention = message(peer, CHANNEL, "hi", 6, [["p", me.pubkey]]);
-  const h = await setup([plain, mention]);
+  const h = await setup(
+    [plain, mention],
+    [conversationRow(CHANNEL, { unread: true, preview: mention.id })],
+  );
   await h.loaded();
   const reading = h.unread.reading(CHANNEL);
   await reading.observe([plain.id, mention.id]);
@@ -478,6 +520,38 @@ test("dwell reads only messages that tag you; bottom dwell marks through", async
         messageId: mention.id,
       },
     ],
+  ]);
+});
+
+test("dwelling again at the bottom of a conversation the relay lists read sends no mark, until it is marked unread", async () => {
+  const older = message(peer, CHANNEL, "earlier", 6);
+  const latest = message(peer, CHANNEL, "latest", 7);
+  const h = await setup(
+    [older, latest],
+    [
+      conversationRow(CHANNEL, {
+        unread: false,
+        preview: latest.id,
+        createdAt: 7,
+      }),
+    ],
+  );
+  await h.loaded();
+  const reading = h.unread.reading(CHANNEL);
+  // Clicks and keys at the read bottom reschedule the dwell each time.
+  await reading.catchUp(latest.id);
+  await reading.catchUp(latest.id);
+  await reading.catchUp(older.id);
+  expect(h.sent).toEqual([]);
+  // Marked unread (still pending), the next dwell reads it again.
+  await h.unread.markUnreadLocal({ kind: "channel", channelId: CHANNEL });
+  await reading.catchUp(latest.id);
+  expect(h.sent.at(-1)).toEqual([
+    {
+      type: "mark_through",
+      target: { channelId: CHANNEL },
+      messageId: latest.id,
+    },
   ]);
 });
 
@@ -655,9 +729,16 @@ const READ_ROWS = [
 ];
 const dmUnread = (h: Awaited<ReturnType<typeof marked>>) =>
   h.store.snapshot().rows.get(`dm:${DM}`)?.unread;
-/** Lets a mark's write and the reads after it run out. */
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+/** Lets a mark's write and the reads after it run out; with fake timers,
+ * past the moment the read after a write waits. */
 const quiet = async () => {
-  for (let turn = 0; turn < 5; turn++) await settled();
+  for (let turn = 0; turn < 5; turn++)
+    if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(250);
+    else await settled();
 };
 
 test.each([
@@ -669,6 +750,7 @@ test.each([
   "a Mark as unread whose write comes back $outcome is not cleared when the row reads read",
   async ({ outcome, writes }) => {
     const h = await marked(true, { rows: READ_ROWS });
+    vi.useFakeTimers();
     if (outcome === "blocked") h.relay.write({ outcomes: ["blocked"] });
     nextPage(h, [dmRow(false)]);
     await h.unread.markUnreadLocal(DM_TARGET);
@@ -738,6 +820,7 @@ test("a row read elsewhere while this device's mark is in flight keeps the mark"
 
 test("a row read elsewhere while this device's mark is owed a retry keeps the mark", async () => {
   const h = await marked();
+  vi.useFakeTimers();
   // No write answers: the mark comes back unknown twice and is owed a retry,
   // no longer shown.
   nextPage(h, [dmRow(true)]);
@@ -752,6 +835,7 @@ test("a row read elsewhere while this device's mark is owed a retry keeps the ma
 
 test("this device's Mark as unread is cleared when another device reads the row after it", async () => {
   const h = await marked(true, { rows: READ_ROWS });
+  vi.useFakeTimers();
   h.relay.write({ outcomes: ["applied"], rows: [dmRow(true)] });
   nextPage(h, [dmRow(true)]);
   await h.unread.markUnreadLocal(DM_TARGET);

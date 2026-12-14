@@ -27,6 +27,8 @@ export type RelayActivityBinding = Readonly<{
   source: CarryoverSource;
   subscribeRoster(listener: () => void): () => void;
   subscribeMuted(listener: () => void): () => void;
+  /** A message's author, when it is loaded here. */
+  authorOf?: (id: string) => string | undefined;
   random?: () => number;
   target?: Pick<EventTarget, "addEventListener" | "removeEventListener">;
 }>;
@@ -35,12 +37,25 @@ export type RelayActivityBinding = Readonly<{
  * counts as a mention only as the unread owner classifies it, which has
  * already accepted the event: a DM's recipient tag, a message for agents and
  * the workflow owner's attribution tag are not mentions. */
+type LiveMessage = NonNullable<ReturnType<typeof liveMessage>>;
+
+/** The relay lists a reply's thread for the viewer when it answers their
+ * message or tags them. */
+function listsThread(
+  message: LiveMessage,
+  repliesToViewer: (rootId: string) => boolean,
+) {
+  if (!message.rootId || message.own) return false;
+  return message.mentionsViewer || repliesToViewer(message.rootId);
+}
+
 function liveObserver(
   store: ActivityStore,
-  viewer: string,
-  base: CarryoverSource["base"],
+  { viewer, base }: CarryoverSource,
+  authorOf: (id: string) => string | undefined,
 ) {
   const seen = new Set<string>();
+  const repliesToViewer = (rootId: string) => authorOf(rootId) === viewer;
   return (events: readonly RelayEvent[]) => {
     for (const event of events) {
       const message = liveMessage(event, viewer);
@@ -48,7 +63,10 @@ function liveObserver(
       seen.add(message.id);
       if (seen.size > SEEN_LIMIT)
         seen.delete(seen.values().next().value as string);
-      store.observe(message);
+      store.observe({
+        ...message,
+        listsThread: listsThread(message, repliesToViewer),
+      });
       if (
         message.mentionsViewer &&
         base.attention(message.channelId, message.id).category === "mention"
@@ -77,6 +95,7 @@ export function bindRelayActivity({
   source,
   subscribeRoster,
   subscribeMuted,
+  authorOf = () => undefined,
   random = Math.random,
   target = typeof window === "undefined" ? undefined : window,
 }: RelayActivityBinding) {
@@ -103,7 +122,7 @@ export function bindRelayActivity({
   sync();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer, source.base),
+    live: liveObserver(store, source, authorOf),
     reconnect() {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);

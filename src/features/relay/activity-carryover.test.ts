@@ -4,7 +4,6 @@ import {
   createCarryover,
   evidenceReady,
   followMutes,
-  muteIntents,
   nipRsSettled,
   type CarryoverSource,
   watchRelayPeers,
@@ -257,7 +256,10 @@ test("an unknown outcome is sent again; still unknown, the carryover backs off",
 });
 
 test("a mute or unmute after the move is sent as set_state", async () => {
-  const { relay, store } = await loadedStore(rows);
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { muted: true }),
+    conversationRow(DM, { kind: "dm" }),
+  ]);
   store.settleMutes();
   let muted = new Set([CHANNEL]);
   const changed = followMutes(store, () => muted);
@@ -268,19 +270,21 @@ test("a mute or unmute after the move is sent as set_state", async () => {
   expect(relay.writes().map((request) => request.body)).toEqual([
     {
       intents: [
-        { type: "set_state", target: { channel_id: DM }, state: "muted" },
         {
           type: "set_state",
           target: { channel_id: CHANNEL },
           state: "default",
         },
+        { type: "set_state", target: { channel_id: DM }, state: "muted" },
       ],
     },
   ]);
 });
 
 test("a mute change made while the move runs is sent once it is done", async () => {
-  const { relay, store } = await loadedStore(rows);
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { muted: true }),
+  ]);
   let muted = new Set([CHANNEL]);
   const changed = followMutes(store, () => muted);
   // Unmuted before the move settles: nothing goes yet.
@@ -300,17 +304,6 @@ test("a mute change made while the move runs is sent once it is done", async () 
         },
       ],
     },
-  ]);
-});
-
-test("mute intents skip threads and conversations already muted", async () => {
-  const { store } = await loadedStore([
-    conversationRow(CHANNEL, { muted: true }),
-    conversationRow(DM, { kind: "dm" }),
-    threadRow(ROOT, CHANNEL),
-  ]);
-  expect(muteIntents(new Set([CHANNEL, DM]), store)).toEqual([
-    { type: "set_state", target: { channelId: DM }, state: "muted" },
   ]);
 });
 
@@ -941,15 +934,20 @@ test("a mute reversed while its outcome is unknown is sent again as reversed", a
     () => muted,
     () => 1,
   );
-  // The relay applied the mute but the answer was lost.
+  // The relay applied the mute but the answer was lost; the read that follows
+  // the write shows the mute.
   relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
-  for (let read = 0; read < 4; read++)
-    relay.read({ rows: [], totals: null, marker: "1.0" });
+  relay.read({
+    rows: [conversationRow(CHANNEL, { muted: true })],
+    totals: totals(),
+    marker: "1.1",
+  });
+  for (let read = 0; read < 3; read++)
+    relay.read({ rows: [], totals: null, marker: "1.1" });
   muted = new Set([CHANNEL]);
   changed();
   await vi.advanceTimersByTimeAsync(0);
-  // Unmuted during the backoff: equal to the baseline, yet the relay may
-  // still hold the mute.
+  // Unmuted during the backoff: the relay row says muted, so it is unmuted.
   muted = new Set();
   changed();
   relay.write(applied(1));
@@ -976,19 +974,141 @@ test("a mute reversed while its outcome is unknown is sent again as reversed", a
   changed.dispose();
 });
 
+const setState = (channel: string, state: "muted" | "default") => ({
+  type: "set_state",
+  target: { channel_id: channel },
+  state,
+});
+
+test("a follower brings relay rows to preferences in both directions, once", async () => {
+  // A client that wrote preferences but not set_state, while this one was
+  // closed, unmuted CHANNEL and muted DM; QUIET agrees; threads are skipped.
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { muted: true }),
+    conversationRow(DM, { kind: "dm" }),
+    conversationRow(QUIET, { muted: true }),
+    threadRow(ROOT, DM),
+  ]);
+  store.settleMutes();
+  const changed = followMutes(store, () => new Set([DM, QUIET]));
+  relay.write(applied(2));
+  changed();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [setState(CHANNEL, "default"), setState(DM, "muted")] },
+  ]);
+  // The rows now agree: another trigger sends nothing.
+  changed();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(relay.writes()).toHaveLength(1);
+  changed.dispose();
+});
+
+test("a restart reconciles a mute whose outcome was unknown when the last session ended", async () => {
+  vi.useFakeTimers();
+  const { relay, store, storage } = await loadedStore(rows);
+  store.settleMutes();
+  const first = followMutes(
+    store,
+    () => new Set([CHANNEL]),
+    () => 1,
+  );
+  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
+  relay.read({ rows: [], totals: null, marker: "1.0" });
+  first();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay.writes()).toHaveLength(1);
+  // The client quits; what it had in memory is lost, and the relay row
+  // still shows the channel unmuted.
+  first.dispose();
+  relay.read({ rows, totals: totals(), next: null, marker: "1.0" });
+  const restarted = createActivityStore({ host: relay.host, storage });
+  relay.write(applied(1));
+  const second = followMutes(restarted, () => new Set([CHANNEL]));
+  // The saved list is not what the relay lists now: nothing goes before a read.
+  second();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay.writes()).toHaveLength(1);
+  await restarted.sync();
+  second();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted")] },
+    { intents: [setState(CHANNEL, "muted")] },
+  ]);
+  second.dispose();
+});
+
+test("an unmute is sent once, not again as time passes", async () => {
+  vi.useFakeTimers();
+  const { relay, store } = await loadedStore([
+    conversationRow(CHANNEL, { muted: true }),
+  ]);
+  store.settleMutes();
+  let muted = new Set([CHANNEL]);
+  const changed = followMutes(
+    store,
+    () => muted,
+    () => 1,
+  );
+  relay.write(applied(1));
+  muted = new Set();
+  changed();
+  await vi.advanceTimersByTimeAsync(20 * 60_000);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [setState(CHANNEL, "default")] },
+  ]);
+  changed.dispose();
+});
+
+test("a change the relay refuses is not sent again until preferences change", async () => {
+  vi.useFakeTimers();
+  const { relay, store } = await loadedStore(rows);
+  store.settleMutes();
+  let muted = new Set([CHANNEL]);
+  const changed = followMutes(
+    store,
+    () => muted,
+    () => 1,
+  );
+  relay.write({ outcomes: ["blocked"], rows: [] });
+  for (let read = 0; read < 4; read++)
+    relay.read({ rows: [], totals: null, marker: "1.0" });
+  changed();
+  await vi.advanceTimersByTimeAsync(0);
+  changed();
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  changed();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay.writes()).toHaveLength(1);
+  // Another channel's change still goes, without the refused one.
+  muted = new Set([CHANNEL, DM]);
+  relay.write(applied(1));
+  changed();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [setState(CHANNEL, "muted")] },
+    { intents: [setState(DM, "muted")] },
+  ]);
+  changed.dispose();
+});
+
 test("a mute follower disposed while a mute is in flight schedules no retry", async () => {
   vi.useFakeTimers();
   let answer: ((outcomes: IntentOutcome[]) => void) | undefined;
   const store = {
-    snapshot: () => ({ mutesMoved: true }),
+    snapshot: () => ({
+      mutesMoved: true,
+      refreshed: true,
+      status: "ready",
+      rows: new Map([["channel:c", { kind: "channel", channelId: CHANNEL }]]),
+    }),
     carry: () =>
       new Promise<IntentOutcome[]>((resolve) => {
         answer = resolve;
       }),
   } as unknown as ActivityStore;
-  let muted = new Set<string>();
-  const changed = followMutes(store, () => muted);
-  muted = new Set([CHANNEL]);
+  const changed = followMutes(store, () => new Set([CHANNEL]));
   changed();
   changed.dispose();
   answer?.(["unknown"]);

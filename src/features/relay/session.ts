@@ -85,11 +85,11 @@ import { createTyping } from "./typing";
 import { validTypingTemplate } from "./typing-protocol";
 import { workflowOwner } from "./workflow-attribution";
 import { createUnread } from "./unread";
+import { createActivityStore } from "./activity-store";
 import {
   browserActivityStorage,
-  createActivityStore,
   type ActivityStorage,
-} from "./activity-store";
+} from "./activity-storage";
 import { createActivityUnread } from "./activity-unread";
 import { bindRelayActivity } from "./activity-binding";
 import { watchRelayPeers } from "./activity-carryover";
@@ -4577,6 +4577,7 @@ export function createRelaySession(
       },
       subscribeRoster: channels.queries.subscribeList,
       subscribeMuted: sidebarPreferences.queries.subscribe,
+      authorOf: (id) => unread.event(id)?.pubkey,
     });
   lifetime.signal.addEventListener("abort", () => relayBinding?.dispose(), {
     once: true,
