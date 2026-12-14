@@ -1086,9 +1086,14 @@ impl Vault {
             Err(error) => return Err(Error::Store(error)),
         };
         let key = profile.key(&file, plugin, slot);
-        Blob::decode(&bytes)?
-            .rows
-            .into_iter()
+        let rows = Blob::decode(&bytes)?.rows;
+        // Drop what this profile forgot now, not at the next save. Best
+        // effort: a forgotten row is unreadable either way.
+        let forgets = profile.forgets(&file);
+        if rows.iter().any(|(k, _)| forgets(k)) {
+            let _ = self.write(&account, profile, |_, _| false);
+        }
+        rows.into_iter()
             .find(|(k, _)| *k == key)
             .map(|(_, value)| value)
             .ok_or(Error::Missing)

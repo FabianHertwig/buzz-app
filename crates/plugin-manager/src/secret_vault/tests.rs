@@ -253,6 +253,12 @@ fn the_next_write_drops_removed_and_reauthorized_slots_before_sizing() {
     let before = f.keys.item(&f.account(A));
     f.vault.clear(A, &f.profile, PLUGIN, "none").unwrap();
     assert_eq!(f.keys.item(&f.account(A)), before);
+    // A read drops a removed slot's row too.
+    f.profile
+        .authorize(PLUGIN, &policies(std::slice::from_ref(&one)))
+        .unwrap();
+    assert_eq!(f.read(&one), Err(Error::Missing));
+    assert_eq!(f.rows(A), 0);
 }
 
 #[test]

@@ -98,7 +98,8 @@ that would exceed it is refused until you clear another credential.
   `credential-incarnations.json` beside the profile's registry. Changing only
   a label keeps them. Returning to an earlier policy never brings a value
   back. Plugin management never reads or writes the credential store; the
-  next save for that identity drops the forgotten values.
+  next save or read for that identity in that profile drops the forgotten
+  values, which stay in the store, unreadable, until then.
 - A malformed item is unreadable, never treated as absent. Only an explicit
   reset clears it. Reading never creates an item.
 - Sign out is recorded beside the app's data, shared by every copy using that
