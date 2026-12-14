@@ -1166,6 +1166,52 @@ const markUnread = {
   target: { channelId: CHANNEL },
 } as const;
 
+/** Each window's saved marks. */
+const windowsOf = (storage: { intents: { value: unknown } }) =>
+  ((storage.intents.value as { windows?: Record<string, unknown[]> })
+    ?.windows ?? {}) as Record<string, unknown[]>;
+
+test("a second window's list save keeps a mark the first never saw answered", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  const first = createActivityStore({ host: relay.host, storage });
+  const second = createActivityStore({ host: relay.host, storage });
+  await first.sync();
+  await second.sync();
+  first.settleCarryover();
+  // Offline: the first window's write gets no answer.
+  await first.send([markUnread]);
+  // The second window's focus read saves the list over the same key, and
+  // its own mark comes and goes from the saved marks.
+  relay.read({ rows: [], totals: null, marker: "101.0" });
+  await second.sync();
+  second.settleCarryover();
+  relay.write(applied(1));
+  relay.read({ rows: [], totals: null, marker: "102.0" });
+  await second.send([
+    { type: "mark_read", target: { channelId: DM }, messageId: hex("b") },
+  ]);
+  first.dispose();
+  second.dispose();
+
+  const again = scriptedRelay();
+  const restarted = createActivityStore({ host: again.host, storage });
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  again.read({ rows: [], marker: "103.0" });
+  again.write(applied(1));
+  again.read({ rows: [], marker: "104.0" });
+  await restarted.sync();
+  await vi.waitFor(() =>
+    expect(again.writes()[0]?.body).toEqual({
+      intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+    }),
+  );
+});
+
 test("a mark the relay never answered survives a restart and is sent again", async () => {
   const { store, storage } = loaded([
     conversationRow(CHANNEL, { unread: false }),
@@ -1175,13 +1221,17 @@ test("a mark the relay never answered survives a restart and is sent again", asy
   // Offline: the write gets no answer.
   await store.send([markUnread]);
   expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
-  // Stable builds read the list from this record and ignore `intents`.
-  expect(storage.value).toMatchObject({
+  // The list record is the relay's; the owed mark is saved apart from it,
+  // under this window.
+  expect(storage.value).toEqual({
     v: 1,
     marker: "100.5",
-    rows: [{ id: CHANNEL, unread: false }],
-    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+    rows: [expect.objectContaining({ id: CHANNEL, unread: false })],
+    totals: expect.anything(),
   });
+  expect(Object.values(windowsOf(storage))).toEqual([
+    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  ]);
   store.dispose();
 
   const again = scriptedRelay();
@@ -1198,7 +1248,7 @@ test("a mark the relay never answered survives a restart and is sent again", asy
   expect(again.writes()[0]?.body).toEqual({
     intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
   });
-  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+  await vi.waitFor(() => expect(storage.intents.value).toBeUndefined());
 });
 
 test("a restored mark does not cover a message a read saved as the preview after it", async () => {
@@ -1224,11 +1274,12 @@ test("a restored mark does not cover a message a read saved as the preview after
   );
   expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
   const saved = JSON.parse(JSON.stringify(storage.value));
-  expect(saved.intents).toHaveLength(1);
+  const marks = JSON.parse(JSON.stringify(storage.intents.value));
+  expect(Object.values(windowsOf(storage)).flat()).toHaveLength(1);
   // A restart before the write is answered still shows B unread.
   const restarted = createActivityStore({
     host: scriptedRelay().host,
-    storage: memoryStorage(saved),
+    storage: memoryStorage(saved, undefined, marks),
   });
   expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
     true,
@@ -1241,10 +1292,10 @@ test("a mark held before any list has loaded is saved and sent after the carryov
   const storage = memoryStorage();
   const store = createActivityStore({ host: relay.host, storage });
   void store.send([markUnread]);
-  expect(storage.value).toEqual({
-    v: 1,
-    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
-  });
+  expect(storage.value).toBeUndefined();
+  expect(Object.values(windowsOf(storage))).toEqual([
+    [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  ]);
   store.dispose();
 
   const restarted = createActivityStore({ host: relay.host, storage });
@@ -1257,7 +1308,7 @@ test("a mark held before any list has loaded is saved and sent after the carryov
   );
   restarted.settleCarryover();
   await vi.waitFor(() => expect(relay.writes()).toHaveLength(1));
-  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+  await vi.waitFor(() => expect(storage.intents.value).toBeUndefined());
 });
 
 test("clear drops the marks still owed", async () => {
@@ -1386,7 +1437,7 @@ test("retain keeps an owed retry in flight from coming back owed", async () => {
   await vi.waitFor(() =>
     expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500"),
   );
-  expect(storage.value).not.toHaveProperty("intents");
+  expect(storage.intents.value).toBeUndefined();
 });
 
 test("retain drops a held mark for a lost channel, so the carryover sends none", async () => {
