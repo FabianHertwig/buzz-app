@@ -85,7 +85,8 @@ export interface Outbox {
     run: (journal: RecoveryJournal) => Promise<T>,
   ): Promise<T>;
   /** Verify the exact durable receipt and retain its dismissal lock through
-   * dependent publication. Signing must happen before acquiring this lock.
+   * dependent publication. The callback must not wait for delivery that needs
+   * this lock. Kind:9000 delivery does not acquire it.
    * Older Outboxes may omit this; dependent publication must fail closed. */
   withRecovery?(
     id: string,
@@ -1547,12 +1548,13 @@ export function createOutbox(
             (item) => item.event.id === renew.id,
           );
           const local = find(renew.id);
+          // An interrupted unsigned receipt may still say sending on disk.
+          // Publishing requires a durable signature first.
           if (
             !saved?.recovery ||
-            !saved.signed ||
             saved.event.kind !== 9000 ||
             saved.acknowledged ||
-            saved.delivery === "sending" ||
+            (saved.signed && saved.delivery === "sending") ||
             !local?.recovery ||
             local.delivery === "sending" ||
             local.recovery.key !== saved.recovery.key ||

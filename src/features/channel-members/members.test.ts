@@ -1486,15 +1486,16 @@ function batchSetup(
       records = structuredClone(next);
     },
   };
-  const openWindow = () => {
+  const openOwner = () => {
     const owner = createRelaySession(transport, { outboxStorage: storage });
     cleanups.push(owner.dispose);
-    return owner.session;
+    return owner;
   };
-  const session = openWindow();
+  const { session, dispose } = openOwner();
   return {
     session,
-    openWindow,
+    dispose,
+    openWindow: () => openOwner().session,
     id,
     agent,
     published,
@@ -1934,10 +1935,31 @@ it.each([
     hasSuccessor: false,
     interrupt: "publish",
   },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: false,
+    hasSuccessor: false,
+    interrupt: "sign",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "sign",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: false,
+    hasSuccessor: false,
+    interrupt: "expiry",
+  },
 ])(
   "recovers a full-budget migration batch and preserves Send (batch relay=$applyAll, receipts=$count, Outbox Retry=$outboxRetry, successor=$hasSuccessor, interrupted=$interrupt)",
   async ({ applyAll, count, outboxRetry, hasSuccessor, interrupt }) => {
-    const recipients = people(2);
+    const recipients = people(interrupt === "sign" && !outboxRetry ? 4 : 2);
     const t = batchSetup(applyAll, (viewer, channelId) => {
       const records: OutgoingEvent[] = [];
       for (let index = 0; index < count; index++) {
@@ -2050,7 +2072,49 @@ it.each([
     await vi.waitFor(() =>
       expect(t.published.some((event) => event.id === message)).toBe(true),
     );
-    if (interrupt === "save") {
+    if (interrupt === "sign" || interrupt === "expiry") {
+      const release = gate();
+      let signing = false;
+      t.onSign(() => {
+        signing = true;
+        return release.promise;
+      });
+      const initial = Promise.allSettled(start());
+      try {
+        await vi.waitFor(() => expect(signing).toBe(true));
+        t.dispose();
+      } finally {
+        release.resolve();
+      }
+      expect(
+        (await initial).every((result) => result.status === "rejected"),
+      ).toBe(true);
+      const saved = t
+        .records()
+        .find((item) => item.recovery?.value === original.event.id);
+      assert(saved);
+      expect(saved.signed).toBeUndefined();
+      expect(
+        t.records().find((item) => item.event.id === original.event.id)
+          ?.acknowledged,
+      ).toBe(true);
+      expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
+        0,
+      );
+      previous = saved.event.id;
+      if (interrupt === "expiry") {
+        vi.useFakeTimers({ toFake: ["Date"] });
+        vi.setSystemTime((saved.event.created_at + 16 * 60) * 1000);
+      }
+      const restarted = t.openWindow();
+      await t.ready(restarted);
+      await Promise.all(
+        start(restarted, outboxRetry ? saved.event.id : undefined),
+      );
+      const first = t.published.find((event) => event.kind === 9000);
+      if (interrupt === "expiry") expect(first?.id).not.toBe(saved.event.id);
+      else expect(first?.id).toBe(saved.event.id);
+    } else if (interrupt === "save") {
       t.onJournalSave((next) => {
         if (
           previous === original.event.id ||
@@ -2093,7 +2157,7 @@ it.each([
     } else await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
-      applyAll ? 1 : 2,
+      applyAll ? 1 : recipients.length,
     );
     expect(
       t

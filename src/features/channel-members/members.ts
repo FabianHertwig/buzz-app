@@ -169,7 +169,7 @@ function canReplaceBatch(
   recipients: readonly string[],
   members: readonly string[] | undefined,
 ) {
-  if (!item.signed || item.delivery === "sending") return false;
+  if (item.signed && item.delivery === "sending") return false;
   const people = item.event.tags.filter(([tag]) => tag === "p");
   if (
     people.some(
@@ -182,7 +182,9 @@ function canReplaceBatch(
   // people are already covered and allows the receipt to narrow.
   if (people.some(([, key]) => key && !recipients.includes(key))) return true;
   return (
-    (item.delivery === "failed" || item.delivery === "unknown") &&
+    (!item.signed ||
+      item.delivery === "failed" ||
+      item.delivery === "unknown") &&
     item.event.created_at <
       Math.floor(Date.now() / 1000) - additionLifetimeSeconds
   );
@@ -870,7 +872,7 @@ async function addMemberBatch(
     role: string | undefined,
     recipients: readonly string[],
     receipt: string | undefined,
-    onReplaced: () => void,
+    continueFromReceipt: () => void,
   ) => {
     const checkRecipients = () => {
       signal.throwIfAborted();
@@ -929,9 +931,8 @@ async function addMemberBatch(
           );
         });
         const now = Date.now() / 1000;
-        const saved = matching.find(
+        const replayable = matching.filter(
           (item) =>
-            item.signed &&
             ["failed", "unknown", "sending"].includes(item.delivery) &&
             now - item.event.created_at < additionLifetimeSeconds &&
             new Set(
@@ -940,6 +941,7 @@ async function addMemberBatch(
               ),
             ).size === recipients.length,
         );
+        const saved = replayable.find((item) => item.signed) ?? replayable[0];
         if (saved?.recovery) {
           const id = saved.event.id;
           const { withRecovery } = outbox;
@@ -949,7 +951,7 @@ async function addMemberBatch(
               "The original migration batch cannot be retried on this host.",
             );
           // The older receipt authorizes the selection. The smaller
-          // batch owns its own signed delivery and has a separate lock.
+          // batch owns its own delivery and has a separate lock.
           const target =
             receipt !== undefined && id !== receipt
               ? await withMigrationBatch(
@@ -965,9 +967,11 @@ async function addMemberBatch(
           await withRecovery(target, recovery, () => {
             checkRecipients();
             sharedJournal.adopt(saved);
+            // Retry signs a restored unsigned receipt in its existing slot.
             outbox.retry(target);
             return waitForAddition(outbox, target, signal);
           });
+          if (!saved.signed || recovery.value !== "1") continueFromReceipt();
           return target;
         }
         matchingBatch = matching[0];
@@ -1003,7 +1007,7 @@ async function addMemberBatch(
               renew: {
                 id: renewable.event.id,
                 canReplace,
-                onReplaced,
+                onReplaced: continueFromReceipt,
               },
             }),
           },
@@ -1059,16 +1063,16 @@ async function addMemberBatch(
           if (!recipients.length) continue;
           dispatched = true;
           let receipt = batchReceipt;
-          let replaced = false;
+          let continuing = false;
           while (recipients.length) {
             const id = await sendBatch(role, recipients, receipt, () => {
-              replaced = true;
+              continuing = true;
             });
             if (!id) break;
             sent = true;
             // For ordinary additions, a refusal or unknown result leaves the roster to decide.
             await attempt(() => waitForAddition(outbox, id, signal));
-            if (!replaced) break;
+            if (!continuing) break;
             // The transferred receipt owns any remaining people. On a relay
             // that only adds the first, narrow that receipt after each signed roster.
             await sharedJournal?.flush();
