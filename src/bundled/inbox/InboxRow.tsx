@@ -1,4 +1,4 @@
-import { useId, useState } from "react";
+import { memo, useId, useState } from "react";
 import type { InboxReaction } from "../../features/relay/inbox-reactions";
 import { groupReactions } from "../../features/relay/fold";
 import { useReactionEmoji } from "../../features/messages/reaction-emoji";
@@ -213,7 +213,7 @@ export const rowProfileIds = (
 ];
 
 /** One Inbox conversation row's button: avatar, sender, source, time, preview and unread mark. */
-export function InboxRowButton({
+export const InboxRowButton = memo(function InboxRowButton({
   item,
   identity: { sender, context, profile, more },
   session,
@@ -315,10 +315,10 @@ export function InboxRowButton({
       }
     />
   );
-}
+});
 
 /** Reaction activity is context, never an unread conversation or a read action. */
-export function ReactionRowButton({
+function ReactionRow({
   item,
   session,
   profiles,
@@ -450,6 +450,28 @@ export function ReactionRowButton({
     />
   );
 }
+// The list rebuilds reaction rows on every render: the same message and
+// events are the same row.
+function sameReactionRow(
+  previous: ComponentProps<typeof ReactionRow>,
+  next: ComponentProps<typeof ReactionRow>,
+) {
+  const { item: a, ...rest } = previous;
+  const { item: b, ...nextRest } = next;
+  return (
+    a.id === b.id &&
+    a.channelId === b.channelId &&
+    a.message === b.message &&
+    a.createdAt === b.createdAt &&
+    a.events.length === b.events.length &&
+    a.events.every((event, index) => event === b.events[index]) &&
+    Object.keys(rest).length === Object.keys(nextRest).length &&
+    Object.entries(nextRest).every(([key, value]) =>
+      Object.is(value, rest[key as keyof typeof rest]),
+    )
+  );
+}
+export const ReactionRowButton = memo(ReactionRow, sameReactionRow);
 function ActivityReactionGlyph({
   reaction,
   session,
