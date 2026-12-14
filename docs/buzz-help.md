@@ -31,6 +31,14 @@ read their permanent-unlink warning before confirming. Closing an unfinished act
 **Remove from device** is different: it removes the local private key, not the
 account’s pairing. Save a copy or confirm its backup before removing it.
 
+## Unsent items
+
+Open **Unsent** in the community sidebar to see outstanding sends on this
+device, including items from other conversations. **Retry all** retries
+eligible items. **Discard all** asks before removing local copies. Check
+unconfirmed messages in the conversation first. Some items require confirmation
+in Members or New message. Discarding a local copy leaves sent messages intact.
+
 ## Software updates
 
 On desktop, open **Settings → Software updates** to check for a release.

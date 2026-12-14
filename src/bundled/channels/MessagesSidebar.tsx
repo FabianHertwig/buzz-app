@@ -1,3 +1,4 @@
+import { Unsent } from "../../features/messages/Unsent";
 import { teamSidebarSlotsReady, teamSidebarSource } from "./TeamSidebarSource";
 import { soloSidebarSource } from "./SoloSidebarSource";
 import { SidebarSectionSlotView } from "../../features/channel-navigation/SidebarSectionSources";
@@ -170,6 +171,7 @@ function ScopedSidebar({
   );
   const header = (
     <>
+      {session?.outbox && <Unsent session={session} outbox={session.outbox} />}
       {restriction && props.sidebarScope && (
         <div className={styles.sidebarControls}>
           <div className={styles.sidebarScope}>

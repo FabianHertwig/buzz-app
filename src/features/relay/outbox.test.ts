@@ -19,6 +19,7 @@ import {
   metadata,
   roster,
   scriptedTransport,
+  unsigned,
   signed,
 } from "./testing";
 const viewer = keypair(),
@@ -1259,6 +1260,30 @@ it("does not replay a guarded addition through generic retry or after hydration"
   restored.outbox.retry(id, () => true); // Explicit renewed admission may reuse the exact event.
   await vi.waitFor(() => expect(restored.sign).toHaveBeenCalledOnce());
 });
+it("charges active background work and typed failures but frees failed and expired background slots", async () => {
+  const storage = memoryStorage();
+  const now = Math.floor(Date.now() / 1000);
+  const rows = Array.from({ length: 256 }, (_, i) => ({
+    event: unsigned(viewer, {
+      kind: i === 0 ? 7 : i <= 2 ? 9000 : 9,
+      content: String(i),
+      tags: [["h", "room"]],
+      created_at: i === 0 || i === 2 ? now : now - 901,
+    }),
+    delivery: i === 1 || i === 2 ? ("unknown" as const) : ("failed" as const),
+  }));
+  await storage.save(rows);
+  const h = setup(storage);
+  await h.outbox.ready();
+  h.send("first");
+  h.send("second");
+  expect(() => h.send("blocked")).toThrow(/Unsent/);
+  const active = rows[2];
+  assert.exists(active);
+  await h.outbox.dismiss(active.event.id);
+  expect(h.send("after discard")).toBeTruthy();
+});
+
 it("keeps unsent Canvas saves from using up ordinary message capacity", async () => {
   const storage = memoryStorage();
   const content = "a".repeat(LIVE_CANVAS_BYTES);

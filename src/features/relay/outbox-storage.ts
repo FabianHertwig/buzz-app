@@ -36,10 +36,14 @@ export async function purgeOutboxStorage(scope: string) {
         durability: "strict",
       });
       const events = tx.objectStore("events");
-      const keys = events.index("scope").getAllKeys(IDBKeyRange.only(scope));
-      keys.onsuccess = () => {
-        for (const key of keys.result) events.delete(key);
-      };
+      for (const partition of [scope, [scope]]) {
+        const keys = events
+          .index("scope")
+          .getAllKeys(IDBKeyRange.only(partition));
+        keys.onsuccess = () => {
+          for (const key of keys.result) events.delete(key);
+        };
+      }
       tx.objectStore("partitions").delete(scope);
       tx.oncomplete = () => resolve();
       tx.onabort = () => reject(tx.error ?? new Error("Outbox purge aborted"));
@@ -54,6 +58,9 @@ export async function purgeOutboxStorage(scope: string) {
 export function browserOutboxStorage(scope: string): OutboxStorage {
   let database: Promise<IDBDatabase> | undefined;
   let persisted = new Map<string, OutgoingEvent>();
+  // An array key cannot collide with any community's string partition.
+  const spill = [scope];
+  let overflow = new Set<string>();
   let legacyIds = new Set<string>();
   let ownershipRevision = 0;
   const forgotten = new Map<string, number>();
@@ -84,6 +91,7 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
     async load(options) {
       const db = await open();
       let migrated = false;
+      const spilled = new Set<string>();
       const records = await new Promise<readonly OutgoingEvent[]>(
         (resolve, reject) => {
           const tx = db.transaction(["events", "partitions"]);
@@ -91,11 +99,19 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
             .objectStore("events")
             .index("scope")
             .getAll(IDBKeyRange.only(scope));
+          const extra = tx
+            .objectStore("events")
+            .index("scope")
+            .getAll(IDBKeyRange.only(spill));
           const legacy = tx.objectStore("partitions").get(scope);
           tx.oncomplete = () => {
             try {
               migrated = legacy.result === true;
               const values = entries.result.map((row: Row) => row.operation);
+              for (const row of extra.result as Row[]) {
+                spilled.add(row.operation.event.id);
+                values.push(row.operation);
+              }
               // The marker distinguishes a migrated empty journal from an un-migrated one.
               resolve(
                 values.length || legacy.result === true
@@ -115,6 +131,7 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
       );
       // A first save migrates legacy records into the per-event store.
       if (!options?.readOnly) {
+        overflow = spilled;
         persisted = migrated
           ? new Map(records.map((item) => [item.event.id, item]))
           : new Map();
@@ -150,22 +167,38 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
         const migration = legacyIds.size ? partitions.get(scope) : undefined;
         // Checked before this transaction deletes them.
         let refusal: string | undefined;
+        // A concurrent window may have moved a row since load. Test both
+        // keys in this transaction before updating or retiring it.
+        const lookup = (
+          id: string,
+          apply: (found: Row | undefined) => void,
+        ) => {
+          const primary = events.get([scope, id]);
+          primary.onsuccess = () => {
+            if (primary.result) return apply(primary.result);
+            const extra = events.get([spill, id]);
+            extra.onsuccess = () => apply(extra.result);
+          };
+        };
+        const remove = (id: string) => {
+          events.delete([scope, id]);
+          events.delete([spill, id]);
+        };
         for (const id of retired) {
-          const row = events.get([scope, id]);
-          row.onsuccess = () => {
-            const found: Row | undefined = row.result;
+          lookup(id, (found) => {
             if (found === undefined) {
               if (legacyIds.has(id) && migration?.result !== true) return;
               refusal = "This save was replaced in another window. Try again.";
             } else if (found.operation.recovery)
               refusal = "This save is in progress in another window.";
-            else return void events.delete([scope, id]);
+            else return remove(id);
             tx.abort();
-          };
+          });
         }
         for (const [id, operation] of next) {
           const old = persisted.get(id);
-          if (
+          const surplus = options?.overflow?.has(id) ?? false;
+          const unchanged =
             id !== options?.force &&
             old &&
             old.delivery === operation.delivery &&
@@ -175,25 +208,30 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
             old.signed?.id === operation.signed?.id &&
             old.recovery?.key === operation.recovery?.key &&
             old.recovery?.value === operation.recovery?.value &&
-            old.guarded === operation.guarded
-          )
-            continue;
+            old.guarded === operation.guarded;
+          if (unchanged && overflow.has(id) === surplus) continue;
+          const put = (current?: Row) => {
+            events.delete([surplus ? scope : spill, id]);
+            // Moving an otherwise unchanged row must preserve another
+            // window's newer receipt or delivery status.
+            events.put({
+              scope: surplus ? spill : scope,
+              id,
+              operation: unchanged && current ? current.operation : operation,
+            });
+          };
           if (id === options?.force || (!old && !legacyIds.has(id))) {
-            events.put({ scope, id, operation });
+            put();
           } else {
             // Another window may have removed this row. Check in the same
             // transaction as the update, including while migrating legacy rows.
-            const row = events.get([scope, id]);
-            row.onsuccess = () => {
-              if (row.result || (!old && migration?.result !== true))
-                events.put({ scope, id, operation });
-            };
+            lookup(id, (row) => {
+              if (row || (!old && migration?.result !== true)) put(row);
+            });
           }
         }
-        for (const id of persisted.keys())
-          if (!next.has(id)) events.delete([scope, id]);
-        for (const id of legacyIds)
-          if (!next.has(id)) events.delete([scope, id]);
+        for (const id of persisted.keys()) if (!next.has(id)) remove(id);
+        for (const id of legacyIds) if (!next.has(id)) remove(id);
         partitions.put(true, scope);
         tx.oncomplete = () => {
           // A read can relinquish an ID while this transaction is pending.
@@ -201,6 +239,7 @@ export function browserOutboxStorage(scope: string): OutboxStorage {
           persisted = new Map(
             [...next].filter(([id]) => (forgotten.get(id) ?? 0) <= revision),
           );
+          overflow = new Set(options?.overflow);
           legacyIds.clear();
           resolve();
         };

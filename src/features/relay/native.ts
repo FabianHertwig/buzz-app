@@ -64,7 +64,12 @@ import { workflowHost, workflowRunsPath } from "../workflows/http";
 import { WORKFLOW_KINDS } from "../workflows/protocol";
 import { repoGitHost } from "../repos/git";
 
-import { OLD_EVENT_NOT_FOUND, PublishNotSent, PublishRejected } from "./outbox";
+import {
+  OLD_EVENT_NOT_FOUND,
+  outsidePublishWindow,
+  PublishNotSent,
+  PublishRejected,
+} from "./outbox";
 
 import { readCoordinate, parseReadBlob } from "./read-state-model";
 import {
@@ -1207,7 +1212,7 @@ export async function connectNativeTransport(
       async publish(event, signal) {
         // The relay rejects old events before deduplication. An explicit retry
         // can confirm the original ID, but must never silently re-date it.
-        if (event.created_at < Math.floor(Date.now() / 1000) - 15 * 60) {
+        if (outsidePublishWindow(event.created_at)) {
           const found = await transport.query(
             [
               {

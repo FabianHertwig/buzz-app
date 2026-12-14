@@ -160,7 +160,11 @@ export interface OutboxStorage {
    * recovery attached, or is being published in another window. */
   save(
     operations: readonly OutgoingEvent[],
-    options?: { force?: string; retired?: readonly string[] },
+    options?: {
+      force?: string;
+      retired?: readonly string[];
+      overflow?: ReadonlySet<string>;
+    },
   ): void | Promise<void>;
 }
 export class PublishRejected extends Error {
@@ -221,6 +225,56 @@ export const OLD_EVENT_NOT_FOUND =
 export const HELD_RETRY_REFUSED = "Retry this from the plugin that sent it.";
 const abortError = () => new DOMException("Relay session closed", "AbortError");
 const MAX_PENDING = 256;
+export const OUTBOX_FULL =
+  "Too many outstanding operations. Open Unsent in the sidebar to free space.";
+export const OUTBOX_STORAGE_FULL =
+  "Outbox storage is full. Open Unsent in the sidebar to free space.";
+
+export function outsidePublishWindow(createdAt: number) {
+  return createdAt < Math.floor(Date.now() / 1000) - 15 * 60;
+}
+
+// Keep typed content, edits and deletes charged. A reaction removal is
+// itself a delete, identified by the target kind.
+function background({ event }: OutgoingEvent) {
+  return (
+    !channelRowKind(event.kind) &&
+    event.kind !== 40003 &&
+    (event.kind !== 5 ||
+      event.tags.some(([key, value]) => key === "k" && value === "7"))
+  );
+}
+
+function inactive(item: OutgoingEvent) {
+  return (
+    background(item) &&
+    item.delivery !== "sending" &&
+    (item.delivery === "failed" || outsidePublishWindow(item.event.created_at))
+  );
+}
+
+function pendingReceipt(item: OutgoingEvent) {
+  return (
+    !!item.recovery ||
+    (item.delivery !== "seen" &&
+      !(item.event.kind === 9000 && item.acknowledged))
+  );
+}
+
+// Stable refuses more than 256 unresolved rows on startup. Keep surplus
+// background work separate, including during a retry that reactivates it.
+function overflow(records: readonly OutgoingEvent[]) {
+  const pending = records.filter(pendingReceipt);
+  const excess = pending.length - MAX_PENDING;
+  if (excess <= 0) return undefined;
+  const candidates = pending.filter(inactive);
+  if (candidates.length < excess)
+    candidates.push(
+      ...pending.filter((item) => background(item) && !inactive(item)),
+    );
+  return new Set(candidates.slice(0, excess).map((item) => item.event.id));
+}
+
 const MAX_CONFIRMED = 2048;
 /** Unresolved Canvas saves have their own allowance, so a few large canvases
  * never use up the room that ordinary messages need. */
@@ -233,6 +287,11 @@ const ERROR_CHARS = 256;
  * copy: two signatures, `signed`, delivery state and flags, and an error of
  * at most `ERROR_CHARS` characters, each escaped to at most 6 bytes. */
 const LIFECYCLE_BYTES = 512 + 6 * ERROR_CHARS;
+// Every admitted record pays at least its lifecycle charge, including
+// inactive rows. Restore must fit them even after a retry or clock change.
+const MAX_SAVED_PENDING = Math.floor(
+  (PENDING_MESSAGE_BYTES + PENDING_CANVAS_BYTES) / LIFECYCLE_BYTES,
+);
 const clip = (error: string) => error.slice(0, ERROR_CHARS);
 const unsigned = ({ sig: _, ...event }: EventData & { sig?: string }) => event;
 /** Any journal save accepts: the `[…]` list, confirmed records with their
@@ -325,13 +384,18 @@ export function createOutbox(
   };
   /** Refuse what an allowance cannot hold, before it joins the outbox. */
   const admit = (items: readonly OutgoingEvent[], kind: number) => {
+    if (
+      items.length > MAX_PENDING &&
+      items.filter((item) => !inactive(item)).length > MAX_PENDING
+    )
+      throw new Error(OUTBOX_FULL);
     const charged = pendingSize(items);
     if (
       kind === 40100
         ? charged.canvases > PENDING_CANVAS_BYTES
         : charged.messages > PENDING_MESSAGE_BYTES
     )
-      throw new Error("Outbox storage is full");
+      throw new Error(OUTBOX_STORAGE_FULL);
   };
   const listeners = new Set<() => void>();
   const localListeners = new Set<() => void>();
@@ -501,11 +565,15 @@ export function createOutbox(
         ].filter(({ event }) => !retired?.has(event.id));
         return profiling.measureAsync("outbox.persist", id, async () => {
           try {
-            if (action === "recover")
-              await storage.save(records, { force: id });
-            else if (retired?.size)
-              await storage.save(records, { retired: [...retired] });
-            else await storage.save(records);
+            const surplus =
+              snapshot.length + Number(!!addition) > MAX_PENDING
+                ? overflow(records)
+                : undefined;
+            await storage.save(records, {
+              ...(action === "recover" ? { force: id } : {}),
+              ...(retired?.size ? { retired: [...retired] } : {}),
+              ...(surplus ? { overflow: surplus } : {}),
+            });
           } catch (error) {
             if (retired?.size) await forgetRemoved(retired).catch(() => {});
             throw error;
@@ -566,7 +634,7 @@ export function createOutbox(
   function validateSaved(loaded: readonly OutgoingEvent[]) {
     if (
       !Array.isArray(loaded) ||
-      loaded.length > MAX_PENDING + MAX_CONFIRMED ||
+      loaded.length > MAX_CONFIRMED + MAX_SAVED_PENDING ||
       byteSize(loaded) > SAVED_BYTES
     )
       throw new Error("Saved outbox exceeds its budget");
@@ -617,22 +685,14 @@ export function createOutbox(
   }
   function restore(restored: readonly OutgoingEvent[]) {
     const pending = restored.filter(
-      (item) =>
-        ((!(item.event.kind === 9000 && item.acknowledged) &&
-          item.delivery !== "seen") ||
-          !!item.recovery) &&
-        !storedAsExistingReaction(item),
+      (item) => pendingReceipt(item) && !storedAsExistingReaction(item),
     );
     // Queued behind hydration; the save drops the retired records from disk.
     if (restored.some(storedAsExistingReaction))
       void persist("existing-reactions").catch(() => {});
-    if (pending.length > MAX_PENDING)
-      throw new Error("Saved pending outbox exceeds its budget");
     for (const item of restored)
       if (
-        ((item.event.kind === 9000 && item.acknowledged) ||
-          item.delivery === "seen") &&
-        !item.recovery &&
+        !pendingReceipt(item) &&
         (!confirmedInvalidated ||
           (item.event.kind === 9007 && confirmedKeep?.(item.event)))
       )
@@ -994,10 +1054,6 @@ export function createOutbox(
           : byteSize(input) > OUTBOX_INPUT_MAX_BYTES)
     )
       throw new Error("Message is empty or too large");
-    if (kept.length >= MAX_PENDING)
-      throw new Error(
-        "Too many outstanding operations; resolve a pending operation",
-      );
     // Rendered messages carry send order within their second; the optimistic
     // row and the signed event share this exact ms and created_at.
     const channelId = channelRowKind(input.kind)
@@ -1286,10 +1342,6 @@ export function createOutbox(
           )
         )
           throw new Error("Recover the earlier message before sending another");
-        if (!find(id) && snapshot.length >= MAX_PENDING)
-          throw new Error(
-            "Too many outstanding operations; resolve a pending operation",
-          );
         // Protect immediately against dismissal/echo eviction. On save failure keep
         // that protection; a later recovery attempt must persist it again before use.
         if (!item.recovery) restoredReceipts.delete(id);
@@ -1338,7 +1390,7 @@ export function createOutbox(
             ) &&
             current.event.tags.filter(([tag]) => tag === "h").length === 1 &&
             current.event.tags.filter(([tag]) => tag === "p").length === 1 &&
-            current.event.created_at < Math.floor(Date.now() / 1000) - 15 * 60
+            outsidePublishWindow(current.event.created_at)
           );
         };
         // Seen may enter verification, but only fresh recorded-command evidence

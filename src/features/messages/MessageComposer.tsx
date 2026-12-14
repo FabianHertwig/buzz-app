@@ -1,3 +1,5 @@
+import { Unsent } from "./Unsent";
+import { OUTBOX_FULL, OUTBOX_STORAGE_FULL } from "../relay/outbox";
 import { createPortal } from "react-dom";
 import { ForwardDisclosure } from "./ForwardDisclosure";
 import { pastedForward } from "./forward-clipboard";
@@ -5860,7 +5862,13 @@ function Composer({
             </p>
           )}
           {(error || editing.error) && (
-            <p role="alert">{error ?? editing.error}</p>
+            <p role="alert">
+              {error ?? editing.error}
+              {host?.outbox &&
+                [OUTBOX_FULL, OUTBOX_STORAGE_FULL].includes(
+                  error ?? editing.error ?? "",
+                ) && <Unsent session={host} outbox={host.outbox} link />}
+            </p>
           )}
           {stickyPicks && (pickReadPending || pickReadFailed) && (
             <div className={pickReadFailed ? undefined : "sr-only"}>

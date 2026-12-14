@@ -549,3 +549,93 @@ for (const order of ["replaced-first", "publishing-first"])
           },
     );
   });
+
+test("surplus background work survives restart without exceeding the stable reader limit", async ({
+  page,
+  context,
+  sourceOrigin,
+}) => {
+  await context.route(`${sourceOrigin}/outbox-storage-test`, (route) =>
+    route.fulfill({ contentType: "text/html", body: "<!doctype html>" }),
+  );
+  await page.goto(`${sourceOrigin}/outbox-storage-test`);
+  const { getEventHash, getPublicKey } = await import("nostr-tools");
+  const viewer = getPublicKey(new Uint8Array(32).fill(7));
+  const rows = Array.from({ length: 256 }, (_, i) => {
+    const event = {
+      pubkey: viewer,
+      created_at: Math.floor(Date.now() / 1000),
+      tags: [
+        ["h", "room"],
+        ["e", String(i)],
+      ],
+      kind: 7,
+      content: "+",
+    };
+    return { event: { ...event, id: getEventHash(event) }, delivery: "failed" };
+  });
+  const result = await page.evaluate(
+    async ({ viewer, rows }) => {
+      const { browserOutboxStorage, purgeOutboxStorage } = await import(
+        "/src/features/relay/outbox-storage.ts"
+      );
+      const { createOutbox } = await import("/src/features/relay/outbox.ts");
+      const scope = crypto.randomUUID();
+      const storage = browserOutboxStorage(scope);
+      await storage.load();
+      await storage.save(rows);
+      // Signing starts only after the intent is durable. Restart offline.
+      const signing = Promise.withResolvers();
+      const writer = {
+        sign() {
+          signing.resolve();
+          return new Promise(() => {});
+        },
+      };
+      const first = createOutbox(viewer, writer, storage);
+      const next = browserOutboxStorage(scope);
+      try {
+        await first.outbox.ready();
+        const id = first.outbox.send({
+          kind: 9,
+          content: "still here",
+          tags: [["h", "another"]],
+        });
+        await signing.promise;
+        first.dispose();
+        const db = await new Promise((resolve) => {
+          const request = indexedDB.open("buzz-outbox-v2", 2);
+          request.onsuccess = () => resolve(request.result);
+        });
+        const stable = await new Promise((resolve) => {
+          const request = db
+            .transaction("events")
+            .objectStore("events")
+            .index("scope")
+            .getAll(scope);
+          request.onsuccess = () => resolve(request.result);
+        });
+        db.close();
+        const restored = createOutbox(viewer, writer, next);
+        try {
+          await restored.outbox.ready();
+          const count = restored.outbox.snapshot().length;
+          await restored.outbox.dismiss(rows[0].event.id);
+          return [
+            stable.length,
+            stable.some((row) => row.id === id),
+            count,
+            (await next.load({ readOnly: true })).length,
+          ];
+        } finally {
+          restored.dispose();
+        }
+      } finally {
+        first.dispose();
+        await purgeOutboxStorage(scope);
+      }
+    },
+    { viewer, rows },
+  );
+  expect(result).toEqual([256, true, 257, 256]);
+});

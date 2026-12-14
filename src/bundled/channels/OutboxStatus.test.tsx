@@ -3,11 +3,13 @@ import { soloAdminRecovery } from "../../features/relay/solo-admins";
 import "@testing-library/jest-dom/vitest";
 import { afterEach, assert, expect, it, vi } from "vitest";
 import {
+  act,
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
+  within,
 } from "@testing-library/react";
 import {
   HELD_RETRY_REFUSED,
@@ -20,6 +22,7 @@ import {
   metadata,
   roster,
   signed,
+  scriptedTransport,
 } from "../../features/relay/testing";
 import { createRelaySession } from "../../features/relay/session";
 import { matchesEvent } from "../../features/relay/projection";
@@ -33,6 +36,7 @@ import {
   pinLists,
   type PinSource,
 } from "../../features/relay/pins";
+import { Unsent } from "../../features/messages/Unsent";
 import { OutboxStatus } from "./OutboxStatus";
 
 afterEach(cleanup);
@@ -624,3 +628,50 @@ it.each(["agent", "team", "solo", "agent-share"] as const)(
     }
   },
 );
+
+it("retries eligible items and discards only the confirmed selection across conversations", async () => {
+  const viewer = keypair();
+  const rows = ["one", "two"].map((channel) => ({
+    event: signed(viewer, {
+      kind: 9,
+      content: channel,
+      tags: [["h", channel]],
+    }),
+    ...(channel === "two" ? { held: true as const } : {}),
+    delivery: "failed" as const,
+  }));
+  const publish = vi.fn(async (_event: RelayEvent) => {});
+  const h = createRelaySession(
+    {
+      ...scriptedTransport(viewer.pubkey, keypair().pubkey).transport,
+      writer: { sign: async (event) => signed(viewer, event), publish },
+    },
+    { outboxStorage: { load: () => rows, save: () => {} } },
+  );
+  try {
+    const outbox = h.session.outbox;
+    assert.exists(outbox);
+    await outbox.ready();
+    render(<Unsent session={h.session} outbox={outbox} />);
+    fireEvent.click(screen.getByRole("button", { name: "Unsent (2)" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Retry all" }));
+    await waitFor(() =>
+      expect(screen.getByRole("button", { name: "Discard all" })).toBeEnabled(),
+    );
+    expect(publish.mock.calls.map(([event]) => event.content)).toEqual(["one"]);
+    fireEvent.click(screen.getByRole("button", { name: "Discard all" }));
+    const confirmation = await screen.findByRole("alertdialog");
+    let id: string;
+    act(() => {
+      id = outbox.send({ kind: 9, content: "new", tags: [["h", "three"]] });
+    });
+    fireEvent.click(
+      within(confirmation).getByRole("button", { name: "Discard" }),
+    );
+    await waitFor(() =>
+      expect(outbox.snapshot().map((item) => item.event.id)).toEqual([id]),
+    );
+  } finally {
+    h.dispose();
+  }
+});
