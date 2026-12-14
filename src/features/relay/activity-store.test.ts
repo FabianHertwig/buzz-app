@@ -1345,7 +1345,9 @@ test("retain drops the rows of a channel the viewer lost, from memory and disk, 
   });
   const reading = store.sync();
   await vi.waitFor(() => expect(reads.waiting()).toBe(true));
-  store.retain((id) => id !== CHANNEL);
+  // Live, as the session's access check is.
+  let lost = true;
+  store.retain((id) => !lost || id !== CHANNEL);
   expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
   expect(store.snapshot().totals).toEqual(totals());
   // Nothing is saved: a restart reads page one, as the store does next.
@@ -1362,7 +1364,8 @@ test("retain drops the rows of a channel the viewer lost, from memory and disk, 
   await vi.waitFor(() => expect(reads.waiting()).toBe(true));
   expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
   expect(storage.value).toBeUndefined();
-  // A read begun after the loss is the relay's word again.
+  // Granted back: a read begun after the loss is the relay's word again.
+  lost = false;
   reads.release();
   await reading;
   expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500");
@@ -1456,6 +1459,42 @@ test("retain drops a held mark for a lost channel, so the carryover sends none",
   store.settleCarryover();
   await sending;
   expect(relay.writes()).toEqual([]);
+});
+
+test("retain stops a mark queued behind a write for a lost channel, and its echoed row stays out", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+    conversationRow(DM, { kind: "dm", unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const writes = holdWrites(relay);
+  const dmUnread = { type: "mark_unread", target: { channelId: DM } } as const;
+  relay.write(applied(1));
+  const first = store.send([dmUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  // Queued behind the first write: a mark on each.
+  const second = store.send([markUnread, dmUnread]);
+  // Taken for sending, and waiting behind the first write.
+  await new Promise((settled) => setTimeout(settled, 0));
+  relay.read(firstPage([conversationRow(DM, { kind: "dm" })]));
+  store.retain((id) => id !== CHANNEL);
+  // The relay echoes the lost channel's row all the same.
+  relay.write(
+    applied(1, [
+      conversationRow(CHANNEL, { unread: true }),
+      conversationRow(DM, { kind: "dm", unread: true }),
+    ]),
+  );
+  relay.read({ rows: [], marker: "101.0" });
+  writes.release();
+  await first;
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  writes.release();
+  await second;
+  expect(JSON.stringify(relay.writes())).not.toContain(CHANNEL);
+  expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
 });
 
 test("a relay page longer than the contract allows fails the read", async () => {

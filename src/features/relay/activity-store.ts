@@ -898,7 +898,7 @@ export class ActivityStore {
     const epoch = this.epoch;
     const sentAt = this.list.marker;
     const evictions = this.evictions;
-    const { outcomes, rows } = await this.write(intents);
+    const { outcomes, rows } = await this.writeSendable(intents);
     // A read in flight installs first, and the next one may start from a
     // copy made before this answer lands, so wait until none is.
     while (this.installing) await this.installing;
@@ -950,6 +950,27 @@ export class ActivityStore {
     if (intent.type === "carry_unread") return false;
     const key = this.list.targetKey(intent);
     return !key || !returned.has(key);
+  }
+
+  /** Writes the intents still to be sent, checked as the request leaves:
+   * one that gave way, or whose channel the last `retain` refuses, was
+   * queued before that and comes back `blocked`, unsent. */
+  private async writeSendable(intents: readonly ReadIntent[]) {
+    const canRead = this.canRead ?? (() => true);
+    const sendable = intents.filter(
+      (intent) => !this.gaveWay.has(intent) && canRead(intent.target.channelId),
+    );
+    if (sendable.length === intents.length) return this.write(intents);
+    const answer = sendable.length
+      ? await this.write(sendable)
+      : { outcomes: [], rows: [] };
+    const outcome = new Map(
+      sendable.map((intent, index) => [intent, answer.outcomes[index]]),
+    );
+    return {
+      outcomes: intents.map((intent) => outcome.get(intent) ?? "blocked"),
+      rows: answer.rows,
+    };
   }
 
   /** The relay's outcomes, every one unknown when the request failed. */
@@ -1139,15 +1160,16 @@ export class ActivityStore {
     this.emit();
   }
 
-  /** Rows an answer returned for channels dropped since it was asked for
-   * are not kept: it may predate the access change. Nor is its marker, as
-   * in `retain`. */
+  /** An answer keeps no row for a channel the last `retain` refuses,
+   * whenever it was asked for. Rows it returned for channels dropped since it
+   * was asked for are not kept either: it may predate the access change. Nor
+   * is its marker then, as in `retain`. */
   private fence(list: ActivityList, since: number) {
-    if (since === this.evictions) return;
     const gone = this.refusedIn(list);
-    for (const [id, at] of this.evicted) if (at > since) gone.add(id);
+    if (since !== this.evictions)
+      for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
-    list.marker = null;
+    if (since !== this.evictions) list.marker = null;
   }
 
   /** The channels in `list` the last `retain`'s access check refuses. */
