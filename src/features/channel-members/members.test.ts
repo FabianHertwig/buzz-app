@@ -1499,7 +1499,7 @@ function gate<T = void>() {
   return { promise, resolve };
 }
 
-it("finishes a large membership import while an unrelated message can send", async () => {
+async function exerciseMembershipImport(rateLimited: boolean) {
   const viewer = keypair();
   const relay = keypair();
   const recipients = people(2);
@@ -1532,6 +1532,8 @@ it("finishes a large membership import while an unrelated message can send", asy
   let confirming = false;
   const releaseConfirmation = gate();
   const published = new Map<string, RelayEvent>();
+  let throttled = rateLimited;
+  const locks = new Map<string, Promise<unknown>>();
   let records: readonly OutgoingEvent[] = [];
   let peakPending = 0;
   const owner = createRelaySession(
@@ -1561,6 +1563,8 @@ it("finishes a large membership import while an unrelated message can send", asy
         kinds: [9, 9000, 9007],
         sign: async (template) => signed(viewer, template),
         publish: async (event) => {
+          if (throttled && event.kind === 9000)
+            throw new PublishRejected("rate-limited: membership import");
           published.set(event.id, event);
           if (event.kind !== 9000) return;
           const id = event.tags.find(([tag]) => tag === "h")?.[1];
@@ -1582,7 +1586,15 @@ it("finishes a large membership import while an unrelated message can send", asy
     },
     {
       outboxStorage: {
-        lock: async (_id, run) => run(),
+        lock(id, run) {
+          const work = (locks.get(id) ?? Promise.resolve()).then(run, run);
+          locks.set(id, work);
+          const clear = () => {
+            if (locks.get(id) === work) locks.delete(id);
+          };
+          void work.then(clear, clear);
+          return work;
+        },
         load: () => records,
         save(next) {
           records = next;
@@ -1614,12 +1626,40 @@ it("finishes a large membership import while an unrelated message can send", asy
             ),
       ),
     );
-    await vi.waitFor(() => expect(confirming).toBe(true), { timeout: 10_000 });
+    if (rateLimited) {
+      const refused = await additions;
+      expect(refused.every((result) => result.status === "rejected")).toBe(
+        true,
+      );
+      throttled = false;
+    } else {
+      await vi.waitFor(() => expect(confirming).toBe(true), {
+        timeout: 10_000,
+      });
+    }
     const sent = session.messages.send(ordinaryChannel, "Checking in");
     await vi.waitFor(() =>
       expect(published.get(sent)?.content).toBe("Checking in"),
     );
     releaseConfirmation.resolve();
+    if (rateLimited) {
+      expect(peakPending).toBe(128);
+      const single = records.find(
+        (item) =>
+          item.refused &&
+          item.event.tags.filter(([tag]) => tag === "p").length === 1,
+      );
+      const channelId = single?.event.tags.find(([tag]) => tag === "h")?.[1];
+      const member = single?.event.tags.find(([tag]) => tag === "p")?.[1];
+      assert(single && channelId && member);
+      await session.memberAdditions.add(channelId, member, {
+        migration: "example-import",
+        retry: true,
+      });
+      expect(published.get(single.event.id)).toEqual(single.signed);
+      expect(records.filter((item) => item.refused)).toHaveLength(127);
+      return;
+    }
     const settled = await additions;
     expect(settled.filter((result) => result.status === "rejected")).toEqual(
       [],
@@ -1639,7 +1679,13 @@ it("finishes a large membership import while an unrelated message can send", asy
     owner.dispose();
     await additions;
   }
-}, 20_000);
+}
+
+it.each([false, true])(
+  "preserves Send during a 300-channel import (throttled=%s)",
+  exerciseMembershipImport,
+  20_000,
+);
 
 it("adds people requested together in one write per role and 100 people", async () => {
   const t = batchSetup();

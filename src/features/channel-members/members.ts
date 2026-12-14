@@ -5,6 +5,8 @@ import type { ChannelSummary } from "../relay/contracts";
 import type {
   LocalEvents,
   Outbox,
+  OutboxInput,
+  OutboxRecovery,
   OutgoingEvent,
   RecoveryJournal,
 } from "../relay/outbox";
@@ -216,6 +218,19 @@ function withMemberMigration<T>(
   const lock = outbox?.withRecoveryJournal;
   if (!lock) throw new Error("Migration recovery is unavailable on this host.");
   return lock(`member-add:${channelId}`, run);
+}
+
+function sendNewAddition(
+  outbox: Outbox,
+  input: OutboxInput,
+  recovery: OutboxRecovery,
+  check: () => void,
+) {
+  if (migrationSource(input.tags) === undefined)
+    return outbox.send(input, recovery);
+  if (!outbox.sendMigrationAddition)
+    throw new Error("Migration admission is unavailable on this host.");
+  return outbox.sendMigrationAddition(input, recovery, check);
 }
 
 /** Explicit single-person intent. Membership truth and pending writes stay
@@ -517,10 +532,10 @@ async function addOneMember(
 
   const send = () => {
     check();
-    const id = pending?.event.id ?? outbox.send(invitation(), recovery);
-    if (pending?.delivery === "failed" || pending?.delivery === "unknown")
-      outbox.retry(id);
-    return id;
+    if (!pending) return sendNewAddition(outbox, invitation(), recovery, check);
+    if (pending.delivery === "failed" || pending.delivery === "unknown")
+      outbox.retry(pending.event.id);
+    return pending.event.id;
   };
   const resume = async () => {
     if (!sharedJournal || !pending || pending.acknowledged) return send();
@@ -528,10 +543,10 @@ async function addOneMember(
     if (!withRecovery)
       throw new Error("Migration recovery is unavailable on this host.");
     const id = pending.event.id;
-    await withRecovery(id, recovery, () => {
+    await withRecovery(id, recovery, async () => {
       if (channel()?.members?.includes(pubkey))
         throw new Error("Membership changed during retry. Try again.");
-      send();
+      await send();
       return waitForAddition(journal, id, signal);
     });
     return id;
@@ -867,7 +882,8 @@ async function addMemberBatch(
             }
             const send = () => {
               if (sharedJournal) checkRecipients();
-              return outbox.send(
+              return sendNewAddition(
+                outbox,
                 {
                   kind: 9000,
                   content: "",
@@ -882,6 +898,7 @@ async function addMemberBatch(
                   key: `${batchPrefix}${crypto.randomUUID()}`,
                   value: origin ?? "1",
                 },
+                checkRecipients,
               );
             };
             return batchReceipt === undefined

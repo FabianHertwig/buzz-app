@@ -54,7 +54,7 @@ export type OutgoingEvent = Readonly<{
    * device, being asked to wait, or going unanswered. */
   refused?: true | undefined;
 }>;
-type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
+export type OutboxInput = Pick<EventTemplate, "kind" | "content" | "tags"> & {
   /** NIP-AP: created_at of the newest observed head this event replaces. On
    * an edit (40003): the newest observed edit of its target it must follow. */
   supersedes?: number;
@@ -100,6 +100,12 @@ export interface Outbox {
     recovery?: OutboxRecovery,
     active?: () => boolean,
   ): string;
+  /** Admit a new import receipt against the shared journal before dispatch. */
+  sendMigrationAddition?(
+    input: OutboxInput,
+    recovery: OutboxRecovery,
+    check: () => void,
+  ): Promise<string>;
   /** `send`, but each delivery attempt in this window calls `hold` with the
    * event's id after signing and publishes only once it resolves. Only this
    * event waits, and it uses no delivery slot meanwhile. The wait counts toward
@@ -233,6 +239,10 @@ const MAX_CONFIRMED = 2048;
  * never use up the room that ordinary messages need. */
 const PENDING_MESSAGE_BYTES = 2 * 1024 * 1024;
 const PENDING_CANVAS_BYTES = 4 * 1024 * 1024;
+// A throttled import can leave receipts in every window that participated.
+// Keep half the ordinary allowance available independently of those receipts.
+const MIGRATION_PENDING_LIMIT = MAX_PENDING / 2;
+const MIGRATION_PENDING_BYTES = PENDING_MESSAGE_BYTES / 2;
 const CONFIRMED_BYTES = 8 * 1024 * 1024;
 /** Stored delivery diagnostics are clipped to this many characters. */
 const ERROR_CHARS = 256;
@@ -997,10 +1007,12 @@ export function createOutbox(
       replacing,
       hold,
       retiring = [],
+      sharedMigrations,
     }: {
       replacing?: string;
       hold?: (id: string) => Promise<void>;
       retiring?: readonly string[];
+      sharedMigrations?: readonly OutgoingEvent[];
     } = {},
   ) {
     const retired = new Set(retiring);
@@ -1146,6 +1158,25 @@ export function createOutbox(
       ...(hold ? { held: true as const } : {}),
     });
     admit([...kept, operation], event.kind);
+    if (sharedMigrations) {
+      const migrations = new Map(
+        [...sharedMigrations, ...kept, operation]
+          .filter(
+            (item) =>
+              item.event.kind === 9000 &&
+              !item.acknowledged &&
+              migrationSource(item.event.tags) !== undefined,
+          )
+          .map((item) => [item.event.id, item]),
+      );
+      if (
+        migrations.size > MIGRATION_PENDING_LIMIT ||
+        pendingSize([...migrations.values()]).messages > MIGRATION_PENDING_BYTES
+      )
+        throw new Error(
+          "Too many pending migration additions. Resolve them in Outbox before continuing the import.",
+        );
+    }
     if (active) admissionGates.set(event.id, active);
     if (hold) sendHolds.set(event.id, hold);
     captureSend(event);
@@ -1452,6 +1483,20 @@ export function createOutbox(
       recovery?: OutboxRecovery,
       active?: () => boolean,
     ) => enqueue(input, recovery, active).id,
+    async sendMigrationAddition(
+      input: OutboxInput,
+      recovery: OutboxRecovery,
+      check: () => void,
+    ) {
+      await outbox.ready();
+      return locked("member-add-migration-admission", async () => {
+        const sharedMigrations = await storage.load({ readOnly: true });
+        check();
+        const next = enqueue(input, recovery, undefined, { sharedMigrations });
+        await next.persisted;
+        return next.id;
+      });
+    },
     sendHeld: (
       input: OutboxInput,
       hold: (id: string) => Promise<void>,
