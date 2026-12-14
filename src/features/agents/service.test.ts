@@ -1,3 +1,4 @@
+import type { AttentionPrototypeRoute } from "./attention-runner-prototype";
 import { createHuddleVoices } from "../huddle/voice";
 import {
   createInstallSchedule,
@@ -263,6 +264,523 @@ const unfinishedDelete = (detail?: string) =>
 /** An unfinished Delete, with whatever reason its failed step gave. */
 const UNFINISHED =
   /^Couldn't finish deleting Echo; it's stopped, but may still appear in some channels\. .+ Try again\.$/;
+
+const prototypeInterest = {
+  type: "interest",
+  instructions: "Inspect the release.",
+} as const;
+const prototypeTimer = (armedAt: number) =>
+  ({
+    type: "timer",
+    interest_id: "default",
+    prompt: "Timer checkpoint",
+    channel,
+    enabled: true,
+    interval_secs: 60,
+    armed_at: armedAt,
+    max_occurrences: 1,
+    expires_at: null,
+  }) as const;
+
+describe("the disabled Attention runner prototype", () => {
+  it("runs saved timer and watch wakes with their own read/send sessions under the agent identity", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const completions: string[] = [];
+    const sessionIds = new Set<string>();
+    const firstMention = event("b1", {
+      pubkey: viewer,
+      tags: [
+        ["h", channel],
+        ["p", bot],
+      ],
+    });
+    const authorize: AttentionPrototypeRoute = ({ agent, model }) => {
+      if (agent.key !== bot || model !== "fast") return undefined;
+      return async ({ sessionId, tools, history, instructions }) => {
+        expect(tools.map(({ name }) => name).sort()).toEqual(["read", "send"]);
+        const send = tools.find(({ name }) => name === "send");
+        expect(send?.inputSchema.properties).not.toHaveProperty("path");
+        expect(send?.inputSchema.properties).not.toHaveProperty("files");
+        expect(send?.inputSchema.properties).not.toHaveProperty("final");
+        expect(instructions).not.toContain("Local files to attach");
+        expect(instructions).not.toContain("attaches local files");
+        expect(instructions).not.toContain("final: true");
+        expect(instructions).toContain("Inspect the release.");
+        expect(instructions).toContain(`Buzz destination: channel ${channel}`);
+        sessionIds.add(sessionId);
+        const inline = {
+          id: "send",
+          name: "send",
+          arguments: { text: "Prototype report", audience: "everyone" },
+        };
+        const calls = [
+          { id: "read", name: "read", arguments: {} },
+          { id: "extra", name: "search", arguments: { q: "release" } },
+          {
+            id: "path",
+            name: "send",
+            arguments: { path: "report.md", audience: "everyone" },
+          },
+          {
+            id: "files",
+            name: "send",
+            arguments: {
+              text: "File report",
+              files: ["report.md"],
+              audience: "everyone",
+            },
+          },
+          {
+            id: "reply",
+            name: "send",
+            arguments: {
+              channel,
+              reply: firstMention.id,
+              text: "Threaded report",
+              audience: "everyone",
+            },
+          },
+          inline,
+          inline,
+        ];
+        if (history.length === calls.length) {
+          const anchored = instructions.includes(`thread ${firstMention.id}`);
+          if (!anchored)
+            expect(history[4]?.result).toMatchObject({
+              ok: false,
+              error: expect.stringContaining("top level"),
+            });
+          expect(history.map(({ result }) => result.ok)).toEqual([
+            true,
+            false,
+            false,
+            false,
+            anchored,
+            true,
+            true,
+          ]);
+          expect(history[5]?.result).toEqual(history[6]?.result);
+          completions.push(instructions);
+        }
+        return calls[history.length];
+      };
+    };
+    const prepare = vi.fn(async (_: { invocationId: string }) => ({
+      association: "ordinary",
+    }));
+    const f = await setup({
+      attentionPrototypeRoute: authorize,
+      sessionAdmission: true,
+      answer: async ({ prepareSession }) => {
+        const destination = { channelId: channel };
+        await prepareSession?.({
+          source: destination,
+          conversation: destination,
+        });
+      },
+    });
+    await f.ctx
+      .extend({ pluginOwner: { id: "ordinary", revision: "one" } })
+      .plugin((plugin) =>
+        plugin.agents.registerSessionRouter({
+          id: "ordinary",
+          ready: async () => {},
+          matches: () => true,
+          route: async () => undefined,
+          prepare,
+        }),
+      )
+      .await();
+    await f.service.create({
+      type: "example/echo",
+      name: "Echo",
+      config: { reply: "Agent instructions." },
+    });
+    const channelInstructions = "Keep channel updates brief.";
+    const threadInstructions = "Include the release version in this thread.";
+    await f.plugin.agents.setConversationInstructions(
+      bot,
+      { channelId: channel },
+      channelInstructions,
+    );
+    await f.plugin.agents.setConversationInstructions(
+      bot,
+      { channelId: channel, root: firstMention.id },
+      threadInstructions,
+    );
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+        "watch/channel": {
+          type: "event",
+          interest_id: "default",
+          enabled: true,
+          since: 1,
+          channels: [channel],
+          channel,
+          root: firstMention.id,
+          kinds: [9],
+          tags: { t: ["deploy"] },
+        },
+      },
+    });
+    f.native.query.mockImplementation(async (_member, filters) =>
+      filters.some(
+        (filter) =>
+          "ids" in filter &&
+          Array.isArray(filter.ids) &&
+          filter.ids.includes(firstMention.id),
+      )
+        ? [firstMention]
+        : [],
+    );
+    f.emit({ events: [firstMention] });
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(completions).toHaveLength(1));
+    f.emit({
+      events: [
+        event("b2", {
+          pubkey: viewer,
+          tags: [
+            ["h", channel],
+            ["t", "deploy"],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() => expect(completions).toHaveLength(2));
+    expect(completions[0]).toContain("Timer checkpoint");
+    expect(completions[0]).toContain('<owner-instructions source="example">');
+    expect(completions[0]).toContain(channelInstructions);
+    expect(completions[0]).not.toContain(threadInstructions);
+    expect(completions[1]).toContain('<owner-instructions source="example">');
+    expect(completions[1]).toContain(threadInstructions);
+    expect(completions[1]).not.toContain(channelInstructions);
+    expect(completions[1]).toContain("Agent instructions.");
+    expect(completions[1]).toContain("deploy");
+    expect(sessionIds.size).toBe(2);
+    expect(f.run).toHaveBeenCalledOnce();
+    expect(prepare).toHaveBeenCalledOnce();
+    f.emit({
+      events: [
+        event("b3", {
+          pubkey: viewer,
+          tags: [
+            ["h", channel],
+            ["p", bot],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalledTimes(2));
+    expect(prepare.mock.calls.map(([input]) => input.invocationId)).toEqual([
+      firstMention.id,
+      event("b3").id,
+    ]);
+    expect(f.run.mock.calls.map(([delivery]) => delivery.trigger.type)).toEqual(
+      ["mention", "mention"],
+    );
+    expect(sessionIds.size).toBe(2);
+    const reports = (await published(f.native, 9)).filter(({ content }) =>
+      ["Prototype report", "Threaded report"].includes(content),
+    );
+    const reply = ["e", firstMention.id, "", "reply"];
+    expect(
+      reports.map(({ content, tags }) => ({
+        content,
+        links: tags.filter(([name]: string[]) => name === "e"),
+      })),
+    ).toEqual([
+      { content: "Prototype report", links: [] },
+      { content: "Threaded report", links: [reply] },
+      { content: "Prototype report", links: [reply] },
+    ]);
+    expect(
+      reports.every(
+        ({ pubkey, tags }) =>
+          pubkey === bot &&
+          tags.some(
+            ([name, value]: string[]) => name === "h" && value === channel,
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it("uses normal message permissions for a standalone timer with explicit destinations", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const deniedChannel = "private";
+    const completedHistories: number[] = [];
+    const calls = [
+      { id: "read", name: "read", arguments: { channel } },
+      {
+        id: "send",
+        name: "send",
+        arguments: { channel, text: "Standalone report", audience: "everyone" },
+      },
+      {
+        id: "denied-read",
+        name: "read",
+        arguments: { channel: deniedChannel },
+      },
+      {
+        id: "denied-send",
+        name: "send",
+        arguments: {
+          channel: deniedChannel,
+          text: "Denied report",
+          audience: "everyone",
+        },
+      },
+    ];
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ tools, instructions, history }) => {
+          completedHistories.push(history.length);
+          expect(tools.map(({ name }) => name).sort()).toEqual([
+            "read",
+            "send",
+          ]);
+          expect(instructions).toContain(`Read and report in ${channel}.`);
+          if (history.length === calls.length) {
+            expect(history.map(({ result }) => result.ok)).toEqual([
+              true,
+              true,
+              false,
+              false,
+            ]);
+            for (const { result } of history.slice(2))
+              expect(result).toMatchObject({ error: "Private channel denied" });
+          }
+          return calls[history.length];
+        },
+    });
+    const publish = f.native.publish.getMockImplementation();
+    if (!publish) throw new Error("Missing custody publication fixture");
+    f.native.publish.mockImplementation(async (member, event) => {
+      expect(member.pubkey).toBe(bot);
+      if (
+        event.tags?.some(
+          ([key, value]) => key === "h" && value === deniedChannel,
+        )
+      )
+        throw new Error("Private channel denied");
+      return publish(member, event);
+    });
+    f.native.query.mockImplementation(async (member, filters) => {
+      expect(member.pubkey).toBe(bot);
+      if (
+        filters.some(
+          (filter) =>
+            "#h" in filter &&
+            Array.isArray(filter["#h"]) &&
+            filter["#h"].includes(deniedChannel),
+        )
+      )
+        throw new Error("Private channel denied");
+      return [];
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    const { channel: _destination, ...timer } = prototypeTimer(1000);
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": { ...timer, prompt: `Read and report in ${channel}.` },
+      },
+    });
+    expect(f.service.find(bot)?.attention["watch/timer"]).toBeDefined();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attention["watch/timer"]).toBeUndefined(),
+    );
+    expect(completedHistories).toEqual([0, 1, 2, 3, 4]);
+    const publications = await Promise.allSettled(
+      f.native.publish.mock.results.map(({ value }) => value),
+    );
+    expect(
+      publications.flatMap((result) =>
+        result.status === "fulfilled" && result.value.kind === 9
+          ? [result.value]
+          : [],
+      ),
+    ).toEqual([
+      expect.objectContaining({
+        pubkey: bot,
+        content: "Standalone report",
+        tags: expect.arrayContaining([["h", channel]]),
+      }),
+    ]);
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("invalidates a pending send after editing and restoring a saved Interest", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const entered = runnerGate();
+    const release = runnerGate();
+    const complete = vi
+      .fn<NonNullable<ReturnType<AttentionPrototypeRoute>>>(
+        async () => undefined,
+      )
+      .mockImplementationOnce(async () => {
+        entered.resolve();
+        await release.promise;
+        return {
+          id: "send",
+          name: "send",
+          arguments: { text: "Stale send", audience: "everyone" },
+        };
+      })
+      .mockResolvedValueOnce({
+        id: "send",
+        name: "send",
+        arguments: { text: "Fresh send", audience: "everyone" },
+      });
+    const f = await setup({ attentionPrototypeRoute: () => complete });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await entered.promise;
+    try {
+      await f.service.save(bot, {
+        attention: {
+          "interest/default": { ...prototypeInterest, paused: true },
+        },
+      });
+      await f.service.save(bot, {
+        attention: { "interest/default": prototypeInterest },
+      });
+    } finally {
+      release.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(
+        f.activity.reader.work().some((work) => work.state === "error"),
+      ).toBe(true),
+    );
+    expect(await published(f.native, 9)).toEqual([]);
+    await f.service.save(bot, {
+      attention: { "watch/fresh": prototypeTimer(1060) },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() =>
+      expect(f.activity.reader.work()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            attentionTimerId: "watch/fresh",
+            state: "done",
+          }),
+        ]),
+      ),
+    );
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Fresh send"]);
+    expect(complete.mock.calls[0]?.[0].sessionId).not.toEqual(
+      complete.mock.calls[1]?.[0].sessionId,
+    );
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("completes a published timer when its Interest changes during the final model call", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const finishing = runnerGate();
+    const finish = runnerGate();
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) => {
+          if (!history.length)
+            return {
+              id: "send",
+              name: "send",
+              arguments: { text: "Completed report", audience: "everyone" },
+            };
+          expect(history[0]?.result.ok).toBe(true);
+          finishing.resolve();
+          await finish.promise;
+          return undefined;
+        },
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await finishing.promise;
+    try {
+      await f.service.save(bot, {
+        attention: {
+          "interest/default": {
+            ...prototypeInterest,
+            instructions: "Updated.",
+          },
+        },
+      });
+    } finally {
+      finish.resolve();
+    }
+    await vi.waitFor(() =>
+      expect(f.activity.reader.work()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            attentionTimerId: "watch/timer",
+            state: "done",
+          }),
+        ]),
+      ),
+    );
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attention["watch/timer"]).toBeUndefined(),
+    );
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(
+      (await published(f.native, 9)).map(({ content }) => content),
+    ).toEqual(["Completed report"]);
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
+  it("refuses an Attention wake when its configured model or account has no authorized route", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const authorize = vi.fn<AttentionPrototypeRoute>(() => undefined);
+    const f = await setup({ attentionPrototypeRoute: authorize });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() =>
+      expect(
+        f.activity.reader.work().some((work) => work.state === "error"),
+      ).toBe(true),
+    );
+    expect(authorize).toHaveBeenCalledWith(
+      expect.objectContaining({
+        model: "fast",
+        agent: expect.objectContaining({ key: bot, owner: viewer }),
+      }),
+    );
+    expect(f.run).not.toHaveBeenCalled();
+    expect(await published(f.native, 9)).toEqual([]);
+  });
+});
 
 /** Explicit operation gates for runner lifecycle regressions. */
 function runnerGate<T = void>() {

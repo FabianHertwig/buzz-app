@@ -1,3 +1,4 @@
+import type { AttentionPrototypeRoute } from "./attention-runner-prototype";
 import { createLocalAgentActivity } from "./local-activity";
 import { Context } from "@deepseek-ai/cordis";
 import { expect, vi } from "vitest";
@@ -51,6 +52,7 @@ export async function setup({
     | undefined,
   resumes = false,
   invocationRouting = false,
+  sessionAdmission = undefined as AgentType<Config>["sessionAdmission"],
   supportsGuardedWake = undefined as AgentType<Config>["supportsGuardedWake"],
   /** Settings the type syncs across devices. */
   syncedSettings = undefined as AgentType<Config>["syncedSettings"],
@@ -67,6 +69,7 @@ export async function setup({
   /** Whether another plugin is still starting after setup, so startup is not
    * over. */
   starting = false,
+  attentionPrototypeRoute = undefined as AttentionPrototypeRoute | undefined,
   /** The Buzz settings agents' runs can change. */
   deviceSettings = undefined as DeviceSettings | undefined,
   /** The echo type's plugin revision: "bundled" for a bundled harness. */
@@ -149,6 +152,7 @@ export async function setup({
     decisions,
     binding,
     deviceSettings,
+    attentionPrototypeRoute,
   );
   const example = Object.freeze({
     id: "example",
@@ -161,6 +165,7 @@ export async function setup({
     vi.fn<(delivery: Delivery<Config>) => void | Promise<void>>(answer);
   const type: AgentType<Config> = {
     ...(invocationRouting ? { invocationRouting: true } : {}),
+    ...(sessionAdmission ? { sessionAdmission } : {}),
     ...(supportsGuardedWake ? { supportsGuardedWake } : {}),
     id: typeId,
     title: "Echo",

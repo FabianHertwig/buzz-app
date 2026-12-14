@@ -1,6 +1,7 @@
 import { createAgentWorkspaces } from "./agent-workspaces";
 import { connectExternalAgent } from "./external-bridge";
 import { MODEL_FIELDS, resolveModelRoute, routable } from "./model-routing";
+import type { AttentionPrototypeRoute } from "./attention-runner-prototype";
 import { hasMember } from "../relay/membership";
 import { followUpQueue } from "../messages/follow-up-queue";
 import type {
@@ -1019,6 +1020,7 @@ export class AgentsService extends Service implements Agents {
      * the run handle below reaches it: cordis hands plugins a proxy that
      * reads any property, so it is no field. */
     deviceSettings?: DeviceSettings,
+    attentionPrototypeRoute?: AttentionPrototypeRoute,
   ) {
     super(ctx, "agents");
     this.sessionAdmissions = createSessionAdmissions(
@@ -1137,6 +1139,8 @@ export class AgentsService extends Service implements Agents {
     /** The catch-up progress this program last read or saved. */
     let savedProgress: Checkpoints = {};
     const runners = new AgentRunners({
+      ...(import.meta.env.MODE === "test" &&
+        attentionPrototypeRoute && { attentionPrototypeRoute }),
       placeMention: (agent, channel, event, signal) =>
         this.mentionPlacements.place(agent.key, channel, event, signal),
       mentionContext: (agent, channel, event) =>

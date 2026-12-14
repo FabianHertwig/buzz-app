@@ -126,8 +126,14 @@ export const placeOf = (
 export const sectionsKey = (parts: Readonly<Record<string, string>>) =>
   hash(JSON.stringify(parts));
 
-export function composeBase(facts: Facts, choices?: SectionChoices) {
-  const sections = bodies(facts, choices);
+export function composeBase(
+  facts: Facts,
+  choices?: SectionChoices,
+  omit: readonly string[] = [],
+) {
+  const sections = bodies(facts, choices).filter(
+    ({ section }) => !omit.includes(section.id),
+  );
   /** Section id → a hash of its text, to see later which sections changed. */
   const parts = Object.fromEntries(
     sections.map(({ section, body }) => [section.id, hash(body)]),
