@@ -3,7 +3,7 @@
 use std::sync::OnceLock;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{
-    io::AsyncReadExt,
+    io::{AsyncReadExt, AsyncWriteExt},
     process::Command,
     sync::{oneshot, Semaphore},
 };
@@ -155,14 +155,15 @@ fn fit_pixels(width: u32, height: u32) -> Option<(u32, u32)> {
     Some((fit(width), fit(height)))
 }
 
-/// Pixel size from a JPEG's frame header, read before the first scan. None
-/// when the header is malformed or the size is zero.
-fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+/// Read the size and skip metadata in FFmpeg's JPEG header. In particular,
+/// -map_metadata -1 doesn't remove ICC profiles carried as frame side data.
+fn jpeg_header(bytes: &[u8], clean: &mut Vec<u8>) -> Option<(u32, u32)> {
     if bytes.get(..2)? != [0xff, 0xd8] {
         return None;
     }
     let u16_at = |i: usize| Some(u16::from_be_bytes([*bytes.get(i)?, *bytes.get(i + 1)?]));
     let mut i = 2;
+    let mut keep = 0;
     while i + 4 <= bytes.len() {
         if bytes[i] != 0xff {
             return None;
@@ -180,6 +181,12 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if length < 2 || i + 2 + length > bytes.len() {
             return None;
         }
+        // Keep JFIF and Adobe color headers. Never search compressed pixels
+        // for byte patterns: only skip complete APP/COM segments before SOF.
+        if matches!(marker, 0xe1..=0xed | 0xef | 0xfe) {
+            clean.extend_from_slice(&bytes[keep..i]);
+            keep = i + 2 + length;
+        }
         // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC).
         if (0xc0..=0xcf).contains(&marker) && ![0xc4, 0xc8, 0xcc].contains(&marker) {
             if length < 8 {
@@ -187,6 +194,9 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             }
             let height = u32::from(u16_at(i + 5)?);
             let width = u32::from(u16_at(i + 7)?);
+            if keep != 0 {
+                clean.extend_from_slice(&bytes[keep..]);
+            }
             return (width > 0 && height > 0).then_some((width, height));
         }
         if marker == 0xda {
@@ -197,9 +207,9 @@ fn jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Scale a converted HEIC down to the relay's pixel limit. ffmpeg's automatic
-/// grid assembly can't take a -vf filter, so this is a second pass.
-async fn fit_jpeg(
+/// Remove metadata from a converted HEIC. FFmpeg's automatic grid assembly
+/// can't take a -vf filter, so only use one when resizing in a second pass.
+async fn prepare_jpeg(
     program: &Path,
     path: std::path::PathBuf,
     directory: &Path,
@@ -207,17 +217,29 @@ async fn fit_jpeg(
     limit: u64,
 ) -> Result<std::path::PathBuf, PreparationError> {
     let mut header = Vec::new();
-    tokio::fs::File::open(&path)
-        .await
-        .map_err(io_error)?
+    let mut source = tokio::fs::File::open(&path).await.map_err(io_error)?;
+    (&mut source)
         // Room for an ICC profile segment ahead of the frame header.
         .take(1 << 20)
         .read_to_end(&mut header)
         .await
         .map_err(io_error)?;
-    let (width, height) = jpeg_dimensions(&header).ok_or(PreparationError::Image)?;
+    let mut clean = Vec::new();
+    let (width, height) = jpeg_header(&header, &mut clean).ok_or(PreparationError::Image)?;
     let Some((width, height)) = fit_pixels(width, height) else {
-        return Ok(path);
+        if clean.is_empty() {
+            return Ok(path);
+        }
+        // Preserve the encoded pixels without a second lossy conversion.
+        output_size(&path, limit).map_err(|_| PreparationError::Size)?;
+        let output = directory.join("clean.jpg");
+        let mut file = tokio::fs::File::create(&output).await.map_err(io_error)?;
+        file.write_all(&clean).await.map_err(io_error)?;
+        tokio::io::copy(&mut source, &mut file)
+            .await
+            .map_err(io_error)?;
+        file.flush().await.map_err(io_error)?;
+        return Ok(output);
     };
     let scaled = directory.join("scaled.jpg");
     let mut cmd = ffmpeg_command(program);
@@ -234,7 +256,9 @@ async fn fit_jpeg(
     ])
     .arg(&path)
     .args(["-map_metadata", "-1", "-frames:v", "1", "-vf"])
-    .arg(format!("scale={width}:{height}:flags=lanczos"))
+    .arg(format!(
+        "scale={width}:{height}:flags=lanczos,sidedata=mode=delete:type=ICC_PROFILE"
+    ))
     .args(["-fflags", "+bitexact", "-flags:v", "+bitexact", "-q:v", "2"])
     .arg(&scaled)
     .stdin(Stdio::null())
@@ -481,7 +505,7 @@ async fn prepare_file_with_program(
     )
     .await?;
     let output = if image {
-        fit_jpeg(program, output, directory, cancelled, limit).await?
+        prepare_jpeg(program, output, directory, cancelled, limit).await?
     } else {
         output
     };
@@ -698,6 +722,7 @@ mod tests {
         let (_sender, mut cancelled) = oneshot::channel();
         let (prepared, mime) = prepare(bytes, "image:mov", &mut cancelled).await.unwrap();
         assert_eq!(mime, "image/jpeg");
+        assert!(!prepared.windows(12).any(|w| w == b"ICC_PROFILE\0"));
         let directory = tempfile::tempdir().unwrap();
         let output = directory.path().join("prepared.jpg");
         std::fs::write(&output, prepared).unwrap();
@@ -738,6 +763,7 @@ mod tests {
         let (_sender, mut cancelled) = oneshot::channel();
         let (prepared, mime) = prepare(bytes, "image:mov", &mut cancelled).await.unwrap();
         assert_eq!(mime, "image/jpeg");
+        assert!(!prepared.windows(12).any(|w| w == b"ICC_PROFILE\0"));
         if media_tool_version("ffprobe").is_none() {
             return;
         }
@@ -769,6 +795,7 @@ mod tests {
 
     #[test]
     fn reads_jpeg_size_only_from_a_well_formed_frame_header() {
+        let jpeg_dimensions = |bytes: &[u8]| jpeg_header(bytes, &mut Vec::new());
         // SOF0, 8-bit, height 5000, width 6000, one component.
         let sof = [0xff, 0xc0, 0, 11, 8, 0x13, 0x88, 0x17, 0x70, 1, 1, 0x11, 0];
         let jpeg = |segments: &[&[u8]]| [&[0xff, 0xd8][..], &segments.concat()].concat();

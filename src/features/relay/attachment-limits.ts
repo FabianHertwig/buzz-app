@@ -13,10 +13,11 @@ export function fitPixels(width: number, height: number) {
     height: Math.max(1, Math.floor(height * scale)),
   };
 }
-/** Pixel size from a JPEG's frame header, read before the first scan.
- * Undefined when the header is malformed or the size is zero. */
+/** Read the frame size and report complete metadata segments before the
+ * frame. Undefined when the header is malformed or the size is zero. */
 export function jpegDimensions(
   bytes: Uint8Array,
+  onMetadata?: (start: number, end: number) => void,
 ): { width: number; height: number } | undefined {
   if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return undefined;
   const u16 = (i: number) => ((bytes[i] ?? 0) << 8) | (bytes[i + 1] ?? 0);
@@ -32,6 +33,13 @@ export function jpegDimensions(
       return undefined;
     const length = u16(i + 2);
     if (length < 2 || i + 2 + length > bytes.length) return undefined;
+    // Keep the JFIF and Adobe color headers emitted by the encoder.
+    if (
+      (marker >= 0xe1 && marker <= 0xed) ||
+      marker === 0xef ||
+      marker === 0xfe
+    )
+      onMetadata?.(i, i + 2 + length);
     // SOF0-SOF15, except DHT (C4), JPG (C8) and DAC (CC).
     if (
       marker >= 0xc0 &&

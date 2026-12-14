@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
+import { createReadStream, createWriteStream } from "node:fs";
 import { open, stat } from "node:fs/promises";
+import { pipeline } from "node:stream/promises";
 import { receiveAttachment } from "./attachment-file.mjs";
 import {
   fitPixels,
@@ -61,9 +63,9 @@ function run(args, signal, timeout = VIDEO_PREPARATION_MS) {
   });
 }
 
-/** The size a converted HEIC must be scaled to for the relay's pixel limit,
- * or undefined when it fits. */
-async function jpegFit(path) {
+/** FFmpeg can carry ICC profiles through -map_metadata -1 as frame side
+ * data. Strip them before upload, without re-encoding the image. */
+async function prepareJpeg(path, directory, signal) {
   const file = await open(path);
   let header;
   try {
@@ -74,12 +76,29 @@ async function jpegFit(path) {
   } finally {
     await file.close();
   }
-  const size = jpegDimensions(header);
+  const parts = [];
+  let keep = 0;
+  const size = jpegDimensions(header, (start, end) => {
+    parts.push(header.subarray(keep, start));
+    keep = end;
+  });
   if (!size) throw new UploadError("image");
   const fit = fitPixels(size.width, size.height);
-  return fit.width === size.width && fit.height === size.height
-    ? undefined
-    : fit;
+  if (fit.width !== size.width || fit.height !== size.height)
+    return { path, fit };
+  if (!keep) return { path };
+  if ((await stat(path)).size > mediaByteLimit("image/jpeg"))
+    throw new UploadError("size", 413);
+  const clean = join(directory, "clean.jpg");
+  await pipeline(
+    async function* () {
+      yield* parts;
+      yield* createReadStream(path, { start: keep });
+    },
+    createWriteStream(clean),
+    { signal },
+  );
+  return { path: clean };
 }
 
 /** Development host only: no signing, relay calls, source paths or shell input. */
@@ -206,7 +225,11 @@ export async function prepareMedia(req, callerSignal, deliver) {
       );
       // ffmpeg's automatic HEIC grid assembly can't take a -vf filter, so an
       // image over the relay's pixel limit is scaled in a second pass.
-      const fit = heic && (await jpegFit(output));
+      const jpeg = heic
+        ? await prepareJpeg(output, spool.directory, bounded)
+        : undefined;
+      output = jpeg?.path ?? output;
+      const fit = jpeg?.fit;
       if (fit) {
         const source = output;
         output = join(spool.directory, "scaled.jpg"); // The monitor follows it.
@@ -227,7 +250,7 @@ export async function prepareMedia(req, callerSignal, deliver) {
             "-frames:v",
             "1",
             "-vf",
-            `scale=${fit.width}:${fit.height}:flags=lanczos`,
+            `scale=${fit.width}:${fit.height}:flags=lanczos,sidedata=mode=delete:type=ICC_PROFILE`,
             "-fflags",
             "+bitexact",
             "-flags:v",

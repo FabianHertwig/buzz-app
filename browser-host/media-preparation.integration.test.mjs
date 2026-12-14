@@ -38,7 +38,9 @@ test("tiled HEIC preparation preserves the full image dimensions", async () => {
     new AbortController().signal,
     async (path, type, size) => {
       expect(type).toBe("image/jpeg");
-      expect(size).toBeGreaterThan(0);
+      const bytes = await readFile(path);
+      expect(bytes.length).toBe(size);
+      expect(bytes.includes("ICC_PROFILE\0")).toBe(false);
       const dimensions = execFileSync(
         "ffprobe",
         [
@@ -74,6 +76,7 @@ test("HEIC preparation scales photos over the relay's pixel limit", async () => 
   if (mediaToolVersion("ffprobe") === null) return;
   await prepareMedia(req, new AbortController().signal, async (path, type) => {
     expect(type).toBe("image/jpeg");
+    expect((await readFile(path)).includes("ICC_PROFILE\0")).toBe(false);
     // Check with an independent decoder, not the parser under test.
     const dimensions = execFileSync(
       "ffprobe",
