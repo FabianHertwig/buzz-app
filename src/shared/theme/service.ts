@@ -279,52 +279,35 @@ export function createAppearance(
     }
     notify();
   };
-  const onStorage = (event: StorageEvent) => {
-    if (
-      event.key !== APPEARANCE_KEY &&
-      event.key !== FONT_SCALE_KEY &&
-      event.key !== MESSAGE_WIDTH_KEY &&
-      event.key !== ACCENT_KEY &&
-      event.key !== CONTRAST_KEY &&
-      event.key !== DENSITY_KEY &&
-      event.key !== MESSAGE_AVATAR_SIZE_KEY &&
-      event.key !== LEGACY_BUBBLE_KEY &&
-      event.key !== null
-    )
-      return;
-    // Re-read the current value: an older queued event must not undo a newer save.
+  /** Each saved key, with the restore that re-reads it. */
+  const restoresByKey: readonly [
+    keys: readonly string[],
+    restore: () => void,
+  ][] = [
+    [[APPEARANCE_KEY], restore],
+    [[FONT_SCALE_KEY], restoreFont],
+    [[MESSAGE_WIDTH_KEY], restoreMessageWidth],
+    [[CONTRAST_KEY], restoreContrast],
+    [[DENSITY_KEY], restoreDensity],
+    [[MESSAGE_AVATAR_SIZE_KEY], restoreAvatarSize],
+    [[ACCENT_KEY, LEGACY_BUBBLE_KEY], restoreAccent],
+  ];
+  const fromOwnStorage = (event: StorageEvent) => {
     try {
-      if (event.storageArea !== host?.localStorage) return;
-      if (event.key === null || event.key === APPEARANCE_KEY) restore();
-      if (event.key === null || event.key === FONT_SCALE_KEY) restoreFont();
-      if (event.key === null || event.key === MESSAGE_WIDTH_KEY)
-        restoreMessageWidth();
-      if (event.key === null || event.key === CONTRAST_KEY) restoreContrast();
-      if (event.key === null || event.key === DENSITY_KEY) restoreDensity();
-      if (event.key === null || event.key === MESSAGE_AVATAR_SIZE_KEY)
-        restoreAvatarSize();
-      if (
-        event.key === null ||
-        event.key === ACCENT_KEY ||
-        event.key === LEGACY_BUBBLE_KEY
-      )
-        restoreAccent();
+      return event.storageArea === host?.localStorage;
     } catch {
-      if (event.key === null || event.key === APPEARANCE_KEY) restore();
-      if (event.key === null || event.key === FONT_SCALE_KEY) restoreFont();
-      if (event.key === null || event.key === MESSAGE_WIDTH_KEY)
-        restoreMessageWidth();
-      if (event.key === null || event.key === CONTRAST_KEY) restoreContrast();
-      if (event.key === null || event.key === DENSITY_KEY) restoreDensity();
-      if (event.key === null || event.key === MESSAGE_AVATAR_SIZE_KEY)
-        restoreAvatarSize();
-      if (
-        event.key === null ||
-        event.key === ACCENT_KEY ||
-        event.key === LEGACY_BUBBLE_KEY
-      )
-        restoreAccent();
+      // Storage access was denied; each restore reports its own failure.
+      return true;
     }
+  };
+  const onStorage = (event: StorageEvent) => {
+    // A null key means storage was cleared, so every value is re-read.
+    const affected = restoresByKey.filter(
+      ([keys]) => event.key === null || keys.includes(event.key),
+    );
+    if (affected.length === 0 || !fromOwnStorage(event)) return;
+    // Re-read the current value: an older queued event must not undo a newer save.
+    for (const [, restoreKey] of affected) restoreKey();
   };
   restore();
   restoreFont();
