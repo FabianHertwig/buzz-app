@@ -472,6 +472,8 @@ class PendingMarks {
   settle(intents: readonly ReadIntent[]) {
     const done = new Set(intents);
     this.shown = this.shown.filter((intent) => !done.has(intent));
+    // One that gave way while held is never sent.
+    this.queued = this.queued.filter((intent) => !done.has(intent));
     for (const intent of done) this.seen.delete(intent);
   }
 
@@ -538,11 +540,15 @@ export class ActivityStore {
   private restored = false;
   /** The outstanding marks as last saved, to save again only on a change. */
   private savedIntents = NO_INTENTS;
+  /** The saved record holds a list, under a marker. */
+  private savedList: boolean;
   private refreshed = false;
   /** Bumped by `retain`, and when each channel's rows were dropped, so a
    * read or write begun before that never brings them back. */
   private evictions = 0;
   private readonly evicted = new Map<string, number>();
+  /** Marks that gave way: an answer still unknown never makes them owed. */
+  private readonly gaveWay = new WeakSet<ReadIntent>();
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -570,6 +576,7 @@ export class ActivityStore {
     const page = loadSaved(storage);
     this.list = new ActivityList(page);
     this.status = page ? "ready" : "empty";
+    this.savedList = !!page;
     const flags = loadFlags(storage.flags);
     this.carried = flags.carried;
     this.mutesMoved = flags.mutesMoved;
@@ -634,6 +641,7 @@ export class ActivityStore {
     const { marker } = this.list;
     if (marker === null) return this.persistIntentsOnly(intents);
     this.savedIntents = JSON.stringify(intents);
+    this.savedList = true;
     this.storage.save({
       v: 1,
       marker,
@@ -647,8 +655,9 @@ export class ActivityStore {
    * outstanding marks, and is dropped when none are left. */
   private persistIntentsOnly(intents: readonly unknown[]) {
     const saved = JSON.stringify(intents);
-    if (saved === this.savedIntents) return;
+    if (saved === this.savedIntents && !this.savedList) return;
     this.savedIntents = saved;
+    this.savedList = false;
     if (intents.length) this.storage.save({ v: 1, intents });
     else this.storage.clear();
   }
@@ -829,7 +838,9 @@ export class ActivityStore {
    * Going back to the marker the write was sent at re-delivers it; rows are
    * idempotent. With no marker then, nothing was listed to be newer. */
   private rewind(marker: string | null) {
-    if (marker === null || this.list.marker === marker) return;
+    // No marker now is already the furthest back: page one comes next.
+    if (marker === null || this.list.marker === null) return;
+    if (this.list.marker === marker) return;
     this.list.marker = marker;
     void this.sync();
   }
@@ -842,7 +853,8 @@ export class ActivityStore {
   ) {
     if (outcome === "applied" && this.replays(intent, returned))
       this.list.intend(intent);
-    if (outcome === "unknown" && mark) this.owed.push(intent);
+    if (outcome === "unknown" && mark && !this.gaveWay.has(intent))
+      this.owed.push(intent);
     else this.pending.settle([intent]);
   }
 
@@ -919,7 +931,10 @@ export class ActivityStore {
     const gone = replaced(retry, outcomes);
     this.owed.push(
       ...retry.filter(
-        (intent, index) => outcomes[index] === "unknown" && !gone.has(intent),
+        (intent, index) =>
+          outcomes[index] === "unknown" &&
+          !gone.has(intent) &&
+          !this.gaveWay.has(intent),
       ),
     );
     this.resending = [];
@@ -980,6 +995,7 @@ export class ActivityStore {
   /** These owed marks are no longer resent or shown. */
   private giveWay(gone: ReadonlySet<ReadIntent>) {
     if (!gone.size) return;
+    for (const intent of gone) this.gaveWay.add(intent);
     this.pending.settle([...gone]);
     this.owed = this.owed.filter((intent) => !gone.has(intent));
     // Subscribers may hold a snapshot that still shows them.
@@ -1040,17 +1056,19 @@ export class ActivityStore {
   }
 
   /** Rows an answer returned for channels dropped since it was asked for
-   * are not kept: it may predate the access change. */
+   * are not kept: it may predate the access change. Nor is its marker, as
+   * in `retain`. */
   private fence(list: ActivityList, since: number) {
     if (since === this.evictions) return;
     const gone = new Set<string>();
     for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
+    list.marker = null;
   }
 
   /** Access to some channels was lost: drops the rows and threads of every
    * channel `canRead` refuses, and the marks owed for them, from memory and
-   * from the saved list. */
+   * from the saved list, and reads page one. */
   retain(canRead: (channelId: string) => boolean) {
     if (this.closed) return;
     const gone = new Set<string>();
@@ -1064,6 +1082,10 @@ export class ActivityStore {
     this.evictions++;
     for (const id of gone) this.evicted.set(id, this.evictions);
     this.list.dropChannels(gone);
+    // A `since` read never sends a dropped row again, so a channel granted
+    // back needs page one: without a marker, the next read and a restart
+    // before it both read page one.
+    this.list.marker = null;
     this.giveWay(
       new Set(
         this.outstandingIntents().filter((intent) =>
@@ -1073,6 +1095,7 @@ export class ActivityStore {
     );
     this.persist();
     this.emit();
+    void this.sync();
   }
 
   /** Access changed: forget the list. Reads and writes in flight are dropped
@@ -1090,6 +1113,7 @@ export class ActivityStore {
     this.resending = [];
     this.restored = false;
     this.savedIntents = NO_INTENTS;
+    this.savedList = false;
     this.evicted.clear();
     this.storage.clear();
     this.failures = 0;

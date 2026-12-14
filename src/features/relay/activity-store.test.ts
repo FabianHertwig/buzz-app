@@ -1222,21 +1222,26 @@ test("retain drops the rows of a channel the viewer lost, from memory and disk, 
   const reading = store.sync();
   await vi.waitFor(() => expect(reads.waiting()).toBe(true));
   store.retain((id) => id !== CHANNEL);
-  const saved = () =>
-    (storage.value as { rows: { id: string }[] }).rows.map((row) => row.id);
   expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
   expect(store.snapshot().totals).toEqual(totals());
-  expect(saved()).toEqual([DM]);
+  // Nothing is saved: a restart reads page one, as the store does next.
+  expect(storage.value).toBeUndefined();
+  // The store reads page one after the loss: a `since` read would never
+  // send a dropped row again. The relay lists the channel once more, as
+  // after a grant back.
+  relay.read(
+    firstPage([conversationRow(CHANNEL), conversationRow(DM, { kind: "dm" })], {
+      marker: "102.0",
+    }),
+  );
+  reads.release();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(storage.value).toBeUndefined();
+  // A read begun after the loss is the relay's word again.
   reads.release();
   await reading;
-  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
-  expect(saved()).toEqual([DM]);
-  // A read begun after the loss is the relay's word again.
-  relay.read({ rows: [conversationRow(CHANNEL)], marker: "102.0" });
-  const fresh = store.sync();
-  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
-  reads.release();
-  await fresh;
+  expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500");
   expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
 });
 
@@ -1247,14 +1252,57 @@ test("retain keeps a write in flight from restoring a lost channel's row, and st
   await store.sync();
   store.settleCarryover();
   const writes = holdWrites(relay);
-  relay.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
+  relay.write({
+    outcomes: [{ status: "unknown", retryable: true }],
+    rows: [conversationRow(CHANNEL, { unread: true })],
+  });
   const sending = store.send([markUnread]);
   await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  relay.read(firstPage([]));
   store.retain(() => false);
   expect(store.snapshot().rows.size).toBe(0);
   writes.release();
   await sending;
   expect(store.snapshot().rows.size).toBe(0);
-  expect(storage.value).toMatchObject({ rows: [] });
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
+});
+
+test("retain keeps an owed retry in flight from coming back owed", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const unknown = { outcomes: [{ status: "unknown", retryable: true }] };
+  relay.write(unknown);
+  relay.read({ rows: [], marker: "101.0" });
+  const writes = holdWrites(relay);
+  const sending = store.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  writes.release();
+  await sending;
+  // The retry follows the read the send asked for.
+  relay.write(unknown);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  relay.read(firstPage([]));
+  store.retain(() => false);
+  writes.release();
+  await vi.waitFor(() =>
+    expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500"),
+  );
   expect(storage.value).not.toHaveProperty("intents");
+});
+
+test("retain drops a held mark for a lost channel, so the carryover sends none", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+    conversationRow(DM, { kind: "dm" }),
+  ]);
+  await store.sync();
+  const sending = store.send([markUnread]);
+  relay.read(firstPage([conversationRow(DM, { kind: "dm" })]));
+  store.retain((id) => id !== CHANNEL);
+  store.settleCarryover();
+  await sending;
+  expect(relay.writes()).toEqual([]);
 });

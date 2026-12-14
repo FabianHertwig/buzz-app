@@ -235,5 +235,6 @@ it("losing a channel drops its relay row, saved and shown, before any later read
   // The roster no longer lists the viewer.
   h.receive([roster(h.relayKey, CHANNEL, [h.peer.pubkey], 20)]);
   expect(h.session.relayActivity?.snapshot().rows.size).toBe(0);
-  expect(storage.value).toMatchObject({ rows: [] });
+  // Saved without it, and without a marker, so a restart reads page one.
+  expect(storage.value).toBeUndefined();
 });
