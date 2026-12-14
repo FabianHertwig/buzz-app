@@ -352,6 +352,7 @@ import type {
   NoteChange,
   Ported,
   PortInput,
+  PublicPost,
   RecommendedSource,
   RegisteredAgentAvatarSource,
   RegisteredAgentType,
@@ -2607,7 +2608,7 @@ export class AgentsService extends Service implements Agents {
         read(
           proof: AgentToolProof,
           args: Readonly<Record<string, unknown>>,
-        ): Promise<{ link: string; createdAt: number } | null>;
+        ): Promise<PublicPost | null>;
       }>
     | undefined {
     const native = this.native;
@@ -2666,7 +2667,7 @@ export class AgentsService extends Service implements Agents {
           : `channel ${context.channel}`;
         const approval = await approvePublicPost(
           notices,
-          `${source.name} (${client.pubkey}) requests the latest public post in channel ${channel} at ${origin}. Its link and timestamp will return to ${sourcePlace} at ${community}.`,
+          `${source.name} (${client.pubkey}) requests the latest public post in channel ${channel} at ${origin}. Its text, link and timestamp will return to ${sourcePlace} at ${community}.`,
           AbortSignal.any([signal, AbortSignal.timeout(60_000)]),
         );
         const guard = {
@@ -2696,7 +2697,11 @@ export class AgentsService extends Service implements Agents {
           channel,
           id: post.id,
         });
-        return { link: `buzz://message-at?${link}`, createdAt: post.createdAt };
+        return {
+          link: `buzz://message-at?${link}`,
+          createdAt: post.createdAt,
+          text: post.text,
+        };
       },
     };
   }

@@ -1642,6 +1642,14 @@ export type ModelSettings = Readonly<{
 /** The calling plugin's note to save in the same revision: `null` removes
  * it, and leaving it out keeps it. */
 export type NoteChange = Readonly<{ note?: PluginNote | null }>;
+/** The latest post in a public channel elsewhere, as an owner-approved read
+ * returns it. `text` is untrusted data from its author. */
+export type PublicPost = Readonly<{
+  link: string;
+  createdAt: number;
+  text: string;
+}>;
+
 export type Agents = {
   readonly invocationSubthreads?: true;
   readonly invocationIntentVersion?: 1;
@@ -1758,7 +1766,7 @@ export type Agents = {
         read(
           proof: AgentToolProof,
           args: Readonly<Record<string, unknown>>,
-        ): Promise<Readonly<{ link: string; createdAt: number }> | null>;
+        ): Promise<PublicPost | null>;
       }>
     | undefined;
   /** The tools active plugins add now. A name is only ever one plugin's. */

@@ -10505,6 +10505,7 @@ it("offers and returns the approved public post through the desktop Codex call",
       id: "1".repeat(64),
     })}`,
     createdAt: 1_800_000_000,
+    text: "The destination launch moved to Friday.",
   };
   const readPost = vi.fn(async () => post);
   registerPublicPostTool({

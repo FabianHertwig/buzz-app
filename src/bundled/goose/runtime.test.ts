@@ -1430,6 +1430,7 @@ describe("GooseRuntime", () => {
         id: "1".repeat(64),
       })}`,
       createdAt: 1_800_000_000,
+      text: "The destination launch moved to Friday.",
     };
     const readPost = vi.fn(async () => post);
     const added: AddedTool[] = [];

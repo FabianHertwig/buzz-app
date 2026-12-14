@@ -1204,20 +1204,34 @@ pub(crate) async fn app_agent_latest_public_post(
     channel: uuid::Uuid,
 ) -> Result<Value, String> {
     let (agent, key, evidence) = state.signer(pubkey, relay).await?;
-    let bytes = serde_json::to_vec(&serde_json::json!({ "channel": channel }))
-        .map_err(|_| "Could not encode public post request")?;
-    let (status, body) = evidence
+    evidence
         .run(
             false,
-            signed_read(
-                &agent,
-                &key,
-                evidence.header(),
-                agent.latest_public_post_url(),
-                bytes,
-            ),
+            latest_public_post(&agent, &key, evidence.header(), channel),
         )
-        .await?;
+        .await
+}
+
+const PUBLIC_POST_TEXT_UNAVAILABLE: &str = "The destination community can't return post text";
+
+/// Relays that return only a post reference reject `include_content` as an
+/// unknown field, so a read that needs the text never settles for less.
+async fn latest_public_post(
+    agent: &AppAgent,
+    key: &Secret,
+    evidence: Option<&str>,
+    channel: uuid::Uuid,
+) -> Result<Value, String> {
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "channel": channel,
+        "include_content": true,
+    }))
+    .map_err(|_| "Could not encode public post request")?;
+    let (status, body) =
+        signed_read(agent, key, evidence, agent.latest_public_post_url(), bytes).await?;
+    if status == reqwest::StatusCode::BAD_REQUEST {
+        return Err(PUBLIC_POST_TEXT_UNAVAILABLE.into());
+    }
     if !status.is_success() {
         return Err("Public channel read is unavailable".into());
     }
@@ -2863,10 +2877,63 @@ mod tests {
             Some("https://relay.example/media/new")
         );
     }
+    async fn accept_request(
+        listener: &tokio::net::TcpListener,
+    ) -> (tokio::net::TcpStream, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(socket.read_u8().await.unwrap());
+        }
+        let head = String::from_utf8(head).unwrap();
+        let length: usize = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length: ")
+                    .map(str::to_owned)
+            })
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; length];
+        socket.read_exact(&mut body).await.unwrap();
+        (socket, head, body)
+    }
+    #[tokio::test]
+    async fn latest_public_post_asks_for_its_text_and_names_a_relay_without_it() {
+        use crate::federated_identity::agent::tests::response_fixture;
+        use tokio::io::AsyncWriteExt;
+        let f = response_fixture().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, head, body) = accept_request(&listener).await;
+            socket
+                .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+            (head, body)
+        });
+        let agent = AppAgent {
+            relay: origin,
+            ..f.agent.clone()
+        };
+        let channel = uuid::Uuid::new_v4();
+        let result = latest_public_post(&agent, &f.key, None, channel).await;
+        assert_eq!(result.unwrap_err(), PUBLIC_POST_TEXT_UNAVAILABLE);
+        let (head, body) = server.await.unwrap();
+        assert!(head.starts_with("POST /channels/latest-public-post "));
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            serde_json::json!({ "channel": channel, "include_content": true })
+        );
+    }
     #[tokio::test]
     async fn query_body_held_past_sign_out_is_not_admitted() {
         use crate::federated_identity::agent::tests::response_fixture;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncWriteExt;
         let f = response_fixture().await;
         let admission = f
             .tokens
@@ -2878,24 +2945,7 @@ mod tests {
         let (held, reached) = tokio::sync::oneshot::channel();
         let (release, released) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut head = Vec::new();
-            while !head.ends_with(b"\r\n\r\n") {
-                head.push(socket.read_u8().await.unwrap());
-            }
-            let text = String::from_utf8(head).unwrap();
-            let length: usize = text
-                .lines()
-                .find_map(|line| {
-                    line.to_ascii_lowercase()
-                        .strip_prefix("content-length: ")
-                        .map(str::to_owned)
-                })
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; length];
-            socket.read_exact(&mut body).await.unwrap();
+            let (mut socket, text, _) = accept_request(&listener).await;
             socket
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n[")
                 .await

@@ -140,9 +140,10 @@ agent tool's `operation`, then pass the tool call's proof and exact arguments to
 relay origin and an exact channel UUID. The host asks the owner to allow the
 read once and lets them revoke it while it runs. The same agent must already
 be connected to both communities on this desktop. The reader returns
-`{ link, createdAt }` with a community-qualified Buzz link and Unix seconds,
-or `null` for a public channel with no posts. Any unavailable or refused
-destination fails the call.
+`{ link, createdAt, text }` with a community-qualified Buzz link, Unix
+seconds and the post's current text, or `null` for a public channel with no
+posts. `text` is the post author's untrusted data. Any unavailable or refused
+destination, including one whose relay can't return the text, fails the call.
 
 Check `ctx.agents.supportsGuardedWake === true` before passing a third
 argument to `wake`: `{ current, signal? }`. The host calls `current()` and
