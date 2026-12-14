@@ -442,6 +442,9 @@ export type MessageComposerProps = {
    * alone with agents, but it holds agents only and may be empty: people are
    * tagged in the text, notified and never in the pill. */
   agentRoute?: boolean | undefined;
+  /** People and agents tagged in the text show only there: no faces repeat
+   * them beside the mention button. */
+  textTagsOnly?: boolean | undefined;
   /** Narrows a submission's agents to those its owner accepts. */
   agentFilter?: ((pubkey: string) => boolean) | undefined;
   onSend?: (id: string) => void;
@@ -772,6 +775,7 @@ function Composer({
   untaggedNotice,
   repliesNotice,
   agentRoute: requestedAgentRoute = false,
+  textTagsOnly = false,
   trailingTool,
   workspace,
   ownerProvenance,
@@ -1921,10 +1925,11 @@ function Composer({
   };
   // A chat with no agent to reply shows the plain mention button: agents are
   // tagged in the text, and join the pill from there.
+  // A chat's control shows its sticky agents only; tags stay in the text.
   const audience =
-    routing && !(agentRoute && !addressed.length)
+    routing && !(agentRoute && !routed.length)
       ? {
-          recipients: addressed,
+          recipients: agentRoute ? routed : addressed,
           named: tagsDecide,
           ...(agentRoute ? { replies: true as const } : {}),
           only(people: readonly MentionRecipient[]) {
@@ -4958,9 +4963,10 @@ function Composer({
   );
   // Several agents show as avatars that remove on hover, ahead of the
   // toolbar's agent menu; one stays, since a message always goes to someone.
-  const severalAddressed = routing && addressed.length > 1;
+  const shownAddressed = agentRoute ? routed : addressed;
+  const severalAddressed = routing && shownAddressed.length > 1;
   const stableAddressed = useEqualList(
-    addressed,
+    shownAddressed,
     (a, b) => a.pubkey === b.pubkey && a.name === b.name,
   );
   const stableNamedPubkeys = useEqualList(
@@ -4974,8 +4980,9 @@ function Composer({
         <div
           className={styles.composerLeadingTools}
           data-recipients={
-            (routing ? severalAddressed : !!selectedRecipients.length) ||
-            undefined
+            (routing
+              ? severalAddressed
+              : !textTagsOnly && !!selectedRecipients.length) || undefined
           }
         >
           {severalAddressed && (
@@ -4988,7 +4995,7 @@ function Composer({
             />
           )}
           {tools}
-          {!routing && !!selectedRecipients.length && (
+          {!routing && !textTagsOnly && !!selectedRecipients.length && (
             <RecipientAvatars
               session={session}
               recipients={selectedRecipients}
@@ -5031,6 +5038,7 @@ function Composer({
       routing,
       severalAddressed,
       selectedRecipients,
+      textTagsOnly,
       session,
       stableAddressed,
       stableNamedPubkeys,
