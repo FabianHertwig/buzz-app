@@ -481,6 +481,26 @@ it("switches contrast through the shared select and restores it", async () => {
   appearance.dispose();
 });
 
+it("switches the font through the shared select and restores it", async () => {
+  const appearance = createAppearance();
+  render(
+    <ToastProvider>
+      <AppearanceSettings appearance={appearance} />
+    </ToastProvider>,
+  );
+  const user = userEvent.setup();
+  const font = screen.getByRole("combobox", { name: "Font" });
+  expect(font).toHaveTextContent("Inter");
+  await user.click(font);
+  await user.click(await screen.findByRole("option", { name: "Comic Sans" }));
+  expect(document.documentElement.dataset.fontFamily).toBe("comic-sans");
+  expect(localStorage.getItem("buzz-font-family.v1")).toBe("comic-sans");
+  const restored = createAppearance();
+  expect(restored.snapshot().fontFamily).toBe("comic-sans");
+  restored.dispose();
+  appearance.dispose();
+});
+
 it("switches message density and restores it", async () => {
   const appearance = createAppearance();
   preferenceAppearances.push(appearance);

@@ -27,6 +27,7 @@ it("offers appearance, clock, names and the message and agent preferences, and n
   const expected = [
     { key: "appearance.mode", value: "system", saved: true },
     { key: "appearance.interface_size", value: 100, saved: true },
+    { key: "appearance.font", value: "inter", saved: true },
     { key: "appearance.accent", value: "citrus", saved: true },
     { key: "appearance.vibe", value: "low", saved: true },
     { key: "appearance.message_width", value: "narrow", saved: true },
@@ -90,6 +91,10 @@ it("changes appearance as its own controls do: live, saved and announced", () =>
   expect(
     document.documentElement.style.getPropertyValue("--buzz-text-scale"),
   ).toBe("1.2");
+  expect(set(settings, "appearance.font", "comic-sans").value).toBe(
+    "comic-sans",
+  );
+  expect(document.documentElement.dataset.fontFamily).toBe("comic-sans");
   expect(set(settings, "appearance.accent", "cobalt").value).toBe("cobalt");
   expect(set(settings, "appearance.vibe", "high").value).toBe("high");
   expect(set(settings, "conversations.message_density", "compact").value).toBe(
@@ -100,16 +105,25 @@ it("changes appearance as its own controls do: live, saved and announced", () =>
     set(settings, "conversations.profile_picture_size", "large").value,
   ).toBe("large");
   expect(document.documentElement.dataset.messageAvatarSize).toBe("large");
-  expect(listener).toHaveBeenCalledTimes(6);
+  expect(listener).toHaveBeenCalledTimes(7);
   appearance.dispose();
   // Another window, or the next launch, reads what was saved.
   const next = createAppearance(window);
   expect(
     deviceSettings(next)
       .list()
-      .slice(0, 7)
+      .slice(0, 8)
       .map(({ value }) => value),
-  ).toEqual(["dark", 120, "cobalt", "high", "narrow", "compact", "large"]);
+  ).toEqual([
+    "dark",
+    120,
+    "comic-sans",
+    "cobalt",
+    "high",
+    "narrow",
+    "compact",
+    "large",
+  ]);
   next.dispose();
 });
 

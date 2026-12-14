@@ -94,4 +94,12 @@
     "--buzz-text-scale",
     String(scale),
   );
+  let fontFamily = "inter";
+  try {
+    const value = localStorage.getItem("buzz-font-family.v1");
+    if (value === "system" || value === "comic-sans") fontFamily = value;
+  } catch {
+    /* The default font remains readable without storage. */
+  }
+  document.documentElement.dataset.fontFamily = fontFamily;
 })();

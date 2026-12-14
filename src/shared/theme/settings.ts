@@ -1,5 +1,6 @@
 import type { DeviceSetting } from "../device-settings";
 import { ACCENTS, type Accent, type Contrast } from "./accent";
+import { FONT_FAMILIES, type FontFamily } from "./font-family";
 import {
   MAX_FONT_SCALE,
   MIN_FONT_SCALE,
@@ -40,6 +41,19 @@ export function appearanceSettings(appearance: Appearance) {
         unsaved: now().fontError,
       }),
       write: (value) => appearance.setFontScale((value as number) / 100),
+      live,
+      subscribe,
+    },
+    {
+      key: "appearance.font",
+      description:
+        "Font for interface text: Inter, the system font or Comic Sans.",
+      schema: { type: "string", enum: FONT_FAMILIES },
+      read: () => ({
+        value: now().fontFamily,
+        unsaved: now().fontFamilyError,
+      }),
+      write: (value) => appearance.setFontFamily(value as FontFamily),
       live,
       subscribe,
     },

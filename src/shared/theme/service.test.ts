@@ -113,6 +113,8 @@ it.each([
       messageWidthError: null,
       fontScale: 1,
       fontError: null,
+      fontFamily: "inter",
+      fontFamilyError: null,
       accent: "citrus",
       accentError: null,
       contrast: "low",
@@ -590,6 +592,50 @@ it("keeps the profile picture size active on storage failure, retries, and follo
   app.dispose();
   app.setAvatarSize("large");
   expect(b.root.dataset.messageAvatarSize).toBe("small");
+});
+
+it.each([
+  [null, "inter"],
+  ["Comic Sans MS", "inter"],
+  ["inter", "inter"],
+  ["system", "system"],
+  ["comic-sans", "comic-sans"],
+] as const)(
+  "bootstrap and service agree on stored font %j",
+  (stored, fontFamily) => {
+    const b = browser();
+    if (stored !== null) b.values.set("buzz-font-family.v1", stored);
+    runInNewContext(readFileSync("public/appearance-init.js", "utf8"), {
+      localStorage: b.storage,
+      document: b.host.document,
+      matchMedia: b.host.matchMedia,
+    });
+    expect(b.root.dataset.fontFamily).toBe(fontFamily);
+    const app = createAppearance(b.host);
+    expect(app.snapshot().fontFamily).toBe(fontFamily);
+    expect(b.root.dataset.fontFamily).toBe(fontFamily);
+    app.dispose();
+  },
+);
+
+it("keeps the font active on storage failure, retries, and follows other windows", () => {
+  const b = browser();
+  const app = createAppearance(b.host);
+  b.storage.setItem.mockImplementationOnce(() => {
+    throw new Error("denied");
+  });
+  app.setFontFamily("comic-sans");
+  expect(b.root.dataset.fontFamily).toBe("comic-sans");
+  expect(app.snapshot().fontFamilyError).not.toBeNull();
+  app.setFontFamily("comic-sans");
+  expect(b.values.get("buzz-font-family.v1")).toBe("comic-sans");
+  expect(app.snapshot().fontFamilyError).toBeNull();
+  b.values.set("buzz-font-family.v1", "system");
+  b.change("buzz-font-family.v1");
+  expect(b.root.dataset.fontFamily).toBe("system");
+  app.dispose();
+  app.setFontFamily("comic-sans");
+  expect(b.root.dataset.fontFamily).toBe("system");
 });
 
 it("keeps density active on storage failure, retries, and follows other windows", () => {

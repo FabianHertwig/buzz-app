@@ -9,6 +9,12 @@ import {
   parseLegacyBubbleColor,
   type Accent,
 } from "./accent";
+import {
+  DEFAULT_FONT_FAMILY,
+  FONT_FAMILY_KEY,
+  parseFontFamily,
+  type FontFamily,
+} from "./font-family";
 /** Host-owned, device-local appearance. Never depends on plugin/relay readiness. */
 export type ColorMode = "light" | "dark";
 export type ColorModePreference = ColorMode | "system";
@@ -60,6 +66,8 @@ export interface AppearanceSnapshot {
   readonly messageWidthError: string | null;
   readonly fontScale: number;
   readonly fontError: string | null;
+  readonly fontFamily: FontFamily;
+  readonly fontFamilyError: string | null;
   readonly accent: Accent;
   readonly accentError: string | null;
   readonly contrast: Contrast;
@@ -89,6 +97,8 @@ export function createAppearance(
     messageWidthError: null,
     fontScale: 1,
     fontError: null,
+    fontFamily: DEFAULT_FONT_FAMILY,
+    fontFamilyError: null,
     accent: DEFAULT_ACCENT,
     accentError: null,
     contrast: "low",
@@ -134,6 +144,7 @@ export function createAppearance(
     root.dataset.messageDensity = state.density;
     root.dataset.messageAvatarSize = state.avatarSize;
     root.style.setProperty("--buzz-text-scale", String(state.fontScale));
+    root.dataset.fontFamily = state.fontFamily;
     // CSS owns the palette; browser chrome derives from the same canvas token.
     host.document
       .querySelector('meta[name="theme-color"]')
@@ -185,6 +196,24 @@ export function createAppearance(
         ...state,
         fontError:
           "Interface size could not be restored. Choose a size to try saving it again.",
+      };
+    }
+    notify();
+  };
+  const restoreFontFamily = () => {
+    try {
+      state = {
+        ...state,
+        fontFamily: parseFontFamily(
+          host?.localStorage.getItem(FONT_FAMILY_KEY),
+        ),
+        fontFamilyError: null,
+      };
+    } catch {
+      state = {
+        ...state,
+        fontFamilyError:
+          "Font could not be restored. Choose a font to try saving it again.",
       };
     }
     notify();
@@ -286,6 +315,7 @@ export function createAppearance(
   ][] = [
     [[APPEARANCE_KEY], restore],
     [[FONT_SCALE_KEY], restoreFont],
+    [[FONT_FAMILY_KEY], restoreFontFamily],
     [[MESSAGE_WIDTH_KEY], restoreMessageWidth],
     [[CONTRAST_KEY], restoreContrast],
     [[DENSITY_KEY], restoreDensity],
@@ -311,6 +341,7 @@ export function createAppearance(
   };
   restore();
   restoreFont();
+  restoreFontFamily();
   restoreMessageWidth();
   restoreAccent();
   restoreContrast();
@@ -360,6 +391,20 @@ export function createAppearance(
           "This interface size is active, but could not be saved on this device. Try again.";
       }
       state = { ...state, fontScale, fontError };
+      notify();
+    },
+    setFontFamily(value: FontFamily) {
+      if (disposed) return;
+      const fontFamily = parseFontFamily(value);
+      let fontFamilyError: string | null = null;
+      try {
+        if (!host) throw new Error("No browser storage");
+        host.localStorage.setItem(FONT_FAMILY_KEY, fontFamily);
+      } catch {
+        fontFamilyError =
+          "This font is active, but could not be saved on this device. Try again.";
+      }
+      state = { ...state, fontFamily, fontFamilyError };
       notify();
     },
     setMessageWidth(value: MessageWidth) {

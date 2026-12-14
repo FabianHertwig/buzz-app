@@ -33,6 +33,13 @@
 :root[data-font-size="larger"] {
   --type-scale: 1.1;
 }
+/* Settings → Appearance → Font. Unlayered, so these win over the @theme default. */
+:root[data-font-family="system"] {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, sans-serif;
+}
+:root[data-font-family="comic-sans"] {
+  --font-sans: "Comic Sans MS", "Comic Sans", "Comic Neue", sans-serif;
+}
 @theme {
   --font-sans:
     "Inter Variable", Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
