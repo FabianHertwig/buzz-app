@@ -1,0 +1,20 @@
+/* The start page: the composer rests a little above the middle of an
+   otherwise empty page. The space above is a share of the page, not of the
+   leftover room, so the composer's top edge stays put while a draft grows
+   downward. On a short page that space gives way first. */
+.start {
+  flex: 1 0 auto;
+  display: flex;
+  flex-direction: column;
+}
+.start::before {
+  content: "";
+  /* Local value: no token expresses "just above the middle". */
+  flex: 0 1 38%;
+}
+
+/* Notes under the composer share its edges. */
+.note {
+  width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
+  margin: 0 auto var(--space-3);
+}

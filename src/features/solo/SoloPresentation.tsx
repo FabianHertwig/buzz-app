@@ -16,9 +16,13 @@ export function SoloDraftView({
   children,
   actions,
   header,
+  placement = "docked",
 }: {
   actions?: ReactNode;
   header?: ReactNode;
+  /** Where the page's content rests: where a started chat's composer sits,
+   *  or filling the page so the content can place itself. */
+  placement?: "docked" | "center";
   children: ReactNode;
 }) {
   return (
@@ -31,7 +35,9 @@ export function SoloDraftView({
         <SoloTitle channel={{ name: "New chat" }}>{actions}</SoloTitle>
       )}
       <div className={styles.start}>
-        <div className={styles.startContent}>{children}</div>
+        <div className={styles.startContent} data-placement={placement}>
+          {children}
+        </div>
       </div>
     </section>
   );

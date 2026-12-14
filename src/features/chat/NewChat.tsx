@@ -5,6 +5,7 @@ import { startingChatTitle } from "../solo/chat-title";
 import { splitPartition } from "../relay/partition";
 import { ChatNotStarted } from "../relay/channel-writes";
 import { SoloDraftView } from "../solo/SoloPresentation";
+import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
@@ -232,8 +233,8 @@ function NewChatEditor({
   }
 
   return (
-    <SoloDraftView>
-      <div data-new-chat-start="">
+    <SoloDraftView placement="center">
+      <div data-new-chat-start="" className={styles.start}>
         <div data-new-chat-prompt="" ref={prompt}>
           <MessageComposer
             evidenceOwner={hostComposerProvenance}
@@ -268,11 +269,15 @@ function NewChatEditor({
           />
         </div>
         {!available && (
-          <p role="status">
+          <p role="status" className={`${styles.note} text-body-sm text-subtle`}>
             Chat creation is unavailable right now. Your draft is saved.
           </p>
         )}
-        {error && <p role="alert">{error}</p>}
+        {error && (
+          <p role="alert" className={`${styles.note} text-body-sm text-danger`}>
+            {error}
+          </p>
+        )}
       </div>
     </SoloDraftView>
   );
