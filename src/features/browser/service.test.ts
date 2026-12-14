@@ -3,7 +3,6 @@ import { Context } from "@deepseek-ai/cordis";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { createElement } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { BrowserAccess } from "./control-access";
 import { BrowserService } from "./service";
 import type { BrowserPlatform } from "./platform";
 
@@ -58,7 +57,7 @@ it("exposes authorization primitives without host-owned UI or an opening workflo
   ]);
 });
 
-it("tells agent access when the View's page stops being shown", async () => {
+it("refuses agent control once the View's page stops being shown", async () => {
   vi.stubGlobal(
     "ResizeObserver",
     class {
@@ -69,9 +68,45 @@ it("tells agent access when the View's page stops being shown", async () => {
   vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockReturnValue(
     new DOMRect(0, 0, 400, 300),
   );
-  const ended = vi.spyOn(BrowserAccess.prototype, "ended");
   const context = new Context();
   contexts.push(context);
+  const recipient = {
+    agent: "agent",
+    scope: "community:owner",
+    channel: "chat",
+    root: "thread",
+  };
+  const session = {
+    channels: {
+      list: () => ({ channels: [{ id: "chat", members: ["agent-pubkey"] }] }),
+    },
+    agentChoices: {
+      snapshot: () => ({ selectable: [{ pubkey: "agent-pubkey" }] }),
+    },
+  };
+  context.provide("relay", {
+    snapshot: () => ({
+      status: "ready",
+      scope: recipient.scope,
+      viewer: "owner",
+      session,
+    }),
+    subscribe: () => () => {},
+  } as never);
+  context.provide("agents", {
+    snapshot: () => ({
+      running: [
+        {
+          key: "agent",
+          place: "here",
+          owner: "owner",
+          pubkey: "agent-pubkey",
+        },
+      ],
+    }),
+    relay: () => ({ snapshot: () => ({ scope: recipient.scope }) }),
+    subscribe: () => () => {},
+  } as never);
   const native = platform(true);
   vi.mocked(native.attach).mockResolvedValue("session-1");
   vi.mocked(native.setBounds).mockResolvedValue();
@@ -85,11 +120,25 @@ it("tells agent access when the View's page stops being shown", async () => {
   });
   native.control = {
     available: vi.fn(async () => true),
-    execute: vi.fn(),
-    grant: vi.fn(),
+    execute: vi.fn(async () => ({ text: "Page" })),
+    grant: vi.fn(async () => ({ token: "internal-only", revision: 1 })),
     revoke: vi.fn(async () => {}),
   };
   new BrowserService(context, native);
+  const control = context.browser.control;
+  if (!control) throw new Error("Browser control is unavailable.");
+  const agent = { key: "agent", threadsApart: () => true };
+  const conversation = { channel: "chat", root: "thread" };
+  await control.forRecipient(recipient).grant("session-1");
+  await expect(
+    control.execute(agent, conversation, { action: "observe" }),
+  ).resolves.toEqual({ text: "Page" });
+
   render(createElement(context.browser.View, { url: "https://example.org" }));
-  await waitFor(() => expect(ended).toHaveBeenCalledWith("session-1", 2));
+
+  await waitFor(() =>
+    expect(
+      control.execute(agent, conversation, { action: "observe" }),
+    ).rejects.toThrow("not_visible"),
+  );
 });
