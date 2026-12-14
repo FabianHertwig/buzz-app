@@ -1799,3 +1799,93 @@ it.each(["observe", "mark-all-top-level", "mark-all-thread"] as const)(
       expect(journal.state.frontiers[`msg:${event.id}`]).toBe(20);
   },
 );
+
+it("retains recipient evidence arriving before a cached mute is confirmed as unmuted", async () => {
+  const viewer = keypair(),
+    alice = keypair(),
+    relay = keypair();
+  const event = message(alice, "room", "everyone while preferences load", 20, [
+    ["mention-all", "people"],
+  ]);
+  const confirmed = deferred<void>();
+  const preferences = {
+    sections: [],
+    assignments: {},
+    starred: [],
+    muted: [] as string[],
+  };
+  let live!: LiveCallbacks;
+  const owner = createRelaySession(
+    {
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      channelMentionEvidence: true,
+      activityApi: {
+        request: async () =>
+          Response.json({
+            rows: [
+              {
+                kind: "mention",
+                id: event.id,
+                channel_id: "room",
+                mention_kind: "channel",
+                audience: "people",
+              },
+            ],
+            next: null,
+          }),
+      },
+      query: async (filters) =>
+        [event].filter((event) =>
+          filters.some((filter) => matchesEvent(event, filter)),
+        ),
+      media: () => undefined,
+      decodeSidebarPreferences: async () => {
+        await confirmed.promise;
+        return preferences;
+      },
+      subscribe(callbacks) {
+        live = callbacks;
+        return { update() {}, retry() {}, dispose() {} };
+      },
+    },
+    {
+      persistence: {
+        read: async () => [],
+        readStartup: async () => ({
+          preferences: {
+            savedAt: Date.now(),
+            data: { ...preferences, muted: ["room"] },
+          },
+        }),
+        write: async () => {},
+        remove: async () => {},
+        retain: async () => {},
+        clear: async () => {},
+        close() {},
+      },
+    },
+  );
+  owners.push(owner);
+  await owner.restore();
+  live.receive([
+    roster(relay, "room", [viewer.pubkey, alice.pubkey], 10),
+    metadata(relay, "room", "Room", 10, [["t", "stream"]]),
+  ]);
+  const loading = owner.session.sidebarPreferences.ensure();
+  expect(owner.session.sidebarPreferences.snapshot().cached).toBe(true);
+  await owner.session.inboxFeed.ensure();
+  confirmed.resolve();
+  await loading;
+  expect(owner.session.sidebarPreferences.snapshot()).toMatchObject({
+    data: { muted: [] },
+  });
+  await vi.waitFor(() =>
+    expect(
+      owner.session.unread
+        .inbox()
+        .items.some((item) => item.messageId === event.id),
+    ).toBe(true),
+  );
+  expect(owner.session.unread.mentionAddressed("room", event.id)).toBe(true);
+});

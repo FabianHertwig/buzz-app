@@ -1657,14 +1657,13 @@ export function createRelaySession(
     notify,
     follows: threadFollows,
   });
+  let confirmedMentionMutes: readonly string[] = [];
   const channelMentionFeed =
     transport?.channelMentionEvidence && transport.activityApi
       ? createChannelMentionFeed({
           host: transport.activityApi,
           viewer: transport.viewer,
-          muted: (id) =>
-            sidebarPreferences.queries.snapshot().data?.muted.includes(id) ??
-            false,
+          muted: (id) => confirmedMentionMutes.includes(id),
           read: (ids, signal) =>
             finiteRead(
               [{ kinds: [9, 40002], ids, limit: 100 }],
@@ -5038,6 +5037,7 @@ export function createRelaySession(
     const preferences = sidebarPreferences.queries.snapshot();
     if (!preferences.cached) {
       const muted = preferences.data?.muted ?? [];
+      confirmedMentionMutes = muted;
       unread.setMutedChannels(muted);
       const key = [...muted].sort().join(",");
       if (
