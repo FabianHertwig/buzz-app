@@ -208,3 +208,99 @@ it.each([
 ])("rejects a layout with %s", (_, layout) => {
   expect(validateCardLayout(layout)).toBeUndefined();
 });
+
+const link = { label: "Open", url: "https://example.com/" };
+const button = {
+  label: "Acknowledge",
+  action: {
+    id: "pagerduty.incident.acknowledge",
+    payload: { incidentId: "PABC123" },
+  },
+};
+const actionBlocks = (
+  items: unknown[],
+  version: string,
+  reference = "#PABC123",
+) =>
+  validateCardLayout(
+    {
+      blocks: [
+        { type: "header", text: "PagerDuty", reference },
+        { type: "actions", items },
+      ],
+    },
+    version,
+  )?.blocks.slice(1);
+
+it("accepts v2 action buttons alongside links and requires a single destination", () => {
+  const described = { ...button, target: "#PABC123" };
+  expect(actionBlocks([link, button], "2")).toEqual([
+    { type: "actions", items: [link, described] },
+  ]);
+  expect(actionBlocks([{ ...button, type: "button" }], "2")).toEqual([
+    { type: "actions", items: [described] },
+  ]);
+  for (const [item, version] of [
+    [{ ...button, type: "link" }, "2"],
+    [{ ...link, type: "button" }, "2"],
+    [button, "1"],
+    [{ label: "Neither" }, "2"],
+    [{ ...button, url: link.url }, "2"],
+    [{ ...button, action: { ...button.action, id: "Not An Id" } }, "2"],
+    [{ ...button, action: { ...button.action, payload: [] } }, "2"],
+    [{ ...button, action: { ...button.action, url: link.url } }, "2"],
+  ] as const)
+    expect(actionBlocks([item], version), JSON.stringify(item)).toBeUndefined();
+});
+
+it("names a button by its action, and drops one it can't describe or whose target the card doesn't show", () => {
+  const resolve = {
+    label: "Acknowledge",
+    action: {
+      id: "pagerduty.incident.resolve",
+      payload: { incidentId: "POTHER9" },
+    },
+  };
+  expect(actionBlocks([link, resolve], "2", "#POTHER9")).toEqual([
+    {
+      type: "actions",
+      items: [link, { ...resolve, label: "Resolve", target: "#POTHER9" }],
+    },
+  ]);
+  expect(actionBlocks([link, resolve], "2")).toEqual([
+    { type: "actions", items: [link] },
+  ]);
+  expect(actionBlocks([resolve], "2")).toEqual([]);
+  const header = (reference: string) => ({
+    type: "header",
+    text: "PagerDuty",
+    reference,
+  });
+  expect(
+    validateCardLayout(
+      {
+        blocks: [
+          header("#POTHER9"),
+          header("#PABC123"),
+          { type: "actions", items: [resolve] },
+        ],
+      },
+      "2",
+    )?.blocks.map((b) => b.type),
+  ).toEqual(["header", "header"]);
+  expect(
+    validateCardLayout({ blocks: [{ type: "actions", items: [button] }] }, "2"),
+  ).toBeUndefined();
+  for (const action of [
+    { id: "pagerduty.incident.delete", payload: { incidentId: "PABC123" } },
+    { id: "constructor", payload: { incidentId: "PABC123" } },
+    { id: button.action.id, payload: {} },
+    { id: button.action.id, payload: { incidentId: "PABC123", extra: 1 } },
+    { id: button.action.id, payload: { incidentId: "P 1" } },
+    { id: button.action.id, payload: { incidentId: 7 } },
+  ])
+    expect(
+      actionBlocks([link, { label: "Go", action }], "2"),
+      JSON.stringify(action),
+    ).toEqual([{ type: "actions", items: [link] }]);
+});

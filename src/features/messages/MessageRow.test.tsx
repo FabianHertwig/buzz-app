@@ -733,6 +733,21 @@ it("draws a thread-title root as one line that opens its thread, and in full in 
     // A failed send keeps its full row, so its Retry stays in the timeline.
     rerender(<MessageRow row={{ ...title, delivery: "failed" }} {...props} />);
     expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
+    // An agents-only title keeps its line; a details post keeps its brief.
+    rerender(<MessageRow row={{ ...title, audience: "agents" }} {...props} />);
+    expect(
+      screen.getByRole("button", { name: /^Thread by Alex: / }),
+    ).toBeInTheDocument();
+    rerender(<MessageRow row={{ ...title, audience: "details" }} {...props} />);
+    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
+    // A Send to channel copy keeps its full row, which opens its source thread.
+    rerender(
+      <MessageRow
+        row={{ ...title, sentFromThread: { rootId: "source" } }}
+        {...props}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
   } finally {
     cleanup();
   }
@@ -973,6 +988,22 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
     );
     expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
     expect(screen.getByText("The details")).toBeInTheDocument();
+    // A claim made in an edit covers the whole body, flattened onto the line.
+    rerender(
+      <MessageRow
+        row={{
+          ...title,
+          threadTitleFromEdit: true,
+          content: "Release\n\nThe details",
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: Release The details, /,
+      }),
+    ).toBeInTheDocument();
     // A message renderer that claims the root keeps its card.
     const cards = [
       {
@@ -998,6 +1029,280 @@ it("keeps a thread title's spoilers hidden, and the full row when it holds more 
     );
     expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
     expect(screen.getByText("Release card body")).toBeInTheDocument();
+  } finally {
+    cleanup();
+  }
+});
+it("shows attachment-bearing and file-only thread titles safely, and opens their full thread with files intact", async () => {
+  const empty: never[] = [];
+  const emoji = [
+    {
+      key: "emoji:custom",
+      pluginId: "emoji",
+      revision: "1",
+      id: "custom",
+      title: "Custom emoji",
+      matches: ({ text }: { text: string }) =>
+        [...text.matchAll(/:ship:/g)].map((match) => ({
+          start: match.index,
+          end: match.index + match[0].length,
+        })),
+      component: ({ text }: { text: string }) => (
+        <img alt={text} src="https://relay.test/ship.png" />
+      ),
+    },
+  ];
+  const extensions = {
+    tools: { snapshot: () => empty, subscribe: () => () => {} },
+    inline: { snapshot: () => emoji, subscribe: () => () => {} },
+  };
+  const open = vi.fn();
+  const shot = {
+    url: "https://relay.test/media/shot.png",
+    kind: "image" as const,
+    mime: "image/png",
+    name: "shot.png",
+    dimensions: { width: 320, height: 180 },
+  };
+  const pdf = {
+    url: "https://relay.test/media/report.pdf",
+    kind: "file" as const,
+    mime: "application/pdf",
+    name: "report.pdf",
+    size: 2048,
+  };
+  const props = {
+    profile: { name: "Alex" },
+    media: (url: string) => url,
+    onOpenLink: () => false,
+    day: false,
+    retry: undefined,
+    onOpenThread: open,
+    extensions,
+  };
+  const base = {
+    ...row,
+    threadTitle: true as const,
+    threadTitleFromEdit: true as const,
+  };
+  try {
+    // Text + single screenshot keeps inline emoji, announces attachment count,
+    // and opens the full thread with the screenshot intact.
+    const { rerender } = renderDom(
+      <MessageRow
+        row={{
+          ...base,
+          content: ":ship: Release screenshot",
+          sourceContent:
+            ":ship: Release screenshot\n\n![shot.png](<https://relay.test/media/shot.png>)",
+          attachments: [shot],
+        }}
+        {...props}
+      />,
+    );
+    const single = screen.getByRole("button", {
+      name: /^Thread by Alex: :ship: Release screenshot, 1 attachment, /,
+    });
+    expect(
+      single.parentElement?.querySelector('img[alt=":ship:"]'),
+    ).not.toBeNull();
+    await userEvent.click(single);
+    expect(open).toHaveBeenCalledWith("root", "root");
+    // Full thread view shows the root message and its screenshot.
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: ":ship: Release screenshot",
+          sourceContent:
+            ":ship: Release screenshot\n\n![shot.png](<https://relay.test/media/shot.png>)",
+          attachments: [shot],
+        }}
+        {...props}
+        layout="thread"
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
+    expect(
+      screen.getByRole("link", { name: "Open image attachment" }),
+    ).toBeInTheDocument();
+
+    // Multiple files with text announce count.
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "Release bundle",
+          sourceContent:
+            "Release bundle\n\n![shot.png](<https://relay.test/media/shot.png>)\n\n[report.pdf](<https://relay.test/media/report.pdf>)",
+          attachments: [shot, pdf],
+        }}
+        {...props}
+      />,
+    );
+    const multi = screen.getByRole("button", {
+      name: /^Thread by Alex: Release bundle, 2 attachments, /,
+    });
+    expect(multi.parentElement?.textContent).toContain("2");
+
+    // File-only single named attachment uses its sanitized name as plain text,
+    // announces one attachment, and never runs inline renderers on the filename.
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent: "[file](<https://relay.test/media/report.pdf>)",
+          attachments: [{ ...pdf, name: ":ship:\u202e\nreport.pdf" }],
+        }}
+        {...props}
+      />,
+    );
+    const namedFile = screen.getByRole("button", {
+      name: /^Thread by Alex: :ship: report\.pdf, 1 attachment, /,
+    });
+    expect(
+      namedFile.parentElement?.querySelector('img[alt=":ship:"]'),
+    ).toBeNull();
+
+    // An extensionless filename still announces one attachment so it does not
+    // sound like an ordinary text title.
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent: "[Release notes](<https://relay.test/media/notes>)",
+          attachments: [{ ...pdf, name: "Release notes" }],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: Release notes, 1 attachment, /,
+      }),
+    ).toBeInTheDocument();
+
+    // File-only unnamed image, voice note, multiple images, and mixed files
+    // do not repeat an attachment notice in their button name.
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent: "![image](<https://relay.test/media/a.png>)",
+          attachments: [
+            { url: "https://relay.test/media/a.png", kind: "image" },
+          ],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: Image, (?!.*attachment)/,
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent: "[Voice note](<https://relay.test/media/voice.m4a>)",
+          attachments: [
+            {
+              url: "https://relay.test/media/voice.m4a",
+              kind: "audio",
+              voiceNote: true,
+              name: "voice-note-123.m4a",
+            },
+          ],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: Voice note, (?!.*attachment)/,
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent:
+            "![a](<https://relay.test/media/a.png>)\n![b](<https://relay.test/media/b.png>)",
+          attachments: [
+            shot,
+            { ...shot, url: "https://relay.test/media/b.png", name: "b.png" },
+          ],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: 2 images, (?!.*attachment)/,
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <MessageRow
+        row={{
+          ...base,
+          content: "",
+          sourceContent:
+            "![a](<https://relay.test/media/a.png>)\n[r](<https://relay.test/media/report.pdf>)",
+          attachments: [shot, pdf],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: 2 attachments, (?!.*attachment)/,
+      }),
+    ).toBeInTheDocument();
+
+    // Original claim with single-line text + attachment collapses; multi-line
+    // text + attachment on an original claim stays expanded.
+    rerender(
+      <MessageRow
+        row={{
+          ...row,
+          threadTitle: true,
+          content: "One line",
+          sourceContent:
+            "One line\n\n![shot.png](<https://relay.test/media/shot.png>)",
+          attachments: [shot],
+        }}
+        {...props}
+      />,
+    );
+    expect(
+      screen.getByRole("button", {
+        name: /^Thread by Alex: One line, 1 attachment, /,
+      }),
+    ).toBeInTheDocument();
+
+    rerender(
+      <MessageRow
+        row={{
+          ...row,
+          threadTitle: true,
+          content: "First line\nSecond line",
+          sourceContent:
+            "First line\nSecond line\n\n![shot.png](<https://relay.test/media/shot.png>)",
+          attachments: [shot],
+        }}
+        {...props}
+      />,
+    );
+    expect(screen.queryByRole("button", { name: /^Thread by/ })).toBeNull();
   } finally {
     cleanup();
   }
@@ -1628,7 +1933,7 @@ it("renders proxy audio attachments with an inline player", () => {
   expect(html).toContain('aria-label="Seek audio"');
   const container = document.createElement("div");
   container.innerHTML = html;
-  expect(container.querySelector("fieldset")?.textContent).toBe("00:00 00:12");
+  expect(container.querySelector("fieldset")?.textContent).toBe("0:00 / 0:12");
   expect(html).not.toContain("Download file");
 });
 
@@ -4420,6 +4725,79 @@ it.each(["menu", "toolbar", "coordination"] as const)(
     }
   },
 );
+
+it("keeps a toggle action's one button pressed as its state flips, and checks it in the context menu", async () => {
+  let saved = false;
+  const listeners = new Set<() => void>();
+  const actions = [
+    {
+      id: "save",
+      title: "Save",
+      key: "test.plugin/save",
+      pluginId: "test.plugin",
+      revision: "one",
+      placement: "toolbar" as const,
+      matches: () => true,
+      pressed: () => saved,
+      subscribe(listener: () => void) {
+        listeners.add(listener);
+        return () => void listeners.delete(listener);
+      },
+      component: ({ close }: { close(): void }) => {
+        useEffect(() => {
+          saved = !saved;
+          for (const listener of listeners) listener();
+          close();
+        }, [close]);
+        return null;
+      },
+    },
+  ];
+  const none: never[] = [];
+  const empty = { snapshot: () => none, subscribe: () => () => {} };
+  const channelList = { channels: [], status: "ready" };
+  const session = {
+    viewer: "viewer",
+    unread: {
+      subscribe: () => () => {},
+      subscribeSync: () => () => {},
+      snapshot: () => undefined,
+      following: () => false,
+    },
+    messages: { report: undefined },
+    channels: { subscribeList: () => () => {}, list: () => channelList },
+  } as unknown as RelaySession;
+  renderDom(
+    <MessageRow
+      row={row}
+      session={session}
+      profile={undefined}
+      media={() => undefined}
+      onOpenLink={() => false}
+      day={false}
+      retry={undefined}
+      extensions={{
+        tools: empty,
+        inline: empty,
+        actions: { snapshot: () => actions, subscribe: () => () => {} },
+      }}
+    />,
+  );
+  try {
+    const button = screen.getByRole("button", { name: "Save" });
+    expect(button).toHaveAttribute("aria-pressed", "false");
+    button.focus();
+    await userEvent.setup().keyboard("{Enter}");
+    await waitFor(() => expect(button).toHaveAttribute("aria-pressed", "true"));
+    expect(button).toHaveFocus();
+    fireEvent.contextMenu(screen.getByText("Root"));
+    expect(
+      await screen.findByRole("menuitemcheckbox", { name: "Save" }),
+    ).toBeChecked();
+  } finally {
+    cleanup();
+  }
+});
 
 it("lets a menu action in a list's shared menu open targets as its row", async () => {
   const actions = [

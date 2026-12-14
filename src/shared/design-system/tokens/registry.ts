@@ -916,6 +916,14 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "text-unread-divider",
+        variable: "--text-unread-divider",
+        pointsAt: "accent link",
+        use: "New messages divider label in conversations and threads.",
+        status: "core",
+      },
+
+      {
         token: "text-accent",
         variable: "--text-accent",
         pointsAt: "text-standard (neutral compatibility role)",
@@ -1049,6 +1057,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         variable: "--border-standard",
         pointsAt: "neutral-3 light / neutral-5 dark",
         use: "A quiet separator or panel edge.",
+        status: "core",
+      },
+      {
+        token: "border-unread-divider",
+        variable: "--border-unread-divider",
+        pointsAt: "accent 8",
+        use: "Decorative lines beside the New messages divider label.",
         status: "core",
       },
       {

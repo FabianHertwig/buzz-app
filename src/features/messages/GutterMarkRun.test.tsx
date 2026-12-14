@@ -368,6 +368,26 @@ it("opens a single thread's destination on a plain click or Enter, and expands o
     await user.click(screen.getByRole("button", { name: "2 updates" }));
     expect(toggle).toHaveBeenCalledOnce();
     expect(open).not.toHaveBeenCalled();
+
+    // File-only attachment thread titles show their derived attachment label
+    // on the gutter mark.
+    const fileOnly: ChannelMessage = {
+      ...row,
+      id: "file-only",
+      content: "",
+      sourceContent: "![shot.png](<https://relay.test/media/shot.png>)",
+      attachments: [
+        {
+          url: "https://relay.test/media/shot.png",
+          kind: "image",
+          name: "shot.png",
+        },
+      ],
+    };
+    result.rerender(view([fileOnly], [plain]));
+    expect(
+      screen.getByRole("button", { name: "Avery Task: shot.png" }),
+    ).toBeInTheDocument();
   } finally {
     owner.dispose();
   }

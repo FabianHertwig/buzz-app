@@ -166,6 +166,8 @@ export type {
 export type {
   NewChatProps,
   ConversationWorkspaceProps,
+  ConversationWorkspaceHandle,
+  WorkspaceMessageTarget,
   WorkspaceSlots,
   WorkspaceAsideWidth,
   PageTabTarget,
@@ -346,6 +348,7 @@ export type {
   SoloWorkspaceProps,
   SoloChannelGroupProps,
   SoloHeaderMenuAction,
+  SoloHeaderCreateAction,
   SoloRegionBinding,
   SoloRegionSnapshot,
   SoloRegionAction,

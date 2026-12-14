@@ -611,6 +611,13 @@ it.each([
           : "Pinky replied in #Room",
       body: "A new reply",
     });
+    // A page may claim the thread a reply's alert opens, as it may a link.
+    h.click();
+    expect(h.navigation.navigation.snapshot().entry.target).toMatchObject(
+      category === "thread"
+        ? { messageId: row.id, threadRootId: root.id, messageLink: "thread" }
+        : { messageId: row.id },
+    );
   },
 );
 

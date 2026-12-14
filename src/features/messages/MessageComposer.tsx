@@ -33,6 +33,7 @@ import {
 import { accentButtonStyle } from "../../shared/theme/accent";
 import { restoreChatLinks } from "./composer-chat-cards";
 import { pastedFiles } from "./composer-clipboard";
+import { readUnexposedClipboardImage } from "./native-clipboard-image";
 import { pastedMentionResolver } from "./pasted-mentions";
 import { chatLinkIds } from "./chat-cards";
 import { useConversationPresentation } from "../conversation/ConversationPresentation";
@@ -307,6 +308,9 @@ type AcceptedDraft = {
   revision: string | null | undefined;
   retirementCursor: number | undefined;
   retiredByOwner?: boolean;
+  /** The accepted message, once published. A background send clears its
+   * draft first, so its cleanup may run before the id is known. */
+  sent?: string;
 };
 // Failed post-acceptance cleanup survives composer remounts within this session.
 // This is recovery evidence only, not another persistent draft inventory.
@@ -440,8 +444,10 @@ export type MessageComposerProps = {
   onCommand?:
     | ((command: string, signal: AbortSignal) => boolean | Promise<boolean>)
     | undefined;
-  /** Inbox may retire only after saving the replacement or confirming no draft remains. */
-  onDraftSaved?: (() => void) | undefined;
+  /** Inbox may retire only after saving the replacement or confirming no
+   * draft remains. Receives the id of the send the cleanup followed, if it
+   * was published by then: a background send is cleaned up before it is. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** Before a focused form detaches, its host can hand focus to retained content. */
   onFocusedRemoval?: (() => void) | undefined;
   /** Threads supply their own retained rows; channels use the shared window. */
@@ -1728,6 +1734,7 @@ function Composer({
   }
   const [error, setError] = useState<string>();
   const [pasteTooLong, setPasteTooLong] = useState(false);
+  const [pendingImagePastes, setPendingImagePastes] = useState(0);
   const [attachmentError, setAttachmentError] =
     useState<Readonly<{ title: string; description: string }>>();
   /** Nothing was attached, for this one reason. */
@@ -2260,6 +2267,8 @@ function Composer({
       });
     }
   }
+  const attachCurrentFiles = useRef(attachFiles);
+  attachCurrentFiles.current = attachFiles;
   const outbox = session.outbox;
   const emojiCatalog = useSyncExternalStore(
     session.emoji.subscribe,
@@ -2508,7 +2517,7 @@ function Composer({
     }
     dirty.current = false;
     edited.current = false;
-    onDraftSaved?.();
+    onDraftSaved?.(pending.sent);
   }
   useEffect(() => {
     if (outbox?.supports(9)) void session.emoji.ensure();
@@ -3749,6 +3758,7 @@ function Composer({
       submission?.disabled ||
       (!submission && (input.current?.readOnly || input.current?.disabled)) ||
       (replaced ? scheduledFiles : attachments).blocked ||
+      pendingImagePastes > 0 ||
       sendPending ||
       sendAttempt.current ||
       !outbox
@@ -4434,6 +4444,11 @@ function Composer({
               )
             : sender.messages.send(channelId, content, recipients, uploaded);
       }
+      const pending: AcceptedDraft = {
+        next: mentionDraft(""),
+        revision: savedRevision,
+        retirementCursor,
+      };
       const publish = (
         uploaded: readonly UploadedAttachment[],
         validated = false,
@@ -4519,6 +4534,9 @@ function Composer({
               return send.publish(recovery);
             },
             onSend: (id) => {
+              // A queued send publishes after its draft was cleared, so a
+              // retried cleanup must learn the id here.
+              pending.sent = id;
               answered(id);
               if (live.current) onSend?.(id);
             },
@@ -4562,7 +4580,10 @@ function Composer({
             // Report a synchronous publication before the new row can render.
             const result = publish(uploaded);
             const sent = typeof result === "string" ? result : await result;
-            if (sent) answered(sent);
+            if (sent) {
+              pending.sent = sent;
+              answered(sent);
+            }
             if (sent && live.current) onSend?.(sent);
           },
           (files, preparationError) => {
@@ -4668,12 +4689,8 @@ function Composer({
       // in memory, and any composer here, on any device, seeds them from the
       // sent message once it lands (see seedMentions).
       const followUp = next;
-      const pending = {
-        next: mentionDraft(""),
-        revision: savedRevision,
-        retirementCursor,
-        retiredByOwner,
-      };
+      pending.retiredByOwner = retiredByOwner;
+      if (id) pending.sent = id;
       recoveryFor(session).set(recoveryKey, pending);
       setAccepted(pending);
       // A send answers the details read over this composer, as ✕ closes them.
@@ -4828,6 +4845,8 @@ function Composer({
     },
     removeRecipient: (pubkey: string) => {
       input.current?.removeRecipient(pubkey);
+      // The removed avatar took focus with it; typing resumes in the draft.
+      input.current?.focus();
     },
     attach: (files: File[]) => {
       const ids = attachFiles(files);
@@ -5147,7 +5166,45 @@ function Composer({
           }}
           onPasteCapture={(event) => {
             const files = pastedFiles(event.clipboardData);
-            if (!files.length) return;
+            if (!files.length) {
+              if (
+                !canAttach ||
+                !permitted.current ||
+                editingDisabled ||
+                editing.target ||
+                voice.isCapturing()
+              )
+                return;
+              const read = readUnexposedClipboardImage(event.nativeEvent);
+              if (!read) return;
+              event.preventDefault();
+              event.stopPropagation();
+              const owner = event.currentTarget;
+              const scheduledEdit = replacingRef.current;
+              setPendingImagePastes((count) => count + 1);
+              const stillHere = () =>
+                live.current &&
+                permitted.current &&
+                form.current === owner &&
+                replacingRef.current === scheduledEdit &&
+                !owner.hasAttribute("data-editing");
+              void read
+                .then((file) => {
+                  if (file && stillHere()) attachCurrentFiles.current([file]);
+                })
+                .catch((error: unknown) => {
+                  if (stillHere())
+                    refuseAttachment(
+                      typeof error === "string"
+                        ? error
+                        : "Could not read the clipboard image.",
+                    );
+                })
+                .finally(() => {
+                  if (live.current) setPendingImagePastes((count) => count - 1);
+                });
+              return;
+            }
             event.preventDefault();
             event.stopPropagation();
             attachFiles(files);
@@ -5734,6 +5791,7 @@ function Composer({
                               admitting ||
                               sending ||
                               attachments.blocked ||
+                              pendingImagePastes > 0 ||
                               (!draft.trim() &&
                                 !chatCards?.length &&
                                 !attachments.items.length &&
@@ -5866,7 +5924,8 @@ function Composer({
                     sending ||
                     submission?.disabled ||
                     (!editing.target && forwarded.blocked) ||
-                    (!editing.target && composerFiles.blocked) ||
+                    (!editing.target &&
+                      (composerFiles.blocked || pendingImagePastes > 0)) ||
                     (!draft.trim() &&
                       !value.forward &&
                       !chatCards?.length &&

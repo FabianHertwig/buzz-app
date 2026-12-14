@@ -28,6 +28,7 @@ import type {
   SoloChannelGroupProps,
   SoloRowControl,
 } from "./solo-navigation-contract";
+import { headerCreateAction } from "./header-create-action";
 import { placeAfterName } from "./place-after-name";
 import { RegionDestinationContext } from "./SoloDestination";
 import { SoloDisclosure } from "./SoloDisclosure";
@@ -489,7 +490,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     teamRows && (!teamRow?.owner || teamRow.owner === owner)
       ? teamRow?.slot
       : undefined;
-  // The disclosure and New task leave with the group: return focus to its row.
+  // The disclosure and create action leave with the group: return focus to its row.
   // A move to the region removes them before this cleanup runs, so track focus.
   const slotFocus = useRef<{ destination: boolean }>(undefined);
   useLayoutEffect(() => {
@@ -544,29 +545,33 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
     session.channels
       .list()
       .channels.find((item) => item.id === props.channelId);
-  // New task keeps its channel rules: a live, unarchived channel the viewer
+  // The create action keeps its channel rules: a live, unarchived channel the viewer
   // can write to. Starting a chat from a message needs only a writer.
   const writable = (item: ChannelSummary) =>
     canStartLinkedChat(session) &&
     !item.cached &&
     !item.archived &&
     !item.readOnly;
-  const newTask =
-    props.onNewTask && writable(channel)
-      ? () => {
-          const latest = current();
-          if (eligible(latest) && latest && writable(latest))
-            props.onNewTask?.();
+  const sourceCreateAction = headerCreateAction(props);
+  const createAction =
+    sourceCreateAction && writable(channel)
+      ? {
+          label: sourceCreateAction.label,
+          onActivate: () => {
+            const latest = current();
+            if (eligible(latest) && latest && writable(latest))
+              sourceCreateAction.onActivate();
+          },
         }
       : undefined;
-  const newTaskButton = newTask && (
+  const createButton = createAction && (
     <IconButton
       size="compact"
-      data-solo-channel-new-task=""
-      aria-label={`New task in ${channel.name}`}
-      title="New task"
+      data-solo-channel-create-action=""
+      aria-label={`${createAction.label} in ${channel.name}`}
+      title={createAction.label}
       icon={<PlusIcon size={15} strokeWidth={2.5} />}
-      onClick={newTask}
+      onClick={() => createAction.onActivate()}
     />
   );
   const inTeamRow = !!teamRows && (!teamRow?.owner || teamRow.owner === owner);
@@ -623,7 +628,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
           createPortal(
             <>
               {disclosure}
-              {newTaskButton}
+              {createButton}
               {/* Rows read the region's sidebar measurements. */}
               <div
                 className={`${styles.teamRowBody} ${rowStyles.sidebarContents}`}
@@ -688,7 +693,11 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                   )
                 }
                 startChat={
-                  newTask && <MenuItem onClick={newTask}>New task</MenuItem>
+                  createAction && (
+                    <MenuItem onClick={() => createAction.onActivate()}>
+                      {createAction.label}
+                    </MenuItem>
+                  )
                 }
                 afterDetails={(close) =>
                   props.headerMenuActions?.map((action) => {
@@ -745,7 +754,7 @@ export function RegionChannelGroup(props: SoloChannelGroupProps) {
                   })
                 }
               />
-              {newTaskButton}
+              {createButton}
             </>
           }
         >

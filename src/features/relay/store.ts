@@ -78,6 +78,24 @@ import { RESUME_READ_AGE } from "./live";
 import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 type Listener = () => void;
+// Windows replace their event arrays and never edit one in place, so an index
+// per array stays right for as long as that array is held.
+const eventIndexes = new WeakMap<
+  readonly RelayEvent[],
+  ReadonlyMap<string, RelayEvent>
+>();
+function eventIndex(events: readonly RelayEvent[]) {
+  const index = eventIndexes.get(events);
+  if (!index) {
+    // A repeated ID keeps its first row, as a linear search would.
+    const built = new Map<string, RelayEvent>();
+    for (const event of events)
+      if (!built.has(event.id)) built.set(event.id, event);
+    eventIndexes.set(events, built);
+    return built;
+  }
+  return index;
+}
 type WindowState = {
   projection: MessageProjection;
   traffic: Map<string, RelayEvent>;
@@ -556,6 +574,8 @@ export function createChannelStore(
       (head.notices ? listByteSize(head.notices) : 0),
   );
   const windows = new Map<string, WindowState>();
+  let retainedRevision = 0;
+  let retainedSeen = new Map<string, readonly RelayEvent[]>();
   const tails = new ByteLru<{
     events: readonly RelayEvent[];
     preview?: string | undefined;
@@ -5601,10 +5621,28 @@ export function createChannelStore(
       state.grantKept ??= rowIds(state);
     },
     retainedChannels: () => [...windows.keys()],
+    /** Changes whenever a window's retained events may differ from the last
+     * call: windows replace their event arrays, so array identity is enough. */
+    retainedRevision() {
+      let changed = retainedSeen.size !== windows.size;
+      if (!changed)
+        for (const [id, state] of windows)
+          if (retainedSeen.get(id) !== state.events) {
+            changed = true;
+            break;
+          }
+      if (changed) {
+        retainedRevision++;
+        retainedSeen = new Map(
+          [...windows].map(([id, state]) => [id, state.events]),
+        );
+      }
+      return retainedRevision;
+    },
     retainedEvent(id: string) {
       for (const state of windows.values()) {
         if (!authorized(state.channelId)) continue;
-        const event = state.events.find((candidate) => candidate.id === id);
+        const event = eventIndex(state.events).get(id);
         if (event) return event;
       }
     },

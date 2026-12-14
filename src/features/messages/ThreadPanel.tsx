@@ -72,10 +72,12 @@ import { plainText } from "../markdown/plain-text";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import type { DetailsState } from "./DetailsMessage";
 import { MessageRow, type MessageLinkOrigin } from "./MessageRow";
+import { findMessageRenderer } from "../conversation/MessageBody";
 import { MessageContextMenus } from "./MessageActionBar";
 import {
   continuesMessageGroup,
   publicMessageNeighbor,
+  ownsSurface,
 } from "./message-grouping";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { ChannelJoinNotice } from "./ChannelJoinNotice";
@@ -88,6 +90,7 @@ import { useTrailingSheet } from "./use-trailing-sheet";
 import { useMessageReveal } from "./use-message-reveal";
 import { useArrivalAnnouncement } from "./ArrivalAnnouncement";
 import { useMessageLinkOffer } from "./use-message-link-offer";
+import { checkingThreadRoot, verifiedThreadRoot } from "./thread-link-offer";
 import { glideTarget, useWheelSmoothing } from "./wheel-smoothing";
 import { useOpeningFocus, usePendingRequest } from "./use-pending-request";
 import {
@@ -154,7 +157,8 @@ export type ThreadPanelProps = {
   headerActions?: ReactNode | undefined;
   /** Saved drafts may compose only against a verified matching root. */
   requireReadyRoot?: boolean | undefined;
-  onDraftSaved?: (() => void) | undefined;
+  /** The composer cleaned up a sent draft; see MessageComposer's. */
+  onDraftSaved?: ((sent: string | undefined) => void) | undefined;
   /** The hosting preview may track delivery of this exact outgoing message. */
   onSend?: ((id: string) => void) | undefined;
   active?: boolean | undefined;
@@ -847,6 +851,11 @@ function ThreadMessages({
     view.snapshot,
     view.snapshot,
   );
+  const messageRenderers = useSyncExternalStore(
+    extensions?.messages?.subscribe ?? noSubscribe,
+    extensions?.messages?.snapshot ?? noContributions,
+    noContributions,
+  );
   const activitySnapshot = useActivityHistorySnapshot(
     session.agentActivity,
     channelId,
@@ -1333,25 +1342,14 @@ function ThreadMessages({
   const rootTarget =
     navigation?.target.kind === "conversation" &&
     navigation.target.threadRootId === messageId;
-  const verifiedRoot = useCallback(() => {
-    const { rootVerified, root, target, targetStatus } = view.snapshot();
-    if (!rootVerified || !root || root.delivery || root.threadRootId)
-      return undefined;
-    if (root.id === messageId) return root.id;
-    if (
-      targetStatus === "ready" &&
-      target?.id === messageId &&
-      target.threadRootId === root.id &&
-      !target.delivery
-    )
-      return root.id;
-  }, [view, messageId]);
+  const verifiedRoot = useCallback(
+    () => verifiedThreadRoot(view.snapshot(), messageId),
+    [view, messageId],
+  );
   const offeringLink = useMessageLinkOffer(
     active ? (linkNavigation ?? navigation) : undefined,
     verifiedRoot,
-    (snapshot.status === "loading" && snapshot.targetStatus === "ready") ||
-      ((snapshot.status === "loading" || snapshot.resumed) &&
-        snapshot.root?.id === messageId),
+    checkingThreadRoot(snapshot, messageId),
   );
   useLayoutEffect(() => {
     if (
@@ -1634,6 +1632,10 @@ function ThreadMessages({
     focus:
       revealFocus !== false &&
       !replyTakesFocus &&
+      // A visit that leaves focus with its opener still reveals and marks.
+      !(
+        navigation?.focus === "preserve" && revealSignal === navigation.signal
+      ) &&
       !(
         navigation?.target.kind === "conversation" &&
         navigation.target.panel === "members"
@@ -2487,15 +2489,24 @@ function ThreadMessages({
           ? siblings[index + 1]
           : publicMessageNeighbor(siblings, index, 1);
       const children = tree.children.get(row.id);
+      const previousRow =
+        row.audience === "agents"
+          ? previousReply
+          : publicMessageNeighbor(siblings, index, -1);
       const continuation =
         !!previousReply &&
         previousReply !== snapshot.root &&
         previousParent === parent &&
-        continuesMessageGroup(
-          row.audience === "agents"
-            ? previousReply
-            : publicMessageNeighbor(siblings, index, -1),
-          row,
+        continuesMessageGroup(previousRow, row);
+      // Only the directly rendered row above: an activity group drawn in
+      // between keeps its own gap.
+      const previousOwnsSurface =
+        continuation &&
+        !!previousRow &&
+        previousRow === previousReply &&
+        ownsSurface(
+          previousRow,
+          findMessageRenderer(messageRenderers, previousRow),
         );
       // Day dividers mark only the top level. A branch's replies can be later
       // than the next top-level reply, so dividers inside one would read out of
@@ -2552,6 +2563,7 @@ function ThreadMessages({
             row={row}
             getThreadRoot={getThreadRoot}
             stackPrevious={inside || continuation}
+            previousOwnsSurface={!inside && previousOwnsSurface}
             stackNext={
               inside ||
               presentation.bubbleAnchors.has(row.id) ||
@@ -3442,3 +3454,7 @@ function contentTop(row: HTMLElement) {
   return (row.querySelector(contentSelector) ?? row).getBoundingClientRect()
     .top;
 }
+
+const noSubscribe = () => () => {};
+const emptyContributions: readonly never[] = [];
+const noContributions = () => emptyContributions;

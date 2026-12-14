@@ -28,6 +28,20 @@ export function canRetryPlugin(
   );
 }
 
+/** Whether plugin `id` is installed and turned on. Unknown while the
+ * configuration loads or needs recovery. */
+export function pluginEnabled(configuration: ConfigurationState, id: string) {
+  return (
+    configuration.status === "ready" &&
+    configuration.catalog.plugins.some(
+      (plugin) =>
+        plugin.manifest.id === id &&
+        plugin.enabled &&
+        !(configuration.externalPluginsPaused && plugin.source === "external"),
+    )
+  );
+}
+
 export type BundledPlugin = {
   manifest: PluginManifest;
   module?: PluginModule;

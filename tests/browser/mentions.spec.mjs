@@ -415,10 +415,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
       exact: true,
     })
     .click();
-  await expect(page.getByRole("textbox")).toHaveJSProperty(
-    "value",
-    "@Honey @Honey ",
-  );
+  await expect(page.getByRole("textbox")).toHaveJSProperty("value", "@Honey ");
   await expect(recipients.getByRole("button")).toHaveCount(1);
   await page.getByRole("button", { name: "Send message", exact: true }).click();
   await expect
@@ -427,7 +424,7 @@ test("actual composer selects namesakes by exact key, publishes channel/reply ta
   const afterRemoval = await page.evaluate(() =>
     window.mentionFixture.publications.at(-1),
   );
-  expect(afterRemoval.content).toBe("@Honey @Honey");
+  expect(afterRemoval.content).toBe("@Honey");
   expect(afterRemoval.tags.filter(([tag]) => tag === "p")).toEqual([
     ["p", keys.second],
   ]);

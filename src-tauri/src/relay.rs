@@ -1674,24 +1674,36 @@ async fn cached_media(
     url: Url,
     channel: Option<String>,
 ) -> std::result::Result<tauri::http::Response<Vec<u8>>, u16> {
-    let read = cache.clone();
-    let (key, from) = (url.clone(), channel.clone());
-    if let Ok(Some((kind, body))) =
-        tauri::async_runtime::spawn_blocking(move || read.get(&key, from.as_deref())).await
-    {
+    // Taken first, so a purge at any point while this read waits keeps it from
+    // saving into the folder the purge dropped.
+    let ticket = cache.ticket();
+    // A saved image needs no turn, so a stalled fetch of it holds up nothing.
+    // A miss waits for the read already fetching it, which may have saved it.
+    let mut turn = None;
+    let mut saved = cache.read(&url, channel.as_deref()).await;
+    if saved.is_none() {
+        turn = cache.turn(&url, channel.as_deref()).await;
+        saved = cache.read(&url, channel.as_deref()).await;
+    }
+    if let Some((kind, body)) = saved {
         return media_headers(kind, false)
             .status(200)
             .body(body)
             .map_err(|_| 502);
     }
-    let ticket = cache.ticket();
     let (_, response) = serve_media(host, fi, url.clone(), None).await?;
     if let Some(kind) = saved_kind(&response) {
         let cache = cache.clone();
         let body = response.body().clone();
         // A full or unwritable disk only costs the next launch a refetch.
+        // Reads waiting for this entry resume once it is saved, before any
+        // scan of the whole cache.
         tauri::async_runtime::spawn_blocking(move || {
-            let _ = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            let scan = cache.put(&url, channel.as_deref(), ticket, &kind, &body);
+            drop(turn);
+            if scan.unwrap_or(false) {
+                cache.scan();
+            }
         });
     }
     Ok(response)

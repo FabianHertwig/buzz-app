@@ -214,8 +214,9 @@ export type LinkPreviewProps = Readonly<{
   /** The slot the host draws the card in, present only when its renderer
    * sets `rail`, and only a size the renderer's `sizes` declared for the
    * link. `small` is 58px tall at the default text size, scaling with it,
-   * and at most 24rem wide, narrowing with the column: a 40px tile, a
-   * one-line title and one caption line, as `ui.SmallCard` draws them.
+   * and at most 24rem wide, narrowing with the column: an optional 40px
+   * tile, a one-line title and one caption line, as `ui.SmallCard` draws
+   * them.
    * `large` is 15rem tall and as wide as the declared aspect, narrowed to
    * the column. Absent on hosts that predate it. */
   size?: "small" | "large" | undefined;
@@ -412,8 +413,13 @@ export type MessageActionGroup = "primary" | "share" | "more";
 export type MessageAction = Readonly<{
   id: string;
   title: string;
-  icon?: ComponentType;
+  /** Gets `pressed` when the action is a toggle, to draw its on state. */
+  icon?: ComponentType<{ pressed?: boolean | undefined }>;
   matches(message: ChannelMessage, session: RelaySession): boolean;
+  /** Makes the action a toggle, such as Save: the host shows its toolbar
+   * button pressed and its menu entry checked while this answers true, keeps
+   * `title` as the name, and reads it again on `subscribe`. */
+  pressed?: (message: ChannelMessage, session: RelaySession) => boolean;
   /** Notifies rendered rows when `matches` may give a different answer for an
    * already visible message, such as after an asynchronous check settles. */
   subscribe?: (listener: () => void) => () => void;
@@ -791,6 +797,8 @@ export type WorkspaceSlots = Readonly<{
   aside?: true;
   replyHold?: true;
   composerDefault?: true;
+  /** The workspace's `ref` takes a `ConversationWorkspaceHandle`. */
+  openMessage?: true;
 }>;
 /** The ordinary Solo New chat editor in a plugin-owned page. */
 export type NewChatProps = Readonly<{
@@ -802,8 +810,35 @@ export type NewChatProps = Readonly<{
     requestedWorkspaceId?: string | undefined;
   }): void;
 }>;
+/** A message a page shows from its workspace, as a conversation link names
+ * it: `threadRootId` is a hint, and without it `messageId` reads as its
+ * thread's root until the thread finds the real one. */
+export type WorkspaceMessageTarget = {
+  channelId: string;
+  messageId: string;
+  threadRootId?: string;
+};
+/** What a page can ask of its mounted workspace through `ref`. */
+export type ConversationWorkspaceHandle = {
+  /** Shows the message's thread where the viewer's thread setting puts
+   * threads opened in the workspace: under Inline, in a sheet over the main
+   * composer, which leaves the page as it was when it closes; otherwise, or
+   * when a tab already shows the thread, in a side-pane tab. The thread may
+   * belong to another conversation the viewer can read. False when the
+   * workspace can't show it: unmounted, or the viewer can't read that
+   * conversation. */
+  openMessage(target: WorkspaceMessageTarget): boolean;
+  /** Closes the workspace's inline thread sheet, if one is open, so a
+   * control in it that moves the reader to the page underneath, such as a
+   * card the page also shows, can reveal it. Unlike ✕, it leaves focus to
+   * the page. Side-pane tabs stay. */
+  closeMessage(): void;
+};
 /** A page-owned conversation with the host's reader, composer, and side pane. */
 export type ConversationWorkspaceProps = {
+  /** Set when `workspaceSlots.openMessage` is true; older hosts leave it
+   * unset. */
+  ref?: Ref<ConversationWorkspaceHandle> | undefined;
   id: string;
   session: RelaySession;
   scope: string;

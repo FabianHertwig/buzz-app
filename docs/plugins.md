@@ -85,3 +85,6 @@ infinite loop or undo a side effect. If a plugin freezes startup, launch with
 Start with the [plugin authoring guide](plugin-authoring-guide.md). Agents also
 get it as a tool inside Buzz. For a quick start without the app, see
 [`examples/plugins`](../examples/plugins/README.md).
+
+To add to the plugin API itself, or to decide whether a feature belongs in the
+app or in a plugin, read [designing plugin APIs](plugin-api-design.md).

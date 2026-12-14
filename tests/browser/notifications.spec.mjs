@@ -578,87 +578,58 @@ for (const kind of ["mention", "thread reply"]) {
   });
 }
 
-for (const [kind, input] of [
-  ["mention", "click"],
-  ["thread reply", "click"],
-  ["thread reply", "Tab"],
-]) {
-  test(`${input} while an alerted ${kind} loads keeps focus where the person put it`, async ({
-    page,
-    app,
-  }) => {
-    const root =
-      kind === "thread reply"
-        ? app.append("primary", "beta", "My prior thread", false)
-        : undefined;
-    await ready(page, app);
-    const incoming = liveMessage(app, `Held ${kind}`, {
-      mentioned: !root,
-      replyTo: root?.id,
-    });
-    await expect.poll(() => systemCount(page)).toBe(1);
-    // Hold message reads so the opening cannot place its message yet.
-    app.relay.holdContent();
-    const reply = page.getByRole("textbox", {
-      name: root ? "Reply to thread" : "Message #Beta",
-      exact: true,
-    });
-    try {
-      await page.evaluate(() => window.notificationEvents[0].onclick());
-      await expect(page.getByText("Loading messages…").first()).toBeAttached();
-      expect(
-        await page.evaluate(() => window.fixtureNavigation.snapshot().status),
-      ).toBe("opening");
-      // A live thread reply's thread is ready at once, so only the channel's
-      // history waits; the channel composer must wait for its message.
-      if (!root) await expect(reply).not.toBeFocused();
-      // The person moves focus while the message loads.
-      if (input === "click")
-        await page
-          .getByRole("region", { name: "Channel history", exact: true })
-          .click();
-      else await page.keyboard.press("Tab");
-      await page.evaluate(() => {
-        document.activeElement?.setAttribute("data-chosen-focus", "");
-      });
-    } finally {
-      app.relay.releaseContent();
-    }
-    await expect(
-      page
-        .getByRole("region", {
-          name: root ? "Thread messages" : "Channel message history",
-          exact: true,
-        })
-        .locator(`[data-message-id="${incoming.id}"]`),
-    ).toBeVisible();
-    await expect
-      .poll(() =>
-        page.evaluate(() => window.fixtureNavigation.snapshot().status),
-      )
-      .toBe("opened");
-    await expect(reply).toBeVisible();
-    await expect(reply).not.toBeFocused();
-    if (root)
-      // Placing the thread can move the control they used, which returns
-      // focus to the page's tab; the opening itself takes none.
-      await expect(
-        page
-          .getByRole("region", { name: "Thread messages", exact: true })
-          .locator(`[data-message-id="${incoming.id}"]`),
-      ).not.toBeFocused();
-    else
-      expect(
-        await page.evaluate(() =>
-          document.activeElement?.hasAttribute("data-chosen-focus"),
-        ),
-      ).toBe(true);
-    // Focus stayed with the person, so nothing is read out over it.
-    await expect(
-      page.getByRole("status").filter({ hasText: `Held ${kind}` }),
-    ).toHaveCount(0);
+// A thread reply's alert opens its thread at once; only a channel message
+// waits for its history.
+test("click while an alerted mention loads keeps focus where the person put it", async ({
+  page,
+  app,
+}) => {
+  await ready(page, app);
+  const incoming = liveMessage(app, "Held mention", { mentioned: true });
+  await expect.poll(() => systemCount(page)).toBe(1);
+  // Hold message reads so the opening cannot place its message yet.
+  app.relay.holdContent();
+  const composer = page.getByRole("textbox", {
+    name: "Message #Beta",
+    exact: true,
   });
-}
+  try {
+    await page.evaluate(() => window.notificationEvents[0].onclick());
+    await expect(page.getByText("Loading messages…").first()).toBeAttached();
+    expect(
+      await page.evaluate(() => window.fixtureNavigation.snapshot().status),
+    ).toBe("opening");
+    await expect(composer).not.toBeFocused();
+    // The person moves focus while the message loads.
+    await page
+      .getByRole("region", { name: "Channel history", exact: true })
+      .click();
+    await page.evaluate(() => {
+      document.activeElement?.setAttribute("data-chosen-focus", "");
+    });
+  } finally {
+    app.relay.releaseContent();
+  }
+  await expect(
+    page
+      .getByRole("region", { name: "Channel message history", exact: true })
+      .locator(`[data-message-id="${incoming.id}"]`),
+  ).toBeVisible();
+  await expect
+    .poll(() => page.evaluate(() => window.fixtureNavigation.snapshot().status))
+    .toBe("opened");
+  await expect(composer).toBeVisible();
+  await expect(composer).not.toBeFocused();
+  expect(
+    await page.evaluate(() =>
+      document.activeElement?.hasAttribute("data-chosen-focus"),
+    ),
+  ).toBe(true);
+  // Focus stayed with the person, so nothing is read out over it.
+  await expect(
+    page.getByRole("status").filter({ hasText: "Held mention" }),
+  ).toHaveCount(0);
+});
 
 test.describe("inline thread alerts", () => {
   test.use({ threadPlacement: "inline" });

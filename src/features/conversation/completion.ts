@@ -29,7 +29,6 @@ export type HostCompletionSuggestion = Omit<CompletionSuggestion, "edit"> &
     edit: HostCompletionEdit;
     /** The heading the host shows above a run of rows; bundled providers only. */
     group?: string;
-    skipInitial?: boolean;
   }>;
 export type HostCompletionResult = Omit<CompletionResult, "items"> &
   Readonly<{ items: readonly HostCompletionSuggestion[] }>;
@@ -194,9 +193,6 @@ export function completionResult(
         label: item.label,
         ...(typeof item.detail === "string" ? { detail: item.detail } : {}),
         preview: item.preview,
-        ...(item.skipInitial && provider && isBundledContribution(provider)
-          ? { skipInitial: true }
-          : {}),
         ...(item.agent === true &&
         !supplement &&
         provider &&

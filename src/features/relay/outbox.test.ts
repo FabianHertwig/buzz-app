@@ -206,14 +206,20 @@ it("publishes an artifact deletion with only the supplied envelope tags", async 
   expect(h.publications[0]?.event).toMatchObject({ id, content: "", tags });
 });
 it("failed sends remain retryable, and retry republishes exactly the same signed event", async () => {
-  const h = setup();
-  await h.open();
-  const id = h.send();
-  const event = await h.signNext();
-  const rejectedPublication = h.publications.shift();
+  const storage = memoryStorage();
+  const before = setup(storage);
+  await before.open();
+  const id = before.send();
+  const event = await before.signNext();
+  const rejectedPublication = before.publications.shift();
   assert.exists(rejectedPublication);
   rejectedPublication.reject(new PublishRejected("Not allowed"));
   await flush();
+  expect(before.outbox.snapshot()[0]?.refused).toBe(true);
+  // The refusal survives a restart.
+  before.dispose();
+  const h = setup(storage);
+  await h.open();
   expect(h.session.channels.window("c").rows[0]).toMatchObject({
     delivery: "failed",
     deliveryError: "Not allowed",
@@ -223,7 +229,8 @@ it("failed sends remain retryable, and retry republishes exactly the same signed
   h.outbox.retry(id);
   expect(h.outbox.snapshot()[0]?.refused).toBeUndefined();
   await flush();
-  expect(h.sign).toHaveBeenCalledTimes(1);
+  expect(before.sign).toHaveBeenCalledTimes(1);
+  expect(h.sign).not.toHaveBeenCalled();
   expect(h.publications).toHaveLength(1);
   expect(h.publications[0]?.event).toEqual(event);
   const publication = h.publications.shift();

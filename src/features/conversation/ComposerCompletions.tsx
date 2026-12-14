@@ -581,8 +581,7 @@ function OwnedCompletion({
   const visible = !!(rows.length || statuses.length);
   const count = rows.length;
   const index = rows.findIndex((row) => row.key === selected);
-  const selectedIndex =
-    index < 0 ? rows.findIndex((row) => !row.item?.skipInitial) : index;
+  const selectedIndex = index < 0 ? 0 : index;
   function accept(index: number, event: Event, key = "click") {
     const terminator = terminates(key);
     const row = terminator ? undefined : rows[index];
@@ -624,7 +623,7 @@ function OwnedCompletion({
       element.setAttribute("aria-autocomplete", "list");
       element.setAttribute("aria-haspopup", "listbox");
       element.setAttribute("aria-controls", id);
-      if (count && selectedIndex >= 0)
+      if (count)
         element.setAttribute("aria-activedescendant", `${id}-${selectedIndex}`);
       else element.removeAttribute("aria-activedescendant");
     }
@@ -708,12 +707,7 @@ function OwnedCompletion({
         event.preventDefault();
         event.stopPropagation();
         const next =
-          selectedIndex < 0
-            ? event.key === "ArrowDown"
-              ? 0
-              : count - 1
-            : (selectedIndex + (event.key === "ArrowDown" ? 1 : count - 1)) %
-              count;
+          (selectedIndex + (event.key === "ArrowDown" ? 1 : count - 1)) % count;
         revealSelection.current = true;
         if (compact) setKeyboardSelection(rows[next]?.key);
         setSelected(rows[next]?.key);

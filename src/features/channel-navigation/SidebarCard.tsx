@@ -243,9 +243,10 @@ function CardContents({
       </div>
     </Card>
   );
+  const unpadded = entry.padding === false;
   if (entry.header === false)
     return (
-      <HeaderlessCard {...place} notice={notice}>
+      <HeaderlessCard {...place} unpadded={unpadded} notice={notice}>
         {body}
       </HeaderlessCard>
     );
@@ -262,6 +263,7 @@ function CardContents({
   return (
     <DroppableSidebarSection
       {...titled}
+      unpadded={unpadded}
       icon={entry.icon}
       headerActions={actions}
       headerNotice={notice}
@@ -287,18 +289,24 @@ function HeaderlessCard({
   title,
   reorderable,
   groupIndex,
+  unpadded = false,
   notice,
   children,
-}: CardPlace & { notice: ReactNode; children: ReactNode }) {
+}: CardPlace & {
+  unpadded?: boolean;
+  notice: ReactNode;
+  children: ReactNode;
+}) {
   const { frame, handle } = useSidebarCardDnd({
     sectionKey,
     reorderable,
     groupIndex,
     accepts: [],
     headerless: true,
+    unpadded,
   });
   return (
-    <SidebarCardFrame {...frame} headerless>
+    <SidebarCardFrame {...frame} headerless unpadded={unpadded}>
       {notice}
       {/* biome-ignore lint/a11y/useSemanticElements: a card body holds any content, not a form's fields. */}
       <div

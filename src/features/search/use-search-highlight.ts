@@ -33,9 +33,9 @@ export function useSearchHighlight({
   pending = false,
   holdFirst = false,
   isAction,
+  passOver,
   initial,
   followFirst = false,
-  skipInitial,
   within,
 }: {
   query: string;
@@ -63,6 +63,9 @@ export function useSearchHighlight({
   /** Whether a row acts on the search, such as narrowing it, rather than
    * being a result. */
   isAction?: ((key: string) => boolean) | undefined;
+  /** Rows only a move highlights, such as suggestions: the first highlight,
+   * and a waiting Enter, go to the first row after them. */
+  passOver?: ((key: string) => boolean) | undefined;
   /** The row highlighted as the picker mounts, such as the one highlighted
    * when it last closed; "" highlights none until the keyboard, pointer or
    * query does. Read once. */
@@ -71,8 +74,6 @@ export function useSearchHighlight({
    * first row, whichever row that is as results arrive, rather than on the
    * row that was first. Enter chooses the row highlighted on screen. */
   followFirst?: boolean;
-  /** Rows that require an explicit move before Enter may choose them. */
-  skipInitial?: ((key: string) => boolean) | undefined;
   /** What the rows search, such as one conversation. Narrowing it keeps the
    * text but not a waiting Enter or a move, which were meant for the rows
    * before. */
@@ -99,8 +100,8 @@ export function useSearchHighlight({
   const valid =
     selection.query === query &&
     (selection.cleared || keys.includes(selection.key));
-  const first = keys.find((key) => !skipInitial?.(key));
-  const fallback = highlightEmpty || query.trim() ? (first ?? "") : "";
+  const first = keys.find((key) => !passOver?.(key)) ?? "";
+  const fallback = highlightEmpty || query.trim() ? first : "";
   if (!valid && (selection.query !== query || selection.key !== fallback))
     setSelection({
       query,
@@ -335,7 +336,7 @@ export function useSearchHighlight({
         event.key === "Enter" &&
         !(valid && (selection.moves || selection.pointer)) &&
         ((holdFirst && index >= 0) ||
-          (pending && keys.every((key) => isAction?.(key))))
+          (pending && keys.every((key) => isAction?.(key) || passOver?.(key))))
       ) {
         event.preventDefault();
         setAwaiting(query);

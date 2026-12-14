@@ -2548,14 +2548,12 @@ async fn saved_images_are_served_without_a_relay_read_until_cleared() {
         .join(&format!("/media/{}.thumb.webp", "a".repeat(64)))
         .unwrap();
     let read = || cached_media(&cache, &host, None, webp.clone(), None);
-    assert_eq!(read().await.unwrap().body(), b"jpeg");
-    // The fallback is saved under the requested URL, in the background.
-    for _ in 0..200 {
-        if cache.get(&webp, None).is_some() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    // Concurrent views fetch once; the second waits for the fallback to be
+    // saved under the requested URL.
+    let (first, second) = tokio::join!(read(), read());
+    assert_eq!(first.unwrap().body(), b"jpeg");
+    assert_eq!(second.unwrap().body(), b"jpeg");
+    assert_eq!(paths.lock().unwrap().len(), 2);
     let saved = read().await.unwrap();
     assert_eq!(saved.body(), b"jpeg");
     assert_eq!(saved.headers()["content-type"], "image/jpeg");
@@ -2563,6 +2561,44 @@ async fn saved_images_are_served_without_a_relay_read_until_cleared() {
     cache.clear(&base).unwrap();
     assert_eq!(read().await.unwrap().body(), b"jpeg");
     assert_eq!(paths.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn a_read_waiting_through_a_purge_does_not_save_its_image() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let (base, _) = thumbnail_server("200 OK");
+    let photo = base
+        .join(&format!("/media/{}.jpg", "a".repeat(64)))
+        .unwrap();
+    let held = cache.turn(&photo, None).await;
+    let mut waiting = std::pin::pin!(cached_media(&cache, &host, None, photo.clone(), None));
+    assert!(futures_util::poll!(waiting.as_mut()).is_pending());
+    cache.clear(&base).unwrap();
+    drop(held);
+    assert_eq!(waiting.await.unwrap().body(), b"jpeg");
+    // The turn comes back once the read's save has finished.
+    drop(cache.turn(&photo, None).await);
+    assert!(cache.get(&photo, None).is_none());
+}
+
+#[tokio::test]
+async fn a_saved_image_is_served_while_another_read_holds_its_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = MediaCache::new(Some(dir.path().into()));
+    let host = IdentityHost::fixture();
+    let photo = Url::parse(&format!("https://relay.test/media/{}.jpg", "a".repeat(64))).unwrap();
+    cache
+        .put(&photo, None, cache.ticket(), "image/jpeg", b"saved")
+        .unwrap();
+    let _stalled = cache.turn(&photo, None).await;
+    let read = cached_media(&cache, &host, None, photo, None);
+    let response = tokio::time::timeout(Duration::from_secs(1), read)
+        .await
+        .expect("a saved image waits for no turn")
+        .unwrap();
+    assert_eq!(response.body(), b"saved");
 }
 
 #[test]

@@ -375,9 +375,10 @@ function applied({
       core: async () => undefined,
       tools: () => [],
       startsProtected: async () => startsProtected,
-      executionBinding: () => (remote ? { provider: "nexus/blox" } : undefined),
+      executionBinding: () =>
+        remote ? { provider: "example/remote" } : undefined,
       inspectExecution: vi.fn(async () =>
-        remote ? { provider: "nexus/blox" } : undefined,
+        remote ? { provider: "example/remote" } : undefined,
       ),
       execution: vi.fn(async () => {
         throw new Error("Settings must not open a target");
@@ -2925,7 +2926,10 @@ it("lets an agent on an execution target be edited without a key on this compute
   const Action = type.CreateAction;
   if (!Configuration || !Action) throw new Error("Missing creation fields");
   const onReadyChange = vi.fn();
-  const edited = { ...agent(), executionBinding: { provider: "nexus/blox" } };
+  const edited = {
+    ...agent(),
+    executionBinding: { provider: "example/remote" },
+  };
   render(
     <>
       <Action agent={edited} disabled={false} />
@@ -3411,7 +3415,7 @@ it("refreshes mounted Claude Settings after an execution binding changes", async
   f.setRemote(true);
   view.rerender(
     <Settings
-      agent={{ ...agent(), executionBinding: { provider: "nexus/blox" } }}
+      agent={{ ...agent(), executionBinding: { provider: "example/remote" } }}
       save={save}
     />,
   );
@@ -3674,11 +3678,24 @@ it("can stage Claude over an unavailable source config, retry, and discard throu
     place: "here",
     type: sourceType.key,
     configProblem: "Source settings are unavailable",
+    configBase: {
+      instructions: "original-instructions",
+      settings: "original-settings",
+    },
   };
   const retype = vi
     .fn()
-    .mockRejectedValueOnce(new Error("Migration failed"))
-    .mockResolvedValue(undefined);
+    .mockImplementationOnce(async (_key, _type, _change, _base, onRevision) => {
+      onRevision?.("instructions", "saved-instructions");
+      throw new Error("Migration failed");
+    })
+    .mockImplementation(async (_key, _type, _change, base) => {
+      if (
+        base?.instructions !== "saved-instructions" ||
+        base?.settings !== "original-settings"
+      )
+        throw new Error("Settings changed before Save");
+    });
   const save = vi.fn();
   const agents = {
     previewRetype: () => ({
@@ -3728,9 +3745,18 @@ it("can stage Claude over an unavailable source config, retry, and discard throu
     "Staged Claude instructions",
   );
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(retype).toHaveBeenLastCalledWith(source.key, target.key, {
-    config: { ...DEFAULT_CONFIG, instructions: "Staged Claude instructions" },
-  });
+  expect(
+    await screen.findByRole("button", { name: "Change harness from Source" }),
+  ).toBeVisible();
+  expect(retype).toHaveBeenLastCalledWith(
+    source.key,
+    target.key,
+    {
+      config: { ...DEFAULT_CONFIG, instructions: "Staged Claude instructions" },
+    },
+    { instructions: "saved-instructions", settings: "original-settings" },
+    expect.any(Function),
+  );
   expect(save).not.toHaveBeenCalled();
 
   // Restage, then use the existing navigation guard to discard the destination.

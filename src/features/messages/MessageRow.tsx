@@ -1,4 +1,8 @@
-import { isThreadTitleLine, threadTitleText } from "./thread-title-line";
+import {
+  isAttachmentFilenameTitle,
+  isThreadTitleLine,
+  threadTitleText,
+} from "./thread-title-line";
 import { ForwardedMessage } from "./ForwardedMessage";
 import { DownloadImagesMenuItem } from "./MediaDownloadAction";
 import { requestWork, isSettledWork } from "../agents/request-work";
@@ -34,6 +38,7 @@ import {
   CaretRightIcon,
   DotsThreeIcon,
   LightningIcon,
+  PaperclipIcon,
   RobotIcon,
   InfoIcon,
 } from "../../shared/design-system/icons";
@@ -127,11 +132,9 @@ import {
 } from "./MessageAttachments";
 import { createMediaSeek, type MediaSeek } from "./collapsed-media";
 import { useComposerScope } from "./composer-overlay";
-import {
-  safeMessageUrl,
-  projectMarkdownAttachments,
-} from "../relay/message-content";
+import { projectMarkdownAttachments } from "../relay/message-content";
 import styles from "./Messages.module.css";
+import { isAttachmentOnly, ownsSurface } from "./message-grouping";
 import { LinkPreviews } from "./LinkPreviews";
 import { LinkDismissalScope } from "./LinkDismissalScope";
 import { previewCards } from "./preview-links";
@@ -153,6 +156,7 @@ import {
 } from "../../shared/design-system/icons";
 import { OpenPinnedMessagesContext, usePinnedMessages } from "./use-pins";
 import {
+  MenuCheckboxItem,
   MenuIcon,
   MenuItem,
   MenuSubmenu,
@@ -177,6 +181,9 @@ export type MessageLinkOrigin = Readonly<{
 }>;
 export type MessageRowProps = {
   row: ChannelMessage;
+  /** Floating actions stay below this header while it is mounted. The caller
+   * owns the ref and sticky layout; omitted or detached refs use normal bounds. */
+  actionHeaderRef?: RefObject<HTMLElement | null> | undefined;
   /** Read-only presentations can retain their own prose highlighting. */
   bodyContent?: ReactNode;
   /** Narrow previews use the available width without opposite-avatar clearance. */
@@ -243,6 +250,9 @@ export type MessageRowProps = {
   viewer?: string | undefined;
   stackPrevious?: boolean;
   stackNext?: boolean;
+  /** The row it stacks under also owns its surface (see `ownsSurface`), so
+   * the two share one ungrouped gap instead of each adding its own. */
+  previousOwnsSurface?: boolean;
   alignViewer?: boolean;
 
   mediaMode?: "inline" | "thread";
@@ -345,6 +355,7 @@ const FullMessageRow = memo(function MessageRow(props: MessageContentProps) {
 });
 function MessageRowContent({
   row,
+  actionHeaderRef,
   bodyContent,
   fullWidth = false,
   shownRow,
@@ -384,6 +395,7 @@ function MessageRowContent({
   viewer = session?.viewer,
   stackPrevious = layout === "continuation",
   stackNext: stacksNext = false,
+  previousOwnsSurface = false,
   representedAgents,
   repliedAgents,
   followingAgents,
@@ -735,12 +747,7 @@ function MessageRowContent({
     timeReply && !row.forward
       ? { ...shown, content: timeReply.content }
       : shown;
-  const attachmentOnly =
-    !row.content.trim() &&
-    !row.diff &&
-    !row.agentEnvelope &&
-    row.attachments.length > 0 &&
-    row.attachments.every((attachment) => !!safeMessageUrl(attachment.url));
+  const attachmentOnly = isAttachmentOnly(row);
   // Own-message surface colours apply to a bubble, never to a shown thread root.
   const ownBubble =
     !flat &&
@@ -931,6 +938,14 @@ function MessageRowContent({
               />
             </TargetOpenerProvider>
           </ContributionBoundary>
+        ) : action.pressed ? (
+          <ToggleMenuItem
+            key={action.key}
+            action={action}
+            row={row}
+            session={session}
+            activate={activateAction}
+          />
         ) : (
           <MenuItem key={action.key} onClick={() => activateAction(action)}>
             {action.icon && (
@@ -970,11 +985,10 @@ function MessageRowContent({
   const editedInBody = markdownBody && !row.forward;
   // A renderer that draws the whole message owns its surface, like a diff;
   // its fallback text goes back in the bubble.
-  const unboxed =
-    !!row.diff ||
-    (bodyShown &&
-      !!messageRenderer?.ownsSurface &&
-      messageRenderer !== failedRenderer);
+  const unboxed = ownsSurface(
+    row,
+    messageRenderer !== failedRenderer ? messageRenderer : undefined,
+  );
   const linkPreviewRegistry = extensions?.linkPreviews;
   const previewed = useMemo(
     () =>
@@ -1304,6 +1318,7 @@ function MessageRowContent({
     <MessageActionBar
       withToolbar={withToolbar}
       rowRef={rowRef}
+      actionHeaderRef={actionHeaderRef}
       menuTriggerRef={menuTrigger}
       messageId={row.id}
       onForward={forward ? () => forward(row) : undefined}
@@ -1346,28 +1361,12 @@ function MessageRowContent({
           session={session}
           select={(action) => shownPlacement(action, rowOpener) === "toolbar"}
           render={(action) => (
-            <IconButton
+            <ToolbarAction
               key={contributionKey(action)}
-              hint="helpful"
-              title={action.title}
-              aria-label={action.title}
-              size="sm"
-              icon={
-                action.icon ? (
-                  <ContributionBoundary
-                    key={contributionKey(action)}
-                    fallback={null}
-                  >
-                    <action.icon />
-                  </ContributionBoundary>
-                ) : (
-                  <DotsThreeIcon />
-                )
-              }
-              onClick={(event) => {
-                event.currentTarget.focus({ preventScroll: true });
-                activateAction(action);
-              }}
+              action={action}
+              row={row}
+              session={session}
+              activate={activateAction}
             />
           )}
         />
@@ -1438,7 +1437,12 @@ function MessageRowContent({
             props={{
               message: row,
               session,
-              close: () => setOpenAction(undefined),
+              // A late close from an action the user has since replaced
+              // leaves the newer one open.
+              close: () =>
+                setOpenAction((current) =>
+                  current?.action === opened ? undefined : current,
+                ),
             }}
             registry={extensions.actions}
             entry={opened}
@@ -1766,6 +1770,8 @@ function MessageRowContent({
         data-nested-avatar={nestedAvatar || undefined}
         data-stack-previous={stackPrevious || undefined}
         data-stack-next={stackNext || undefined}
+        data-unboxed-row={unboxed || undefined}
+        data-previous-unboxed={previousOwnsSurface || undefined}
         data-viewer-message={viewerAligned ? "" : undefined}
         data-own={(!attachmentOnly && !row.huddle && ownBubble) || undefined}
       >
@@ -2679,9 +2685,8 @@ function RelayedMessageRow(props: InternalMessageRowProps) {
 
 /** A thread title is one line only in the timeline, where it can open its
  * thread, and only while the title is all there is to show: a failed send
- * keeps its Retry; a body an edit added, a message renderer's card,
- * attachments, forwards and agent or workflow rows keep their own
- * presentation. */
+ * keeps its Retry; a body an edit added, a message renderer's card, forwards
+ * and agent or workflow rows keep their own presentation. */
 const titleLine = (
   {
     row,
@@ -2712,7 +2717,15 @@ function ThreadTitleRow(props: MessageRowProps) {
     row.authorId,
     props.profile?.name ?? row.authorId.slice(0, 10),
   );
-  const title = threadTitleText(row.content);
+  const bodyTitle = threadTitleText(row.content);
+  const title = bodyTitle || threadTitleText(row.content, row.attachments);
+  const attachmentCount = row.attachments.length;
+  const attachmentNotice =
+    bodyTitle && attachmentCount
+      ? `, ${attachmentCount === 1 ? "1 attachment" : `${attachmentCount} attachments`}`
+      : !bodyTitle && isAttachmentFilenameTitle(row.attachments)
+        ? ", 1 attachment"
+        : "";
   return (
     <FullMessageRow
       {...props}
@@ -2750,7 +2763,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 type="button"
                 data-buzz-ui=""
                 className={styles.relayedTrigger}
-                aria-label={`${open ? `${open.title}: ` : ""}Thread by ${name}: ${title}${row.edited ? " (edited)" : ""}, ${formatFullTimestamp(row.createdAt)}`}
+                aria-label={`${open ? `${open.title}: ` : ""}Thread by ${name}: ${title}${attachmentNotice}${row.edited ? " (edited)" : ""}, ${formatFullTimestamp(row.createdAt)}`}
                 onClick={(event) => {
                   event.currentTarget.focus({ preventScroll: true });
                   if (open?.activate()) return;
@@ -2782,7 +2795,7 @@ function ThreadTitleRow(props: MessageRowProps) {
                 aria-hidden="true"
               />
               <span className={styles.threadTitleText} aria-hidden="true">
-                {props.extensions ? (
+                {props.extensions && bodyTitle ? (
                   <InlineText
                     registry={props.extensions.inline}
                     content={{ text: title, message: row }}
@@ -2792,6 +2805,15 @@ function ThreadTitleRow(props: MessageRowProps) {
                   title
                 )}
               </span>
+              {attachmentCount > 0 && (
+                <span
+                  className={styles.threadTitleAttachments}
+                  aria-hidden="true"
+                >
+                  <PaperclipIcon className={styles.threadTitleAttachmentIcon} />
+                  {bodyTitle && attachmentCount > 1 && attachmentCount}
+                </span>
+              )}
               {row.edited && (
                 <span aria-hidden="true">
                   <EditedMarker />
@@ -2946,6 +2968,82 @@ function useRowActions(
   return useSyncExternalStore(subscribe, read, read);
 }
 const noStop = () => {};
+/** A toggle action's on state, read again on the action's own notices.
+ * Undefined for an action that is not a toggle. */
+function usePressed(
+  action: MessageAction,
+  row: ChannelMessage,
+  session: RelaySession | undefined,
+) {
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      try {
+        const stop = action.subscribe?.(listener);
+        return typeof stop === "function" ? stop : noStop;
+      } catch {
+        return noStop; // A broken optional action leaves the row usable.
+      }
+    },
+    [action],
+  );
+  const read = () => {
+    if (!action.pressed || !session) return undefined;
+    try {
+      return action.pressed(row, session) === true;
+    } catch {
+      return false;
+    }
+  };
+  return useSyncExternalStore(subscribe, read, read);
+}
+type ActionControlProps = {
+  action: RowAction;
+  row: ChannelMessage;
+  session: RelaySession | undefined;
+  activate(action: RowAction): boolean;
+};
+/** One button per action, so a toggle keeps focus as its state flips. */
+function ToolbarAction({ action, row, session, activate }: ActionControlProps) {
+  const pressed = usePressed(action, row, session);
+  return (
+    <IconButton
+      hint="helpful"
+      title={action.title}
+      aria-label={action.title}
+      aria-pressed={pressed}
+      size="sm"
+      icon={
+        action.icon ? (
+          <ContributionBoundary key={contributionKey(action)} fallback={null}>
+            <action.icon pressed={pressed} />
+          </ContributionBoundary>
+        ) : (
+          <DotsThreeIcon />
+        )
+      }
+      onClick={(event) => {
+        event.currentTarget.focus({ preventScroll: true });
+        activate(action);
+      }}
+    />
+  );
+}
+function ToggleMenuItem({
+  action,
+  row,
+  session,
+  activate,
+}: ActionControlProps) {
+  return (
+    <MenuCheckboxItem
+      checked={usePressed(action, row, session) === true}
+      closeOnClick
+      onCheckedChange={() => activate(action)}
+    >
+      {action.title}
+    </MenuCheckboxItem>
+  );
+}
 function RowActions({
   registry,
   row,
