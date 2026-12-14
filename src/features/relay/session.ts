@@ -773,6 +773,9 @@ export function createRelaySession(
       memories.clear();
       presence.clear();
       channelActivity.retain(canReadRemote);
+      // Not `canReadRemote`: a cached channel is still the viewer's, and a
+      // dropped row would not come back on a `since` read.
+      relayActivity?.retain(canAccess);
       activityRosterKey = undefined;
       workflows.clear();
       for (const purge of views.values()) purge();

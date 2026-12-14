@@ -227,3 +227,13 @@ it("a channel marked unread while muted keeps its flag until Mark all as read cl
   // Unmuted, nothing comes back.
   expect(rowUnread(h.snapshot(), false, false)).toBe(false);
 });
+
+it("losing a channel drops its relay row, saved and shown, before any later read", () => {
+  const storage = memoryStorage(saved(true));
+  const h = setup(storage);
+  expect(h.session.relayActivity?.snapshot().rows.size).toBe(1);
+  // The roster no longer lists the viewer.
+  h.receive([roster(h.relayKey, CHANNEL, [h.peer.pubkey], 20)]);
+  expect(h.session.relayActivity?.snapshot().rows.size).toBe(0);
+  expect(storage.value).toMatchObject({ rows: [] });
+});

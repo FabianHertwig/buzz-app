@@ -1183,3 +1183,55 @@ test("clear drops the marks still owed", async () => {
   });
   expect(restarted.snapshot().rows.size).toBe(0);
 });
+
+test("retain drops the rows of a channel the viewer lost, from memory and disk, for a read already in flight too", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL),
+    threadRow(ROOT, CHANNEL),
+    conversationRow(DM, { kind: "dm", unread: false }),
+  ]);
+  await store.sync();
+  const reads = holdReads(relay);
+  relay.read({
+    rows: [conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)],
+    marker: "101.0",
+  });
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  store.retain((id) => id !== CHANNEL);
+  const saved = () =>
+    (storage.value as { rows: { id: string }[] }).rows.map((row) => row.id);
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(store.snapshot().totals).toEqual(totals());
+  expect(saved()).toEqual([DM]);
+  reads.release();
+  await reading;
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(saved()).toEqual([DM]);
+  // A read begun after the loss is the relay's word again.
+  relay.read({ rows: [conversationRow(CHANNEL)], marker: "102.0" });
+  const fresh = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  reads.release();
+  await fresh;
+  expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
+});
+
+test("retain keeps a write in flight from restoring a lost channel's row, and stops resending its marks", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  const writes = holdWrites(relay);
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
+  const sending = store.send([markUnread]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  store.retain(() => false);
+  expect(store.snapshot().rows.size).toBe(0);
+  writes.release();
+  await sending;
+  expect(store.snapshot().rows.size).toBe(0);
+  expect(storage.value).toMatchObject({ rows: [] });
+  expect(storage.value).not.toHaveProperty("intents");
+});

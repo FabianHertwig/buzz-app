@@ -256,6 +256,19 @@ class ActivityList {
     if (page.marker) this.marker = page.marker;
   }
 
+  /** Drops these channels' rows and threads, and what they counted. True
+   * when any row went. */
+  dropChannels(ids: ReadonlySet<string>) {
+    let dropped = false;
+    for (const [key, row] of this.rows) {
+      if (!ids.has(row.channelId)) continue;
+      this.adjust(row, { ...row, unread: false });
+      this.rows.delete(key);
+      dropped = true;
+    }
+    return dropped;
+  }
+
   conversationKey(channelId: string) {
     return [...CONVERSATIONS]
       .map((kind) => `${kind}:${channelId}`)
@@ -526,6 +539,10 @@ export class ActivityStore {
   /** The outstanding marks as last saved, to save again only on a change. */
   private savedIntents = NO_INTENTS;
   private refreshed = false;
+  /** Bumped by `retain`, and when each channel's rows were dropped, so a
+   * read or write begun before that never brings them back. */
+  private evictions = 0;
+  private readonly evicted = new Map<string, number>();
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -599,9 +616,14 @@ export class ActivityStore {
 
   /** Every mark the relay has not answered, in the order it will see them:
    * a retry in flight, owed retries, then the rest as asked. */
+  private outstandingIntents() {
+    return [
+      ...new Set([...this.resending, ...this.owed, ...this.pending.shown]),
+    ];
+  }
+
   private outstanding() {
-    const all = [...this.resending, ...this.owed, ...this.pending.shown];
-    return [...new Set(all)].map(intentWire);
+    return this.outstandingIntents().map(intentWire);
   }
 
   /** Saves the list, its marker and the outstanding marks. Stable builds
@@ -706,6 +728,7 @@ export class ActivityStore {
 
   private async readAndApply() {
     const epoch = this.epoch;
+    const evictions = this.evictions;
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
@@ -718,6 +741,7 @@ export class ActivityStore {
       if (this.closed) return;
       // Cleared meanwhile: this read was for what came before.
       if (epoch !== this.epoch) return;
+      this.fence(next, evictions);
       const arrival = new Map(live.map((seen, at) => [seen.message.id, at]));
       const replay = { arrival, before };
       // Totals the page brought count a mention its row already includes.
@@ -778,12 +802,14 @@ export class ActivityStore {
   private async post(intents: readonly ReadIntent[], mark: boolean) {
     const epoch = this.epoch;
     const sentAt = this.list.marker;
+    const evictions = this.evictions;
     const { outcomes, rows } = await this.write(intents);
     // A read in flight installs first, and the next one may start from a
     // copy made before this answer lands, so wait until none is.
     while (this.installing) await this.installing;
     if (this.closed || epoch !== this.epoch) return outcomes;
     for (const row of rows) this.list.put(row, true);
+    this.fence(this.list, evictions);
     this.rewind(sentAt);
     const returned = new Set(rows.map(activityRowKey));
     intents.forEach((intent, index) => {
@@ -1010,6 +1036,42 @@ export class ActivityStore {
     this.emit();
   }
 
+  /** Rows an answer returned for channels dropped since it was asked for
+   * are not kept: it may predate the access change. */
+  private fence(list: ActivityList, since: number) {
+    if (since === this.evictions) return;
+    const gone = new Set<string>();
+    for (const [id, at] of this.evicted) if (at > since) gone.add(id);
+    list.dropChannels(gone);
+  }
+
+  /** Access to some channels was lost: drops the rows and threads of every
+   * channel `canRead` refuses, and the marks owed for them, from memory and
+   * from the saved list. */
+  retain(canRead: (channelId: string) => boolean) {
+    if (this.closed) return;
+    const gone = new Set<string>();
+    const refused = (channelId: string) => {
+      if (!canRead(channelId)) gone.add(channelId);
+    };
+    for (const row of this.list.rows.values()) refused(row.channelId);
+    for (const intent of this.outstandingIntents())
+      refused(intent.target.channelId);
+    if (!gone.size) return;
+    this.evictions++;
+    for (const id of gone) this.evicted.set(id, this.evictions);
+    this.list.dropChannels(gone);
+    this.giveWay(
+      new Set(
+        this.outstandingIntents().filter((intent) =>
+          gone.has(intent.target.channelId),
+        ),
+      ),
+    );
+    this.persist();
+    this.emit();
+  }
+
   /** Access changed: forget the list. Reads and writes in flight are dropped
    * when they land, and the next read starts from page one. Whether the
    * carryover and mute move ran is kept, and stays saved in its own key: they
@@ -1025,6 +1087,7 @@ export class ActivityStore {
     this.resending = [];
     this.restored = false;
     this.savedIntents = NO_INTENTS;
+    this.evicted.clear();
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;
