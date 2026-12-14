@@ -711,15 +711,18 @@ const live = (id: string, createdAt: number) => ({
   own: false,
 });
 
-/** Reads, with `message` arriving while the read is in flight. */
+/** Reads, with `message` arriving while the read is in flight, and
+ * counting as a mention when `mention`. */
 async function readDuring(
   store: ReturnType<typeof createActivityStore>,
   reads: ReturnType<typeof holdReads>,
   message: ReturnType<typeof live>,
+  mention = false,
 ) {
   const reading = store.sync();
   await vi.waitFor(() => expect(reads.waiting()).toBe(true));
   store.observe(message);
+  if (mention) store.mentioned(message);
   reads.release();
   await reading;
 }
@@ -793,6 +796,41 @@ test("a live message that lands during a read stays applied after it", async () 
   reads.release();
   await reading;
   expect(unread()).toBe(false);
+});
+
+test("a live mention counts after a read that brings no totals, and once when they include it", async () => {
+  const { relay, store } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  const reads = holdReads(relay);
+  const mentions = () => store.snapshot().totals?.mention;
+  const during = (id: string, createdAt: number) =>
+    readDuring(store, reads, live(id, createdAt), true);
+  // A `since` read that answers with nothing changed: the mention stays.
+  relay.read({ rows: [], totals: null, marker: "101.0" });
+  await during(hex("c"), 1796742900);
+  expect(mentions()).toBe(1);
+  // Totals that already count it, with its row, are not bumped again.
+  relay.read({
+    rows: [
+      conversationRow(CHANNEL, { preview: hex("e"), createdAt: 1796742950 }),
+    ],
+    totals: totals({ channel: 1, mention: 2 }),
+    marker: "102.0",
+  });
+  await during(hex("e"), 1796742950);
+  expect(mentions()).toBe(2);
+  // Totals from before it do not count it, so it is added.
+  relay.read({
+    rows: [
+      conversationRow(CHANNEL, { preview: hex("e"), createdAt: 1796742950 }),
+    ],
+    totals: totals({ channel: 1, mention: 2 }),
+    marker: "103.0",
+  });
+  await during(hex("f"), 1796743000);
+  expect(mentions()).toBe(3);
 });
 
 test("a held mark does not hide a message that arrives after it", async () => {

@@ -156,8 +156,13 @@ function includes(
   return preview.createdAt > message.createdAt;
 }
 
-/** A live message as applied, with when it arrived (seconds). */
-type LiveSeen = Readonly<{ message: LiveActivityMessage; at: number }>;
+/** A live message as applied, with when it arrived (seconds) and whether it
+ * counted as a mention. */
+type LiveSeen = {
+  readonly message: LiveActivityMessage;
+  readonly at: number;
+  mention: boolean;
+};
 
 /** The row an intent leaves until the relay answers. */
 function optimistic(intent: ReadIntent, row: ActivityRow): ActivityRow {
@@ -288,6 +293,15 @@ class ActivityList {
     const unread = !message.own && (row.unread || !row.muted);
     this.put({ ...row, at, preview: { id, pubkey, createdAt }, unread }, true);
     return true;
+  }
+
+  /** Whether the relay's row for this message's target already reflects it. */
+  includedIn(message: LiveActivityMessage, replay: Replay) {
+    const key = message.rootId
+      ? `thread:${message.rootId}`
+      : this.conversationKey(message.channelId);
+    const row = key ? this.rows.get(key) : undefined;
+    return !!key && !!row && includes(row, key, message, replay);
   }
 
   mentioned() {
@@ -624,6 +638,7 @@ export class ActivityStore {
     // relay returned, never mixed into the list the read starts from.
     const list = this.list.clone();
     const before = new Map(list.rows);
+    const startTotals = list.totals;
     const live: LiveSeen[] = [];
     this.live = live;
     try {
@@ -632,8 +647,14 @@ export class ActivityStore {
       // Cleared meanwhile: this read was for what came before.
       if (epoch !== this.epoch) return;
       const arrival = new Map(live.map((seen, at) => [seen.message.id, at]));
-      for (const { message, at } of live)
-        next.observe(message, at, { arrival, before });
+      const replay = { arrival, before };
+      // Totals the page brought count a mention its row already includes.
+      const fresh = next.totals !== startTotals;
+      for (const { message, at, mention } of live) {
+        const counted = mention && !(fresh && next.includedIn(message, replay));
+        next.observe(message, at, replay);
+        if (counted) next.mentioned();
+      }
       this.list = next;
       this.failures = 0;
       this.retryAt = 0;
@@ -849,15 +870,19 @@ export class ActivityStore {
   observe(message: LiveActivityMessage) {
     if (this.closed) return;
     const at = Math.floor(this.now() / 1000);
-    this.live?.push({ message, at });
+    this.live?.push({ message, at, mention: false });
     this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
   }
 
-  /** A newly arrived message that tags the viewer counts until the next
-   * read brings the relay's own count. */
-  mentioned() {
-    if (!this.closed && this.list.mentioned()) this.emit();
+  /** A newly arrived message, already observed, that tags the viewer counts
+   * until the next read brings the relay's own count. A read in flight may
+   * answer without it, so it counts again on what that read returns. */
+  mentioned(message: LiveActivityMessage) {
+    if (this.closed) return;
+    const seen = this.live?.find((entry) => entry.message.id === message.id);
+    if (seen) seen.mention = true;
+    if (this.list.mentioned()) this.emit();
   }
 
   /** The carryover has a known outcome for every scope; held intents go. */
