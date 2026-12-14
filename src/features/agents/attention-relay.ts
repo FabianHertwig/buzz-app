@@ -278,12 +278,19 @@ export const addWritten = (
 
 /** Publishes `changes` over `set`, the writer's fresh read, one revision at a
  * time (Writing attention, steps 3 to 5). Stops at the first that fails; those before it
- * stay published. Returns the heads each replaced. */
+ * stay published. Returns the heads each replaced. `removed` is awaited
+ * with each removal's revision once it lands. `written`, when given, is
+ * awaited after each one lands, before the next is sent. */
 export async function publishChanges(
   io: Readonly<{ send: RevisionSender; read: SnapshotRead }>,
   set: AttentionSet,
   changes: readonly AttentionEdit[],
   removed?: (slug: string, revision: string) => Promise<void>,
+  written?: (
+    slug: string,
+    prior: string | undefined,
+    head: string | undefined,
+  ) => Promise<void>,
 ): Promise<Replaced> {
   const replaced = new Map<
     string,
@@ -306,6 +313,7 @@ export async function publishChanges(
       removed && ((revision) => removed(change.slug, revision)),
     );
     replaced.set(change.slug, { prior: prior?.id, head: head?.id });
+    await written?.(change.slug, prior?.id, head?.id);
     const { [change.slug]: _, ...heads } = current.heads;
     current = {
       ...current,
@@ -630,7 +638,8 @@ export type AttentionMigration = Readonly<{
  * the community lacks or holds another value of, and a removal of each
  * readable record only the community holds, but an Interest a watch here
  * names. Nothing reads that channel (Reading attention, Find), so this
- * reverts nothing live. */
+ * reverts nothing live. The move calls it only on a set whose every record
+ * it wrote itself. */
 export function stagingWrites(
   attention: AgentRecord["attention"],
   set: AttentionSet,
