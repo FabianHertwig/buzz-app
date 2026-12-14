@@ -549,7 +549,7 @@ export class ActivityStore {
   private reading: Promise<void> | undefined;
   /** The read in flight, until it has installed its answer: a write's
    * answer lands after it, never under a stale copy. */
-  private installing: Promise<void> | undefined;
+  private installing: Promise<boolean> | undefined;
   /** Live messages applied while a read is in flight, applied again to what
    * it returns: the relay may have answered from before them. */
   private live: LiveSeen[] | undefined;
@@ -726,7 +726,8 @@ export class ActivityStore {
     }, wait);
   }
 
-  private async readAndApply() {
+  /** True when the read landed and its list is now this one. */
+  private async readAndApply(): Promise<boolean> {
     const epoch = this.epoch;
     const evictions = this.evictions;
     // A copy: what arrives meanwhile (`observe`) is replayed onto what the
@@ -738,9 +739,8 @@ export class ActivityStore {
     this.live = live;
     try {
       const next = await this.readOnce(list);
-      if (this.closed) return;
-      // Cleared meanwhile: this read was for what came before.
-      if (epoch !== this.epoch) return;
+      // Closed, or cleared meanwhile: this read was for what came before.
+      if (this.closed || epoch !== this.epoch) return false;
       this.fence(next, evictions);
       const arrival = new Map(live.map((seen, at) => [seen.message.id, at]));
       const replay = { arrival, before };
@@ -757,10 +757,12 @@ export class ActivityStore {
       this.status = "ready";
       this.refreshed = true;
       this.persist();
+      return true;
     } catch (error) {
-      if (this.closed || epoch !== this.epoch) return;
+      if (this.closed || epoch !== this.epoch) return false;
       this.failed(error);
       this.again = false;
+      return false;
     } finally {
       if (this.live === live) this.live = undefined;
     }
@@ -773,11 +775,12 @@ export class ActivityStore {
       this.emit();
       const read = this.readAndApply();
       this.installing = read;
-      await read;
+      const landed = await read;
       this.installing = undefined;
       this.emit();
-      // A read asked for while owed marks go out runs after them.
-      if (!this.again) await this.flushOwed();
+      // A read asked for while owed marks go out runs after them. After a
+      // failed read they wait for its backoff, as the read does.
+      if (landed && !this.again) await this.flushOwed();
     } while (this.again && !this.closed);
   }
 

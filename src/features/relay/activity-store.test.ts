@@ -151,6 +151,27 @@ test("a failed read keeps the last rows, marks them stale and waits out Retry-Af
   expect(store.snapshot().status).toBe("ready");
 });
 
+test("an owed mark waits out a failed read's backoff before its retry", async () => {
+  vi.useFakeTimers();
+  vi.setSystemTime(1_000_000);
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
+  relay.read({}, { status: 429, headers: { "retry-after": "30" } });
+  await store.send([{ type: "mark_unread", target: { channelId: CHANNEL } }]);
+  // The read the send asked for, still in flight.
+  await store.sync();
+  // It failed: the owed retry waits with it.
+  expect(store.snapshot().status).toBe("stale");
+  expect(relay.writes()).toHaveLength(1);
+  relay.read({ rows: [], marker: "102.0" });
+  relay.write(applied(1));
+  await vi.advanceTimersByTimeAsync(30_000);
+  expect(relay.writes()).toHaveLength(2);
+  expect(relay.writes()[1]?.body).toEqual(relay.writes()[0]?.body);
+});
+
 test("a retry timer that fires before the clock reaches its time still reads", async () => {
   vi.useFakeTimers();
   const relay = scriptedRelay();
@@ -682,6 +703,8 @@ test("an unknown mark stays owed when a later one for its scope does not cover i
     outcomes: [unknown, "applied", unknown, "applied", unknown, "applied"],
   });
   relay.write({ outcomes: ["applied", "applied", "applied"] });
+  // The retries follow the read after the write.
+  relay.read({ rows: [], marker: "101.0" });
   await store.send([
     { type: "mark_read", target, messageId: hex("a") },
     { type: "mark_read", target, messageId: hex("b") },
