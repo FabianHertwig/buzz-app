@@ -419,7 +419,6 @@ export function MentionCompletion({
                 label: "@everyone",
                 detail: everyone.disabled ?? everyone.detail,
                 disabled: everyone.disabled,
-                skipInitial: true,
                 canSelect: (key: string) => !mentionTerminator(key),
                 preview: <EveryoneAvatar />,
                 edit: { token: everyone.token },

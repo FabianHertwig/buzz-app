@@ -234,7 +234,6 @@ export function MentionPicker({
   // The highlight skips rows that cannot be chosen, as the arrow keys did.
   const highlight = useSearchHighlight({
     query: search,
-    skipInitial: (key) => key === "channel:everyone",
     keys: disabled
       ? []
       : rows

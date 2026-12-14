@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 
+test.use({ video: "on" });
+
 let server, directory, fixture;
 // A dev server serves this fixture as about 1,600 modules, and each test
 // started its own. On a busy runner the first navigation took longer than the
@@ -746,7 +748,7 @@ test("namesake recipient qualifiers remain visible on touch after live name chan
 });
 
 test.describe("everyone composer", () => {
-  test("explicitly selects everyone and sends one marker, while paste stays literal", async ({
+  test("completes everyone with Enter and Tab without sending, while paste stays literal", async ({
     page,
   }, testInfo) => {
     const errors = watchPageErrors(page);
@@ -760,14 +762,18 @@ test.describe("everyone composer", () => {
     for (const alias of ["all", "channel", "channels", "here"]) {
       await input.fill(`@${alias}`);
       await expect(row).toBeVisible();
-      await expect(row).not.toHaveAttribute("aria-selected", "true");
+      await expect(row).toHaveAttribute("aria-selected", "true");
     }
     await page.keyboard.press("Space");
     await expect(input).toHaveJSProperty("value", "@here ");
     await expect(input.locator(".inline-chip")).toHaveCount(0);
-    await input.fill("@every");
+    await input.fill("@everyone");
+    await page.keyboard.type(",");
+    await expect(input).toHaveJSProperty("value", "@everyone,");
+    await expect(input.locator(".inline-chip")).toHaveCount(0);
+    await input.fill("@ever");
     await expect(row).toBeVisible();
-    await expect(row).not.toHaveAttribute("aria-selected", "true");
+    await expect(row).toHaveAttribute("aria-selected", "true");
     await page.screenshot({
       path: testInfo.outputPath("everyone-menu-light.png"),
     });
@@ -779,10 +785,12 @@ test.describe("everyone composer", () => {
       document.documentElement.classList.remove("dark"),
     );
     await page.keyboard.press("Enter");
-    await expect(input).toHaveJSProperty("value", "@every");
-    await page.keyboard.press("ArrowDown");
-    await page.keyboard.press("Enter");
     await expect(input).toHaveJSProperty("value", "@everyone ");
+    expect(
+      await page.evaluate(() =>
+        window.mentionFixture.publications.filter((event) => event.kind === 9),
+      ),
+    ).toHaveLength(0);
     await page.keyboard.type("Please check the update.");
     await expect(input).toHaveJSProperty(
       "value",
@@ -803,9 +811,7 @@ test.describe("everyone composer", () => {
     await page.evaluate(() =>
       document.documentElement.classList.remove("dark"),
     );
-    await page
-      .getByRole("button", { name: "Send message", exact: true })
-      .click();
+    await input.press("Enter");
     await expect
       .poll(() =>
         page.evaluate(
@@ -865,6 +871,18 @@ test.describe("everyone composer", () => {
       .getByRole("button", { name: "Toggle thread", exact: true })
       .click();
     const replyInput = page.getByRole("textbox", { name: "Reply to thread" });
+    await replyInput.fill("@ever");
+    await expect(row).toHaveAttribute("aria-selected", "true");
+    await replyInput.press("Tab");
+    await expect(replyInput).toHaveJSProperty("value", "@everyone ");
+    expect(
+      await page.evaluate(() =>
+        window.mentionFixture.publications.filter((event) => event.kind === 9),
+      ),
+    ).toHaveLength(2);
+    await page
+      .getByRole("button", { name: "Remove @everyone mention", exact: true })
+      .click();
     await page
       .getByRole("button", { name: "Mention a member", exact: true })
       .click();
@@ -874,12 +892,10 @@ test.describe("everyone composer", () => {
     await search.fill("all");
     const pickerRow = page.getByRole("button", { name: /@everyone/ });
     await expect(pickerRow).toBeVisible();
-    await expect(pickerRow).not.toHaveAttribute("aria-selected", "true");
-    await search.press("Enter");
-    await expect(
-      page.getByRole("status").filter({ hasText: "This alerts" }),
-    ).toHaveCount(0);
-    await search.press("ArrowDown");
+    await expect(search).toHaveAttribute(
+      "aria-activedescendant",
+      await pickerRow.getAttribute("id"),
+    );
     await search.press("Enter");
     await expect(
       page
@@ -891,5 +907,40 @@ test.describe("everyone composer", () => {
       .click();
     await expect(replyInput).not.toContainText("@everyone");
     expect(errors.unexplained()).toEqual([]);
+  });
+
+  test("ranks a matching person first and blocks an empty audience without sending", async ({
+    page,
+  }) => {
+    await page.goto(`${fixture}?stream&test-controls&person-name=Evan`);
+    const input = page.getByRole("textbox", { name: "Message #General" });
+    await input.fill("@ev");
+    await expect(page.getByRole("option", { name: /Evan/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    await expect(
+      page.getByRole("option", { name: /@everyone/ }),
+    ).not.toHaveAttribute("aria-selected", "true");
+    await input.press("Enter");
+    await expect(input).toHaveJSProperty("value", "@Evan ");
+    expect(
+      await page.evaluate(() =>
+        window.mentionFixture.publications.filter((event) => event.kind === 9),
+      ),
+    ).toHaveLength(0);
+    await input.fill("");
+    await page.evaluate(() => window.mentionFixture.removeFirst());
+    await input.fill("@ever");
+    const row = page.getByRole("option", { name: /@everyone/ });
+    await expect(row).toHaveAttribute("aria-disabled", "true");
+    await input.press("Enter");
+    await expect(input).toHaveJSProperty("value", "@ever");
+    await expect(input.locator(".inline-chip")).toHaveCount(0);
+    expect(
+      await page.evaluate(() =>
+        window.mentionFixture.publications.filter((event) => event.kind === 9),
+      ),
+    ).toHaveLength(0);
   });
 });

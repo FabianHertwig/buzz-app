@@ -672,9 +672,12 @@ pinned version.
 
 The host composer offers `@everyone` after a nonempty prefix of `everyone`,
 `all`, `channels` (including `channel`), or `here`, only in known streams/forums.
-A bare `@` never offers it. It is never the initial highlight and
-Space never accepts it. Explicit keyboard movement, a click, or a focused
-picker row selects a channel-bound semantic chip. Workflows and sent-message edits
+A bare `@` never offers it. Matching people and teams rank above it; otherwise
+it is the initial highlight, just like a name. Enter or Tab in the composer
+inserts the channel-bound semantic chip without sending; a second Enter sends.
+The toolbar picker highlights its first match and Enter selects it. Space and
+closing punctuation never accept everyone. A click or explicit keyboard
+movement can also select it. Workflows and sent-message edits
 have no such host context. Pasted text has no addressing provenance.
 
 The consequence line counts other people from the current roster and existing
