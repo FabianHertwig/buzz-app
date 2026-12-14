@@ -23,6 +23,7 @@ import {
 } from "./activity-api";
 import {
   adoptIntents,
+  dropSavedIntents,
   loadFlags,
   saveWindowIntents,
   type ActivityStorage,
@@ -671,12 +672,15 @@ export class ActivityStore {
   }
 
   /** Takes over closed windows' marks. One a window that closed after this
-   * one started left for a scope this one marked since gives way to it. */
+   * one started left for a scope this one marked since gives way to it:
+   * marks carry no time, and this window's is the one its person saw last.
+   * After a clear, closed windows' marks are from before the access change,
+   * and are dropped. */
   private adopt(running: (other: string) => boolean, late = false) {
-    // Cleared: those marks are from before the access change.
-    if (this.closed || this.epoch !== 0) return;
+    if (this.closed) return;
+    const cleared = this.epoch !== 0;
     const keep = (intent: ReadIntent) =>
-      !late || !this.marked.has(scopeKey(intent));
+      !cleared && (!late || !this.marked.has(scopeKey(intent)));
     const intents = adoptIntents(
       this.storage.intents,
       this.window,
@@ -1276,12 +1280,17 @@ export class ActivityStore {
    * was asked for are not kept either: it may predate the access change. Nor
    * is its marker then, as in `retain`. */
   private fence(list: ActivityList, since: number) {
-    const gone = this.refusedIn(list);
-    for (const id of gone) this.fenced.add(id);
-    if (since !== this.evictions)
-      for (const [id, at] of this.evicted) if (at > since) gone.add(id);
-    list.dropChannels(gone);
-    if (since !== this.evictions) list.marker = null;
+    // `retain` lost a channel meanwhile (it counts only real losses): this
+    // marker may skip the channel's rows for good, as its own reset says.
+    if (since !== this.evictions) {
+      const evicted = new Set<string>();
+      for (const [id, at] of this.evicted) if (at > since) evicted.add(id);
+      list.dropChannels(evicted);
+      list.marker = null;
+    }
+    const refused = this.refusedIn(list);
+    for (const id of refused) this.fenced.add(id);
+    list.dropChannels(refused);
   }
 
   /** A channel a read's rows were dropped for is readable now (the roster
@@ -1314,8 +1323,11 @@ export class ActivityStore {
     for (const row of this.list.rows.values()) refused(row.channelId);
     for (const intent of this.outstandingIntents())
       refused(intent.target.channelId);
-    // A read in flight may bring a lost channel the list never held.
-    if (!gone.size && !this.reading) return;
+    // Every window's saved marks: a start would otherwise send them.
+    dropSavedIntents(this.storage.intents, canRead);
+    // Nothing lost here. A read in flight that brings a refused channel
+    // drops it when it lands (`fence`), and keeps its marker.
+    if (!gone.size) return;
     this.evictions++;
     for (const id of gone) this.evicted.set(id, this.evictions);
     this.list.dropChannels(gone);
