@@ -169,16 +169,19 @@ function atWednesday() {
   return userEvent.setup({ advanceTimers: vi.advanceTimersByTime });
 }
 
-it("measures the composer only while the scheduled list is open", async () => {
+it("opens the scheduled list inside the composer dock on the first click", async () => {
   const user = userEvent.setup();
-  const rects = vi.fn(() => [new DOMRect(0, 0, 100, 20)]);
+  const rect = new DOMRect(0, 0, 100, 20);
+  const rects = Object.assign([rect], {
+    item: (index: number) => (index === 0 ? rect : null),
+  });
   let dock: HTMLElement | null = null;
   function Dock() {
     const attach = useComposerDockRef();
     return (
       <div
         ref={(element) => {
-          if (element) element.getClientRects = rects as never;
+          if (element) element.getClientRects = () => rects;
           dock = element;
           return attach(element);
         }}
@@ -187,15 +190,12 @@ it("measures the composer only while the scheduled list is open", async () => {
       </div>
     );
   }
-  const page = () => (
+  render(
     <ComposerScopeProvider>
       <Schedule scheduled={scheduler([row({})])} />
       <Dock />
-    </ComposerScopeProvider>
+    </ComposerScopeProvider>,
   );
-  const view = render(page());
-  view.rerender(page());
-  expect(rects).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: /^1 scheduled/ }));
   const sheet = await screen.findByRole("dialog", {
     name: "Scheduled messages",

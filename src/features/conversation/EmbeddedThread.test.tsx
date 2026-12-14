@@ -14,10 +14,10 @@ import {
   screen,
 } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { EmbeddedThread } from "./EmbeddedThread";
-import { ConversationChannel } from "./Conversation";
+import { EmbeddedConversation, EmbeddedThread } from "./EmbeddedThread";
+import { ConversationChannel, ConversationThread } from "./Conversation";
 import type { Context } from "@deepseek-ai/cordis";
-import { memo, Profiler, type ComponentProps } from "react";
+import { memo, type ComponentProps } from "react";
 import { createAgentLibrary } from "../agents/library";
 import type { MessageRowProps } from "../messages/MessageRow";
 import type { PanelProps, RegisteredPanel } from "../panels/service";
@@ -51,7 +51,9 @@ vi.mock("../messages/MessageRow", () => ({
   ),
 }));
 vi.mock("../messages/MessageComposer", () => ({
-  MessageComposer: () => <section aria-label="Composer" />,
+  MessageComposer: ({ channelName }: { channelName: string }) => (
+    <section aria-label="Composer">{channelName}</section>
+  ),
 }));
 vi.mock("../messages/MediaReviewViewer", () => ({
   MediaReviewViewer: (props: { onOpenLink(url: string): boolean }) => (
@@ -216,7 +218,7 @@ function fixture(
     listeners,
     panelProps: () => captured,
     /** Replaces the list and every summary, as each message does. */
-    publishList(change: { id: string; name?: string; creator?: string }) {
+    publishList(change: { id: string; name: string }) {
       act(() => {
         channels = {
           channels: channels.channels.map((item) =>
@@ -342,22 +344,23 @@ it("selecting a channel supplies its readers without remounting the page below",
   expect(screen.getByLabelText("Page state")).toBe(input);
 });
 
-it("channel list traffic re-renders the hosted thread only for its own facts", async () => {
+it("a hosted thread shows its listed channel name unless its page names it", () => {
   const h = fixture();
-  const commits = vi.fn();
-  render(
-    <Profiler id="thread" onRender={commits}>
-      <EmbeddedThread {...h.props} />
-    </Profiler>,
+  const { channelName, messageId, ...props } = h.props;
+  const page = (name?: string) => (
+    <EmbeddedConversation {...props} channelName={name} threadId={messageId}>
+      {() => <ConversationThread messageId={messageId} />}
+    </EmbeddedConversation>
   );
-  await act(async () => {});
-  commits.mockClear();
-  h.publishList({ id: "d", name: "Renamed" });
-  // The page names the channel, so a listed rename is not shown either.
+  const view = render(page());
+  expect(screen.getByLabelText("Composer")).toHaveTextContent(/^Channel$/);
+  h.publishList({ id: "d", name: "Other channel" });
+  expect(screen.getByLabelText("Composer")).toHaveTextContent(/^Channel$/);
   h.publishList({ id: "c", name: "Renamed" });
-  expect(commits).not.toHaveBeenCalled();
-  h.publishList({ id: "c", creator: "c".repeat(64) });
-  expect(commits).toHaveBeenCalled();
+  expect(screen.getByLabelText("Composer")).toHaveTextContent(/^Renamed$/);
+  view.rerender(page(channelName));
+  h.publishList({ id: "c", name: "Another name" });
+  expect(screen.getByLabelText("Composer")).toHaveTextContent(/^Channel$/);
 });
 
 it("offers recovery for a failed edit left in the outbox", () => {

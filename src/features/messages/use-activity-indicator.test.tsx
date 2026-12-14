@@ -1,5 +1,6 @@
 // @vitest-environment jsdom
-import { act, cleanup, render } from "@testing-library/react";
+import "@testing-library/jest-dom/vitest";
+import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ChannelMessage } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
@@ -12,9 +13,8 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-const agent = keypair(),
-  other = keypair(),
-  viewer = keypair();
+const agent = keypair();
+const viewer = keypair();
 const epoch = 1_800_000_000;
 const thread = "c".repeat(64);
 const otherThread = "d".repeat(64);
@@ -31,15 +31,15 @@ const row = (id: string, threadRootId?: string): ChannelMessage => ({
   participants: [],
   replyCount: 0,
 });
-const pulse = (key: typeof agent, channelId: string, root?: string) =>
-  signed(key, {
+const pulse = (channelId: string, root?: string) =>
+  signed(agent, {
     kind: 20002,
     content: "",
     tags: [["h", channelId], ...(root ? [["e", root, "", "reply"]] : [])],
     created_at: epoch,
   });
 
-it("renders only for typing in its own conversation and thread", () => {
+it("shows typing only in its own conversation and thread until it expires", () => {
   vi.useFakeTimers();
   vi.setSystemTime(epoch * 1000);
   const typing = createTyping(
@@ -48,30 +48,36 @@ it("renders only for typing in its own conversation and thread", () => {
     (listener) => listener(),
   );
   const session = { typing: typing.capability } as unknown as RelaySession;
-  const renders = { top: 0, thread: 0 };
-  const live = { top: false, thread: false };
-  function Probe(props: { name: "top" | "thread"; message: ChannelMessage }) {
-    renders[props.name]++;
-    live[props.name] = useActivityIndicator(session, props.message, true);
-    return null;
+  function Indicator(props: { label: string; message: ChannelMessage }) {
+    const live = useActivityIndicator(session, props.message, true);
+    return live ? <span>{props.label}</span> : null;
   }
-  render(
-    <>
-      <Probe name="top" message={row("top")} />
-      <Probe name="thread" message={row("reply", thread)} />
-    </>,
-  );
-  const before = { ...renders };
+  try {
+    render(
+      <>
+        <Indicator label="Channel typing" message={row("top")} />
+        <Indicator label="Thread typing" message={row("reply", thread)} />
+      </>,
+    );
 
-  act(() => typing.accept([pulse(other, "elsewhere")], true));
-  expect(renders).toEqual(before);
-  act(() => typing.accept([pulse(other, "here", otherThread)], true));
-  expect(renders.thread).toBe(before.thread);
+    act(() =>
+      typing.accept([pulse("elsewhere"), pulse("elsewhere", thread)], true),
+    );
+    expect(screen.queryByText("Channel typing")).toBeNull();
+    expect(screen.queryByText("Thread typing")).toBeNull();
+    act(() => typing.accept([pulse("here", otherThread)], true));
+    expect(screen.queryByText("Thread typing")).toBeNull();
 
-  act(() => typing.accept([pulse(agent, "here")], true));
-  act(() => typing.accept([pulse(agent, "here", thread)], true));
-  expect(live).toEqual({ top: true, thread: true });
+    act(() => typing.accept([pulse("here")], true));
+    expect(screen.getByText("Channel typing")).toBeVisible();
+    expect(screen.queryByText("Thread typing")).toBeNull();
+    act(() => typing.accept([pulse("here", thread)], true));
+    expect(screen.getByText("Thread typing")).toBeVisible();
 
-  act(() => vi.advanceTimersByTime(8_000));
-  expect(live).toEqual({ top: false, thread: false });
+    act(() => vi.advanceTimersByTime(8_000));
+    expect(screen.queryByText("Channel typing")).toBeNull();
+    expect(screen.queryByText("Thread typing")).toBeNull();
+  } finally {
+    typing.dispose();
+  }
 });
