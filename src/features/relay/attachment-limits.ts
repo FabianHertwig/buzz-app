@@ -51,7 +51,9 @@ export function jpegDimensions(
 export function mediaByteLimit(type: string): number {
   if (type === "image/gif") return 10 * MIB;
   if (type.startsWith("image/")) return 50 * MIB;
-  if (type.startsWith("video/")) return UPLOAD_MAX_BYTES;
+  // The relay validates audio-only MP4 as video, under the video limit.
+  if (type.startsWith("video/") || type === "audio/mp4")
+    return UPLOAD_MAX_BYTES;
   return 100 * MIB;
 }
 /** MIME hints never grant acceptance: the relay still sniffs and validates content. */

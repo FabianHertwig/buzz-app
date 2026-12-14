@@ -343,6 +343,10 @@ async function nativeUpload(
   }
 }
 
+/** Relays that refused an audio-only MP4 (415): they predate `audio/mp4`, so
+ * audio goes to them as `video/mp4` with a blank placeholder track. */
+const audioOnlyRefused = new Set<string>();
+
 /** Preparation is performed and uploaded inside the host. Converted bytes never
  * cross back into JS; only the validated relay descriptor does. */
 async function nativeAttachmentUpload(
@@ -373,16 +377,30 @@ async function nativeAttachmentUpload(
     signal,
     AbortSignal.timeout(600_000 + UPLOAD_TIMEOUT_MS),
   ]);
-  const response = await nativeUpload(
+  let audioOnly = voice && !audioOnlyRefused.has(origin);
+  let response = await nativeUpload(
     origin,
     file,
     bounded,
-    `${heic ? "image" : voice ? "voice" : "video"}:${demuxer}`,
+    `${heic ? "image" : audioOnly ? "audio" : voice ? "voice" : "video"}:${demuxer}`,
     progress,
   );
+  if (audioOnly && response.status === 415) {
+    // An older relay: convert again with the placeholder video track.
+    await response.body?.cancel();
+    audioOnlyRefused.add(origin);
+    audioOnly = false;
+    response = await nativeUpload(
+      origin,
+      file,
+      bounded,
+      `voice:${demuxer}`,
+      progress,
+    );
+  }
   bounded.throwIfAborted();
   const body = await readUploadResponse(response);
-  const type = heic ? "image/jpeg" : "video/mp4";
+  const type = heic ? "image/jpeg" : audioOnly ? "audio/mp4" : "video/mp4";
   const name = voice
     ? preparedAudioName(file.name)
     : `${file.name.replace(/\.[^.]+$/, "") || "Attachment"}.${heic ? "jpg" : "mp4"}`;

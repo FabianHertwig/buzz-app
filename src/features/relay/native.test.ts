@@ -1908,6 +1908,46 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
   expect(fetch).not.toHaveBeenCalled();
 });
 
+it("uploads audio as audio/mp4 and falls back to a placeholder video track for relays that refuse it", async () => {
+  const transport = await connectNativeTransport(community);
+  assert(transport.uploadAttachment);
+  const wav = () =>
+    new File(
+      [new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69])],
+      "clip.wav",
+      { type: "audio/wav" },
+    );
+  const stored = (ext: string, type: string) => ({
+    body: {
+      url: `${community}/media/${hash}.${ext}`,
+      type,
+      size: 4,
+      sha256: hash,
+    },
+  });
+  preparedResponse = () => stored("m4a", "audio/mp4");
+  await expect(
+    transport.uploadAttachment(wav(), new AbortController().signal),
+  ).resolves.toMatchObject({ name: "clip.m4a", type: "audio/mp4" });
+  expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("audio:wav");
+
+  // An older relay refuses audio-only MP4; the same file goes again as video.
+  const refusals = [{ status: 415, body: { error: "audio/mp4" } }];
+  preparedResponse = () => refusals.shift() ?? stored("mp4", "video/mp4");
+  const before = uploads.length;
+  await expect(
+    transport.uploadAttachment(wav(), new AbortController().signal),
+  ).resolves.toMatchObject({ name: "clip.m4a", type: "video/mp4" });
+  expect(
+    uploads.slice(before).map((upload) => upload.headers["x-buzz-preparation"]),
+  ).toEqual(["audio:wav", "voice:wav"]);
+
+  // That relay is remembered: the next clip converts once.
+  await transport.uploadAttachment(wav(), new AbortController().signal);
+  expect(uploads.at(-1)?.headers["x-buzz-preparation"]).toBe("voice:wav");
+  expect(uploads.length).toBe(before + 3);
+});
+
 it("refuses native preparation failures and does not accept a mismatched prepared type", async () => {
   const transport = await connectNativeTransport(community);
   assert(transport.uploadAttachment);

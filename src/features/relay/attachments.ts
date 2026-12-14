@@ -159,7 +159,9 @@ export function attachmentMarkdown(
   )
     .join("")
     .replace(/[\\`*_{}[\]()!<>&]/g, "\\$&");
-  const image = /^(image\/(png|jpeg|gif|webp)|video\/mp4)$/.test(result.type);
+  const image = /^(image\/(png|jpeg|gif|webp)|(video|audio)\/mp4)$/.test(
+    result.type,
+  );
   return `${image ? "!" : ""}[${label}](<${result.url}>)`;
 }
 /** Local preparation returns bytes; the existing upload still hashes/signs those exact bytes. */

@@ -368,11 +368,18 @@ async fn prepare_file_with_program(
     if size == 0 || size > MAX_INPUT {
         return Err(PreparationError::Size);
     }
-    let (demuxer, image, voice) = allowed_mode(mode).ok_or(if mode.starts_with("image:") {
-        PreparationError::Image
-    } else {
-        PreparationError::Video
-    })?;
+    // `audio:<demuxer>` takes the same inputs as `voice:` and keeps only the
+    // audio, as `audio/mp4`, for relays that accept audio-only MP4.
+    let audio_only = mode.strip_prefix("audio:");
+    let voice_mode = audio_only.map(|demuxer| format!("voice:{demuxer}"));
+    let (demuxer, image, voice) = allowed_mode(voice_mode.as_deref().unwrap_or(mode)).ok_or(
+        if mode.starts_with("image:") {
+            PreparationError::Image
+        } else {
+            PreparationError::Video
+        },
+    )?;
+    let audio_only = audio_only.is_some();
     if cancelled.try_recv().is_ok() {
         return Err(PreparationError::Cancelled);
     }
@@ -420,9 +427,11 @@ async fn prepare_file_with_program(
             "2",
         ]);
     } else {
-        if voice {
-            // The relay accepts video/mp4, so audio gets a blank 16x16 1 fps
-            // track drawn from the audio itself: it ends with the audio. A
+        if audio_only {
+            cmd.args(["-map", "0:a:0", "-vn"]);
+        } else if voice {
+            // For relays that accept only video/mp4, audio gets a blank 16x16
+            // 1 fps track drawn from the audio itself: it ends with the audio. A
             // separate color source with -shortest overran it by up to about
             // 35 s of silence while x264 drained its lookahead.
             cmd.args([
@@ -495,7 +504,16 @@ async fn prepare_file_with_program(
     if cancelled.try_recv().is_ok() {
         return Err(PreparationError::Cancelled);
     }
-    Ok((output, if image { "image/jpeg" } else { "video/mp4" }))
+    Ok((
+        output,
+        if image {
+            "image/jpeg"
+        } else if audio_only {
+            "audio/mp4"
+        } else {
+            "video/mp4"
+        },
+    ))
 }
 
 #[cfg(test)]
@@ -563,7 +581,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_conversion_ends_with_its_audio() {
+    async fn audio_conversion_ends_with_its_audio() {
         let _guard = CONVERSIONS.lock().await;
         if media_tool_version("ffmpeg").is_none() {
             return;
@@ -591,11 +609,20 @@ mod tests {
             .success());
         let bytes = std::fs::read(input).unwrap();
         let (_sender, mut cancelled) = oneshot::channel();
-        let (prepared, mime) = prepare(bytes, "voice:wav", &mut cancelled).await.unwrap();
+        let (prepared, mime) = prepare(bytes.clone(), "voice:wav", &mut cancelled)
+            .await
+            .unwrap();
         assert_eq!(mime, "video/mp4");
         // At most one 1 fps placeholder frame past the audio.
         let seconds = movie_seconds(&prepared);
         assert!((25.3..=26.5).contains(&seconds), "clip is {seconds} s long");
+
+        // Audio-only, for relays that accept audio/mp4: no video track at all.
+        let (prepared, mime) = prepare(bytes, "audio:wav", &mut cancelled).await.unwrap();
+        assert_eq!(mime, "audio/mp4");
+        assert!(!prepared.windows(4).any(|handler| handler == b"vide"));
+        let seconds = movie_seconds(&prepared);
+        assert!((25.3..=25.6).contains(&seconds), "clip is {seconds} s long");
     }
 
     #[tokio::test]
