@@ -1506,7 +1506,7 @@ it("finishes a large membership import while an unrelated message can send", asy
   const ordinaryChannel = crypto.randomUUID();
   const channels = new Map(
     Array.from({ length: 301 }, (_, index) => {
-      const id = index === 300 ? ordinaryChannel : crypto.randomUUID();
+      const id: string = index === 300 ? ordinaryChannel : crypto.randomUUID();
       const members = recipients.slice(0, (index % 2) + 1);
       return [
         id,
