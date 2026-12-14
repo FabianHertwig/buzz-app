@@ -87,6 +87,7 @@ vi.mock("./launcher", () => ({
   codexLauncher: (host: { spawn?: (...args: never[]) => unknown }) =>
     host.spawn && {
       spawn: host.spawn.bind(host),
+      runsOutdatedRelease: async () => false,
       dispose: async () => {},
     },
 }));
@@ -383,6 +384,7 @@ function fixture(
       adopted.push(threadId);
     }),
     resolveWorkspace: vi.fn(async () => "/home/test/.buzz"),
+    runsOutdatedRelease: vi.fn(async (_process: unknown) => false),
     readFile: vi.fn(async (path: string, cwd?: string) => {
       fileReads.push({ ...(cwd ? { cwd } : {}), path });
       const text = path === "attachment.gif" ? GIF : "FILE CONTENT";
@@ -2062,6 +2064,44 @@ it("reopens the shared server after it exits", async () => {
   await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
   await f.runtime.run(f.delivery("again"));
   await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
+});
+it("restarts the shared server between turns once Buzz has switched Codex releases", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("@Codex first"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  await f.complete(0, "FIRST");
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
+  f.launcher.runsOutdatedRelease.mockResolvedValue(true);
+  await f.runtime.run(f.delivery("@Codex second"));
+  await vi.waitFor(() => expect(servers(f)).toHaveLength(2));
+  f.runtime.dispose();
+});
+it("posts Codex's last message when a mention's turn never reached Buzz", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("@Codex hello"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  const params = f.starts()[0]?.params as { threadId: string };
+  const threadId = params.threadId;
+  f.emit({
+    method: "item/completed",
+    params: {
+      threadId,
+      item: {
+        type: "agentMessage",
+        text: "My tools could not start.",
+        phase: "final_answer",
+      },
+    },
+  });
+  f.emit({
+    method: "turn/completed",
+    params: { threadId, turn: { id: "turn-1", status: "completed" } },
+  });
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
+  expect(f.publish.mock.calls[0]?.[0]).toMatchObject({
+    content: expect.stringContaining("My tools could not start."),
+  });
+  f.runtime.dispose();
 });
 it("refuses a synced effort its model lacks, where a local one falls back", async () => {
   const f = fixture();

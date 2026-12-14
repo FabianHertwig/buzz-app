@@ -116,6 +116,12 @@ Buzz checks for updates when agents load and every six hours. The first download
 (about 130 MB) waits until a Codex agent is running or **Install integration** is clicked.
 Mentions wait for installation; a failed first download is retried on the next mention.
 
+Every Buzz build on the computer shares these releases. A running Codex process
+marks its release in use, and a switch removes only releases that no process
+holds. After a switch, the shared server restarts at the start of the next turn
+that finds it idle. When a mention's turn ends without any Buzz tool call, so no
+reply left Codex, Buzz posts Codex's last message with a notice.
+
 ## Checks
 
 ```sh

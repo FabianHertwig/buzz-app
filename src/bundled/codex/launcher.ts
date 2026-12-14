@@ -126,6 +126,8 @@ export class CodexLauncher {
   private disposed = false;
   /** Releases a Codex process started here is still running, with counts. */
   private readonly live = new Map<string, number>();
+  /** The release each Codex process started here runs. */
+  private readonly processReleases = new WeakMap<HostProcess, string>();
 
   constructor(private readonly host: LauncherHost) {
     this.files = homeFiles(host);
@@ -342,6 +344,7 @@ export class CodexLauncher {
           env: { ...options?.env, ...env },
           args: [...args, ...(options?.args ?? [])],
         });
+        this.processReleases.set(process, version);
         void process.exited.finally(release);
         return process;
       } catch (error) {
@@ -365,6 +368,16 @@ export class CodexLauncher {
    * its own release folder. */
   runningReleases(): string[] {
     return [...this.live.keys()];
+  }
+
+  /** Whether Buzz has switched to another release since `process` started.
+   * Any build may remove a release it no longer uses, so an outdated server
+   * can lose the helpers it loads from its release folder. */
+  async runsOutdatedRelease(process: HostProcess): Promise<boolean> {
+    const started = this.processReleases.get(process);
+    if (!started) return false;
+    const inUse = await this.host.managed.current("codex");
+    return inUse !== null && inUse !== started;
   }
 
   /** `codex` and `app-server` in Buzz's home; other processes start as
@@ -609,7 +622,7 @@ export class CodexLauncher {
 /** What the runtime asks of Buzz's Codex home. */
 export type CodexHome = Pick<
   CodexLauncher,
-  "home" | "adopt" | "resolveWorkspace" | "readFile"
+  "home" | "adopt" | "resolveWorkspace" | "readFile" | "runsOutdatedRelease"
 >;
 
 type Host = Parameters<PluginModule["apply"]>[0]["host"];

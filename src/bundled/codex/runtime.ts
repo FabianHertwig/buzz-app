@@ -19,7 +19,11 @@ import type {
 } from "../../features/agents/execution";
 import { CodexExecution } from "./execution";
 import { callbackHookArgs, openHookBridge } from "./hook-bridge";
-import type { Host, ProcessProtection } from "../../features/host/service";
+import type {
+  Host,
+  HostProcess,
+  ProcessProtection,
+} from "../../features/host/service";
 import type { CodexHome } from "./launcher";
 import { nativeHookState } from "./hooks";
 import { isFinalMessage } from "../../buzz-mcp/session-tools";
@@ -317,6 +321,10 @@ type Active = {
   actionAmbiguous?: boolean;
   /** Gateway compatibility for steering under the turn's frozen headers. */
   gateway?: string | undefined;
+  /** Buzz tool calls that reached Buzz during this turn. */
+  buzzToolCalls: number;
+  /** Codex's latest message to the person, which Buzz never posts itself. */
+  latestAgentMessage?: string;
 };
 /** A watch or timer turn on an ephemeral thread of its own. Its tools have
  * no default destination and it answers no request. */
@@ -471,6 +479,8 @@ type Server = {
   routed?: Set<AgentKey>;
   rpc: AppServer;
   opening: Promise<AppServer>;
+  /** The shared server's process, once spawned. */
+  process?: HostProcess;
   /** Threads this process has loaded, and the agent, by key, each belongs to. */
   threads: Map<string, AgentKey>;
   /** Starts a turn of a thread. What it returns takes why the provider refused
@@ -1908,8 +1918,14 @@ export class CodexRuntime {
     if (this.server) return this.server;
     const rpc = new AppServer((call, tokens) => this.tool(call, tokens));
     watchMcpStartup(rpc);
+    const spawn = this.spawnOrdinary();
+    const spawnAndRemember: Spawn = async (id, options) => {
+      const process = await spawn(id, options);
+      server.process = process;
+      return process;
+    };
     // Threads set their own cwd; the process just needs a directory that exists.
-    const open = () => rpc.open(this.spawnOrdinary(), defaults.workspace);
+    const open = () => rpc.open(spawnAndRemember, defaults.workspace);
     const previous = this.closingSharedServer;
     const server: Server = {
       rpc,
@@ -1931,6 +1947,36 @@ export class CodexRuntime {
     });
     this.server = server;
     return server;
+  }
+  /** Restarts the shared server between turns once Buzz has switched to
+   * another Codex release, so a release folder that another build removed
+   * can't leave every tool call failing. Work in flight keeps it running
+   * until a later turn finds it idle. */
+  private async restartOutdatedSharedServer(
+    agent: Pick<AgentHandle, "key" | "protection">,
+  ) {
+    const server = this.server;
+    const runsOnSharedServer =
+      !agent.protection && !this.ownServers.has(agent.key);
+    if (!server?.process || !this.launcher || !runsOnSharedServer) return;
+    if (this.sharedServerHasWorkInFlight()) return;
+    const outdated = await this.launcher
+      .runsOutdatedRelease(server.process)
+      .catch(() => false);
+    if (!outdated || this.server !== server) return;
+    if (this.sharedServerHasWorkInFlight()) return;
+    this.server = undefined;
+    this.closingSharedServer = server;
+    void this.waitForSharedExit(server).catch(() => {});
+  }
+  private sharedServerHasWorkInFlight() {
+    for (const actions of this.actions.values()) if (actions.size) return true;
+    for (const entry of this.entries.values()) {
+      if (entry.onces.size) return true;
+      for (const lane of entry.lanes.values())
+        if (lane.voice || (lane.active && !lane.active.finished)) return true;
+    }
+    return false;
   }
   private entry(
     agent: AgentKey,
@@ -3952,6 +3998,23 @@ export class CodexRuntime {
       ),
     );
   }
+  /** A mention must get a reply. When Codex answered one in its own words
+   * but no Buzz tool call reached Buzz, its tools could not run, so Buzz
+   * posts those words with a notice in place of the reply that never left. */
+  private async postUnreachedReply(active: Active) {
+    const mentionStillOwed = active.requests.some(
+      (taken) =>
+        taken.unaddressed === undefined &&
+        taken.wake === undefined &&
+        taken.finalDelivery !== true,
+    );
+    const words = active.latestAgentMessage?.trim();
+    if (!mentionStillOwed || active.buzzToolCalls > 0 || !words) return;
+    await this.publishOwed(
+      active,
+      `Codex ended this turn without reaching Buzz, so its reply was never posted. Its last message:\n\n${words}`,
+    );
+  }
   private publish(request: Request, content: string) {
     if (request.unaddressed) return Promise.resolve();
     return request.agent.publish({
@@ -3992,6 +4055,7 @@ export class CodexRuntime {
       !sessionTools(this.added()).some((tool) => tool.name === call.tool)
     )
       throw new Error("No active Buzz tool for this thread and turn");
+    if (active) active.buzzToolCalls++;
     const signal = active
       ? AbortSignal.any([turn.signal, active.tools.signal])
       : turn.signal;
@@ -4772,6 +4836,9 @@ export class CodexRuntime {
       }
       return;
     }
+    // An adopted voice turn's tools are already arriving, so it can't wait.
+    if (adopted === undefined)
+      await this.restartOutdatedSharedServer(request.agent);
     const server = this.open(request.agent);
     const active: Active = {
       rpc: server.rpc,
@@ -4797,6 +4864,7 @@ export class CodexRuntime {
       tools: new AbortController(),
       requests: [request],
       activity: new Map(),
+      buzzToolCalls: 0,
       gateway: gatewayMark(
         request.gateway,
         request.settings.scope === "community",
@@ -4853,6 +4921,8 @@ export class CodexRuntime {
             "Working",
             `${item.command ?? ""}\n${item.aggregatedOutput ?? ""}`,
           );
+        if (method === "item/completed" && item.type === "agentMessage")
+          active.latestAgentMessage = item.text ?? "";
       },
     );
     active.nativeCompleted = followed.completed;
@@ -5167,6 +5237,9 @@ export class CodexRuntime {
           (taken) => taken.finalDelivery instanceof Error,
         )?.finalDelivery;
         if (failed instanceof Error) throw failed;
+        await this.postUnreachedReply(active).catch((failure) =>
+          console.error("Codex could not post its unreached reply", failure),
+        );
         // A turn may end without a reply when there is nothing new to say.
         for (const taken of active.requests) taken.answered();
         this.status(agent.key, key, "Idle", notice);
@@ -5317,6 +5390,7 @@ export class CodexRuntime {
               this.status(agent.key, key, "Stopped");
           }
           release();
+          void this.restartOutdatedSharedServer(request.agent);
         }
       }
     }

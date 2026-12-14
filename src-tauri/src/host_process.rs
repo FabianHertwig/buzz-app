@@ -83,6 +83,13 @@ pub(crate) enum ProcessEvent {
     },
 }
 
+/// What a process holds until it and its output readers have settled.
+#[derive(Default)]
+struct HeldUntilExit {
+    _read_lease: Option<crate::host_files::FileReadLease>,
+    _release_in_use: Option<crate::managed::ReleaseInUse>,
+}
+
 struct Entry {
     hooks: Option<ClaudeHooks>,
     plugin: String,
@@ -165,7 +172,15 @@ impl HostProcesses {
         on_event: Channel<ProcessEvent>,
     ) -> Result<u64, String> {
         self.start_guarded(
-            page, plugin, program, command, credential, on_event, None, false, None,
+            page,
+            plugin,
+            program,
+            command,
+            credential,
+            on_event,
+            HeldUntilExit::default(),
+            false,
+            None,
         )
     }
     #[allow(clippy::too_many_arguments)]
@@ -177,7 +192,7 @@ impl HostProcesses {
         mut command: Command,
         credential: Option<Issued>,
         on_event: Channel<ProcessEvent>,
-        read_lease: Option<crate::host_files::FileReadLease>,
+        held_until_exit: HeldUntilExit,
         claude_hooks: bool,
         launch: Option<ProtectedLaunch>,
     ) -> Result<u64, String> {
@@ -316,7 +331,7 @@ impl HostProcesses {
             drop(registry);
             // The child and all output readers have actually settled. Release before
             // Exit so a caller awaiting its complete byte snapshot can then delete.
-            drop(read_lease);
+            drop(held_until_exit);
             if !reloaded {
                 let _ = on_event.send(ProcessEvent::Exit {
                     code: status.and_then(|status| status.code()),
@@ -513,12 +528,16 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
     };
     let store = controls.as_ref().map(|root| root.join("artifacts"));
     // Native engines can be hundreds of MB; read/hash/copy off the async runtime.
-    let program = tauri::async_runtime::spawn_blocking(move || {
+    let (program, release_in_use) = tauri::async_runtime::spawn_blocking(move || {
         if let Some(store) = store {
-            protected_program_path(&descriptor, || resources, &store)
-        } else {
-            program_path(&descriptor, || resources, &launch_path, version.as_deref())
+            return protected_program_path(&descriptor, || resources, &store)
+                .map(|program| (program, None));
         }
+        // Marked in use before the path is resolved, so no build removes the
+        // release between the check and the spawn, or while it runs.
+        let release_in_use = hold_managed_release(&descriptor, version.as_deref())?;
+        program_path(&descriptor, || resources, &launch_path, version.as_deref())
+            .map(|program| (program, release_in_use))
     })
     .await
     .map_err(|_| "Artifact preparation failed")??;
@@ -672,10 +691,24 @@ pub(crate) async fn plugin_host_process_spawn<R: tauri::Runtime>(
         command,
         credential,
         on_event,
-        read_lease,
+        HeldUntilExit {
+            _read_lease: read_lease,
+            _release_in_use: release_in_use,
+        },
         claude_hooks,
         launch,
     )
+}
+
+fn hold_managed_release(
+    declared: &HostProcess,
+    version: Option<&str>,
+) -> Result<Option<crate::managed::ReleaseInUse>, String> {
+    let (Some(managed), Some(version)) = (&declared.managed, version) else {
+        return Ok(None);
+    };
+    let root = crate::managed::root(&managed.dir)?;
+    crate::managed::hold_release(&root, managed, &declared.program, version).map(Some)
 }
 
 /// Sets a process's environment: the app's own, less any AppImage bundle
