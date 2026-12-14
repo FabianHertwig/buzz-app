@@ -18,3 +18,15 @@
   width: min(calc(100% - 2 * var(--space-4)), var(--buzz-message-width, 52rem));
   margin: 0 auto var(--space-3);
 }
+
+/* The no-recipient notice takes no room: it rises from the composer's top
+   edge, so showing or hiding it never moves the composer. */
+.noticeAnchor {
+  position: relative;
+  height: 0;
+}
+.noticeAnchor > * {
+  position: absolute;
+  inset-inline: 0;
+  bottom: 0;
+}

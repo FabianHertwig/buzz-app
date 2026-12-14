@@ -258,7 +258,11 @@ function NewChatEditor({
             channelName="this chat"
             label="Start a chat"
             inviteAgents
-            untaggedNotice={<NoRecipientNotice />}
+            untaggedNotice={
+              <div className={styles.noticeAnchor}>
+                <NoRecipientNotice />
+              </div>
+            }
             defaultMention={defaultAgent}
             submission={{
               draftKey: composerKey,
