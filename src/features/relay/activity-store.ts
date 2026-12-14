@@ -746,13 +746,16 @@ export class ActivityStore {
     await this.pending.gate;
     const batch = this.pending.take();
     if (this.closed || !batch.length) return;
+    const epoch = this.epoch;
     const job = async () => {
       await this.retryOwed();
+      // A clear during the retry: these marks are from before it.
+      if (this.closed || epoch !== this.epoch) return;
       this.supersede(batch);
       const outcomes = await this.postAll(batch, true);
       this.giveWay(replaced(batch, outcomes));
     };
-    await this.serial(this.epoch, job, () => undefined);
+    await this.serial(epoch, job, () => undefined);
     void this.sync();
   };
 

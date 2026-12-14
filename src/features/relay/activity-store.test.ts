@@ -351,6 +351,37 @@ test("an owed retry for an unlisted scope survives a mark for another one", asyn
   expect(targets.slice(0, 4)).toEqual([OTHER, OTHER, DM, OTHER]);
 });
 
+test("a clear while an owed retry is out sends no mark queued before it", async () => {
+  const { relay, store } = loaded();
+  await store.sync();
+  store.settleCarryover();
+  const target = { channelId: CHANNEL };
+  relay.write({ outcomes: [{ status: "unknown", retryable: true }] });
+  relay.read({ rows: [], marker: "101.0" });
+  await store.send([{ type: "mark_unread", target }]);
+  const writes = holdWrites(relay);
+  relay.write(applied(1));
+  relay.write(applied(1, [conversationRow(CHANNEL, { unread: false })]));
+  const sending = store.send([
+    { type: "mark_through", target, messageId: hex("a") },
+  ]);
+  await vi.waitFor(() => expect(writes.waiting()).toBe(true));
+  store.clear();
+  writes.release();
+  await sending;
+  // Only the first send and the owed retry reached the relay.
+  expect(
+    relay
+      .writes()
+      .flatMap((request) =>
+        (request.body as { intents: { type: string }[] }).intents.map(
+          (intent) => intent.type,
+        ),
+      ),
+  ).toEqual(["mark_unread", "mark_unread"]);
+  expect(store.snapshot().rows.size).toBe(0);
+});
+
 test("a retry still unknown gives way to a newer mark for its scope", async () => {
   const { relay, store } = loaded();
   await store.sync();
