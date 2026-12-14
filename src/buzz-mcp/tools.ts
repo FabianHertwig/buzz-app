@@ -1,4 +1,5 @@
 import { readSubthread } from "../features/relay/subthread";
+import { ownConversation } from "./conversation";
 import { messageAuthor } from "../features/relay/fold";
 import { contextTags } from "../features/relay/context-size";
 // The Buzz tools: what an agent does in Buzz, in the wire formats the `buzz`
@@ -2048,26 +2049,6 @@ function audienceOf(args: Args): string[][] {
   return audience === "everyone" ? [] : [["audience", audience]];
 }
 
-/** Whether a message in `channel`, in the thread `root` or at the top level
- * when undefined, is in the calling session's own conversation: its channel
- * when the session is the whole channel, otherwise its thread. Unsure is no. */
-function ownConversation(
-  { client, context }: Tools,
-  channel: string,
-  root: string | undefined,
-) {
-  if (channel !== context.channel) return false;
-  if (context.wholeChannel) return true;
-  if (context.root) return root === context.root;
-  // With no thread, the session is the channel, apart from threads that
-  // the host says have, or may have, sessions of their own.
-  return (
-    root === undefined ||
-    !client.threadsApart ||
-    client.threadsApart(channel) === false
-  );
-}
-
 /** Publishes `args`' text, files and mentions as a message in `channel`,
  * with `thread`'s e-tags and any `extra` tags. In the thread `root`, or at
  * the top level when undefined: a message in the session's own conversation
@@ -2105,7 +2086,7 @@ async function post(
       ...files.tags,
       ...(await tools.emoji(content)),
       ...extra,
-      ...(ownConversation(tools, channel, root)
+      ...(ownConversation(tools.client, tools.context, channel, root)
         ? contextTags(tools.client.contextTokens?.())
         : []),
     ],

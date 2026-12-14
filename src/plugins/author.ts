@@ -28,7 +28,10 @@ export type {
   BrowserToolbarProps,
 } from "../features/browser/api";
 export type { BrowserControlRequest } from "../features/browser/platform";
-export type { BrowserRecipient } from "../features/browser/control-access";
+export type {
+  BrowserCaller,
+  BrowserRecipient,
+} from "../features/browser/control-access";
 export type {
   AppOverlay,
   Page,

@@ -1,7 +1,6 @@
-import type { BrowserControlRequest, BrowserStatus } from "./platform";
+import type { BrowserStatus } from "./platform";
 import type { BrowserAccess, BrowserRecipient } from "./control-access";
 import type { browserToolbarUi } from "./toolbar-ui";
-import type { Context as ToolContext } from "../../buzz-mcp/client";
 import type { ComponentType } from "react";
 
 /** One signed-in Builderlab lifetime; never passed to website JavaScript.
@@ -52,13 +51,12 @@ export interface Browser {
         available(): Promise<boolean>;
         eligible(recipient: BrowserRecipient): boolean;
         forRecipient: BrowserAccess["forRecipient"];
+        /** Whether `recipient` is the calling agent in this tool call's
+         * conversation, the match `execute` uses to find its grant. */
+        reaches: BrowserAccess["reaches"];
         /** Resolves a Snapshot. Rejects with an `Error` whose message starts
          * with one of the codes in `control.rs` `Code`, such as `not_visible:`. */
-        execute(
-          agent: string,
-          context: ToolContext,
-          request: BrowserControlRequest,
-        ): Promise<unknown>;
+        execute: BrowserAccess["execute"];
       }>
     | undefined;
 }

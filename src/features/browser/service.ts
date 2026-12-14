@@ -65,8 +65,10 @@ export class BrowserService implements Browser {
             eligible,
             forRecipient: (recipient: BrowserRecipient) =>
               access.forRecipient(recipient),
-            execute: (agent, context, request) =>
-              access.execute(agent, context, request),
+            reaches: (client, context, recipient) =>
+              access.reaches(client, context, recipient),
+            execute: (client, context, request) =>
+              access.execute(client, context, request),
           })
         : undefined;
     ctx.provide("browser", this);

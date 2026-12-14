@@ -53,6 +53,7 @@ it("exposes authorization primitives without host-owned UI or an opening workflo
     "available",
     "eligible",
     "forRecipient",
+    "reaches",
     "execute",
   ]);
 });

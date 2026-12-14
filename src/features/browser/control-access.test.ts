@@ -2,6 +2,9 @@ import { describe, expect, it, vi } from "vitest";
 import { BrowserAccess, type BrowserRecipient } from "./control-access";
 import type { BrowserControl } from "./platform";
 
+/** A thread-scoped agent: each thread is a session of its own. */
+const caller = (key: string) => ({ key, threadsApart: () => true });
+
 function fixture() {
   let eligible = true;
   const native: BrowserControl = {
@@ -33,24 +36,28 @@ it("uses the internal grant only for the assigned caller and exact conversation"
   await f.control.grant("view");
   await expect(
     f.access.execute(
-      "other",
+      caller("other"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
   ).rejects.toThrow("No browser");
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "other", root: "thread" },
       { action: "observe" },
     ),
   ).rejects.toThrow("No browser");
   await expect(
-    f.access.execute("agent", { channel: "chat" }, { action: "observe" }),
+    f.access.execute(
+      caller("agent"),
+      { channel: "chat" },
+      { action: "observe" },
+    ),
   ).rejects.toThrow("No browser");
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread", topLevel: true },
       { action: "observe" },
     ),
@@ -58,7 +65,7 @@ it("uses the internal grant only for the assigned caller and exact conversation"
   expect(f.native.execute).not.toHaveBeenCalled();
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread", wholeChannel: true },
       { action: "observe" },
     ),
@@ -69,11 +76,41 @@ it("uses the internal grant only for the assigned caller and exact conversation"
   await f.control.revoke("view");
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
   ).rejects.toThrow("No browser");
+});
+
+it("reaches a page shared in a thread from a channel-scoped agent's whole-channel call, and only in that channel", async () => {
+  const f = fixture();
+  await f.control.grant("view");
+  const channelScoped = { key: "agent", threadsApart: () => false };
+  await expect(
+    f.access.execute(
+      channelScoped,
+      { channel: "other" },
+      { action: "observe" },
+    ),
+  ).rejects.toThrow("No browser");
+  await expect(
+    f.access.execute(
+      channelScoped,
+      { channel: "chat", root: "elsewhere" },
+      { action: "observe" },
+    ),
+  ).rejects.toThrow("No browser");
+  expect(f.native.execute).not.toHaveBeenCalled();
+  expect(
+    f.access.reaches(channelScoped, { channel: "chat" }, f.recipient),
+  ).toBe(true);
+  expect(
+    f.access.reaches(caller("agent"), { channel: "chat" }, f.recipient),
+  ).toBe(false);
+  await expect(
+    f.access.execute(channelScoped, { channel: "chat" }, { action: "observe" }),
+  ).resolves.toEqual({ text: "Page" });
 });
 
 it("rejects a grant or operation once the recipient is no longer eligible", async () => {
@@ -82,7 +119,7 @@ it("rejects a grant or operation once the recipient is no longer eligible", asyn
   f.stop();
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
@@ -108,7 +145,7 @@ it("does not install a grant completed after takeover", async () => {
   await rejected;
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
@@ -125,7 +162,7 @@ it("suppresses results after takeover, even when native execution succeeds late"
   );
   await f.control.grant("view");
   const reading = f.access.execute(
-    "agent",
+    caller("agent"),
     { channel: "chat", root: "thread" },
     { action: "observe" },
   );
@@ -143,7 +180,7 @@ it("refuses an ambiguous conversation rather than choosing another browser", asy
     .grant("second");
   await expect(
     f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
@@ -176,7 +213,7 @@ it("orders replacement grants so a late old grant cannot revoke the new recipien
   expect(f.native.revoke).toHaveBeenCalledTimes(1);
   await expect(
     f.access.execute(
-      "second",
+      caller("second"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     ),
@@ -188,7 +225,7 @@ describe("execute error codes", () => {
     const f = fixture();
     await expect(
       f.access.execute(
-        "agent",
+        caller("agent"),
         { channel: "chat", root: "thread" },
         { action: "observe" },
       ),
@@ -205,7 +242,7 @@ describe("execute error codes", () => {
     );
     await f.control.grant("view");
     const reading = f.access.execute(
-      "agent",
+      caller("agent"),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     );
@@ -284,7 +321,7 @@ describe("one grant per recipient", () => {
       control: access.forRecipient(recipient),
       observe: (agent = "agent") =>
         access.execute(
-          agent,
+          caller(agent),
           { channel: "chat", root: "thread" },
           { action: "observe" },
         ),
@@ -392,7 +429,7 @@ describe("one grant per recipient", () => {
 describe("a grant that ended because the page stopped being shown", () => {
   const observe = (access: BrowserAccess, agent = "agent") =>
     access.execute(
-      agent,
+      caller(agent),
       { channel: "chat", root: "thread" },
       { action: "observe" },
     );

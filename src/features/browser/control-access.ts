@@ -1,4 +1,5 @@
-import type { Context as ToolContext } from "../../buzz-mcp/client";
+import type { BuzzClient, Context as ToolContext } from "../../buzz-mcp/client";
+import { ownConversation } from "../../buzz-mcp/conversation";
 import type { BrowserControl, BrowserControlRequest } from "./platform";
 
 export type BrowserRecipient = Readonly<{
@@ -7,6 +8,10 @@ export type BrowserRecipient = Readonly<{
   channel: string;
   root?: string | undefined;
 }>;
+
+/** The tool call's agent, with the host's answer on whether its threads are
+ * sessions of their own. */
+export type BrowserCaller = Pick<BuzzClient, "key" | "threadsApart">;
 
 /** A recipient's grant operations. The grant token stays in `BrowserAccess`. */
 export type BrowserRecipientControl = Readonly<{
@@ -130,18 +135,36 @@ export class BrowserAccess {
       this.grants.set(session, { recipient: entry.recipient, ended: true });
   }
 
+  /** Whether `recipient` names the calling agent and a place in its tool
+   * call's conversation, by the rule Buzz's own tools use: a session that is
+   * the whole channel reaches every thread of it. */
+  reaches(
+    client: BrowserCaller,
+    context: ToolContext,
+    recipient: BrowserRecipient,
+  ): boolean {
+    // A top-level call's conversation is the channel's top level, not the
+    // thread its root names.
+    const { root: _thread, ...topLevel } = context;
+    return (
+      recipient.agent === client.key &&
+      ownConversation(
+        client,
+        context.topLevel ? topLevel : context,
+        recipient.channel,
+        recipient.root,
+      )
+    );
+  }
+
   async execute(
-    agent: string,
+    client: BrowserCaller,
     context: ToolContext,
     request: BrowserControlRequest,
   ) {
-    const root = context.topLevel ? undefined : context.root;
     const caller = [...this.grants.values()].filter(
       ({ recipient }) =>
-        recipient.agent === agent &&
-        recipient.channel === context.channel &&
-        recipient.root === root &&
-        this.eligible(recipient),
+        this.reaches(client, context, recipient) && this.eligible(recipient),
     );
     const matches = caller.filter(({ token }) => token);
     const entry = matches[0];
