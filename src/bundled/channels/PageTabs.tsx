@@ -3,6 +3,7 @@ import {
   useEffectEvent,
   useImperativeHandle,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -140,11 +141,16 @@ export function PageTabs({
   // the list on every message in any channel.
   const list = useChannelRoster(session.channels);
   // Every joined row, as in Channels: sidebar visibility is not access.
+  // As in Channels, a Huddle room's tabs show the unavailable placeholder.
+  const roster = useMemo(
+    () =>
+      list.channels.filter(
+        (channel) => !channel.huddle && !channel.metadataPending,
+      ),
+    [list.channels],
+  );
   const { joined: channels, profiles } = useChannelLabels(
-    // As in Channels, a Huddle room's tabs show the unavailable placeholder.
-    list.channels.filter(
-      (channel) => !channel.huddle && !channel.metadataPending,
-    ),
+    roster,
     session.profiles,
     session.names,
   );

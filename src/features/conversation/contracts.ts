@@ -2,6 +2,7 @@
 import type { ComponentType, ReactElement, ReactNode, Ref } from "react";
 import type { Contribution, MatchOrder } from "../../plugins/contributions";
 import type { VoiceRecording } from "../relay/voice-media";
+import type { MediaSize } from "../relay/transport";
 import type { Attachment, ChannelMessage } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import type { PageNavigation } from "../navigation/service";
@@ -161,7 +162,8 @@ export type InlineRenderer = Readonly<{
     TargetOpener & {
       text: string;
       content: InlineContent;
-      media(url: string): string | undefined;
+      /** `size` asks a relay image for a smaller variant (see `MediaSize`). */
+      media(url: string, size?: MediaSize): string | undefined;
     }
   >;
 }>;
