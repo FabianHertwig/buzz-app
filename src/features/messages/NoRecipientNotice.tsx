@@ -1,4 +1,3 @@
-import { AtIcon } from "../../shared/design-system/icons";
 import styles from "./OutsideMentions.module.css";
 
 /**
@@ -14,9 +13,6 @@ export function NoRecipientNotice() {
       data-no-recipient-notice=""
     >
       <div className={styles.row}>
-        <span className={styles.icon} aria-hidden="true">
-          <AtIcon size={16} />
-        </span>
         <span className={styles.text}>
           No one's tagged, so no one will reply. Type @ to include an agent or
           person.
