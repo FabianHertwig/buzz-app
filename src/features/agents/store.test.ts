@@ -1164,3 +1164,20 @@ it.each([
     expect(await wakes.recentActivity()).toHaveLength(kept ? 1 : 0);
   },
 );
+
+it("keeps a move a newer Buzz started, with its staged heads and refused removals", async () => {
+  const storage = memoryStorage();
+  const attentionStaged = { "watch/once": "a".repeat(64) };
+  const attentionRefused = { "watch/once": "a".repeat(64) };
+  await writeRecord(storage, {
+    ...record,
+    attentionJoining: "channel",
+    attentionStaged,
+    attentionRefused,
+  });
+  expect(readRecords(storage)[pubkey]).toMatchObject({
+    attentionJoining: "channel",
+    attentionStaged,
+    attentionRefused,
+  });
+});

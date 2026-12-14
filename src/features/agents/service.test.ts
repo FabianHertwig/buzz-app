@@ -1297,6 +1297,30 @@ it("rejects a stale interest pause without overwriting a newer edit", async () =
   expect(service.find(bot)?.attention).toEqual(before);
 });
 
+it("takes no attention edits while a newer Buzz moves its attention, but keeps run state", async () => {
+  const { service, storage } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  const saved = JSON.parse(storage.get(`buzz.agent.v1:${bot}`) ?? "{}");
+  // As a newer Buzz on this device saves it between a move's add and switch.
+  const moving = { ...saved, attentionJoining: "channel" };
+  (service as unknown as { records: Record<string, unknown> }).records[bot] =
+    moving;
+  const interest = service.find(bot)?.attention["interest/default"];
+  if (interest?.value.type !== "interest") throw new Error("fixture");
+  await expect(
+    service.save(bot, {
+      attention: {
+        "interest/default": { ...interest.value, instructions: "Edited" },
+      },
+    }),
+  ).rejects.toThrow("Open the newest Buzz to finish the move");
+  expect(service.find(bot)?.attention["interest/default"]).toBe(interest);
+  await service.save(bot, { attentionEnabled: true });
+  expect(
+    JSON.parse(storage.get(`buzz.agent.v1:${bot}`) ?? "{}").attentionJoining,
+  ).toBe("channel");
+});
+
 it("rejects deleting a displayed interest when a new child was added without saving a partial deletion", async () => {
   const { service } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });

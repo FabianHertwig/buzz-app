@@ -274,7 +274,7 @@ import {
 } from "./turn-folder-fallback";
 import { INVOCATION_INTENT_VERSION } from "../relay/contracts";
 import { parseSlug, type AttentionObject, type TimerState } from "./attention";
-import type { ClassifierAvailability } from "./attention-objects";
+import { canonical, type ClassifierAvailability } from "./attention-objects";
 import { excerpt, mentionFacts, type ClassifierContext } from "./classifier";
 import type { Decisions, DecisionProviderStatus } from "../decisions/service";
 import {
@@ -7394,6 +7394,9 @@ export class AgentsService extends Service implements Agents {
           attentionStorage: ____,
           attentionHistory: _____,
           sourceRuns: ______,
+          attentionJoining: _______,
+          attentionStaged: ________,
+          attentionRefused: _________,
           ...rest
         } = saved;
         return { ...rest, attention: {} };
@@ -8343,6 +8346,21 @@ export class AgentsService extends Service implements Agents {
           base = early.fresh;
         }
         let next = await apply(base);
+        // A newer Buzz on this device may be moving its attention to its
+        // community: until that move switches, the community's copy may
+        // already count, so its attention takes no edits here. Run state
+        // still saves, and Leave and Delete, which clear the move, go ahead.
+        if (
+          base?.attentionJoining &&
+          base.attentionStorage !== "relay" &&
+          next?.attentionJoining &&
+          (attentionChanges(base, next).length ||
+            JSON.stringify(canonical(base.skipped ?? {})) !==
+              JSON.stringify(canonical(next.skipped ?? {})))
+        )
+          throw new Error(
+            "Its attention is moving to its community. Open the newest Buzz to finish the move, then try again.",
+          );
         // Only a change to its objects goes to the relay; run state stays
         // here, so it saves even when the relay can't be reached.
         if (

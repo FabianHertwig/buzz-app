@@ -234,6 +234,16 @@ export type AgentRecord = Readonly<{
   /** Where its attention is stored: absent for this record, "relay" for its
    * attention channel, whose set `attention` and `skipped` then mirror. */
   attentionStorage?: "relay";
+  /** A move of its attention to its community that a newer Buzz on this
+   * device started: the attention channel it sent the agent's add to. Until
+   * that move switches, its attention takes no edits here, because the
+   * community's copy may already be the one that counts. Kept on every
+   * save, with the two fields below, so the move can finish. */
+  attentionJoining?: string;
+  /** The head that move wrote for each slug. */
+  attentionStaged?: Readonly<Record<string, string>>;
+  /** Runtime removals that move refused, each at the head it staged. */
+  attentionRefused?: Readonly<Record<string, string>>;
 }>;
 type Stored = { version: 1; agents: Record<string, AgentRecord> };
 
@@ -281,6 +291,13 @@ const group = (value: AttentionValue) =>
 
 /** Reads every record. An attention object a reader would not apply is skipped
  * and reported, never dropped. */
+/** Whether `value` maps slugs to head ids. */
+const heads = (value: unknown): value is Record<string, string> =>
+  !!value &&
+  typeof value === "object" &&
+  !Array.isArray(value) &&
+  Object.values(value).every((head) => typeof head === "string");
+
 export function readRecords(storage: AgentStore): Record<string, AgentRecord> {
   const stored: Record<string, AgentRecord> = { ...legacyRecords(storage) };
   for (const key of storage.keys()) {
@@ -487,7 +504,15 @@ function readRecord(
     ...(record.attentionEnabled === true ? { attentionEnabled: true } : {}),
     ...(record.attentionStorage === "relay"
       ? { attentionStorage: "relay" as const }
-      : {}),
+      : typeof record.attentionJoining === "string"
+        ? { attentionJoining: record.attentionJoining }
+        : {}),
+    ...(heads(record.attentionStaged) && {
+      attentionStaged: record.attentionStaged,
+    }),
+    ...(heads(record.attentionRefused) && {
+      attentionRefused: record.attentionRefused,
+    }),
   };
 }
 
