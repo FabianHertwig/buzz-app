@@ -74,7 +74,7 @@ export type AttentionPrototype = Readonly<{
 export async function runAttentionPrototype(
   complete: Complete,
   agent: AgentHandle,
-  authority: ReturnType<AttentionPrototype["authority"]>,
+  authority: () => ReturnType<AttentionPrototype["authority"]>,
   context: Context,
   instructions: string,
   signal: AbortSignal,
@@ -104,12 +104,22 @@ export async function runAttentionPrototype(
   };
   const client = () =>
     appClient(agent, {
-      ...authority,
+      ...authority(),
       check,
       signal,
       read: unavailable,
       memories: unavailable,
     });
+  const attempt = async (call: ToolCall) => {
+    if (call.name !== "read" && call.name !== "send")
+      throw new Error("Only Buzz read and send are available in this wake.");
+    if (
+      call.name === "send" &&
+      ("path" in call.arguments || "files" in call.arguments)
+    )
+      throw new Error("Attention can send inline message text only.");
+    return callSessionTool(client, context, call.name, call.arguments);
+  };
   while (proceed()) {
     const call = await abortable(
       complete({
@@ -123,13 +133,6 @@ export async function runAttentionPrototype(
     );
     if (!call || !proceed()) return;
     try {
-      if (call.name !== "read" && call.name !== "send")
-        throw new Error("Only Buzz read and send are available in this wake.");
-      if (
-        call.name === "send" &&
-        ("path" in call.arguments || "files" in call.arguments)
-      )
-        throw new Error("Attention can send inline message text only.");
       if (!call.id) throw new Error("Attention tool calls must have an ID.");
       const request = JSON.stringify([call.name, canonical(call.arguments)]);
       const previous = calls.get(call.id);
@@ -137,11 +140,9 @@ export async function runAttentionPrototype(
         throw new Error(
           "The tool call ID was already used with other arguments.",
         );
-      const result =
-        previous?.result ??
-        callSessionTool(client, context, call.name, call.arguments);
+      const result = previous?.result ?? attempt(call);
       calls.set(call.id, { request, result });
-      const value = await result;
+      const value = await abortable(result, signal);
       history.push({ call, result: { ok: true, value } });
       if (call.name === "send") published = true;
     } catch (error) {

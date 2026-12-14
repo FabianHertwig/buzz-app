@@ -365,18 +365,12 @@ describe("the disabled Attention runner prototype", () => {
           inline,
         ];
         if (history.length === calls.length) {
-          const anchored = instructions.includes(`thread ${firstMention.id}`);
-          if (!anchored)
-            expect(history[4]?.result).toMatchObject({
-              ok: false,
-              error: expect.stringContaining("top level"),
-            });
           expect(history.map(({ result }) => result.ok)).toEqual([
             true,
             false,
             false,
             false,
-            anchored,
+            true,
             true,
             true,
           ]);
@@ -515,6 +509,7 @@ describe("the disabled Attention runner prototype", () => {
         links: tags.filter(([name]: string[]) => name === "e"),
       })),
     ).toEqual([
+      { content: "Threaded report", links: [reply] },
       { content: "Prototype report", links: [] },
       { content: "Threaded report", links: [reply] },
       { content: "Prototype report", links: [reply] },
@@ -917,7 +912,7 @@ describe("the disabled Attention runner prototype", () => {
     expect(f.run).not.toHaveBeenCalled();
   });
 
-  it("replays a call ID whose arguments only changed key order, and refuses a reordered array", async () => {
+  it("matches a call ID's arguments by value, and keeps a refused call's ID for its arguments", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const other = "d".repeat(64);
     const calls = [
@@ -949,6 +944,22 @@ describe("the disabled Attention runner prototype", () => {
           mentions: [other, viewer],
         },
       },
+      { id: "search", name: "search", arguments: { q: "release" } },
+      {
+        id: "search",
+        name: "send",
+        arguments: { text: "Searched", audience: "agents" },
+      },
+      {
+        id: "files",
+        name: "send",
+        arguments: { text: "Attached", audience: "agents", files: ["a.md"] },
+      },
+      {
+        id: "files",
+        name: "send",
+        arguments: { text: "Attached", audience: "agents" },
+      },
     ];
     let finished: readonly { result: { ok: boolean } }[] = [];
     const f = await setup({
@@ -976,11 +987,16 @@ describe("the disabled Attention runner prototype", () => {
       true,
       true,
       false,
+      false,
+      false,
+      false,
+      false,
     ]);
     expect(finished[1]?.result).toEqual(finished[0]?.result);
-    expect(finished[3]?.result).toMatchObject({
-      error: expect.stringContaining("other arguments"),
-    });
+    for (const reused of [3, 5, 7])
+      expect(finished[reused]?.result).toMatchObject({
+        error: expect.stringContaining("other arguments"),
+      });
     expect(
       (await published(f.native, 9)).map(({ content }) => content),
     ).toEqual(["Report", "Pair"]);
@@ -1089,9 +1105,129 @@ describe("the disabled Attention runner prototype", () => {
     expect(await published(f.native, 9)).toEqual([]);
   });
 
-  it("refuses a send that mentions a relay-archived identity", async () => {
+  it("ends a wake whose send waits on a starting chat at the standalone deadline, and sends nothing late", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const waiting = runnerGate();
+    const starting = runnerGate();
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) =>
+          history.length
+            ? undefined
+            : {
+                id: "send",
+                name: "send",
+                arguments: { text: "Late report", audience: "everyone" },
+              },
+    });
+    vi.spyOn(f.session.channelWrites, "starting").mockImplementation((id) => {
+      if (id !== channel) return undefined;
+      waiting.resolve();
+      return starting.promise;
+    });
+    prototypeReads(f.native, [bot, viewer]);
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await waiting.promise;
+    await vi.advanceTimersByTimeAsync(STANDALONE_DEADLINE_MS);
+    await vi.waitFor(() =>
+      expect(
+        f.activity.reader.work().some((work) => work.state === "error"),
+      ).toBe(true),
+    );
+    starting.resolve();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await published(f.native, 9)).toEqual([]);
+  });
+
+  it("keeps a wake in a Solo chat at its top level", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    let finished: readonly { result: { ok: boolean } }[] = [];
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) => {
+          if (history.length) {
+            finished = history;
+            return undefined;
+          }
+          return {
+            id: "reply",
+            name: "send",
+            arguments: {
+              channel,
+              reply: "e".repeat(64),
+              text: "Threaded",
+              audience: "everyone",
+            },
+          };
+        },
+    });
+    const list = f.session.channels.list();
+    vi.spyOn(f.session.channels, "list").mockReturnValue({
+      ...list,
+      channels: list.channels.map((row) =>
+        row.id === channel ? { ...row, channelType: "solo" } : row,
+      ),
+    });
+    prototypeReads(f.native, [bot, viewer]);
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(finished).toHaveLength(1));
+    expect(finished[0]?.result).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("top level"),
+    });
+    expect(await published(f.native, 9)).toEqual([]);
+  });
+
+  it("logs a failure after handover for a wake with no conversation", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const warn = vi.spyOn(console, "warn");
+    onTestFinished(() => warn.mockRestore());
+    const complete = vi.fn<NonNullable<ReturnType<AttentionPrototypeRoute>>>(
+      async () => {
+        throw new Error("Model unavailable");
+      },
+    );
+    const f = await setup({ attentionPrototypeRoute: () => complete });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    const { channel: _destination, ...timer } = prototypeTimer(1000);
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": timer,
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(complete).toHaveBeenCalledOnce());
+    await vi.advanceTimersByTimeAsync(0);
+    expect(warn).toHaveBeenCalledWith(
+      "Echo timer turn failed: timer",
+      expect.objectContaining({ message: "Model unavailable" }),
+    );
+  });
+
+  it("refuses a send that mentions an identity archived under the relay's current authority", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const relayKey = generateSecretKey();
+    let session: { workflowAuthority?: string | undefined } = {};
     const archived = viewer;
     const archive = eventDto(
       finalizeEvent(
@@ -1113,6 +1249,8 @@ describe("the disabled Attention runner prototype", () => {
             finished = history;
             return undefined;
           }
+          // The relay reloads in place with a new authority mid-wake.
+          session.workflowAuthority = getPublicKey(relayKey);
           return {
             id: "send",
             name: "send",
@@ -1123,8 +1261,9 @@ describe("the disabled Attention runner prototype", () => {
             },
           };
         },
-      extend: ({ session }) => {
-        Object.assign(session, { workflowAuthority: getPublicKey(relayKey) });
+      extend: (extended) => {
+        session = extended.session;
+        session.workflowAuthority = getPublicKey(generateSecretKey());
       },
     });
     prototypeReads(f.native, [bot, viewer], [archive]);

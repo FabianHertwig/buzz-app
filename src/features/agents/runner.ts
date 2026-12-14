@@ -57,7 +57,7 @@ import {
   type ReadFilter,
   type RelayEvent,
 } from "../relay/events";
-import { wake, wakePrompt } from "../agent-harness/wakes";
+import { turnFailed, wake, wakePrompt } from "../agent-harness/wakes";
 import {
   type PluginTrigger,
   type ConversationWake,
@@ -4302,11 +4302,12 @@ export class AgentRunners {
           throw new Error(
             "No authorized Attention route for the configured model and account.",
           );
+        // Only a Solo chat keeps replies out of threads; a wake at an
+        // ordinary channel's top level may still reply in a thread.
         const topLevel =
           anchor &&
-          (anchor.topLevel ||
-            (this.host.flatChannel?.(agent, anchor.channel) ??
-              (await this.host.soloChat(agent, anchor.channel, signal))));
+          (this.host.flatChannel?.(agent, anchor.channel) ??
+            (await this.host.soloChat(agent, anchor.channel, signal)));
         const context: BuzzToolContext = anchor
           ? {
               channel: anchor.channel,
@@ -4356,7 +4357,6 @@ export class AgentRunners {
         ]
           .filter(Boolean)
           .join("\n\n");
-        const authority = prototype.authority(configured);
         signal.throwIfAborted();
         // Handed over: the model turn runs to the standalone deadline.
         working.hold(
@@ -4365,12 +4365,15 @@ export class AgentRunners {
             return runAttentionPrototype(
               complete,
               handle,
-              authority,
+              () => prototype.authority(configured),
               context,
               instructions,
               turn,
               current,
             );
+          }).catch((error) => {
+            turnFailed(type.title, trigger, error);
+            throw error;
           }),
         );
         return;

@@ -42,16 +42,25 @@ export async function wake(
     const result = await runOnce(`${trigger.type}/${id}`, () =>
       wakePrompt(agent, trigger, id, current, { standalone: true }),
     );
-    if (!result.ok)
-      console.warn(
-        `${harness} ${trigger.type} turn failed: ${id}`,
-        result.error,
-      );
+    if (!result.ok) turnFailed(harness, trigger, result.error);
     return result;
   } catch (error) {
-    console.warn(`${harness} ${trigger.type} turn failed: ${id}`, error);
+    turnFailed(harness, trigger, error);
     return { ok: false, error: "The turn failed" };
   }
+}
+
+/** Logs that `trigger`'s standalone turn failed, `harness` naming the agent
+ * type. */
+export function turnFailed(
+  harness: string,
+  trigger: WakeTrigger,
+  error: unknown,
+) {
+  console.warn(
+    `${harness} ${trigger.type} turn failed: ${trigger.slug.replace(/^watch\//, "")}`,
+    error,
+  );
 }
 
 /** Builds the wake prompt, or returns undefined when the wake should no longer run.
