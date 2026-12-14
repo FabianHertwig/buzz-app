@@ -154,7 +154,8 @@ it.each([
   const { actions } = mount();
   const action = actions.mock.calls
     .map(([value]) => value as MessageAction)
-    .find((value) => value.id === "remind-me")!;
+    .find((value) => value.id === "remind-me");
+  if (!action) throw new Error("Remind me action is not registered");
   const message = { id: "m", ...(delivery ? { delivery } : {}) };
   expect(
     action.matches(
@@ -174,7 +175,8 @@ it("labels a message's mark with its earliest pending due time", () => {
   const { actions } = mount();
   const action = actions.mock.calls
     .map(([value]) => value as MessageAction)
-    .find((value) => value.id === "save")!;
+    .find((value) => value.id === "save");
+  if (!action) throw new Error("Save action is not registered");
   const Marker = action.marker;
   if (!Marker) throw new Error("Save has no marker");
   const reminder = (
