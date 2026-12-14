@@ -22,8 +22,9 @@ export function NameChatDialog({
 }: {
   initialName: string;
   pending: boolean;
-  /** Whether the last try to start the chat failed. */
-  error: boolean;
+  /** Why the last try to start the chat failed: the reason, or `true` when
+   * there is none to show. */
+  error: string | boolean;
   finalFocus?: DialogProps["finalFocus"];
   onCreate(name: string): void;
   /** Back to the draft with nothing sent. */
@@ -73,7 +74,13 @@ export function NameChatDialog({
         <Field
           label="Chat name"
           labelVisibility="hidden"
-          error={error ? "The chat didn't start. Try again." : undefined}
+          error={
+            typeof error === "string" && error.trim()
+              ? error
+              : error
+                ? "The chat didn't start. Try again."
+                : undefined
+          }
         >
           <Input
             ref={input}

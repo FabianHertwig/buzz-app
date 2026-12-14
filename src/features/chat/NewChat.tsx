@@ -150,7 +150,8 @@ function NewChatEditor({
   const [naming, setNaming] = useState<{
     initial: string;
     create(name: string): void;
-    failed: boolean;
+    /** Why the last create failed, as the page's error line would say. */
+    failed?: string | boolean | undefined;
   }>();
   const openDm = useRef<HTMLButtonElement>(null);
   const mounted = useRef(true);
@@ -357,7 +358,13 @@ function NewChatEditor({
         setFork(undefined);
         // The name step shows its own failure and stays open to retry.
         if (chosenName !== undefined)
-          setNaming((step) => step && { ...step, failed: true });
+          setNaming(
+            (step) =>
+              step && {
+                ...step,
+                failed: reason instanceof Error ? reason.message : true,
+              },
+          );
         else
           setError(reason instanceof Error ? reason.message : String(reason));
       }
@@ -404,7 +411,7 @@ function NewChatEditor({
     setFork(undefined);
     setNaming({
       initial: startingChatTitle(draft, splitPartition(scope)?.communityOrigin),
-      failed: false,
+      failed: undefined,
       create: send,
     });
   }
@@ -510,10 +517,10 @@ function NewChatEditor({
           <NameChatDialog
             initialName={naming.initial}
             pending={busy}
-            error={naming.failed}
+            error={naming.failed ?? false}
             finalFocus={composerInput}
             onCreate={(name) => {
-              setNaming((step) => step && { ...step, failed: false });
+              setNaming((step) => step && { ...step, failed: undefined });
               naming.create(name);
             }}
             onClose={() => setNaming(undefined)}
