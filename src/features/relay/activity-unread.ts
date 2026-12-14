@@ -351,10 +351,12 @@ class ActivityIntents {
     ];
   }
 
-  /** Every row Mark all as read clears, read through its preview. */
-  all(): ReadIntent[] {
+  /** Every row Mark all as read clears, read through its preview: those in
+   * `channelIds` when given, otherwise the whole community. */
+  all(channelIds?: ReadonlySet<string>): ReadIntent[] {
     return this.rows
       .all()
+      .filter((row) => !channelIds || channelIds.has(row.channelId))
       .filter((row) => this.attending(row))
       .flatMap((row) => this.throughRow(rowTarget(row)));
   }
@@ -594,10 +596,10 @@ function rowMarks(
         base.prepareThreadRead(channelId, rootId),
         intents.throughRow({ kind: "thread", channelId, rootId }),
       ),
-    async markAllChannelsRead() {
-      const all = intents.all();
+    async markAllChannelsRead(channelIds?: ReadonlySet<string>) {
+      const all = intents.all(channelIds);
       try {
-        return await base.markAllChannelsRead();
+        return await base.markAllChannelsRead(channelIds);
       } finally {
         send(all);
       }

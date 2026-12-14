@@ -413,6 +413,19 @@ test("mark all read sends one mark per unread row", async () => {
   ]);
 });
 
+test("mark all read in one workspace leaves the other workspaces unread and unwritten", async () => {
+  const h = await setup();
+  await h.loaded();
+  const workspace = new Set([CHANNEL]);
+  await h.unread.markAllChannelsRead(workspace);
+  // The DM is unread on the relay but outside the workspace: no mark, and
+  // the local sweep is told to leave it.
+  expect(h.base.markAllChannelsRead).toHaveBeenCalledWith(workspace);
+  expect(h.sent[0]?.map((intent) => intent.target)).toEqual([
+    { channelId: CHANNEL, rootId: ROOT_B },
+  ]);
+});
+
 test("mark unread from a reply flags its thread from that message", async () => {
   const reply = message(peer, CHANNEL, "reply", 5, [
     ["e", ROOT_A, "", "root"],
