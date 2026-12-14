@@ -27,7 +27,11 @@ it("lists the sections the agent's next turn carries", async () => {
         startingCanvas: (id: string) => (id === channel ? canvas : undefined),
       });
       Object.assign(session, {
-        profiles: { ensure: async () => {}, snapshot: () => new Map() },
+        profiles: {
+          ensure: async () => {},
+          snapshot: () => new Map(),
+          subscribe: () => () => {},
+        },
         names: { resolve: () => undefined },
       });
     },
