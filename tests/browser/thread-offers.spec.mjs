@@ -1,3 +1,4 @@
+import { pauseClock } from "./clock.mjs";
 import { test, expect } from "./fixture.mjs";
 import { activate, open, settle } from "./timeline.mjs";
 import { openPage } from "./navigation.mjs";
@@ -26,6 +27,26 @@ const decline = (page) =>
   });
 const destination = (page) =>
   page.getByText("Contributed message destination", { exact: true });
+const aborted = (page) =>
+  page.evaluate(() => window.fixtureMessageLinks.signal.aborted);
+// The page holds its answer, and the clock stops once the page is asked, so
+// the choice made next lands within the page's time to answer. Resume the
+// clock once that choice is checked.
+const holdOffer = async (page, start) => {
+  await page.evaluate(() => {
+    delete window.fixtureMessageLinks.release;
+    window.fixtureMessageLinks.mode = "hold";
+  });
+  await pauseClock(page);
+  await start();
+  await expect
+    .poll(async () => {
+      await page.clock.runFor(10);
+      return page.evaluate(() => !!window.fixtureMessageLinks.release);
+    })
+    .toBe(true);
+  expect(await aborted(page)).toBe(false);
+};
 const sheet = (page) =>
   page
     .locator("[data-details-sheet-surface]")
@@ -226,6 +247,116 @@ test.describe("with a page that claims only links", () => {
   });
 });
 
+test.describe("with a thread tab in the main pane", () => {
+  test.use({ threadPlacement: "main" });
+
+  test("choosing that tab while a page decides an inline thread ends the offer, and the tab stays", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const [first, second] = roots(app);
+    const tab = (name) => page.getByRole("tab", { name });
+    await decline(page);
+    await activate(viewThread(page, first));
+    await expect(tab(/Thread root 0/)).toHaveAttribute("aria-selected", "true");
+    // Threads now open inline, over the conversation's own tab.
+    await page.evaluate(() => {
+      localStorage.setItem("buzz-thread-placement.v1", "inline");
+      window.dispatchEvent(new Event("buzz-thread-placement-changed"));
+    });
+    const conversation = page.getByRole("tab", { name: "Alpha", exact: true });
+    await conversation.click();
+    await expect(conversation).toHaveAttribute("aria-selected", "true");
+
+    await holdOffer(page, () => activate(viewThread(page, second)));
+    await expect(sheet(page)).toHaveCount(0);
+    await tab(/Thread root 0/).click();
+    await expect(tab(/Thread root 0/)).toHaveAttribute("aria-selected", "true");
+    expect(await aborted(page)).toBe(true);
+    // Mark where focus went with the choice, to check nothing takes it later.
+    await page.evaluate(() => {
+      document.activeElement?.setAttribute("data-chosen-focus", "");
+    });
+    await page.clock.resume();
+    await page.evaluate(() => window.fixtureMessageLinks.release());
+    await expect.poll(async () => (await state(page)).status).toBe("opened");
+    await expect(destination(page)).toHaveCount(0);
+    await expect(tab(/Thread root 0/)).toHaveAttribute("aria-selected", "true");
+    await expect(tab(/Thread root 1/)).toHaveCount(0);
+    await expect(page.locator("[data-chosen-focus]")).toBeFocused();
+  });
+});
+
+test.describe("with thread tabs in the side pane", () => {
+  test.use({ threadPlacement: "side" });
+
+  test("choosing a side tab while a page decides an inline thread keeps focus in that tab when the sheet draws", async ({
+    page,
+    app,
+  }) => {
+    await open(page, app);
+    const [first, second] = roots(app);
+    const tabs = page.getByRole("tablist", { name: "Panel tabs" });
+    const linked = app.reply(second.id, false, false);
+    const url = `buzz://message?channel=alpha&id=${linked.id}&thread=${second.id}`;
+    app.append("primary", "alpha", `See <${url}>`);
+    const third = app.append("primary", "alpha", "Third root");
+    app.threadSummary(third.id, [app.viewer], 1);
+    await decline(page);
+    await activate(viewThread(page, first));
+    await expect(
+      tabs.getByRole("tab", { name: /Thread root 0/ }),
+    ).toBeVisible();
+    await activate(viewThread(page, third));
+    await expect(tabs.getByRole("tab", { name: /Third root/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    // Threads now open inline, beside the side pane's tabs.
+    await page.evaluate(() => {
+      localStorage.setItem("buzz-thread-placement.v1", "inline");
+      window.dispatchEvent(new Event("buzz-thread-placement-changed"));
+    });
+
+    // A thread opened from its row, then a link to one of its replies.
+    for (const [start, shown] of [
+      [() => activate(viewThread(page, second)), second],
+      [
+        () =>
+          activate(page.locator(`[data-channel-timeline] a[href="${url}"]`)),
+        linked,
+      ],
+    ]) {
+      await holdOffer(page, start);
+      await expect(sheet(page)).toHaveCount(0);
+      const chosen = tabs.getByRole("tab", { selected: false });
+      await expect(chosen).toHaveCount(1);
+      const name = (await chosen.textContent()) ?? "";
+      await chosen.click();
+      await expect(
+        tabs.getByRole("tab", { name, exact: true }),
+      ).toHaveAttribute("aria-selected", "true");
+      expect(await aborted(page)).toBe(true);
+      await page.clock.resume();
+      await page.evaluate(() => window.fixtureMessageLinks.release());
+      // The thread draws inline behind the choice, which keeps focus.
+      await expect(
+        sheet(page).locator(`[data-message-id="${shown.id}"]`),
+      ).toBeInViewport();
+      await expect(
+        page.getByRole("tabpanel").getByRole("textbox", {
+          name: "Reply to thread",
+          exact: true,
+        }),
+      ).toBeFocused();
+      await expect(destination(page)).toHaveCount(0);
+      await sheet(page).getByRole("button", { name: /close/i }).first().click();
+      await expect(sheet(page)).toHaveCount(0);
+    }
+  });
+});
+
 test.describe("Side-pane thread placement", () => {
   test.use({ threadPlacement: "side" });
 
@@ -284,8 +415,6 @@ test.describe("Side-pane thread placement", () => {
       expect
         .poll(() => page.evaluate(() => !!window.fixtureMessageLinks.release))
         .toBe(true);
-    const aborted = () =>
-      page.evaluate(() => window.fixtureMessageLinks.signal.aborted);
     await decline(page);
     await activate(viewThread(page, first));
     await expect(tab(/Thread root 0/)).toBeVisible();
@@ -302,12 +431,11 @@ test.describe("Side-pane thread placement", () => {
     // the focus.
     const third = app.append("primary", "alpha", "Third root");
     app.threadSummary(third.id, [app.viewer], 1);
-    await hold();
-    await activate(viewThread(page, third));
-    await holding();
+    await holdOffer(page, () => activate(viewThread(page, third)));
     await tab(/Thread root 1/).click();
     await expect(tab(/Thread root 1/)).toHaveAttribute("aria-selected", "true");
-    expect(await aborted()).toBe(true);
+    expect(await aborted(page)).toBe(true);
+    await page.clock.resume();
     await page.evaluate(() => window.fixtureMessageLinks.release());
     await expect.poll(async () => (await state(page)).status).toBe("opened");
     await expect(destination(page)).toHaveCount(0);
@@ -323,14 +451,13 @@ test.describe("Side-pane thread placement", () => {
     // answer opens the thread's tab behind it, with the pane still closed.
     const fourth = app.append("primary", "alpha", "Fourth root");
     app.threadSummary(fourth.id, [app.viewer], 1);
-    await hold();
-    await activate(viewThread(page, fourth));
-    await holding();
+    await holdOffer(page, () => activate(viewThread(page, fourth)));
     await page
       .getByRole("button", { name: "Toggle tab pane", exact: true })
       .click();
     await expect(tab(/Thread root 1/)).toHaveCount(0);
-    expect(await aborted()).toBe(true);
+    expect(await aborted(page)).toBe(true);
+    await page.clock.resume();
     await page.evaluate(() => window.fixtureMessageLinks.release());
     await expect.poll(async () => (await state(page)).status).toBe("opened");
     await expect(destination(page)).toHaveCount(0);
@@ -352,7 +479,7 @@ test.describe("Side-pane thread placement", () => {
     await activate(viewThread(page, first));
     await holding();
     await expect(tab(/Thread root 0/)).toHaveAttribute("aria-selected", "true");
-    expect(await aborted()).toBe(true);
+    expect(await aborted(page)).toBe(true);
     await page.evaluate(() => window.fixtureMessageLinks.release());
     await expect(destination(page)).toHaveCount(0);
     await expect(tab(/Thread root 0/)).toHaveAttribute("aria-selected", "true");
@@ -387,14 +514,9 @@ test.describe("Side-pane thread placement", () => {
       await activate(viewThread(page, other));
       await expect(tab(/Other root/)).toHaveAttribute("aria-selected", "true");
 
-      await page.evaluate(() => {
-        delete window.fixtureMessageLinks.release;
-        window.fixtureMessageLinks.mode = "hold";
-      });
-      await activate(page.locator(`[data-channel-timeline] a[href="${url}"]`));
-      await expect
-        .poll(() => page.evaluate(() => !!window.fixtureMessageLinks.release))
-        .toBe(true);
+      await holdOffer(page, () =>
+        activate(page.locator(`[data-channel-timeline] a[href="${url}"]`)),
+      );
       // Choosing the other open tab ends the offer.
       const chosen =
         (await tab(/Thread root 0/).getAttribute("aria-selected")) === "true"
@@ -402,9 +524,8 @@ test.describe("Side-pane thread placement", () => {
           : tab(/Thread root 0/);
       await chosen.click();
       await expect(chosen).toHaveAttribute("aria-selected", "true");
-      expect(
-        await page.evaluate(() => window.fixtureMessageLinks.signal.aborted),
-      ).toBe(true);
+      expect(await aborted(page)).toBe(true);
+      await page.clock.resume();
       await page.evaluate(() => window.fixtureMessageLinks.release());
       await expect.poll(async () => (await state(page)).status).toBe("opened");
       await expect(destination(page)).toHaveCount(0);
@@ -463,20 +584,12 @@ test.describe("Side-pane thread placement", () => {
       await expect(
         tabs.getByRole("tab", { name: /Thread root 0/ }),
       ).toHaveCount(0);
-      await page.evaluate(() => {
-        delete window.fixtureMessageLinks.release;
-        window.fixtureMessageLinks.mode = "hold";
-      });
-      await activate(viewThread(page, second));
-      await expect
-        .poll(() => page.evaluate(() => !!window.fixtureMessageLinks.release))
-        .toBe(true);
+      await holdOffer(page, () => activate(viewThread(page, second)));
       await page
         .getByRole("button", { name: "Toggle side panel fixture", exact: true })
         .click();
-      expect(
-        await page.evaluate(() => window.fixtureMessageLinks.signal.aborted),
-      ).toBe(true);
+      expect(await aborted(page)).toBe(true);
+      await page.clock.resume();
       await page.evaluate(() => window.fixtureMessageLinks.release());
       await expect.poll(async () => (await state(page)).status).toBe("opened");
       await expect(destination(page)).toHaveCount(0);
@@ -508,18 +621,12 @@ test.describe("Side-pane thread placement", () => {
         name: "Toggle side panel fixture",
         exact: true,
       });
-      await page.evaluate(() => {
-        delete window.fixtureMessageLinks.release;
-        window.fixtureMessageLinks.mode = "hold";
-      });
-      await activate(page.locator(`[data-channel-timeline] a[href="${url}"]`));
-      await expect
-        .poll(() => page.evaluate(() => !!window.fixtureMessageLinks.release))
-        .toBe(true);
+      await holdOffer(page, () =>
+        activate(page.locator(`[data-channel-timeline] a[href="${url}"]`)),
+      );
       await toggle.click();
-      expect(
-        await page.evaluate(() => window.fixtureMessageLinks.signal.aborted),
-      ).toBe(true);
+      expect(await aborted(page)).toBe(true);
+      await page.clock.resume();
       await page.evaluate(() => window.fixtureMessageLinks.release());
       await expect.poll(async () => (await state(page)).status).toBe("opened");
       await expect(destination(page)).toHaveCount(0);
@@ -557,20 +664,16 @@ test.describe("Side-pane thread placement", () => {
     await expect(tabs).toHaveCount(0);
 
     // Reply asks for the reply box: a page still deciding loses the visit.
-    await page.evaluate(() => {
-      window.fixtureMessageLinks.mode = "hold";
-    });
-    await activate(viewThread(page, root));
-    await expect.poll(async () => (await offers(page)).length).toBe(2);
+    await holdOffer(page, () => activate(viewThread(page, root)));
+    expect(await offers(page)).toHaveLength(2);
     const row = page.locator(
       `[data-channel-timeline] [data-message-id="${root.id}"]`,
     );
     await hoverMessage(row);
     await row.getByRole("button", { name: "Reply", exact: true }).click();
     await expect(reply).toBeFocused();
-    expect(
-      await page.evaluate(() => window.fixtureMessageLinks.signal.aborted),
-    ).toBe(true);
+    expect(await aborted(page)).toBe(true);
+    await page.clock.resume();
     await page.evaluate(() => window.fixtureMessageLinks.release());
     await expect(destination(page)).toHaveCount(0);
   });

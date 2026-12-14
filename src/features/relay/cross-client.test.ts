@@ -170,9 +170,44 @@ describe("cross-client rich content compatibility", () => {
       created_at: now + 20,
       tags: [["h", channel], ["e", original.id], party],
     });
-    const media = message(alice, channel, `Screenshot ${imageUrl}`, 11, [
+    const media = message(
+      alice,
+      channel,
+      `Screenshot :party:\n\n![shot.png](<${imageUrl}>)`,
+      11,
+      [party, imageIMeta()],
+    );
+    const mediaEdited = signed(alice, {
+      kind: 40003,
+      content: `Updated screenshot :party:\n\n![shot.png](<${imageUrl}>)`,
+      created_at: now + 21,
+      tags: [["h", channel], ["e", media.id], party, imageIMeta()],
+    });
+    const multiFiles = message(
+      alice,
+      channel,
+      `Release files\n\n![shot.png](<${imageUrl}>)\n\n[report.pdf](<${fileUrl}>)`,
+      11,
+      [imageIMeta(), fileIMeta()],
+    );
+    const fileOnly = message(alice, channel, `![shot.png](<${imageUrl}>)`, 11, [
       imageIMeta(),
     ]);
+    const emptyWire = message(alice, channel, "", 11, [imageIMeta()]);
+    const detailsMedia = message(
+      alice,
+      channel,
+      `Brief\n\n![shot.png](<${imageUrl}>)`,
+      11,
+      [["audience", "details"], imageIMeta()],
+    );
+    const structuredMedia = message(
+      alice,
+      channel,
+      `Card\n\n![shot.png](<${imageUrl}>)`,
+      11,
+      [["message-data", "{}"], imageIMeta()],
+    );
     const reply = message(alice, channel, "On it", 12, [
       ["e", original.id, "", "reply"],
     ]);
@@ -258,6 +293,12 @@ describe("cross-client rich content compatibility", () => {
       original,
       corrected,
       media,
+      mediaEdited,
+      multiFiles,
+      fileOnly,
+      emptyWire,
+      detailsMedia,
+      structuredMedia,
       reply,
       theirs,
       gone,
@@ -271,9 +312,20 @@ describe("cross-client rich content compatibility", () => {
       outbox,
       alice.pubkey,
       (id) =>
-        [original, media, reply, theirs, gone, owned, pictured].find(
-          (e) => e.id === id,
-        ),
+        [
+          original,
+          media,
+          multiFiles,
+          fileOnly,
+          emptyWire,
+          detailsMedia,
+          structuredMedia,
+          reply,
+          theirs,
+          gone,
+          owned,
+          pictured,
+        ].find((e) => e.id === id),
       // The emoji catalog no longer has :party:.
       () => [],
       () => {},
@@ -295,6 +347,8 @@ describe("cross-client rich content compatibility", () => {
         return row && { row, events: relayHeld };
       },
     );
+    expect(messages.threadTitleAttachments).toBe(true);
+    expect(typeof messages.setThreadTitle).toBe("function");
     // The caller's row is the original: the host publishes the corrected
     // body, trimmed as both signers require of an edit.
     const id = await messages.setThreadTitle(original, true);
@@ -319,10 +373,91 @@ describe("cross-client rich content compatibility", () => {
       threadTitle: true,
       threadTitleFromEdit: true,
     });
-    // A row the title line can't show, a reply, someone else's message, one
-    // deleted since it loaded, and one showing its agent owner's edit.
-    for (const event of [media, reply, theirs, gone, owned])
+    // Eligible attachment-bearing roots (screenshot + text + custom emoji,
+    // multiple files, and file-only) keep all imeta/emoji/text through claim
+    // and withdrawal without marking the message edited.
+    const mediaClaimId = await messages.setThreadTitle(media, true);
+    const mediaClaim = outbox
+      .snapshot()
+      .find((item) => item.event.id === mediaClaimId)?.event;
+    expect(mediaClaim?.tags.filter(([name]) => name !== "client-id")).toEqual([
+      ["h", channel],
+      ["e", media.id],
+      imageIMeta(),
+      party,
+      ["thread-title", "1"],
+    ]);
+    if (!mediaClaim) throw new Error("missing media claim");
+    const claimedMedia = fold([media, mediaEdited, mediaClaim as EventData]);
+    expect(claimedMedia).toMatchObject({
+      content: "Updated screenshot :party:",
+      threadTitle: true,
+      threadTitleFromEdit: true,
+      edited: true,
+    });
+    expect(claimedMedia?.attachments).toEqual(fold([media])?.attachments);
+    expect(claimedMedia?.emoji).toEqual(fold([media])?.emoji);
+    // Another signer cannot withdraw or claim an attachment message's title.
+    const spoofWithdraw = signed(keypair(), {
+      kind: 40003,
+      content: media.content,
+      created_at: mediaClaim.created_at + 1,
+      tags: [
+        ["h", channel],
+        ["e", media.id],
+        imageIMeta(),
+        ["thread-title", "0"],
+      ],
+    });
+    expect(
+      fold([media, mediaEdited, mediaClaim as EventData, spoofWithdraw])
+        ?.threadTitle,
+    ).toBe(true);
+    const multiClaimId = await messages.setThreadTitle(multiFiles, true);
+    const multiClaim = outbox
+      .snapshot()
+      .find((item) => item.event.id === multiClaimId)?.event;
+    expect(multiClaim?.tags.filter(([name]) => name === "imeta")).toEqual([
+      imageIMeta(),
+      fileIMeta(),
+    ]);
+    const claimedMulti = fold([multiFiles, multiClaim as EventData]);
+    expect(claimedMulti).toMatchObject({
+      content: "Release files",
+      threadTitle: true,
+      threadTitleFromEdit: true,
+    });
+    expect(claimedMulti?.edited).toBeUndefined();
+    expect(claimedMulti?.attachments).toHaveLength(2);
+    const fileOnlyClaimId = await messages.setThreadTitle(fileOnly, true);
+    const fileOnlyClaim = outbox
+      .snapshot()
+      .find((item) => item.event.id === fileOnlyClaimId)?.event;
+    expect(fileOnlyClaim?.content).toBe(fileOnly.content);
+    const claimedFileOnly = fold([fileOnly, fileOnlyClaim as EventData]);
+    expect(claimedFileOnly).toMatchObject({
+      content: "",
+      sourceContent: fileOnly.content,
+      threadTitle: true,
+      threadTitleFromEdit: true,
+    });
+    expect(claimedFileOnly?.edited).toBeUndefined();
+    // Rows the title line or edit can't keep: empty wire content, details,
+    // structured message-data, a reply, someone else's message, one deleted
+    // since it loaded, and one showing its agent owner's edit.
+    for (const event of [
+      emptyWire,
+      detailsMedia,
+      structuredMedia,
+      reply,
+      theirs,
+      gone,
+      owned,
+    ])
       await expect(messages.setThreadTitle(event, true)).rejects.toThrow();
+    await expect(
+      messages.setThreadTitle(structuredMedia, false),
+    ).rejects.toThrow();
     const withdrawn = await messages.setThreadTitle(pictured, false);
     expect(
       outbox

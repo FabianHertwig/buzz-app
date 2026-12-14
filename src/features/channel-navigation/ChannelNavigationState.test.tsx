@@ -418,3 +418,31 @@ it("keeps a paused delete's confirmation open in place of the failure toast, the
   expect(run).toHaveBeenCalledTimes(2);
   expect(view.result.current.lifecycleDialog).toBeUndefined();
 });
+
+it.each([
+  [{}, ""],
+  [
+    { archived: true },
+    " You may need an invitation to rejoin a private channel.",
+  ],
+  [
+    { metadataCached: true },
+    " You may need an invitation to rejoin a private channel.",
+  ],
+] as const)(
+  "drops the invitation warning only for a live, unarchived public channel (%o)",
+  (extra, rejoin) => {
+    const view = mount(fixture().relay, true);
+    act(() =>
+      view.result.current.openLifecycle(
+        { id: "news", name: "News", visibility: "public", ...extra },
+        "leave",
+      ),
+    );
+    expect(
+      screen.getByRole("dialog", { name: "Leave channel: News" }),
+    ).toHaveAccessibleDescription(
+      `Leave this channel and remove it from your sidebar.${rejoin}`,
+    );
+  },
+);

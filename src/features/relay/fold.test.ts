@@ -62,6 +62,31 @@ describe("message fold", () => {
       expect(row?.content).toBe(content);
     }
   });
+  it("reads one exact signed unavailable model, and none from conflicting or malformed tags", () => {
+    for (const [tags, model] of [
+      [[["buzz:model-unavailable", "old-model"]], "old-model"],
+      [[["buzz:model-unavailable", ""]], undefined],
+      [[["buzz:model-unavailable", "old-model", "extra"]], undefined],
+      [
+        [
+          ["buzz:model-unavailable", "a"],
+          ["buzz:model-unavailable", "b"],
+        ],
+        undefined,
+      ],
+    ] as const) {
+      const [row] = foldMessages(channel, relay.pubkey, [
+        message(
+          alice,
+          channel,
+          "Failed",
+          1,
+          tags.map((tag) => [...tag]),
+        ),
+      ]);
+      expect(row?.modelUnavailable).toBe(model);
+    }
+  });
   it("reads one exact signed request id, and none from conflicting or malformed tags", () => {
     const a = "a".repeat(64),
       b = "b".repeat(64);
@@ -1292,6 +1317,16 @@ it.each([
       name,
       voiceNote: true,
     },
+  ]);
+});
+
+it("classifies converted audio files as audio players, not voice notes", () => {
+  const url = "https://x.test/media/hash";
+  const event = message(keypair(), "channel", "", 1, [
+    ["imeta", `url ${url}`, "m video/mp4", "filename Take 3.m4a"],
+  ]);
+  expect(parseAttachments(event, [])).toEqual([
+    { url, kind: "audio", mime: "video/mp4", name: "Take 3.m4a" },
   ]);
 });
 

@@ -101,26 +101,39 @@ it.
 ## Presentation
 
 Buzz shows a thread title as one line: the author, a thread mark, the title
-text and the time. Opening the line opens the thread. The line keeps the
-message's reactions, Reply and message actions, and any accessories that
-describe work the message started.
+text (with an attachment mark when the message carries files) and the time.
+Opening the line opens the thread, where the message renders in its normal
+thread form with its attachments (an `audience: agents` root still expands on
+click, like other agents-only messages). The line keeps the message's
+reactions, Reply and message actions, and any accessories that describe work
+the message started.
 
-The title text is the content with Markdown flattened and spoilers hidden, the
-same way notifications show it.
+When the message has visible text, the title text is that body with Markdown
+flattened and spoilers hidden, the same way notifications show it. When a
+message carries attachments and leaves no visible text, Buzz instead supplies a
+plain title from a single attachment's display name or a generated label (voice
+note, kind, or count) rather than running inline renderers on it.
 
 A claim on the original message describes the content the author sent. Buzz
 shows the full message instead of the line when:
 
 - the claim comes from the original, and the current content, after an edit,
   holds more than one line;
-- the content would show as an empty title;
-- a message renderer handles the message.
+- the message would show as an empty title (no visible text and no
+  attachments);
+- a message renderer handles the message;
+- the message has an `audience` tag of `details`, so its brief stays.
+
+A title with an `audience` tag of `agents` shows as the same line and stays
+quiet: it doesn't fold into a run of agent activity, and like other
+agents-only messages it never counts as unread or notifies.
 
 A claim made in an edit covers the content the author keeps, however many
 lines it has: the title is the whole content flattened onto one line and cut
 off where the line ends. Buzz derives it from the content rather than from a
 title the edit supplies, so the line can only show words the message itself
-holds. Opening the thread shows the message in full.
+holds. Opening the thread shows the message in its normal thread form with its
+attachments.
 
 ## Compatibility
 
@@ -129,8 +142,10 @@ reads the same. Authors should therefore keep a thread title's content short
 and readable on its own.
 
 Clients that do not know claims in edits keep showing the message in full, or
-keep following only the original's tag. An ordinary edit from such a client
-leaves an edit's claim in place, since it carries no decision.
+keep following only the original's tag. Older clients that do not show
+attachment-bearing messages as thread titles keep showing them in full while
+preserving their attachments. An ordinary edit from such a client leaves an
+edit's claim in place, since it carries no decision.
 
 A client may offer a viewer preference to fold consecutive title lines into
 gutter marks, with the title rows available in an inline tray. This changes

@@ -2,6 +2,7 @@
 import type { ComponentType, ReactElement, ReactNode, Ref } from "react";
 import type { Contribution, MatchOrder } from "../../plugins/contributions";
 import type { VoiceRecording } from "../relay/voice-media";
+import type { MediaSize } from "../relay/transport";
 import type { Attachment, ChannelMessage } from "../relay/contracts";
 import type { RelaySession } from "../relay/session";
 import type { PageNavigation } from "../navigation/service";
@@ -161,7 +162,8 @@ export type InlineRenderer = Readonly<{
     TargetOpener & {
       text: string;
       content: InlineContent;
-      media(url: string): string | undefined;
+      /** `size` asks a relay image for a smaller variant (see `MediaSize`). */
+      media(url: string, size?: MediaSize): string | undefined;
     }
   >;
 }>;
@@ -214,8 +216,9 @@ export type LinkPreviewProps = Readonly<{
   /** The slot the host draws the card in, present only when its renderer
    * sets `rail`, and only a size the renderer's `sizes` declared for the
    * link. `small` is 58px tall at the default text size, scaling with it,
-   * and at most 24rem wide, narrowing with the column: a 40px tile, a
-   * one-line title and one caption line, as `ui.SmallCard` draws them.
+   * and at most 24rem wide, narrowing with the column: an optional 40px
+   * tile, a one-line title and one caption line, as `ui.SmallCard` draws
+   * them.
    * `large` is 15rem tall and as wide as the declared aspect, narrowed to
    * the column. Absent on hosts that predate it. */
   size?: "small" | "large" | undefined;
@@ -488,13 +491,14 @@ export type GutterMark = Readonly<{
   id: string;
   title: string;
   matches(message: ChannelMessage): boolean;
-  /** The host draws the kind badge on single marks and in hover rows. */
+  /** The host draws the kind badge on single marks, in hover rows and on the
+   * message's thread-title line. */
   badge: ComponentType<{ className?: string }>;
-  /** Opens a matching thread from a click on a single mark, a hover-card row,
-   * or a title line in the expanded tray. Return true after opening the
-   * destination. Other results expand a single mark (Command/Control-click
-   * opens the host thread) and open the host thread elsewhere. Reply and the
-   * reply count still open the host thread. */
+  /** Opens a matching thread from a hover-card row, a title line in the
+   * expanded tray, or a Command/Control-click on a single mark. A plain click
+   * or Enter on any mark expands it. Return true after opening the
+   * destination; other results open the host thread. Reply and the reply
+   * count still open the host thread. */
   open?(message: ChannelMessage): boolean;
 }>;
 
@@ -796,6 +800,8 @@ export type WorkspaceSlots = Readonly<{
   aside?: true;
   replyHold?: true;
   composerDefault?: true;
+  /** The workspace's `ref` takes a `ConversationWorkspaceHandle`. */
+  openMessage?: true;
 }>;
 /** The ordinary Solo New chat editor in a plugin-owned page. */
 export type NewChatProps = Readonly<{
@@ -807,8 +813,35 @@ export type NewChatProps = Readonly<{
     requestedWorkspaceId?: string | undefined;
   }): void;
 }>;
+/** A message a page shows from its workspace, as a conversation link names
+ * it: `threadRootId` is a hint, and without it `messageId` reads as its
+ * thread's root until the thread finds the real one. */
+export type WorkspaceMessageTarget = {
+  channelId: string;
+  messageId: string;
+  threadRootId?: string;
+};
+/** What a page can ask of its mounted workspace through `ref`. */
+export type ConversationWorkspaceHandle = {
+  /** Shows the message's thread where the viewer's thread setting puts
+   * threads opened in the workspace: under Inline, in a sheet over the main
+   * composer, which leaves the page as it was when it closes; otherwise, or
+   * when a tab already shows the thread, in a side-pane tab. The thread may
+   * belong to another conversation the viewer can read. False when the
+   * workspace can't show it: unmounted, or the viewer can't read that
+   * conversation. */
+  openMessage(target: WorkspaceMessageTarget): boolean;
+  /** Closes the workspace's inline thread sheet, if one is open, so a
+   * control in it that moves the reader to the page underneath, such as a
+   * card the page also shows, can reveal it. Unlike ✕, it leaves focus to
+   * the page. Side-pane tabs stay. */
+  closeMessage(): void;
+};
 /** A page-owned conversation with the host's reader, composer, and side pane. */
 export type ConversationWorkspaceProps = {
+  /** Set when `workspaceSlots.openMessage` is true; older hosts leave it
+   * unset. */
+  ref?: Ref<ConversationWorkspaceHandle> | undefined;
   id: string;
   session: RelaySession;
   scope: string;

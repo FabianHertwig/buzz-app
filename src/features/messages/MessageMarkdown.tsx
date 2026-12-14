@@ -83,6 +83,7 @@ import {
   recentResults,
   type PreparedMarkdown,
 } from "./markdown-preparation";
+import type { MediaSize } from "../relay/transport";
 
 type MarkdownNode = {
   type: string;
@@ -560,7 +561,7 @@ export function MessageMarkdown({
   session?: RelaySession | ComposerSession | undefined;
   scope?: string | undefined;
   extensions?: ConversationExtensions | undefined;
-  media(url: string): string | undefined;
+  media(url: string, size?: MediaSize): string | undefined;
   onOpenLink(url: string): boolean;
   canOpenLink?: ((target: string) => boolean) | undefined;
   participantProfiles?: ReadonlyMap<string, Profile> | undefined;

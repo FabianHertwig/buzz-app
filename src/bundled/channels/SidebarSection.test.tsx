@@ -12,7 +12,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { useContext, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
-import { SidebarSection } from "./SidebarSection";
+import { SidebarSection, type SectionMove } from "./SidebarSection";
 import { SidebarCardDisplayContext } from "./SidebarCardDisplay";
 import { MenuItem } from "../../shared/design-system/ui/Menu";
 afterEach(cleanup);
@@ -586,21 +586,30 @@ it.each([0, 2])(
 it("offers each section move, disabled where the group can't go", async () => {
   const user = userEvent.setup();
   const bottom = vi.fn();
-  render(
+  const card = (move: SectionMove) => (
     <SidebarSection
       sectionKey="group:work"
       title="Work"
       open
       onToggle={() => {}}
-      move={{ down: () => {}, bottom }}
+      move={move}
     >
       <button type="button">General</button>
-    </SidebarSection>,
+    </SidebarSection>
   );
+  const { rerender } = render(card({ top: vi.fn(), up: vi.fn() }));
   const trigger = screen.getByRole("button", { name: "More actions for Work" });
   await user.click(trigger);
-  for (const name of ["Move to top", "Move up"]) {
+  for (const name of ["Move down", "Move to bottom"]) {
     expect(await screen.findByRole("menuitem", { name })).toHaveAttribute(
+      "aria-disabled",
+      "true",
+    );
+  }
+  // The group can move while the menu stays open.
+  rerender(card({ down: () => {}, bottom }));
+  for (const name of ["Move to top", "Move up"]) {
+    expect(screen.getByRole("menuitem", { name })).toHaveAttribute(
       "aria-disabled",
       "true",
     );

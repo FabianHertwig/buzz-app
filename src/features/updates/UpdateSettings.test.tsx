@@ -10,7 +10,14 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
+import { setAutoResumes } from "../agents/auto-resume";
+import { localStore } from "../agents/store";
 import { UpdateSettings } from "./UpdateSettings";
+import {
+  createInstallSchedule,
+  INSTALL_SCHEDULE_KEY,
+  type InstallSchedule,
+} from "./schedule";
 import { createUpdates, type UpdatePlatform, type Updates } from "./updates";
 
 const native = vi.hoisted(() => ({
@@ -30,8 +37,11 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 
 let updates: Updates | undefined;
+let schedule: InstallSchedule | undefined;
 afterEach(() => {
   cleanup();
+  schedule?.dispose();
+  schedule = undefined;
   updates?.dispose();
   vi.unstubAllEnvs();
   native.isTauri.mockReturnValue(false);
@@ -39,7 +49,7 @@ afterEach(() => {
     revision: null,
     state: "unknown",
   });
-  localStorage.removeItem("buzz-update-channel.v1");
+  localStorage.clear();
   vi.restoreAllMocks();
 });
 
@@ -402,4 +412,101 @@ it("keeps a manual check next to a waiting update", async () => {
   );
   expect(screen.getByRole("button", { name: "Update now" })).toBe(install);
   expect(install).toBeEnabled();
+});
+
+it("installs daily at a chosen time and warns while interrupted agents would wait", async () => {
+  native.isTauri.mockReturnValue(true);
+  const user = userEvent.setup();
+  updates = createUpdates({
+    desktop: true,
+    check: async () => null,
+    relaunch: async () => {},
+  });
+  schedule = createInstallSchedule(updates);
+  const agentStorage = localStore(localStorage);
+  const onSection = vi.fn();
+  const view = (active: boolean) => (
+    <UpdateSettings
+      updates={updates as Updates}
+      schedule={schedule}
+      agentStorage={agentStorage}
+      onSection={onSection}
+      active={active}
+    />
+  );
+  const { rerender } = render(view(true));
+  const toggle = screen.getByRole("switch", {
+    name: "Install updates automatically",
+  });
+  const warning = /Interrupted agents will wait for you to resume them/;
+  expect(toggle).not.toBeChecked();
+  expect(screen.queryByLabelText("Install time")).toBeNull();
+  expect(screen.queryByText(warning)).toBeNull();
+
+  await user.click(toggle);
+  const time = screen.getByLabelText("Install time");
+  expect(time).toHaveValue("03:00");
+  expect(screen.getByText(warning)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Agent setup" }));
+  expect(onSection).toHaveBeenCalledWith("agents");
+
+  // Saved as soon as it is a whole time, without leaving the field.
+  fireEvent.change(time, { target: { value: "05:30" } });
+  expect(localStorage.getItem(INSTALL_SCHEDULE_KEY)).toBe("05:30");
+
+  // Choosing auto-resume in Agent setup clears the warning on return.
+  await setAutoResumes(agentStorage, true);
+  rerender(view(false));
+  rerender(view(true));
+  expect(screen.queryByText(warning)).toBeNull();
+
+  await user.click(toggle);
+  expect(localStorage.getItem(INSTALL_SCHEDULE_KEY)).toBeNull();
+  expect(screen.queryByLabelText("Install time")).toBeNull();
+});
+
+it("hides the install schedule where Buzz can't update itself", async () => {
+  native.isTauri.mockReturnValue(true);
+  updates = createUpdates({
+    desktop: false,
+    check: async () => null,
+    relaunch: async () => {},
+  });
+  schedule = createInstallSchedule(updates);
+  render(
+    <UpdateSettings updates={updates as Updates} schedule={schedule} active />,
+  );
+  await act(() => (updates as Updates).checkForUpdate());
+  expect(
+    screen.queryByRole("switch", { name: "Install updates automatically" }),
+  ).toBeNull();
+});
+
+it("notes that unsent drafts skip installs while Drafts & sent is off", async () => {
+  native.isTauri.mockReturnValue(true);
+  const user = userEvent.setup();
+  updates = createUpdates({
+    desktop: true,
+    check: async () => null,
+    relaunch: async () => {},
+  });
+  schedule = createInstallSchedule(updates);
+  schedule.setTime("03:00");
+  const onSection = vi.fn();
+  const view = (draftsListed: boolean) => (
+    <UpdateSettings
+      updates={updates as Updates}
+      schedule={schedule}
+      onSection={onSection}
+      draftsListed={draftsListed}
+      active
+    />
+  );
+  const { rerender } = render(view(false));
+  const note = /Updates are skipped while you have unsent drafts/;
+  expect(screen.getByText(note)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Manage plugins" }));
+  expect(onSection).toHaveBeenCalledWith("plugins");
+  rerender(view(true));
+  expect(screen.queryByText(note)).toBeNull();
 });

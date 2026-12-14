@@ -1004,6 +1004,82 @@ test("media proxy falls back to the JPEG thumbnail an older relay has", async ()
   }
 });
 
+test("media proxy falls back to the original for a variant the relay lacks", async () => {
+  const medium = `${fixtureRelayUrl}/media/${blob}.medium.webp`;
+  const original = `${fixtureRelayUrl}/media/${blob}`;
+  const h = await harness((call) =>
+    call.url === medium
+      ? new Response("missing", { status: 404 })
+      : new Response("jpeg", { headers: { "Content-Type": "image/jpeg" } }),
+  );
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(medium)}`,
+    );
+    expect(await response.text()).toBe("jpeg");
+    expect(h.calls.map((call) => call.url)).toEqual([medium, original]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads a variant again while the relay builds it", async () => {
+  const emoji = `${fixtureRelayUrl}/media/${blob}.emoji.webp`;
+  let reads = 0;
+  const h = await harness(() =>
+    reads++ === 0
+      ? new Response("busy", { status: 503, headers: { "Retry-After": "1" } })
+      : new Response("webp", { headers: { "Content-Type": "image/webp" } }),
+  );
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(emoji)}`,
+    );
+    expect(await response.text()).toBe("webp");
+    expect(h.calls.map((call) => call.url)).toEqual([emoji, emoji]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads other unavailable media once", async () => {
+  const reads = [
+    [`${fixtureRelayUrl}/media/${blob}.png`, {}],
+    [`${fixtureRelayUrl}/media/${blob}.thumb.webp`, {}],
+    [`${fixtureRelayUrl}/media/${blob}.emoji.webp`, { Range: "bytes=0-" }],
+  ];
+  const h = await harness(
+    () =>
+      new Response("busy", { status: 503, headers: { "Retry-After": "1" } }),
+  );
+  try {
+    for (const [url, headers] of reads) {
+      const response = await fetch(
+        `${h.base}/api/relay/media?url=${encodeURIComponent(url)}`,
+        { headers },
+      );
+      expect(response.status).toBe(503);
+    }
+    expect(h.calls.map((call) => call.url)).toEqual(reads.map(([url]) => url));
+  } finally {
+    await h.close();
+  }
+});
+
+test("media proxy reads a variant once when the relay is unavailable", async () => {
+  const emoji = `${fixtureRelayUrl}/media/${blob}.emoji.webp`;
+  const h = await harness(() => new Response("unavailable", { status: 503 }));
+  try {
+    const response = await fetch(
+      `${h.base}/api/relay/media?url=${encodeURIComponent(emoji)}`,
+    );
+    expect(response.status).toBe(503);
+    expect(h.calls.map((call) => call.url)).toEqual([emoji]);
+  } finally {
+    await h.close();
+  }
+});
+
 test("media proxy accepts only the media URLs the native proxy accepts", async () => {
   const relayHost = new URL(fixtureRelayUrl).host;
   const scheme = new URL(fixtureRelayUrl).protocol;
@@ -1023,6 +1099,7 @@ test("media proxy accepts only the media URLs the native proxy accepts", async (
     `${fixtureRelayUrl}/media/${blob}.toolongext`,
     `${fixtureRelayUrl}/media/${blob}.tar.gz`,
     `${fixtureRelayUrl}/media/${blob}.thumb.png`,
+    `${fixtureRelayUrl}/media/${blob}.medium.png`,
     `${fixtureRelayUrl}/media/${blob}/nested.png`,
     `${fixtureRelayUrl}/other/${blob}.png`,
   ];
@@ -1031,6 +1108,8 @@ test("media proxy accepts only the media URLs the native proxy accepts", async (
     still,
     `${fixtureRelayUrl}/media/${blob}.thumb.jpg`,
     `${fixtureRelayUrl}/media/${blob}.thumb.webp`,
+    `${fixtureRelayUrl}/media/${blob}.emoji.webp`,
+    `${fixtureRelayUrl}/media/${blob}.large.webp`,
   ];
   const h = await harness(
     () => new Response("ok", { headers: { "Content-Type": "image/png" } }),

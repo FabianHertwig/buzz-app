@@ -464,8 +464,12 @@ export function createMessages(
           ),
       ),
     );
+    // Custom emoji need no upload record: the relay grants emoji media
+    // through the community's emoji sets, never through a message's `emoji`
+    // tag, so forwarding one grants nothing. An emoji whose set was deleted
+    // just shows as its :shortcode: text.
     if (
-      [...sourceAttachments, ...(snapshot.emoji ?? [])].some((attachment) => {
+      sourceAttachments.some((attachment) => {
         const hash = localHash(attachment.url);
         return hash && !sharedHashes.has(hash);
       })
@@ -875,6 +879,11 @@ export function createMessages(
     /** Supply the current folded attachmentSourceId, or the row ID for original media. */
     edit: (messageId: string, content: string, attachmentSourceId: string) =>
       edit(messageId, content, attachmentSourceId),
+    /** `setThreadTitle` accepts eligible top-level messages that carry
+     * attachments, keeping their `imeta` tags and full thread view intact.
+     * Absent on older hosts, which reject attachment claims and keep those
+     * messages expanded. */
+    threadTitleAttachments: true as const,
     /** Makes (`true`) or withdraws (`false`) the NIP-TT thread-title claim
      * on the viewer's own top-level message, in an edit that keeps the
      * content, attachments and custom emoji the message shows. It reads the

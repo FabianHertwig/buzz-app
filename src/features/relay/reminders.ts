@@ -55,23 +55,38 @@ export type ReminderHost = Readonly<{
   ): Promise<readonly { eventId: string; content: unknown }[]>;
   sign(intent: ReminderIntent, signal: AbortSignal): Promise<RelayEvent>;
 }>;
+/** Runs just before an edit is signed and again before it is published; a
+ * throw stops the edit. An agent's write passes one so that Stop, or a lost
+ * chat, also stops an edit still queued behind the owner's own. */
+export type WriteGuard = () => void;
+
 export type Reminders = Readonly<{
   snapshot(): RemindersState;
   subscribe(listener: () => void): () => void;
   refresh(): Promise<void>;
   /** Saves `target`, due at `notBefore` (unix seconds) or undated when it is
-   * undefined, and resolves with the new item's id. Keeps the arguments
-   * existing callers pass, so `label` comes last. */
+   * undefined, and resolves with the new item's id. Without a target the item
+   * is its `note`. Keeps the arguments existing callers pass, so `label` comes
+   * last. */
   create(
-    target: ReminderTarget,
+    target: ReminderTarget | undefined,
     notBefore?: number,
     note?: string,
     label?: string,
+    guard?: WriteGuard,
   ): Promise<string>;
   /** Makes a reminder pending at this due time, or undated when undefined. */
-  snooze(id: string, notBefore: number | undefined): Promise<void>;
+  snooze(
+    id: string,
+    notBefore: number | undefined,
+    guard?: WriteGuard,
+  ): Promise<void>;
   /** Moves a reminder to another label, or to none when undefined. */
-  relabel(id: string, label: string | undefined): Promise<void>;
+  relabel(
+    id: string,
+    label: string | undefined,
+    guard?: WriteGuard,
+  ): Promise<void>;
   /** Files an unlabeled pending item under a suggested label, in one write.
    * `revision` is the item's `eventId` when the suggestion was asked for: at
    * that revision an undated item also takes the suggested due time. A newer
@@ -86,7 +101,7 @@ export type Reminders = Readonly<{
   complete(id: string): Promise<void>;
   cancel(id: string): Promise<void>;
   /** Makes a done or cancelled reminder pending again, without a due time. */
-  restore(id: string): Promise<void>;
+  restore(id: string, guard?: WriteGuard): Promise<void>;
 }>;
 
 /** Mirrors the relay's validator: ASCII digits, no leading zero, safe integer. */
@@ -266,6 +281,7 @@ export function createReminders(options: {
     next: (
       current: Reminder,
     ) => Omit<ReminderIntent, "d" | "createdAt"> | undefined,
+    guard?: WriteGuard,
   ) {
     const run = (queues.get(id) ?? Promise.resolve())
       .catch(() => {})
@@ -274,11 +290,14 @@ export function createReminders(options: {
         if (!current) throw new Error("Reminder not found");
         const intent = next(current);
         if (!intent) return;
-        await write({
-          ...intent,
-          d: id,
-          createdAt: Math.max(now(), current.createdAt + 1),
-        });
+        await write(
+          {
+            ...intent,
+            d: id,
+            createdAt: Math.max(now(), current.createdAt + 1),
+          },
+          guard,
+        );
       });
     queues.set(id, run);
     void run
@@ -288,8 +307,10 @@ export function createReminders(options: {
       .catch(() => {});
     return run;
   }
-  async function write(intent: ReminderIntent) {
+  async function write(intent: ReminderIntent, guard?: WriteGuard) {
+    guard?.();
     const event = await host.sign(intent, signal);
+    guard?.();
     await options.publish(event, signal);
     if (await accept([event])) publishChange();
   }
@@ -386,39 +407,52 @@ export function createReminders(options: {
       loading = read;
       return loading;
     },
-    async create(target, notBefore, note, label) {
+    async create(target, notBefore, note, label, guard) {
+      const trimmed = note?.trim();
+      if (!target && !trimmed)
+        throw new Error("A saved item needs a message or a note");
       const d = randomD();
-      await write({
-        d,
-        createdAt: now(),
-        ...(notBefore !== undefined ? { notBefore } : {}),
-        content: {
-          target,
-          ...(note?.trim() ? { note: note.trim() } : {}),
-          status: "pending",
-          ...(label !== undefined ? { label } : {}),
+      await write(
+        {
+          d,
+          createdAt: now(),
+          ...(notBefore !== undefined ? { notBefore } : {}),
+          content: {
+            ...(target ? { target } : {}),
+            ...(trimmed ? { note: trimmed } : {}),
+            status: "pending",
+            ...(label !== undefined ? { label } : {}),
+          },
         },
-      });
+        guard,
+      );
       return d;
     },
-    snooze: (id, notBefore) =>
-      replace(id, (current) => ({
-        ...(notBefore !== undefined ? { notBefore } : {}),
-        content: content(current, "pending", current.label),
-      })),
-    relabel: (id, label) =>
-      replace(id, (current) =>
-        current.status === "pending"
-          ? {
-              ...(current.notBefore !== undefined
-                ? { notBefore: current.notBefore }
-                : {}),
-              content: content(current, "pending", label),
-            }
-          : {
-              expiration: expiration(),
-              content: content(current, current.status, label),
-            },
+    snooze: (id, notBefore, guard) =>
+      replace(
+        id,
+        (current) => ({
+          ...(notBefore !== undefined ? { notBefore } : {}),
+          content: content(current, "pending", current.label),
+        }),
+        guard,
+      ),
+    relabel: (id, label, guard) =>
+      replace(
+        id,
+        (current) =>
+          current.status === "pending"
+            ? {
+                ...(current.notBefore !== undefined
+                  ? { notBefore: current.notBefore }
+                  : {}),
+                content: content(current, "pending", label),
+              }
+            : {
+                expiration: expiration(),
+                content: content(current, current.status, label),
+              },
+        guard,
       ),
     async suggest(id, revision, { label, notBefore }) {
       // The user didn't start this write, so it must not replace an edit from
@@ -456,10 +490,14 @@ export function createReminders(options: {
         };
       });
     },
-    restore: (id) =>
-      replace(id, (current) => ({
-        content: content(current, "pending", current.label),
-      })),
+    restore: (id, guard) =>
+      replace(
+        id,
+        (current) => ({
+          content: content(current, "pending", current.label),
+        }),
+        guard,
+      ),
     complete: (id) =>
       replace(id, (current) => ({
         expiration: expiration(),

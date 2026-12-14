@@ -298,7 +298,7 @@ it("shows one face per author, counts the threads without one, and opens rows an
   }
 });
 
-it("opens a single thread's destination on a plain click or Enter, and expands otherwise", async () => {
+it("expands a single mark on a plain click or Enter, even when its mark has a destination", async () => {
   const owner = createRelaySession(null);
   const open = vi.fn((_message: ChannelMessage) => true);
   const fallback = vi.fn();
@@ -340,20 +340,27 @@ it("opens a single thread's destination on a plain click or Enter, and expands o
     const mark = screen.getByRole("button", {
       name: "Avery Task: Plan the launch",
     });
-    // It navigates, so it announces no tray.
-    expect(mark).not.toHaveAttribute("aria-expanded");
-    await user.click(mark);
-    expect(open).toHaveBeenLastCalledWith(row);
-    mark.focus();
-    await user.keyboard("{Enter}");
-    expect(open).toHaveBeenCalledTimes(2);
-    expect(toggle).not.toHaveBeenCalled();
-    expect(fallback).not.toHaveBeenCalled();
-
-    open.mockReturnValueOnce(false);
+    // Every mark announces its tray, destination or not.
+    expect(mark).toHaveAttribute("aria-expanded", "false");
     await user.click(mark);
     expect(toggle).toHaveBeenCalledOnce();
+    mark.focus();
+    await user.keyboard("{Enter}");
+    expect(toggle).toHaveBeenCalledTimes(2);
+    expect(open).not.toHaveBeenCalled();
     expect(fallback).not.toHaveBeenCalled();
+
+    // Command/Control-click opens the destination, then the host thread.
+    toggle.mockClear();
+    await user.keyboard("{Meta>}");
+    await user.click(mark);
+    expect(open).toHaveBeenLastCalledWith(row);
+    expect(fallback).not.toHaveBeenCalled();
+    open.mockReturnValueOnce(false);
+    await user.click(mark);
+    await user.keyboard("{/Meta}");
+    expect(fallback).toHaveBeenLastCalledWith(row.id, row.id);
+    expect(toggle).not.toHaveBeenCalled();
 
     toggle.mockClear();
     open.mockClear();
@@ -368,6 +375,26 @@ it("opens a single thread's destination on a plain click or Enter, and expands o
     await user.click(screen.getByRole("button", { name: "2 updates" }));
     expect(toggle).toHaveBeenCalledOnce();
     expect(open).not.toHaveBeenCalled();
+
+    // File-only attachment thread titles show their derived attachment label
+    // on the gutter mark.
+    const fileOnly: ChannelMessage = {
+      ...row,
+      id: "file-only",
+      content: "",
+      sourceContent: "![shot.png](<https://relay.test/media/shot.png>)",
+      attachments: [
+        {
+          url: "https://relay.test/media/shot.png",
+          kind: "image",
+          name: "shot.png",
+        },
+      ],
+    };
+    result.rerender(view([fileOnly], [plain]));
+    expect(
+      screen.getByRole("button", { name: "Avery Task: shot.png" }),
+    ).toBeInTheDocument();
   } finally {
     owner.dispose();
   }

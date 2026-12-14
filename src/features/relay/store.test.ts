@@ -230,6 +230,73 @@ describe("channel store", () => {
       owner.dispose();
     }
   });
+  it("keeps roster listeners quiet while messages only move previews", async () => {
+    const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
+    let live!: LiveCallbacks;
+    const owner = createRelaySession(
+      {
+        ...wire.transport,
+        subscribe(callbacks) {
+          live = callbacks;
+          return { update() {}, retry() {}, dispose() {} };
+        },
+      },
+      { now: () => 1_000 },
+    );
+    try {
+      const queries = owner.session.channels;
+      live.receive([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "Alpha"),
+        roster(relay, "b", [viewer.pubkey]),
+        metadata(relay, "b", "Beta"),
+      ]);
+      const everything = vi.fn();
+      const structure = vi.fn();
+      queries.subscribeList(everything);
+      queries.subscribeList(structure, { traffic: false });
+      const [alpha, beta] = queries.list().channels;
+
+      queries.ensure("a");
+      const head = wire.pending.find(
+        (read) => read.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(head);
+      head.respond([
+        message(alice, "a", "from the head", 10),
+        bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
+      ]);
+      await flush();
+      live.receive([message(alice, "a", "to the open window", 20)]);
+      live.receive([message(alice, "b", "to a closed channel", 30)]);
+
+      expect(queries.list().channels.map((row) => row.preview)).toEqual([
+        "to the open window",
+        "to a closed channel",
+      ]);
+      expect(queries.list().channels[0]).not.toBe(alpha);
+      expect(queries.list().channels[1]).not.toBe(beta);
+      expect(everything).toHaveBeenCalled();
+      expect(structure).not.toHaveBeenCalled();
+
+      live.receive([
+        roster(relay, "b", [viewer.pubkey, alice.pubkey], 1_700_000_001),
+      ]);
+      expect(structure).toHaveBeenCalledOnce();
+
+      const [settledAlpha] = queries.list().channels;
+      live.receive([
+        roster(relay, "0", [viewer.pubkey]),
+        metadata(relay, "0", "0 First"),
+      ]);
+      const rows = queries.list().channels;
+      expect(rows.map((row) => row.id)).toEqual(["0", "a", "b"]);
+      expect(rows[1]).toBe(settledAlpha);
+      expect(structure).toHaveBeenCalledTimes(2);
+    } finally {
+      owner.dispose();
+    }
+  });
   it("reads an older page of the asked size", async () => {
     const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
     const queries = createRelaySession(scripted.transport).session.channels;

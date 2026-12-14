@@ -15,6 +15,7 @@ import type { EventData } from "./events";
 import {
   MAX_ATTACHMENT_DURATION_SECONDS,
   MEDIA_TARGET_TAG,
+  MODEL_UNAVAILABLE_TAG,
   type Attachment,
   type ChannelMessage,
 } from "./contracts";
@@ -34,17 +35,8 @@ import {
 import { reactionTarget } from "./reaction-target";
 import { compareIds, compareMessages, eventMs } from "./message-order";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import { isConvertedAudio } from "./video-preparation";
 const HEX64 = /^[0-9a-f]{64}$/;
-
-function isLegacyVoiceNote(mime: string | undefined, name: string | undefined) {
-  // Old Buzz uploads voice notes as video/mp4: a 16x16 H.264 black track plus AAC
-  // because the relay video validator requires a video track; classify by filename convention.
-  return (
-    (mime === "video/mp4" || mime?.startsWith("video/mp4;") === true) &&
-    name?.startsWith("voice-note-") === true &&
-    name.endsWith(".mp4")
-  );
-}
 
 function attachmentKind(
   fields: Record<string, string>,
@@ -52,9 +44,10 @@ function attachmentKind(
   detectionName: string | undefined,
 ): Attachment["kind"] {
   const mime = fields.m?.toLowerCase();
-  const voiceNoteName = detectionName?.toLowerCase();
   if (mime?.startsWith("image/")) return "image";
-  if (mime?.startsWith("audio/") || isLegacyVoiceNote(mime, voiceNoteName))
+  // The relay stores converted audio as video/mp4 with a blank 16x16 track,
+  // since its validator requires one; the filename marks it as audio.
+  if (mime?.startsWith("audio/") || isConvertedAudio(mime, detectionName))
     return "audio";
   if (mime?.startsWith("video/")) return "video";
   if (fields.m) return "file";
@@ -619,6 +612,17 @@ export function foldMessages(
         )
           ? { notice: "execution-failure" as const }
           : {}),
+        ...(() => {
+          // One exact model ID, or none.
+          const tags = event.tags.filter(
+            ([name]) => name === MODEL_UNAVAILABLE_TAG,
+          );
+          const model =
+            tags.length === 1 && tags[0]?.length === 2 ? tags[0][1] : undefined;
+          return model && model.length <= 200
+            ? { modelUnavailable: model }
+            : {};
+        })(),
         ...(pluginRequest ? { pluginRequest: { id: pluginRequest } } : {}),
         ...(() => {
           const source = edits[0] ?? event;

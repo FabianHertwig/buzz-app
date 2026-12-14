@@ -32,9 +32,11 @@ export function createChannelActivity(
   let transient = false;
   let active: AbortController | undefined;
   const listeners = new Set<() => void>();
-  const publish = () => {
+  const settled = new Set<() => void>();
+  const publish = (liveOnly = false) => {
     revision++;
     for (const listener of listeners) notify(listener);
+    if (!liveOnly) for (const listener of settled) notify(listener);
   };
   const mergeLive = (events: readonly RelayEvent[]) => {
     if (closed) return;
@@ -51,7 +53,7 @@ export function createChannelActivity(
       values.set(channelId, event.created_at);
       changed = true;
     }
-    if (changed) publish();
+    if (changed) publish(true);
   };
   return {
     status: () => status,
@@ -63,6 +65,12 @@ export function createChannelActivity(
       if (closed) return () => {};
       listeners.add(listener);
       return () => listeners.delete(listener);
+    },
+    /** `subscribe` without the times live messages advance. */
+    subscribeSettled(listener: () => void) {
+      if (closed) return () => {};
+      settled.add(listener);
+      return () => settled.delete(listener);
     },
     accept: mergeLive,
     async refresh(input: readonly string[]) {
@@ -181,6 +189,7 @@ export function createChannelActivity(
       active = undefined;
       values.clear();
       listeners.clear();
+      settled.clear();
     },
   };
 }

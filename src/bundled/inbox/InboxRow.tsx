@@ -452,7 +452,7 @@ function ActivityReactionGlyph({
   session: RelaySession;
 }) {
   const emoji = useReactionEmoji(reaction, session);
-  const source = emoji ? session.media(emoji.url) : undefined;
+  const source = emoji ? session.media(emoji.url, "emoji") : undefined;
   const [failed, setFailed] = useState<string>();
   if (source && source !== failed)
     return (

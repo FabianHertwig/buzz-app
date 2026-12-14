@@ -994,6 +994,8 @@ function fixture(
     pages?: PagesReader;
     /** The reply mentions the viewer in a thread whose root is gone. */
     missingRoot?: boolean;
+    /** No host tab workspace, so rows open through navigation. */
+    noTabs?: boolean;
   } = {},
 ) {
   const viewer = keypair(),
@@ -1590,9 +1592,13 @@ function fixture(
     view: (
       <StrictMode>
         <InboxPage
-          tabs={(props) => (
-            <PageTabs {...props} host={host} focus={focus.publish} />
-          )}
+          tabs={
+            options.noTabs
+              ? undefined
+              : (props) => (
+                  <PageTabs {...props} host={host} focus={focus.publish} />
+                )
+          }
           relay={relay}
           navigator={navigator}
           threads={options.pages && threadClaims(options.pages, navigator)}
@@ -2774,6 +2780,51 @@ it("a row read elsewhere under its open menu leaves Mark as read in place, disab
   fireEvent.click(action);
   await act(async () => {});
   expect(h.journal()).toEqual(before);
+});
+
+// The list hosts one menu: a right click on its open backdrop must not reach the
+// list's handler, which keeps the native menu for rows without one.
+it("cancels the native menu over the open menu's backdrop, and keeps it for a reaction row", async () => {
+  const h = fixture();
+  const root = h.root;
+  if (!root) throw new Error("Missing fixture root");
+  h.addEvent(
+    signed(h.alice, {
+      kind: 7,
+      content: "❤️",
+      created_at: 30,
+      tags: [
+        ["e", root.id],
+        ["p", h.viewer.pubkey],
+      ],
+    }),
+  );
+  render(h.view);
+  const reaction = await screen.findByRole("button", {
+    name: /Alice reacted with heart/,
+  });
+  expect(fireEvent.contextMenu(reaction)).toBe(true);
+  await chooseFilter("Mentions");
+  await openRowMenu("context", "Mark as read");
+  const backdrop = document.querySelector(
+    '[role="presentation"][data-base-ui-inert]',
+  );
+  if (!backdrop) throw new Error("Missing menu backdrop");
+  expect(fireEvent.contextMenu(backdrop)).toBe(false);
+});
+
+it("closes a row's open menu when the row leaves the Unread only list", async () => {
+  const h = fixture();
+  render(h.view);
+  await screen.findByText("Please review this");
+  await chooseFilter("Mentions");
+  await chooseFilter("Unread only", "Attention");
+  const row = rows()[0];
+  if (!row) throw new Error("Missing inbox row");
+  await openRowMenu("context", "Mark as read");
+  await markRead(h, "room");
+  await waitFor(() => expect(row).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 });
 
 it("opens local unread actions with the ContextMenu key without changing selection", async () => {
@@ -4482,6 +4533,83 @@ it("lets a page claim a thread row before its tab opens, and opens the tab when 
   expect(await findReader()).toBeInTheDocument();
   expect(seen).toEqual([offered, offered]);
   expect(h.open).toHaveBeenCalledOnce();
+});
+
+const claimingPages = (claim: () => boolean, seen: unknown[]) => {
+  const pages: RegisteredPage[] = [
+    {
+      pluginId: "example",
+      id: "board",
+      key: "example/board",
+      revision: "one",
+      title: "Board",
+      component: () => null,
+      route: {
+        version: 1,
+        validate: (params) => params === "board",
+        offerThreadOpens: true,
+        resolveMessageLink(link) {
+          seen.push(link);
+          return claim() ? "board" : undefined;
+        },
+      },
+    },
+  ];
+  return { snapshot: () => pages, subscribe: () => () => {} };
+};
+
+const threadRow = async () => {
+  await waitFor(() => expect(rows()).toHaveLength(2));
+  const thread = rows().find((row) =>
+    row.textContent?.includes("A thread update"),
+  );
+  if (!thread) throw Error("Missing thread row");
+  return thread;
+};
+
+it("reads an unread row whose thread a page claims", async () => {
+  const seen: unknown[] = [];
+  const h = fixture({ pages: claimingPages(() => true, seen) });
+  const view = render(h.view);
+  // The claiming page replaces Activity as it opens.
+  h.open.mockImplementation(async (target) => {
+    if (target.kind === "page") view.unmount();
+    return { status: "opened" };
+  });
+  const thread = await threadRow();
+  expect(thread.closest("li")).toHaveAttribute("data-unread");
+  fireEvent.click(within(thread).getByRole("button", { name: /^Open / }));
+  await waitFor(() =>
+    expect(h.open).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: "page", pageId: "board" }),
+    ),
+  );
+  expect(seen).toHaveLength(1);
+  // Back in Activity, the row reads as read.
+  render(h.view);
+  const again = await threadRow();
+  await waitFor(() =>
+    expect(again.closest("li")).not.toHaveAttribute("data-unread"),
+  );
+});
+
+it("opens a declined row with no tab workspace without offering its thread again", async () => {
+  const seen: unknown[] = [];
+  const h = fixture({ noTabs: true, pages: claimingPages(() => false, seen) });
+  render(h.view);
+  const thread = await threadRow();
+  fireEvent.click(within(thread).getByRole("button", { name: /^Open / }));
+  await waitFor(() =>
+    expect(h.open).toHaveBeenCalledWith(
+      expect.objectContaining({
+        kind: "conversation",
+        channelId: "room",
+        messageId: h.reply.id,
+      }),
+    ),
+  );
+  expect(h.open.mock.lastCall?.[0]).not.toHaveProperty("messageLink");
+  expect(seen).toHaveLength(1);
 });
 
 const pendingThreadOffer = async () => {

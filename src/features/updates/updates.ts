@@ -97,7 +97,8 @@ const tauriPlatform: UpdatePlatform = {
       timeout: UPDATE_CHECK_TIMEOUT_MS,
     });
   },
-  // Restarts only after agent shutdown is confirmed, like Quit.
+  // Exits as Quit does, which stops local agents without asking, then opens
+  // Buzz again.
   relaunch: () => invoke("update_restart"),
 };
 
@@ -157,6 +158,8 @@ export function createUpdates(
   let disposed = false;
   let update: UpdateHandle | null = null;
   let checkInFlight = false;
+  /** Settles when the check in flight does, with whether it completed. */
+  let checkSettled: Promise<boolean> | null = null;
   let downloadInFlight = false;
   let installInFlight = false;
   let manualResultRequested = false;
@@ -223,6 +226,7 @@ export function createUpdates(
         update === waiting
       ) {
         // Swap without an await so the button never names another handle.
+        replacement = null;
         update = found;
         setReady(found);
         void waiting.close().catch(() => {});
@@ -262,7 +266,12 @@ export function createUpdates(
     }
   };
 
-  const installAndRelaunch = async (shown: UpdateStatus) => {
+  /** `proceed` has the last word, right before the install: false puts the
+   * update back to ready. */
+  const installAndRelaunch = async (
+    shown: UpdateStatus,
+    proceed?: () => boolean,
+  ) => {
     const current = update;
     if (
       disposed ||
@@ -335,6 +344,10 @@ export function createUpdates(
         }
       }
       if (disposed) return;
+      if (proceed && !proceed()) {
+        setReady(current);
+        return;
+      }
       if (status.state !== "installing" || status.step !== "installing")
         setStatus({
           state: "installing",
@@ -369,13 +382,14 @@ export function createUpdates(
     }
   };
 
-  const runCheck = async (background: boolean) => {
-    if (disposed) return;
+  /** Resolves true when the check got an answer from the feed. */
+  const runCheck = async (background: boolean): Promise<boolean> => {
+    if (disposed) return false;
     if (!platform.desktop) {
       if (!background) setStatus({ state: "unavailable" });
-      return;
+      return false;
     }
-    if (CHECK_BLOCKED_STATES.has(status.state)) return;
+    if (CHECK_BLOCKED_STATES.has(status.state)) return false;
     const waiting = status.state === "ready" ? update : null;
     if (waiting && replacement?.revision === revision) {
       if (!background)
@@ -383,7 +397,7 @@ export function createUpdates(
           state: "downloading",
           version: replacement.handle.version,
         });
-      return;
+      return false;
     }
     if (checkInFlight) {
       if (!background) {
@@ -391,10 +405,13 @@ export function createUpdates(
         if (waiting) setRefresh({ state: "checking" });
         else setStatus({ state: "checking" });
       }
-      return;
+      return false;
     }
 
     checkInFlight = true;
+    let completed = false;
+    let settle = (_completed: boolean) => {};
+    checkSettled = new Promise((resolve) => (settle = resolve));
     manualResultRequested = false;
     const started = revision;
     let backgroundChannelCheck = false;
@@ -403,7 +420,7 @@ export function createUpdates(
       manualResultRequested && (started !== revision || backgroundChannelCheck);
     try {
       if (!waiting) await closeUpdate();
-      if (disposed || started !== revision) return;
+      if (disposed || started !== revision) return false;
       if (!background) {
         if (waiting) setRefresh({ state: "checking" });
         else setStatus({ state: "checking" });
@@ -412,7 +429,7 @@ export function createUpdates(
         setRefresh(null);
       if (!channelsLoaded) {
         const config = await platform.channels?.();
-        if (disposed) return;
+        if (disposed) return false;
         channelsLoaded = true;
         if (config) {
           channelState = {
@@ -437,7 +454,7 @@ export function createUpdates(
       }
       if (channelState.channels.length && !channelState.selected) {
         setStatus({ state: "idle" });
-        return;
+        return false;
       }
       const channel = channelState.selected;
       // Past a newer waiting update, an older release is never a replacement.
@@ -450,8 +467,9 @@ export function createUpdates(
         : platform.check(undefined));
       if (disposed || started !== revision || needsManualCheck()) {
         if (found && !("blocked" in found)) await found.close();
-        return;
+        return false;
       }
+      completed = true;
       if (waiting) {
         if (found && !("blocked" in found)) {
           if (
@@ -479,7 +497,7 @@ export function createUpdates(
         setStatus({ state: "up-to-date" });
       }
     } catch (err) {
-      if (disposed || started !== revision || needsManualCheck()) return;
+      if (disposed || started !== revision || needsManualCheck()) return false;
       const message = toErrorMessage(err);
       if (waiting) reportRefresh({ state: "error", message });
       else if (!background || manualResultRequested || !channelsLoaded)
@@ -492,8 +510,11 @@ export function createUpdates(
       const recheck = !disposed && needsManualCheck();
       manualResultRequested = false;
       checkInFlight = false;
+      checkSettled = null;
+      settle(completed);
       if (recheck) void runCheck(false);
     }
+    return completed;
   };
 
   void runCheck(true);
@@ -559,6 +580,12 @@ export function createUpdates(
     /** Keep failed installs and their retry results reachable outside Settings. */
     noticeRecovery: () => noticeRecovery,
     checkForUpdate: () => runCheck(false),
+    /** A background check, or the one already in flight; resolves with
+     * whether it completed. */
+    checkInBackground: () => checkSettled ?? runCheck(true),
+    /** Whether a newer release is downloading to replace the ready one. */
+    replacing: () =>
+      status.state === "ready" && replacement?.revision === revision,
     installAndRelaunch,
     dispose() {
       disposed = true;

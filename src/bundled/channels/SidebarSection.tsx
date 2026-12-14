@@ -8,8 +8,11 @@ import type { ChannelSummary } from "../../features/relay/contracts";
 import { SidebarActiveDialog } from "./SidebarActiveDialog";
 import { FadingLabel } from "./FadingLabel";
 import {
+  createContext,
+  useContext,
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type DOMAttributes,
@@ -62,6 +65,14 @@ export type SectionMove = Partial<
   Record<"top" | "up" | "down" | "bottom", (() => void) | undefined>
 >;
 
+// Keep the trigger stable and build the latest actions only inside a mounted popup.
+const RenderSectionActions = createContext<() => ReactNode>(() => null);
+
+function SectionMenuContents() {
+  const renderActions = useContext(RenderSectionActions);
+  return renderActions();
+}
+
 export function SidebarSection({
   sectionKey,
   title,
@@ -91,6 +102,7 @@ export function SidebarSection({
   removalFocus,
   heightScope,
   iconView = false,
+  unpadded = false,
   rename,
   children,
 }: {
@@ -117,6 +129,8 @@ export function SidebarSection({
   heightScope?: string | undefined;
   /** Offer showing the card's rows as identity tiles instead of names. */
   iconView?: boolean;
+  /** Let the card's body sit flush against the left, right and bottom edges. */
+  unpadded?: boolean;
   createChannel?:
     | { available: boolean; open: (trigger: HTMLButtonElement) => void }
     | undefined;
@@ -233,9 +247,9 @@ export function SidebarSection({
     <SectionNameEditor title={title} save={rename.save} stop={rename.stop} />
   );
   const workspace = sectionKey.startsWith("group:");
-  const headingActions = (
-    <>
-      {showMenu && (
+  const menu = useMemo(
+    () =>
+      showMenu && (
         <MenuRoot
           open={menuOpen}
           onOpenChange={(next, { reason, event }) => {
@@ -271,6 +285,17 @@ export function SidebarSection({
             aria-label={`More actions for ${title}`}
             finalFocus={() => !closedWithPointerToggle.current}
           >
+            <SectionMenuContents />
+          </MenuPopup>
+        </MenuRoot>
+      ),
+    [inSubnav, menuOpen, showMenu, title, workspace],
+  );
+  const headingActions = (
+    <>
+      <RenderSectionActions
+        value={() => (
+          <>
             <SidebarViewMenuItems
               title={title}
               sort={sort}
@@ -358,9 +383,11 @@ export function SidebarSection({
                 </MenuItem>
               </>
             )}
-          </MenuPopup>
-        </MenuRoot>
-      )}
+          </>
+        )}
+      >
+        {menu}
+      </RenderSectionActions>
       {headerActions}
       {newMessage && (
         <IconButton
@@ -460,6 +487,7 @@ export function SidebarSection({
       dropEdge={dropEdge}
       dragging={dragging}
       menuOpen={menuOpen && !inSubnav}
+      unpadded={unpadded}
     >
       <NavigationSectionHeading
         disclosure
