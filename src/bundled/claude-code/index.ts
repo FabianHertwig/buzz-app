@@ -212,7 +212,6 @@ export const apply: PluginModule["apply"] = (ctx) => {
         input,
         {
           agent,
-          pubkey: pubkeyOf(agent),
           session,
           ...(conversation && { conversation: conversationOf(conversation) }),
           ...hookTurn(host, input, session, claudeTurn),

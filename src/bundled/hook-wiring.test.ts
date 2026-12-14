@@ -111,7 +111,7 @@ it.each(["claude", "codex", "pi"] as const)(
 );
 
 it.each(["claude", "codex"] as const)(
-  "gives %s hooks the agent's pubkey and the turn's conversation",
+  "gives %s hooks the turn's conversation",
   async (name) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux");
     const dispatchHook = vi.fn(
@@ -150,17 +150,15 @@ it.each(["claude", "codex"] as const)(
     expect(dispatchHook.mock.calls.map((call) => call[3])).toEqual([
       {
         agent,
-        pubkey: "a".repeat(64),
         session: "session",
         conversation: { channelId: "channel", root: "root" },
       },
       {
         agent,
-        pubkey: "a".repeat(64),
         session: "session",
         conversation: { channelId: "channel" },
       },
-      { agent, pubkey: "a".repeat(64), session: "session" },
+      { agent, session: "session" },
     ]);
   },
 );

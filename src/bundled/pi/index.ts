@@ -42,7 +42,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
           typeKey,
           event,
           input,
-          { agent, pubkey: pubkeyOf(agent), session },
+          { agent, session },
           {
             accepts: (output) => output != null,
             milliseconds: 25000,

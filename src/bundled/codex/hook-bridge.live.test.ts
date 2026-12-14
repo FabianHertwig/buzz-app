@@ -256,7 +256,7 @@ it.skipIf(!binary).each([false, true])(
             },
           ],
           input,
-          { agent: "fixture", pubkey: "fixture", session },
+          { agent: "fixture", session },
           (output) =>
             !!output &&
             typeof output === "object" &&

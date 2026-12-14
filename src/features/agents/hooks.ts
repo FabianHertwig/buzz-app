@@ -10,8 +10,6 @@ export type AgentTurnEntry = Readonly<{
 /** Trusted routing supplied by the harness adapter, never by hook input. */
 export type AgentHookContext = Readonly<{
   agent: string;
-  /** The agent's public key. */
-  pubkey: string;
   session: string;
   /** The Buzz conversation the turn is in: a channel and, in a thread, its
    * root. Absent for a one-off turn and harnesses that don't say. */

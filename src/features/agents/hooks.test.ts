@@ -83,7 +83,7 @@ it("isolates callback errors while preserving ordered native decisions", async (
     dispatchAgentHooks(
       hooks,
       {},
-      { agent: "a", pubkey: "a", session: "s" },
+      { agent: "a", session: "s" },
       (value) => value != null,
       1000,
     ),
@@ -94,7 +94,7 @@ it("isolates callback errors while preserving ordered native decisions", async (
     dispatchAgentHooks(
       hooks,
       {},
-      { agent: "a", pubkey: "a", session: "s" },
+      { agent: "a", session: "s" },
       (value) => value != null,
       1000,
     ),
@@ -129,7 +129,7 @@ it("shares one dispatch deadline and starts no callbacks after it", async () => 
     const result = dispatchAgentHooks(
       hooks,
       {},
-      { agent: "a", pubkey: "a", session: "s" },
+      { agent: "a", session: "s" },
       (value) => value != null,
       2500,
     );
@@ -175,7 +175,7 @@ it("composes only the winning response with its registered plugin source", async
     dispatchAgentHooks(
       hooks,
       {},
-      { agent: "a", pubkey: "a", session: "s" },
+      { agent: "a", session: "s" },
       (value) => value != null,
       1000,
       compose,
@@ -191,7 +191,7 @@ it("composes only the winning response with its registered plugin source", async
     dispatchAgentHooks(
       [],
       {},
-      { agent: "a", pubkey: "a", session: "s" },
+      { agent: "a", session: "s" },
       () => true,
       1000,
       compose,

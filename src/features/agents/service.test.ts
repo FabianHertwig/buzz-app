@@ -28258,7 +28258,7 @@ it("lets an installed harness dispatch only its own hooks through the plugin API
     hooks: { events: ["BeforeTool"] },
   });
   const input = { tool: "shell" };
-  const context = { agent: "agent", pubkey: "agent", session: "session" };
+  const context = { agent: "agent", session: "session" };
   const calls: string[] = [];
   const scope = ctx.extend({
     pluginOwner: {
