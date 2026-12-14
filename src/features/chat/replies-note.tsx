@@ -97,6 +97,7 @@ export function RepliesNote({
             variant="quiet"
             size="sm"
             disabled={busy}
+            focusableWhenDisabled
             onClick={() => answer("keep")}
           >
             Keep here
@@ -105,6 +106,7 @@ export function RepliesNote({
             variant="subtle"
             size="sm"
             disabled={busy}
+            focusableWhenDisabled
             onClick={() => answer("thread")}
           >
             Use threads
