@@ -46,6 +46,9 @@ export type ComposerToolProps = Readonly<{
         recipients: readonly Readonly<{ pubkey: string; name: string }>[];
         /** True while inline mentions alone decide, as when the draft opens with one, so picks edit them. */
         named: boolean;
+        /** The recipients are the agents who reply in a shared chat, not
+         * everyone the message reaches. */
+        replies?: true;
         only(
           recipients: readonly Readonly<{ pubkey: string; name: string }>[],
         ): void;

@@ -858,23 +858,26 @@ function Composer({
   const agentChoices = inviteAgents || solo;
   // A thread keeps the channel's own tagging.
   const agentRoute = requestedAgentRoute && !threadRootId;
+  // The pill and the untagged notice both need to tell agents from people.
+  const readsAgents = agentRoute || !!untaggedNotice;
   const routeProfiles = useSyncExternalStore(
-    agentRoute ? session.profiles.subscribe : noSubscription,
+    readsAgents ? session.profiles.subscribe : noSubscription,
     session.profiles.snapshot,
     session.profiles.snapshot,
   );
   const routeLibrary = useSyncExternalStore(
-    agentRoute ? session.agentChoices.subscribe : noSubscription,
+    readsAgents ? session.agentChoices.subscribe : noSubscription,
     session.agentChoices.snapshot,
     session.agentChoices.snapshot,
   );
   /** Who may stand in the pill: known agents. An unread profile is a person,
    * tagged in the text and notified, until it reads as an agent. */
-  const routeAgents = useMemo(
+  const knownAgents = useMemo(
     () =>
-      agentRoute ? knownAgentPubkeys(routeProfiles, routeLibrary) : undefined,
-    [agentRoute, routeProfiles, routeLibrary],
+      readsAgents ? knownAgentPubkeys(routeProfiles, routeLibrary) : undefined,
+    [readsAgents, routeProfiles, routeLibrary],
   );
+  const routeAgents = agentRoute ? knownAgents : undefined;
   // A top-level composer whose page supplies no default takes the first
   // plugin's (see ComposerDefault), ahead of the viewer's latest message. A
   // workspace's main composer, thread or not, takes the workspace's instead.
@@ -1919,145 +1922,154 @@ function Composer({
     writeView(scope, pillKey, []);
     setReplacedKey(draftKey);
   };
-  const audience = routing
-    ? {
-        recipients: addressed,
-        named: tagsDecide,
-        only(people: readonly MentionRecipient[]) {
-          if (!people.length) return;
-          const team = people.map(({ pubkey, name }) => ({ pubkey, name }));
-          // While tags in the text decide, a team replaces those tags, as a
-          // pick edits them. Otherwise it replaces the toolbar's agents, and
-          // tags further in the text still join them.
-          if (!tagsDecide) choose(team);
-          else {
-            if (
-              !replaceRecipients([
-                ...team,
-                ...recipients.filter((person) => referenced(person.pubkey)),
-              ])
-            )
-              return;
-            // Once the team's tags no longer open the text, they would join
-            // the toolbar's agents; the team becomes those agents, so the
-            // pick still reaches the team alone.
-            const now = valueRef.current;
-            if (
-              !soloAudience<MentionRecipient>(
-                now.text,
-                now.recipients.filter((person) => !referenced(person.pubkey)),
-                [],
-                () => true,
-              ).opensWithTag
-            )
-              choose(team);
-          }
-          // Typing resumes in the draft, at its caret.
-          input.current?.focus();
-        },
-        toggle({ pubkey, name }: MentionRecipient) {
-          // The menu offers agents only: a reference never joins the route.
-          if (referenced(pubkey)) return;
-          // A tag in the text is removed from the text, wherever it is, and
-          // from the toolbar's agents if it is there too.
-          if (!tagsDecide && named.some((person) => person.pubkey === pubkey)) {
-            // The toolbar keeps at least one agent: with no other tag to
-            // address the draft, its only agent stays, and so does its tag.
-            if (
-              !agentRoute &&
-              routed.length === 1 &&
-              routed[0]?.pubkey === pubkey &&
-              !named.some((person) => person.pubkey !== pubkey)
-            )
-              return;
-            if (
-              !input.current?.replaceRecipients(
-                recipients.filter((person) => person.pubkey !== pubkey),
+  // A chat with no agent to reply shows the plain mention button: agents are
+  // tagged in the text, and join the pill from there.
+  const audience =
+    routing && !(agentRoute && !addressed.length)
+      ? {
+          recipients: addressed,
+          named: tagsDecide,
+          ...(agentRoute ? { replies: true as const } : {}),
+          only(people: readonly MentionRecipient[]) {
+            if (!people.length) return;
+            const team = people.map(({ pubkey, name }) => ({ pubkey, name }));
+            // While tags in the text decide, a team replaces those tags, as a
+            // pick edits them. Otherwise it replaces the toolbar's agents, and
+            // tags further in the text still join them.
+            if (!tagsDecide) choose(team);
+            else {
+              if (
+                !replaceRecipients([
+                  ...team,
+                  ...recipients.filter((person) => referenced(person.pubkey)),
+                ])
               )
-            )
+                return;
+              // Once the team's tags no longer open the text, they would join
+              // the toolbar's agents; the team becomes those agents, so the
+              // pick still reaches the team alone.
+              const now = valueRef.current;
+              if (
+                !soloAudience<MentionRecipient>(
+                  now.text,
+                  now.recipients.filter((person) => !referenced(person.pubkey)),
+                  [],
+                  () => true,
+                ).opensWithTag
+              )
+                choose(team);
+            }
+            // Typing resumes in the draft, at its caret.
+            input.current?.focus();
+          },
+          toggle({ pubkey, name }: MentionRecipient) {
+            // The menu offers agents only: a reference never joins the route.
+            if (referenced(pubkey)) return;
+            // A tag in the text is removed from the text, wherever it is, and
+            // from the toolbar's agents if it is there too.
+            if (
+              !tagsDecide &&
+              named.some((person) => person.pubkey === pubkey)
+            ) {
+              // The toolbar keeps at least one agent: with no other tag to
+              // address the draft, its only agent stays, and so does its tag.
+              if (
+                !agentRoute &&
+                routed.length === 1 &&
+                routed[0]?.pubkey === pubkey &&
+                !named.some((person) => person.pubkey !== pubkey)
+              )
+                return;
+              if (
+                !input.current?.replaceRecipients(
+                  recipients.filter((person) => person.pubkey !== pubkey),
+                )
+              )
+                return;
+              completion.invalidate();
+              if (routed.some((person) => person.pubkey === pubkey)) {
+                if (routed.length > 1)
+                  choose(routed.filter((person) => person.pubkey !== pubkey));
+                else if (
+                  agentRoute ||
+                  named.some((person) => person.pubkey !== pubkey)
+                )
+                  setAside();
+              }
               return;
-            completion.invalidate();
-            if (routed.some((person) => person.pubkey === pubkey)) {
-              if (routed.length > 1)
-                choose(routed.filter((person) => person.pubkey !== pubkey));
-              else if (
-                agentRoute ||
-                named.some((person) => person.pubkey !== pubkey)
+            }
+            // While tags in the text decide, a pick edits those tags, so it
+            // always changes who gets the message. Focus and the caret stay
+            // put, and only an added agent must be admissible.
+            if (tagsDecide) {
+              if (!recipients.some((person) => person.pubkey === pubkey)) {
+                keepProseCaret(
+                  (at) =>
+                    insert(`@${name} `, { pubkey, name }, at, undefined, false),
+                  false,
+                );
+                return;
+              }
+              const others = named.filter((person) => person.pubkey !== pubkey);
+              // Without another tag the toolbar's agents address the draft
+              // again, so its only agent stays, and so does its tag.
+              if (
+                !others.length &&
+                routed.length === 1 &&
+                routed[0]?.pubkey === pubkey
+              )
+                return;
+              if (
+                !input.current?.replaceRecipients(
+                  recipients.filter((person) => person.pubkey !== pubkey),
+                )
+              )
+                return;
+              completion.invalidate();
+              // Once no tag opens the text, the tags left would join the
+              // toolbar's agents; set those aside, so the message still goes
+              // to whoever was shown, less the removed agent.
+              const now = valueRef.current;
+              const stillNamed = now.recipients.filter(
+                (person) => !referenced(person.pubkey),
+              );
+              if (
+                stillNamed.length &&
+                !soloAudience<MentionRecipient>(
+                  now.text,
+                  stillNamed,
+                  [],
+                  () => true,
+                ).opensWithTag
               )
                 setAside();
+              else if (routed.some((person) => person.pubkey === pubkey)) {
+                // The tags left still open the text, but the pill must lose
+                // the agent too, or a word typed before them brings it back.
+                if (routed.length > 1)
+                  choose(routed.filter((person) => person.pubkey !== pubkey));
+                else if (stillNamed.length) setAside();
+              }
+              return;
             }
-            return;
-          }
-          // While tags in the text decide, a pick edits those tags, so it
-          // always changes who gets the message. Focus and the caret stay
-          // put, and only an added agent must be admissible.
-          if (tagsDecide) {
-            if (!recipients.some((person) => person.pubkey === pubkey)) {
-              keepProseCaret(
-                (at) =>
-                  insert(`@${name} `, { pubkey, name }, at, undefined, false),
-                false,
+            if (!routed.some((person) => person.pubkey === pubkey)) {
+              // An added agent replaces any the message can no longer reach,
+              // which the menu cannot uncheck.
+              const admitted = admits();
+              const reachable = routed.filter(
+                (person) =>
+                  admitted(person.pubkey) && !referenced(person.pubkey),
               );
-              return;
-            }
-            const others = named.filter((person) => person.pubkey !== pubkey);
-            // Without another tag the toolbar's agents address the draft
-            // again, so its only agent stays, and so does its tag.
-            if (
-              !others.length &&
-              routed.length === 1 &&
-              routed[0]?.pubkey === pubkey
-            )
-              return;
-            if (
-              !input.current?.replaceRecipients(
-                recipients.filter((person) => person.pubkey !== pubkey),
-              )
-            )
-              return;
-            completion.invalidate();
-            // Once no tag opens the text, the tags left would join the
-            // toolbar's agents; set those aside, so the message still goes
-            // to whoever was shown, less the removed agent.
-            const now = valueRef.current;
-            const stillNamed = now.recipients.filter(
-              (person) => !referenced(person.pubkey),
-            );
-            if (
-              stillNamed.length &&
-              !soloAudience<MentionRecipient>(
-                now.text,
-                stillNamed,
-                [],
-                () => true,
-              ).opensWithTag
-            )
-              setAside();
-            else if (routed.some((person) => person.pubkey === pubkey)) {
-              // The tags left still open the text, but the pill must lose
-              // the agent too, or a word typed before them brings it back.
-              if (routed.length > 1)
-                choose(routed.filter((person) => person.pubkey !== pubkey));
-              else if (stillNamed.length) setAside();
-            }
-            return;
-          }
-          if (!routed.some((person) => person.pubkey === pubkey)) {
-            // An added agent replaces any the message can no longer reach,
-            // which the menu cannot uncheck.
-            const admitted = admits();
-            const reachable = routed.filter(
-              (person) => admitted(person.pubkey) && !referenced(person.pubkey),
-            );
-            if (reachable.length < 32) choose([...reachable, { pubkey, name }]);
-          } else if (routed.length > 1)
-            choose(routed.filter((person) => person.pubkey !== pubkey));
-          // Tags still address the draft, so its last agent can go. An agent
-          // pill may always be emptied.
-          else if (agentRoute || named.length) setAside();
-        },
-      }
-    : undefined;
+              if (reachable.length < 32)
+                choose([...reachable, { pubkey, name }]);
+            } else if (routed.length > 1)
+              choose(routed.filter((person) => person.pubkey !== pubkey));
+            // Tags still address the draft, so its last agent can go. An agent
+            // pill may always be emptied.
+            else if (agentRoute || named.length) setAside();
+          },
+        }
+      : undefined;
   const editLocked = useListedChannel(
     listed,
     channelId,
@@ -3349,7 +3361,7 @@ function Composer({
   );
   const standingAgents = useStandingAgents(session, scope);
   const lastAgents = useSyncExternalStore(subscribeAgents, () => {
-    if (!seekingAgents || defaultMention) return undefined;
+    if (!seekingAgents || (defaultMention && !agentRoute)) return undefined;
     const history = session.channels.window?.(channelId);
     // The history decides before any stand-in does.
     if (
@@ -3371,12 +3383,13 @@ function Composer({
       replaced ? [] : (history?.rows ?? []),
       (key) => admitted(key) && !referenced(key),
       firstAvailable(standingAgents, session.agentChoices.snapshot())?.pubkey,
-      standingAgents.settled,
+      // A chat keeps only agents its messages tagged: none stands in.
+      standingAgents.settled && !agentRoute,
     ).join(",");
   });
   const seededAgents: readonly MentionRecipient[] = !routing
     ? []
-    : defaultMention
+    : defaultMention && !agentRoute
       ? mentionAdmission(
           session,
           channelId,
@@ -5091,7 +5104,8 @@ function Composer({
         {active &&
         untaggedNotice &&
         !editing.target &&
-        !addressed.length &&
+        // Only an agent replies: tagging people alone still shows it.
+        !addressed.some((person) => knownAgents?.has(person.pubkey)) &&
         !value.pending?.length
           ? untaggedNotice
           : null}

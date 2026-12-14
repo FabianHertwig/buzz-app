@@ -403,7 +403,8 @@ export function ConversationComposer(props: Own<MessageComposerProps>) {
           }
         : {})}
       chatPresentation={shared.chatPresentation}
-      // A new chat's pill says which agents answer; people are tagged inline.
+      // A started chat keeps the agents its messages tagged, as Solo does,
+      // outside the text; people are tagged inline.
       agentRoute={chat}
       {...(replies.ask
         ? {

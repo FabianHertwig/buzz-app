@@ -309,10 +309,10 @@ export function MentionPicker({
                 size="toolbar"
                 ref={trigger}
                 type="button"
-                aria-label={`Sending to ${audience.recipients
-                  .map((person) => person.name)
-                  .join(", ")}. Change agents`}
-                title="Change agents"
+                aria-label={audienceLabel(audience)}
+                title={
+                  audience.replies ? audienceLabel(audience) : "Change agents"
+                }
                 icon={<CaretDownIcon size={16} aria-hidden="true" />}
               />
             ) : audience ? (
@@ -324,11 +324,12 @@ export function MentionPicker({
                 type="button"
                 aria-label={
                   audience.recipients.length
-                    ? `Sending to ${audience.recipients
-                        .map((person) => person.name)
-                        .join(", ")}. Change agents`
+                    ? audienceLabel(audience)
                     : "Choose agent"
                 }
+                {...(audience.replies && audience.recipients.length
+                  ? { title: audienceLabel(audience) }
+                  : {})}
               >
                 <AvatarStack
                   size="small"
@@ -616,4 +617,18 @@ export function MentionPicker({
       </fieldset>
     </PopoverRoot>
   );
+}
+
+/** Names the audience trigger. In a shared chat its agents are who replies,
+ * not everyone the message reaches. */
+function audienceLabel(
+  audience: NonNullable<ComposerToolProps["audience"]>,
+): string {
+  const names = audience.recipients.map((person) => person.name);
+  if (!audience.replies) return `Sending to ${names.join(", ")}. Change agents`;
+  const listed =
+    names.length <= 2
+      ? names.join(" and ")
+      : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
+  return `${listed} ${names.length === 1 ? "replies" : "reply"}. Change agents`;
 }
