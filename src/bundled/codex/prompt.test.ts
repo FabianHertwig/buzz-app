@@ -28,19 +28,15 @@ it("permits the runtime's agent CLI provider without credential or owner fallbac
     { name: "Codex", pubkey: "b".repeat(64) },
     base("thread"),
   );
-  expect(instructions).toContain("Prefer these tools for Buzz operations.");
-  expect(instructions).toContain("You may use the buzz CLI");
-  expect(instructions).toContain("agent-specific BUZZ_CREDENTIAL_PROVIDER");
-  expect(instructions).toContain(
-    "use the available Buzz tools or report the blocker",
+  expect(instructions).toMatch(
+    /Buzz CLI.*agent-specific BUZZ_CREDENTIAL_PROVIDER/,
   );
-  expect(instructions).toContain(
-    "Do not look for credentials, read private keys",
+  expect(instructions).toMatch(
+    /Never .*Buzz CLI credentials.*Buzz private keys.*change the provider.*pair the CLI as your owner/,
   );
-  expect(instructions).toContain(
-    "change the provider, or pair the CLI as your owner",
+  expect(instructions).not.toMatch(
+    /(?:never|do not) (?:look for|seek) credentials/i,
   );
-  expect(instructions).not.toContain("Do not invoke the buzz CLI");
 });
 
 it("tells a turn a mention starts what it owes the mention, and a wake's turn nothing of the kind", () => {

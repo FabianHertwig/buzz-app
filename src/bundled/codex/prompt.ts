@@ -37,13 +37,16 @@ export type Conversation = {
 };
 export const rootOf = (event: EventData) =>
   threadReference(event)?.rootId ?? event.id;
+export const buzzCliRule =
+  "Use the Buzz CLI only with the agent-specific BUZZ_CREDENTIAL_PROVIDER. Never seek Buzz CLI credentials, read Buzz private keys, change the provider, or pair the CLI as your owner. If unavailable or denied, use Buzz tools or report the blocker.";
+
 export function developerInstructions(
   agent: Pick<AgentHandle, "name" | "pubkey">,
   /** The base prompt, composed for the thread. */
   base: string,
 ) {
   return `You are ${agent.name} (pubkey ${agent.pubkey}), a coding agent in Buzz.
-The buzz namespace provides the shared Buzz tools, including messages, reactions, reads, uploads, canvas, and encrypted memory. Prefer these tools for Buzz operations. You may use the buzz CLI through the agent-specific BUZZ_CREDENTIAL_PROVIDER supplied by the runtime to this thread's shell commands. The host handles access and signing as this agent without exposing private keys. If that provider is unavailable or refuses an operation, use the available Buzz tools or report the blocker. Do not look for credentials, read private keys, change the provider, or pair the CLI as your owner. Use Codex's native coding tools in the workspace.
+The buzz namespace provides the shared Buzz tools, including messages, reactions, reads, uploads, canvas, and encrypted memory. Prefer these tools for Buzz operations. ${buzzCliRule} Use Codex's native coding tools in the workspace.
 
 ${base}`;
 }
