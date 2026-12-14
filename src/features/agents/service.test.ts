@@ -6201,6 +6201,40 @@ it("counts a queued mention as work until custody elsewhere drops it", async () 
   }
 });
 
+it("stops counting a queued guarded wake as work once it is aborted", async () => {
+  const f = await setup({ supportsGuardedWake: true });
+  const claimStarted = runnerGate();
+  const claim = runnerGate<boolean>();
+  const abort = new AbortController();
+  try {
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await vi.waitFor(() => expect(f.native.claim).toHaveBeenCalledWith(bot, 0));
+    // The wake's own drain asks for custody again; hold that claim.
+    f.native.claim.mockImplementationOnce(async () => {
+      claimStarted.resolve(undefined);
+      return claim.promise;
+    });
+    const result = f.plugin.agents.wake(
+      bot,
+      { channel, root: "e".repeat(64), text: "Check current work" },
+      { signal: abort.signal, current: () => true },
+    );
+    await claimStarted.promise;
+    expect(f.service.work.workingCount()).toBe(1);
+    abort.abort();
+    await expect(result).resolves.toEqual({
+      status: "dropped",
+      reason: "aborted",
+    });
+    // The claim is still held, so drain cannot recount for it.
+    expect(f.service.work.workingCount()).toBe(0);
+    expect(f.run).not.toHaveBeenCalled();
+  } finally {
+    claim.resolve(false);
+    await f.ctx.fiber.dispose();
+  }
+});
+
 it.each([false, new Error("Custody unavailable")])(
   "rechecks native custody before an immediate session mutation: %s",
   async (denied) => {

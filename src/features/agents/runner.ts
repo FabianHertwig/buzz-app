@@ -1140,7 +1140,11 @@ export class AgentRunners {
           signal.removeEventListener("abort", cancel);
         if (result.status === "dropped") {
           const index = runner.queues.mention.indexOf(job);
-          if (index >= 0) runner.queues.mention.splice(index, 1);
+          if (index >= 0) {
+            runner.queues.mention.splice(index, 1);
+            // A drain waiting on custody would recount only once it settles.
+            this.noteWorking();
+          }
           job.work?.remove();
         }
         resolve(result);
