@@ -1,5 +1,6 @@
 import { LEGACY_PLUGIN_ID, PLUGIN_ID } from "../bundled/docs/links";
 import { migrateAgentFlag } from "./migrate-agent-flag";
+import legacyDefaults from "./legacy-defaults.json";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import type {
   Catalog,
@@ -10,6 +11,10 @@ import type {
 
 export const desktop = isTauri();
 const storageKey = "buzzodz.plugins.v1";
+// Set once saved flags hold only explicit choices. It lives outside the
+// settings record because older releases rewrite that record without unknown
+// fields.
+const choicesOnlyKey = "buzzodz.plugins.v1.choices-only";
 
 export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
   function webCatalog(reset = false): StorageResult {
@@ -20,12 +25,7 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
     };
     try {
       const raw = localStorage.getItem(storageKey);
-      const existing =
-        !reset &&
-        (raw !== null ||
-          Object.keys(localStorage).some((key) =>
-            /^buzz-client\.v1:[a-f0-9]{64}$/.test(key),
-          ));
+      const marked = localStorage.getItem(choicesOnlyKey) !== null;
       const flags: Record<string, boolean> = {};
       if (raw !== null && !reset) {
         const value: unknown = JSON.parse(raw);
@@ -57,15 +57,29 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
           }
         } else throw new Error("Invalid browser plugin settings");
       }
-      for (const plugin of catalog.plugins) {
-        const id = plugin.manifest.id;
-        flags[id] ??=
-          (plugin.enabled && !(existing && id === "buzz.bestie")) ||
-          (existing && (id === "buzz.reminders" || id === "buzz.workflows"));
-        plugin.enabled = flags[id];
+      if (!marked && !reset) {
+        const existing =
+          raw !== null ||
+          Object.keys(localStorage).some((key) =>
+            /^buzz-client\.v1:[a-f0-9]{64}$/.test(key),
+          );
+        const legacy: Partial<Record<string, boolean>> = existing
+          ? legacyDefaults
+          : {};
+        // Earlier releases saved every plugin's state, so a saved value that
+        // matches the current default can't be told apart from no choice.
+        for (const plugin of catalog.plugins) {
+          const id = plugin.manifest.id;
+          const saved = flags[id] ?? legacy[id];
+          if (saved === undefined || saved === plugin.enabled) delete flags[id];
+          else flags[id] = saved;
+        }
       }
+      for (const plugin of catalog.plugins)
+        plugin.enabled = flags[plugin.manifest.id] ?? plugin.enabled;
       const saved = JSON.stringify({ version: 3, enabled: flags });
       if (saved !== raw) localStorage.setItem(storageKey, saved);
+      if (!marked) localStorage.setItem(choicesOnlyKey, "1");
     } catch (error) {
       return { status: "recovery", reason: String(error), canReset: true };
     }
@@ -96,18 +110,12 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
       throw new Error("Bundled plugins can only be enabled or disabled");
     if (id === "buzz.channels" && action === "disable")
       throw new Error("Channels is required and cannot be disabled");
-    localStorage.setItem(
-      storageKey,
-      JSON.stringify({
-        version: 3,
-        enabled: Object.fromEntries(
-          catalog.plugins.map((plugin) => [
-            plugin.manifest.id,
-            plugin.manifest.id === id ? action === "enable" : plugin.enabled,
-          ]),
-        ),
-      }),
-    );
+    // The catalog read above normalized the saved choices.
+    const { enabled } = JSON.parse(localStorage.getItem(storageKey) ?? "") as {
+      enabled: Record<string, boolean>;
+    };
+    enabled[id] = action === "enable";
+    localStorage.setItem(storageKey, JSON.stringify({ version: 3, enabled }));
     return webCatalog();
   }
   async function recoverSettings(): Promise<StorageResult> {
@@ -153,7 +161,11 @@ export function createPluginStorage(bundledCatalog: () => Catalog["plugins"]) {
             path: scope?.path,
             checkOnly: true,
           }),
-        url: (url, sha256) => invoke("plugin_import_url", { url, sha256 }),
+        url: (url, sha256, reviewedUpdate) =>
+          invoke(
+            "plugin_import_url",
+            reviewedUpdate ? { url, sha256, reviewedUpdate } : { url, sha256 },
+          ),
         install: (token, path) =>
           invoke("plugin_import_install", { token, path }),
         discard: (token) => invoke("plugin_import_discard", { token }),

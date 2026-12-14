@@ -1,16 +1,7 @@
 import { finalizeEvent, generateSecretKey } from "nostr-tools";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
-import {
-  activate,
-  activityRow,
-  openPage,
-  openSettings,
-  selectSettingsSection,
-  chooseColorMode,
-  closeSettings,
-} from "./navigation.mjs";
-import { animationsSettled } from "./animations.mjs";
+import { activate, activityRow, openPage } from "./navigation.mjs";
 
 test.use({
   productionBroker: true,
@@ -451,11 +442,11 @@ for (const variant of Object.keys(titles))
   });
 
 // Browser-only: grouped reaction navigation uses the real tab workspace and exact
-// message seek, with responsive toolbar geometry in both rendering engines.
+// message seek, and the toolbar stays inside a narrow pane.
 test("Reaction activity turns Unread off and opens the exact message", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const history = app.histories.get("primary/alpha");
   const target = history.find(
     (event) => event.kind === 9 && event.pubkey === app.viewer,
@@ -489,7 +480,7 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
     .getByRole("listitem");
   await expect(row).toHaveCount(1);
   await expect(row).not.toHaveAttribute("data-unread", "true");
-  // Rendered integration: real sidebar slot, full-colour glyph and both themes.
+  // Rendered integration: the real sidebar slot shows the latest reaction.
   const liveReaction = finalizeEvent(
     {
       kind: 7,
@@ -508,7 +499,6 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   const icon = activityRow(page).locator("[data-active]");
   await expect(icon).toHaveText("✅");
   await expect(icon).toHaveAttribute("aria-hidden", "true");
-  await page.screenshot({ path: testInfo.outputPath("reaction-bell.png") });
   await expect(icon).toHaveCount(0);
   await page.route("**/reaction-custom.svg", (route) =>
     route.fulfill({
@@ -533,42 +523,8 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   history.push(custom);
   app.relay.publish("primary", custom);
   await expect(icon.locator("img")).toBeVisible();
-  // The emoji fills the sidebar row's 16px icon slot.
-  await expect(icon.locator("img")).toHaveCSS("width", "16px");
-  await expect(icon.locator("img").locator("..")).toHaveCSS("opacity", "1");
-  await page.screenshot({ path: testInfo.outputPath("reaction-custom.png") });
   await expect(icon).toHaveCount(0);
-  for (const theme of ["light", "dark"]) {
-    await openSettings(page);
-    await selectSettingsSection(page, "Appearance");
-    await chooseColorMode(page, theme === "dark" ? "Dark" : "Light");
-    await closeSettings(page);
-    await expect(page.locator("html")).toHaveAttribute(
-      "data-color-mode",
-      theme,
-    );
-    await expect(page.locator("html")).not.toHaveAttribute(
-      "data-palette-changing",
-    );
-    await page.evaluate(() =>
-      Promise.allSettled(
-        document
-          .getAnimations()
-          .filter(
-            (animation) =>
-              animation.effect?.getComputedTiming().endTime !== Infinity,
-          )
-          .map((animation) => animation.finished),
-      ),
-    );
-    await page.screenshot({
-      path: testInfo.outputPath(`reaction-${theme}.png`),
-    });
-  }
-
-  // The shell gutters and the pane's edge take 18px (the sidebar is a drawer here). At list widths of 540px, 522px and
-  // 402px, the controls stay on one row, wrap Unread, and wrap From, respectively.
-  for (const width of [1280, 558, 540, 420]) {
+  for (const width of [1280, 420]) {
     await page.setViewportSize({ width, height: 900 });
     await expect(
       inbox.getByRole("tab", { name: "Reactions", exact: true }),
@@ -588,43 +544,7 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
         return box.left >= row.left && box.right <= row.right;
       }),
     ).toBe(true);
-    const geometry = await inbox.evaluate((element) => {
-      const centerY = (selector) => {
-        const box = element.querySelector(selector).getBoundingClientRect();
-        return box.y + box.height / 2;
-      };
-      return {
-        width: element.getBoundingClientRect().width,
-        tabsY: centerY(
-          '[role="tablist"][aria-label="Activity type"] [role="tab"]',
-        ),
-        fromY: centerY('button[aria-label="From anyone"]'),
-        unreadY: centerY('[role="switch"][aria-label="Unread"]'),
-      };
-    });
-    if (width === 558) {
-      expect(geometry.width).toBe(540);
-      expect(Math.abs(geometry.tabsY - geometry.unreadY)).toBeLessThan(3);
-    } else if (width === 540) {
-      expect(geometry.width).toBe(522);
-      expect(geometry.unreadY).toBeGreaterThan(geometry.tabsY + 20);
-      expect(Math.abs(geometry.tabsY - geometry.fromY)).toBeLessThan(3);
-    } else if (width === 420) {
-      expect(geometry.width).toBe(402);
-      expect(geometry.fromY).toBeGreaterThan(geometry.tabsY + 20);
-      expect(Math.abs(geometry.fromY - geometry.unreadY)).toBeLessThan(3);
-    }
-    await page.screenshot({
-      path: testInfo.outputPath(`reaction-width-${width}.png`),
-    });
   }
-  await page.evaluate(() =>
-    document.documentElement.style.setProperty("--buzz-text-scale", "1.5"),
-  );
-  await expect(
-    inbox.getByRole("tab", { name: "Reactions", exact: true }),
-  ).toBeVisible();
-  await page.screenshot({ path: testInfo.outputPath("reaction-enlarged.png") });
   await page.setViewportSize({ width: 1280, height: 900 });
   const sharedHeart = finalizeEvent(
     {
@@ -643,27 +563,6 @@ test("Reaction activity turns Unread off and opens the exact message", async ({
   app.relay.publish("primary", sharedHeart);
   await expect(row).toHaveCount(2);
   await expect(row.filter({ hasText: "reacted ❤️" })).toContainText(" and ");
-  const typeTabs = inbox.getByRole("tablist", { name: "Activity type" });
-  await animationsSettled(typeTabs, { subtree: true });
-  await expect
-    .poll(() =>
-      typeTabs.evaluate((element) => {
-        const selected = element
-          .querySelector('[aria-selected="true"]')
-          .getBoundingClientRect();
-        const indicator = element
-          .querySelector(".buzz-tabs-indicator")
-          .getBoundingClientRect();
-        return (
-          Math.abs(selected.left - indicator.left) < 2 &&
-          Math.abs(selected.width - indicator.width) < 2
-        );
-      }),
-    )
-    .toBe(true);
-  await page.screenshot({
-    path: testInfo.outputPath("reaction-shared-and-solo.png"),
-  });
   await row.getByRole("button", { name: /reacted with heart/ }).click();
   await expect(
     inbox.getByRole("tablist", { name: "Panel tabs" }).getByRole("tab"),

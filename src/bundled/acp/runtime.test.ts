@@ -4,6 +4,7 @@ import type { SectionChoices } from "../../features/agent-harness/sections/choic
 import { describe, expect, it, vi } from "vitest";
 import { modelCache, picks } from "./models";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
+import { actualTurnNotes } from "../../features/agents/mention-context";
 import type { Delivery } from "../../features/agents/service";
 import type { Host } from "../../features/host/service";
 import type { RelayData } from "../../features/relay/service";
@@ -1491,6 +1492,49 @@ describe("AcpRuntime", () => {
       expect(harness?.turns[1]?.text).not.toContain("@Opal late b");
       expect(localOwed(two.storage, self).get(channel)).not.toContain(b.id);
     });
+  });
+
+  it("adds startup context when ACP opens the mention's root despite host placement", async () => {
+    const config = await confirmed({ scope: "channel" });
+    const { agent, fake, deliver, sync, published, runtime } = setup({
+      hold: true,
+    });
+    sync(config);
+    const earlier = message("1", "@Opal one");
+    const asked = message("2", "@Opal summarize the result");
+    const withStartup = {
+      ...agent,
+      [actualTurnNotes]: (
+        noteChannel: string,
+        noteRoot: string | undefined,
+        replyRoot: string,
+      ) =>
+        noteChannel === channel &&
+        noteRoot === undefined &&
+        replyRoot === asked.id
+          ? ["Context for this request."]
+          : [],
+    };
+    try {
+      await deliver(asked, config, undefined, {
+        place: { channel, root: earlier.id },
+        placement: { root: earlier.id },
+        agent: withStartup as unknown as Delivery["agent"],
+      }).run;
+      await vi.waitFor(() => expect(fake.harnesses[0]?.turns).toHaveLength(1));
+      const harness = fake.harnesses[0];
+      const turn = harness?.turns[0];
+      expect(turn?.text).toContain("Context for this request.");
+      await harness?.mcp(turn?.sessionId ?? "", "tools/call", {
+        name: "send",
+        arguments: { text: "summary", audience: "everyone" },
+      });
+      expect(
+        published.find((item) => item.content === "summary")?.tags,
+      ).toContainEqual(["e", asked.id, "", "reply"]);
+    } finally {
+      runtime.dispose();
+    }
   });
 
   it("stamps a pinned session's tool posts with its context size, in its own place", async () => {

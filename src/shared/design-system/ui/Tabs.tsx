@@ -369,7 +369,7 @@ function SegmentedIndicator({
 }
 
 /** One shared menu composes host actions and tab naming with close actions. */
-export function TabMenu({
+function TabMenu({
   label,
   actions,
   onClose,

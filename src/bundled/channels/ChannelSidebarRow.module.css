@@ -73,23 +73,37 @@
     opacity: 1;
     pointer-events: auto;
   }
+  .row[data-row-action]:not([data-action-menu-open], :has(:focus-visible))
+    :is([data-channel-row-action], [data-solo-row-action]) {
+    transition: opacity var(--sidebar-action-hover-timing, 0s);
+  }
+  .row[data-row-action="solo"] > [data-solo-shared] {
+    transition: visibility var(--sidebar-action-hover-duration, 0s) step-end;
+  }
   /* The revealed menu covers Shared. Separate rules: the build wraps a list of
      :has() selectors in :is(), and WebKit then restyles the whole document. */
   .row[data-action-menu-open] > [data-solo-shared] {
     visibility: hidden;
+    transition: none;
   }
   .row[data-row-action="solo"]:hover > [data-solo-shared] {
     visibility: hidden;
+    transition: none;
   }
   html[data-keyboard-navigation]
     .row[data-row-action]:has(:focus-visible)
     > [data-solo-shared] {
     visibility: hidden;
+    transition: none;
   }
-  /* Keep mask state stable at rest so hover fade triggers no layout pass. */
+  /* Restore the title and badges after the ellipsis has faded out. */
+  .row[data-row-action] .badges {
+    transition: transform var(--sidebar-action-hover-duration, 0s) step-end;
+  }
   /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
-  :where(.row[data-row-action] .select) :global(.navigation-item-label) {
-    mask-image: linear-gradient(black, black);
+  :where(.row[data-row-action]) .select :global(.navigation-item-label) {
+    transition: clip-path var(--sidebar-action-hover-duration, 0s) step-end
+      allow-discrete;
   }
   /* Keep badges in their usual column until the trailing menu appears.
      Shift with transform so hover triggers no layout pass. */
@@ -101,17 +115,19 @@
   ) {
     & .badges {
       transform: translateX(calc(-1 * var(--row-action-reserve)));
+      transition: none;
     }
     &:dir(rtl) .badges {
       transform: translateX(var(--row-action-reserve));
     }
     /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector; a class selector, not [class~=], because Chromium treats [class~=] as a class-attribute feature and this :has() rule would restyle every classed element in the sidebar on unread changes. */
     & .select :global(.navigation-item-label) {
-      mask-image: linear-gradient(
-        to left,
-        transparent var(--row-action-reserve),
-        black calc(var(--row-action-reserve) + var(--space-2))
-      );
+      clip-path: inset(0 var(--row-action-reserve) 0 0);
+      transition: none;
+    }
+    /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
+    &:dir(rtl) .select :global(.navigation-item-label) {
+      clip-path: inset(0 0 0 var(--row-action-reserve));
     }
   }
 }
@@ -211,6 +227,12 @@
   max-width: 100%;
   flex: 0 1 auto;
 }
+/* Beside panel buttons the name takes only the room left, so it truncates
+   before they do. */
+.nameContent:has(> .rowButtonSpace) .label {
+  flex: 1 1 0;
+  max-inline-size: max-content;
+}
 .row[data-ordinary] .label {
   color: var(--text-navigation-unread);
   font-weight: var(--type-weight-semibold);
@@ -263,4 +285,127 @@
 }
 .tileBadge [data-tile-unread-dot] {
   box-shadow: 0 0 0 1px var(--surface-panel);
+}
+/* A Team tile whose plugin group needs the viewer: a dot on the rim at the
+   bottom-right, where presence sits on a person's tile, clear of the count. */
+.tileAttention {
+  --tile-dot-offset: calc(
+    var(--space-1) +
+    (100% - 2 * var(--space-1)) *
+    0.146 -
+    0.25rem
+  );
+  position: absolute;
+  inset-block-end: var(--tile-dot-offset);
+  inset-inline-end: var(--tile-dot-offset);
+  inline-size: 0.5rem;
+  block-size: 0.5rem;
+  border-radius: 50%;
+  background: var(--surface-status-danger);
+  box-shadow: 0 0 0 2px var(--surface-panel);
+  pointer-events: none;
+}
+
+/* The selected row's panel buttons follow its name, after any Team-row
+   controls. The name's space and the buttons share this geometry, so the name
+   truncates before them. */
+.rowButtonSpace {
+  display: inline-flex;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  gap: var(--space-1);
+  visibility: hidden;
+}
+.rowButtonFace,
+.rowButtonSlot [data-row-button] {
+  padding-inline: var(--space-1) var(--space-2);
+}
+.rowButtonFace {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-row-gap);
+}
+/* A long label truncates, so the name stays readable at the narrowest
+   sidebar. Once the name is gone, the labels truncate further, down to the
+   plus, so the buttons never run over the row's actions or a Team row's
+   controls. The accessible name and tooltip stay the menu item's label. */
+.rowButtonFace,
+.rowButtonSlot [data-row-button] {
+  flex: 0 1 auto;
+  /* The plus alone: the icon box, its trailing edge and the padding. */
+  min-inline-size: calc(var(--space-4) + var(--space-half) + var(--space-2));
+  max-inline-size: 4.5rem;
+}
+.rowButtonText {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.rowButtonIcon {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  inline-size: var(--space-4);
+  block-size: var(--space-4);
+}
+/* The plus sits about 2px from its text: the icon box's trailing edge takes
+   back the row gap and the glyph's own inset. */
+.rowButtonIcon {
+  margin-inline-end: calc(
+    var(--space-half) -
+    var(--space-row-gap) -
+    var(--space-1)
+  );
+}
+.row > .rowButtonSlot {
+  position: absolute;
+  z-index: 2;
+  display: flex;
+  gap: var(--space-1);
+  translate: 0 -50%;
+}
+/* A translucent pill in the selected fill's ink, like the row controls on it. */
+.rowButtonSlot [data-row-button] {
+  --button-ink: var(--text-sidebar-selected);
+  --text-standard: var(--text-sidebar-selected);
+  --interaction-fill: color-mix(in srgb, var(--button-ink) 16%, transparent);
+  --interaction-hover: color-mix(in srgb, var(--button-ink) 24%, transparent);
+  --interaction-pressed: color-mix(in srgb, var(--button-ink) 32%, transparent);
+}
+@media (hover: hover) and (pointer: fine) {
+  /* Shown while the row is pointed at or holds keyboard focus. At rest the
+     name keeps its room and the buttons stay in the Tab order, like the row's
+     Actions. Separate rules: see the Shared rules above. */
+  .row .rowButtonSpace {
+    display: none;
+  }
+  .row > .rowButtonSlot {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .row:is(:hover, [data-action-menu-open]) .rowButtonSpace {
+    display: inline-flex;
+  }
+  .row:is(:hover, [data-action-menu-open]) > .rowButtonSlot {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  :where(html[data-keyboard-navigation])
+    .row:has(:focus-visible)
+    .rowButtonSpace {
+    display: inline-flex;
+  }
+  :where(html[data-keyboard-navigation])
+    .row:has(:focus-visible)
+    > .rowButtonSlot {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  /* The revealed actions cover the row's trailing edge: keep the buttons clear. */
+  .row[data-row-action] .rowButtonSpace {
+    margin-inline-end: calc(var(--row-action-reserve) + var(--space-1));
+  }
 }

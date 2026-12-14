@@ -1458,7 +1458,7 @@ it("keeps an agent's two communities' threads apart, each under its membership's
   await f.complete(0, "HERE");
   await vi.waitFor(() => expect(f.runtime.sessions(elsewhere)).toHaveLength(1));
   const saved = (key: string) =>
-    f.storage.get(`buzz.codex.sessions.v21:${scope}:${key}`);
+    f.storage.get(`buzz.codex.sessions.v22:${scope}:${key}`);
   expect(saved(pubkey)).toBeTruthy();
   expect(saved(elsewhere)).toBeTruthy();
   expect(f.runtime.conversations(pubkey)).toHaveLength(1);
@@ -6653,7 +6653,7 @@ it("lists readable saved conversations newest first from storage, and moves a st
   const channel = JSON.stringify(["channel", "channel"]);
   const elsewhere = JSON.stringify(["unlisted", root]);
   f.storage.set(
-    `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+    `buzz.codex.sessions.v22:${scope}:${pubkey}`,
     JSON.stringify({
       [channel]: { threadId: "before-timestamps", workspace: "/w" },
       [thread]: { threadId: "older", workspace: "/w", at: 1 },
@@ -6685,7 +6685,7 @@ it("lists readable saved conversations newest first from storage, and moves a st
   expect(latest?.at).toBeGreaterThan(2);
   const stored = Object.keys(
     JSON.parse(
-      f.storage.get(`buzz.codex.sessions.v21:${scope}:${pubkey}`) ?? "{}",
+      f.storage.get(`buzz.codex.sessions.v22:${scope}:${pubkey}`) ?? "{}",
     ),
   );
   expect(stored.at(-1)).toBe(latest?.key);
@@ -6697,7 +6697,7 @@ it("updates subscribed sessions for channel access changes and ignores message a
   const sessions = f.pluginSessions;
   if (!sessions) throw new Error("Expected Codex session registration");
   f.storage.set(
-    `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+    `buzz.codex.sessions.v22:${scope}:${pubkey}`,
     JSON.stringify({
       [JSON.stringify(["channel", root])]: {
         threadId: "saved",
@@ -6990,7 +6990,7 @@ it("offers the tools plugins add, runs them as the agent here, and starts a new 
     1,
   );
   const saved = JSON.parse(
-    f.storage.get(`buzz.codex.sessions.v21:${scope}:${pubkey}`) ?? "{}",
+    f.storage.get(`buzz.codex.sessions.v22:${scope}:${pubkey}`) ?? "{}",
   );
   expect(Object.values(saved)).toEqual([
     expect.objectContaining({ tools: expect.any(String) }),
@@ -9130,7 +9130,7 @@ describe("voice seats", () => {
   it("ends a seat on a thread from before sections were kept once the owner changes one, and goes on in a fresh thread", async () => {
     const f = await seated({}, (f) =>
       f.storage.set(
-        `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+        `buzz.codex.sessions.v22:${scope}:${pubkey}`,
         JSON.stringify({
           [JSON.stringify(["channel", "channel"])]: {
             threadId: "kept",
@@ -10003,7 +10003,7 @@ it("retries a refused first turn but requires New when an accepted remote rollou
 it("resumes the durably saved thread even when the host cache has no thread", async () => {
   const conversation = JSON.stringify(["channel", root]);
   const key = `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`;
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`;
   const durable = new Map([
     [key, JSON.stringify({ key: "durable-session", intent: "existing" })],
     [
@@ -10076,7 +10076,7 @@ it.each([
         JSON.stringify({ key: "durable-session", intent: "existing" }),
       ],
       [
-        `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`,
+        `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`,
         JSON.stringify({
           [conversation]: { threadId: "kept", workspace: "/guest/project" },
         }),
@@ -10197,7 +10197,7 @@ it("keeps restored history when the next turn is refused after a lost first resp
     `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`,
     JSON.stringify({ key: "restored", intent: "existing" }),
   );
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:restored`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:restored`;
   f.storage.set(
     savedKey,
     JSON.stringify({
@@ -10544,7 +10544,7 @@ it("keeps thread session context and defers its admission during New", async () 
 
 describe("a thread that keeps the base sections it started with", () => {
   const conversation = JSON.stringify(["channel", root]);
-  const bindings = `buzz.codex.sessions.v21:${scope}:${pubkey}`;
+  const bindings = `buzz.codex.sessions.v22:${scope}:${pubkey}`;
   const current = composeBase({ scope: "thread", place: "thread" });
   const context = (wire: Wire | undefined) =>
     Object.values(
@@ -12934,11 +12934,25 @@ it("ignores retained conversation folders for remote community admission", async
   }
 });
 
-it("starts a preparing community turn on a new app-server when Huddle speech will not stop", async () => {
+it("retakes a preparing turn's returned notes on a new app-server and leaves none for Retry", async () => {
   vi.stubGlobal("RTCPeerConnection", class {});
   const f = fixture();
   const d = f.delivery("typed in another conversation");
   const { config } = scoped(d);
+  const startupNote = "Context for this request only.";
+  const pending = [startupNote];
+  const delivery = {
+    ...d,
+    channelId: "other",
+    config,
+    agent: {
+      ...d.agent,
+      notes: () => pending.splice(0),
+      restoreNotes: (_channel: string, notes: readonly string[]) => {
+        pending.unshift(...notes);
+      },
+    },
+  };
   f.huddleChannels.add("room");
   const spawn = f.spawn.getMockImplementation();
   if (!spawn) throw new Error("Missing spawn fixture");
@@ -12953,12 +12967,22 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
   const preparing = deferred<void>();
   const core = deferred<string | null | undefined>();
   f.failing.add("turn/interrupt");
-  f.core.mockImplementationOnce(() => {
-    preparing.resolve();
-    return core.promise;
-  });
   try {
-    await f.runtime.run({ ...d, channelId: "other", config });
+    await f.runtime.run({ ...f.delivery("first typed request"), config });
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    f.core.mockImplementationOnce(() => {
+      preparing.resolve();
+      return core.promise;
+    });
+    // A steer can take the notes before Codex queues the same request as a turn.
+    f.failures.set("turn/steer", "no active turn to steer");
+    await f.runtime.run(delivery);
+    await vi.waitFor(() =>
+      expect(
+        inputText(f.sent.find((wire) => wire.method === "turn/steer")),
+      ).toContain(startupNote),
+    );
+    await f.complete(0, "");
     await preparing.promise;
     f.emit({
       method: "turn/started",
@@ -12966,10 +12990,34 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
     });
     core.resolve(undefined);
     await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
-    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-    expect(inputText(f.starts()[0])).toContain("typed in another conversation");
-    await f.complete(0, "");
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+    const restarted = f.starts()[1];
+    if (!restarted) throw new Error("Expected restarted turn");
+    expect(inputText(restarted)).toContain("typed in another conversation");
+    expect(inputText(restarted)).toContain(startupNote);
+
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: (restarted.params as { threadId: string }).threadId,
+        turn: {
+          id: "turn-2",
+          status: "failed",
+          error: { message: "Provider unavailable" },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(f.publish.mock.calls.at(-1)?.[0]).toMatchObject({
+        content: expect.stringContaining("Provider unavailable"),
+      }),
+    );
+    await f.runtime.run(delivery);
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+    expect(inputText(f.starts()[2])).not.toContain(startupNote);
+    await f.complete(2, "");
   } finally {
+    core.resolve(undefined);
     f.runtime.dispose();
     await connection.close();
   }
@@ -15510,7 +15558,7 @@ it("keeps the first observation of an item batched with the native start reply",
 it("lists an execution agent's conversations from one storage scan until agent storage changes", async () => {
   const conversation = JSON.stringify(["channel", root]);
   const pointer = `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`;
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`;
   const thread = (threadId: string) =>
     JSON.stringify({
       [conversation]: { threadId, workspace: "/guest/project" },

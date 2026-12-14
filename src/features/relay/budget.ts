@@ -73,6 +73,8 @@ export class ByteLru<T> {
     public maxBytes: number,
     /** Entries eviction takes last; the limits still hold. */
     private keep?: (key: string) => boolean,
+    /** `byteSize` of a value, computed more cheaply where the caller can. */
+    private measure: (value: T) => number = byteSize,
   ) {}
   /** Change both limits; shrinking evicts least recently used entries now. */
   resize(maxEntries: number, maxBytes: number) {
@@ -92,7 +94,7 @@ export class ByteLru<T> {
   peek(key: string) {
     return this.items.get(key)?.value;
   }
-  set(key: string, value: T, bytes = byteSize(value)): boolean {
+  set(key: string, value: T, bytes = this.measure(value)): boolean {
     this.delete(key);
     if (bytes > this.maxBytes || this.maxEntries < 1) return false;
     this.items.set(key, { value, bytes });
@@ -102,7 +104,7 @@ export class ByteLru<T> {
   }
   /** Add as the least recently used entry: when it does not fit, it is the
    * one evicted, never a newer one. */
-  setOldest(key: string, value: T, bytes = byteSize(value)): boolean {
+  setOldest(key: string, value: T, bytes = this.measure(value)): boolean {
     this.delete(key);
     if (bytes > this.maxBytes || this.maxEntries < 1) return false;
     this.items = new Map([[key, { value, bytes }], ...this.items]);
@@ -111,7 +113,7 @@ export class ByteLru<T> {
     return this.items.has(key);
   }
   /** Replace a present entry without making it the most recent. */
-  replace(key: string, value: T, bytes = byteSize(value)): boolean {
+  replace(key: string, value: T, bytes = this.measure(value)): boolean {
     const entry = this.items.get(key);
     if (!entry || bytes > this.maxBytes) {
       this.delete(key);

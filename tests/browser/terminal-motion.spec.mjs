@@ -4,6 +4,8 @@ import react from "@vitejs/plugin-react";
 import { fileURLToPath } from "node:url";
 import { watchPageErrors } from "./page-errors.mjs";
 
+test.use({ reducedMotion: "no-preference" });
+
 // Closing during entry must release the conversation space immediately.
 test("terminal drawer closes cleanly when toggled during entry", async ({
   page,
@@ -33,7 +35,6 @@ test("terminal drawer closes cleanly when toggled during entry", async ({
       exact: true,
     });
     const dock = page.locator("[data-panel-dock]");
-    await page.emulateMedia({ reducedMotion: "no-preference" });
     await launcher.click();
     await expect
       .poll(() =>

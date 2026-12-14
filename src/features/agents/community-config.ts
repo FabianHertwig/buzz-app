@@ -12,7 +12,6 @@ import {
   type Subject,
 } from "./agent-config";
 import {
-  ARTIFACT_KIND,
   type ArtifactType,
   artifactD,
   artifactOp,
@@ -336,7 +335,17 @@ export function agentConfigs(
   void refreshTeams();
 
   async function sidesIn(agent: ConfigAgent, channel: string) {
-    const which = agent.schema ? SIDES : (["instructions"] as const);
+    const settings = {
+      owner,
+      community,
+      subject: agent.pubkey,
+      channel,
+      type: SIDE_TYPE.settings,
+    };
+    const which =
+      agent.schema || store.hadVersion(settings)
+        ? SIDES
+        : (["instructions"] as const);
     return new Map(
       await Promise.all(
         which.map(async (side): Promise<[Side, WriteSide]> => {
@@ -418,12 +427,13 @@ export function agentConfigs(
     const member = await channels.addMember(channel.id, agent.pubkey, signal);
     if (member.status !== "confirmed")
       throw new Error(member.error ?? "The agent's membership is unconfirmed");
-    const sides = await sidesIn(agent, channel.id);
     await bind({
       family: "agent-config",
       subject: agent.pubkey,
       channel: channel.id,
     });
+    if (disposed) return;
+    const sides = await sidesIn(agent, channel.id);
     if (disposed) return;
     sidesOf.set(agent.pubkey, sides);
     const binding: AgentBinding = {};
@@ -683,13 +693,7 @@ export function agentConfigs(
     /** Saves each synced side the edit changed, as the next revision of the
      * head its editor opened. Sides are independent: one can save while the
      * other fails, and each reports its own result. */
-    /** `beforeSend` hears each side's revision id before it is sent. */
-    async save(
-      agent: ConfigAgent,
-      config: object,
-      base: ConfigBase,
-      beforeSend?: (side: Side, revision: string) => Promise<void>,
-    ) {
+    async save(agent: ConfigAgent, config: object, base: ConfigBase) {
       const results: Partial<Record<Side, Saved>> = {};
       for (const side of SIDES) {
         if (bindings.get(agent.pubkey)?.[side]?.mode !== "synced") continue;
@@ -699,50 +703,13 @@ export function agentConfigs(
         const head = store.state(local.subject).head;
         if (head?.id === opened && !changes(side, agent, config, head, owner))
           continue;
-        const content = fields(side, agent, config, head);
-        results[side] = await (beforeSend
-          ? writer.save(local, content, opened, undefined, (revision) =>
-              beforeSend(side, revision),
-            )
-          : writer.save(local, content, opened));
+        results[side] = await writer.save(
+          local,
+          fields(side, agent, config, head),
+          opened,
+        );
       }
       return results;
-    },
-    /** What the relay shows of the agent's instructions revision
-     * `revision`: `current`, the head; `superseded`, a later revision whose
-     * `prev` is it, in the head or its history; otherwise `unknown`, which
-     * proves nothing either way. That a revision is in the history shows
-     * only that it was accepted, not that one came after it. */
-    async instructionsRevision(pubkey: string, revision: string) {
-      const local = sidesOf.get(pubkey)?.get("instructions");
-      if (!local) return "unknown" as const;
-      const { channel, d } = local.expected;
-      const after = (event: RelayEvent) =>
-        event.tags.some(
-          ([name, value]) => name === "prev" && value === revision,
-        );
-      const head = await readHead(input.read, channel, d, signal).catch(
-        () => undefined,
-      );
-      if (head?.id === revision) return "current" as const;
-      if (head && after(head)) return "superseded" as const;
-      const history = await input
-        .read(
-          [
-            {
-              kinds: [ARTIFACT_KIND],
-              "#h": [channel],
-              "#d": [d],
-              artifact: "history",
-              limit: 100,
-            },
-          ],
-          { signal },
-        )
-        .catch(() => []);
-      return history.some(after)
-        ? ("superseded" as const)
-        : ("unknown" as const);
     },
     /** Another device's agent's synced instructions, read without creating
      * or binding anything; undefined when there are none to read. */

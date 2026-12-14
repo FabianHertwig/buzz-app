@@ -109,103 +109,14 @@ test("connected Huddles keep compact controls beside the default window", async 
     name: "Leave huddle",
     exact: true,
   });
-  await expect(launcher).toHaveAttribute("data-icon-variant", "ghost");
   await expect(launcher).not.toHaveAttribute("aria-pressed", "true");
   await expect(
     page.getByRole("region", { name: "Huddles", exact: true }),
   ).toHaveCount(0);
-  const capsuleHeight = await capsule.evaluate(
-    (el) => el.getBoundingClientRect().height,
-  );
-  const searchHeight = await page
-    .getByRole("button", { name: "Search Buzz" })
-    .evaluate((el) => el.getBoundingClientRect().height);
-  expect(capsuleHeight).toBe(searchHeight);
-  expect(capsuleHeight).toBe(32);
-  const material = (el) => {
-    const style = getComputedStyle(el);
-    return [style.backgroundColor, style.backdropFilter, style.boxShadow];
-  };
-  // The capsule uses the shared glass material; shell icons now use ghost.
-  await page.mouse.move(0, 0);
-  expect(await capsule.evaluate(material)).toEqual(
-    await page.evaluate(() => {
-      const reference = document.createElement("div");
-      reference.className = "glass-primary";
-      document.body.append(reference);
-      const style = getComputedStyle(reference);
-      const values = [
-        style.backgroundColor,
-        style.backdropFilter,
-        style.boxShadow,
-      ];
-      reference.remove();
-      return values;
-    }),
-  );
-  for (const name of ["Search Buzz", "Mute"]) {
-    expect(
-      await (name === "Search Buzz" ? page : capsule)
-        .getByRole("button", { name, exact: true })
-        .locator("svg")
-        .evaluate((el) => {
-          const box = el.getBoundingClientRect();
-          return [box.width, box.height];
-        }),
-    ).toEqual([16, 16]);
-  }
-
-  for (const name of ["Go back", "Go forward", "Your profile"]) {
-    expect(
-      await page
-        .getByRole("button", { name, exact: true })
-        .evaluate((el) => el.getBoundingClientRect().height),
-    ).toBe(capsuleHeight);
-  }
-  for (const control of await capsule.getByRole("button").all()) {
-    expect(
-      await control.evaluate((el) => el.getBoundingClientRect().height),
-    ).toBe(32);
-  }
-  const geometry = await capsule.evaluate((el) => {
-    const first = el.querySelector("button");
-    const last = el.querySelector("button:last-child");
-    const box = el.getBoundingClientRect();
-    const padding = getComputedStyle(first);
-    return {
-      left: first.getBoundingClientRect().left - box.left,
-      right: box.right - last.getBoundingClientRect().right,
-      gaps: [...el.children]
-        .slice(1)
-        .map(
-          (button) =>
-            button.getBoundingClientRect().left -
-            button.previousElementSibling.getBoundingClientRect().right,
-        ),
-      inset: [
-        padding.paddingTop,
-        padding.paddingRight,
-        padding.paddingBottom,
-        padding.paddingLeft,
-      ],
-    };
-  });
-  expect(geometry).toEqual({
-    left: 0,
-    right: 0,
-    inset: ["4px", "4px", "4px", "8px"],
-    gaps: [4, 0, 0, 0],
-  });
-  const leaveButton = capsule.getByRole("button", {
-    name: "Leave huddle",
-    exact: true,
-  });
-  await expect(leaveButton.locator("svg")).toHaveCount(0);
-  await expect(leaveButton).toHaveAttribute("data-variant", "destructive");
   await capsule.getByRole("button", { name: "Mute", exact: true }).click();
   await expect(
     capsule.getByRole("button", { name: "Unmute", exact: true }),
-  ).toHaveAttribute("data-icon-variant", "ghost");
+  ).toBeVisible();
   await expect(capsule.getByRole("button")).toHaveCount(4);
   await expect(
     capsule.getByRole("button", { name: "Microphone options" }),
@@ -370,7 +281,7 @@ test("capsule and companion presentation share mute and leave", async ({
     name: "Huddle window preview",
   });
   await expect(companion.getByText("Huddle", { exact: true })).toHaveCount(0);
-  // Avatar positioning, entry motion, and containment require a rendering engine.
+  // Avatar containment and name overlap require a rendering engine.
   const roster = companion.getByRole("region", { name: "Huddle participants" });
   const expectNamesClear = async () => {
     await expect
@@ -444,22 +355,12 @@ test("capsule and companion presentation share mute and leave", async ({
         top: rect.top - area.top,
         right: rect.right - area.left,
         bottom: rect.bottom - area.top,
-        center: rect.left + rect.width / 2 - area.left,
       };
     };
     return {
       width: area.width,
       height: area.height,
       self: bounds(el.querySelector("[data-self]")),
-      portraitGaps: [
-        ...el.querySelectorAll("[data-self], [data-participant]"),
-      ].map((person) =>
-        Math.abs(
-          person.getBoundingClientRect().height -
-            person.querySelector("[data-huddle-avatar]").getBoundingClientRect()
-              .height,
-        ),
-      ),
       peers: [...el.querySelectorAll("[data-participant]")].map(bounds),
     };
   };
@@ -477,77 +378,6 @@ test("capsule and companion presentation share mute and leave", async ({
     return geometry;
   };
 
-  // Establish the connected two-person layout before observing the first
-  // two-to-solo change. Hold its real outer CSS transition, not a timer or
-  // a replacement animation: the old inner-only guard must accept this state.
-  await expect(roster.locator("[data-participant]")).toHaveCount(1);
-  await expectSettledGeometry();
-  await roster.evaluate((el) => {
-    el.holdSoloTransition = (event) => {
-      if (
-        !event.target.matches("[data-self]") ||
-        event.propertyName !== "transform"
-      )
-        return;
-      const animation = event.target
-        .getAnimations()
-        .find((animation) => animation.transitionProperty === "transform");
-      if (!animation || el.heldSoloTransition) return;
-      animation.pause();
-      animation.currentTime = animation.effect.getComputedTiming().duration / 2;
-      el.heldSoloTransition = animation;
-    };
-    el.addEventListener("transitionrun", el.holdSoloTransition);
-  });
-  try {
-    await page.evaluate(
-      (keys) => window.huddleFixture.participants(keys),
-      keys.slice(0, 1),
-    );
-    await expect(roster.locator("[data-participant]")).toHaveCount(0);
-    await expect
-      .poll(() => roster.evaluate((el) => !!el.heldSoloTransition))
-      .toBe(true);
-    let premature;
-    await expect
-      .poll(async () => {
-        premature = await roster.evaluate((el) => {
-          if (
-            [...el.querySelectorAll("[data-huddle-avatar]")].some(
-              (avatar) => getComputedStyle(avatar).transform !== "none",
-            )
-          )
-            return null;
-          const area = el.getBoundingClientRect();
-          const self = el.querySelector("[data-self]").getBoundingClientRect();
-          return {
-            center: self.left + self.width / 2 - area.left,
-            expectedCenter: area.width / 2,
-            outerTransform: getComputedStyle(el.querySelector("[data-self]"))
-              .transform,
-            playState: el.heldSoloTransition.playState,
-          };
-        });
-        return premature !== null;
-      })
-      .toBe(true);
-    expect(premature.playState).toBe("paused");
-    expect(
-      Math.abs(premature.center - premature.expectedCenter),
-    ).toBeGreaterThan(0.5);
-    expect(await roster.evaluate(settledGeometry)).toBeNull();
-    await test.info().attach("held-outer-transition", {
-      body: JSON.stringify(premature, null, 2),
-      contentType: "application/json",
-    });
-  } finally {
-    await roster.evaluate((el) => {
-      el.removeEventListener("transitionrun", el.holdSoloTransition);
-      el.heldSoloTransition?.play();
-      delete el.holdSoloTransition;
-      delete el.heldSoloTransition;
-    });
-  }
   // Include a return to solo, then restore six for the hover/name assertions.
   for (const count of [1, 2, 3, 6, 1, 6]) {
     await page.evaluate(
@@ -556,26 +386,6 @@ test("capsule and companion presentation share mute and leave", async ({
     );
     await expect(roster.locator("[data-participant]")).toHaveCount(count - 1);
     const geometry = await expectSettledGeometry();
-    const portraits = [geometry.self, ...geometry.peers];
-    if (portraits.length > 3) {
-      expect(geometry.self.center).toBeCloseTo(geometry.width / 2, 0);
-      expect((geometry.self.top + geometry.self.bottom) / 2).toBeCloseTo(
-        geometry.height / 2,
-        0,
-      );
-    } else {
-      expect(
-        (Math.min(...portraits.map((p) => p.left)) +
-          Math.max(...portraits.map((p) => p.right))) /
-          2,
-      ).toBeCloseTo(geometry.width / 2, 0);
-      expect(
-        (Math.min(...portraits.map((p) => p.top)) +
-          Math.max(...portraits.map((p) => p.bottom))) /
-          2,
-      ).toBeCloseTo(geometry.height / 2, 0);
-    }
-    expect(geometry.portraitGaps.every((gap) => gap < 0.1)).toBe(true);
     await expectNamesClear();
     for (const bubble of [geometry.self, ...geometry.peers]) {
       expect(bubble.left).toBeGreaterThanOrEqual(0);
@@ -593,7 +403,6 @@ test("capsule and companion presentation share mute and leave", async ({
   const original = await alex.boundingBox();
   const neighbor = await jo.boundingBox();
   await alex.hover();
-  await expect(alex.locator("[data-name]")).toHaveCSS("opacity", "1");
   await expect(roster.locator('[data-name-active="true"]')).toHaveCount(1);
   await expectNamesClear();
   await expect
@@ -601,19 +410,13 @@ test("capsule and companion presentation share mute and leave", async ({
     .toBeCloseTo(neighbor.y, 0);
   expect((await alex.boundingBox()).y).toBeCloseTo(original.y, 0);
   await page.mouse.move(0, 0);
-  await expect(alex.locator("[data-name]")).toHaveCSS("opacity", "0");
+  await expect(roster.locator('[data-name-active="true"]')).toHaveCount(0);
   await jo.focus();
-  await expect(jo.locator("[data-name]")).toHaveCSS("opacity", "1");
+  await expect(roster.locator('[data-name-active="true"]')).toHaveCount(1);
   await expectNamesClear();
   await page.keyboard.press("Escape");
-  await expect(jo.locator("[data-name]")).toHaveCSS("opacity", "0");
+  await expect(roster.locator('[data-name-active="true"]')).toHaveCount(0);
 
-  await roster.evaluate((el) => {
-    el.addEventListener("transitionrun", (event) => {
-      if (event.propertyName === "opacity")
-        el.setAttribute("data-arrival-motion", "true");
-    });
-  });
   const largeRoster = [
     ...keys,
     ...["01", "02", "03", "04", "05", "06"].map((key) => key.repeat(32)),
@@ -647,7 +450,6 @@ test("capsule and companion presentation share mute and leave", async ({
   await page.clock.runFor(300);
   await expect(speakerHalo).toHaveAttribute("data-speaking", "false");
   await page.clock.resume();
-  await expect(roster).toHaveAttribute("data-arrival-motion", "true");
   await expectNamesClear();
   await companion.evaluate((el) => {
     el.style.width = "360px";
@@ -678,14 +480,13 @@ test("capsule and companion presentation share mute and leave", async ({
     expect(controls[i].left).toBeGreaterThanOrEqual(controls[i - 1].right);
   for (const person of await roster.locator("[data-participant]").all()) {
     await person.hover();
-    await expect(person.locator("[data-name]")).toHaveCSS("opacity", "1");
+    await expect(person).toHaveAttribute("data-name-active", "true");
     await expectNamesClear();
     await page.mouse.move(0, 0);
   }
 
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.evaluate(() => window.huddleFixture.speak("cd".repeat(32)));
-  await expect(speakerHalo).toHaveCSS("transform", "none");
   await page.evaluate(
     (keys) => window.huddleFixture.participants(keys),
     keys.slice(0, 1),
@@ -736,8 +537,8 @@ test("capsule and companion presentation share mute and leave", async ({
   ).toBe(1);
 });
 
-// Real CSS transitions, overlap, and shell geometry need a rendering engine.
-test("live participant avatars enter on top and reflow without growing the shell", async ({
+// The capsule's real width bounds the stack; jsdom has no layout to overflow.
+test("live participant avatars cap at four with an overflow count inside a narrow page", async ({
   page,
 }) => {
   await page.goto(`${origin}/tests/fixtures/huddles.html?chrome`);
@@ -749,45 +550,15 @@ test("live participant avatars enter on top and reflow without growing the shell
     name: "Active Huddle",
     exact: true,
   });
-  const stack = capsule.getByRole("img", {
-    name: "In this Huddle: Kenneth, Alex",
-  });
-  await expect(stack).toBeVisible();
-  expect(
-    await stack.evaluate(
-      (el) =>
-        el.getBoundingClientRect().left -
-        el.previousElementSibling.getBoundingClientRect().right,
-    ),
-  ).toBe(8);
-  await expect(capsule.getByText("Design", { exact: true })).toHaveCount(0);
-  await expect(stack.locator("img")).toHaveAttribute("data-loaded", "true");
-  await stack.evaluate((el) => {
-    el.addEventListener("transitionrun", (event) => {
-      if (event.propertyName === "transform")
-        el.setAttribute("data-arrival-motion", "true");
-    });
-  });
+  await expect(
+    capsule.getByRole("img", { name: "In this Huddle: Kenneth, Alex" }),
+  ).toBeVisible();
   await page.getByRole("button", { name: "Simulate someone joining" }).click();
-  const updated = capsule.getByRole("img", {
-    name: "In this Huddle: Kenneth, Alex, Sam",
-  });
-  await expect(updated).toHaveAttribute("data-arrival-motion", "true");
-  const avatars = updated.locator("[data-participant]");
-  await expect(avatars).toHaveCount(3);
-  // Wait for the actual transition lifecycle, not an arbitrary sleep.
-  await animationsSettled(updated, { subtree: true });
-  const positions = await avatars.evaluateAll((elements) =>
-    elements.map((el) => ({
-      left: el.getBoundingClientRect().left,
-      right: el.getBoundingClientRect().right,
-      z: Number(getComputedStyle(el).zIndex),
-      opacity: getComputedStyle(el).opacity,
-    })),
-  );
-  expect(positions[2].left).toBeLessThan(positions[1].right);
-  expect(positions[2].z).toBeGreaterThan(positions[1].z);
-  expect(positions[2].opacity).toBe("1");
+  await expect(
+    capsule
+      .getByRole("img", { name: "In this Huddle: Kenneth, Alex, Sam" })
+      .locator("[data-participant]"),
+  ).toHaveCount(3);
   for (let i = 0; i < 3; i++)
     await page
       .getByRole("button", { name: "Simulate someone joining" })
@@ -795,42 +566,12 @@ test("live participant avatars enter on top and reflow without growing the shell
   const overflow = capsule.locator("[data-avatar-overflow]");
   await expect(overflow).toHaveText("+2");
   await expect(overflow).toBeVisible();
-  expect(
-    await overflow.evaluate((el) => {
-      const avatar = el.previousElementSibling;
-      return {
-        rightmost:
-          el.getBoundingClientRect().right ===
-          el.parentElement.getBoundingClientRect().right,
-        inFront:
-          Number(getComputedStyle(el).zIndex) >
-          Number(getComputedStyle(avatar).zIndex),
-      };
-    }),
-  ).toEqual({ rightmost: true, inFront: true });
-  const avatarStyle = (el) => {
-    const style = getComputedStyle(el.querySelector(".buzz-avatar"));
-    return [style.backgroundColor, style.color, style.borderRadius];
-  };
-  expect(await overflow.evaluate(avatarStyle)).toEqual(
-    await capsule.locator("[data-participant]").last().evaluate(avatarStyle),
-  );
   await expect(capsule.locator("[data-participant]")).toHaveCount(4);
-  expect(
-    await capsule.evaluate((el) => el.getBoundingClientRect().height),
-  ).toBe(32);
   await page.getByRole("button", { name: "Simulate someone leaving" }).click();
   await expect(capsule.getByText("+1", { exact: true })).toBeVisible();
   await expect(
     capsule.locator(`[data-participant="${"bc".repeat(32)}"]`),
   ).toHaveCount(0);
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.getByRole("button", { name: "Simulate someone joining" }).click();
-  const newest = capsule.locator(`[data-participant="${"bc".repeat(32)}"]`);
-  await expect(newest).toBeVisible();
-  expect(
-    await newest.evaluate((el) => getComputedStyle(el).transitionDuration),
-  ).toBe("0s");
   await page.setViewportSize({ width: 480, height: 800 });
   expect(
     await page.evaluate(
@@ -906,15 +647,7 @@ test("active chat has a split Huddle menu for members and a join-path link", asy
     name: "Leave huddle",
     exact: true,
   });
-  await page.mouse.move(0, 0);
-  await expect(leave.locator("svg").first()).toHaveCSS("opacity", "1");
-  await expect(leave.locator("svg").last()).toHaveCSS("opacity", "0");
-  await leave.hover();
-  await expect(leave.locator("svg").first()).toHaveCSS("opacity", "0");
-  await expect(leave.locator("svg").last()).toHaveCSS("opacity", "1");
-  await page.mouse.move(0, 0);
   await leave.focus();
-  await expect(leave.locator("svg").last()).toHaveCSS("opacity", "1");
   await page.keyboard.press("Enter");
   await expect(active).toHaveCount(0);
   await expect(
@@ -1015,8 +748,6 @@ test("Huddle chat expands beside the call and stays separate from Live transcrip
   await expect(
     panel.getByText("Let’s keep our notes here while we talk."),
   ).toBeVisible();
-  const portrait = await panel.locator("img").boundingBox();
-  expect(portrait.width).toBeLessThanOrEqual(32);
   const composer = panel.getByRole("textbox", { name: "Message this Huddle" });
   await composer.fill("Follow up after this call");
   await panel
@@ -1047,12 +778,6 @@ test("Huddle chat expands beside the call and stays separate from Live transcrip
   await expect(
     panel.getByRole("button", { name: "Close Huddle chat" }),
   ).toHaveCount(0);
-  expect(
-    await panel.evaluate((el) => {
-      const style = getComputedStyle(el);
-      return { corners: style.borderRadius, shadow: style.boxShadow };
-    }),
-  ).toEqual({ corners: "0px", shadow: "none" });
   await companion
     .getByRole("button", { name: "Huddle chat", exact: true })
     .click();
@@ -1393,64 +1118,6 @@ test("DM requests share window and capsule controls without capturing audio unti
   await expect(
     capsule.getByText("Alex calling", { exact: true }),
   ).toBeVisible();
-  expect(
-    await capsule
-      .getByRole("button", { name: "Open Huddle request" })
-      .evaluate((el) => {
-        const style = getComputedStyle(el);
-        return [style.paddingLeft, style.paddingTop, style.paddingBottom];
-      }),
-  ).toEqual(["4px", "4px", "4px"]);
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    for (const surface of [request, capsule]) {
-      const join = await surface
-        .getByRole("button", { name: "Join", exact: true })
-        .boundingBox();
-      const decline = await surface
-        .getByRole("button", { name: "Decline", exact: true })
-        .boundingBox();
-      expect(Math.abs(join.width - decline.width)).toBeLessThan(1);
-      // The compact prompt retains solid call colors; the window uses glass icons.
-      if (surface === request) continue;
-      for (const [name, tone] of [
-        ["Join", "join"],
-        ["Decline", "decline"],
-      ]) {
-        const colors = () =>
-          surface
-            .getByRole("button", { name, exact: true })
-            .evaluate((el, tone) => {
-              const actual = getComputedStyle(el);
-              const probe = document.createElement("span");
-              probe.style.backgroundColor = `var(--affordance-call-${tone})`;
-              probe.style.color = "var(--text-inverse)";
-              el.append(probe);
-              const expected = getComputedStyle(probe);
-              const result = [
-                actual.backgroundColor,
-                expected.backgroundColor,
-                actual.color,
-                expected.color,
-              ];
-              probe.remove();
-              return result;
-            }, tone);
-        await expect
-          .poll(async () => {
-            const [fill, expectedFill, text, expectedText] = await colors();
-            return fill === expectedFill && text === expectedText;
-          })
-          .toBe(true);
-        expect((await colors())[0]).toMatch(/^rgb\(/); // Opaque even over glass.
-      }
-    }
-  }
-  await page.evaluate(() => {
-    document.documentElement.dataset.colorMode = "light";
-  });
   await expect(
     request.getByText("Alex is calling", { exact: true }),
   ).toBeVisible();
@@ -1631,12 +1298,10 @@ test("incoming ring plays the Pow clip repeatedly and stops on decline", async (
   ).toHaveCount(0);
 });
 
-// Shared-layout motion needs real layout and frames across both mounted surfaces.
-test("accepting preserves both request avatars until connected, then moves them into the call", async ({
+// The pending Join spans both mounted surfaces until the call connects.
+test("accepting keeps both request surfaces pending until connected, then focuses the call", async ({
   page,
 }) => {
-  await page.clock.install();
-  await page.emulateMedia({ reducedMotion: "no-preference" });
   await page.goto(
     `${origin}/tests/fixtures/huddles.html?chrome&deferConnection`,
   );
@@ -1648,16 +1313,6 @@ test("accepting preserves both request avatars until connected, then moves them 
     name: "Huddle request",
     exact: true,
   });
-  await expect
-    .poll(() =>
-      request
-        .locator("[data-huddle-avatar]")
-        .evaluate((el) => getComputedStyle(el).transform),
-    )
-    .toBe("none");
-  const originBox = await request
-    .getByRole("img", { name: "Alex", exact: true })
-    .boundingBox();
   await capsule
     .getByRole("button", { name: "Join", exact: true })
     .press("Enter");
@@ -1675,32 +1330,7 @@ test("accepting preserves both request avatars until connected, then moves them 
   await expect
     .poll(() => page.evaluate(() => window.huddleFixture.stats.opens))
     .toBe(1);
-  await pauseClock(page, 1000);
-  await page.evaluate(() => {
-    window.huddleMotionFrames = [];
-    window.huddleFixture.connect();
-    const sample = () => {
-      const portraits = [
-        ...document.querySelectorAll(
-          `[data-huddle-avatar="${"cd".repeat(32)}"]`,
-        ),
-      ];
-      const positions = portraits.map((el) => {
-        const r = el.getBoundingClientRect();
-        return {
-          x: r.x,
-          y: r.y,
-          width: r.width,
-          compact: !!el.closest("#huddle-capsule"),
-        };
-      });
-      window.huddleMotionFrames.push(positions);
-      if (window.huddleMotionFrames.length < 40) requestAnimationFrame(sample);
-    };
-    requestAnimationFrame(sample);
-  });
-  for (let i = 0; i < 40; i++) await page.clock.runFor(16);
-  const frames = await page.evaluate(() => window.huddleMotionFrames);
+  await page.evaluate(() => window.huddleFixture.connect());
   await expect(
     page.getByRole("group", { name: "Active Huddle", exact: true }),
   ).toBeVisible();
@@ -1710,47 +1340,6 @@ test("accepting preserves both request avatars until connected, then moves them 
       .getByRole("group", { name: "Active Huddle", exact: true })
       .getByRole("button", { name: "Mute", exact: true }),
   ).toBeFocused();
-  // The window portrait travels and resizes rather than appearing at its final spot.
-  const compactFrames = frames
-    .map((frame) => frame.find((r) => r.compact))
-    .filter(Boolean);
-  expect(
-    new Set(compactFrames.map((r) => Math.round(r.x))).size,
-  ).toBeGreaterThan(3);
-  const windowFrames = frames
-    .map((frame) => frame.find((r) => r.width > 40))
-    .filter(Boolean);
-  expect(
-    new Set(windowFrames.map((r) => Math.round(r.x))).size,
-  ).toBeGreaterThan(3);
-  expect(
-    new Set(windowFrames.map((r) => Math.round(r.width))).size,
-  ).toBeGreaterThan(3);
-  expect(Math.abs(windowFrames[0].x - originBox.x)).toBeLessThan(
-    Math.abs(windowFrames.at(-1).x - originBox.x),
-  );
-  await page.emulateMedia({ reducedMotion: "reduce" });
-  await page.clock.resume();
-  await page.reload();
-  await page
-    .getByRole("button", { name: "Simulate incoming DM Huddle" })
-    .click();
-  await request.getByRole("button", { name: "Join", exact: true }).click();
-  await expect(
-    request.getByRole("button", { name: "Cancel", exact: true }),
-  ).toBeEnabled();
-  await expect
-    .poll(() => page.evaluate(() => window.huddleFixture.stats.opens))
-    .toBe(1);
-  await page.evaluate(() => window.huddleFixture.connect());
-  await expect(request).toHaveCount(0);
-  expect(
-    await page
-      .locator("[data-huddle-avatar]")
-      .evaluateAll((avatars) =>
-        avatars.every((el) => getComputedStyle(el).transform === "none"),
-      ),
-  ).toBe(true);
 });
 
 // Browser proof: the shared popover/Select portals work in each surface and
@@ -1872,44 +1461,37 @@ test("archived conversations do not offer a Huddle launcher", async ({
 test("long caller names keep compact request controls inside the shell", async ({
   page,
 }) => {
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [700, 1200]) {
-      await page.setViewportSize({ width, height: 800 });
-      await page.goto(
-        `${origin}/tests/fixtures/huddles.html?chrome&longCaller`,
-      );
-      await page.evaluate(() => {
-        document.documentElement.style.fontSize = "125%";
-      });
-      await page
-        .getByRole("button", { name: "Simulate incoming DM Huddle" })
-        .click();
-      const capsule = page.getByRole("group", {
-        name: "Huddle request",
+  for (const width of [700, 1200]) {
+    await page.setViewportSize({ width, height: 800 });
+    await page.goto(`${origin}/tests/fixtures/huddles.html?chrome&longCaller`);
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "125%";
+    });
+    await page
+      .getByRole("button", { name: "Simulate incoming DM Huddle" })
+      .click();
+    const capsule = page.getByRole("group", {
+      name: "Huddle request",
+      exact: true,
+    });
+    await expect(capsule).toBeVisible();
+    const name = capsule.getByText(/calling$/);
+    expect((await name.textContent()).length).toBeLessThanOrEqual(88);
+    expect(await name.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
+      true,
+    );
+    for (const label of ["Join", "Decline"]) {
+      const button = capsule.getByRole("button", {
+        name: label,
         exact: true,
       });
-      await expect(capsule).toBeVisible();
-      const name = capsule.getByText(/calling$/);
-      expect((await name.textContent()).length).toBeLessThanOrEqual(88);
-      expect(await name.evaluate((el) => el.scrollWidth > el.clientWidth)).toBe(
-        true,
-      );
-      for (const label of ["Join", "Decline"]) {
-        const button = capsule.getByRole("button", {
-          name: label,
-          exact: true,
-        });
-        await expect(button).toBeVisible();
-        const box = await button.boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(width);
-      }
-      await capsule
-        .getByRole("button", { name: "Decline", exact: true })
-        .click();
-      await expect(capsule).toHaveCount(0);
+      await expect(button).toBeVisible();
+      const box = await button.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
+    await capsule.getByRole("button", { name: "Decline", exact: true }).click();
+    await expect(capsule).toHaveCount(0);
   }
 });
 

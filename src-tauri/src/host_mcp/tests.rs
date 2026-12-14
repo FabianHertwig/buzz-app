@@ -243,6 +243,14 @@ async fn child_initialization_keeps_parent_callbacks_alive() {
         .serve(servers.page(), "plugin".into(), channel, true)
         .unwrap();
     let parent = initialize(&servers, &info, &mut events).await;
+    // A joining client on a shared session can still probe discovery before
+    // `initialize`, without receiving a session ID.
+    let discover = r#"{"jsonrpc":"2.0","id":0,"method":"server/discover"}"#;
+    let not_found = r#"{"jsonrpc":"2.0","id":0,"error":{"code":-32601,"message":"No"}}"#;
+    let request = post(&info, &info.token, "", discover);
+    let response = exchange(&servers, &info, &mut events, request, Some(not_found)).await;
+    assert_eq!(status(&response), "200");
+    assert_eq!(session(&response), None);
     let request = post(&info, &info.token, "", INITIALIZE);
     let child = tokio::spawn({
         let info = info.clone();

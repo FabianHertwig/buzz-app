@@ -6,6 +6,7 @@ import {
   MAX_EVENT_BYTES as CATALOG_EVENT_BYTES,
 } from "../agents/catalog-envelope.ts";
 import { CANVAS_FRAME_BYTES } from "../channel-templates/canvas-limits.ts";
+import { ARTIFACT_MAX_FRAME_BYTES } from "./artifact-event-limits.ts";
 import { ARTIFACT_REVISION_KIND } from "./artifact-sync-filter.ts";
 
 /** False means proven non-delivery, not merely a negative or missing OK.
@@ -45,13 +46,15 @@ export function createSocketPublications(wake: () => void) {
         throw new SocketRequestError("Publication already in flight", false);
       if (pending.size >= (event.kind === ARTIFACT_REVISION_KIND ? 30 : 32))
         throw new SocketRequestError("Publication capacity reached", false);
-      // NIP-AP catalog and Canvas events may exceed the ordinary frame, up
-      // to their own bounds within the relay's default frame limit.
-      const frame = isCatalogKind(event.kind)
-        ? CATALOG_EVENT_BYTES
-        : event.kind === 40100
-          ? CANVAS_FRAME_BYTES
-          : 65536;
+      // Large record kinds have their own bounds within the relay frame limit.
+      const frame =
+        event.kind === ARTIFACT_REVISION_KIND
+          ? ARTIFACT_MAX_FRAME_BYTES
+          : isCatalogKind(event.kind)
+            ? CATALOG_EVENT_BYTES
+            : event.kind === 40100
+              ? CANVAS_FRAME_BYTES
+              : 65536;
       if (
         new TextEncoder().encode(JSON.stringify(["EVENT", event])).length >
         frame

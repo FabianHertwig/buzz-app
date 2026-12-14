@@ -15,6 +15,7 @@ import {
   LIVE_RESTART_SPREAD_MS,
   liveReconnectDelay,
   LIVE_RESUME_LAG,
+  liveReplayLag,
   liveResumeSince,
   SETUP_TIMEOUT_MS,
   liveSlowRetryDelay,
@@ -414,6 +415,43 @@ describe("native live verification", () => {
       }
     },
   );
+  it("counts only what is still queued against the backlog cap while it drains", async () => {
+    const host = gate();
+    const h = setup(["a"], undefined, undefined, () => 0, host.check);
+    try {
+      await h.first.auth();
+      const route = channelRequest(h.first);
+      const event = message(h.key, "a", "first", 1700000000);
+      const pending = h.first.receive(["EVENT", route[1], event]);
+      await vi.waitFor(() => expect(host.check).toHaveBeenCalledOnce());
+      const frames = Array.from({ length: 32_000 }, () =>
+        h.first.receive(["EOSE", route[1]]),
+      );
+      host.release();
+      // Half way through, the delivered frames plus new ones exceed the cap,
+      // but only the 17,000 still queued and the new 10,000 count.
+      await frames[15_000];
+      frames.push(
+        ...Array.from({ length: 10_000 }, () =>
+          h.first.receive(["EOSE", route[1]]),
+        ),
+      );
+      await Promise.all([pending, ...frames]);
+      expect(h.callbacks.state.mock.lastCall?.[0].status).not.toBe("retrying");
+      expect(h.callbacks.receive).toHaveBeenCalledOnce();
+      // Behind the drained frames, a later event still arrives in order.
+      host.release();
+      await h.first.receive([
+        "EVENT",
+        route[1],
+        message(h.key, "a", "later", 1700000001),
+      ]);
+      expect(h.callbacks.receive).toHaveBeenCalledTimes(2);
+    } finally {
+      host.release();
+      h.owner.dispose();
+    }
+  }, 60_000);
 });
 /** The relay's member-added notice for `channel` on the viewer's membership
  * route: the one event that makes a live batch re-send its REQ. */
@@ -6983,4 +7021,23 @@ it("delivers a canonical sidebar event through the emitted wire into the real se
   } finally {
     owner.dispose();
   }
+});
+
+it("liveReplayLag reads send_later.limitation.release_window and floors at LIVE_RESUME_LAG", () => {
+  expect(liveReplayLag({})).toBeUndefined();
+  expect(
+    liveReplayLag({ scheduled_send: { limitation: { release_window: 3600 } } }),
+  ).toBeUndefined();
+  const sl = (release_window: number) => ({
+    supported_extensions: ["nip-sl"],
+    send_later: { limitation: { release_window } },
+  });
+  expect(liveReplayLag(sl(900))).toBe(LIVE_RESUME_LAG);
+  expect(liveReplayLag(sl(3600))).toBe(3660);
+  // Without NIP-SL listed, or past the bound, the window is ignored.
+  expect(
+    liveReplayLag({ send_later: { limitation: { release_window: 3600 } } }),
+  ).toBeUndefined();
+  expect(liveReplayLag(sl(86_401))).toBeUndefined();
+  expect(liveReplayLag(sl(Number.MAX_SAFE_INTEGER))).toBeUndefined();
 });

@@ -20,19 +20,9 @@ import {
 } from "./features";
 
 /** What saving a feature needs. A caller of agents here only can leave out
- * `hostedInstructions`; one without `snapshot` checks what a check-in
- * requires on the agent as it was read. */
+ * `hostedInstructions`. */
 export type FeatureAgents = Pick<Agents, "save" | "types"> &
-  Partial<Pick<Agents, "hostedInstructions" | "snapshot">>;
-
-/** `agent`'s membership as the agents service holds it now, with the
- * instructions its communities share as last saved. A hosted agent's come
- * from its provider, so it is `agent` as it was read. */
-function currentMembership(agents: FeatureAgents, agent: Agent) {
-  if (agent.place === "hosted" || !agents.snapshot) return agent;
-  const { agents: here = [], running = [] } = agents.snapshot();
-  return [...here, ...running].find((each) => each.key === agent.key) ?? agent;
-}
+  Partial<Pick<Agents, "hostedInstructions">>;
 
 /** The agent's instructions, as its synced editor shows them. */
 export function instructionsOf(agent: Agent) {
@@ -55,7 +45,6 @@ export function cannotEdit(
     return agent.place === "hosted" &&
       feature &&
       !feature.timer &&
-      !feature.marker &&
       agents.hostedInstructions?.(agent.pubkey)
       ? undefined
       : "Not available with remote agents yet.";
@@ -67,20 +56,15 @@ export function cannotEdit(
   return agent.configProblem;
 }
 
-/** Whether `agent` has `feature` on: its section if it has one, its
- * Interest and timer if it has a timer, and its Interest alone if the app
- * runs it. Half of one, such as a timer deleted in Watching, reads as off,
- * and so does an app-run one with a timer of its id, which would wake the
- * agent. */
+/** Whether `agent` has `feature` on: its section if it has one, and its
+ * Interest and timer if it has a timer. Half of one, such as a timer deleted
+ * in Watching, reads as off. */
 export function featureOn(agent: Agent, feature: Feature) {
   return (
     (!feature.text || hasFeature(instructionsOf(agent), feature)) &&
     (!feature.timer ||
       (!!agent.attention[interestSlug(feature.timer.id)] &&
-        !!agent.attention[watchSlug(feature.timer.id)])) &&
-    (!feature.marker ||
-      (!!agent.attention[interestSlug(feature.marker.id)] &&
-        !agent.attention[watchSlug(feature.marker.id)]))
+        !!agent.attention[watchSlug(feature.timer.id)]))
   );
 }
 
@@ -89,12 +73,9 @@ export function featureOn(agent: Agent, feature: Feature) {
 export function featurePresent(agent: Agent, feature: Feature) {
   return (
     featureState(instructionsOf(agent), feature) !== "off" ||
-    [feature.timer, feature.marker].some(
-      (part) =>
-        !!part &&
-        (!!agent.attention[interestSlug(part.id)] ||
-          !!agent.attention[watchSlug(part.id)]),
-    )
+    (!!feature.timer &&
+      (!!agent.attention[interestSlug(feature.timer.id)] ||
+        !!agent.attention[watchSlug(feature.timer.id)]))
   );
 }
 
@@ -127,27 +108,11 @@ function featureAttention(
   }: { channel?: string | undefined; paused?: boolean } = {},
 ) {
   const attention: Record<string, AttentionValue | null> = {};
-  for (const { timer, marker } of offWith(feature, on))
-    for (const part of [timer, marker])
-      for (const slug of part
-        ? [interestSlug(part.id), watchSlug(part.id)]
-        : [])
-        if (agent.attention[slug]) attention[slug] = null;
-  const marker = on && feature.marker;
-  if (marker) {
-    // A timer of its id would wake the agent with what an earlier version
-    // asked of it; the app runs it now.
-    if (agent.attention[watchSlug(marker.id)])
-      attention[watchSlug(marker.id)] = null;
-    // An Interest already there keeps its text, which may be the owner's,
-    // and whether it is paused.
-    if (!agent.attention[interestSlug(marker.id)])
-      attention[interestSlug(marker.id)] = {
-        type: "interest",
-        instructions: marker.interest,
-        ...(paused && { paused: true }),
-      };
-  }
+  for (const { timer } of offWith(feature, on))
+    for (const slug of timer
+      ? [interestSlug(timer.id), watchSlug(timer.id)]
+      : [])
+      if (agent.attention[slug]) attention[slug] = null;
   const timer = on && feature.timer;
   if (timer) {
     if (!channel) throw new Error("A check-in needs your DM with the agent.");
@@ -206,15 +171,9 @@ export async function saveFeature(
     throw new Error(
       `${feature.title} was edited in Instructions; restore it first.`,
     );
-  // As its switch says, but on the instructions as last saved: another
-  // community may have turned the feature it requires off since this one
-  // read them.
-  const required = on && FEATURES.find(({ id }) => id === feature.requires);
-  if (required && !featureOn(currentMembership(agents, agent), required))
-    throw new Error(`Turn on ${required.title} first.`);
   const off = offWith(feature, on);
   const attention = featureAttention(agent, feature, on, { channel, paused });
-  const timer = on && (feature.timer ?? feature.marker);
+  const timer = on && feature.timer;
   if (Object.keys(attention).length)
     await agents.save(agent.key, { attention });
   if (timerOnly) return;

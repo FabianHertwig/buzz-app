@@ -1151,6 +1151,10 @@ it("finds and opens saved conversations while the community is unreachable or st
       ).toBeVisible();
     }
     expect(query).not.toHaveBeenCalled();
+    // The finished `in:beta` became its chip.
+    fireEvent.click(
+      within(dialog).getByRole("button", { name: "Remove channel Beta" }),
+    );
     fireEvent.change(field, { target: { value: "beta" } });
     await act(async () => vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS));
     expect(within(dialog).getByRole("option", { name: /^Beta/ })).toBeVisible();

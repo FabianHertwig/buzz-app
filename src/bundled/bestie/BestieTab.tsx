@@ -1,9 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import {
-  interestPaused,
-  interestSlug,
-  watchSlug,
-} from "../../features/agents/attention";
+import { interestSlug, watchSlug } from "../../features/agents/attention";
 import type {
   Agent,
   AgentAddedTab,
@@ -52,8 +48,6 @@ import {
   saveFeature,
 } from "./save";
 import { inCommunity, savedBestie } from "./saved";
-import type { SelfReviewHost } from "./self-review-host";
-import { SelfReviewStatus, useSelfReview } from "./SelfReviewStatus";
 
 /** The agents a tab saves to, and finds to know which are remote. */
 type TabAgents = FeatureAgents & Pick<Agents, "find">;
@@ -65,7 +59,6 @@ export function bestieTab(
   agents: TabAgents,
   navigation: Pick<Navigation, "open">,
   settingsCards: TabCards,
-  selfReview?: SelfReviewHost,
 ): AgentAddedTab {
   const bestie = savedBestie(relay);
   return {
@@ -84,7 +77,6 @@ export function bestieTab(
         agent={agent}
         navigation={navigation}
         settingsCards={settingsCards}
-        {...(selfReview && { selfReview })}
       />
     ),
   };
@@ -99,7 +91,6 @@ export function formerBestieTab(
   agents: TabAgents,
   navigation: Pick<Navigation, "open">,
   settingsCards: TabCards,
-  selfReview?: SelfReviewHost,
 ): AgentAddedTab {
   const bestie = savedBestie(relay);
   return {
@@ -137,7 +128,6 @@ export function formerBestieTab(
         agent={agent}
         navigation={navigation}
         settingsCards={settingsCards}
-        {...(selfReview && { selfReview })}
         former
       />
     ),
@@ -206,7 +196,6 @@ function BestieTab({
   agent,
   navigation,
   settingsCards,
-  selfReview,
   former = false,
 }: {
   relay: RelayData;
@@ -214,7 +203,6 @@ function BestieTab({
   agent: Agent;
   navigation: Pick<Navigation, "open">;
   settingsCards: TabCards;
-  selfReview?: SelfReviewHost;
   former?: boolean;
 }) {
   const { session, scope } = useRelayConnection(relay);
@@ -243,7 +231,6 @@ function BestieTab({
         former={former}
         saving={saving}
         setSaving={setSaving}
-        {...(selfReview && { selfReview })}
       />
     ));
   return (
@@ -321,15 +308,11 @@ function BestieTab({
       </SettingsGroup>
       <InlineHeader title="Settings" />
       <SettingsGroup>
-        {switches(
-          FEATURES.filter((feature) => !feature.timer && !feature.marker),
-        )}
+        {switches(FEATURES.filter((feature) => !feature.timer))}
       </SettingsGroup>
       <InlineHeader title="Check-ins" />
       <SettingsGroup>
-        {switches(
-          FEATURES.filter((feature) => feature.timer || feature.marker),
-        )}
+        {switches(FEATURES.filter((feature) => feature.timer))}
       </SettingsGroup>
       <PrivateChannels
         session={session}
@@ -354,7 +337,6 @@ function FeatureSwitch({
   former,
   saving,
   setSaving,
-  selfReview,
 }: {
   agents: FeatureAgents;
   agent: Agent;
@@ -365,11 +347,8 @@ function FeatureSwitch({
   former: boolean;
   saving: boolean;
   setSaving(saving: boolean): void;
-  /** Self-review's host, which runs it and keeps its record. */
-  selfReview?: SelfReviewHost;
 }) {
   const [error, setError] = useState<string>();
-  useSelfReview(selfReview);
   const problem = cannotEdit(agents, agent, feature);
   if (problem)
     return <PreferenceRow title={feature.title} subtitle={problem} />;
@@ -389,25 +368,12 @@ function FeatureSwitch({
     );
   const instructions = instructionsOf(agent);
   const timer = feature.timer && agent.attention[watchSlug(feature.timer.id)];
-  const marker = feature.marker;
   const part =
-    (feature.timer &&
-      (timer || agent.attention[interestSlug(feature.timer.id)])) ||
-    (marker &&
-      (agent.attention[interestSlug(marker.id)] ||
-        agent.attention[watchSlug(marker.id)]));
-  // An earlier version's timer of its id, which would wake the agent: On
-  // replaces it and keeps the Interest's text.
-  const staleTimer = !!marker && !!agent.attention[watchSlug(marker.id)];
+    feature.timer && (timer || agent.attention[interestSlug(feature.timer.id)]);
   const required = FEATURES.find(({ id }) => id === feature.requires);
   const blocked = !!required && !featureOn(agent, required);
-  // Self-review runs only once turned on in this version: an Interest an
-  // earlier build of it left reads as off until then.
-  const enabled = !marker || !!selfReview?.enabled(agent);
-  const saved = featureOn(agent, feature);
-  const checked = saved && enabled;
-  const earlier = !!marker && saved && !enabled;
-  const formerCheckIn = former && !!(feature.timer || marker);
+  const checked = featureOn(agent, feature);
+  const formerCheckIn = former && !!feature.timer;
   const run = async (task: () => Promise<void>) => {
     setSaving(true);
     setError(undefined);
@@ -432,22 +398,9 @@ function FeatureSwitch({
               AbortSignal.timeout(30_000),
             )
           : undefined;
-      // Only a runtime that can complete its review takes it.
-      if (on && marker) {
-        if (!selfReview) throw new Error("Self-review isn't running here.");
-        const why = await selfReview.unavailable(agent);
-        if (why) throw new Error(why);
-      }
-      // Off is recorded first, so nothing runs while its Interest goes; On
-      // last, once its Interest is saved.
-      if (!on && marker) await selfReview?.disable(agent.key);
       await saveFeature(agents, agent, feature, on, {
         ...(channel && { channel }),
       });
-      if (on && marker) {
-        if (!selfReview) throw new Error("Self-review isn't running here.");
-        await selfReview.enable(agent.key);
-      }
     });
   const alert = error && (
     <p role="alert" className="buzz-field-error">
@@ -493,34 +446,18 @@ function FeatureSwitch({
             ? "Only your Bestie checks in."
             : blocked && required && !checked
               ? `Turn on ${required.title} first.`
-              : // Its Interest paused in the Attention tab, whose Resume keeps
-                // the steps as they are, where turning it off here would not.
-                checked && marker && interestPaused(agent.attention, marker.id)
-                ? "Paused in Attention. Resume it there."
-                : checked &&
-                    feature.timer &&
-                    interestPaused(agent.attention, feature.timer.id)
-                  ? timer?.value.type === "timer" && !timer.value.enabled
-                    ? // Its timer off too, as the hourly check-in's upgrade
-                      // leaves them: Resume there restarts the Interest only.
-                      `Paused in Attention, with its timer off. Resume there won't restart it; turning ${feature.title} off and on again here does, with this version's steps.`
-                    : "Paused in Attention. Resume it there; its steps stay as they are."
-                  : // Paused on its own in the Attention tab, which can't resume a
-                    // timer: saving it again here does.
-                    checked &&
-                      timer?.value.type === "timer" &&
-                      !timer.value.enabled
-                    ? `Paused in Attention. Turn ${feature.title} off and on again to restart it.`
-                    : // Attention reads off while no plugin shows it, as when the
-                      // Watching plugin is off, or while relay attention is still
-                      // being read or can't be: its problem then says why.
-                      checked &&
-                        (feature.timer || marker) &&
-                        !agent.attentionEnabled
-                      ? agent.attentionProblem
-                        ? `Paused: ${agent.attentionProblem.replace(/[^.!?]$/, "$&.")}`
-                        : "Paused: watches aren't running on this device. Turn on the Attention plugin."
-                      : feature.description
+              : // Paused on its own in the Attention tab, which can't resume a
+                // timer: saving it again here does.
+                checked && timer?.value.type === "timer" && !timer.value.enabled
+                ? `Paused in Attention. Turn ${feature.title} off and on again to restart it.`
+                : // Attention reads off while no plugin shows it, as when the
+                  // Watching plugin is off, or while relay attention is still
+                  // being read or can't be: its problem then says why.
+                  checked && feature.timer && !agent.attentionEnabled
+                  ? agent.attentionProblem
+                    ? `Paused: ${agent.attentionProblem.replace(/[^.!?]$/, "$&.")}`
+                    : "Paused: watches aren't running on this device. Turn on the Attention plugin."
+                  : feature.description
         }
         checked={checked}
         // One left on can still be turned off.
@@ -530,29 +467,10 @@ function FeatureSwitch({
       {/* A timer or Interest left without the rest, as when undoing a failed
           On failed too, or one was deleted in Attention: Remove takes it
           away. */}
-      {/* Off keeps the note, which every chat still reads, so Remove
-          stays. */}
-      {marker &&
-        selfReview &&
-        !former &&
-        (checked || selfReview.status(agent).held) && (
-          <SelfReviewStatus
-            host={selfReview}
-            agent={agent}
-            saving={saving}
-            setSaving={setSaving}
-          />
-        )}
       {part && !checked && (
         <PreferenceRow
           title={`${feature.title} is partly saved`}
-          subtitle={
-            staleTimer
-              ? `An earlier version's timer is still saved, so it reads as off. Turning ${feature.title} on replaces the timer and keeps its Interest as it is; Remove clears both.`
-              : earlier
-                ? `An earlier version's Interest is saved, but ${feature.title} wasn't turned on in this version, so it reads as off and doesn't run. Turning it on keeps the Interest as it is; Remove deletes it.`
-                : "Part of it is missing, so it reads as off. Remove clears the rest."
-          }
+          subtitle="Part of it is missing, so it reads as off. Remove clears the rest."
           trailing={(label) => (
             <Button
               variant="outline"

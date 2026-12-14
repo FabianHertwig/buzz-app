@@ -3,6 +3,7 @@ import { Context } from "@deepseek-ai/cordis";
 import * as React from "react";
 import {
   createPluginManager,
+  pluginEnabled,
   type PluginManager,
   type BundledPlugin,
 } from "./manager";
@@ -231,6 +232,12 @@ it("keeps the last usable configuration on refresh failure", async () => {
   expect(plugins.startup()).toBe("ready");
   expect(pages.snapshot()).toHaveLength(1);
   expect(plugins.snapshot().refreshError).toContain("Storage offline");
+  await expect(plugins.readCurrentConfiguration()).resolves.toBeUndefined();
+  vi.mocked(installation.getCatalog).mockResolvedValueOnce(ready(false));
+  await expect(plugins.readCurrentConfiguration()).resolves.toEqual(
+    ready(false),
+  );
+  expect(plugins.snapshot().configuration).toEqual(ready());
 });
 it("bounds startup reads, permits recovery, and ignores the late read", async () => {
   const initial = deferred();
@@ -242,6 +249,60 @@ it("bounds startup reads, permits recovery, and ignores the late read", async ()
   await vi.advanceTimersByTimeAsync(0);
   expect(plugins.snapshot().configuration).toEqual(ready());
 });
+it("deletes a plugin only once what it protects has been released", async () => {
+  const { plugins, installation } = harness();
+  await vi.advanceTimersByTimeAsync(0);
+  await expect(plugins.protects("example")).resolves.toEqual([]);
+  const release = vi.fn(async (_id: string): Promise<void> => {
+    throw new Error("Quit the other copy of Buzz");
+  });
+  const stop = plugins.protectRemoval({
+    protects: async () => ["Worker"],
+    release,
+  });
+  await expect(plugins.protects("example")).resolves.toEqual(["Worker"]);
+  await expect(plugins.change("remove", "example")).resolves.toBe(false);
+  expect(release).toHaveBeenCalledWith("example");
+  expect(plugins.snapshot().error).toBe(
+    "Plugin not deleted: Quit the other copy of Buzz",
+  );
+  expect(installation.changePlugin).not.toHaveBeenCalled();
+  // Other changes never release.
+  await plugins.change("disable", "example");
+  expect(release).toHaveBeenCalledTimes(1);
+  release.mockResolvedValueOnce(undefined);
+  await expect(plugins.change("remove", "example")).resolves.toBe(true);
+  expect(installation.changePlugin).toHaveBeenLastCalledWith(
+    "remove",
+    "example",
+  );
+  stop();
+  await plugins.change("remove", "example");
+  expect(release).toHaveBeenCalledTimes(2);
+});
+
+it("holds other plugin edits until a delete's release and delete finish", async () => {
+  const { plugins, installation } = harness();
+  await vi.advanceTimersByTimeAsync(0);
+  let released = () => {};
+  plugins.protectRemoval({
+    protects: async () => [],
+    release: () =>
+      new Promise<void>((resolve) => {
+        released = resolve;
+      }),
+  });
+  const removing = plugins.change("remove", "example");
+  expect(plugins.snapshot().busy).toBe(true);
+  await expect(plugins.change("disable", "example")).resolves.toBe(false);
+  released();
+  await expect(removing).resolves.toBe(true);
+  expect(installation.changePlugin).toHaveBeenCalledExactlyOnceWith(
+    "remove",
+    "example",
+  );
+});
+
 it("prevents overlapping edits and exposes their failure without dropping configuration", async () => {
   const change = vi.fn(async () => {
     throw new Error("Write failed");
@@ -793,4 +854,12 @@ it("retires an in-flight lazy preload when disabled back to the committed catalo
   await vi.advanceTimersByTimeAsync(0);
   expect(applyLazy).not.toHaveBeenCalled();
   expect(plugins.snapshot().activation["lazy.toggle"]).toBeUndefined();
+});
+
+it("counts a plugin as on only when it is installed, enabled and not paused", () => {
+  expect(pluginEnabled(ready(), "example")).toBe(true);
+  expect(pluginEnabled(ready(false), "example")).toBe(false);
+  expect(pluginEnabled(ready(true, true), "example")).toBe(false);
+  expect(pluginEnabled(ready(), "missing")).toBe(false);
+  expect(pluginEnabled({ status: "loading" }, "example")).toBe(false);
 });

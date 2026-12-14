@@ -43,7 +43,7 @@ pub(crate) struct Request {
     upload: Option<Upload>,
     /// With the session of the sign-in server for this community
     /// (`server_for`) instead of the build's Builderlab: the bundled
-    /// Builderlab plugin's API calls only, never Apps.
+    /// Builderlab and Webhooks plugins' API calls only, never Apps.
     relay: Option<String>,
 }
 #[derive(Deserialize)]
@@ -61,6 +61,10 @@ pub(crate) struct Upload {
 /// calls may name a community's sign-in server. Its id is reserved, so no
 /// installed plugin can claim it.
 const APPS_PLUGIN: (&str, &str) = ("block.builderlab", "bundled");
+/// The bundled Webhooks plugin, whose two granted routes may also name a
+/// community's sign-in server: an integration's source agent belongs to the
+/// server of the community it posts in. Its id is reserved too.
+const WEBHOOKS_PLUGIN: (&str, &str) = ("buzz.webhooks", "bundled");
 fn method() -> String {
     "GET".into()
 }
@@ -185,21 +189,68 @@ pub(crate) async fn federated_identity_request(
     }
     // Only the account the caller started under may answer: a session
     // replaced since then refuses instead of acting for the new account.
-    let token = server
-        .with_session(|token, current, _| (current == session).then(|| token.clone()))
-        .ok_or("Sign in to your community first")?
-        .ok_or("Federated session changed")?;
+    let (auth, current) = server
+        .authorization()
+        .ok_or("Sign in to your community first")?;
+    if current != session {
+        return Err("Federated session changed".into());
+    }
     // A refusal here (including 401) belongs to this call only. Only the
     // adapter's session and assertion routes decide that the session ended,
     // so a 401 asks the session route once.
     let home = dirs::home_dir();
-    let response = forward(destination, &token, request, home.as_deref()).await?;
+    let response = if auth.key.is_some() {
+        forward_bound(destination, &auth, request).await?
+    } else {
+        forward(destination, &auth.token, request, home.as_deref()).await?
+    };
     // Only the adapter's session route ends the session; an Apps refusal is
     // checked there too.
     if response.status == 401 {
         server.recheck(&session).await;
     }
     Ok(response)
+}
+async fn forward_bound(
+    destination: url::Url,
+    auth: &super::SessionAuthorization,
+    request: Request,
+) -> Result<crate::host_request::HostResponse, String> {
+    let base = auth.config.api_base_path.trim_end_matches('/');
+    let allowed = match request.method.as_str() {
+        "GET" => destination.path() == format!("{base}/v1/auth/me"),
+        "POST" => {
+            ["current", "challenge", "verify", "delete"]
+                .iter()
+                .any(|action| {
+                    destination.path() == format!("{base}/v1/buzz/nostr-identities/{action}")
+                })
+                || destination.path() == format!("{base}/v1/buzz/nsec-backups/status")
+        }
+        _ => false,
+    };
+    if !allowed || request.apps || request.upload.is_some() {
+        return Err("This operation does not support a device-bound session".into());
+    }
+    let method =
+        reqwest::Method::from_bytes(request.method.as_bytes()).map_err(|_| "Invalid API method")?;
+    let mut native = super::protocol::client()?.request(method.clone(), destination.clone());
+    for (name, value) in &request.headers {
+        native = native.header(name, value);
+    }
+    let signed = auth
+        .authorize(native, method.as_str(), &destination)
+        .await?
+        .build()
+        .map_err(|_| "Invalid API request")?;
+    crate::host_request::send_request(
+        destination,
+        method,
+        signed.headers().clone(),
+        request.body,
+        crate::host_request::request_deadline(request.timeout_ms)?,
+    )
+    .await
 }
 async fn forward(
     destination: url::Url,
@@ -310,7 +361,7 @@ fn community_destination(
     let first = host
         .config()
         .ok_or("Federated identity is not configured")?;
-    if plugin != APPS_PLUGIN || request.apps {
+    if (plugin != APPS_PLUGIN && plugin != WEBHOOKS_PLUGIN) || request.apps {
         return Err("Authenticated operation is not granted".into());
     }
     let server = host.server_for(&super::config::canonical_relay(relay)?)?;
@@ -395,6 +446,7 @@ fn check_headers(request: &Request) -> Result<(), String> {
         if matches!(
             name.as_str(),
             "authorization"
+                | "dpop"
                 | "nostr-authorization"
                 | "nostr-federated-identity"
                 | "x-bb-session-credential"
@@ -654,7 +706,7 @@ mod tests {
     }
 
     #[test]
-    fn community_calls_use_that_communitys_server_from_builderlab_only() {
+    fn community_calls_use_that_communitys_server_from_its_two_plugins_only() {
         use super::super::config::Config;
         let first = Config::parse(r#"{"version":1,"id":"test","identityOrigin":"https://identity.example","adapterBase":"https://identity.example","apiBasePath":"/api/","communityHosts":["relay.example"]}"#).unwrap();
         let peer = Config::parse(r#"{"version":1,"id":"peer","identityOrigin":"https://peer.example","adapterBase":"https://peer.example/goose","apiBasePath":"/goose/","communityHosts":["*.peer.example"]}"#).unwrap();
@@ -691,6 +743,16 @@ mod tests {
             call(APPS_PLUGIN, "wss://team.peer.example", "/goose/list", false).unwrap(),
             ("peer".into(), "https://peer.example/goose/list".into())
         );
+        assert_eq!(
+            call(
+                WEBHOOKS_PLUGIN,
+                "wss://team.peer.example",
+                "/goose/list",
+                false
+            )
+            .unwrap(),
+            ("peer".into(), "https://peer.example/goose/list".into())
+        );
         // A community no other server covers stays with the build's.
         assert_eq!(
             call(APPS_PLUGIN, "wss://other.example", "/api/list", false).unwrap(),
@@ -714,6 +776,24 @@ mod tests {
             ),
             (
                 APPS_PLUGIN,
+                "wss://team.peer.example",
+                "/v1/agent/contract",
+                true,
+            ),
+            (
+                WEBHOOKS_PLUGIN,
+                "wss://team.peer.example",
+                "/goose/other",
+                false,
+            ),
+            (
+                ("buzz.webhooks", "installed"),
+                "wss://team.peer.example",
+                "/goose/list",
+                false,
+            ),
+            (
+                WEBHOOKS_PLUGIN,
                 "wss://team.peer.example",
                 "/v1/agent/contract",
                 true,

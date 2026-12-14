@@ -971,11 +971,16 @@ it.each([
   ],
 ])("refuses to attest when %s", async (_, replies, message) => {
   const h = await fixture();
+  const settled = vi.fn();
+  const client = createAgentClient(h.session, h.owner, { settled });
   for (const reply of replies)
     vi.mocked(h.host.request).mockResolvedValueOnce(reply);
-  await expect(
-    h.client.activate(row.agent_pubkey, proof, undefined, h.signal),
-  ).rejects.toThrow(message);
+  const attempt = client.activate(row.agent_pubkey, proof, undefined, h.signal);
+  await expect(attempt).rejects.toThrow(message);
+  // Settings offers its action only for the very error it recorded.
+  const [credential, recorded] = settled.mock.calls.at(-1) ?? [];
+  expect(credential).toBe(h.session.credential());
+  await expect(attempt).rejects.toBe(recorded);
   expect(
     vi
       .mocked(h.host.request)

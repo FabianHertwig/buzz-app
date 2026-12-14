@@ -20,8 +20,7 @@ import {
   startHostedRead,
 } from "./former";
 import { validateObject } from "../../features/agents/attention";
-import { dream, memory, notes, selfReview, withFeature } from "./features";
-import { PROTECTED_REMOVE, type SelfReviewHost } from "./self-review-host";
+import { memory, notes, withFeature } from "./features";
 
 afterEach(() => {
   cleanup();
@@ -450,7 +449,7 @@ it("turns a hosted Bestie's memory on and off through its provider, and never to
     expect(screen.queryByRole("switch", { name })).not.toBeInTheDocument();
   expect(
     screen.getAllByText("Not available with remote agents yet."),
-  ).toHaveLength(3);
+  ).toHaveLength(2);
 });
 
 it("never replaces a hosted Bestie's instructions edited elsewhere since the tab read them", async () => {
@@ -713,362 +712,7 @@ it("offers no switch while the agent's instructions can't be read here", () => {
   // Each setting's row says why, check-ins too.
   expect(
     screen.getAllByText("This agent's instructions could not be read"),
-  ).toHaveLength(4);
-  expect(save).not.toHaveBeenCalled();
-});
-
-/** Self-review's host as the tab uses it: whether the agent's runtime can
- * run it, whether the owner turned it on in this version, its status, and
- * Remove. */
-function reviewHost(
-  unavailable?: string,
-  options: { enabled?: boolean; written?: boolean; held?: boolean } = {},
-) {
-  let on = options.enabled ?? false;
-  const listeners = new Set<() => void>();
-  const changed = () => {
-    for (const listener of listeners) listener();
-  };
-  const remove = vi.fn(async () => {});
-  const enable = vi.fn(async () => {
-    on = true;
-    changed();
-  });
-  const disable = vi.fn(async () => {
-    on = false;
-    changed();
-  });
-  const fake = {
-    subscribe: (listener: () => void) => {
-      listeners.add(listener);
-      return () => listeners.delete(listener);
-    },
-    status: () => ({
-      running: false,
-      last: { at: 1_796_600_000, outcome: "saved", lessons: 2, incidents: 4 },
-      blocked: undefined,
-      next: 1_796_700_000,
-      written: options.written ?? true,
-      held: options.held ?? options.written ?? true,
-      lessons: 2,
-    }),
-    enabled: () => on,
-    enable,
-    disable,
-    unavailable: vi.fn(async () => unavailable),
-    remove,
-  } as unknown as SelfReviewHost;
-  return { fake, remove, enable, disable };
-}
-
-it("shows Self-review under Check-ins, after Nightly review, and turns it on as its Interest alone once its runtime can run it", async () => {
-  const user = userEvent.setup();
-  const { relay } = community(ada.pubkey);
-  const { agents, save } = host();
-  const review = reviewHost();
-  const Tab = bestieTab(
-    relay,
-    agents,
-    navigation,
-    settingsCards,
-    review.fake,
-  ).component;
-  const remembering = withFeature("Be brief.", memory, true);
-  const agent = {
-    ...ada,
-    config: { instructions: remembering },
-    configBase: { instructions: "head-1" },
-    attentionEnabled: true,
-  } as Agent;
-  const { rerender } = render(<Tab agent={agent} />);
-  const self = screen.getByRole("switch", { name: "Self-review" });
-  const after = (node: Node) =>
-    !!(node.compareDocumentPosition(self) & Node.DOCUMENT_POSITION_FOLLOWING);
-  expect(after(screen.getByText("Check-ins"))).toBe(true);
-  expect(after(screen.getByRole("switch", { name: dream.title }))).toBe(true);
-  // What the job does is shown before it is on.
-  expect(screen.getByText(selfReview.description)).toBeVisible();
-  expect(self).not.toBeChecked();
-  await user.click(self);
-  // One Attention change, its Interest alone: no timer wakes the agent, and
-  // the instructions every community shares stay.
-  expect(save.mock.calls).toEqual([
-    [
-      ada.key,
-      {
-        attention: {
-          "interest/bestie-self-review": {
-            type: "interest",
-            instructions: selfReview.marker?.interest,
-          },
-        },
-      },
-    ],
-  ]);
-  // Then the app records that the owner turned it on here, which is what
-  // lets it run.
-  expect(review.enable).toHaveBeenCalledWith(ada.key);
-  expect(review.enable.mock.invocationCallOrder[0]).toBeGreaterThan(
-    save.mock.invocationCallOrder[0] ?? Infinity,
-  );
-  // On, it says what it did and does next, and can remove its note.
-  rerender(
-    <Tab
-      agent={
-        {
-          ...agent,
-          attention: {
-            "interest/bestie-self-review": {
-              value: { type: "interest", instructions: "x" },
-            },
-          },
-        } as unknown as Agent
-      }
-    />,
-  );
-  expect(screen.getByRole("switch", { name: "Self-review" })).toBeChecked();
-  expect(
-    screen.getByText(/2 lessons kept\. Last run .*: saved\. Next run /),
-  ).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "Remove lessons note" }));
-  expect(review.remove).toHaveBeenCalledTimes(1);
-  // Paused in Attention, it says so, and Resume there starts it again.
-  rerender(
-    <Tab
-      agent={
-        {
-          ...agent,
-          attention: {
-            "interest/bestie-self-review": {
-              value: { type: "interest", instructions: "x", paused: true },
-            },
-          },
-        } as unknown as Agent
-      }
-    />,
-  );
-  expect(
-    screen.getByText("Paused in Attention. Resume it there."),
-  ).toBeVisible();
-  // Off stops it before its Interest goes, and the note it kept can still
-  // be removed.
-  save.mockClear();
-  await user.click(screen.getByRole("switch", { name: "Self-review" }));
-  expect(review.disable).toHaveBeenCalledWith(ada.key);
-  expect(review.disable.mock.invocationCallOrder[0]).toBeLessThan(
-    save.mock.invocationCallOrder[0] ?? -1,
-  );
-  expect(save).toHaveBeenLastCalledWith(ada.key, {
-    attention: { "interest/bestie-self-review": null },
-  });
-  rerender(<Tab agent={agent} />);
-  expect(screen.getByRole("switch", { name: "Self-review" })).not.toBeChecked();
-  review.remove.mockClear();
-  await user.click(screen.getByRole("button", { name: "Remove lessons note" }));
-  expect(review.remove).toHaveBeenCalledTimes(1);
-  // Protected, Self-review can't reach its memory: Remove isn't offered,
-  // and the row says why.
-  rerender(
-    <Tab
-      agent={
-        {
-          ...agent,
-          protection: { provider: "example", policy: {} },
-        } as unknown as Agent
-      }
-    />,
-  );
-  expect(
-    screen.queryByRole("button", { name: "Remove lessons note" }),
-  ).toBeNull();
-  expect(
-    screen.getByText(new RegExp(PROTECTED_REMOVE.replace(/[.]/g, "\\."))),
-  ).toBeVisible();
-});
-
-it("offers Remove for a lessons note whose save wasn't confirmed, while Off and for a protected agent too", async () => {
-  const user = userEvent.setup();
-  const { relay } = community(ada.pubkey);
-  const { agents } = host();
-  const review = reviewHost(undefined, { written: false, held: true });
-  const Tab = bestieTab(
-    relay,
-    agents,
-    navigation,
-    settingsCards,
-    review.fake,
-  ).component;
-  const agent = {
-    ...ada,
-    config: { instructions: withFeature("Be brief.", memory, true) },
-    configBase: { instructions: "head-1" },
-    attentionEnabled: true,
-  } as Agent;
-  const { rerender } = render(<Tab agent={agent} />);
-  expect(screen.getByRole("switch", { name: "Self-review" })).not.toBeChecked();
-  expect(
-    screen.getByText(/A save of the lessons note wasn't confirmed\./),
-  ).toBeVisible();
-  await user.click(screen.getByRole("button", { name: "Remove lessons note" }));
-  expect(review.remove).toHaveBeenCalledTimes(1);
-  // Protected, it says why Remove isn't offered.
-  rerender(
-    <Tab
-      agent={
-        {
-          ...agent,
-          protection: { provider: "example", policy: {} },
-        } as unknown as Agent
-      }
-    />,
-  );
-  expect(
-    screen.queryByRole("button", { name: "Remove lessons note" }),
-  ).toBeNull();
-  expect(
-    screen.getByText(new RegExp(PROTECTED_REMOVE.replace(/[.]/g, "\\."))),
-  ).toBeVisible();
-});
-
-it("reads an earlier version's Interest as off until the owner turns Self-review on here, and keeps that Interest's text and pause when they do", async () => {
-  const user = userEvent.setup();
-  const { relay } = community(ada.pubkey);
-  const { agents, save } = host();
-  const review = reviewHost(undefined, { written: false });
-  const Tab = bestieTab(
-    relay,
-    agents,
-    navigation,
-    settingsCards,
-    review.fake,
-  ).component;
-  const custom = {
-    type: "interest",
-    instructions: "My own review steps.",
-    paused: true,
-  };
-  const agent = {
-    ...ada,
-    config: { instructions: withFeature("Be brief.", memory, true) },
-    configBase: { instructions: "head-1" },
-    attentionEnabled: true,
-    attention: {
-      "interest/bestie-self-review": {
-        slug: "interest/bestie-self-review",
-        modifiedAt: 1,
-        value: custom,
-      },
-    },
-  } as unknown as Agent;
-  render(<Tab agent={agent} />);
-  const self = screen.getByRole("switch", { name: "Self-review" });
-  expect(self).not.toBeChecked();
-  expect(
-    screen.getByText(/An earlier version's Interest is saved/),
-  ).toHaveTextContent("doesn't run");
-  await user.click(self);
-  expect(review.enable).toHaveBeenCalledWith(ada.key);
-  // Its Interest is left exactly as the owner saved it.
-  for (const [, change] of save.mock.calls as [[string, AgentChange]])
-    expect(change.attention?.["interest/bestie-self-review"]).toBeUndefined();
-  expect(
-    await screen.findByRole("switch", { name: "Self-review" }),
-  ).toBeChecked();
-  expect(
-    screen.getByText("Paused in Attention. Resume it there."),
-  ).toBeVisible();
-});
-
-it("shows what Self-review does before it is turned on over an earlier install, and keeps that install's own Interest text and pause", async () => {
-  const user = userEvent.setup();
-  const { relay } = community(ada.pubkey);
-  const { agents, save } = host();
-  const Tab = bestieTab(
-    relay,
-    agents,
-    navigation,
-    settingsCards,
-    reviewHost().fake,
-  ).component;
-  const custom = {
-    type: "interest",
-    instructions: "My own review steps.",
-    paused: true,
-  };
-  const entry = (slug: string, value: unknown) => ({
-    [slug]: { slug, modifiedAt: 1, value },
-  });
-  const agent = {
-    ...ada,
-    config: { instructions: withFeature("Be brief.", memory, true) },
-    configBase: { instructions: "head-1" },
-    attentionEnabled: true,
-    attention: {
-      ...entry("interest/bestie-self-review", custom),
-      ...entry("watch/bestie-self-review", {
-        type: "timer",
-        interest_id: "bestie-self-review",
-        enabled: false,
-      }),
-    },
-  } as unknown as Agent;
-  const { rerender } = render(<Tab agent={agent} />);
-  const self = screen.getByRole("switch", { name: "Self-review" });
-  expect(self).not.toBeChecked();
-  // The fixed job, as the app runs it, before the owner turns it on, and
-  // what On does to what an earlier version saved.
-  expect(screen.getByText(selfReview.description)).toBeVisible();
-  expect(
-    screen.getByText(/An earlier version's timer is still saved/),
-  ).toHaveTextContent(
-    "Turning Self-review on replaces the timer and keeps its Interest as it is",
-  );
-  await user.click(self);
-  // Only the timer goes: the Interest keeps the owner's text and its pause.
-  expect(save.mock.calls).toEqual([
-    [ada.key, { attention: { "watch/bestie-self-review": null } }],
-  ]);
-  rerender(
-    <Tab
-      agent={
-        {
-          ...agent,
-          attention: entry("interest/bestie-self-review", custom),
-        } as unknown as Agent
-      }
-    />,
-  );
-  expect(screen.getByRole("switch", { name: "Self-review" })).toBeChecked();
-  expect(
-    screen.getByText("Paused in Attention. Resume it there."),
-  ).toBeVisible();
-});
-
-it("refuses to turn Self-review on when the agent's runtime can't run it, saving nothing", async () => {
-  const user = userEvent.setup();
-  const { relay } = community(ada.pubkey);
-  const { agents, save } = host();
-  const why =
-    "Self-review needs Claude with an API key or Pi. Codex and Goose can't run it yet.";
-  const Tab = bestieTab(
-    relay,
-    agents,
-    navigation,
-    settingsCards,
-    reviewHost(why).fake,
-  ).component;
-  render(
-    <Tab
-      agent={
-        {
-          ...ada,
-          config: { instructions: withFeature("Be brief.", memory, true) },
-        } as Agent
-      }
-    />,
-  );
-  await user.click(screen.getByRole("switch", { name: "Self-review" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent(why);
+  ).toHaveLength(3);
   expect(save).not.toHaveBeenCalled();
 });
 
@@ -1090,7 +734,7 @@ it("checks in only while memory is on, hourly and nightly apart, each as an Inte
   // Memory is off, so check-ins can't be turned on.
   expect(hourly()).toHaveAttribute("aria-disabled", "true");
   expect(nightly()).toHaveAttribute("aria-disabled", "true");
-  expect(screen.getAllByText("Turn on Remembers you first.")).toHaveLength(3);
+  expect(screen.getAllByText("Turn on Remembers you first.")).toHaveLength(2);
 
   const on = { ...off, config: { instructions: remembering } } as Agent;
   rerender(<Tab agent={on} />);
@@ -1318,32 +962,6 @@ it("says a check-in paused in Attention is paused, and how to restart it", async
     ada.key,
     { attention: { [INTEREST]: null, [TIMER]: null } },
   ]);
-  // Its Interest paused there, whose Resume keeps the steps, alone or with
-  // its timer, which Resume doesn't restart.
-  for (const [enabled, notice] of [
-    [true, "Paused in Attention. Resume it there; its steps stay as they are."],
-    [
-      false,
-      "Paused in Attention, with its timer off. Resume there won't restart it; turning Hourly notes off and on again here does, with this version's steps.",
-    ],
-  ] as const) {
-    cleanup();
-    render(
-      <Tab
-        agent={
-          {
-            ...paused,
-            attention: {
-              [INTEREST]: { value: { type: "interest", paused: true } },
-              [TIMER]: { value: { type: "timer", enabled } },
-            },
-          } as unknown as Agent
-        }
-      />,
-    );
-    expect(screen.getByRole("switch", { name: "Hourly notes" })).toBeChecked();
-    expect(screen.getByText(notice)).toBeVisible();
-  }
 });
 
 it("shows a Former Bestie tab while a former Bestie has a setting on, with a way back", async () => {
@@ -1372,7 +990,7 @@ it("shows a Former Bestie tab while a former Bestie has a setting on, with a way
   expect(screen.getByRole("switch", { name: "Remembers you" })).toBeChecked();
   const hourly = screen.getByRole("switch", { name: "Hourly notes" });
   expect(hourly).toHaveAttribute("aria-disabled", "true");
-  expect(screen.getAllByText("Only your Bestie checks in.")).toHaveLength(3);
+  expect(screen.getAllByText("Only your Bestie checks in.")).toHaveLength(2);
   expect(screen.getByText("Private channels Ada can read")).toBeVisible();
 
   await user.click(

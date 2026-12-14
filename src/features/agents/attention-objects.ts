@@ -91,6 +91,34 @@ export type WatchFilter = Readonly<{
   /** Case-sensitive, over ids and names. */
   search?: string;
 }>;
+/** One wake a watch or timer has running, queued or held (wake_list). */
+export type WakeSummary = Readonly<{
+  /** Names it while it waits; a timer's names its occurrence. */
+  id: string;
+  /** The watch or timer it is for. */
+  watch: string;
+  interest_id: string;
+  /** "event" is one live event, "catch-up" events missed while offline. */
+  kind: "event" | "catch-up" | "source" | "timer";
+  state: "running" | "queued" | "held";
+  /** What a queued or held wake waits for. */
+  reason?: string;
+  /** The events it wakes for. */
+  events?: readonly string[];
+  /** A running wake's start, in Unix seconds. */
+  started_at?: number;
+  /** A timer occurrence's due time, in Unix seconds. */
+  due_at?: number;
+}>;
+export type WakeFilter = Readonly<{ interest?: string; watch?: string }>;
+export type WakeList = Readonly<{
+  /** Why no wake starts now, when one reason stops them all. */
+  paused?: string;
+  wakes: readonly WakeSummary[];
+  /** Events heard but not yet matched to watches: held until a channel's
+   * roster is confirmed, or replayed and waiting for room. */
+  unmatched?: number;
+}>;
 
 function timerObject(
   record: AgentRecord,

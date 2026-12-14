@@ -220,3 +220,29 @@ it("reserves an unresolved code's space while loading, then shows 💬 when comp
   expect(within(tip).getByText(":wasp:")).toBeVisible();
   expect(within(tip).queryByText("💬")).toBeNull();
 });
+
+it("leaves a status out of the tab order under reduced motion, where it wraps instead of scrolling", () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(prefers-reduced-motion: reduce)",
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  // The wrapping copy fills its slot, so the scrolling layout's measure reads it as overflow.
+  const copy = vi
+    .spyOn(HTMLElement.prototype, "offsetWidth", "get")
+    .mockReturnValue(200);
+  const slot = vi
+    .spyOn(Element.prototype, "clientWidth", "get")
+    .mockReturnValue(200);
+  try {
+    const h = harness(status("🏠"));
+    const ticker = h.caption.getByTitle("🏠 Buzzin'");
+    expect(ticker).not.toHaveAttribute("data-overflow");
+    expect(ticker).not.toHaveAttribute("tabindex");
+  } finally {
+    copy.mockRestore();
+    slot.mockRestore();
+    // jsdom has no matchMedia; keep the file's ResizeObserver stub.
+    vi.stubGlobal("matchMedia", undefined);
+  }
+});

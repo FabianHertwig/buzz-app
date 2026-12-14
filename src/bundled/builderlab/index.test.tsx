@@ -34,6 +34,7 @@ import { PluginRuntime } from "../../plugins/runtime";
 import type { PluginInfo } from "../../plugins/types";
 import manifest from "./manifest.json";
 import { deferred } from "./test-helpers";
+import { LINK_REFUSAL_GUIDANCE } from "./link-outcomes";
 import { communityFixture } from "./agents/community-testing";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 import { federatedFixture } from "../../features/federated-identity/testing";
@@ -2005,6 +2006,111 @@ it("uses one development-server login for the Settings account, hosting and remo
     await community.dispose();
   }
   expect(close).toHaveBeenCalled();
+});
+
+it("explains a refused sign-in link in Settings until a later link succeeds", async () => {
+  const viewer = "01".repeat(32);
+  native.invoke.mockImplementation(async (command) => {
+    if (command === "identity_restore") return viewer;
+    if (command === "identity_sign_builderlab_binding") return {};
+    if (command.startsWith("nsec_backup_")) return;
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const refused = deferred<HostResponse>();
+  let attempts = 0;
+  const identity = fiBuild(async (url) => {
+    if (url.endsWith("/me"))
+      return reply({ subject: "account", expires_at: "2999-01-01T00:00:00Z" });
+    const unlinked = { error: { code: "missing_mapping", setup_needed: true } };
+    if (url.endsWith("/nostr-identities/current"))
+      return ++attempts === 1 ? refused.promise : reply(unlinked);
+    // The retry is the communities card's Connect, which now links.
+    // A challenge for another site is never signed.
+    if (url.endsWith("/nostr-identities/challenge"))
+      return reply({ challenge_id: "c", origin: "https://builderlab.example" });
+    if (url.endsWith("/nostr-identities/verify"))
+      return reply({ identity: { pubkey_hex: viewer } });
+    if (url.endsWith("/known-communities/list"))
+      return reply({ communities: [] });
+    if (url.endsWith("/communities/list")) return reply(unlinked);
+    throw new Error(`Unexpected request ${url}`);
+  });
+  const root = new Context();
+  const runtime = new PluginRuntime(root, fiPlugin);
+  new HostService(root);
+  provideApps(root);
+  const cards = new SettingsCardsService(root);
+  new DecisionsService(root, localStorage);
+  new SpeechService(root, localStorage);
+  const community = communityFixture(null);
+  const open = vi.fn();
+  root.provide("relay", community.relay as never);
+  root.provide("navigation", { open } as never);
+  root.provide("federatedIdentity", identity.service);
+  provideKnownCommunities(root, community.viewer);
+  provideAgents(root, community);
+  try {
+    runtime.reconcile([
+      {
+        manifest: { ...manifest, apiVersion: 1 },
+        source: "bundled",
+        revision: "bundled",
+        enabled: true,
+        previous: null,
+        reloadable: false,
+        error: null,
+      },
+    ]);
+    await waitFor(() => expect(cards.snapshot()).toHaveLength(1));
+    const card = cards.snapshot()[0];
+    if (!card) throw new Error("Missing Builderlab settings card");
+    const Card = card.component;
+    const mounted = render(<Card active={() => true} />);
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sign in with builderlab.example" }),
+    );
+    await screen.findByRole("button", { name: "Manage account" });
+    // The settings view need not be open when the sign-in link fails.
+    mounted.unmount();
+    await act(async () =>
+      refused.resolve({
+        ...reply({ error: { code: "pubkey_already_bound" } }),
+        status: 409,
+      }),
+    );
+    render(<Card active={() => true} />);
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      LINK_REFUSAL_GUIDANCE,
+    );
+    await userEvent.click(
+      screen.getByRole("button", { name: "Open Communities" }),
+    );
+    // Recovery stays reachable inside a management section, and ends the
+    // shared sign-in where Identity confirms it.
+    await userEvent.click(
+      screen.getByRole("button", { name: "Sign out in Identity" }),
+    );
+    expect(open).toHaveBeenCalledWith(
+      expect.objectContaining({ section: "identity" }),
+    );
+    expect(identity.service.snapshot().status).toBe("signed-in");
+
+    await userEvent.click(
+      await screen.findByRole("button", { name: "Connect Buzz identity" }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByText(LINK_REFUSAL_GUIDANCE)).not.toBeInTheDocument(),
+    );
+    expect(
+      screen.queryByRole("button", { name: "Sign out in Identity" }),
+    ).not.toBeInTheDocument();
+  } finally {
+    refused.resolve(reply({}));
+    cleanup();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    await community.dispose();
+  }
 });
 
 it("alerts on an expired connection and opens Connections from the alert", async () => {

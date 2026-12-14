@@ -89,6 +89,7 @@ async fn sends_the_offer_with_the_sign_in_and_community_and_names_no_model() {
         OFFER,
         Some(COMMUNITY),
         None,
+        None,
         Duration::from_secs(5),
     )
     .await;
@@ -107,7 +108,7 @@ async fn sends_the_offer_with_the_sign_in_and_community_and_names_no_model() {
 }
 
 #[tokio::test]
-async fn a_requested_cap_is_sent_and_the_granted_one_returned() {
+async fn a_requested_cap_and_delay_are_sent_and_the_granted_cap_returned() {
     let granted = json!({ "sdp": "v=0\r\nanswer", "call_id": "rtc_1", "model": "gpt-realtime-whisper", "max_seconds": 900 })
         .to_string();
     let (url, seen) = server(vec![Some((200, granted))]).await;
@@ -117,6 +118,7 @@ async fn a_requested_cap_is_sent_and_the_granted_one_returned() {
         OFFER,
         Some(COMMUNITY),
         Some(3_600),
+        Some(Delay::High),
         Duration::from_secs(5),
     )
     .await;
@@ -129,7 +131,7 @@ async fn a_requested_cap_is_sent_and_the_granted_one_returned() {
     );
     assert_eq!(
         seen.lock().unwrap()[0].1,
-        json!({ "sdp": OFFER, "languages": ["en"], "max_seconds": 3_600 })
+        json!({ "sdp": OFFER, "languages": ["en"], "max_seconds": 3_600, "delay": "high" })
     );
 
     // A zero cap is refused here rather than sent.
@@ -140,6 +142,7 @@ async fn a_requested_cap_is_sent_and_the_granted_one_returned() {
             OFFER,
             Some(COMMUNITY),
             Some(0),
+            None,
             Duration::from_secs(5)
         )
         .await
@@ -157,6 +160,7 @@ async fn the_development_session_goes_in_its_own_header() {
         &session,
         OFFER,
         Some(COMMUNITY),
+        None,
         None,
         Duration::from_secs(5),
     )
@@ -177,7 +181,7 @@ async fn nothing_is_sent_without_a_community_or_a_valid_offer() {
         ("", Some(COMMUNITY)),
     ] {
         assert_eq!(
-            connect(&url, &bearer(), offer, community, None, timeout)
+            connect(&url, &bearer(), offer, community, None, None, timeout)
                 .await
                 .err(),
             Some(Refused::Failed(Failure::InvalidRequest))
@@ -185,7 +189,7 @@ async fn nothing_is_sent_without_a_community_or_a_valid_offer() {
     }
     let empty = SignIn::Bearer(Zeroizing::new(" ".into()));
     assert_eq!(
-        connect(&url, &empty, OFFER, Some(COMMUNITY), None, timeout)
+        connect(&url, &empty, OFFER, Some(COMMUNITY), None, None, timeout)
             .await
             .err(),
         Some(Refused::Failed(Failure::MissingCredentials))
@@ -219,6 +223,7 @@ async fn statuses_map_to_one_failure_and_are_not_retried() {
             OFFER,
             Some(COMMUNITY),
             None,
+            None,
             Duration::from_secs(5),
         )
         .await;
@@ -245,6 +250,7 @@ async fn the_deadline_bounds_the_call() {
         &bearer(),
         OFFER,
         Some(COMMUNITY),
+        None,
         None,
         Duration::from_millis(200),
     )

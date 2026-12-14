@@ -36,7 +36,8 @@ it("shows the link's real domain beside the page's own site name", async () => {
   const card = await screen.findByRole("link", { name: /A post/ });
   expect(card.getAttribute("href")).toBe("https://www.example.com/post");
   expect(card.textContent).toContain("Example Blog\u00a0·\u00a0example.com");
-  expect(screen.getByText("About things")).toBeTruthy();
+  // The card stays two lines: title and site, never the description.
+  expect(screen.queryByText("About things")).toBeNull();
   expect(fireEvent.click(card)).toBe(false);
   expect(open).toHaveBeenCalledOnce();
 });
@@ -141,22 +142,6 @@ it("keeps the card, with the bare link, when the page can't be read", async () =
   expect(card.getAttribute("aria-busy")).toBe("true");
   await vi.waitFor(() => expect(card.getAttribute("aria-busy")).toBeNull());
   expect(screen.getByText("example.com/a/b")).toBeTruthy();
-});
-
-it("tells pages that share a title apart by their path when they have no description", async () => {
-  render(
-    <LinkPreview
-      url="https://example.atlassian.net/browse/ABC-12"
-      messageId="m"
-      open={() => true}
-      loader={loader({
-        url: "https://example.atlassian.net/browse/ABC-12",
-        title: "Jira",
-      })}
-    />,
-  );
-  await screen.findByRole("link", { name: /Jira/ });
-  expect(screen.getByText("browse/ABC-12")).toBeTruthy();
 });
 
 it("draws a page it has already read on its first render", () => {

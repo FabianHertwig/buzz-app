@@ -130,7 +130,7 @@ const diff = gitHubDiff({
     } satisfies HostProcess;
   },
 });
-const states = createPullStates(gh);
+const states = createPullStates(gh, diff);
 const memory = createPanelMemory();
 
 declare global {

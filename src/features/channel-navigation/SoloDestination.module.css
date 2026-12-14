@@ -53,6 +53,9 @@
   opacity: 0;
 }
 @media (hover: hover) and (pointer: fine) {
+  .menu:has([data-solo-row-action]) .rest {
+    transition: opacity 0s var(--sidebar-action-hover-duration, 0s);
+  }
   .menu [data-solo-row-action] {
     opacity: 0;
     pointer-events: none;
@@ -63,6 +66,10 @@
     opacity: 1;
     pointer-events: auto;
   }
+  .menu:not([data-context-menu-present], :has(:focus-visible))
+    [data-solo-row-action]:not([aria-expanded="true"]) {
+    transition: opacity var(--sidebar-action-hover-timing, 0s);
+  }
 }
 .menu:is(
   :hover,
@@ -72,6 +79,7 @@
 ) {
   .rest {
     opacity: 0;
+    transition: none;
   }
   .active {
     opacity: 1;

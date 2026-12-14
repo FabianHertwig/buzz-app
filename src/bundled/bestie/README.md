@@ -143,7 +143,7 @@ need nothing: agents read them already. Adding Bestie to new channels you
 create is not set up yet.
 
 **Check-ins** need Remembers you, and turning memory off turns them off too.
-There are three, each its own switch, and none needs another. A check-in is
+There are two, each its own switch, and neither needs the other. A check-in is
 an Attention Interest, whose instructions hold its steps, and a timer that
 wakes Bestie in your DM with it. It adds nothing to the instructions every turn
 carries, so a chat turn doesn't carry the steps. The Watching tab shows the
@@ -166,125 +166,12 @@ are there.
   keeps `mem/user` to 4 KB, organizes the cards, rebuilds the index and its
   "Now" section in `mem/memory`, and adds a short reflection to the day's
   notes. It never sends a message. It does not need Hourly notes.
-- **Self-review** (`bestie-self-review`, once a day, about 04:00) is run by
-  the app, not by a wake of Bestie. Turning it on saves only its Interest,
-  whose text says the app runs it; there is no timer, so a build without this
-  host, such as an older Stable, sees an Interest that nothing wakes. The
-  schedule, the claim on each occurrence and the receipts are plugin storage
-  (`buzz.bestie/self-review/<agent>`), with the time the owner turned it on
-  in this version: an Interest saved without that, as an earlier build of it
-  leaves one, reads as off and runs nothing until the owner turns it on here,
-  which keeps that Interest's text and pause. Attention's row for the
-  Interest shows the next run, or why it can't run, in place of "No watches
-  yet". Pause or delete the Interest in any build and no review runs; once
-  this device has seen it saved after the owner's On, or five minutes after
-  On if it never showed, a deleted Interest turns it off here too, and
-  restoring that Interest needs On again. It runs only for this
-  community's Bestie, on this device, while Buzz is open, with Remembers you on,
-  the Attention plugin on, and Claude with a saved API key or Pi with a
-  provider; Codex and Goose can't run it yet, and the switch says so before it
-  saves anything. Each occurrence is claimed once across programs sharing this
-  machine's agent store, with a new token for each attempt, and a claim is
-  kept until the saved schedule moves past its occurrence. A claimed
-  occurrence runs only while it is still the saved next one. So it makes at
-  most one paid call, even when its record didn't save after one, with no tools,
-  to Bestie's own model. A review missed while Buzz was closed runs once on the
-  next open.
-
-  The review reads Bestie's own messages and your messages mentioning it in
-  a window of at most 48 hours (60 KB), and knows you only by your pubkey.
-  No one else's message is read, so nothing anyone else writes reaches the
-  model. A lesson needs two distinct incidents, each a correction from that
-  pubkey or a failure in Bestie's own work. So Bestie can learn from what it
-  wrote in any conversation it is in, shared ones included. Signatures
-  establish who wrote each message; the model judges whether one describes a
-  correction or a failure. A lesson is a note Bestie reads, and the line
-  linking it says a lesson never overrides you, its instructions or `core`,
-  and never grants a permission. The app checks the model's answer: at most
-  three lessons changed a night, six kept, 160 characters each, and
-  `mem/lessons` at most 2,000 bytes, which the agents service refuses beyond.
-  An answer not in the schema's shape, a wrong type inside it too, changes
-  nothing. A text copied from a
-  message, spacing and case aside, is never kept.
-  `mem/lessons` holds only the lessons. Self-review changes only its own
-  lesson lines in it: with the same lessons the note stays byte for byte, and
-  everything you write in it, blank lines and a heading or introduction you
-  rewrite or take out too, stays where it is. A line ends at LF or CRLF, and
-  a lesson line it adds ends as the note's lines do. It deletes the note only when
-  taking out its last lesson leaves exactly its stock heading and
-  introduction. A `mem/lessons` note it didn't
-  write is yours: it reads no messages, calls no model and writes nothing
-  while that note is there. A deletion whose answer is lost commits nothing until a
-  read that succeeds shows the note gone. Before each save it records what it
-  is about to save, so a note that reads as exactly that after a save whose
-  answer was lost, or whose record then failed to save, is still Self-review's,
-  with those lessons, and the lessons you took out before it stay out. A stop, or a note the owner saves, while that record
-  saves sends nothing and takes that record back, trying again if the device
-  refuses and then with the run's receipt; the agent deleting the note while
-  a save is unconfirmed keeps those lessons out too.
-  Self-review remembers the exact text of the 20 most recent lessons you
-  delete from it and keeps them out of later reviews. Off, Pause, the
-  Attention plugin going off, Remembers you going off, another Bestie or
-  another account stops a review while the model is answering, and the
-  review commits nothing more; a relay write already sent can still finish.
-  A protected agent doesn't run it, can't turn it on, and gets no lessons
-  line; its tab offers no **Remove lessons note** and says it can be removed
-  once protection is off. While Bestie's
-  Attention is still being read from the relay, a review due stays due and
-  the switch stays on.
-
-  While `mem/lessons` is Self-review's, every turn of Bestie in that community
-  carries a fixed line linking it (`LESSONS_LINK`), added by the app at turn
-  time; nothing is written into `core`. **Remove lessons note** on the Bestie
-  tab deletes `mem/lessons`, its suggestion and the line, also when a review is
-  under way, and stays while Self-review is off and the note is kept. It is
-  also offered while a save is unconfirmed, and then deletes the note only if
-  it reads as exactly what that save sent, or is still the note that save
-  replaced. A note you saved since stays, unless you saved exactly the bytes
-  that save sent: that one reads as Self-review's and goes too. Bestie
-  deleting the note with its own memory tools does the same, and its lessons
-  then count as ones the owner took out.
-
-  A lesson broken again may become a suggested edit to Bestie's instructions,
-  which every community shares, only when two of its incidents are messages
-  signed by you; it never edits `core`, and nothing changes until you Apply
-  that exact edit. The suggestion stays in plugin storage and is shown only
-  after the owner, signed in on this device, sends Bestie a message in their
-  DM with it that the relay confirms has only the two of them, and only in
-  that DM. It shows the exact edit, with **Apply this edit** and **Dismiss**.
-  Apply saves that edit only onto the synced instructions it was made for; if
-  they changed since, it applies nothing. An added line keeps every byte of
-  the instructions and adds a line break before it only where one is missing.
-  Once the edit is signed, and right before it is sent, the app checks again
-  that the owner is signed in, the DM has only the two of them, Bestie isn't
-  protected and its provider isn't changing; if not, nothing is sent and the
-  card waits for the owner's next message there. A relay that refuses the
-  signed edit is a refusal, not an unconfirmed result. The
-  app keeps the signed revision before sending it. The card shows “Applying…”
-  while the edit is in progress. If Buzz loses the response, it says it
-  couldn't confirm whether the edit was saved. Buzz checks the recorded
-  revision after a restart and every few minutes, and never resends an
-  unconfirmed edit; **Close** takes an unconfirmed one off the card. If the
-  relay shows that revision as current, the card shows Applied. If the relay shows a
-  successor whose `prev` names it, the card says the instructions have since
-  changed. If the evidence is inconclusive, the outcome stays unconfirmed. An
-  Apply that closed before signing waits for the owner again. Apply needs
-  Bestie's instructions readable here, and saves only them, not this device's
-  settings. Any suggestion, an unconfirmed one too, goes 14 days after it was
-  made, so a later one can follow. An edit shown to the owner, sent or
-  dismissed isn't offered again while the instructions are the same, after
-  another suggestion or Remove too; one never shown can be. After 50 of them on the same instructions it keeps reviewing
-  lessons but suggests no more edits to them until they change. An app without this card shows no
-  suggestion. Off stops reviews and removes the Interest
-  only, so the lessons stay. Its id is `review.daily`.
 
 The timers run while Buzz is open and the Watching plugin is on: this plugin
 doesn't call `controlAttention()`, so turning Watching off still turns
 Attention off for every agent. While a timer can't run, its row says it is
-paused. An Interest paused in the Attention tab says to resume it there, which
-keeps its steps as they are; a timer paused on its own there says to turn the
-switch off and on again to restart it, and with both paused the row says that
-Resume alone won't restart it. A check-in whose Interest or timer was
+paused, and a timer paused on its own in the Attention tab says to turn the
+switch off and on again to restart it. A check-in whose Interest or timer was
 deleted shows **Remove** for what is left. After a sleep a timer runs once, not
 once for each missed run. Nightly review is armed at the latest 03:00 here, so
 its first run is the next 03:00; after each run Attention schedules the next

@@ -199,7 +199,6 @@ test("zooming keeps the framed subject under the frame's centre", async ({
 test("the zoom slider stays while its thumb is dragged off the avatar", async ({
   page,
 }) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/agent-avatar-picker.html");
   await splitImage(page);
   const frame = page.getByRole("application", { name: "Image position" });

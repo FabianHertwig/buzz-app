@@ -18,7 +18,6 @@ import type { UnreadSnapshot } from "../../features/relay/unread";
 import type { InboxItem, InboxSnapshot } from "../../features/relay/inbox";
 import type { PresenceStatus } from "../../features/presence/presence";
 import { ChannelSidebarItem } from "./ChannelSidebarItem";
-import { dmIdentity } from "../../features/identity-names/participant-order";
 import { UnreadBadge } from "./UnreadBadge";
 import { createSidebarPreferencesStore } from "../../features/relay/sidebar-preferences-store";
 import type { SidebarPreferences } from "../../features/relay/sidebar-preferences";
@@ -431,36 +430,17 @@ it("badges one-to-one DM avatars with live presence and sanitizes their media", 
       />,
     );
     expect(row.querySelector(".buzz-avatar")).toBeNull();
-    expect(row).not.toHaveAccessibleDescription();
     expect(row).toHaveAccessibleName("Alice");
     if (participants.length) {
+      expect(row).toHaveAccessibleDescription("2 other participants");
       expect(
         row.querySelector("[title='2 other participants']"),
       ).toHaveTextContent("2");
-    } else expect(row.querySelector("svg")).toBeInTheDocument();
+    } else {
+      expect(row).not.toHaveAccessibleDescription();
+      expect(row.querySelector("svg")).toBeInTheDocument();
+    }
   }
-  // A person and an agent: the person's face, as the DM's name lists only them.
-  const participants = ["alice", "bot"];
-  expect(
-    dmIdentity(participants, new Map([["bot", { isAgent: true as const }]])),
-  ).toEqual({ face: "alice" });
-  view.rerender(
-    <ChannelSidebarItem
-      {...props}
-      channel={{ ...props.channel, participants }}
-      dmFace="alice"
-      profile={{ name: "Alice", picture: "https://example.com/alice.png" }}
-    />,
-  );
-  expect(row.querySelector("[title$='other participants']")).toBeNull();
-  expect(row.querySelector("img")).toHaveAttribute(
-    "src",
-    "/media?url=https://example.com/alice.png",
-  );
-  expect(row.querySelector(".buzz-avatar")).toHaveAttribute(
-    "data-avatar-shape",
-    "circle",
-  );
 });
 
 it.each(["ContextMenu", "F10"])(

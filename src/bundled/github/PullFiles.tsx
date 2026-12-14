@@ -20,7 +20,7 @@ import {
   scrollParent,
 } from "../diffs/LazyDiffViewer";
 import { parsePatch } from "../diffs/parse";
-import type { GitHubCli, GitHubDiff } from "./gh";
+import { OutputTooLarge, type GitHubCli, type GitHubDiff } from "./gh";
 import {
   PushedError,
   readPullFileViews,
@@ -242,6 +242,7 @@ export function PullFiles({
   review,
   refresh,
   visible = true,
+  retry,
 }: {
   url: string;
   pull: Parameters<GitHubDiff>[0];
@@ -250,9 +251,14 @@ export function PullFiles({
   /** Reads the pull request again, for a head that moved on. */
   refresh?: (() => unknown) | undefined;
   visible?: boolean | undefined;
+  /** Reads it again after a failure, as once GitHub answers again; shown
+   * pending until it settles. */
+  retry?: (() => Promise<unknown>) | undefined;
 }) {
   const { repository, base, head, merged } = pull;
   const [result, setResult] = useState<string | Error>();
+  const [retryable, setRetryable] = useState(false);
+  const [retrying, setRetrying] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     diff({ repository, base, head, merged }, controller.signal).then(
@@ -260,7 +266,9 @@ export function PullFiles({
         if (!controller.signal.aborted) setResult(content);
       },
       (failure) => {
-        if (!controller.signal.aborted) setResult(readable(failure));
+        if (controller.signal.aborted) return;
+        setResult(readable(failure));
+        setRetryable(!(failure instanceof OutputTooLarge));
       },
     );
     return () => controller.abort();
@@ -360,6 +368,20 @@ export function PullFiles({
             >
               Open on GitHub <ArrowSquareOutIcon size={14} />
             </a>
+            {retry && retryable && (
+              <Button
+                size="sm"
+                loading={retrying}
+                onClick={() => {
+                  setRetrying(true);
+                  void retry().finally(() => {
+                    if (alive.current) setRetrying(false);
+                  });
+                }}
+              >
+                Retry
+              </Button>
+            )}
           </div>
         ) : undefined
       }

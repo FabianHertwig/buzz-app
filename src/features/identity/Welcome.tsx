@@ -125,6 +125,11 @@ import {
 } from "./sign-in-requests";
 import { WelcomeBack } from "./WelcomeBack";
 import { WireframeScreen } from "./Wireframe";
+import {
+  heldCommunity,
+  holdCommunity,
+  releaseCommunity,
+} from "./held-community";
 
 /**
  * A setup page that still leads to the held community's join: setup running,
@@ -471,6 +476,34 @@ export function Welcome({
     handle();
     return onSignInRequest(handle);
   }, [state.status]);
+  // The link first run holds while no identity exists, kept across a quit
+  // (`held-community.ts`): written whenever it changes, and removed once
+  // nothing is held, which is a decline, a typed address in its place, or a
+  // key made. Launch reads it back first, before the effect below offers any
+  // OS link, so a link opened since replaces it.
+  const holding =
+    state.status === "missing" && invited && finding ? finding : undefined;
+  const launched = useRef(false);
+  // Must stay above the OS-link effect: the launch link has to apply last.
+  // Read once, when the saved identity's answer is known.
+  useEffect(() => {
+    if (launched.current || state.status === "loading") return;
+    launched.current = true;
+    if (state.status !== "missing") return releaseCommunity();
+    const kept = heldCommunity();
+    if (!kept) return;
+    // Came from a link, so the ways back keep it as they keep that link.
+    fromLink.current = true;
+    setFinding(kept);
+    setInviteCode("");
+    setJoinAtOnce(false);
+    setInvited({ arrival: ++lookups.current });
+  }, [state.status]);
+  useEffect(() => {
+    if (!launched.current) return;
+    if (holding) holdCommunity(holding);
+    else releaseCommunity();
+  }, [holding]);
   // An OS invite link, offered by the deep-link owner (`invite-intent.ts`).
   // First run takes it only with nothing under way, in two places. Before
   // setup: no identity here and none being saved, setup idle and no sign-in
@@ -1090,11 +1123,18 @@ export function Welcome({
     const original = login.credential().account;
     let currentAccount = initial;
     let expired = false;
+    // The session is live, but the issuer wants a fresh authentication.
+    let fresh = false;
     return backUp(identity, {
       ...initial,
       backUp: async (pubkey) => {
         if (expired) {
-          await login.signIn();
+          switching.current = fresh;
+          try {
+            await login.signIn();
+          } finally {
+            switching.current = false;
+          }
           if (login.snapshot().status !== "signed-in")
             throw new Error("Sign in again to finish backing up your key.");
           const credential = login.credential();
@@ -1106,7 +1146,7 @@ export function Welcome({
           }
           currentAccount = account(credential, identity);
           reads.current = currentAccount;
-          expired = false;
+          expired = fresh = false;
         }
         try {
           await currentAccount.backUp(pubkey);
@@ -1115,6 +1155,14 @@ export function Welcome({
             expired = true;
             // Try again signs in first, so it can help here.
             throw new BackupError("signed_out", true);
+          }
+          if (
+            error instanceof BackupError &&
+            error.kind === "reauthentication_required"
+          ) {
+            expired = fresh = true;
+            // Try again asks for credentials, so it can help here.
+            throw new BackupError("reauthentication_required", true);
           }
           throw error;
         }

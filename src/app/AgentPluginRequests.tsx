@@ -10,6 +10,7 @@ import type { PluginRequest } from "../plugins/requests";
 import type { Catalog } from "../plugins/types";
 import { ManagedPluginReview } from "./ManagedPlugins";
 import { PluginAccessReview } from "./PluginAccessReview";
+import { useProtectionNotice } from "./plugin-protection";
 import styles from "./Settings.module.css";
 
 type Authorize = NonNullable<
@@ -216,6 +217,11 @@ function ChangeReview({
   );
   const name = plugin?.manifest.name ?? request.pluginName;
   const { action } = request;
+  const protection = useProtectionNotice(
+    plugins,
+    request.pluginId,
+    action === "remove" && !!plugin,
+  );
   async function confirm() {
     if (working || (action !== "enable" && action !== "remove")) return;
     setWorking(true);
@@ -249,7 +255,7 @@ function ChangeReview({
     return (
       <AlertDialog
         title={`Delete ${name}?`}
-        description={`Requested by ${request.requester.name}. Removes this plugin and its rollback history from Buzz. You can install it again later.`}
+        description={`Requested by ${request.requester.name}. Removes this plugin and its rollback history from Buzz. You can install it again later.${protection ?? ""}`}
         pending={working}
         initialFocus={cancel}
         finalFocus={returnFocus}
@@ -261,7 +267,7 @@ function ChangeReview({
             </Button>
             <Button
               variant="destructive"
-              disabled={working || !plugin}
+              disabled={working || !plugin || protection === undefined}
               onClick={() => void confirm()}
             >
               Delete plugin

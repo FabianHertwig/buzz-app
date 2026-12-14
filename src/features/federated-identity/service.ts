@@ -41,6 +41,25 @@ export type SessionSnapshot = Readonly<{
    * computer's clock, in seconds, when far enough off to suggest the clock
    * is wrong. The refusal keeps its own meaning; this only adds a hint. */
   clockOffset?: number | null;
+  /** Why the latest sign-ins ended, oldest first (`endings.rs`): codes and
+   * times only, never the account or the session. */
+  endings?: readonly SignInEnding[];
+  /** The signed-in session is bound to this device's key. Features that need
+   * a bearer token are not available with it. */
+  deviceBound?: boolean;
+}>;
+export type SignInEnding = Readonly<{
+  /** RFC 3339, UTC. */
+  at: string;
+  reason:
+    | "expired"
+    | "ended-by-server"
+    | "signed-out"
+    | "already-ended"
+    | "not-confirmed"
+    | "unusable";
+  /** The failure code that came with it, such as `network-timeout`. */
+  failure: string | null;
 }>;
 /** First run's sign-in choices (`FirstRunIdentity`); plugins see `signIn()`. */
 export type SignInOptions = Readonly<{
@@ -69,7 +88,7 @@ export type AuthenticatedRequest = Readonly<{
   }>;
   /** With the session of this community's sign-in server (`forCommunity`)
    * instead of the build's Builderlab; native allows only the bundled
-   * Builderlab plugin, and never with `apps`. */
+   * Builderlab and Webhooks plugins, and never with `apps`. */
   relay?: string;
 }>;
 export interface FederatedIdentity {
@@ -77,7 +96,7 @@ export interface FederatedIdentity {
   readonly apiAvailable: boolean;
   snapshot(): SessionSnapshot;
   subscribe(listener: () => void): () => void;
-  signIn(): Promise<SessionSnapshot>;
+  signIn(options?: SignInOptions): Promise<SessionSnapshot>;
   cancelSignIn(): Promise<void>;
   /** Checks a session whose restore failed again, keeping its stored record:
    * native retries the restore; a signed-in session answers as it is. */

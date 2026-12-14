@@ -18,17 +18,6 @@ export type Feature = Readonly<{
   earlier?: Readonly<Record<number, string>>;
   /** The feature that must be on for this one to be. */
   requires?: string;
-  /** A feature the app runs itself: its Interest, with no timer, is its
-   * switch, which Attention pauses and resumes; the plugin keeps when it
-   * runs. */
-  marker?: Readonly<{
-    /** Its Interest's id in the agent's Attention. */
-    id: string;
-    /** The local hour it runs at. */
-    atHour: number;
-    /** The Interest's text, which describes it; no wake carries it. */
-    interest: string;
-  }>;
   timer?: Readonly<{
     /** Its Interest's and timer's id in the agent's Attention. */
     id: string;
@@ -169,27 +158,6 @@ export const dream: Feature = {
   },
 };
 
-/** The daily review of the agent's own recent work, for mistakes it repeats.
- * The app runs it itself, as no agent turn: `self-review.ts` reads, asks the
- * agent's model once with no tools, checks the answer and writes only
- * mem/lessons. Its Interest, with no timer, is the switch Attention pauses
- * and resumes, and the plugin keeps the schedule, so an older build that
- * reads this agent's Attention finds nothing to run. */
-export const selfReview: Feature = {
-  id: "review.daily",
-  title: "Self-review",
-  description:
-    "Around 4 AM Buzz looks back at Bestie's own recent work for mistakes it repeats, with one call to Bestie's model and no tools, and keeps a few short lessons in its memory, which every chat reads. Lessons are shown only in your DM with Bestie. When a lesson should become a rule in Bestie's instructions, which all its communities share, your DM shows you the exact edit to apply or dismiss. Turning it off keeps the lessons. It needs Remembers you and Claude with an API key or Pi. Runs while Buzz is open, and uses your tokens.",
-  version: 1,
-  requires: "memory",
-  marker: {
-    id: "bestie-self-review",
-    atHour: 4,
-    interest:
-      "Self-review. Buzz runs this review itself around 4 AM, with no agent turn and no tools; its steps are the app's, so editing this text changes nothing. Pause stops it; Resume starts it again. It writes only mem/lessons. Nothing here asks you to act.",
-  },
-};
-
 /** What an earlier version had on, so the plugin can take it away: the
  * hourly check-in, whose steps were a section of the instructions. */
 export const LEGACY: readonly Feature[] = [
@@ -208,7 +176,7 @@ export const LEGACY: readonly Feature[] = [
   },
 ];
 
-export const FEATURES: readonly Feature[] = [memory, notes, dream, selfReview];
+export const FEATURES: readonly Feature[] = [memory, notes, dream];
 
 const ESCAPE = /[.*+?^${}()|[\]\\]/g;
 const nameOf = ({ id }: Feature) => `buzz:bestie/${id}`.replace(ESCAPE, "\\$&");

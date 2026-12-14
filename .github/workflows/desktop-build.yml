@@ -107,10 +107,17 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: macos-prerelease-${{ matrix.arch }}
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: ${{ matrix.target }}
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set release version
@@ -357,9 +364,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$env:RUST_VERSION" >> $env:GITHUB_ENV
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -450,9 +464,16 @@ jobs:
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-unknown-linux-gnu
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       - name: Install pinned AppImage repacking tools

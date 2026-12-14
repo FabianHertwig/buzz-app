@@ -45,8 +45,11 @@ export type OpenResult = Readonly<
       reauthorize?: (reopen: () => void) => () => void;
     }
 >;
-/** Focus is per opening, never part of a saved address or history entry. */
-export type NavigationFocus = "content" | "preserve";
+/** Focus is per opening, never part of a saved address or history entry.
+ * `composer`: a conversation opening focuses its composer (a thread's reply
+ * box for a thread), not its revealed message, which it still reveals and
+ * marks. Other destinations treat it as `content`. */
+export type NavigationFocus = "content" | "preserve" | "composer";
 export type NavigationOpenOptions = {
   replace?: boolean;
   /** @deprecated For explicit Close use Navigation.dismiss, which retires visits.
@@ -97,6 +100,19 @@ export type Navigation = Readonly<{
   dismiss(visits: DismissedVisits, fallback: OpenTarget): void;
   retry(): Promise<OpenResult>;
 }>;
+
+// What a dismissal leaves on screen, for host code only.
+const beneath = new WeakMap<
+  Navigation,
+  (visits: DismissedVisits) => NavigationEntry | undefined
+>();
+/** Host-only: the retained visit a dismissal of `visits` would leave on top,
+ * the first one beneath the visit on screen that it doesn't retire, when the
+ * history driver knows it. */
+export const visitBeneath = (
+  navigation: Navigation | undefined,
+  visits: DismissedVisits,
+) => (navigation ? beneath.get(navigation)?.(visits) : undefined);
 
 /** The host alone receives completion/cancellation authority. Plugins get Navigation. */
 export function createNavigationController(
@@ -614,6 +630,11 @@ export function createNavigationController(
       );
     },
   });
+  beneath.set(navigation, (visits) =>
+    disposed || history.snapshot().invalidAddress
+      ? undefined
+      : history.beneath(visits),
+  );
   return {
     navigation,
     /** Shell-owned draft guard; native traversal bounces before presentation unmounts. */

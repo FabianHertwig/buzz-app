@@ -594,6 +594,10 @@ fn development_endpoint(origin: &str) -> Result<String, String> {
     Ok(format!("{origin}/api/builderlab/decisions"))
 }
 
+/// A device-bound session is never lent as a bearer token, so signing in again
+/// would not help: say that, instead of reporting a missing sign-in.
+const DEVICE_BOUND: &str = "Decisions are not available with device-bound sign-in";
+
 /// The FI session `revision`, if it is still the current one, the work it
 /// owns, and the decisions route under the identity origin's API, where the
 /// build's other Builderlab calls go.
@@ -688,6 +692,9 @@ pub(crate) async fn decide(
     // An FI build names its native session by revision; the token stays here.
     if let Some(revision) = federated {
         federated_alone(backend, broker.is_some())?;
+        if fi.device_bound(&revision) {
+            return Err(DEVICE_BOUND.into());
+        }
         return Ok(decide_federated(&host, &keys, &fi, &revision, request).await);
     }
     if let Some(broker) = broker {

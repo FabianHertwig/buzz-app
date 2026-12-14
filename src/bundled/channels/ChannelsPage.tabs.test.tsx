@@ -266,6 +266,7 @@ async function page(
   const navigation: PageNavigation | undefined = root
     ? {
         entryId: "thread-visit",
+        openingId: "thread-visit",
         target: {
           version: 1,
           kind: "conversation",
@@ -479,6 +480,7 @@ it.each([
       h.present({
         ...initial,
         entryId: attempt.entry.id,
+        openingId: attempt.id,
         target: attempt.entry.target,
         signal: attempt.signal,
         ...(attempt.traversal && { traversal: attempt.traversal }),
@@ -570,6 +572,7 @@ it("reads a linked thread of another joined channel over the conversation, and g
     const { attempt } = host.navigation.snapshot();
     h.present({
       entryId: attempt.entry.id,
+      openingId: attempt.id,
       target: attempt.entry.target,
       signal: attempt.signal,
       position: () => undefined,
@@ -662,6 +665,7 @@ async function linkPanels(panel = linkPanel) {
     const { attempt } = host.navigation.snapshot();
     h.present({
       entryId: attempt.entry.id,
+      openingId: attempt.id,
       target: attempt.entry.target,
       signal: attempt.signal,
       ...(attempt.traversal && { traversal: attempt.traversal }),
@@ -868,6 +872,7 @@ it("X on a thread tab retires its visits from before a reload", async () => {
   h.present({
     ...initial,
     entryId: attempt.entry.id,
+    openingId: attempt.id,
     target: attempt.entry.target,
     signal: attempt.signal,
     complete: (result) => host.complete(attempt, result),
@@ -1012,6 +1017,7 @@ function workspace(
       page(
         target && {
           entryId: "visit",
+          openingId: "visit",
           target,
           signal: new AbortController().signal,
           position: () => undefined,
@@ -1411,36 +1417,19 @@ it.each(["stream", "solo"] as const)(
   },
 );
 
-it("an empty tab menu returns keyboard focus to the conversation identity", async () => {
-  const h = await page();
-  const channel = screen.getByRole("button", {
-    name: "Manage members of Alpha",
-  });
-  channel.focus();
-  await h.user.keyboard("{Shift>}{F10}{/Shift}");
-  const action = await screen.findByRole("menuitem", {
-    name: "Close all tabs",
-  });
-  action.focus();
-  await h.user.keyboard("{Enter}");
-  expect(
-    await screen.findByRole("button", { name: "Manage members of Alpha" }),
-  ).toHaveFocus();
-  expect(screen.queryAllByRole("tab")).toHaveLength(0);
-});
-
-it("the conversation identity menu clears the page's side tabs too", async () => {
+it("right-clicking the conversation identity opens the channel menu", async () => {
   const h = await page();
   await h.open();
-  const channel = screen.getByRole("button", {
-    name: "Manage members of Alpha",
+  await h.user.pointer({
+    target: screen.getByRole("button", { name: "Manage members of Alpha" }),
+    keys: "[MouseRight]",
   });
-  await h.user.pointer({ target: channel, keys: "[MouseRight]" });
-  await h.user.click(
-    await screen.findByRole("menuitem", { name: "Close all tabs" }),
-  );
-  expect(screen.queryByRole("tab", { name: "Notes" })).not.toBeInTheDocument();
-  expect(channel).toHaveFocus();
+  expect(
+    await screen.findByRole("menuitem", { name: "View channel details" }),
+  ).toBeVisible();
+  expect(
+    screen.queryByRole("menuitem", { name: "Close all tabs" }),
+  ).not.toBeInTheDocument();
 });
 
 it("holds the notice for a type the relay refuses while another main tab covers the channel composer", async () => {

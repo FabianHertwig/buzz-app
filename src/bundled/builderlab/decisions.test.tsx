@@ -169,6 +169,37 @@ it("sends nothing to Builderlab unless the account may use decisions", async () 
   expect(decide).not.toHaveBeenCalled();
 });
 
+it("is unavailable with a device-bound sign-in, and says why", async () => {
+  const h = federatedFixture();
+  h.publish({ deviceBound: true });
+  h.request.mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      subject: "user",
+      email: "a@example.com",
+      capabilities: { can_use_builderlab_decisions: true },
+    }),
+  });
+  const session = createNativeSession(h.service);
+  await session.signIn();
+  await expect.poll(() => session.snapshot().status).toBe("signed-in");
+  const decide = vi.fn<BuilderlabDecide>();
+  const provider = builderlabProvider(session, true, decide);
+  expect(provider.status()).toBe("needs-setup");
+  await expect(provider.decide(request, { signal })).resolves.toEqual({
+    outcome: "failed",
+    reason: "unavailable",
+  });
+  expect(decide).not.toHaveBeenCalled();
+  const Settings = provider.Settings as NonNullable<typeof provider.Settings>;
+  render(<Settings active={() => true} />);
+  expect(await screen.findByRole("status")).toHaveTextContent(
+    "Decisions are not available with device-bound sign-in.",
+  );
+  session.dispose();
+});
+
 it("offers Builderlab while signed in, ready only while the account may use decisions", async () => {
   const root = new Context();
   root.provide("pluginStatus", {

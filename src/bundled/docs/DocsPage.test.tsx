@@ -1,12 +1,82 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
-import { act, fireEvent, screen, within } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { ReadError } from "../../features/relay/errors";
 import { eventDto } from "../../features/relay/events";
 import { DOC_KIND, DOC_TYPE, type Doc } from "./model";
 import { advance, gate, render, workspaceFixture } from "./ui-testing";
 import { WorkingDocsCommunity } from "./WorkingDocsPage";
+
+it("shows direct shares before newer community shares in Shared", async () => {
+  const f = await workspaceFixture();
+  f.seed("My doc", "Mine");
+  const ownCommunity = f.seed("My community doc", "Mine and public");
+  const direct = f.seed("Direct doc", "Body");
+  const community = f.seed("Community doc", "Body");
+  const directChannel = f.channels.get(direct.channel);
+  const communityChannel = f.channels.get(community.channel);
+  const ownCommunityChannel = f.channels.get(ownCommunity.channel);
+  if (!directChannel || !communityChannel || !ownCommunityChannel)
+    throw new Error("Missing fixture channels");
+  Object.assign(ownCommunityChannel, {
+    visibility: "public",
+    joinRole: "guest",
+  });
+  Object.assign(directChannel, {
+    creator: f.sam.pubkey,
+    roles: { [f.sam.pubkey]: "owner", [f.viewer.pubkey]: "guest" },
+    visibility: "public",
+    joinRole: "guest",
+  });
+  Object.assign(communityChannel, {
+    creator: f.sam.pubkey,
+    roles: { [f.sam.pubkey]: "owner" },
+    visibility: "public",
+    joinRole: "guest",
+  });
+  render(<WorkingDocsCommunity workspace={f.workspace} />);
+
+  expect(await screen.findByRole("link", { name: "My doc" })).toBeVisible();
+  expect(screen.getByRole("link", { name: ownCommunity.title })).toBeVisible();
+  expect(
+    screen.queryByRole("link", { name: "Direct doc" }),
+  ).not.toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "Community doc" }),
+  ).not.toBeInTheDocument();
+  const filter = screen.getByRole("button", { name: "Shared" });
+  fireEvent.click(filter);
+
+  expect(
+    screen.queryByRole("link", { name: "My doc" }),
+  ).not.toBeInTheDocument();
+  const lists = screen
+    .getAllByRole("list")
+    .filter((list) => !list.closest("nav"));
+  const first = screen.getByRole("list", { name: "Shared directly with you" });
+  const second = screen.getByRole("list", {
+    name: "Shared with the community",
+  });
+  expect(lists).toEqual([first, second]);
+  expect(within(first).getByRole("link", { name: "Direct doc" })).toBeVisible();
+  expect(
+    within(second).getByRole("link", { name: "Community doc" }),
+  ).toBeVisible();
+  expect(
+    within(second).getByRole("link", { name: ownCommunity.title }),
+  ).toBeVisible();
+  expect(screen.getAllByRole("link", { name: "Direct doc" })).toHaveLength(1);
+
+  fireEvent.click(screen.getByRole("button", { name: "Docs" }));
+  expect(screen.getByRole("link", { name: "My doc" })).toBeVisible();
+});
 
 it("shows text from GFM tables, tasks, and strikethrough with spoilers redacted", async () => {
   const f = await workspaceFixture();
@@ -131,10 +201,7 @@ it("keeps the empty Trash visible while another page loads", async () => {
     });
   render(<WorkingDocsCommunity workspace={f.workspace} />);
   const more = await screen.findByRole("button", { name: "Load more docs" });
-  fireEvent.click(screen.getByRole("button", { name: "Filter docs" }));
-  fireEvent.click(
-    await screen.findByRole("menuitemcheckbox", { name: "Show Trash" }),
-  );
+  fireEvent.click(screen.getByRole("button", { name: "Trash" }));
   const empty = await screen.findByText("Trash is empty");
   vi.useFakeTimers();
   try {
@@ -214,7 +281,7 @@ it("quietly offers refresh when a live doc update cannot be read", async () => {
   expect(refresh()).toBeNull();
 });
 
-it("lists all readable docs together with last-editor attribution and searches across creators", async () => {
+it("shows editor attribution and searches direct shares from the index", async () => {
   const f = await workspaceFixture();
   const mine = f.seed("My plan", "Updated by my agent");
   await f.edit(f.carl, mine, { title: mine.title, markdown: mine.markdown });
@@ -241,35 +308,51 @@ it("lists all readable docs together with last-editor attribution and searches a
     "Last edited by Carl",
   );
   expect(list.getByRole("link", { name: agent.title })).toBeVisible();
-  expect(list.getByRole("link", { name: other.title })).toBeVisible();
+  expect(list.queryByRole("link", { name: other.title })).toBeNull();
   expect(list.queryByRole("link", { name: privateDoc.title })).toBeNull();
 
   fireEvent.change(screen.getByRole("searchbox"), {
     target: { value: "plan" },
   });
-  expect(list.queryByRole("button", { name: "New doc" })).toBeNull();
-  expect(list.getByRole("link", { name: mine.title })).toBeVisible();
-  expect(list.getByRole("link", { name: other.title })).toBeVisible();
-  expect(list.queryByRole("link", { name: agent.title })).toBeNull();
+  const ownResults = within(
+    await screen.findByRole("list", { name: "Your docs" }),
+  );
+  const sharedResults = within(
+    screen.getByRole("list", { name: "Shared directly with you" }),
+  );
+  expect(screen.queryByRole("button", { name: "New doc" })).toBeNull();
+  expect(ownResults.getByRole("link", { name: mine.title })).toBeVisible();
+  expect(sharedResults.getByRole("link", { name: other.title })).toBeVisible();
+  expect(screen.queryByRole("link", { name: agent.title })).toBeNull();
 
-  fireEvent.click(list.getByRole("link", { name: other.title }));
+  fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+  fireEvent.click(screen.getByRole("button", { name: "Shared" }));
+  fireEvent.change(screen.getByRole("searchbox"), {
+    target: { value: "plan" },
+  });
+  fireEvent.click(screen.getByRole("link", { name: other.title }));
   const article = await screen.findByRole("article", { name: other.title });
   const mode = await within(article).findByRole("combobox", {
     name: "Doc mode",
   });
   expect(mode).toBeDisabled();
   expect(mode).toHaveTextContent("Viewing");
-  fireEvent.click(screen.getByRole("button", { name: "Back to docs" }));
+  fireEvent.click(screen.getByRole("button", { name: "Shared" }));
   expect(screen.getByRole("searchbox")).toHaveValue("plan");
   fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
-  expect(list.getAllByRole("listitem")[0]).toContainElement(
-    list.getByRole("button", { name: "New doc" }),
+  fireEvent.click(screen.getByRole("button", { name: "Docs" }));
+  const index = within(screen.getByRole("list", { name: "Docs" }));
+  expect(index.getAllByRole("listitem")[0]).toContainElement(
+    index.getByRole("button", { name: "New doc" }),
   );
 });
 
 it("uses compact reads to browse and find body text, then reads the selected Doc", async () => {
   const docs: Doc[] = [];
   const fullReads: string[][] = [];
+  const sharedSearchReads: string[] = [];
+  const bodySearchStarted = gate();
+  const releaseBodySearch = gate();
   const f = await workspaceFixture(undefined, (session) => ({
     ...session,
     snapshotRead: async (filters, options) => {
@@ -279,8 +362,14 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
           fullReads.push([...(filter["#d"] ?? [])]);
       return session.snapshotRead(filters, options);
     },
-    artifactSummaries: async ({ query, bodyContains }) =>
-      docs
+    artifactSummaries: async ({ query, bodyContains }) => {
+      if (bodyContains === "meeting")
+        sharedSearchReads.push(...(query["#d"] ?? []));
+      if (bodyContains !== undefined) {
+        bodySearchStarted.release();
+        await releaseBodySearch.promise;
+      }
+      return docs
         .filter(
           (doc) =>
             query["#d"]?.includes(doc.id) &&
@@ -297,27 +386,53 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
           deleted: false,
           preview: null,
           previousRevision: null,
-        })),
+        }));
+    },
   }));
   const selected = f.seed("Research plan", "The meeting starts at midnight.");
   const storage = f.channels.get(selected.channel);
   if (!storage) throw new Error("Missing fixture storage");
   storage.roles = { [f.sam.pubkey]: "owner", [f.viewer.pubkey]: "guest" };
-  docs.push(selected, f.seed("Project outline", "An unrelated document."));
+  const titleMatch = f.seed("Midnight agenda", "Notes from the meeting.");
+  const ownCommunityChannel = f.channels.get(titleMatch.channel);
+  if (!ownCommunityChannel) throw new Error("Missing fixture storage");
+  Object.assign(ownCommunityChannel, {
+    visibility: "public",
+    joinRole: "guest",
+  });
+  docs.push(
+    selected,
+    titleMatch,
+    f.seed("Project outline", "An unrelated document."),
+  );
   render(<WorkingDocsCommunity workspace={f.workspace} />);
 
   expect(
     await screen.findByRole("link", { name: "Project outline" }),
   ).toBeVisible();
-  expect(
-    await screen.findByRole("link", { name: selected.title }),
-  ).toBeVisible();
+  expect(screen.queryByRole("link", { name: selected.title })).toBeNull();
   expect(fullReads).toEqual([]);
   fireEvent.change(screen.getByRole("searchbox"), {
     target: { value: "midnight" },
   });
+  await bodySearchStarted.promise;
+  expect(screen.getByText("Searching docs…")).toBeInTheDocument();
+  expect(
+    screen.getByRole("button", { name: "Clear search docs" }),
+  ).toBeEnabled();
+  expect(screen.getByRole("link", { name: "Project outline" })).toBeVisible();
+  expect(screen.queryByRole("list", { name: "Your docs" })).toBeNull();
+  releaseBodySearch.release();
   const match = await screen.findByRole("link", { name: selected.title });
+  expect(screen.queryByText("Searching docs…")).toBeNull();
   expect(screen.queryByRole("link", { name: "Project outline" })).toBeNull();
+  const ownResults = screen.getByRole("list", { name: "Your docs" });
+  expect(
+    within(ownResults).getByRole("link", { name: titleMatch.title }),
+  ).toBeVisible();
+  expect(screen.getAllByRole("link", { name: titleMatch.title })).toHaveLength(
+    1,
+  );
   expect(fullReads).toEqual([]);
 
   fireEvent.click(match);
@@ -325,4 +440,28 @@ it("uses compact reads to browse and find body text, then reads the selected Doc
     await screen.findByRole("region", { name: "Doc contents" }),
   ).toHaveTextContent(selected.markdown);
   expect(fullReads).toEqual([[selected.id]]);
+
+  fireEvent.click(screen.getByRole("button", { name: "Docs" }));
+  fireEvent.click(screen.getByRole("button", { name: "Clear search docs" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Shared" }));
+  fireEvent.change(
+    screen.getByRole("searchbox", { name: "Search shared docs" }),
+    {
+      target: { value: "meeting" },
+    },
+  );
+  await waitFor(() =>
+    expect([...sharedSearchReads].sort()).toEqual(
+      [selected.id, titleMatch.id].sort(),
+    ),
+  );
+  expect(
+    await screen.findByRole("link", { name: selected.title }),
+  ).toBeVisible();
+  const communityResults = screen.getByRole("list", {
+    name: "Shared with the community",
+  });
+  expect(
+    within(communityResults).getByRole("link", { name: titleMatch.title }),
+  ).toBeVisible();
 });

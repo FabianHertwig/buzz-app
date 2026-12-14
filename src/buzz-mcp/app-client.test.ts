@@ -128,6 +128,20 @@ it.each(["call", "route"])(
   },
 );
 
+it("reads the agent's community's current verified-profile authority", () => {
+  let authority: { pubkey: string; multipleIssuers: boolean } | undefined;
+  const client = appClient(
+    {
+      pubkey: "agent",
+      verifiedProfileAuthority: () => authority,
+    } as AgentHandle,
+    { read: vi.fn(), memories: async () => ({ entries: [], partial: false }) },
+  );
+  expect(client.verifiedProfileAuthority?.()).toBeUndefined();
+  authority = { pubkey: "a".repeat(64), multipleIssuers: false };
+  expect(client.verifiedProfileAuthority?.()).toBe(authority);
+});
+
 it("binds shared-tool review to native conversation context and refuses missing context", async () => {
   const check = vi.fn<AgentProtection["check"]>().mockResolvedValue();
   const agent = {

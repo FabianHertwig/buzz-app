@@ -1322,14 +1322,26 @@ it("discovers models and effort without a turn or retaining a per-agent spare", 
     expect(await runtime.models(self)).toEqual({
       current: "opus",
       models: [
-        { id: "opus", label: "Opus 5.5", efforts: EFFORTS, effort: "high" },
+        {
+          id: "opus",
+          label: "Opus 5.5",
+          resolvedModel: "claude-opus-5-5",
+          efforts: EFFORTS,
+          effort: "high",
+        },
         {
           id: "haiku",
           label: "Haiku 5.5",
+          resolvedModel: "claude-haiku-5-5",
           efforts: [EFFORTS[0], EFFORTS[2]],
           effort: "high",
         },
-        { id: "legacy", label: "Legacy 1", efforts: [] },
+        {
+          id: "legacy",
+          label: "Legacy 1",
+          resolvedModel: "claude-legacy-1",
+          efforts: [],
+        },
       ],
     });
     expect(claudes().filter((process) => !process.killed)).toHaveLength(1);
@@ -1595,6 +1607,32 @@ it("refuses a watch's standalone turn on a synced effort its model lacks", async
   expect(prompt).not.toHaveBeenCalled();
   await expect(turn()).resolves.toMatchObject({ ok: true });
   expect(claudes().some((process) => process.prompts.length)).toBe(true);
+  runtime.dispose();
+});
+it("checks a watch's synced effort against a model synced during the check", async () => {
+  let start!: () => void;
+  const starting = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const { runtime, claudes, agent } = setup([], { starting });
+  const haiku = { ...DEFAULT_CONFIG, model: "haiku", effort: "medium" };
+  const opus = { ...haiku, model: "opus" };
+  runtime.sync([{ key: self, pubkey: self, config: haiku } as Agent]);
+  const prompt = vi.fn(() => "check the build");
+  const turn = runtime.runOnce({
+    delivery: { agent, config: haiku, synced: { effort: "medium" } },
+    key: "watch",
+    signal: new AbortController().signal,
+    prompt,
+  } as unknown as Parameters<typeof runtime.runOnce>[0]);
+  // The lookup's process is starting when the owner picks another model.
+  await flush(10);
+  runtime.sync([{ key: self, pubkey: self, config: opus } as Agent]);
+  start();
+  await expect(turn).resolves.toMatchObject({ ok: true });
+  expect(prompt).toHaveBeenCalled();
+  const ran = claudes().find((process) => process.prompts.length);
+  expect(ran?.models).toEqual([expect.stringContaining("opus")]);
   runtime.dispose();
 });
 it("puts the agent's teams in its system prompt, resuming idle sessions when they change", async () => {

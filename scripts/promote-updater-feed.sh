@@ -40,8 +40,14 @@ if gh release view "$feed" >/dev/null 2>&1; then
   gh release download "$feed" --pattern latest.json --dir "$RUNNER_TEMP/current"
   current="$RUNNER_TEMP/current/latest.json"
 fi
-node scripts/preview-feed.mjs generate "$VERSION" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate/latest.json" "$RUNNER_TEMP/candidate/Buzz" ${current:+"$current"}
-node scripts/preview-feed.mjs verify "$VERSION" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate/latest.json" "$RUNNER_TEMP/candidate/Buzz" ${current:+"$current"}
+# Releases containing calendar timers (#4526) may be offered as a rollback
+# target. The workflow checkouts are shallow, so ask GitHub about the tag.
+merge_base="$(gh api "repos/$GH_REPO/compare/50e5d47032569d481bbfdf96ab8f12f6a5485693...refs/tags/v$VERSION?per_page=1" --jq .merge_base_commit.sha)"
+[[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::Could not compare v$VERSION with calendar timers"; exit 1; }
+preserves=false
+[[ "$merge_base" == 50e5d47032569d481bbfdf96ab8f12f6a5485693 ]] && preserves=true
+node scripts/preview-feed.mjs generate "$VERSION" "$preserves" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate/latest.json" "$RUNNER_TEMP/candidate/Buzz" ${current:+"$current"}
+node scripts/preview-feed.mjs verify "$VERSION" "$preserves" "$RUNNER_TEMP/candidate" "$RUNNER_TEMP/candidate/latest.json" "$RUNNER_TEMP/candidate/Buzz" ${current:+"$current"}
 if [[ -z "$current" ]]; then
   # A prerelease, so a feed never becomes the repository's Latest release.
   gh release create "$feed" "$RUNNER_TEMP/candidate/latest.json" \

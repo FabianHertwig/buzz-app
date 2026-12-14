@@ -88,8 +88,9 @@ test("chat row menus open Share with the chat's people and restore focus", async
   await expect(
     dialog.getByRole("searchbox", { name: "Search people and channels" }),
   ).toBeFocused();
-  const agentGroup = dialog.getByRole("region", {
-    name: "Agents",
+  await dialog.getByRole("tab", { name: "Agents · 2" }).click();
+  const agentGroup = dialog.getByRole("tabpanel", {
+    name: "Agents · 2",
     exact: true,
   });
   await expect(agentGroup.getByText("Blossom", { exact: true })).toBeVisible();
@@ -839,6 +840,7 @@ test("View-only Solo conversion preserves access and restores focus after its ch
   page,
   app,
 }, testInfo) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   app.setChannelMetadata(id, [
     ["name", "Alpha"],
     ["t", "stream"],

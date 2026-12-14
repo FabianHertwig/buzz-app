@@ -246,6 +246,8 @@ function createClipboardGate() {
 const report = {
   pages: [] as string[],
   filters: [] as ReadFilter[],
+  // Thread window pages answered, as `filters` counts those asked for.
+  answered: 0,
   signings: [] as string[],
   publications: [] as RelayEvent[],
   links: [] as string[],
@@ -353,11 +355,13 @@ const owner = createRelaySession({
               failOlderPages--;
               throw new Error("Older page failed");
             }
-            return threadWindowPage(
+            const page = await threadWindowPage(
               { relay, scope: "https://fixture.test", viewer: viewer.pubkey },
               filter,
               events,
             );
+            report.answered++;
+            return page;
           }
           return [];
         }),
@@ -480,7 +484,7 @@ Object.assign(window, {
           ? signed(agent, {
               kind,
               content: JSON.stringify({ content }),
-              created_at: 2_000,
+              created_at: 2_001,
               tags: [
                 ["h", channelOne],
                 ["e", roots[0].id, "", "reply"],
@@ -491,6 +495,7 @@ Object.assign(window, {
             ]);
       events.push(event);
       incoming([event]);
+      return event.id;
     },
     live() {
       const event = message(viewer, channelOne, "Live reply", 1000, [
@@ -498,6 +503,20 @@ Object.assign(window, {
       ]);
       events.push(event);
       incoming([event]);
+    },
+    // The ids of a root's direct replies, in the order a thread shows them.
+    replyIds(rootId: string) {
+      return events
+        .filter(
+          (event) =>
+            (event.kind === 9 || event.kind === 40002) &&
+            event.tags.some(
+              (tag) =>
+                tag[0] === "e" && tag[1] === rootId && tag[3] === "reply",
+            ),
+        )
+        .sort((a, b) => a.created_at - b.created_at || a.id.localeCompare(b.id))
+        .map((event) => event.id);
     },
     styles,
   },

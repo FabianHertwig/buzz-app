@@ -5,6 +5,7 @@ import {
   cleanup,
   fireEvent,
   render,
+  renderHook,
   screen,
   waitFor,
 } from "@testing-library/react";
@@ -17,6 +18,7 @@ import type { Agents } from "../../features/agents/service";
 import type { RelaySession } from "../../features/relay/session";
 import { MentionPicker } from "./MentionPicker";
 import { MentionCompletion } from "./MentionCompletion";
+import { useChannelLabels } from "../channels/useChannelLabels";
 import { ComposerCompletions } from "../../features/conversation/ComposerCompletions";
 import type {
   ComposerCompletion,
@@ -25,6 +27,7 @@ import type {
 import type { CompletionEditor } from "../../features/conversation/useCompletionEditor";
 import type { ComposerInputElement } from "../../features/messages/composer-dom";
 import type { Contribution } from "../../plugins/contributions";
+import { bundledContribution } from "../../plugins/provenance";
 import { mentionQuery } from "./mention-query";
 import { createAgentChoices } from "../../features/agents/choices";
 import { createAgentLibrary } from "../../features/agents/library";
@@ -65,6 +68,8 @@ import {
   unsignedProfiles,
 } from "../../features/relay/testing";
 import { MENTION_END_KEYS } from "../../features/messages/mention-draft";
+import { useMentionChoices } from "./use-mention-choices";
+import { withTeams } from "./mention-ranking";
 // jsdom lacks scrollIntoView; the search highlight keeps its row in view.
 beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
@@ -1050,7 +1055,7 @@ it("offers a known member for Tab while agents load, then appends late agents", 
     test.library.dispose();
   }
 });
-it("offers the viewer's own unmanaged agent outside a stream before directory people", async () => {
+it("offers the viewer's own unmanaged agent outside a stream before members and directory people", async () => {
   const test = setup();
   // Remote agent setup refreshes agent choices after creating the agent.
   await test.library.queries.refresh();
@@ -1075,8 +1080,8 @@ it("offers the viewer's own unmanaged agent outside a stream before directory pe
   );
   await waitFor(() =>
     expect(completionLabels(publish)).toEqual([
-      "Member",
       "Outside agent",
+      "Member",
       "Aaron",
     ]),
   );
@@ -2001,6 +2006,62 @@ it("prioritizes the viewer-owned namesake in both menus and selects the exact ow
   names.dispose();
   library.dispose();
   test.library.dispose();
+});
+
+it("keeps an attested agent's rank when saved teams join the shown choices", () => {
+  const test = setup();
+  const viewer = "1".repeat(64),
+    agent = "c".repeat(64),
+    person = "d".repeat(64);
+  // Your Sol only by its verified owner claim, a member named Sol, and a
+  // team the query continues.
+  const profiles = new Map([
+    [viewer, { name: "Logan" }],
+    [agent, { name: "Sol", isAgent: true as const, ownerPubkey: viewer }],
+    [person, { name: "Sol" }],
+  ]);
+  const list = {
+    status: "ready" as const,
+    channels: [{ id: "parent", name: "Parent", members: [agent, person] }],
+  };
+  const session = {
+    ...test.session,
+    viewer,
+    profiles: {
+      snapshot: () => profiles,
+      subscribe: () => () => {},
+      ensure: async () => {},
+      owner: (key: string) => (key === agent ? viewer : undefined),
+    },
+    channels: { ...test.session.channels, list: () => list },
+  } as unknown as RelaySession;
+  const library = createAgentLibrary(undefined);
+  const names = bindNames(
+    { viewer, profiles: session.profiles, agentLibrary: library.queries },
+    { snapshot: () => [createAgentDirectory()], subscribe: () => () => {} },
+  );
+  const named = { ...session, names };
+  const { result, unmount } = renderHook(() =>
+    useMentionChoices(named, "parent", false, "sol", "open"),
+  );
+  try {
+    const { choices } = result.current;
+    // The person's label is the exact name; the agent's is `Sol (agent)`.
+    expect(choices.map((c) => c.recipient.pubkey)).toEqual([person, agent]);
+    expect(choices[1]).toMatchObject({ owned: true, attested: true });
+    // The team continues the name, so it ranks after the agent whose own
+    // name is the query, as the ranking that installed these rows did.
+    expect(
+      withTeams(choices, ["sol-crew"], (team) => team, "sol").map((row) =>
+        "team" in row ? row.team : row.choice.recipient.pubkey,
+      ),
+    ).toEqual([person, agent, "sol-crew"]);
+  } finally {
+    unmount();
+    names.dispose();
+    library.dispose();
+    test.library.dispose();
+  }
 });
 
 it("names a manager only once ownership is attested and the owner has a real name", async () => {
@@ -3952,11 +4013,14 @@ it("keeps still-matching directory people across the inline host's per-keystroke
     key: "buzz.mentions/typeahead",
     pluginId: "buzz.mentions",
     endKeys: MENTION_END_KEYS,
+    style: "mention",
     revision: "1",
     title: "Mention",
     match: ({ text, start }) => mentionQuery(text, start),
     component: MentionCompletion,
   };
+  // The real bundled provider, so the agent mark still draws.
+  bundledContribution(provider);
   const providers = [provider];
   const registry = { snapshot: () => providers, subscribe: () => () => {} };
   // The host reads only its attributes and position; valid() is stubbed.
@@ -5652,15 +5716,18 @@ it.each([
 function rosterFixture(
   members: readonly string[],
   second: readonly string[] = [],
-  answer: (authors: readonly string[]) => RelayEvent[] = () => [],
+  answer: (
+    authors: readonly string[],
+    signal: AbortSignal | undefined,
+  ) => RelayEvent[] | Promise<RelayEvent[]> = () => [],
 ) {
   const h = setup();
   const reads: { authors: readonly string[] }[] = [];
   const directory = createProfileDirectory({
-    read: async (filters) => {
+    read: async (filters, options) => {
       const authors = filters[0]?.authors ?? [];
       reads.push({ authors });
-      return answer(authors);
+      return answer(authors, options?.signal);
     },
   });
   const list = {
@@ -5776,6 +5843,102 @@ it("loads a second large channel's whole roster after the first one's", async ()
     h.dispose();
   }
 });
+
+it.each(["stays open", "remounts"] as const)(
+  "retries a roster read cancelled by a shrink back to the original limit when the chooser %s",
+  async (chooser) => {
+    vi.useFakeTimers();
+    const roster = unsignedProfiles(1, "Jo");
+    const keys = roster.map((event) => event.pubkey);
+    let first = true;
+    let cancelled = false;
+    const h = rosterFixture(keys, [], (_authors, signal) => {
+      if (!first) return roster;
+      first = false;
+      return new Promise<RelayEvent[]>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => {
+          cancelled = true;
+          reject(signal.reason);
+        });
+      });
+    });
+    let view = h.mount();
+    try {
+      expect(h.reads).toEqual([{ authors: keys }]);
+      const limit = h.directory.queries.limit?.();
+      if (chooser === "remounts") view.unmount();
+      await act(async () => {
+        const release = h.directory.queries.reserve?.(10);
+        release?.();
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(cancelled).toBe(true);
+      expect(h.directory.queries.limit?.()).toBe(limit);
+      if (chooser === "remounts")
+        await act(async () => {
+          view = h.mount();
+        });
+      expect(h.reads).toEqual([{ authors: keys }, { authors: keys }]);
+      expect(h.directory.queries.snapshot().get(keys[0] ?? "")?.name).toBe(
+        "Jo0",
+      );
+    } finally {
+      view.unmount();
+      h.dispose();
+    }
+  },
+);
+
+it.each(["channel labels", "scoped views"] as const)(
+  "does not churn roster reads when the cache is full of %s",
+  async (source) => {
+    const roster = unsignedProfiles(10, "Jo");
+    const others = unsignedProfiles(PROFILE_CACHE_BASE - 1, "Other ");
+    const byKey = new Map([...roster, ...others].map((e) => [e.pubkey, e]));
+    const keys = roster.map((e) => e.pubkey);
+    let rosterReads = 0;
+    const h = rosterFixture(keys, [], (authors) => {
+      // Make a broken retry loop stop so the assertion can report it.
+      if (authors.some((id) => keys.includes(id)) && ++rosterReads > 2)
+        return [];
+      return authors.flatMap((id) => byKey.get(id) ?? []);
+    });
+    h.directory.accept(
+      source === "scoped views" ? [...others, ...roster.slice(-1)] : others,
+    );
+    const rows = others.map(({ pubkey }) => ({
+      id: pubkey,
+      name: "",
+      channelType: "dm" as const,
+      participants: [pubkey],
+    }));
+    function Labels() {
+      useChannelLabels(rows, h.directory.queries);
+      return null;
+    }
+    const labels = source === "channel labels" ? render(<Labels />) : undefined;
+    const stop =
+      source === "scoped views"
+        ? h.directory.queries.subscribe(
+            () => {},
+            others.map((e) => e.pubkey),
+          )
+        : undefined;
+    try {
+      await act(async () => {
+        h.mount();
+      });
+      const named = keys.filter((id) => h.directory.queries.snapshot().has(id));
+      expect(named).toHaveLength(source === "channel labels" ? keys.length : 1);
+      expect(rosterReads).toBe(1);
+      expect(h.reads).toHaveLength(1);
+    } finally {
+      labels?.unmount();
+      stop?.();
+      h.dispose();
+    }
+  },
+);
 
 it("asks again for a member's name after the cache evicted it, but not for a known-unnamed one", async () => {
   const member = keypair();

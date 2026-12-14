@@ -230,7 +230,7 @@ fn names(dir: &Path, key: &str) -> (String, Option<String>) {
 }
 
 fn hashed_name(key: &str) -> String {
-    format!("{HASHED}{:x}", Sha256::digest(key.as_bytes()))
+    format!("{HASHED}{}", hex::encode(Sha256::digest(key.as_bytes())))
 }
 
 /// The file `key` is saved in, in `dir`: its encoded name, or `~` and the

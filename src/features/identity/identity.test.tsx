@@ -38,6 +38,7 @@ import { IdentitySetup } from "./IdentitySetup";
 import { PrivateKey } from "./PrivateKey";
 import { SignOutDialog, WIPE_PHRASE } from "./SignOut";
 import { Welcome } from "./Welcome";
+import { HELD_COMMUNITY_TTL } from "./held-community";
 import {
   createInviteIntent,
   type JoinRequest,
@@ -6517,6 +6518,205 @@ it("Back on Enter your private key, opened from Let's find your account with a h
   expect(identity.snapshot().status).toBe("missing");
 });
 
+const HELD_KEY = "buzz.first-run-held-community.v1";
+const keptCommunity = () => {
+  const raw = localStorage.getItem(HELD_KEY);
+  return raw === null ? null : (JSON.parse(raw) as unknown);
+};
+
+it("an invite link held when Buzz quits before a key exists comes back on the next launch as its community, with no code kept, which a failed sign-in's Back keeps and Not now drops for good", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  const { signedIn, connect } = heldSignIn();
+  const first = firstRunWithLinks({ launch: [osInvite(design)], connect });
+  const user = userEvent.setup();
+  try {
+    await invitedHeading("design");
+    await user.click(screen.getByRole("button", { name: SIGN_IN }));
+    await waitingHeading();
+    // Only the community's public address is kept: no code, receipt or key.
+    expect(keptCommunity()).toEqual({
+      community: design,
+      at: expect.any(Number),
+    });
+    expect(localStorage.getItem(HELD_KEY)).not.toContain(inviteCode);
+    // Quit while the browser has the sign-up.
+    first.unmount();
+    first.identity.dispose();
+    const failing = vi
+      .fn<
+        (signal: AbortSignal, options: SignInOptions) => Promise<Credential>
+      >()
+      .mockRejectedValue(new Error("Browser could not open."));
+    const second = firstRunWithLinks({ connect: failing });
+    // Looked up again and named, as a community link is: the code is gone.
+    expect(
+      await screen.findByRole("heading", { name: "Join this community" }),
+    ).toBeVisible();
+    expect(screen.getByText("design.communities.buzz.xyz")).toBeVisible();
+    expect(relay.relayCalls).toEqual([...relay.lookup, ...relay.lookup]);
+    expect(landingButtons()).toEqual([SIGN_IN, RETURNING, "Not now"]);
+    expect(connect).toHaveBeenCalledTimes(1);
+    // Back on a failed sign-in keeps it, as it keeps the link it came from.
+    await user.click(screen.getByRole("button", { name: SIGN_IN }));
+    await screen.findByRole("heading", { name: "Couldn’t sign in" });
+    await user.click(screen.getByRole("button", { name: "Back" }));
+    expect(
+      await screen.findByRole("heading", { name: "Join this community" }),
+    ).toBeVisible();
+    expect(keptCommunity()).toMatchObject({ community: design });
+    await user.click(screen.getByRole("button", { name: "Not now" }));
+    expect(welcomeHeading()).toBeVisible();
+    expect(keptCommunity()).toBeNull();
+    second.unmount();
+    second.identity.dispose();
+    firstRunWithLinks({ connect });
+    expect(await screen.findByRole("button", { name: SIGN_IN })).toBeVisible();
+    expect(
+      screen.queryByRole("heading", { name: "Join this community" }),
+    ).toBeNull();
+    expect(relay.relayCalls).toEqual([...relay.lookup, ...relay.lookup]);
+  } finally {
+    signedIn.resolve(credential);
+  }
+});
+
+it("a kept community lasts a day from when its link was first held: a relaunch inside the day brings it back without extending it, and one after the day drops it", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  const real = Date.now.bind(Date);
+  const at = real() - HELD_COMMUNITY_TTL + 60 * 60 * 1000;
+  localStorage.setItem(HELD_KEY, JSON.stringify({ community: design, at }));
+  // A relaunch an hour before the day is up names it and keeps its time.
+  const daily = firstRunWithLinks();
+  expect(
+    await screen.findByRole("heading", { name: "Join this community" }),
+  ).toBeVisible();
+  expect(keptCommunity()).toEqual({ community: design, at });
+  daily.unmount();
+  daily.identity.dispose();
+  // The next one, past the day it was first held, drops it.
+  vi.spyOn(Date, "now").mockImplementation(() => real() + 2 * 60 * 60 * 1000);
+  try {
+    const late = firstRunWithLinks();
+    expect(await screen.findByRole("button", { name: SIGN_IN })).toBeVisible();
+    expect(
+      screen.queryByRole("heading", { name: "Join this community" }),
+    ).toBeNull();
+    expect(keptCommunity()).toBeNull();
+    expect(relay.relayCalls).toEqual(relay.lookup);
+    late.unmount();
+    late.identity.dispose();
+  } finally {
+    vi.mocked(Date.now).mockRestore();
+  }
+});
+
+it("a kept community a day old, dated ahead, malformed, or not a valid address, is removed at launch and opens nothing", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  for (const kept of [
+    { community: design, at: Date.now() - HELD_COMMUNITY_TTL },
+    { community: design, at: Date.now() + 60_000 },
+    { community: design },
+    { community: 8443, at: Date.now() },
+    null,
+    { community: "relay.example.com", at: Date.now() },
+  ]) {
+    localStorage.setItem(HELD_KEY, JSON.stringify(kept));
+    const launch = firstRunWithLinks();
+    expect(await screen.findByRole("button", { name: SIGN_IN })).toBeVisible();
+    expect(keptCommunity()).toBeNull();
+    expect(relay.relayCalls).toEqual([]);
+    launch.unmount();
+    launch.identity.dispose();
+  }
+});
+
+it("the kept community is removed once setup makes a key, and a launch with an identity removes it without opening first run", async () => {
+  const member = keypair();
+  const relay = nativeRelay(member);
+  relay.admitted = false;
+  const connect = vi.fn().mockResolvedValue(credential);
+  const { identity } = firstRunWithLinks({
+    launch: [osInvite(relay.origin)],
+    connect,
+    servers: hostingServers,
+  });
+  const user = userEvent.setup();
+  await invitedHeading("relay.example.com:8443");
+  expect(keptCommunity()).toMatchObject({ community: relay.origin });
+  await user.click(screen.getByRole("button", { name: SIGN_IN }));
+  expect(
+    await screen.findByRole("heading", { name: "Join Community" }),
+  ).toBeVisible();
+  expect(identity.snapshot().status).toBe("ready");
+  // Held in memory for Join, no longer across a quit.
+  expect(keptCommunity()).toBeNull();
+  cleanup();
+  identity.dispose();
+  // A launch with the identity already saved: the gate lifts at once.
+  localStorage.setItem(
+    HELD_KEY,
+    JSON.stringify({ community: relay.origin, at: Date.now() }),
+  );
+  const answer = vi.mocked(invoke).getMockImplementation();
+  vi.mocked(invoke).mockImplementation((command, args) =>
+    command === "identity_restore"
+      ? Promise.resolve(member.pubkey)
+      : (answer?.(command, args) as Promise<unknown>),
+  );
+  const { links } = firstRunWithLinks({ servers: hostingServers });
+  expect(await screen.findByText("Signed in")).toBeVisible();
+  expect(keptCommunity()).toBeNull();
+  expect(links.requests.snapshot()).toBeUndefined();
+});
+
+it("an invite link that launches Buzz takes the place of the community kept for it, code included", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  localStorage.setItem(
+    HELD_KEY,
+    JSON.stringify({ community: design, at: Date.now() - 60_000 }),
+  );
+  const { links } = firstRunWithLinks({ launch: [osInvite(design)] });
+  await invitedHeading("design");
+  expect(
+    screen.queryByRole("heading", { name: "Join this community" }),
+  ).toBeNull();
+  expect(links.offers).toContainEqual([inviteCode, true]);
+});
+
+it("an invite link that launches Buzz takes the place of another kept community", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  const other = "https://other.communities.buzz.xyz";
+  localStorage.setItem(
+    HELD_KEY,
+    JSON.stringify({ community: other, at: Date.now() - 60_000 }),
+  );
+  firstRunWithLinks({ launch: [osInvite(design)] });
+  await invitedHeading("design");
+  expect(keptCommunity()).toMatchObject({ community: design });
+  expect(relay.relayCalls).toEqual(relay.lookup);
+});
+
+it("an invite link that arrives on a kept community's page takes its place, code included", async () => {
+  const relay = landingRelay(design);
+  relay.info.resolve();
+  localStorage.setItem(
+    HELD_KEY,
+    JSON.stringify({ community: design, at: Date.now() - 60_000 }),
+  );
+  const { links } = firstRunWithLinks();
+  expect(
+    await screen.findByRole("heading", { name: "Join this community" }),
+  ).toBeVisible();
+  links.arrive(osInvite(design));
+  await invitedHeading("design");
+  expect(links.offers).toContainEqual([inviteCode, true]);
+});
+
 it("an invite opened while old Buzz's identity is being saved is left for the join dialog that identity opens", async () => {
   const imported = deferred<string>();
   vi.mocked(invoke).mockImplementation((command) => {
@@ -8418,6 +8618,52 @@ it.each(["same", "different", "canceled"])(
     identity.dispose();
   },
 );
+
+it("a backup that needs a fresh authentication offers Try again, which signs in asking for credentials", async () => {
+  vi.mocked(invoke).mockImplementation(async (command) => {
+    if (command === "identity_restore") return null;
+    if (command === "identity_legacy_available") return false;
+    if (command === "identity_create") return viewer;
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const staleBackup = vi.fn(async () => {
+    throw new BackupError("reauthentication_required");
+  });
+  const freshBackup = vi.fn(async () => {});
+  const fresh = { ...credential, revision: "fresh-token" };
+  const connect = vi
+    .fn<(signal: AbortSignal, options: SignInOptions) => Promise<Credential>>()
+    .mockResolvedValueOnce(credential)
+    .mockResolvedValueOnce(fresh);
+  const account = vi.fn((value: Credential) =>
+    unlinkedWith(async () => {}, {
+      backUp: value.revision === "fresh-token" ? freshBackup : staleBackup,
+    })(value, identity),
+  );
+  const identity = createIdentity();
+  const user = userEvent.setup();
+  render(
+    <Welcome
+      identity={identity}
+      communities={noJoin}
+      invites={invites}
+      connect={connect}
+      account={account}
+    >
+      <p>Signed in</p>
+    </Welcome>,
+  );
+  await user.click(await screen.findByRole("button", { name: SIGN_IN }));
+  await screen.findByRole("alert");
+  await user.click(screen.getByRole("button", { name: "Try again" }));
+  await screen.findByRole("heading", { name: "Connect to a community" });
+  expect(connect.mock.calls.map(([, options]) => options)).toEqual([
+    createAccount,
+    switchedSignIn,
+  ]);
+  expect(freshBackup).toHaveBeenCalledExactlyOnceWith(viewer);
+  identity.dispose();
+});
 
 it("a backup that fails twice after the key is imported offers Try again each time, and a successful retry lists the owned communities on Connect to a community", async () => {
   vi.mocked(invoke).mockImplementation((command) => {

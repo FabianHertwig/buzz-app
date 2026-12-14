@@ -2,7 +2,7 @@ import type { ContributionReader, SendGate } from "../conversation/contracts";
 import type { UploadedAttachment } from "../relay/attachments";
 import type { MentionPicks } from "../relay/messages";
 import type { RelaySession } from "../relay/session";
-import { composerToken } from "./composer-token";
+import { composerToken, foreignToken } from "./composer-token";
 import { signMessageTokens } from "./message-tokens";
 
 /** A message the composer is about to publish, after its prompts and uploads.
@@ -67,11 +67,14 @@ export async function publishOutgoing(
   session: RelaySession,
   message: OutgoingMessage,
 ) {
-  const tokens = (message.tokens ?? []).map((token) => {
-    const valid = composerToken(token);
-    if (!valid) throw new Error("This message has an invalid chip.");
-    return valid;
-  });
+  // A message held by a newer build may carry chips this one doesn't know.
+  const tokens = (message.tokens ?? [])
+    .filter((token) => !foreignToken(token))
+    .map((token) => {
+      const valid = composerToken(token);
+      if (!valid) throw new Error("This message has an invalid chip.");
+      return valid;
+    });
   const publish = () =>
     message.threadRootId
       ? session.messages.reply(

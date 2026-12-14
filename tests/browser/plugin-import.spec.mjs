@@ -343,6 +343,9 @@ async function nativeImports(
             "export function apply() {}"
           );
         if (command === "credential_pairing_communities") return;
+        // Deleting a plugin first checks the protection defaults it may hold.
+        if (command === "app_agent_protection_defaults")
+          return { revision: 0, defaults: null };
         // A journey can also have a downloaded Buzz update ready to install.
         if (window.appUpdate) {
           if (command === "plugin:app|version") return "1.0.0";
@@ -595,6 +598,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         description:
           "Review repository activity and share detailed project updates with your community and collaborators.",
         apiVersion: 1,
+        updates: { defaultEnabled: true },
         host: {
           commands: [{ id: "check", program: "example-cli", args: ["status"] }],
         },
@@ -1216,7 +1220,12 @@ test("Retry recovers installed activation without installing or enabling again",
     {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.retry", name: "Retry example", apiVersion: 1 },
+      manifest: {
+        id: "example.retry",
+        name: "Retry example",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+      },
       code: "export function apply() { globalThis.retryAttempts = (globalThis.retryAttempts ?? 0) + 1; if (globalThis.retryAttempts === 1) throw new Error('Temporary startup failure'); }",
     },
   ]);
@@ -1264,6 +1273,7 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await nativeImports(
     page,
     [
@@ -1554,7 +1564,12 @@ for (const source of ["folder", "git"]) {
     const sample = {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.recovery", name: "Recovery", apiVersion: 1 },
+      manifest: {
+        id: "example.recovery",
+        name: "Recovery",
+        apiVersion: 1,
+        ...(source === "folder" && { updates: { defaultEnabled: true } }),
+      },
     };
     await nativeImports(page, [sample]);
     await openPlugins(page, app.origin);

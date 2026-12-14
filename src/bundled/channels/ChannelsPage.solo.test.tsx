@@ -448,6 +448,7 @@ function fixture({
   const complete = vi.fn(() => true);
   let navigation: PageNavigation = {
     entryId: "visit",
+    openingId: "visit",
     target: target?.(scope) ?? conversationTarget(scope, id),
     signal: abort.signal,
     position: () => undefined,

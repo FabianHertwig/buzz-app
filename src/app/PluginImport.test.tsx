@@ -78,15 +78,20 @@ it("opens both sources inside Add without a duplicate safety warning, and restor
   expect(screen.queryByText(/plugins aren’t sandboxed/)).toBeNull();
   fireEvent.click(add);
   const dialog = screen.getByRole("dialog", { name: "Add a plugin" });
-  expect(
-    within(dialog).getByLabelText("Git or GitHub repository"),
-  ).toBeVisible();
-  expect(
-    within(dialog).getByRole("textbox", {
-      name: "Branch or tag (optional)",
-      description: gitReferenceDescription,
-    }),
-  ).toHaveValue("");
+  const repository = within(dialog).getByLabelText("Git or GitHub repository");
+  const branch = within(dialog).getByRole("textbox", {
+    name: "Branch or tag (optional)",
+    description: gitReferenceDescription,
+  });
+  const folder = within(dialog).getByLabelText("Folder (optional)");
+  expect(repository).toBeVisible();
+  expect(branch).toHaveValue("");
+  expect(folder).toHaveValue("");
+  for (const field of [repository, branch, folder]) {
+    expect(field).toHaveAttribute("autocorrect", "off");
+    expect(field).toHaveAttribute("autocapitalize", "none");
+    expect(field).toHaveAttribute("spellcheck", "false");
+  }
   expect(within(dialog).queryByText(/plugins aren’t sandboxed/)).toBeNull();
   expect(
     within(dialog).getByRole("button", { name: "Browse plugin folder" }),

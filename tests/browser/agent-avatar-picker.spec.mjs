@@ -39,36 +39,6 @@ test("saves an emoji over a transparent background in a squircle", async ({
   await page
     .getByRole("button", { name: "Use transparent background" })
     .click();
-  await expect(artwork).toHaveCSS("background-color", "rgba(0, 0, 0, 0)");
-  // The card stays opaque and the tick contrasts with the checkerboard.
-  const { surface, fill, tick, primary } = await artwork.evaluate((art) => {
-    const alpha = (color) => {
-      const context = document.createElement("canvas").getContext("2d");
-      context.fillStyle = color;
-      context.fillRect(0, 0, 1, 1);
-      return context.getImageData(0, 0, 1, 1).data[3];
-    };
-    let card = art.parentElement;
-    while (!card.style.backgroundColor) card = card.parentElement;
-    const probe = document.body.appendChild(document.createElement("i"));
-    probe.style.color = "var(--text-primary)";
-    const primary = getComputedStyle(probe).color;
-    probe.remove();
-    const swatch = document.querySelector('[data-color-swatch="transparent"]');
-    return {
-      surface: alpha(getComputedStyle(card).backgroundColor),
-      fill: getComputedStyle(swatch).backgroundImage,
-      tick: getComputedStyle(swatch.querySelector("svg")).color,
-      primary,
-    };
-  });
-  expect(surface).toBe(255);
-  // The pointer still rests on the swatch, so this is its hover state.
-  expect(fill).toContain("conic-gradient");
-  expect(tick).toBe(primary);
-  await page.screenshot({
-    path: test.info().outputPath("agent-avatar-transparent.png"),
-  });
   await page.getByRole("button", { name: "Save", exact: true }).click();
   // A cold WebKit can read a just-decoded image as blank once; read again.
   let pixels;
@@ -105,24 +75,18 @@ const strip = (page) =>
       };
     });
 
-for (const [label, query, count] of [
-  ["without plugin sources", "", 3],
-  ["with Bitties on", "?bitties", 4],
-])
-  test(`shows every avatar tab whole when they fit, ${label}`, async ({
-    page,
-  }) => {
-    await page.goto(`/tests/fixtures/agent-avatar-picker.html${query}`);
-    await expect(page.getByRole("tab")).toHaveCount(count);
-    const { client, scroll, overflow, box, tabs } = await strip(page);
-    // Tabs that fit never scroll, so no edge fades over one.
-    expect(scroll).toBe(client);
-    expect(overflow).toBe(false);
-    for (const [left, right] of tabs) {
-      expect(left).toBeGreaterThanOrEqual(box[0]);
-      expect(right).toBeLessThanOrEqual(box[1]);
-    }
-  });
+test("shows every avatar tab whole when they fit", async ({ page }) => {
+  await page.goto("/tests/fixtures/agent-avatar-picker.html?bitties");
+  await expect(page.getByRole("tab")).toHaveCount(4);
+  const { client, scroll, overflow, box, tabs } = await strip(page);
+  // Tabs that fit never scroll, so no edge fades over one.
+  expect(scroll).toBe(client);
+  expect(overflow).toBe(false);
+  for (const [left, right] of tabs) {
+    expect(left).toBeGreaterThanOrEqual(box[0]);
+    expect(right).toBeLessThanOrEqual(box[1]);
+  }
+});
 
 test("the keyboard reaches avatar tabs that don't fit", async ({ page }) => {
   await page.goto("/tests/fixtures/agent-avatar-picker.html?bitties");

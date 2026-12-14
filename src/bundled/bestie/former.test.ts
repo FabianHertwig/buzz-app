@@ -5,7 +5,7 @@ import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelayData, RelaySnapshot } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import { chooseDefaultAgent } from "../../features/solo/default-agent";
-import { dream, memory, notes, selfReview, withFeature } from "./features";
+import { dream, memory, notes, withFeature } from "./features";
 import { v1CheckIn } from "./test-helpers";
 import {
   formerWithSettings,
@@ -332,37 +332,6 @@ it("upgrades the Bestie's stock version 2 Remembers you without a check-in, and 
     );
     stop();
   }
-});
-
-it("stops a former Bestie's Self-review, which has an Interest and no timer, and leaves its memory", async () => {
-  const { relay, settle } = community();
-  const dora = agent("d", remembering, {
-    "interest/bestie-self-review": {
-      value: {
-        type: "interest",
-        instructions: selfReview.marker?.interest ?? "",
-        paused: true,
-      },
-    },
-  });
-  const { agents, save, notify } = host([dora, bea]);
-  const stop = stopFormerCheckIns(relay, agents);
-  await settle(bea.pubkey);
-  await vi.waitFor(() => expect(save).toHaveBeenCalledTimes(1));
-  expect(save.mock.calls).toEqual([
-    [
-      dora.key,
-      {
-        attention: { "interest/bestie-self-review": null },
-      },
-    ],
-  ]);
-  // Once stopped there is nothing more to do.
-  save.mockClear();
-  notify();
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  expect(save).not.toHaveBeenCalled();
-  stop();
 });
 
 it("swaps only the timers of a Bestie also in another community, whose instructions it shares", async () => {

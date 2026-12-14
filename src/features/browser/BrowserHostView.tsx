@@ -606,6 +606,33 @@ export function BrowserHostView({
               }
             />
           </div>
+        ) : page === "device-bound" ? (
+          <div role="alert" className="page-status">
+            <EmptyState
+              icon={<LockIcon />}
+              title="Not available with device-bound sign-in"
+              description={
+                openFailed
+                  ? "Couldn’t open it in your browser. Try again in a moment."
+                  : "Hosted apps can’t open while your sign-in is bound to this device. Open the app in your browser instead."
+              }
+              action={
+                <Button
+                  key="open"
+                  type="button"
+                  variant="primary"
+                  onClick={() => {
+                    setOpenFailed(false);
+                    platform
+                      .openExternal(resumeUrl.current)
+                      .catch(() => setOpenFailed(true));
+                  }}
+                >
+                  Open in browser
+                </Button>
+              }
+            />
+          </div>
         ) : null}
       </div>
     </section>

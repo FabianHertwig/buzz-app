@@ -199,6 +199,7 @@ function setup(
       communities?: CommunityReader;
     },
     teams = [] as AgentsSnapshot["teams"],
+    setupErrorAction = undefined as RegisteredAgentType["SetupErrorAction"],
     linkTab = false,
   } = {},
 ) {
@@ -331,6 +332,7 @@ function setup(
           </>
         )
       : undefined,
+    SetupErrorAction: setupErrorAction,
     provider: echoProvider.contribution,
     tabs,
     Create: ({
@@ -391,7 +393,7 @@ function setup(
       }),
     ),
     save: vi.fn(async () => {}),
-    previewRetype: vi.fn(
+    previewRetype: vi.fn<Agents["previewRetype"]>(
       () =>
         ({
           config: { endpoint: "wss://relay.example" },
@@ -411,7 +413,12 @@ function setup(
           ],
         }) as const,
     ),
-    retype: vi.fn(async (pubkey, typeKey, change) => {
+    retype: vi.fn<Agents["retype"]>(async (pubkey, typeKey, change, base) => {
+      const current = snapshot.agents.find((saved) => saved.pubkey === pubkey);
+      if (base && base.settings !== current?.configBase?.settings)
+        throw new Error(
+          "The agent’s settings changed while changing harnesses.",
+        );
       const changed = snapshot.agents.map((saved) =>
         saved.pubkey === pubkey
           ? { ...saved, type: typeKey, config: change?.config ?? {} }
@@ -475,6 +482,7 @@ function setup(
     resumeInterrupted: vi.fn(),
     dismissInterrupted: vi.fn(),
     interruptedTurns: () => [],
+    interruptedBySwitch: () => false,
     readInterrupted: async () => [],
     wake: vi.fn(),
     memberships: vi.fn(
@@ -531,6 +539,9 @@ function setup(
         : [],
     registerTab: () => {},
     controlAttention: () => {},
+    memoryEditable: () => false,
+    writeMemory: async () => ({ saved: false, problem: "unreadable" }),
+    deleteMemory: async () => ({ deleted: false, problem: "unreadable" }),
     recommend: () => {},
     gatewayHarnesses: () => {},
     registerModelRouter: () => {},
@@ -543,6 +554,8 @@ function setup(
     execution: async () => undefined,
     harness: {} as Agents["harness"],
     subscribeSteps: () => () => {},
+    protectedBy: async () => [],
+    releaseProtection: async () => {},
     isReady: () => true,
     whenReady: async () => {},
     switchable: () => false,
@@ -715,6 +728,7 @@ it("opens memory Buzz links in their community and rejects a retired page's call
   } as unknown as Navigation;
   const navigation = {
     entryId,
+    openingId: entryId,
     target,
     signal: signal.signal,
     position: () => undefined,
@@ -940,6 +954,7 @@ it("restores provider links and retires only that provider's visits after close 
   const request = (): PageNavigation => {
     const navigation = {
       entryId: current.id,
+      openingId: current.id,
       target: current.target,
       signal: new AbortController().signal,
       focus: "content" as const,
@@ -1027,6 +1042,7 @@ it("lets the Back shortcut hide a routed provider's blocking work and Forward re
     const navigation = useMemo(() => {
       const request: PageNavigation = {
         entryId: entry.id,
+        openingId: entry.id,
         target: entry.target,
         signal: attempt.signal,
         position: () => undefined,
@@ -1097,6 +1113,7 @@ it("opens the agent a link names, on Your agents", async () => {
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "agent",
+    openingId: "agent",
     target,
     signal: new AbortController().signal,
     focus: "content",
@@ -1177,7 +1194,7 @@ it("keeps name edits inline and lets a failed save retry", async () => {
   );
 });
 
-it("saves a reviewed provider change with the destination settings", async () => {
+it("requires a fresh harness preview after another device edits settings", async () => {
   const user = userEvent.setup();
   const RelaySettings = ({
     agent,
@@ -1226,7 +1243,9 @@ it("saves a reviewed provider change with the destination settings", async () =>
       },
     ],
   } as unknown as RegisteredAgentType;
-  const { agents } = setup([agent("Ada", 1)], {
+  const base = { settings: "settings-shown", instructions: null };
+  const original = { ...agent("Ada", 1), configBase: base };
+  const { agents, show } = setup([original], {
     more: [relay],
     dirtySettings: true,
   });
@@ -1268,15 +1287,12 @@ it("saves a reviewed provider change with the destination settings", async () =>
   expect(within(dialog).getByText("Thinking").parentElement).toHaveTextContent(
     "ThinkingDropped",
   );
-  expect(dialog).toHaveTextContent(
-    "Your agent will continue the conversation in Buzz.",
-  );
   expect(dialog).toHaveTextContent("Anything Echo left running will stop.");
   expect(dialog).toHaveTextContent(
     "Unsaved Settings changes will be discarded when you continue.",
   );
   expect(dialog).toHaveTextContent(
-    "The provider changes when you save settings.",
+    "Saving stops anything the agent is working on, in every community, and Buzz then offers to resume",
   );
   await user.click(within(dialog).getByRole("button", { name: "Continue" }));
   await vi.waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
@@ -1297,15 +1313,66 @@ it("saves a reviewed provider change with the destination settings", async () =>
     "Ada is answering",
   );
   expect(agents.retype).toHaveBeenCalledOnce();
-  expect(agents.retype).toHaveBeenLastCalledWith("1".repeat(64), "test/relay", {
-    config: { endpoint: "wss://relay.example" },
-  });
+  expect(agents.retype).toHaveBeenLastCalledWith(
+    "1".repeat(64),
+    "test/relay",
+    { config: { endpoint: "wss://relay.example" } },
+    base,
+    expect.any(Function),
+  );
   await user.clear(endpoint);
   await user.type(endpoint, "wss://custom.example");
+  const external = {
+    ...original,
+    config: { reply: "Edited on another device" },
+    configBase: { ...base, settings: "settings-from-another-device" },
+  };
+  act(() => show([external]));
   await user.click(save);
-  expect(agents.retype).toHaveBeenLastCalledWith("1".repeat(64), "test/relay", {
-    config: { endpoint: "wss://custom.example" },
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    /settings changed/i,
+  );
+  expect(agents.retype).toHaveBeenLastCalledWith(
+    "1".repeat(64),
+    "test/relay",
+    { config: { endpoint: "wss://custom.example" } },
+    base,
+    expect.any(Function),
+  );
+  expect(agents.find(original.key)).toEqual(external);
+
+  agents.previewRetype.mockReturnValueOnce({
+    config: { endpoint: "wss://fresh.example" },
+    moved: ["instructions"],
+    dropped: [],
+    settings: [],
   });
+  await user.click(screen.getByRole("button", { name: "Reload settings" }));
+  expect(screen.getByRole("textbox", { name: "Reply" })).toHaveValue(
+    "Edited on another device",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Change harness from Echo" }),
+  );
+  await user.click(await screen.findByRole("menuitemradio", { name: "Relay" }));
+  const fresh = await screen.findByRole("dialog", {
+    name: "Move Ada to Relay?",
+  });
+  expect(
+    within(fresh).getByText("Instructions").parentElement,
+  ).toHaveTextContent("InstructionsMoves");
+  expect(agents.find(original.key)).toEqual(external);
+  await user.click(within(fresh).getByRole("button", { name: "Continue" }));
+  expect(screen.getByRole("textbox", { name: "Endpoint" })).toHaveValue(
+    "wss://fresh.example",
+  );
+  await user.click(screen.getByRole("button", { name: "Save" }));
+  await waitFor(() =>
+    expect(agents.find(original.key)).toMatchObject({
+      type: "test/relay",
+      config: { endpoint: "wss://fresh.example" },
+    }),
+  );
   expect(
     screen.getByRole("button", { name: "Change harness from Relay" }),
   ).toBeVisible();
@@ -3622,7 +3689,17 @@ it("shows an agent on another device read-only, and offers only Finish setup and
     unfinished: true,
     attention: {},
   };
-  const { agents } = setup([far, sky]);
+  const failure = new Error("Setup was refused");
+  const recover = vi.fn();
+  const { agents } = setup([far, sky], {
+    setupErrorAction: ({ error }) =>
+      error === failure ? (
+        <button type="button" onClick={recover}>
+          Manage credentials
+        </button>
+      ) : null,
+  });
+  vi.mocked(agents.finish).mockRejectedValueOnce(failure);
   const grid = screen.getByRole("grid", { name: "Agents" });
   expect(within(grid).getByText("On another device")).toBeInTheDocument();
   expect(within(grid).getByText("Setup unfinished")).toBeInTheDocument();
@@ -3645,6 +3722,12 @@ it("shows an agent on another device read-only, and offers only Finish setup and
   ).toBeInTheDocument();
   await user.click(screen.getByRole("button", { name: "Finish setup" }));
   expect(agents.finish).toHaveBeenCalledWith(sky.pubkey);
+  const alert = await screen.findByRole("alert");
+  expect(alert).toHaveTextContent("Setup was refused");
+  await user.click(
+    within(alert).getByRole("button", { name: "Manage credentials" }),
+  );
+  expect(recover).toHaveBeenCalledOnce();
   await user.dblClick(within(grid).getByText("Sky"));
   expect(screen.getByRole("grid")).toBeInTheDocument();
 });
@@ -4239,9 +4322,13 @@ it("opens provider setup before staging an unready provider, and leaves the swit
   ).toBeInTheDocument();
   expect(agents.retype).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Save" }));
-  expect(agents.retype).toHaveBeenCalledWith("1".repeat(64), target.key, {
-    config: expect.anything(),
-  });
+  expect(agents.retype).toHaveBeenCalledWith(
+    "1".repeat(64),
+    target.key,
+    { config: expect.anything() },
+    undefined,
+    expect.any(Function),
+  );
 });
 
 it("opens avatar and name editing from the profile menu", async () => {
@@ -5094,6 +5181,7 @@ it("leaves an agent a link opened while an unfinished agent's Delete was finishi
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "ada",
+    openingId: "ada",
     target,
     signal: new AbortController().signal,
     focus: "content",
@@ -5155,6 +5243,7 @@ it("leaves a running save or restart open when another agent is visited, so its 
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "bo",
+    openingId: "bo",
     target,
     signal: new AbortController().signal,
     focus: "content",
@@ -6503,6 +6592,7 @@ it("opens a restored version address in Settings, closes on Back, and retires on
   const request = (): PageNavigation => {
     const navigation = {
       entryId: current.id,
+      openingId: current.id,
       target: current.target,
       signal: new AbortController().signal,
       position: () => undefined,
@@ -6635,6 +6725,7 @@ it("opens a team's version link in its editor", async () => {
   } as unknown as Navigation;
   const navigation = {
     entryId: "version",
+    openingId: "version",
     target: opened,
     signal: new AbortController().signal,
     position: () => undefined,
@@ -6718,6 +6809,7 @@ it("opens Create agent from an agent card's link and retires the link's visits w
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "card",
+    openingId: "card",
     target: routed,
     signal: new AbortController().signal,
     focus: "content",
@@ -6790,6 +6882,7 @@ it("explains an agent card that can't be loaded, and retries it", async () => {
   } as unknown as Navigation;
   const navigation: PageNavigation = {
     entryId: "card",
+    openingId: "card",
     target: routed,
     signal: new AbortController().signal,
     focus: "content",
@@ -6848,6 +6941,7 @@ describe("team editor visits", () => {
     } as unknown as Navigation;
     const navigation = {
       entryId,
+      openingId: entryId,
       target,
       signal: new AbortController().signal,
       position: () => undefined,
@@ -7327,6 +7421,7 @@ it("leaves the next team's draft alone when a closed editor's Save finishes", as
     const navigation = useMemo(() => {
       const request: PageNavigation = {
         entryId: entry.id,
+        openingId: entry.id,
         target: entry.target,
         signal: attempt.signal,
         position: () => undefined,
@@ -7456,6 +7551,7 @@ describe("a team Save that finishes after its editor is gone", () => {
       const navigation = useMemo(() => {
         const request: PageNavigation = {
           entryId: entry.id,
+          openingId: entry.id,
           target: entry.target,
           signal: attempt.signal,
           position: () => undefined,

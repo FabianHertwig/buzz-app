@@ -9,11 +9,14 @@ Create live Markdown documents with people and agents.
 
 ### Editing and sharing
 
-The collection shows the docs you can read.
+The main collection shows your own docs. Open **Shared** for direct and
+community shares, including your own Docs shared with the community. Search
+from the index to find your Docs, shared Docs, and folder names. Open **Trash**
+to search retained titles. Search inside either folder to see only its Docs.
 Loaded collections follow revisions and access changes.
 Revoked docs are removed. Docs in Trash stay out of ordinary agent lists and
-remain available through explicit reads, retained history and the **Show Trash**
-filter in Docs.
+remain available through explicit reads, retained history and the **Trash**
+folder in Docs.
 Edits save automatically after a pause. Use Retry save after a failed save.
 Browsing within Docs retains unsaved drafts for the connected session. Unsaved work is not a synced or permanent backup.
 

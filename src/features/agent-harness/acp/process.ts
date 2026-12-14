@@ -88,6 +88,8 @@ type AcpLaunch = Readonly<{
   choice?: () => Choice;
   /** Built-ins beside the Buzz tools, for harnesses that take them. */
   platform?: PlatformTools;
+  /** Whether the session enables delegated subagents when supported. */
+  subagents?: boolean;
   /** Replaces the harness's own base prompt with `systemPrompt` instead
    * of appending it, for small models that a long prompt throws off. */
   replacePrompt?: boolean;
@@ -368,7 +370,14 @@ export class AcpProcess {
     if (tools) {
       if (!this.serve)
         throw new Error(`This ${hooks.label} serves no Buzz tools`);
-      server = await this.serve((message) => this.mcp(tools, session, message));
+      server = hooks.sharedMcpSession?.({
+        ...(launch.platform ? { platform: launch.platform } : {}),
+        ...(launch.subagents ? { subagents: true } : {}),
+      })
+        ? await this.serve((message) => this.mcp(tools, session, message), {
+            sharedSession: true,
+          })
+        : await this.serve((message) => this.mcp(tools, session, message));
     }
     const buzz: McpServer | undefined = server && {
       type: "http",
@@ -494,6 +503,7 @@ export class AcpProcess {
                 provider,
                 ...(launch.platform ? { platform: launch.platform } : {}),
                 ...(launch.tags ? { tags: launch.tags } : {}),
+                ...(launch.subagents ? { subagents: true } : {}),
                 // Without a list, as before lists: only the Buzz tools.
                 ...(!launch.mcp || launch.mcp.strict
                   ? { strict: true }
@@ -552,6 +562,7 @@ export class AcpProcess {
             inherited: [...names],
             on,
             servers: own,
+            ...(launch.subagents ? { subagents: true } : {}),
           },
           launch.untimed,
         );
@@ -813,11 +824,18 @@ export class AcpProcess {
       method === "tools/call" &&
       !response.error &&
       !(response.result as { isError?: unknown } | undefined)?.isError;
-    if (worked && ANSWERS.has(String(call.name))) session?.answered();
+    // On a shared MCP server, delegated subagents carry their own session id in
+    // `_meta["agent-session-id"]`; only calls from the parent session mark its
+    // turn answered or finished.
+    const caller = call._meta?.["agent-session-id"];
+    const fromParent =
+      session !== undefined && (caller === undefined || caller === session.id);
+    if (worked && fromParent && ANSWERS.has(String(call.name)))
+      session.answered();
     // goose names the ACP tool call behind an MCP call in its `_meta`.
     const toolCall = call._meta?.["agent-tool-call-request-id"];
-    if (worked && isFinalMessage(call.name, call.arguments))
-      session?.finished(typeof toolCall === "string" ? toolCall : undefined);
+    if (worked && fromParent && isFinalMessage(call.name, call.arguments))
+      session.finished(typeof toolCall === "string" ? toolCall : undefined);
     return response;
   }
 }

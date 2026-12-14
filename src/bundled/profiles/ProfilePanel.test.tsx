@@ -541,6 +541,7 @@ function renderAgentActivity(
     find: (pubkey: string) => (pubkey === key ? agent : undefined),
     memberships: () => [],
     configHistory: () => history,
+    memoryEditable: () => false,
     addedTabs: () =>
       linkTab
         ? [
@@ -1191,6 +1192,7 @@ it("links an owned agent whose type's plugin is off to Manage plugins", async ()
     find: (pubkey: string) => (pubkey === key ? agent : undefined),
     memberships: () => [],
     configHistory: () => undefined,
+    memoryEditable: () => false,
     addedTabs: () => [],
   } as unknown as Agents;
   const navigation = {

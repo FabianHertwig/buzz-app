@@ -9,7 +9,6 @@ import {
   memory,
   notes,
   restoredFeature,
-  selfReview,
   upgradedFeature,
   withFeature,
 } from "./features";
@@ -182,18 +181,10 @@ it("keeps the owner's line ending, or its absence, through on and off", () => {
 });
 
 it("keeps the steps of Hourly notes and Nightly review out of the instructions every turn carries", () => {
-  // Only memory has a section; the check-ins are each a timer and an
-  // Interest, and Self-review an Interest alone.
+  // Only memory has a section; the other two are a timer and an Interest.
   expect(FEATURES.filter(({ text }) => text).map(({ id }) => id)).toEqual([
     "memory",
   ]);
-  {
-    // Self-review writes nothing into the instructions either.
-    const owner = "Be brief.\n";
-    expect(withFeature(owner, selfReview, true)).toBe(owner);
-    expect(featureState(owner, selfReview)).toBe("off");
-    expect(selfReview.requires).toBe("memory");
-  }
   for (const feature of [notes, dream]) {
     const owner = "Be brief.\n";
     expect(withFeature(owner, feature, true)).toBe(owner);
@@ -213,16 +204,9 @@ it("keeps the steps of Hourly notes and Nightly review out of the instructions e
   expect(memory.text).not.toMatch(/1\. LOOK|1\. READ/);
 });
 
-it("gives each check-in its own timer, the nightly review a daily one at 03:00, and Self-review no timer", () => {
+it("gives each check-in its own timer, and the nightly review a daily one at 03:00", () => {
   const timers = FEATURES.flatMap(({ timer }) => (timer ? [timer] : []));
   expect(timers.map(({ id }) => id)).toEqual(["bestie-notes", "bestie-dream"]);
-  // The app runs it at 04:00, after the review, so the two don't run at
-  // once; no timer of its own wakes the agent.
-  expect(selfReview.timer).toBeUndefined();
-  expect(selfReview.marker).toMatchObject({
-    id: "bestie-self-review",
-    atHour: 4,
-  });
   expect(notes.timer).toMatchObject({ everySecs: 3600, id: "bestie-notes" });
   expect(notes.timer?.atHour).toBeUndefined();
   expect(dream.timer).toMatchObject({ everySecs: 86_400, atHour: 3 });
@@ -232,12 +216,9 @@ it("gives each check-in its own timer, the nightly review a daily one at 03:00, 
 });
 
 it("has no step that adds Bestie to a channel it was added to", () => {
-  const all = [
-    memory.text,
-    notes.timer?.interest,
-    dream.timer?.interest,
-    selfReview.marker?.interest,
-  ].join("\n");
+  const all = [memory.text, notes.timer?.interest, dream.timer?.interest].join(
+    "\n",
+  );
   expect(all).not.toMatch(/added to|add .*to channels|you are a guest/i);
   // Notes read the channels it is in, and say not to join others.
   expect(notes.timer?.interest).toContain(
@@ -380,16 +361,4 @@ it("has Nightly review keep what an earlier version saved in mem/memory before r
   expect(step.indexOf("Before you write mem/memory again")).toBeLessThan(
     step.indexOf("Then write mem/memory again"),
   );
-});
-
-it("saves Self-review's Interest as a valid one that asks the agent for nothing", () => {
-  const steps = selfReview.marker?.interest ?? "";
-  // It describes what the app runs; no wake carries it.
-  expect(steps).not.toMatch(/mem_set|mem_get|\d\. /);
-  expect(
-    validateObject(`interest/${selfReview.marker?.id}`, {
-      type: "interest",
-      instructions: steps,
-    }),
-  ).toBeUndefined();
 });

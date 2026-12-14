@@ -61,7 +61,9 @@
   height: 100%;
   min-width: 0;
   min-height: 0;
-  overflow: hidden;
+  /* Clip, not hidden: a sheet over the composer that brings its content into
+     view must not scroll the reader out of place. */
+  overflow: clip;
 }
 .workspaceReader {
   flex: 1;
@@ -472,7 +474,9 @@
   flex: 0 0 var(--space-4);
   place-items: center;
   color: var(--text-subtle);
-  transition: transform 160ms ease-out;
+  transition:
+    transform 160ms ease-out,
+    var(--navigation-heading-hover-transition, opacity 0s);
   /* Decorative: a click lands on the summary itself, so WebKit's Tab starts
      from the heading rather than from the icon inside it. */
   pointer-events: none;

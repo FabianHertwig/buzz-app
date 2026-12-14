@@ -430,6 +430,7 @@ export function provideRelay(
             prepared: true,
             // Keep intent preparation, but do not fetch every unopened channel.
             warm: false,
+            backgroundLane: true,
             ...(reloading ? { revalidate: true } : {}),
             initialChannelId: readView<string | undefined>(
               transportPartition(transport),

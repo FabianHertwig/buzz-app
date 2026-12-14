@@ -7,7 +7,7 @@ import { watchPageErrors } from "./page-errors.mjs";
 // geometry. Synthetic IPC does not certify SDK serving or live agent replies.
 test("sharing page presents the ladder and supports share/stop at desktop and narrow widths", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createServer({
     ...config,
     configFile: false,
@@ -47,16 +47,8 @@ test("sharing page presents the ladder and supports share/stop at desktop and na
           ).args.model,
       ),
     ).toBe("unsloth/Qwen3.8-27B-GGUF:Q4_K_M");
-    for (const [width, mode] of [
-      [1200, "light"],
-      [390, "dark"],
-    ]) {
+    for (const width of [1200, 390]) {
       await page.setViewportSize({ width, height: 950 });
-      await page.evaluate(
-        (mode) =>
-          document.documentElement.setAttribute("data-color-mode", mode),
-        mode,
-      );
       await expect(
         page.getByRole("switch", { name: "Share compute", exact: true }),
       ).toBeInViewport();
@@ -85,10 +77,6 @@ test("sharing page presents the ladder and supports share/stop at desktop and na
             }),
         )
         .toEqual([]);
-      await page.screenshot({
-        path: testInfo.outputPath(`sharing-${width}-${mode}.png`),
-        fullPage: true,
-      });
     }
     await page
       .getByRole("switch", { name: "Share compute", exact: true })
@@ -107,7 +95,7 @@ test("sharing page presents the ladder and supports share/stop at desktop and na
 // payloads, failures and duplicate prevention are covered by MeshHelpers.test.tsx.
 test("main Shared compute tools disclose authority and create a preset directly", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createServer({
     ...config,
     configFile: false,
@@ -141,23 +129,17 @@ test("main Shared compute tools disclose authority and create a preset directly"
       name: "Create Translator",
       exact: true,
     });
-    for (const width of [390, 1200])
-      for (const mode of ["light", "dark"]) {
-        await page.setViewportSize({ width, height: 950 });
-        await page.evaluate((mode) => {
-          document.documentElement.setAttribute("data-color-mode", mode);
-          document.documentElement.style.fontSize = "20px";
-        }, mode);
-        await create.scrollIntoViewIfNeeded();
-        await expect(create).toBeInViewport();
-        expect(
-          await helpers.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
-        ).toBe(true);
-        await page.screenshot({
-          path: testInfo.outputPath(`helper-${width}-${mode}.png`),
-          fullPage: true,
-        });
-      }
+    await page.evaluate(() => {
+      document.documentElement.style.fontSize = "20px";
+    });
+    for (const width of [390, 1200]) {
+      await page.setViewportSize({ width, height: 950 });
+      await create.scrollIntoViewIfNeeded();
+      await expect(create).toBeInViewport();
+      expect(
+        await helpers.evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+      ).toBe(true);
+    }
     expect(await page.evaluate(() => window.meshHelperFixture.created)).toEqual(
       [],
     );

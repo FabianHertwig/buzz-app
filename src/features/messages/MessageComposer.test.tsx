@@ -50,7 +50,7 @@ import {
   useLayoutEffect,
   useState,
 } from "react";
-import { createRecovery } from "../relay/recovery";
+import { createRecovery, RECOVERY_NOTICE_DELAY_MS } from "../relay/recovery";
 import type { Contribution } from "../../plugins/contributions";
 import type {
   ComposerAccessory,
@@ -64,6 +64,7 @@ import type {
   CompletionResult,
   ComposerAnnotator,
   ComposerAnnotatorProps,
+  ComposerDefault,
   InlineRenderer,
   LinkPreviewRenderer,
 } from "../conversation/contracts";
@@ -77,6 +78,7 @@ import { createAgentChoices } from "../agents/choices";
 import type { LocalAgents } from "../agents/local";
 import { localAgentsFixture } from "../agents/local-testing";
 import { UploadError, UPLOAD_FAILURES } from "../relay/attachments";
+import { requestScheduledEdit } from "./ScheduleSend";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import type { Outbox, OutgoingEvent } from "../relay/outbox";
 import { createMessages } from "../relay/messages";
@@ -86,6 +88,7 @@ import { ConversationPresentation } from "../conversation/ConversationPresentati
 import { AgentsContext } from "../agents/react";
 import type { Agents, Models } from "../agents/service";
 import { ONLY_AGENTS_JOIN } from "../relay/direct-message-policy";
+import { SETTLE_MS } from "./ComposerLinkPreviews";
 import { MessageComposer, type MessageComposerProps } from "./MessageComposer";
 import { FixedDirectMessage } from "./mention-admission";
 import { ThreadPanel } from "./ThreadPanel";
@@ -390,6 +393,7 @@ function mount(
       ]);
       return "edit-id";
     }),
+    unconfirmedReactions: () => [],
     send: vi.fn<RelaySession["messages"]["send"]>(() => "channel-id"),
     reply: vi.fn<RelaySession["messages"]["reply"]>(() => "reply-id"),
   };
@@ -559,16 +563,19 @@ function mount(
   let held: boolean | undefined;
   // Whether the reader has shown this composer is the target's.
   let known = true;
+  // A page workspace's composerDefault, once a test sets it.
+  let workspaceDefault: string | undefined;
   const holding = (node: ReactNode) =>
-    held === undefined ? (
+    held === undefined && workspaceDefault === undefined ? (
       node
     ) : (
       <ReplyHold
         id="page-task"
-        held={held}
+        held={!!held}
         target={`${props.channelId}:${props.threadRootId ?? ""}`}
         session={props.session}
         channelId={props.channelId}
+        composerDefault={workspaceDefault}
       >
         <HeldReplies>
           <ClaimMainDraft>
@@ -654,6 +661,12 @@ function mount(
     ) {
       held = next;
       props = { ...props, ...target };
+      view.rerender(tree());
+    },
+    /** Shows the composer as a page workspace's main composer whose
+     * `composerDefault` is `pubkey`. */
+    setWorkspaceDefault(pubkey: string | undefined) {
+      workspaceDefault = pubkey;
       view.rerender(tree());
     },
     /** A fresh composer for the same chat, as after navigating away and back.
@@ -1621,6 +1634,7 @@ function mountTypeahead(mounted?: (query: string) => void, viewer?: string) {
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -8067,6 +8081,19 @@ it("previews a draft's links for renderers that opt in and sends a removed one a
   );
 });
 
+it("sends an emoticon that ends the message as its emoji", async () => {
+  const h = mount();
+  await h.user.type(h.input(), "first :D{Shift>}{Enter}{/Shift}nice <3");
+  expect(h.input()).toHaveValue("first 😄\nnice <3");
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).toHaveBeenCalledExactlyOnceWith(
+    "channel",
+    "first 😄\nnice ❤️",
+    [],
+    [],
+  );
+});
+
 it("sends with Ctrl+Enter and adds lines with Enter once that is chosen", async () => {
   const h = mount();
   try {
@@ -8508,6 +8535,44 @@ it("labels simultaneous composers independently and prevents disabled or unsuppo
   ).toBeVisible();
 });
 
+// A read-only connection has no composer, but its history hides its own
+// failure while recovery retries, so the line shows above the footer.
+it("shows the recovery line above a read-only connection's footer", () => {
+  let showNotice = () => {};
+  const recovery = createRecovery(
+    [{ status: () => "failed", subscribe: () => () => {}, retry() {} }],
+    {
+      setTimeout(callback, ms) {
+        if (ms === RECOVERY_NOTICE_DELAY_MS) showNotice = callback;
+      },
+      clearTimeout() {},
+    },
+  );
+  const h = mount();
+  h.retarget({
+    session: {
+      ...h.session,
+      outbox: { supports: () => false },
+      recovery,
+    } as unknown as RelaySession,
+  });
+  const footer = screen.getByText(
+    "This relay connection supports reading only.",
+  );
+  const line = () =>
+    screen.queryByText(
+      "Buzz is having trouble connecting. Retrying automatically.",
+    );
+  expect(line()).not.toBeInTheDocument();
+  act(() => showNotice());
+  expect(line()).toBeVisible();
+  expect(
+    footer.compareDocumentPosition(line() as Node) &
+      Node.DOCUMENT_POSITION_PRECEDING,
+  ).toBeTruthy();
+  recovery.dispose();
+});
+
 it("subscribes to emoji changes and releases the subscription when unmounted", () => {
   const h = mount();
   h.fill(":party:");
@@ -8629,12 +8694,12 @@ it("restores live profile avatars with one removal control per exact recipient",
     }),
   );
   expect(within(region).getAllByRole("button")).toHaveLength(1);
-  expect(h.input()).toHaveValue("@Honey @Honey @Honey ");
+  expect(h.input()).toHaveValue("@Honey ");
   expect(h.input().querySelectorAll(".inline-chip")).toHaveLength(1);
   h.submit();
   expect(h.messages.send).toHaveBeenCalledWith(
     "channel",
-    "@Honey @Honey @Honey ",
+    "@Honey ",
     [first.pubkey],
     [],
   );
@@ -9000,6 +9065,7 @@ function mountEmojiTypeahead() {
       key: "buzz.emoji/typeahead",
       pluginId: "buzz.emoji",
       endKeys: [":"],
+      style: "emoji",
       revision: "1",
       title: "Emoji",
       match: ({ text, start }) => emojiQuery(text, start),
@@ -10142,12 +10208,353 @@ it("ends the remembered chain at the root when the viewer's latest message tagge
   h.setRows([own("1", [first.pubkey]), own("2", []), own("3", [first.pubkey])]);
   expect(h.input()).toHaveValue("@Honey ");
   act(() => h.input().removeRecipient(first.pubkey));
-  h.fill("");
   expect(h.input()).toHaveValue("");
   h.present(false);
   h.present(true);
   expect(h.input()).toHaveValue("@Honey ");
 });
+
+/** A plugin default that answers `current` for the "channel" conversation. */
+function pluginDefault(initial?: string) {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  const entry: Contribution<ComposerDefault> = {
+    id: "default",
+    key: "test/default",
+    pluginId: "test",
+    revision: "1",
+    recipient: (channelId) => (channelId === "channel" ? current : undefined),
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+  };
+  const none: readonly never[] = [];
+  const entries = [entry];
+  return {
+    extensions: {
+      tools: { snapshot: () => none, subscribe: () => () => {} },
+      inline: { snapshot: () => none, subscribe: () => () => {} },
+      composerDefaults: { snapshot: () => entries, subscribe: () => () => {} },
+    },
+    answer(next: string | undefined) {
+      act(() => {
+        current = next;
+        for (const listener of listeners) listener();
+      });
+    },
+  };
+}
+
+it("starts a channel composer addressed to a plugin's default, whoever the viewer's latest message tagged", () => {
+  const viewer = "e".repeat(64);
+  const defaults = pluginDefault();
+  const h = mount({ extensions: defaults.extensions }, undefined, viewer);
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  const own = (id: string, mentions: readonly string[]) =>
+    editableMessage({ id: id.repeat(64), authorId: viewer, mentions });
+  // Before the plugin answers, the history seeds as before.
+  h.setRows([own("1", [first.pubkey])]);
+  expect(h.input()).toHaveValue("@Honey ");
+  // Its answer, arriving later (its records load), replaces that prefill.
+  defaults.answer(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+  // The viewer's latest top-level message tagged no one: the default stays.
+  h.setRows([own("1", [first.pubkey]), own("2", [])]);
+  expect(h.input()).toHaveValue("@Bea ");
+  expect(viewRevision("scope", "draft:channel")).toBeNull();
+  h.present(false);
+  h.present(true);
+  expect(h.input()).toHaveValue("@Bea ");
+  // A send that tagged no one leaves the next message addressed to it again.
+  act(() => h.input().removeRecipient(second.pubkey));
+  h.fill("FYI pushed back the sync");
+  h.submit();
+  expect(h.messages.send.mock.calls.at(-1)?.[2]).toEqual([]);
+  expect(h.input()).toHaveValue("@Bea ");
+  // A saved draft keeps its own recipients, even with no tag.
+  act(() => h.input().removeRecipient(second.pubkey));
+  h.fill("Just for people");
+  act(() => h.input().blur());
+  h.present(false);
+  h.present(true);
+  expect(h.input()).toHaveValue("Just for people");
+  // Thread replies seed from their thread, never from the default.
+  h.retarget({
+    threadRootId: "channel-id",
+    threadSeed: startedSeed([first.pubkey]),
+  });
+  expect(h.input()).toHaveValue("@Honey ");
+});
+
+it("tags a plugin's default only once it is a member with a known name", () => {
+  const outsider = "f".repeat(64);
+  const defaults = pluginDefault(outsider);
+  const h = mount({ extensions: defaults.extensions });
+  h.setProfiles(
+    new Map([
+      [outsider, { name: "Outsider", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("");
+  defaults.answer(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+});
+
+it("tags a plugin's default only into a draft holding nothing the viewer put in or edited", () => {
+  const viewer = "e".repeat(64);
+  const defaults = pluginDefault();
+  const h = mount({ extensions: defaults.extensions }, undefined, viewer);
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setRows([
+    editableMessage({
+      id: "1".repeat(64),
+      authorId: viewer,
+      mentions: [first.pubkey],
+    }),
+  ]);
+  expect(h.input()).toHaveValue("@Honey ");
+  // The viewer clears the history seed before the plugin answers.
+  h.fill("");
+  defaults.answer(second.pubkey);
+  expect(h.input()).toHaveValue("");
+  // Shown again, the empty draft takes the default.
+  h.present(false);
+  h.present(true);
+  expect(h.input()).toHaveValue("@Bea ");
+});
+
+it("keeps a plugin's default out of a draft holding only a GIF", () => {
+  writeView("scope", "draft:channel", {
+    text: "",
+    recipients: [],
+    gifs: ["![Party](https://example.org/party.gif)"],
+  });
+  const defaults = pluginDefault(second.pubkey);
+  const h = mount({ extensions: defaults.extensions });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("");
+  defaults.answer(first.pubkey);
+  h.present(false);
+  h.present(true);
+  expect(h.input()).toHaveValue("");
+  expect(readView("scope", "draft:channel", "")).toMatchObject({
+    recipients: [],
+  });
+});
+
+it("keeps a plugin's default out of a draft holding only an attachment", async () => {
+  const key = keypair();
+  const defaults = pluginDefault(key.pubkey);
+  const h = await mountUploadComposer({
+    members: [key.pubkey],
+    profiles: [
+      signed(key, {
+        kind: 0,
+        content: JSON.stringify({ name: "Honey", is_agent: true }),
+        tags: [],
+      }),
+    ],
+    extensions: defaults.extensions,
+  });
+  await act(() => h.owner.session.profiles.ensure([key.pubkey]));
+  await waitFor(() => expect(h.input()).toHaveValue("@Honey "));
+  act(() => h.input().removeRecipient(key.pubkey));
+  attachByPaste(h.input(), attachmentFile());
+  await waitFor(() =>
+    expect(within(h.form()).getByText("notes.txt")).toBeVisible(),
+  );
+  h.present(false);
+  h.present(true);
+  defaults.answer(key.pubkey);
+  expect(h.input()).toHaveValue("");
+});
+
+it("follows a plugin's later answers in its own untouched prefill", () => {
+  const defaults = pluginDefault(second.pubkey);
+  const h = mount({ extensions: defaults.extensions });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Bea ");
+  // The default changes while the channel stays open.
+  defaults.answer(first.pubkey);
+  expect(h.input()).toHaveValue("@Honey ");
+  // The plugin no longer answers: its prefill is withdrawn.
+  defaults.answer(undefined);
+  expect(h.input()).toHaveValue("");
+  defaults.answer(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+  expect(viewRevision("scope", "draft:channel")).toBeNull();
+  // Once the viewer edits the draft, it is theirs.
+  h.fill("@Bea thanks");
+  defaults.answer(first.pubkey);
+  expect(h.input()).toHaveValue("@Bea thanks");
+});
+
+it("starts a workspace's thread composer addressed to its composerDefault, whoever the viewer's latest reply tagged", () => {
+  const h = mount({
+    threadRootId: "channel-id",
+    threadSeed: startedSeed([first.pubkey]),
+  });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  // Outside a workspace, a thread seeds from the viewer's latest reply.
+  expect(h.input()).toHaveValue("@Honey ");
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+  expect(viewRevision("scope", "draft:channel:thread:channel-id")).toBeNull();
+  // The viewer's latest reply tagged no one: the default stays.
+  h.retarget({ threadSeed: startedSeed([]) });
+  expect(h.input()).toHaveValue("@Bea ");
+  // The page's task gets another agent while the page stays open.
+  h.setWorkspaceDefault(first.pubkey);
+  expect(h.input()).toHaveValue("@Honey ");
+  // The page clears its default while the workspace stays: the untouched
+  // prefill is withdrawn, and a later default tags again.
+  h.holdReplies(false);
+  h.setWorkspaceDefault(undefined);
+  expect(h.input()).toHaveValue("");
+  h.setWorkspaceDefault(first.pubkey);
+  expect(h.input()).toHaveValue("@Honey ");
+  // A reply that tagged no one leaves the next one addressed to it again.
+  act(() => h.input().removeRecipient(first.pubkey));
+  h.fill("FYI for people");
+  h.submit();
+  expect(h.messages.reply.mock.calls.at(-1)?.[3]).toEqual([]);
+  expect(h.input()).toHaveValue("@Honey ");
+  // Once the viewer edits the draft, it is theirs.
+  h.fill("@Honey thanks");
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Honey thanks");
+});
+
+it("tags a workspace's composerDefault only once it is a member with a known name", () => {
+  const outsider = "f".repeat(64);
+  const h = mount({ threadRootId: "channel-id" });
+  h.setProfiles(
+    new Map([
+      [outsider, { name: "Outsider", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  h.setWorkspaceDefault(outsider);
+  expect(h.input()).toHaveValue("");
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+});
+
+it("puts a workspace's composerDefault in its own Solo chat's pill", () => {
+  const { h } = mountSoloChat([first.pubkey, second.pubkey]);
+  // Outside a workspace, the pill takes the chat's usable agents.
+  expect(pillNamed("Ada, Bea")).toBeInTheDocument();
+  h.setWorkspaceDefault(second.pubkey);
+  expect(pillNamed("Bea")).toBeInTheDocument();
+  expect(h.input()).toHaveValue("");
+});
+
+it("prefers a workspace's composerDefault to a plugin's in its channel composer", () => {
+  const defaults = pluginDefault(first.pubkey);
+  const h = mount({ extensions: defaults.extensions });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Honey ");
+  h.setWorkspaceDefault(second.pubkey);
+  expect(h.input()).toHaveValue("@Bea ");
+});
+
+it("keeps a plugin's later answers out of a scheduled message being edited", () => {
+  const defaults = pluginDefault(second.pubkey);
+  const h = mount({ extensions: defaults.extensions });
+  h.setProfiles(
+    new Map([
+      [first.pubkey, { name: "Honey", isAgent: true }],
+      [second.pubkey, { name: "Bea", isAgent: true }],
+    ]),
+  );
+  expect(h.input()).toHaveValue("@Bea ");
+  // The scheduled message reads exactly as the plugin's prefill did.
+  const at = Math.floor(Date.now() / 1000) + 3600;
+  act(() =>
+    requestScheduledEdit({
+      id: "a".repeat(32),
+      eventId: "e",
+      createdAt: at - 3600,
+      generation: 1,
+      state: "pending",
+      sendAt: at,
+      channelId: "channel",
+      message: {
+        id: "m",
+        pubkey: "p",
+        created_at: at,
+        kind: 9,
+        tags: [
+          ["h", "channel"],
+          ["p", second.pubkey],
+        ],
+        content: "@Bea ",
+      },
+    }),
+  );
+  expect(screen.getByText(/Editing message scheduled for/)).toBeInTheDocument();
+  const scheduled = h.input().value;
+  defaults.answer(first.pubkey);
+  expect(h.input()).toHaveValue(scheduled);
+  defaults.answer(undefined);
+  expect(h.input()).toHaveValue(scheduled);
+});
+
+it.each([
+  ["the default first", [first.pubkey, second.pubkey]],
+  ["the default second", [second.pubkey, first.pubkey]],
+])(
+  "replaces a history seed that tags others too with a plugin's default (%s)",
+  (_order, mentions) => {
+    const viewer = "e".repeat(64);
+    const defaults = pluginDefault();
+    const h = mount({ extensions: defaults.extensions }, undefined, viewer);
+    h.setProfiles(
+      new Map([
+        [first.pubkey, { name: "Honey", isAgent: true }],
+        [second.pubkey, { name: "Bea", isAgent: true }],
+      ]),
+    );
+    h.setRows([
+      editableMessage({ id: "1".repeat(64), authorId: viewer, mentions }),
+    ]);
+    expect(h.input().value).toMatch(/^@(Honey @Bea|Bea @Honey) $/);
+    defaults.answer(first.pubkey);
+    expect(h.input()).toHaveValue("@Honey ");
+  },
+);
 
 it("ends the remembered chain when the viewer's latest message tagged only people, once their profiles are known", () => {
   const viewer = "e".repeat(64);
@@ -10410,25 +10817,6 @@ it("seeds an untouched thread composer from the viewer's latest message without 
   });
 });
 
-it("removing the seeded mention saves an untagged draft so reopening the thread does not reseed", () => {
-  const threadSeed = editableMessage({ mentions: [first.pubkey] });
-  const h = mount({ threadRootId: "root", threadSeed });
-  h.setProfiles(honeyAgent);
-  expect(h.input()).toHaveValue("@Honey ");
-  // Removing the chip leaves its plain text; the saved draft is what sticks.
-  removeHoney();
-  expect(h.input()).toHaveValue("@Honey ");
-  expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
-  h.retarget({ threadRootId: "other", threadSeed: undefined });
-  expect(readView("scope", "draft:channel:thread:root", "")).toMatchObject({
-    text: "@Honey ",
-    recipients: [],
-  });
-  h.retarget({ threadRootId: "root", threadSeed });
-  expect(h.input()).toHaveValue("@Honey ");
-  expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
-});
-
 it("keeps a saved thread draft over the viewer's latest mentions", () => {
   writeView("scope", "draft:channel:thread:root", "Already typed");
   const h = mount({
@@ -10513,10 +10901,12 @@ it("seeds once the agent inventory classifies the agent, and never after the com
   await waitFor(() => expect(h.input()).toHaveValue("@Honey "));
   expect(viewRevision("scope", "draft:channel:thread:root")).toBeNull();
   removeHoney();
+  // Focus returns to the draft, so typing and undo reach it.
+  expect(h.input()).toHaveFocus();
   expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
   h.setLibrary([], "idle");
   h.setLibrary([{ pubkey: first.pubkey, name: "Honey" }]);
-  expect(h.input()).toHaveValue("@Honey ");
+  expect(h.input()).toHaveValue("");
   expect(screen.queryByRole("button", { name: /^Remove mention/ })).toBeNull();
 });
 
@@ -15473,7 +15863,55 @@ it.each([false, true])(
   },
 );
 
-it("drops the attachments mark while a row-requested edit holds pending items", async () => {
+it("leads the attachments row with a draft's link cards, and a blank card alone takes no place", async () => {
+  const web = {
+    id: "web",
+    key: "test/web",
+    pluginId: "test",
+    revision: "1",
+    title: "Web",
+    order: 100,
+    drafts: true,
+    matches: (url: string) => url.startsWith("https://"),
+    component: ({ url }) =>
+      url.includes("blank") ? <span hidden /> : <a href={url}>Card {url}</a>,
+  } as Contribution<LinkPreviewRenderer>;
+  const previews = [web];
+  const none: readonly never[] = [];
+  const h = await mountUploadComposer({
+    extensions: {
+      tools: { snapshot: () => none, subscribe: () => () => {} },
+      inline: { snapshot: () => none, subscribe: () => () => {} },
+      linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+    },
+  });
+  h.fill("see https://blank.example/1");
+  const section = () =>
+    within(h.container).getByRole("region", { hidden: true });
+  await waitFor(() =>
+    expect(
+      h.container.querySelector("[data-link-preview-card]"),
+    ).not.toBeNull(),
+  );
+  expect(section()).not.toBeVisible();
+  expect(h.form()).not.toHaveAttribute("data-attachments");
+
+  h.fill("see https://pages.example/1");
+  await screen.findByRole("link", { name: "Card https://pages.example/1" });
+  expect(section()).toBeVisible();
+  expect(h.form()).toHaveAttribute("data-attachments");
+
+  attachByPaste(h.input(), attachmentFile("pending.txt"));
+  const rows = await within(
+    within(h.container).getByRole("region", { name: "Attachments" }),
+  ).findAllByRole("listitem");
+  expect(rows.map((row) => row.textContent)).toEqual([
+    "Card https://pages.example/1",
+    expect.stringContaining("pending.txt"),
+  ]);
+});
+
+it("drops the attachments mark while a row-requested edit holds pending items, and a cancel restores the draft's own link card at once", async () => {
   // Arrow-up refuses to edit over pending items; the row's Edit action does not.
   const h = await mountUploadComposer({ editable: true });
   const viewer = h.owner.session.viewer;
@@ -15484,7 +15922,23 @@ it("drops the attachments mark while a row-requested edit holds pending items", 
     scope = useMessageEditScope();
     return null;
   }
-  const row = editableMessage({ authorId: viewer });
+  const web = {
+    id: "web",
+    key: "test/web",
+    pluginId: "test",
+    revision: "1",
+    title: "Web",
+    order: 100,
+    drafts: true,
+    matches: (url: string) => url.startsWith("https://"),
+    component: ({ url }) => <a href={url}>Card {url}</a>,
+  } as Contribution<LinkPreviewRenderer>;
+  const previews = [web];
+  const none: readonly never[] = [];
+  const row = editableMessage({
+    authorId: viewer,
+    content: "see https://edited.example/b",
+  });
   const view = render(
     <MessageEditScope>
       <Probe />
@@ -15494,24 +15948,39 @@ it("drops the attachments mark while a row-requested edit holds pending items", 
         channelId="channel"
         channelName="General"
         editMessages={[row]}
+        extensions={{
+          tools: { snapshot: () => none, subscribe: () => () => {} },
+          inline: { snapshot: () => none, subscribe: () => () => {} },
+          linkPreviews: { snapshot: () => previews, subscribe: () => () => {} },
+        }}
       />
     </MessageEditScope>,
     { wrapper: ToastProvider },
   );
   const form = within(view.container).getByRole("form");
-  attachByPaste(
-    within(view.container).getByRole("textbox"),
-    attachmentFile("pending.txt"),
+  const input = within(view.container).getByRole<ComposerInputElement>(
+    "textbox",
   );
+  fillComposer(input, "see https://draft.example/a");
+  await screen.findByRole("link", { name: "Card https://draft.example/a" });
+  attachByPaste(input, attachmentFile("pending.txt"));
   await waitFor(() => expect(form).toHaveAttribute("data-attachments"));
   act(() => scope?.current?.(row));
   expect(form).toHaveAttribute("data-editing");
   expect(form).not.toHaveAttribute("data-attachments");
+  // Long enough for the edit's own text to settle, were it read.
+  await act(() => new Promise((done) => setTimeout(done, SETTLE_MS + 100)));
   fireEvent.click(
     within(view.container).getByRole("button", { name: "Cancel edit" }),
   );
   expect(form).not.toHaveAttribute("data-editing");
   expect(form).toHaveAttribute("data-attachments");
+  expect(
+    screen.getByRole("link", { name: "Card https://draft.example/a" }),
+  ).toBeInTheDocument();
+  expect(
+    screen.queryByRole("link", { name: "Card https://edited.example/b" }),
+  ).toBeNull();
   await waitFor(() =>
     expect(within(view.container).getByText("pending.txt")).toBeVisible(),
   );
@@ -18218,6 +18687,7 @@ function folderChips() {
     key: "buzz.mentions/folders",
     pluginId: "buzz.mentions",
     endKeys: MENTION_END_KEYS,
+    style: "mention",
     revision: "bundled",
     title: "Folder",
     match: ({ text, start }) => mentionQuery(text, start),
@@ -18288,6 +18758,7 @@ function mountPendingMention(
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -18408,6 +18879,7 @@ it("leaves Space literal beside a loaded longer member name and selects that nam
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -18474,6 +18946,7 @@ function mountDirectoryMention(
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -18694,6 +19167,22 @@ it("keeps the separator typed after the words a pending chip extends over, so la
   expect(h.messages.send.mock.calls[0]?.at(-1)).toEqual([mira.pubkey]);
 });
 
+it("keeps Enter from sending while the mention popup is still searching", async () => {
+  const h = mountDirectoryMention();
+  await h.user.type(h.input(), "Hey @mira");
+  await screen.findByText("Searching community…");
+  expect(screen.queryByRole("option")).toBeNull();
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @mira");
+  await waitFor(() => expect(h.people).toHaveBeenCalled());
+  await h.release({ people: [mira], hasMore: false });
+  await screen.findByRole("option", { name: /Mira Example/ });
+  await h.user.keyboard("{Enter}");
+  expect(h.messages.send).not.toHaveBeenCalled();
+  expect(h.input()).toHaveValue("Hey @Mira Example ");
+});
+
 it("extends a chip held on punctuation over the rest of the longer member name it starts", async () => {
   // A member name still loading keeps `Pat O` from selecting, so `'` holds
   // it. The search then finds that member, `Pat O'Brien`; the words typed
@@ -18871,6 +19360,7 @@ function mountSavedSoloMention() {
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),
@@ -19523,7 +20013,6 @@ it.each([
   await choicesLoaded();
   if (sticky) {
     act(() => h.input().removeRecipient(first.pubkey));
-    h.fill("question");
     expect(h.input()).toHaveValue("question");
   } else {
     h.submit();

@@ -496,7 +496,7 @@ it.each([
   },
 );
 
-it("shows faces only for DMs named for one member", () => {
+it("shows faces only for 1:1 DMs", () => {
   const dm = {
     id: "dm",
     name: "Alice",
@@ -504,7 +504,7 @@ it("shows faces only for DMs named for one member", () => {
     participants: ["alice"],
   };
   const group = { ...dm, id: "group", participants: ["alice", "bob"] };
-  // Agents step aside for the person, as in the DM's name.
+  // A person and an agent: counted like a group, so it never looks like the 1:1.
   const withAgent = { ...dm, id: "with-agent", participants: ["bot", "alice"] };
   const room = { id: "room", name: "room", channelType: "stream" };
   const previews = unreadPreviews(
@@ -517,7 +517,5 @@ it("shows faces only for DMs named for one member", () => {
     ]),
     undefined,
   );
-  expect([...previews.keys()]).toEqual(["dm", "with-agent"]);
-  expect(previews.get("with-agent")).toMatchObject({ isAgent: undefined });
-  expect(previews.get("with-agent")?.src).toBe(previews.get("dm")?.src);
+  expect([...previews.keys()]).toEqual(["dm"]);
 });

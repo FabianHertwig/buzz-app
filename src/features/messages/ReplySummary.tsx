@@ -23,6 +23,7 @@ export function ReplySummary({
   hideEmptyLabel = false,
   draft = false,
   replied = count > 0,
+  fitAvatars = false,
 }: {
   workingParticipants?: readonly string[];
   activity?: ReactNode;
@@ -32,6 +33,7 @@ export function ReplySummary({
   draft?: boolean;
   /** The thread has replies, even when an activity line hides their count. */
   replied?: boolean;
+  fitAvatars?: boolean;
   count: number;
   /** Newest replier first. */
   participants: readonly string[];
@@ -58,6 +60,7 @@ export function ReplySummary({
     <>
       <AvatarStack
         size="small"
+        fit={fitAvatars}
         max={shown}
         items={stacked.map((id) => {
           const profile = profiles?.get(id);

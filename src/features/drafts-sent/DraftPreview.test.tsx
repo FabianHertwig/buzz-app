@@ -837,6 +837,7 @@ it("dismisses mention suggestions without closing the draft preview", async () =
       key: "buzz.mentions/mentions",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention" as const,
       revision: "1",
       title: "Mention",
       match: ({ text, start }: { text: string; start: number }) =>

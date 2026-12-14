@@ -5,7 +5,6 @@ import { streamEvidence } from "./stream-evidence.mjs";
 import { open } from "./timeline.mjs";
 import { holdReadingFocus, releaseReadingFocus } from "./reading.mjs";
 import { fixtureAliases } from "../relay-config.ts";
-import { getPublicKey } from "nostr-tools";
 
 // Preserve the failing handoff and capture original-reader delivery on Linux.
 const test = base.extend({
@@ -34,11 +33,6 @@ test.beforeEach(async ({ page, app }) => {
   );
 });
 // Ordinary backlog no longer earns a cue; a peer's mention of the viewer does.
-// A person with no profile event, who never reads as an agent. Her fallback
-// name (f006a18d56) sorts after the fixture names, so the agent 1:1 stays in
-// the first three previews below.
-const SECOND_PERSON = getPublicKey(new Uint8Array(32).fill(6));
-
 const seedMention = (app, community, channel) =>
   app.histories.set(`${community}/${channel}`, [
     ...(app.histories.get(`${community}/${channel}`) ?? []),
@@ -838,11 +832,9 @@ test.describe("DM preview wiring", () => {
     dmMembers: {
       "dm-a": [0],
       "dm-b": [1],
-      // A person plus an agent: shows the person's face, as a 1:1 would.
-      "dm-c": [SECOND_PERSON, 2],
+      "dm-c": [2],
       "dm-d": [0],
-      // Two people: a group, so no face.
-      "dm-group": [0, SECOND_PERSON],
+      "dm-group": [0, 1],
       "dm-self": [],
     },
   });
@@ -861,13 +853,8 @@ test.describe("DM preview wiring", () => {
       ).toBeAttached();
     const below = cue(page, "below");
     await expect(below.locator("[data-unread-dm]")).toHaveCount(3);
-    // A DM shows a face when it names one member: a 1:1, or one person
-    // plus agents. Not group or self DMs, nor a mention.
+    // Only 1:1 DMs show a face: not group or self DMs, nor a mention.
     const eligible = new Set(["dm-a", "dm-b", "dm-c", "dm-d"]);
-    // The person's face, not the agent's squircle.
-    await expect(
-      row(page, "dm-c").locator("[data-avatar-shape]").first(),
-    ).toHaveAttribute("data-avatar-shape", "circle");
     for (const edge of ["below", "above"]) {
       if (edge === "above")
         await list(page).evaluate((el) => {

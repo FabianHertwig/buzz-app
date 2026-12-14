@@ -41,24 +41,18 @@ export type Saved =
   /** Accepted and still the current head. */
   | Readonly<{ status: "saved"; head: RelayEvent }>
   /** Changed elsewhere first, before or after this send: `head` is current
-   * and installed, and the edit stays a draft. A `superseded` revision was
-   * accepted, as `sent`, and another replaced it. */
-  | Readonly<{ status: "conflict"; head?: RelayEvent }>
-  | Readonly<{ status: "superseded"; head?: RelayEvent; sent?: string }>
-  /** Accepted, as `sent`, but no current head could be read back. */
-  | Readonly<{ status: "accepted-unavailable"; sent?: string }>
+   * and installed, and the edit stays a draft. */
+  | Readonly<{ status: "conflict" | "superseded"; head?: RelayEvent }>
+  /** Accepted, but no current head could be read back. */
+  | Readonly<{ status: "accepted-unavailable" }>
   /** Nothing was sent, or the relay definitely refused it. */
   | Readonly<{
       status: "refused";
       refusal: Refusal | "offline";
       message: string;
     }>
-  /** Sent, as `sent`, with no answer: it may or may not have been saved. */
-  | Readonly<{ status: "unknown"; message: string; sent?: string }>;
-
-/** Hears a revision's id once it is signed, before it is sent; the send
- * waits for it, and nothing is sent if it throws. */
-export type BeforeSend = (revision: string) => Promise<void>;
+  /** Sent, with no answer: it may or may not have been saved. */
+  | Readonly<{ status: "unknown"; message: string }>;
 
 const OFFLINE: Saved = {
   status: "refused",
@@ -134,7 +128,6 @@ export function createConfigWriter(deps: WriteDeps) {
     side: WriteSide,
     base: string | null,
     template: (head: RelayEvent | undefined) => Template,
-    beforeSend?: BeforeSend,
   ): Promise<Saved> {
     if (!deps.online()) return Promise.resolve(OFFLINE);
     return serially(side.subject, async (): Promise<Saved> => {
@@ -152,17 +145,6 @@ export function createConfigWriter(deps: WriteDeps) {
       }
       const event = await deps.writer.sign(template(head), signal);
       if (!deps.online()) return OFFLINE;
-      if (beforeSend)
-        try {
-          await beforeSend(event.id);
-        } catch (error) {
-          return {
-            status: "refused",
-            refusal: "unknown",
-            message: error instanceof Error ? error.message : String(error),
-          };
-        }
-      if (!deps.online()) return OFFLINE;
       const capture = store.capture(side.subject);
       const sent = await deliver(
         deps.writer,
@@ -171,7 +153,7 @@ export function createConfigWriter(deps: WriteDeps) {
         deps.maxEventBytes,
       );
       if (sent.status === "uncertain")
-        return { status: "unknown", message: sent.message, sent: event.id };
+        return { status: "unknown", message: sent.message };
       if (sent.status === "refused") {
         if (sent.refusal !== "conflict")
           return {
@@ -185,7 +167,7 @@ export function createConfigWriter(deps: WriteDeps) {
       store.markHadVersion(side.subject);
       const after = await settle(read, event, signal).catch(() => undefined);
       if (!after || after.status === "accepted-unavailable")
-        return { status: "accepted-unavailable", sent: event.id };
+        return { status: "accepted-unavailable" };
       store.applyRead(
         side.subject,
         capture,
@@ -193,7 +175,7 @@ export function createConfigWriter(deps: WriteDeps) {
       );
       return after.status === "current"
         ? { status: "saved", head: after.head }
-        : { status: "superseded", head: after.head, sent: event.id };
+        : { status: "superseded", head: after.head };
     });
   }
 
@@ -206,25 +188,20 @@ export function createConfigWriter(deps: WriteDeps) {
       fields: Readonly<Record<string, unknown>>,
       base: string | null,
       extra?: readonly (readonly string[])[],
-      beforeSend?: BeforeSend,
     ) =>
-      write(
-        side,
-        base,
-        (head) =>
-          artifactTemplate({
-            ...side.expected,
-            title: side.title,
-            content: edited(
-              head,
-              !head || head.pubkey === deps.owner || fields.mcpServers
-                ? fields
-                : { ...fields, mcpServers: undefined },
-            ),
-            ...(head ? { op: "update", prev: head.id } : { op: "create" }),
-            extra: carried(head, extra),
-          }),
-        beforeSend,
+      write(side, base, (head) =>
+        artifactTemplate({
+          ...side.expected,
+          title: side.title,
+          content: edited(
+            head,
+            !head || head.pubkey === deps.owner || fields.mcpServers
+              ? fields
+              : { ...fields, mcpServers: undefined },
+          ),
+          ...(head ? { op: "update", prev: head.id } : { op: "create" }),
+          extra: carried(head, extra),
+        }),
       ),
     /** Saves a History revert or restore built on head `base`. */
     revise: (side: WriteSide, template: Template, base: string) =>

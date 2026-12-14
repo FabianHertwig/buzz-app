@@ -71,6 +71,9 @@ history when they save an agent record. Buzz offers an older release only when
 the feed has a top-level JSON field `"preservesCalendarTimerHistory": true`.
 Set it only for a verified release that preserves this history on ordinary
 saves. Older releases without confirmation stay unavailable for installation.
+Feed promotion (`scripts/promote-updater-feed.sh`) sets it when the release's
+tag contains calendar timers (#4526), and stops if GitHub can't answer that
+comparison.
 
 ## Previews
 

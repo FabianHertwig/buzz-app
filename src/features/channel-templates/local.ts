@@ -143,11 +143,12 @@ export function useChannelTemplates() {
 }
 
 /** The agents a template adds: its own agents and each member of its teams,
- * once, that is one of `agents` (the owner's agents in this community). */
+ * once, that is one of `agents` (the owner's agents in this community) when
+ * given. */
 export function templateAgents(
   template: ChannelTemplate,
   teams: readonly Readonly<{ id: string; members: readonly string[] }>[],
-  agents: ReadonlySet<string>,
+  agents?: ReadonlySet<string>,
 ) {
   return [
     ...new Set([
@@ -156,5 +157,5 @@ export function templateAgents(
         (id) => teams.find((team) => team.id === id)?.members ?? [],
       ),
     ]),
-  ].filter((pubkey) => agents.has(pubkey));
+  ].filter((pubkey) => !agents || agents.has(pubkey));
 }

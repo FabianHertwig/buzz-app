@@ -41,13 +41,11 @@ export function isNativeMediaSource(source: string): boolean {
 export function isProxySource(source: string): boolean {
   try {
     const hasWindow = typeof window !== "undefined";
-    const url = new URL(
-      source,
-      hasWindow ? window.location.href : "https://app.test",
-    );
+    const base = hasWindow ? window.location.href : "https://app.test";
+    const url = new URL(source, base);
     const sameOrigin =
-      source.startsWith("/") ||
-      (hasWindow && url.origin === window.location.origin);
+      url.origin === new URL(base).origin &&
+      (hasWindow || source.startsWith("/"));
     return (
       sameOrigin &&
       url.pathname.startsWith("/api/relay") &&

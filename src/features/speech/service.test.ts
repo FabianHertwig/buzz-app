@@ -157,7 +157,7 @@ it("falls back to the default after a plugin retires its saved provider", async 
   expect(() => root.speech.retireProvider("old")).toThrow();
 });
 
-it("asks for a call length only when the caller sets a valid one, and returns the granted cap", async () => {
+it("asks for a call length and delay only when the caller sets valid ones, and returns the granted cap", async () => {
   const connect = vi.fn<SpeechProvider["connect"]>(async () => ({
     outcome: "answered",
     sdp: "v=0 answer",
@@ -167,21 +167,27 @@ it("asks for a call length only when the caller sets a valid one, and returns th
   await plugin("block.builderlab", { id: "builderlab", connect });
   const signal = new AbortController().signal;
 
-  service.listen({ maxSeconds: 3_600, onText() {}, onEnd() {} });
+  service.listen({
+    maxSeconds: 3_600,
+    delay: "high",
+    onText() {},
+    onEnd() {},
+  });
   await expect(lastConnect()("offer", signal)).resolves.toEqual({
     outcome: "answered",
     sdp: "v=0 answer",
     maxSeconds: 900,
   });
   expect(connect).toHaveBeenLastCalledWith(
-    { offer: "offer", maxSeconds: 3_600, timeoutMs: 20_000 },
+    { offer: "offer", maxSeconds: 3_600, delay: "high", timeoutMs: 20_000 },
     { signal: expect.any(AbortSignal) },
   );
 
-  // A voice command sets none, so the provider's default applies.
+  // A voice command sets none, so the provider's defaults apply.
   for (const maxSeconds of [undefined, 0, -5, 1.5, Number.NaN]) {
     service.listen({
       ...(maxSeconds === undefined ? {} : { maxSeconds }),
+      delay: "slow" as never,
       onText() {},
       onEnd() {},
     });

@@ -693,6 +693,20 @@ it("a retained conversation tab gives its rows one thread opener that reaches th
   expect(first).not.toHaveBeenCalled();
 });
 
+it("a conversation tab names where it lives, opening it there", () => {
+  const c = openingAt([]);
+  const open = vi.fn();
+  render(
+    <ConversationTab
+      {...c.props}
+      tab={{ id: "conversation:beta", kind: "conversation", channelId: "beta" }}
+      parent={{ label: "DM · Alice", open }}
+    />,
+  );
+  fireEvent.click(screen.getByRole("button", { name: "DM · Alice" }));
+  expect(open).toHaveBeenCalledOnce();
+});
+
 it("a conversation tab opens a reply at its message as the thread", () => {
   const c = openingAt([{ id: "root" }, { id: "reply", threadRootId: "root" }]);
   render(

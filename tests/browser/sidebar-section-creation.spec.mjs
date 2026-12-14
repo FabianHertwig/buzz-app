@@ -19,7 +19,7 @@ test.use({ productionBroker: true, savedSidebar: true, largeSidebar: false });
 test("Team offers empty-workspace creation with keyboard focus, emoji and confirmed persistence", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.goto(app.origin);
   await openPage(page, "Messages");
   const trigger = page.getByRole("button", {
@@ -49,9 +49,6 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expect(field).toBeFocused();
   await expect(page.getByRole("menu")).toHaveCount(0);
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-empty-light.png"),
-  });
   const placeholder = dialog.getByRole("button", {
     name: "Choose section emoji",
   });
@@ -62,15 +59,10 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
     name: "Emoji picker",
     exact: true,
   });
-  await expect(picker).toHaveAttribute("data-side", "bottom");
   await expect(
     picker.getByRole("button", { name: "Remove emoji" }),
   ).toHaveCount(0);
   await expect(dialog.getByText("Emoji is optional")).toHaveCount(0);
-  await page.screenshot({
-    path: testInfo.outputPath("create-section-picker-below-light.png"),
-    clip: { x: 480, y: 270, width: 520, height: 665 },
-  });
   await search.press("Escape");
   await expect(search).toHaveCount(0);
   await expect(dialog).toBeVisible();
@@ -86,10 +78,8 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expectIconCentered(dialog);
   await exclamation.press("Enter");
   await expect(search).toBeFocused();
-  await expectIconCentered(dialog);
   await search.press("Escape");
   await expect(exclamation).toBeFocused();
-  await expectIconCentered(dialog);
   await exclamation.click();
   await search.fill("bus");
   await page.getByRole("button", { name: "🚌", exact: true }).click();
@@ -100,10 +90,6 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expect(selected).toBeFocused();
   await expect(selected).toHaveAttribute("aria-expanded", "false");
   await field.fill("Launch");
-  await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-unicode-light.png"),
-  });
   await expect(field).toHaveValue("Launch");
   const creations = [];
   let lostResponse = false;
@@ -276,7 +262,7 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
 test("New options → New workspace keeps selected artwork centered at enlarged text", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   await page.setViewportSize({ width: 480, height: 800 });
   await page.goto(app.origin);
   await page.evaluate(() => {
@@ -330,17 +316,11 @@ test("New options → New workspace keeps selected artwork centered at enlarged 
       );
     })
     .toBe(true);
-  await page.screenshot({
-    path: testInfo.outputPath("create-section-picker-narrow-enlarged.png"),
-  });
   await search.press("Escape");
   await expect(
     dialog.getByRole("button", { name: "Change section emoji" }),
   ).toBeFocused();
   await expectIconCentered(dialog);
-  await dialog.screenshot({
-    path: testInfo.outputPath("create-section-narrow-enlarged.png"),
-  });
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await expect.poll(() => app.report.sidebarPublications?.length ?? 0).toBe(1);

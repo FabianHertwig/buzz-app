@@ -20,6 +20,7 @@ import { selectNewestMessage } from "./message-selection";
 import type { MessageRowProps } from "./MessageRow";
 import type { MessageComposerProps } from "./MessageComposer";
 import { createAgentLibrary } from "../agents/library";
+import { readyAgentChoices } from "../agents/test-fakes";
 import { createRelaySession, type RelaySession } from "../relay/session";
 import type { RelayEvent } from "../relay/events";
 import type { ReadStateSigning } from "../relay/read-state-host";
@@ -98,6 +99,7 @@ vi.mock("./MessageComposer", () => ({
       aria-label="Composer"
       data-root={threadRootId}
       data-seed={threadSeed?.mentions.join(",")}
+      data-seed-id={threadSeed?.id}
       data-channel={channelId}
       data-scope={scope}
       data-own-solo={ownSoloConversation}
@@ -137,6 +139,7 @@ const viewer = "c".repeat(64);
 function ordinaryNavigation() {
   return {
     entryId: "thread-visit",
+    openingId: "thread-visit",
     target: {
       version: 1,
       kind: "conversation",
@@ -205,11 +208,15 @@ function messagesHarness(
     .mockImplementation(makeView);
   const ensure = vi.fn(async () => {});
   const profiles = new Map();
+  const agents = { snapshot: readyAgentChoices([]) };
   const session = {
     viewer,
     thread,
     profiles: { ensure, snapshot: () => profiles, subscribe: () => () => {} },
-    agentChoices: createAgentLibrary(undefined).queries,
+    agentChoices: {
+      ...createAgentLibrary(undefined).queries,
+      snapshot: () => agents.snapshot,
+    },
     messages: { retry: vi.fn() },
     media: () => undefined,
     unread: {
@@ -277,6 +284,7 @@ function messagesHarness(
   return {
     snapshot,
     session,
+    agents,
     views,
     thread,
     ensure,
@@ -1997,6 +2005,51 @@ it.each([
     expect(composerSeed()).toBeNull();
   },
 );
+it("seeds with the viewer's own agent in a thread only that agent wrote in, keyed by its root", () => {
+  const agent = row.authorId;
+  const h = messagesHarness();
+  h.agents.snapshot = readyAgentChoices([{ pubkey: agent, name: "Agent" }]);
+  h.snapshot.replies = [{ ...row, id: "r1", createdAt: 2 }];
+  h.render();
+  const composer = screen.getByRole("region", { name: "Composer" });
+  expect(composerSeed()).toBe(agent);
+  expect(composer).toHaveAttribute("data-seed-id", row.id);
+  // The agent's next reply must not reseed a tag the viewer removed.
+  h.snapshot.replies = [
+    ...h.snapshot.replies,
+    { ...row, id: "r2", createdAt: 3 },
+  ];
+  h.render();
+  expect(composer).toHaveAttribute("data-seed-id", row.id);
+});
+it.each([
+  { case: "another author has replied", other: "e".repeat(64), mine: true },
+  { case: "the agent is someone else's", mine: false },
+  { case: "older replies are not loaded", mine: true, more: true },
+  { case: "the thread hit its page cap", mine: true, limited: true },
+  {
+    case: "the rows are resumed from a closed view",
+    mine: true,
+    resumed: true,
+  },
+])(
+  "passes no agent seed when $case",
+  ({ other, mine, more, limited, resumed }) => {
+    const h = messagesHarness();
+    if (mine)
+      h.agents.snapshot = readyAgentChoices([
+        { pubkey: row.authorId, name: "Agent" },
+      ]);
+    h.snapshot.canLoadMore = !!more;
+    h.snapshot.limited = !!limited;
+    if (resumed) h.snapshot.resumed = true;
+    h.snapshot.replies = [
+      { ...row, id: "r1", createdAt: 2, authorId: other ?? row.authorId },
+    ];
+    h.render();
+    expect(composerSeed()).toBeNull();
+  },
+);
 it("passes no seed until the first page lands", () => {
   const h = messagesHarness();
   h.snapshot.status = "loading";
@@ -2645,6 +2698,7 @@ it("retained navigation keeps the mounted editor when another message belongs to
   const next = {
     ...ordinaryNavigation(),
     entryId: "next",
+    openingId: "next",
     signal: new AbortController().signal,
   };
   next.target.messageId = "c".repeat(64);
@@ -2680,7 +2734,11 @@ it.each(["unavailable", "error"] as const)(
     const editor = screen.getByRole("region", { name: "Composer" });
     const reader = h.view;
     reader.retarget.mockResolvedValue(result);
-    const next = { ...ordinaryNavigation(), entryId: "next" };
+    const next = {
+      ...ordinaryNavigation(),
+      entryId: "next",
+      openingId: "next",
+    };
     next.target.messageId = "c".repeat(64);
     await act(async () =>
       mounted.rerender(
@@ -2725,7 +2783,11 @@ it.each(["unavailable", "error"] as const)(
           release = resolve;
         }),
     );
-    const retried = { ...ordinaryNavigation(), entryId: "retried" };
+    const retried = {
+      ...ordinaryNavigation(),
+      entryId: "retried",
+      openingId: "retried",
+    };
     retried.target.messageId = next.target.messageId;
     await act(async () =>
       mounted.rerender(
@@ -2756,7 +2818,11 @@ it("a link into a different thread replaces the reader and its editor", async ()
   const editor = screen.getByRole("region", { name: "Composer" });
   const previous = h.view;
   previous.retarget.mockResolvedValue("different");
-  const next = { ...ordinaryNavigation(), entryId: "other-thread" };
+  const next = {
+    ...ordinaryNavigation(),
+    entryId: "other-thread",
+    openingId: "other-thread",
+  };
   next.target.messageId = "d".repeat(64);
   await act(async () =>
     mounted.rerender(
@@ -2784,7 +2850,11 @@ it("a workspace diverts a wrong-root link without replacing its confirmed reader
   const editor = screen.getByRole("region", { name: "Composer" });
   const previous = h.view;
   previous.retarget.mockResolvedValue("different");
-  const next = { ...ordinaryNavigation(), entryId: "wrong-root" };
+  const next = {
+    ...ordinaryNavigation(),
+    entryId: "wrong-root",
+    openingId: "wrong-root",
+  };
   next.target.messageId = "d".repeat(64);
   await act(async () =>
     mounted.rerender(
@@ -2988,6 +3058,7 @@ function visitPlaces() {
   const visit = (entryId: string, traversal?: true) => ({
     ...ordinaryNavigation(),
     entryId,
+    openingId: entryId,
     ...(traversal && { traversal }),
     position: (key: string) => places.get(`${entryId}:${key}`),
     savePosition(key: string, value: JsonValue) {
@@ -3828,7 +3899,12 @@ it("does not show a selection alert on transient retarget failure and clears sta
   h.props.navigation = next;
   await act(async () => h.rerenderProps());
   expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.getByRole("status")).toHaveTextContent(
+  // The reconnecting indicator, not the arrival announcement's region.
+  expect(
+    screen
+      .getByRole("button", { name: "Refresh thread" })
+      .closest('[role="status"]'),
+  ).toHaveTextContent(
     "Reconnecting. Thread refreshes when the connection is back.",
   );
   expect(next.complete).not.toHaveBeenCalledWith(
@@ -3985,8 +4061,9 @@ it("remounts the status indicator when recovery ends in a terminal error and kee
   h.snapshot.status = "loading";
   h.snapshot.recovering = true;
   h.render();
-  const statusEl = screen.getByRole("status");
   const refreshBtn = screen.getByRole("button", { name: "Refresh thread" });
+  const statusEl = refreshBtn.closest('[role="status"]');
+  expect(statusEl).not.toBeNull();
   refreshBtn.focus();
   expect(refreshBtn).toHaveFocus();
 

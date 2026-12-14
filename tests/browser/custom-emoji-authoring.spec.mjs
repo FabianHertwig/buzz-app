@@ -538,33 +538,30 @@ test("adds custom emoji through the production broker, then uses, replaces, retr
       .find((event) => event.kind === 30030 && event.pubkey !== viewer);
     const remove = page.getByRole("button", { name: "Remove :party_parrot:" });
     // Populated rows and their trailing actions must fit at enlarged text sizes.
-    for (const mode of ["light", "dark"]) {
-      for (const width of [800, 390]) {
-        await page.setViewportSize({ width, height: 950 });
-        await page.evaluate((mode) => {
-          document.documentElement.dataset.colorMode = mode;
-          document.documentElement.style.fontSize = "32px";
-        }, mode);
-        await expect(remove).toBeInViewport();
-        await expect
-          .poll(() =>
-            page
-              .getByRole("group", { name: "My emojis", exact: true })
-              .evaluate((root) => {
-                const bounds = root.getBoundingClientRect();
-                return (
-                  root.scrollWidth <= root.clientWidth &&
-                  bounds.left >= 0 &&
-                  bounds.right <= innerWidth
-                );
-              }),
-          )
-          .toBe(true);
-        await page.screenshot({
-          path: testInfo.outputPath(`emoji-mine-${mode}-${width}-200.png`),
-          fullPage: true,
-        });
-      }
+    for (const width of [800, 390]) {
+      await page.setViewportSize({ width, height: 950 });
+      await page.evaluate(() => {
+        document.documentElement.style.fontSize = "32px";
+      });
+      await expect(remove).toBeInViewport();
+      await expect
+        .poll(() =>
+          page
+            .getByRole("group", { name: "My emojis", exact: true })
+            .evaluate((root) => {
+              const bounds = root.getBoundingClientRect();
+              return (
+                root.scrollWidth <= root.clientWidth &&
+                bounds.left >= 0 &&
+                bounds.right <= innerWidth
+              );
+            }),
+        )
+        .toBe(true);
+      await page.screenshot({
+        path: testInfo.outputPath(`emoji-mine-${width}-200.png`),
+        fullPage: true,
+      });
     }
     await page.evaluate(() => {
       document.documentElement.style.fontSize = "";

@@ -130,48 +130,13 @@ describe("online config writes", () => {
     expect(f.relay.sent).toBe(0);
   });
 
-  it("tells a caller the revision it signed before sending it, and sends nothing when the caller refuses", async () => {
-    const f = await setup();
-    const heard: { revision: string; sent: number }[] = [];
-    const saved = await f.writer.save(
-      f.side,
-      { version: 1, text: "one" },
-      null,
-      undefined,
-      async (revision) => {
-        heard.push({ revision, sent: f.relay.sent });
-      },
-    );
-    // Heard before the send, with the id the relay then keeps.
-    expect(heard).toEqual([{ revision: f.relay.head?.id, sent: 0 }]);
-    expect(saved).toMatchObject({ status: "saved", head: f.relay.head });
-    const refused = await f.writer.save(
-      f.side,
-      { version: 1, text: "two" },
-      f.relay.head?.id ?? null,
-      undefined,
-      async () => {
-        throw new Error("The DM changed");
-      },
-    );
-    expect(refused).toEqual({
-      status: "refused",
-      refusal: "unknown",
-      message: "The DM changed",
-    });
-    expect(f.relay.sent).toBe(1);
-  });
-
   it("reports a send with no answer as unknown, once, with no resend", async () => {
     const f = await setup({
       publish: () => Promise.reject(new Error("timed out")),
     });
-    const unknown = await f.save("x", null);
-    // It names the revision it sent, which a later read can settle.
-    expect(unknown).toEqual({
+    expect(await f.save("x", null)).toEqual({
       status: "unknown",
       message: "timed out",
-      sent: expect.stringMatching(/^[0-9a-f]{64}$/),
     });
     expect(f.relay.sent).toBe(1);
   });

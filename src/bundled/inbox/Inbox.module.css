@@ -172,7 +172,6 @@
 }
 
 .reactionPreview {
-  max-inline-size: 64ch;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

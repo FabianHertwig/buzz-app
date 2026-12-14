@@ -63,21 +63,9 @@
         3.2, 2.6
       ]
     },
-    "tests/browser/agent-avatar-edit.spec.mjs": {},
     "tests/browser/agent-creation-review.spec.mjs": {
-      "agent creation waits for owner review in the existing editable form": [
-        3.3, 6.4
-      ],
       "failed agent creation keeps its error above sticky actions and allows retry": [
         2.6, 3.7
-      ]
-    },
-    "tests/browser/agent-harness-menu.spec.mjs": {
-      "hosted harness help consumes Escape before its menu after pointer entry": [
-        3.1, 4.5
-      ],
-      "local harness help consumes Escape before its menu after pointer entry": [
-        2.8, 4.3
       ]
     },
     "tests/browser/agent-library.spec.mjs": {
@@ -98,11 +86,6 @@
     "tests/browser/agent-search-chat.spec.mjs": {
       "search opens a new Solo chat with one of the viewer's agents": [3.7, 5.7]
     },
-    "tests/browser/agent-update-review.spec.mjs": {
-      "agent changes wait for owner review in the agent's own settings form": [
-        6.5, 4.5
-      ]
-    },
     "tests/browser/appearance.spec.mjs": {
       "Appearance changes and restores both modes, shared keyboard controls, dialogs and narrow layout": [
         20.2, 38.9
@@ -121,13 +104,7 @@
     "tests/browser/apps-panel.spec.mjs": {
       "Apps keeps its last native URL after Cordis rerenders and pool eviction": [
         2.1, 2.1
-      ],
-      "hover hints stay readable beside an app (dark, 260px)": [3.4, 3.4],
-      "hover hints stay readable beside an app (dark, 420px)": [3.4, 3.6],
-      "hover hints stay readable beside an app (dark, 720px)": [3.4, 3.3],
-      "hover hints stay readable beside an app (light, 260px)": [3.3, 3.8],
-      "hover hints stay readable beside an app (light, 420px)": [3.1, 3.4],
-      "hover hints stay readable beside an app (light, 720px)": [3.1, 3.3]
+      ]
     },
     "tests/browser/artifact-storage.spec.mjs": {
       "aborts page and progress commits when the owner closes": [0.3, 0.4],
@@ -198,9 +175,6 @@
         7.8, 7.8
       ]
     },
-    "tests/browser/builtin-conversation.spec.mjs": {
-      "old disabled flags cannot hide built-in emoji or mentions": [6.9, 13.4]
-    },
     "tests/browser/buzz-links.spec.mjs": {
       "Buzz channel and message links render, reveal verified targets, and preserve navigation history": [
         13.9, 25
@@ -257,9 +231,6 @@
       ]
     },
     "tests/browser/channel-completion.spec.mjs": {
-      "channel completion finds an open channel the viewer has not joined": [
-        10.9, 10.9
-      ],
       "channel completion preserves native editing, focus, popup geometry and signed send/reply content": [
         18, 18.8
       ]
@@ -340,8 +311,6 @@
       "identity menus preserve modal focus and addition returns focus only to its owner": [
         3.6, 3.9
       ],
-      "initial member spinner preserves list geometry at 1280px": [1.4, 1.4],
-      "initial member spinner preserves list geometry at 390px": [0.8, 1.3],
       "large known-agent searches mount only the first invitation page": [
         14.2, 19.5
       ],
@@ -357,7 +326,6 @@
       "member identity filter sits inside search and preserves modal focus": [
         14.9, 18.7
       ],
-      "member identity geometry and separate addition focus": [3.4, 5.3],
       "member menus toggle and dismiss through shared owners": [2.1, 3.5],
       "member search reuses unchanged rows and owner observations": [4.2, 5.2],
       "multiword candidate Add actions stay clickable": [8, 9.2],
@@ -537,9 +505,6 @@
       "a typed fence opens a code block at once, and the block sends fenced": [
         4.7, 4.3
       ],
-      "caret keys at the end of a composed message never insert a character": [
-        5.5, 5.2
-      ],
       "caret keys at the end of a composed message never insert a character, and a caret key reported as a control character still moves the caret": [
         5.1, 4.4
       ],
@@ -549,9 +514,6 @@
       ],
       "native code corrections preserve explicit mode but clearing the span exits it": [
         5.1, 4.5
-      ],
-      "sent spoilers hide content and links behind a keyboard-accessible reduced-motion sparkle": [
-        4.2, 5.6
       ],
       "typed lists use Enter to split and exit, preserve mentions and send by button": [
         4.5, 5.1
@@ -570,7 +532,6 @@
         1.3, 1.4
       ],
       "Solo choice purge waits for already queued saves": [1.7, 1.7],
-      "Solo first-send choices stay selected until explicit reset": [2.8, 4.3],
       "Solo model persistence shares storage and lock ownership across pages": [
         5.7, 5.9
       ],
@@ -589,19 +550,11 @@
       "a triple-clicked heading message pastes into the current line": [
         3.8, 6.6
       ],
-      "external linked text stays linked in the composer and sent message": [
-        3.7, 5.4
-      ],
-      "pasting a URL over selected text links it in the composer and sent message": [
-        4.5, 6.4
-      ],
       "pasting copied messages into the composer restores chips, the recipient and links": [
         6.2, 11.7
       ]
     },
     "tests/browser/composer-recipients.spec.mjs": {
-      "recipient replacement keeps explicitly disabled bold typing": [4.5, 4.6],
-      "recipient replacement keeps explicitly enabled bold typing": [5.1, 4.9],
       "recipient replacement preserves native selection, formatting, focus and undo": [
         6.4, 6
       ]
@@ -858,9 +811,6 @@
       "Huddle chat expands beside the call and stays separate from Live transcript": [
         5.3, 5.2
       ],
-      "accepting preserves both request avatars until connected, then moves them into the call": [
-        5.2, 4.8
-      ],
       "active chat has a split Huddle menu for members and a join-path link": [
         5.4, 6.9
       ],
@@ -892,9 +842,6 @@
       ],
       "lifecycle read errors preserve Join and later View for active calls": [
         3.1, 3.4
-      ],
-      "live participant avatars enter on top and reflow without growing the shell": [
-        4.2, 5.3
       ],
       "long caller names keep compact request controls inside the shell": [
         10.1, 6.8
@@ -1043,7 +990,6 @@
         4.5, 7.6
       ]
     },
-    "tests/browser/inbox-refresh-layout.spec.mjs": {},
     "tests/browser/inbox-restoration.spec.mjs": {
       "Inbox restores its conversation after visiting Messages and another page": [
         4.6, 11.8
@@ -1363,7 +1309,6 @@
       ],
       "touch › opens the message menu without hover": [2.8, 5.1]
     },
-    "tests/browser/message-delivery-polish.spec.mjs": {},
     "tests/browser/message-edit.spec.mjs": {
       "Cmd+Up edits in the existing composer and restores native focus, draft history and attachments": [
         15.9, 12.9
@@ -1841,11 +1786,6 @@
       ],
       "profile Message opens a fresh DM and restores a hidden one": [11.9, 22.2]
     },
-    "tests/browser/notification-settings.spec.mjs": {
-      "Notifications keeps settings separated and button labels contained at supported interface sizes": [
-        6.4, 12.2
-      ]
-    },
     "tests/browser/notifications.spec.mjs": {
       "a fully visible incoming row stays quiet without publishing read intent": [
         6.2, 10.3
@@ -1917,7 +1857,6 @@
       ],
       "expired QR refreshes automatically and leaving stops it": [4.8, 6.9],
       "leaving during native setup cancels its late result": [4.2, 6.5],
-      "pairing positions stay fixed across states": [7.5, 8.6],
       "phone confirmation, retry after expiry, and leaving Settings cancel the session": [
         5.8, 7.5
       ],
@@ -2024,12 +1963,6 @@
         4.9, 4.3
       ]
     },
-    "tests/browser/profile-channel-focus.spec.mjs": {
-      "profile channel focus ring paints on one row and both list boundaries": [
-        9.9, 12.2
-      ]
-    },
-    "tests/browser/profile-verification.spec.mjs": {},
     "tests/browser/profiles.spec.mjs": {
       "Close after same-scope replacement retires earlier profile visits through Back/Forward": [
         10.4, 7.2
@@ -2099,7 +2032,6 @@
         11.1, 14.3
       ]
     },
-    "tests/browser/reminders-layout.spec.mjs": {},
     "tests/browser/right-pane-dismissal.spec.mjs": {
       "Close all retires mixed active and inactive content visits": [6.6, 14.2],
       "Close all tabs uses an unresolved reply tab's hinted thread identity": [
@@ -2161,7 +2093,6 @@
         13.2, 21
       ]
     },
-    "tests/browser/settings-layout.spec.mjs": {},
     "tests/browser/settings-sidebar-width.spec.mjs": {
       "Settings keeps the channel sidebar width across navigation and reload": [
         9.7, 17.7
@@ -2249,7 +2180,6 @@
         17.3, 49.2
       ]
     },
-    "tests/browser/sidebar-headings.spec.mjs": {},
     "tests/browser/sidebar-reveal.spec.mjs": {
       "a user scroll before a delayed entry renders keeps that position for its destination": [
         0.5, 1.1
@@ -2435,9 +2365,6 @@
       "cached workspace remains usable when live reconnect stalls": [6.2, 9.1],
       "document launch uses dark background and a centered logo before React": [
         3.1, 5.5
-      ],
-      "document launch uses light background and a centered logo before React": [
-        2.7, 5.5
       ],
       "fresh roster omission removes cached conversation and its next-launch record": [
         11.6, 13.7
@@ -2672,8 +2599,6 @@
       "custom emoji completion keeps the large preview and caret on one line": [
         6.5, 3.4
       ],
-      "dark emoji keyboard selection is visible against its popup": [5.4, 3.7],
-      "dark mention keyboard selection is visible against its popup": [5.5, 4],
       "editable composer exposes its listbox popup relationship only while suggestions are open": [
         6.4, 3.2
       ],

@@ -38,8 +38,7 @@ export function unreadPreviews(
   const previews = new Map<string, UnreadDmPreview>();
   for (const channel of channels) {
     const identity =
-      channel.channelType === "dm" &&
-      dmIdentity(channel.participants ?? [], dmProfiles);
+      channel.channelType === "dm" && dmIdentity(channel.participants ?? []);
     if (!identity || !("face" in identity)) continue;
     const profile = dmProfiles.get(identity.face);
     previews.set(channel.id, {

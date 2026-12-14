@@ -19,11 +19,13 @@ export type Reminder = Readonly<{
   id: string;
   eventId: string;
   createdAt: number;
-  /** Due time in unix seconds; absent once done or cancelled. */
+  /** Due time in unix seconds; absent when undated, done or cancelled. */
   notBefore?: number;
   status: ReminderStatus;
   target?: ReminderTarget;
   note?: string;
+  /** A saved item's label id, such as `reply`; absent when unlabeled. */
+  label?: string;
 }>;
 export type RemindersState = Readonly<{
   status: "loading" | "ready" | "error";
@@ -42,6 +44,7 @@ export type ReminderIntent = Readonly<{
     target?: ReminderTarget;
     note?: string;
     status: ReminderStatus;
+    label?: string;
   }>;
 }>;
 /** Purpose-bound host codec: decode only own 30300s, sign only reminder intent. */
@@ -56,14 +59,34 @@ export type Reminders = Readonly<{
   snapshot(): RemindersState;
   subscribe(listener: () => void): () => void;
   refresh(): Promise<void>;
+  /** Saves `target`, due at `notBefore` (unix seconds) or undated when it is
+   * undefined, and resolves with the new item's id. Keeps the arguments
+   * existing callers pass, so `label` comes last. */
   create(
     target: ReminderTarget,
-    notBefore: number,
+    notBefore?: number,
     note?: string,
+    label?: string,
+  ): Promise<string>;
+  /** Makes a reminder pending at this due time, or undated when undefined. */
+  snooze(id: string, notBefore: number | undefined): Promise<void>;
+  /** Moves a reminder to another label, or to none when undefined. */
+  relabel(id: string, label: string | undefined): Promise<void>;
+  /** Files an unlabeled pending item under a suggested label, in one write.
+   * `revision` is the item's `eventId` when the suggestion was asked for: at
+   * that revision an undated item also takes the suggested due time. A newer
+   * head is the user's edit, such as a due time set or cleared since, so it
+   * keeps its due time and takes only the label. A closed or labeled item
+   * stays as it is, so a suggestion never undoes the user's edits. */
+  suggest(
+    id: string,
+    revision: string,
+    suggestion: Readonly<{ label: string; notBefore?: number }>,
   ): Promise<void>;
-  snooze(id: string, notBefore: number): Promise<void>;
   complete(id: string): Promise<void>;
   cancel(id: string): Promise<void>;
+  /** Makes a done or cancelled reminder pending again, without a due time. */
+  restore(id: string): Promise<void>;
 }>;
 
 /** Mirrors the relay's validator: ASCII digits, no leading zero, safe integer. */
@@ -74,6 +97,9 @@ export function parseNotBefore(raw: string | undefined): number | undefined {
 }
 
 const text = (value: unknown): value is string => typeof value === "string";
+/** Mirrors the native validator: 1-64 of `a-z`, `0-9` and `-`. */
+export const isLabelId = (value: unknown): value is string =>
+  text(value) && /^[a-z0-9-]{1,64}$/.test(value);
 
 /** Off-shape plaintext fails closed, as NIP-ER requires. */
 export function parseReminder(
@@ -88,6 +114,7 @@ export function parseReminder(
   if (status !== "pending" && status !== "done" && status !== "cancelled")
     return undefined;
   if (data.note !== undefined && !text(data.note)) return undefined;
+  if (data.label !== undefined && !isLabelId(data.label)) return undefined;
   let target: ReminderTarget | undefined;
   if (data.target !== undefined) {
     const t = data.target as Record<string, unknown> | null;
@@ -108,9 +135,13 @@ export function parseReminder(
     });
   }
   if (!target && !data.note) return undefined;
-  const notBefore = parseNotBefore(
-    event.tags.find(([name]) => name === "not_before")?.[1],
-  );
+  // Undated items count as saved, so a due time that can't be read must not
+  // quietly become one: more than one tag, or one that doesn't parse, is
+  // malformed, as the relay judges it.
+  const due = event.tags.filter(([name]) => name === "not_before");
+  if (due.length > 1) return undefined;
+  const notBefore = parseNotBefore(due[0]?.[1]);
+  if (due.length && notBefore === undefined) return undefined;
   return Object.freeze({
     id,
     eventId: event.id,
@@ -119,6 +150,7 @@ export function parseReminder(
     ...(notBefore !== undefined ? { notBefore } : {}),
     ...(target ? { target } : {}),
     ...(text(data.note) ? { note: data.note } : {}),
+    ...(isLabelId(data.label) ? { label: data.label } : {}),
   });
 }
 
@@ -231,15 +263,19 @@ export function createReminders(options: {
   const queues = new Map<string, Promise<void>>();
   function replace(
     id: string,
-    next: (current: Reminder) => Omit<ReminderIntent, "d" | "createdAt">,
+    next: (
+      current: Reminder,
+    ) => Omit<ReminderIntent, "d" | "createdAt"> | undefined,
   ) {
     const run = (queues.get(id) ?? Promise.resolve())
       .catch(() => {})
       .then(async () => {
         const current = heads.get(id);
         if (!current) throw new Error("Reminder not found");
+        const intent = next(current);
+        if (!intent) return;
         await write({
-          ...next(current),
+          ...intent,
           d: id,
           createdAt: Math.max(now(), current.createdAt + 1),
         });
@@ -257,11 +293,18 @@ export function createReminders(options: {
     await options.publish(event, signal);
     if (await accept([event])) publishChange();
   }
-  const content = (current: Reminder, status: ReminderStatus) => ({
+  // `label` is explicit: passing undefined removes it.
+  const content = (
+    current: Reminder,
+    status: ReminderStatus,
+    label: string | undefined,
+  ) => ({
     ...(current.target ? { target: current.target } : {}),
     ...(current.note !== undefined ? { note: current.note } : {}),
     status,
+    ...(label !== undefined ? { label } : {}),
   });
+
   const capability: Reminders = Object.freeze({
     snapshot: () => state,
     subscribe(listener: () => void) {
@@ -343,31 +386,89 @@ export function createReminders(options: {
       loading = read;
       return loading;
     },
-    create: (target, notBefore, note) =>
-      write({
-        d: randomD(),
+    async create(target, notBefore, note, label) {
+      const d = randomD();
+      await write({
+        d,
         createdAt: now(),
-        notBefore,
+        ...(notBefore !== undefined ? { notBefore } : {}),
         content: {
           target,
           ...(note?.trim() ? { note: note.trim() } : {}),
           status: "pending",
+          ...(label !== undefined ? { label } : {}),
         },
-      }),
+      });
+      return d;
+    },
     snooze: (id, notBefore) =>
       replace(id, (current) => ({
-        notBefore,
-        content: content(current, "pending"),
+        ...(notBefore !== undefined ? { notBefore } : {}),
+        content: content(current, "pending", current.label),
+      })),
+    relabel: (id, label) =>
+      replace(id, (current) =>
+        current.status === "pending"
+          ? {
+              ...(current.notBefore !== undefined
+                ? { notBefore: current.notBefore }
+                : {}),
+              content: content(current, "pending", label),
+            }
+          : {
+              expiration: expiration(),
+              content: content(current, current.status, label),
+            },
+      ),
+    async suggest(id, revision, { label, notBefore }) {
+      // The user didn't start this write, so it must not replace an edit from
+      // another device that hasn't reached this one: read the relay's head
+      // for the item first.
+      const latest = await retryRead(
+        (readSignal) =>
+          options.query(
+            [
+              {
+                kinds: [REMINDER_KIND],
+                authors: [viewer],
+                "#d": [id],
+                limit: 1,
+              },
+            ],
+            readSignal,
+          ),
+        signal,
+      );
+      if (await accept(latest)) publishChange();
+      return replace(id, (current) => {
+        // Only onto an unlabeled pending item: one closed or labeled since,
+        // here or on another device, stays as it is.
+        if (current.status !== "pending" || current.label !== undefined)
+          return undefined;
+        // A newer head keeps the due time the user gave it, or took away.
+        const due =
+          current.eventId === revision
+            ? (current.notBefore ?? notBefore)
+            : current.notBefore;
+        return {
+          ...(due !== undefined ? { notBefore: due } : {}),
+          content: content(current, "pending", label),
+        };
+      });
+    },
+    restore: (id) =>
+      replace(id, (current) => ({
+        content: content(current, "pending", current.label),
       })),
     complete: (id) =>
       replace(id, (current) => ({
         expiration: expiration(),
-        content: content(current, "done"),
+        content: content(current, "done", current.label),
       })),
     cancel: (id) =>
       replace(id, (current) => ({
         expiration: expiration(),
-        content: content(current, "cancelled"),
+        content: content(current, "cancelled", current.label),
       })),
   });
   function recover() {

@@ -1760,6 +1760,8 @@
   --affordance-reaction-self-own: var(--surface-message);
   --text-reaction-self-own: var(--text-standard);
   --text-message-link: var(--accent-link);
+  --text-unread-divider: var(--accent-link);
+  --border-unread-divider: var(--accent-8);
   --surface-sidebar-selected: var(--accent-9);
   --text-sidebar-selected: var(--accent-contrast);
   /* Corner counts keep a dark fill and readable accent ink in both modes. */
@@ -1812,6 +1814,8 @@
   --affordance-reaction-self-own: var(--surface-message);
   --text-reaction-self-own: var(--text-standard);
   --text-message-link: var(--accent-link);
+  --text-unread-divider: var(--accent-link);
+  --border-unread-divider: var(--accent-8);
   --surface-sidebar-selected: var(--accent-9);
   --text-sidebar-selected: var(--accent-contrast);
   /* Corner counts keep a dark fill and readable accent ink in both modes. */
@@ -2215,6 +2219,7 @@
   --text-color-reaction-self-own: var(--text-reaction-self-own);
   --text-color-navigation: var(--text-navigation);
   --text-color-navigation-unread: var(--text-navigation-unread);
+  --text-color-unread-divider: var(--text-unread-divider);
   --color-affordance-link-hover: var(--affordance-link-hover);
   --color-surface-base: var(--surface-base);
   --color-surface-panel: var(--surface-panel);
@@ -2247,6 +2252,7 @@
   --text-color-search-match: var(--text-search-match);
   --text-color-accent: var(--text-accent);
   --border-color-standard: var(--border-standard);
+  --border-color-unread-divider: var(--border-unread-divider);
   --border-color-message-thread: var(--border-message-thread);
   --border-color-prominent: var(--border-prominent);
   --border-color-drop-line: var(--border-drop-line);

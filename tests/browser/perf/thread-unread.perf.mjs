@@ -1,5 +1,9 @@
 import { test, expect, repeats, timeline } from "./runner.mjs";
-import { populateThread, THREAD_CHANNEL } from "./thread-corpus.mjs";
+import {
+  populateThread,
+  THREAD_CHANNEL,
+  threadHistory,
+} from "./thread-corpus.mjs";
 import { hoverMessage } from "../message-actions.mjs";
 
 // Opening a thread whose replies are all unread: the reader pages older to the
@@ -29,6 +33,7 @@ for (const [name, replies] of [
         const row = page
           .locator(timeline(THREAD_CHANNEL))
           .locator(`[data-message-id="${root.id}"]`);
+        const history = page.locator(historySelector);
         await hoverMessage(row);
         const reads = app.pending.length;
         const sample = await perf.measure(THREAD_CHANNEL, {
@@ -40,9 +45,24 @@ for (const [name, replies] of [
           work: { replies, roundTripMs: ROUND_TRIP_MS },
         });
         sample.work.olderReads = app.pending.length - reads;
-        await expect(page.locator(historySelector)).not.toHaveAttribute(
-          "data-positioning",
-        );
+        sample.work.mountedRows = await history
+          .locator("[data-message-id]")
+          .count();
+        expect(
+          await history.getAttribute("data-positioning"),
+          "the measured opening had finished",
+        ).toBeNull();
+        // Loaded is the pages the relay was asked for and the reply the reader
+        // lands on being in view: the first unread one, the oldest here.
+        expect(
+          threadHistory(app, root).complete,
+          "an unread thread pages back to its oldest reply",
+        ).toBe(true);
+        await expect(
+          history.locator(
+            `[data-message-id="${app.inboxWindow.replies[0].id}"]`,
+          ),
+        ).toBeInViewport();
         await perf.save(sample);
       });
   });

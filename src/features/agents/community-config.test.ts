@@ -9,7 +9,11 @@ import type {
 } from "../relay/artifact-sync";
 import { PublishRejected } from "../relay/outbox";
 import { keypair, signed } from "../relay/testing";
-import { AgentConfigStore, syncedSettings } from "./agent-config";
+import {
+  AgentConfigStore,
+  CONFIG_STORAGE_KEY,
+  syncedSettings,
+} from "./agent-config";
 import {
   artifactD,
   artifactTemplate,
@@ -106,9 +110,6 @@ function setup(
     beforePublish?(event: RelayEvent): Promise<void> | void;
     /** The real sync owner over this relay, instead of a no-op. */
     realSync?: boolean;
-    /** While `failing.head`, reads of a head fail, and with `failing.stale`
-     * they return that older head; history reads still work. */
-    failing?: { head: boolean; stale?: RelayEvent | undefined };
     /** A team config channel's members, as the relay reports them now. */
     team?: { id: string; channel: string; head: RelayEvent; members: string[] };
     /** The agents' owner; "o" by default, whose key signs nothing here. */
@@ -120,20 +121,12 @@ function setup(
     event.tags.find(([name]) => name === "d")?.[1] ?? "";
   const room = { id: channel, archived: false, members: [] };
   const views = new Set<ArtifactSyncView & { push(): void }>();
-  // Every revision the relay accepted, oldest first, for a history read.
-  const accepted: RelayEvent[] = [];
   const read: SnapshotRead = async (filters) => {
     const filter = filters[0];
-    if ((filter as { artifact?: string } | undefined)?.artifact === "history")
-      return accepted
-        .filter((event) => d(event) === filter?.["#d"]?.[0])
-        .reverse();
     // The real sync confirms each channel is active with the owner in it.
     if (filter?.kinds?.includes(39000))
       return channelState(filter["#d"]?.[0] ?? "");
     if (filter?.["#P"]) return [];
-    if (options.failing?.stale) return [options.failing.stale];
-    if (options.failing?.head) throw new Error("Relay timed out");
     const team = options.team;
     if (team && filter?.["#d"]?.[0] === tag(team.head, "d")) return [team.head];
     const head = heads.get(filter?.["#d"]?.[0] ?? "");
@@ -222,7 +215,6 @@ function setup(
           if (prev !== heads.get(d(event))?.id)
             throw new PublishRejected("conflict", "conflict: stale prev");
           heads.set(d(event), event);
-          accepted.push(event);
           for (const view of views) view.push();
         },
       },
@@ -332,6 +324,74 @@ describe("migration races and restarts", () => {
       "synced",
     );
   });
+
+  it.each(["pi-first", "switched", "missing mapping"])(
+    "reopens local-only settings with the right writer (%s)",
+    async (history) => {
+      const local = { ...agent, type: "example/pi" };
+      const destination = {
+        ...agent,
+        type: "example/codex",
+        schema: { effort: ["low", "max"] },
+        config: { ...agent.config, effort: "low" },
+      };
+      const first = setup();
+      await first.configs.attach([
+        history === "pi-first" ? local : destination,
+      ]);
+      const d = await artifactD("buzz.agent.settings", channel);
+      if (history !== "pi-first") {
+        const previous = first.heads.get(d);
+        if (!previous) throw new Error("Missing initial settings head");
+        await first.configs.save(local, local.config, {
+          settings: previous.id,
+        });
+      }
+      const opened = first.heads.get(d);
+      first.configs.dispose();
+
+      if (history === "missing mapping") {
+        const stored = JSON.parse(
+          first.storage.get(CONFIG_STORAGE_KEY) ?? "{}",
+        );
+        stored.channels = Object.fromEntries(
+          Object.entries(stored.channels ?? {}).filter(
+            ([name]) => !name.endsWith(":buzz.agent.settings"),
+          ),
+        );
+        await first.storage.set(CONFIG_STORAGE_KEY, JSON.stringify(stored));
+      }
+      const again = setup({
+        heads: first.heads,
+        storage: first.storage,
+        realSync: true,
+      });
+      await again.configs.attach([local]);
+      expect(again.heads.get(d)?.id).toBe(opened?.id);
+      if (!opened) {
+        expect(again.configs.binding(agent.pubkey)?.settings).toBeUndefined();
+        await again.configs.attach([destination]);
+        expect(JSON.parse(again.heads.get(d)?.content ?? "{}")).toMatchObject({
+          agentType: destination.type,
+        });
+      } else {
+        const bound = again.configs.binding(agent.pubkey)?.settings?.subject;
+        expect(bound?.channel).toBe(channel);
+        const saved = await again.configs.save(
+          destination,
+          destination.config,
+          {
+            settings: opened.id,
+          },
+        );
+        expect(saved.settings?.status).toBe("saved");
+        expect(JSON.parse(again.heads.get(d)?.content ?? "{}")).toMatchObject({
+          agentType: destination.type,
+          settings: { effort: "low" },
+        });
+      }
+    },
+  );
 
   it("a restart before the create was confirmed migrates again from the local row", async () => {
     const first = setup({ refuse: "error: timed out" });
@@ -1074,65 +1134,6 @@ describe("another device's agent", () => {
     });
     expect(f.ensure).not.toHaveBeenCalled();
     expect(f.configs.binding(agent.pubkey)).toBeUndefined();
-  });
-});
-
-describe("a revision this device sent", () => {
-  it("reads as current while it is the head, superseded once history shows it replaced, and unknown without evidence", async () => {
-    const failing: { head: boolean; stale?: RelayEvent | undefined } = {
-      head: false,
-    };
-    const f = setup({ failing });
-    await f.configs.attach([agent]);
-    const d = await artifactD("buzz.agent.instructions", channel);
-    const headId = () => f.heads.get(d)?.id ?? null;
-    const before = f.heads.get(d);
-    if (!before) throw new Error("No head before the save");
-    const first = await f.configs.save(
-      agent,
-      { instructions: "first" },
-      { instructions: headId() },
-    );
-    if (first.instructions?.status !== "saved") throw new Error("not saved");
-    const sent = first.instructions.head.id;
-    expect(await f.configs.instructionsRevision(agent.pubkey, sent)).toBe(
-      "current",
-    );
-    // Its head unreadable, history shows only that it was accepted, not that
-    // anything replaced it.
-    failing.head = true;
-    expect(await f.configs.instructionsRevision(agent.pubkey, sent)).toBe(
-      "unknown",
-    );
-    // Its head read just before it was accepted, and its history just after:
-    // the older head isn't one that came after it.
-    failing.stale = before;
-    expect(await f.configs.instructionsRevision(agent.pubkey, sent)).toBe(
-      "unknown",
-    );
-    failing.head = false;
-    failing.stale = undefined;
-    await f.configs.save(
-      agent,
-      { instructions: "second" },
-      { instructions: headId() },
-    );
-    expect(await f.configs.instructionsRevision(agent.pubkey, sent)).toBe(
-      "superseded",
-    );
-    // Its head unreadable again, the history alone shows what replaced it.
-    failing.head = true;
-    expect(await f.configs.instructionsRevision(agent.pubkey, sent)).toBe(
-      "superseded",
-    );
-    failing.head = false;
-    // A revision the relay never accepted proves nothing either way.
-    expect(
-      await f.configs.instructionsRevision(agent.pubkey, "0".repeat(64)),
-    ).toBe("unknown");
-    expect(await f.configs.instructionsRevision("someone-else", sent)).toBe(
-      "unknown",
-    );
   });
 });
 

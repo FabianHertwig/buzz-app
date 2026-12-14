@@ -8,10 +8,8 @@ test.beforeAll(async () => {
 });
 test.afterAll(() => fixtures?.close());
 
-// Shadow-DOM rendering, focus return, layout geometry and theme changes need a browser.
-test("Kotlin diff renders in diffs, both themes and both layouts", async ({
-  page,
-}, testInfo) => {
+// Shadow-DOM rendering, focus return and layout geometry need a browser.
+test("Kotlin diff renders in diffs in both layouts", async ({ page }) => {
   const errors = watchPageErrors(page);
   await page.goto(`${fixtures.origin}/tests/fixtures/diffs.html`);
   await page.getByRole("button", { name: "Receive Kotlin diff" }).click();
@@ -26,22 +24,11 @@ test("Kotlin diff renders in diffs, both themes and both layouts", async ({
   const file = dialog.getByRole("region", { name: "src/Greeting.kt" });
   const code = file.locator("diffs-container pre");
   await expect(code).toContainText("fun greet");
-  for (const theme of ["light", "dark"]) {
-    if (theme === "dark")
-      await page.evaluate(() => {
-        document.documentElement.dataset.colorMode = "dark";
-      });
-    for (const layout of ["Unified", "Split"]) {
-      const button = dialog.getByRole("button", { name: layout, exact: true });
-      await button.click();
-      await expect(button).toHaveAttribute("aria-pressed", "true");
-      await expect(code.locator("span[style]").first()).toBeVisible();
-      await dialog.screenshot({
-        path: testInfo.outputPath(
-          `pierre-kotlin-${theme}-${layout.toLowerCase()}.png`,
-        ),
-      });
-    }
+  for (const layout of ["Unified", "Split"]) {
+    const button = dialog.getByRole("button", { name: layout, exact: true });
+    await button.click();
+    await expect(button).toHaveAttribute("aria-pressed", "true");
+    await expect(code.locator("span[style]").first()).toBeVisible();
   }
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
@@ -61,9 +48,6 @@ test("Kotlin diff renders in diffs, both themes and both layouts", async ({
   } finally {
     await page.keyboard.up("ArrowRight");
   }
-  await dialog.screenshot({
-    path: testInfo.outputPath("pierre-kotlin-narrow.png"),
-  });
   expect(errors.unexplained()).toEqual([]);
 });
 

@@ -2,6 +2,7 @@
 // channel: identity, validation, the reads that decide state, and one save that
 // tells "accepted" apart from "current". The caller supplies a relay-only
 // snapshot reader and a narrow artifact writer.
+import { ARTIFACT_MAX_EVENT_BYTES } from "../relay/artifact-event-limits";
 import { notesOf, noteTags } from "./plugin-notes";
 import { PublishRejected } from "../relay/outbox";
 import type { RelayWriter } from "../relay/transport";
@@ -15,10 +16,7 @@ export type ArtifactType =
 export const ARTIFACT_MAX_CONTENT_BYTES = 131_072;
 export const SETTINGS_MAX_CONTENT_BYTES = 65_535;
 const MAX_TAGS = 256;
-/** The largest complete signed event the relay takes: its default 512 KiB
- * WebSocket frame less the `["EVENT",…]` wrapper. Mirrors
- * `ARTIFACT_MAX_EVENT_BYTES` in `src-tauri/src/relay.rs`. */
-export const ARTIFACT_MAX_EVENT_BYTES = 512 * 1024 - 16;
+export { ARTIFACT_MAX_EVENT_BYTES };
 
 const encoder = new TextEncoder();
 const bytes = (value: string) => encoder.encode(value).length;
