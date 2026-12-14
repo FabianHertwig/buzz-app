@@ -1245,6 +1245,33 @@ test("retain drops the rows of a channel the viewer lost, from memory and disk, 
   expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(true);
 });
 
+test("retain before a read's first answer keeps it from installing a lost channel the list never held", async () => {
+  const { relay, store, storage } = loaded([
+    conversationRow(DM, { kind: "dm", unread: false }),
+  ]);
+  await store.sync();
+  const reads = holdReads(relay);
+  relay.read({
+    rows: [conversationRow(CHANNEL), threadRow(ROOT, CHANNEL)],
+    marker: "101.0",
+  });
+  const reading = store.sync();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  // The roster drops CHANNEL before the read answers; nothing of it is
+  // loaded yet.
+  store.retain((id) => id !== CHANNEL);
+  relay.read(
+    firstPage([conversationRow(DM, { kind: "dm" })], { marker: "102.0" }),
+  );
+  reads.release();
+  await vi.waitFor(() => expect(reads.waiting()).toBe(true));
+  expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
+  reads.release();
+  await reading;
+  expect(relay.reads().at(-1)?.path).toBe("/me/activity?limit=500");
+});
+
 test("retain keeps a write in flight from restoring a lost channel's row, and stops resending its marks", async () => {
   const { relay, store, storage } = loaded([
     conversationRow(CHANNEL, { unread: false }),

@@ -547,6 +547,9 @@ export class ActivityStore {
    * read or write begun before that never brings them back. */
   private evictions = 0;
   private readonly evicted = new Map<string, number>();
+  /** The access check the last `retain` passed: a read or write begun
+   * before it installs no row for a channel it refuses, loaded then or not. */
+  private canRead: ((channelId: string) => boolean) | undefined;
   /** Marks that gave way: an answer still unknown never makes them owed. */
   private readonly gaveWay = new WeakSet<ReadIntent>();
   private failures = 0;
@@ -1060,10 +1063,17 @@ export class ActivityStore {
    * in `retain`. */
   private fence(list: ActivityList, since: number) {
     if (since === this.evictions) return;
-    const gone = new Set<string>();
+    const gone = this.refusedIn(list);
     for (const [id, at] of this.evicted) if (at > since) gone.add(id);
     list.dropChannels(gone);
     list.marker = null;
+  }
+
+  /** The channels in `list` the last `retain`'s access check refuses. */
+  private refusedIn(list: ActivityList) {
+    const canRead = this.canRead ?? (() => true);
+    const channels = [...list.rows.values()].map((row) => row.channelId);
+    return new Set(channels.filter((id) => !canRead(id)));
   }
 
   /** Access to some channels was lost: drops the rows and threads of every
@@ -1071,6 +1081,7 @@ export class ActivityStore {
    * from the saved list, and reads page one. */
   retain(canRead: (channelId: string) => boolean) {
     if (this.closed) return;
+    this.canRead = canRead;
     const gone = new Set<string>();
     const refused = (channelId: string) => {
       if (!canRead(channelId)) gone.add(channelId);
@@ -1078,7 +1089,8 @@ export class ActivityStore {
     for (const row of this.list.rows.values()) refused(row.channelId);
     for (const intent of this.outstandingIntents())
       refused(intent.target.channelId);
-    if (!gone.size) return;
+    // A read in flight may bring a lost channel the list never held.
+    if (!gone.size && !this.reading) return;
     this.evictions++;
     for (const id of gone) this.evicted.set(id, this.evictions);
     this.list.dropChannels(gone);
@@ -1115,6 +1127,7 @@ export class ActivityStore {
     this.savedIntents = NO_INTENTS;
     this.savedList = false;
     this.evicted.clear();
+    this.canRead = undefined;
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;
