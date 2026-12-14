@@ -90,15 +90,12 @@ fn lifecycle(event: &EventTemplate) -> bool {
     {
         return false;
     }
-    // The narrow 9002 flips one relay-enforced flag: archive, auto-join for
-    // community owners/admins, or official for them and maintainers. Generic
-    // metadata edits take the details route.
+    // The narrow 9002 flips one relay-enforced flag: archive, or auto-join
+    // for community owners/admins. Generic metadata edits take the details route.
     tag(event, 0, "h").is_some_and(uuid)
         && (event.kind != 9002
             || matches!(
-                tag(event, 1, "archived")
-                    .or_else(|| tag(event, 1, "auto_join"))
-                    .or_else(|| tag(event, 1, "official")),
+                tag(event, 1, "archived").or_else(|| tag(event, 1, "auto_join")),
                 Some("true" | "false")
             ))
 }
@@ -632,8 +629,8 @@ mod boundary_tests {
         }
     }
     #[test]
-    fn lifecycle_accepts_only_exact_archive_and_community_flag_values() {
-        for flag in ["archived", "auto_join", "official"] {
+    fn lifecycle_accepts_only_exact_archive_and_auto_join_values() {
+        for flag in ["archived", "auto_join"] {
             lifecycle_accepts_only_exact_flag_values(flag);
         }
     }

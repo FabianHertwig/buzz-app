@@ -511,9 +511,6 @@ export async function connectNativeTransport(
   const soloMemberRoleUpdates =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("buzz-solo-member-role");
-  const officialChannelUpdates =
-    Array.isArray(info.supported_extensions) &&
-    info.supported_extensions.includes("buzz-official-channels");
   const artifactSupport =
     Array.isArray(info.supported_extensions) &&
     info.supported_extensions.includes("nip-ar");
@@ -683,12 +680,10 @@ export async function connectNativeTransport(
       return response;
     }),
     archiveAuthority: author,
-    channelLifecycle: {
-      ...commandWriter("channel-lifecycle", validateLifecycleTemplate),
-      ...(officialChannelUpdates
-        ? { officialChannelUpdates: true as const }
-        : {}),
-    },
+    channelLifecycle: commandWriter(
+      "channel-lifecycle",
+      validateLifecycleTemplate,
+    ),
     channelDetails: commandWriter("channel-details", validateDetailsTemplate),
     memberAdministration: {
       ...memberAdministrationWriter,

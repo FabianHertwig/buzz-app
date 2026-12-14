@@ -285,8 +285,6 @@ if that desktop app is up and running.
 - **Channels** are open (anyone can find and join them) or private (invite
   only). The member avatars in the header manage members, access and roles.
   Archived channels are read-only, and owners and admins can unarchive them.
-  Maintainers, admins and the owner can turn on **Official channel** in a
-  public channel's details; search lists official channels for everyone.
   When a community limits shared channel creation, only maintainers, admins and
   the owner can create shared channels. Everyone can still create a private
   channel for themselves and start DMs and chats.

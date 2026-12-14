@@ -1992,64 +1992,6 @@ it.each([
     }
   },
 );
-it("settles Official discovery after an exact read denies cached membership", async () => {
-  const wire = scriptedTransport(viewer.pubkey, relay.pubkey);
-  const channel = metadata(relay, "alpha", "Alpha", 20, [
-    ["public"],
-    ["L", "buzz.community"],
-    ["l", "official", "buzz.community"],
-  ]);
-  const owner = createRelaySession(wire.transport, {
-    prepared: true,
-    persistence: {
-      read: async () => [],
-      roster: cachedRoster(relay.pubkey, [
-        roster(relay, "alpha", [viewer.pubkey], 19),
-        channel,
-      ]),
-      write: async () => {},
-      remove: async () => {},
-      retain: async () => {},
-      clear: async () => {},
-      close: () => {},
-    },
-  });
-  const queries = owner.session.channels;
-  try {
-    await owner.restore();
-    expect(queries.list().channels[0]?.cached).toBe(true);
-    const read = async () => {
-      const result = queries.readOfficial?.();
-      const discovery = await wire.sent();
-      expect(discovery.filters[0]?.["#l"]).toEqual(["official"]);
-      discovery.respond([channel]);
-      const exact = await wire.sent();
-      expect(exact.filters[1]).toMatchObject({
-        kinds: [39002],
-        "#d": ["alpha"],
-        "#p": [viewer.pubkey],
-      });
-      exact.respond([channel]);
-      return result;
-    };
-    await expect(read()).rejects.toMatchObject({ name: "AbortError" });
-    await expect(read()).resolves.toMatchObject({
-      status: "complete",
-      channels: [
-        {
-          id: "alpha",
-          official: true,
-          readOnly: true,
-          viewerMembership: { joined: false },
-        },
-      ],
-    });
-    expect(queries.list().channels).toEqual([]);
-    expect(wire.pending).toHaveLength(0);
-  } finally {
-    owner.dispose();
-  }
-});
 it("keeps a cached denial and never reads for a channel it does not authorize", async () => {
   const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
   const agent = keypair().pubkey;

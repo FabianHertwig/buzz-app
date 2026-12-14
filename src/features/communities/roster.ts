@@ -73,7 +73,7 @@ export async function readRoster(
 export const managesCommunity = (role: Role | undefined) =>
   role === "owner" || role === "admin";
 
-/** Owners, admins and maintainers create shared channels and mark official ones. */
+/** Owners, admins and maintainers can create shared channels when creation is limited. */
 export const maintainsCommunity = (member: Member | undefined) =>
   !!member &&
   (managesCommunity(member.role) || member.grants.includes(MAINTAINER));
