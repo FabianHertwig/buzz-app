@@ -12,6 +12,10 @@ import { newer, hasTag, tag, type RelayEvent } from "./events";
 import type { ChannelSummary } from "./contracts";
 import { channelIdentity } from "./channel-labels";
 import { freezeArray } from "../../shared/freeze-array.ts";
+import {
+  metadataMembershipAuthority,
+  rosterSigner,
+} from "./membership-authority";
 
 const names = new WeakMap<RelayEvent, string | undefined>();
 /** Display name from signed channel metadata; the content body overrides the tag. */
@@ -109,7 +113,9 @@ class CountedMap<K, V> extends Map<K, V> {
   }
 }
 
-/** NIP-29 discovery: relay-authored replaceable metadata (39000) and rosters (39002). */
+/** NIP-29 discovery: relay-authored replaceable metadata (39000) and rosters
+ * (39002), the latter signed by a channel's membership authority instead when
+ * the relay supports NIP-MA and the channel's metadata names one. */
 export class DiscoveryState {
   /** Counts changes to the state `get` reads, so `readable` can reuse its
    * last result: catch-up repeats lookups that change nothing. Every field
@@ -158,10 +164,25 @@ export class DiscoveryState {
     string,
     Pick<RelayEvent, "id" | "created_at">
   >();
+  /** NIP-MA: a roster signed by a key other than the relay's, waiting for
+   * the channel's metadata to say whether that key is its membership
+   * authority. Never access; never saved. */
+  private held = new Map<
+    string,
+    {
+      event: RelayEvent;
+      cached: boolean;
+      observedAt?: number | undefined;
+      receivedAt?: number | undefined;
+    }
+  >();
   constructor(
     readonly viewer: string,
     readonly relayAuthor: string,
     readonly maxBytes = 256 * 1024 * 1024,
+    /** The relay supports NIP-MA: a channel whose metadata names a
+     * membership authority has its roster signed by that key instead. */
+    readonly membershipAuthority = false,
   ) {
     if (!Number.isSafeInteger(maxBytes) || maxBytes < 1)
       throw new Error("Invalid discovery byte budget");
@@ -193,8 +214,99 @@ export class DiscoveryState {
         (event.created_at === rejected.created_at && event.id > rejected.id))
     );
   }
+  /** Who must sign this channel's roster: its membership authority when the
+   * relay supports NIP-MA and the channel's metadata names one, else the
+   * relay. Unknown metadata answers the relay. */
+  rosterSigner(id: string): string {
+    return rosterSigner(
+      this.metadata.get(id),
+      this.relayAuthor,
+      this.membershipAuthority,
+    );
+  }
+  /** Whether a 39000/39002 comes from the key that speaks for it: metadata
+   * from the relay; a roster from the channel's membership authority when
+   * its metadata names one, else from the relay. A roster from another key
+   * that arrives before the channel's metadata is held until it does. */
+  private signedBy(
+    event: RelayEvent,
+    id: string,
+    cached: boolean,
+    observedAt: number | undefined,
+    receivedAt: number | undefined,
+  ): boolean {
+    if (event.kind === 39000) return event.pubkey === this.relayAuthor;
+    if (this.metadata.has(id)) return event.pubkey === this.rosterSigner(id);
+    if (event.pubkey === this.relayAuthor) return true;
+    if (!this.membershipAuthority) return false;
+    // Held rosters are short-lived, but still bounded by the same budget.
+    if (cachedByteSize(event) > this.byteHeadroom()) {
+      this.overflowRevision++;
+      return false;
+    }
+    const held = this.held.get(id);
+    if (!held || newer(held.event, event) === event)
+      this.held.set(id, { event, cached, observedAt, receivedAt });
+    return false;
+  }
+  /** A 39002 from the key that signs its channel's roster (`rosterSigner`). */
+  rosterSignedBy(event: RelayEvent): boolean {
+    const id = event.kind === 39002 ? tag(event, "d") : undefined;
+    return !!id && event.pubkey === this.rosterSigner(id);
+  }
+  /** Roster signers for these channels, for a read's `authors`. */
+  rosterSigners(ids: Iterable<string>): string[] {
+    return [...new Set([...ids].map((id) => this.rosterSigner(id)))];
+  }
+  /** Whether a roster is held for metadata that may name its signer. */
+  holds(id: string): boolean {
+    return this.held.has(id);
+  }
   /** Returns whether visible state changed. Events from other authors are ignored, not trusted. */
   accept(
+    event: RelayEvent,
+    cached = false,
+    observedAt?: number,
+    receivedAt = observedAt,
+    scanObservations?: Set<string>,
+  ): boolean {
+    let changed = this.acceptSigned(
+      event,
+      cached,
+      observedAt,
+      receivedAt,
+      scanObservations,
+    );
+    if (event.kind !== 39000) return changed;
+    const id = tag(event, "d");
+    if (!id || !this.metadata.has(id)) return changed;
+    // Metadata decides the roster's signer: a roster from another key, taken
+    // before it arrived, never counted.
+    const roster = this.rosters.get(id);
+    if (roster && roster.pubkey !== this.rosterSigner(id)) {
+      const accessible = this.canAccess(id);
+      this.invalidateSummary(id);
+      this.retainedBytes -= cachedByteSize(roster);
+      this.rosters.delete(id);
+      this.rosterObservations.delete(id);
+      this.cached.delete(id);
+      if (accessible && !this.canAccess(id)) this.accessRevision++;
+      changed = true;
+    }
+    const held = this.held.get(id);
+    if (!held) return changed;
+    this.held.delete(id);
+    return (
+      this.acceptSigned(
+        held.event,
+        held.cached,
+        held.observedAt,
+        held.receivedAt,
+        scanObservations,
+      ) || changed
+    );
+  }
+  private acceptSigned(
     event: RelayEvent,
     cached = false,
     observedAt?: number,
@@ -210,13 +322,10 @@ export class DiscoveryState {
       if (stored && !cached) this.changedSavedChannels.add(id);
       return stored;
     }
-    if (
-      event.pubkey !== this.relayAuthor ||
-      (event.kind !== 39000 && event.kind !== 39002)
-    )
-      return false;
+    if (event.kind !== 39000 && event.kind !== 39002) return false;
     const id = tag(event, "d");
-    if (!id) return false;
+    if (!id || !this.signedBy(event, id, cached, observedAt, receivedAt))
+      return false;
     const map = event.kind === 39002 ? this.rosters : this.metadata;
     const previous = map.get(id);
     const coordinate = `${event.kind}:${id}`;
@@ -399,6 +508,7 @@ export class DiscoveryState {
     return changed;
   }
   denyAll() {
+    this.held.clear();
     this.accessRevision++;
     this.complete = true;
     this.starting.clear();
@@ -584,6 +694,10 @@ export class DiscoveryState {
         ? huddleParent(tag(creation, "about"))
         : undefined;
     const identity = event && channelIdentity(event);
+    const authority =
+      this.membershipAuthority && event
+        ? metadataMembershipAuthority(event)
+        : undefined;
     const ttlSeconds = event && channelTtl(event);
     // Legacy generated rooms lack creation proof. This is presentation only;
     // their parent still needs independent signed lifecycle evidence.
@@ -624,6 +738,7 @@ export class DiscoveryState {
       ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
       ...(identity?.labels.length ? { labels: identity.labels } : {}),
       ...(identity?.creator ? { creator: identity.creator } : {}),
+      ...(authority ? { membershipAuthority: authority } : {}),
       ...(identity?.createdAt !== undefined
         ? { createdAt: identity.createdAt }
         : {}),
@@ -646,6 +761,7 @@ export class DiscoveryState {
     };
   }
   clearCached() {
+    for (const [id, held] of this.held) if (held.cached) this.held.delete(id);
     for (const id of this.cached) {
       this.deny(id);
       this.invalidateSummary(id);

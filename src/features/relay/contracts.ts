@@ -77,6 +77,10 @@ export type ChannelSummary = Readonly<{
   creator?: string;
   /** Relay-written creation time in Unix seconds; compare channel age with this. */
   createdAt?: number;
+  /** NIP-MA: the key that signs this channel's member list in place of the
+   * relay, from its relay-written metadata. Set only when the relay supports
+   * NIP-MA. Membership changes here are requests the authority decides. */
+  membershipAuthority?: string;
   /** Other DM members from the authorized roster; empty for a self-DM. */
   participants?: readonly string[];
 }>;

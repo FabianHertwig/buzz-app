@@ -26,6 +26,7 @@ import {
   openMetadata,
   soloChannelMetadata,
 } from "./discovery";
+import { rosterSigner } from "./membership-authority";
 import {
   channelIdentity,
   channelIdentityUnsupported,
@@ -392,6 +393,9 @@ export function createChannelStore(
         rosterChanged?(strong?: boolean): void;
         /** The relay advertises NIP-CL; label lookups are refused without it. */
         channelIdentity?: true | undefined;
+        /** The relay advertises NIP-MA: rosters may be signed by a channel's
+         * membership authority. */
+        membershipAuthority?: true | undefined;
         /** A `viewerLookup` read these channels' metadata, or a mounted
          * link named a channel already known. */
         resolved?(ids: readonly string[]): void;
@@ -546,6 +550,7 @@ export function createChannelStore(
         transport.viewer,
         transport.relayAuthor,
         options.maxDiscoveryBytes,
+        transport.membershipAuthority === true,
       )
     : null;
   let publishedDiscoveryRevision = discovery?.revision ?? 0;
@@ -2617,8 +2622,9 @@ export function createChannelStore(
     )
       for (const event of events) {
         if (
-          event.pubkey !== transport.relayAuthor ||
-          (event.kind !== 39000 && event.kind !== 39002)
+          event.kind === 39000
+            ? event.pubkey !== transport.relayAuthor
+            : !discovery.rosterSignedBy(event)
         )
           continue;
         const id = tag(event, "d");
@@ -2639,8 +2645,7 @@ export function createChannelStore(
       if (
         persistence?.roster &&
         !cached &&
-        event.kind === 39002 &&
-        event.pubkey === transport.relayAuthor &&
+        discovery.rosterSignedBy(event) &&
         !hasTag(event, "p", transport.viewer)
       ) {
         const id = tag(event, "d");
@@ -2797,13 +2802,13 @@ export function createChannelStore(
     strong: boolean,
     signal: AbortSignal,
   ) {
-    if (!transport) throw new Error("Relay is unavailable");
+    if (!transport || !discovery) throw new Error("Relay is unavailable");
     const events = await transport.read(
       [
         {
           kinds: [39002],
           ...(strong ? { consistency: "strong" as const } : {}),
-          authors: [transport.relayAuthor],
+          authors: discovery.rosterSigners(batch),
           "#d": batch,
           "#p": [transport.viewer],
           limit: batch.length + 1,
@@ -2816,8 +2821,7 @@ export function createChannelStore(
       events.length > batch.length ||
       events.some(
         (event) =>
-          event.kind !== 39002 ||
-          event.pubkey !== transport.relayAuthor ||
+          !discovery.rosterSignedBy(event) ||
           !hasTag(event, "p", transport.viewer) ||
           !batch.includes(tag(event, "d") ?? ""),
       )
@@ -3012,7 +3016,10 @@ export function createChannelStore(
           .filter(
             (event) =>
               event.kind === 39002 &&
-              event.pubkey === transport.relayAuthor &&
+              // NIP-MA: another key's roster may be its channel's authority's;
+              // discovery holds it until the channel's metadata says.
+              (event.pubkey === transport.relayAuthor ||
+                discovery.membershipAuthority) &&
               hasTag(event, "p", transport.viewer) &&
               tag(event, "d"),
           )
@@ -3113,7 +3120,7 @@ export function createChannelStore(
       const wanted = [
         ...[...ids].filter(
           (id) =>
-            discovery.authorized(id) &&
+            (discovery.authorized(id) || discovery.holds(id)) &&
             !named.has(id) &&
             (force || pendingMetadata.has(id) || !discovery.named(id)),
         ),
@@ -3318,7 +3325,11 @@ export function createChannelStore(
             ...(settings?.consistency
               ? { consistency: settings.consistency }
               : {}),
-            authors: [transport.relayAuthor],
+            // NIP-MA: a channel's roster may be its authority's, named by
+            // metadata this same read returns. The signer is checked below.
+            ...(discovery.membershipAuthority
+              ? {}
+              : { authors: [transport.relayAuthor] }),
             "#d": ids,
             "#p": [transport.viewer],
             limit: ids.length + 1,
@@ -3350,6 +3361,28 @@ export function createChannelStore(
       )
     )
       throw new Error("Channel discovery exceeded its read budget");
+    // A roster counts only from its channel's signer, by the metadata this
+    // read returned or else the metadata already known.
+    const rosterFrom = (event: RelayEvent, id: string) => {
+      if (event.kind !== 39002 || tag(event, "d") !== id) return false;
+      const metadata = events.reduce<RelayEvent | undefined>(
+        (current, candidate) =>
+          candidate.kind === 39000 &&
+          candidate.pubkey === transport.relayAuthor &&
+          tag(candidate, "d") === id
+            ? newer(current, candidate)
+            : current,
+        discovery.metadataVersion(id),
+      );
+      return (
+        event.pubkey ===
+        rosterSigner(
+          metadata,
+          transport.relayAuthor,
+          discovery.membershipAuthority,
+        )
+      );
+    };
     // Capture access immediately before applying the response. A preview can
     // become readable again through new metadata as well as a CLOSED recovery.
     const unreadable = ids.filter((id) => !authorized(id));
@@ -3360,10 +3393,10 @@ export function createChannelStore(
       if (
         events.some(
           (event) =>
-            event.pubkey === transport.relayAuthor &&
-            tag(event, "d") === id &&
-            (event.kind === 39000 ||
-              (event.kind === 39002 && hasTag(event, "p", transport.viewer))),
+            (event.kind === 39000 &&
+              event.pubkey === transport.relayAuthor &&
+              tag(event, "d") === id) ||
+            (rosterFrom(event, id) && hasTag(event, "p", transport.viewer)),
         )
       ) {
         if (
@@ -3404,10 +3437,7 @@ export function createChannelStore(
         discovery.rosterVersions().get(id) === cachedRosters.get(id) &&
         !events.some(
           (event) =>
-            event.kind === 39002 &&
-            event.pubkey === transport.relayAuthor &&
-            tag(event, "d") === id &&
-            hasTag(event, "p", transport.viewer),
+            rosterFrom(event, id) && hasTag(event, "p", transport.viewer),
         )
       )
         denyChannel(id, new Error("Conversation is unavailable"), observedAt);
@@ -3824,7 +3854,7 @@ export function createChannelStore(
         [
           {
             kinds: [39002],
-            authors: [relay.relayAuthor],
+            authors: discovery.rosterSigners(ids),
             "#d": ids,
             limit: ids.length,
           },
@@ -3840,12 +3870,7 @@ export function createChannelStore(
       const latest = new Map<string, RelayEvent>();
       for (const event of events) {
         const id = tag(event, "d");
-        if (
-          event.kind === 39002 &&
-          event.pubkey === relay.relayAuthor &&
-          id &&
-          ids.includes(id)
-        )
+        if (discovery.rosterSignedBy(event) && id && ids.includes(id))
           latest.set(id, newer(latest.get(id), event));
       }
       for (const [id, event] of latest) {
@@ -4208,7 +4233,7 @@ export function createChannelStore(
           ...(settings?.consistency
             ? { consistency: settings.consistency }
             : {}),
-          authors: [transport.relayAuthor],
+          authors: [discovery.rosterSigner(channelId)],
           "#d": [channelId],
           "#p": [transport.viewer],
           limit: 2,
@@ -4225,8 +4250,7 @@ export function createChannelStore(
       events.length > 1 ||
       events.some(
         (event) =>
-          event.kind !== 39002 ||
-          event.pubkey !== transport.relayAuthor ||
+          !discovery.rosterSignedBy(event) ||
           tag(event, "d") !== channelId ||
           !hasTag(event, "p", transport.viewer),
       )

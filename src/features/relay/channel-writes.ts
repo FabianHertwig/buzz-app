@@ -335,9 +335,13 @@ export function createChannelWrites(
   /** A strong roster read that starts after this call. A read already in
    * flight started too early to count, so callers that arrive during it
    * share the next read instead of each starting their own. */
-  function strongRoster(id: string, author: string): Promise<Roster> {
+  function strongRoster(
+    id: string,
+    author: string,
+    signer: string,
+  ): Promise<Roster> {
     const held = rosterReads.get(id);
-    if (!held) return startRoster(id, author);
+    if (!held) return startRoster(id, author, signer);
     if (!held.next) {
       let settle!: (read: Promise<Roster>) => void;
       let reject!: (error: DOMException) => void;
@@ -349,24 +353,31 @@ export function createChannelWrites(
     }
     return held.next.promise;
   }
-  function startRoster(id: string, author: string) {
+  function startRoster(id: string, author: string, signer: string) {
     const held: RosterRead = {};
     rosterReads.set(id, held);
-    const running = readRoster(id, author, signal);
+    const running = readRoster(id, author, signer, signal);
     const ended = () => {
-      if (held.next) held.next.settle(startRoster(id, author));
+      if (held.next) held.next.settle(startRoster(id, author, signer));
       else rosterReads.delete(id);
     };
     running.then(ended, ended);
     return running;
   }
-  async function readRoster(id: string, author: string, signal: AbortSignal) {
+  /** `signer` signs the roster: the channel's membership authority (NIP-MA),
+   * else the relay (`author`). */
+  async function readRoster(
+    id: string,
+    author: string,
+    signer: string,
+    signal: AbortSignal,
+  ) {
     // Read metadata alongside the roster to catch missed archive or unarchive
     // notifications before a write.
     return reader.read(
       [39000, 39002].map((kind) => ({
         kinds: [kind],
-        authors: [author],
+        authors: [kind === 39002 ? signer : author],
         "#d": [id],
         limit: 1,
         consistency: "strong" as const,
@@ -388,20 +399,29 @@ export function createChannelWrites(
     if (!relayAuthor) throw new Error("Channel membership is unavailable.");
     // A chat this device is starting has no roster until its create lands.
     await starts.get(id);
+    const known = () =>
+      channels.list().channels.find((item) => item.id === id) ??
+      channels.get?.(id);
+    // The authority cannot change for the life of a channel, so the one known
+    // before the read is the one that must have signed its roster.
+    const signer = known()?.membershipAuthority ?? relayAuthor;
     // A write already spends its delivery deadline here. Start its fresh read
     // immediately so it cannot spend that deadline waiting for a prior read.
     const events = await (writeSignal
-      ? readRoster(id, relayAuthor, AbortSignal.any([signal, writeSignal]))
-      : strongRoster(id, relayAuthor));
-    const channel =
-      channels.list().channels.find((item) => item.id === id) ??
-      channels.get?.(id);
+      ? readRoster(
+          id,
+          relayAuthor,
+          signer,
+          AbortSignal.any([signal, writeSignal]),
+        )
+      : strongRoster(id, relayAuthor, signer));
+    const channel = known();
     if (
       ![39000, 39002].every((kind) =>
         events.some(
           (event) =>
             event.kind === kind &&
-            event.pubkey === relayAuthor &&
+            event.pubkey === (kind === 39002 ? signer : relayAuthor) &&
             event.tags.some(([name, value]) => name === "d" && value === id),
         ),
       ) ||

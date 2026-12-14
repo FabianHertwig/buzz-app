@@ -149,7 +149,12 @@ function mergeEvents(
           verified.kind === 9007
             ? tag(verified, "h") === old.channelId
             : (verified.kind === 39000 || verified.kind === 39002) &&
-              verified.pubkey === relayAuthor &&
+              // NIP-MA: a roster may be the channel's authority's; an old one
+              // stands only from the signer of the roster being saved.
+              verified.pubkey ===
+                (verified.kind === 39002 && incoming
+                  ? incoming.pubkey
+                  : relayAuthor) &&
               tag(verified, "d") === old.channelId
         )
           byKind.set(event.kind, verified);
