@@ -104,8 +104,9 @@ export interface Outbox {
   sendMigrationAddition?(
     input: OutboxInput,
     recovery: OutboxRecovery,
-    check: () => void,
-  ): Promise<string>;
+    check: () => boolean,
+    continuesBatch?: boolean,
+  ): Promise<string | undefined>;
   /** `send`, but each delivery attempt in this window calls `hold` with the
    * event's id after signing and publishes only once it resolves. Only this
    * event waits, and it uses no delivery slot meanwhile. The wait counts toward
@@ -243,6 +244,10 @@ const PENDING_CANVAS_BYTES = 4 * 1024 * 1024;
 // Keep half the ordinary allowance available independently of those receipts.
 const MIGRATION_PENDING_LIMIT = MAX_PENDING / 2;
 const MIGRATION_PENDING_BYTES = PENDING_MESSAGE_BYTES / 2;
+// An unresolved batch stays in the journal until its successors are durable.
+const MIGRATION_RECOVERY_LIMIT = MIGRATION_PENDING_LIMIT + 16;
+const MIGRATION_RECOVERY_BYTES =
+  MIGRATION_PENDING_BYTES + PENDING_MESSAGE_BYTES / 4;
 const CONFIRMED_BYTES = 8 * 1024 * 1024;
 /** Stored delivery diagnostics are clipped to this many characters. */
 const ERROR_CHARS = 256;
@@ -1008,11 +1013,13 @@ export function createOutbox(
       hold,
       retiring = [],
       sharedMigrations,
+      continuesBatch,
     }: {
       replacing?: string;
       hold?: (id: string) => Promise<void>;
       retiring?: readonly string[];
       sharedMigrations?: readonly OutgoingEvent[];
+      continuesBatch?: boolean;
     } = {},
   ) {
     const retired = new Set(retiring);
@@ -1170,8 +1177,12 @@ export function createOutbox(
           .map((item) => [item.event.id, item]),
       );
       if (
-        migrations.size > MIGRATION_PENDING_LIMIT ||
-        pendingSize([...migrations.values()]).messages > MIGRATION_PENDING_BYTES
+        migrations.size >
+          (continuesBatch
+            ? MIGRATION_RECOVERY_LIMIT
+            : MIGRATION_PENDING_LIMIT) ||
+        pendingSize([...migrations.values()]).messages >
+          (continuesBatch ? MIGRATION_RECOVERY_BYTES : MIGRATION_PENDING_BYTES)
       )
         throw new Error(
           "Too many pending migration additions. Resolve them in Outbox before continuing the import.",
@@ -1486,13 +1497,17 @@ export function createOutbox(
     async sendMigrationAddition(
       input: OutboxInput,
       recovery: OutboxRecovery,
-      check: () => void,
+      check: () => boolean,
+      continuesBatch = false,
     ) {
       await outbox.ready();
       return locked("member-add-migration-admission", async () => {
         const sharedMigrations = await storage.load({ readOnly: true });
-        check();
-        const next = enqueue(input, recovery, undefined, { sharedMigrations });
+        if (check() === false) return undefined;
+        const next = enqueue(input, recovery, undefined, {
+          sharedMigrations,
+          continuesBatch,
+        });
         await next.persisted;
         return next.id;
       });

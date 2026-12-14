@@ -30,24 +30,32 @@ it("coalesces reopened views and retries a failed addition", async () => {
   expect(owner.snapshot()).toEqual([]);
 });
 
-it("session disposal cancels the continuation and clears recovery state", async () => {
-  const lifetime = new AbortController();
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const owner = createMemberAdditions(lifetime.signal, () => gate);
-  const operation = owner.add("channel", "person");
-  await Promise.resolve();
-  lifetime.abort();
-  const cancelled = expect(operation).rejects.toThrow();
-  release();
-  await cancelled;
-  expect(owner.snapshot()).toEqual([]);
-  await expect(owner.add("channel", "person")).rejects.toThrow(
-    "connection closed",
-  );
-});
+it.each([false, true])(
+  "session disposal cancels the continuation (batch=%s)",
+  async (batch) => {
+    const lifetime = new AbortController();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const owner = createMemberAdditions(
+      lifetime.signal,
+      () => gate,
+      undefined,
+      batch ? async () => new Set<string>() : undefined,
+    );
+    const operation = owner.add("channel", "person");
+    const cancelled = expect(operation).rejects.toThrow();
+    if (!batch) await Promise.resolve();
+    lifetime.abort();
+    release();
+    await cancelled;
+    expect(owner.snapshot()).toEqual([]);
+    await expect(owner.add("channel", "person")).rejects.toThrow(
+      "connection closed",
+    );
+  },
+);
 
 it("passes a requested guest role to the addition, and only to that one", async () => {
   const roles: (string | undefined)[] = [];

@@ -78,6 +78,7 @@ function setup(
   const invitationReads: import("../relay/events").ReadFilter[][] = [];
   let failSave = false;
   let failAcknowledgement = false;
+  let onJournalRead: (() => void | Promise<void>) | undefined;
   let roleGate: { entered(): void; held: Promise<void> } | undefined;
   const published: RelayEvent[] = [];
   const publish = vi.fn(async (event: RelayEvent) => {
@@ -190,7 +191,12 @@ function setup(
       },
       {
         outboxStorage: {
-          load: () => structuredClone(records),
+          load: (options) =>
+            options?.readOnly && onJournalRead
+              ? Promise.resolve(onJournalRead()).then(() =>
+                  structuredClone(records),
+                )
+              : structuredClone(records),
           save: (next) => {
             if (
               failSave ||
@@ -210,6 +216,9 @@ function setup(
     },
     dispose: () => owner.dispose(),
     records: () => records,
+    onJournalRead(run: typeof onJournalRead) {
+      onJournalRead = run;
+    },
     guard: () => {
       records = records.map((item) => ({ ...item, guarded: true }));
     },
@@ -455,6 +464,39 @@ it("does not resend an addition for someone already in the private channel", asy
   t.confirmPerson();
   await t.managedAdd();
   expect(t.publish).not.toHaveBeenCalled();
+});
+it("preserves a Guest assignment observed while a migration add waits for admission", async () => {
+  const t = setup();
+  await t.ready();
+  const entered = gate();
+  const release = gate();
+  t.onJournalRead(() => {
+    t.onJournalRead(() => {
+      entered.resolve();
+      return release.promise;
+    });
+  });
+  const result = expect(
+    t.session.memberAdditions.add(t.id, t.person.pubkey, {
+      migration: "example-import",
+    }),
+  ).resolves.toBeUndefined();
+  try {
+    await entered.promise;
+    t.confirmPerson("guest");
+    await t.session.channelWrites.refreshMembership(t.id);
+  } finally {
+    release.resolve();
+    await result;
+  }
+  expect(t.publish).not.toHaveBeenCalled();
+  expect(t.records()).toEqual([]);
+  await t.session.memberAdministration.refresh(t.id);
+  expect(
+    t.session.memberAdministration.snapshot(t.id).authority.roles[
+      t.person.pubkey
+    ],
+  ).toBe("guest");
 });
 it.each(["guest", "admin"])(
   "does not replay a failed private addition over a newer %s admission after restart",
@@ -1350,14 +1392,20 @@ it.each([false, true])(
 
 /** A private channel whose relay applies every `p` a kind:9000 names, or only
  * the first, as a relay without batch support does. */
-function batchSetup(applyAll = true) {
+function batchSetup(
+  applyAll = true,
+  stored: (
+    viewer: ReturnType<typeof keypair>,
+    channelId: string,
+  ) => readonly OutgoingEvent[] = () => [],
+) {
   const viewer = keypair(),
     relay = keypair(),
     agent = keypair();
   const id = "33333333-3333-4333-8333-333333333333";
   let members = [viewer.pubkey];
   let clock = 1700000000;
-  let records: readonly OutgoingEvent[] = [];
+  let records = stored(viewer, id);
   const published: RelayEvent[] = [];
   let onPublish: (event: RelayEvent) => unknown = () => {};
   let onSign: () => void | Promise<void> = () => {};
@@ -1856,6 +1904,74 @@ it.each([
       );
     }
     expect(t.session.outbox?.snapshot()).toEqual([]);
+  },
+);
+
+it.each([true, false])(
+  "recovers a full-budget migration batch and preserves Send (batch relay=%s)",
+  async (applyAll) => {
+    const recipients = people(2);
+    const t = batchSetup(applyAll, (viewer, channelId) =>
+      Array.from({ length: 128 }, (_, index) => {
+        const event = signed(viewer, {
+          kind: 9000,
+          content: "",
+          created_at: Math.floor(Date.now() / 1000) - 16 * 60,
+          tags: [
+            ["h", index === 0 ? channelId : crypto.randomUUID()],
+            ...recipients.map((key) => ["p", key]),
+            ["role", "member"],
+            [
+              "migration",
+              index > 0 && index <= 17
+                ? "m".repeat(30 * 1024)
+                : "example-import",
+            ],
+          ],
+        });
+        return {
+          event,
+          signed: event,
+          delivery: "unknown",
+          recovery: { key: `member-add:batch:${index}`, value: "1" },
+        };
+      }),
+    );
+    await t.ready();
+    const original = t.records()[0];
+    assert(original);
+    t.onPublish((event) => {
+      if (event.kind !== 9000 || t.published.some((item) => item.kind === 9000))
+        return;
+      expect(
+        t
+          .records()
+          .some(
+            (item) => item.event.id === original.event.id && !item.acknowledged,
+          ),
+      ).toBe(true);
+      expect(t.records().some((item) => item.event.id === event.id)).toBe(true);
+    });
+    const message = t.session.messages.send(t.id, "Can still send");
+    await vi.waitFor(() =>
+      expect(t.published.some((event) => event.id === message)).toBe(true),
+    );
+    await Promise.all(
+      recipients.map((pubkey) =>
+        t.session.memberAdditions.add(t.id, pubkey, {
+          migration: "example-import",
+          batchReceipt: original.event.id,
+        }),
+      ),
+    );
+    expect(t.members()).toEqual(expect.arrayContaining(recipients));
+    expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
+      applyAll ? 1 : 2,
+    );
+    expect(
+      t.records().find((item) => item.event.id === original.event.id)
+        ?.acknowledged,
+    ).toBe(true);
   },
 );
 

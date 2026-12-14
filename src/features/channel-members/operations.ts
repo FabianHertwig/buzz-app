@@ -215,10 +215,12 @@ export function createMemberAdditions(
       };
       const operation = Promise.resolve()
         .then(async () => {
-          signal.throwIfAborted();
           if (!confirmed) {
-            await (batchAddition ??
-              runAddition(intent, () => add(channelId, pubkey, intent)));
+            if (batchAddition) await batchAddition;
+            else {
+              signal.throwIfAborted();
+              await runAddition(intent, () => add(channelId, pubkey, intent));
+            }
             confirmed = true;
           }
           signal.throwIfAborted();

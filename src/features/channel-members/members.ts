@@ -168,15 +168,15 @@ export type MemberAdditionIntent = {
 };
 
 /** Require the original batch's ownership before admitting a retry. */
-async function withMigrationBatch(
+async function withMigrationBatch<T extends string | undefined>(
   outbox: Outbox,
   journal: RecoveryJournal | undefined,
   id: string,
   migration: string | undefined,
   channelId: string,
   recipients: readonly string[],
-  start: () => string | Promise<string>,
-): Promise<string> {
+  start: () => T | Promise<T>,
+): Promise<T> {
   const batch =
     (await journal?.read())?.find((item) => item.event.id === id) ??
     outbox.snapshot().find((item) => item.event.id === id);
@@ -199,7 +199,7 @@ async function withMigrationBatch(
     throw new Error(
       "The original migration batch is unavailable. Refresh the Outbox before retrying.",
     );
-  let operation = "";
+  let operation!: T;
   await outbox.withRecovery(id, batch.recovery, async () => {
     operation = await start();
     await journal.flush();
@@ -223,13 +223,14 @@ function sendNewAddition(
   outbox: Outbox,
   input: Parameters<Outbox["send"]>[0],
   recovery: OutboxRecovery,
-  check: () => void,
+  check: () => boolean,
+  continuesBatch = false,
 ) {
   if (migrationSource(input.tags) === undefined)
     return outbox.send(input, recovery);
   if (!outbox.sendMigrationAddition)
     throw new Error("Migration admission is unavailable on this host.");
-  return outbox.sendMigrationAddition(input, recovery, check);
+  return outbox.sendMigrationAddition(input, recovery, check, continuesBatch);
 }
 
 /** Explicit single-person intent. Membership truth and pending writes stay
@@ -319,15 +320,26 @@ async function addOneMember(
     event.tags.some(([tag, value]) => tag === "p" && value === pubkey);
   const noRole = (event: Pick<RelayEvent, "tags">) =>
     !event.tags.some(([tag]) => tag === "role");
-  if (sharedJournal && !fresh) {
-    const shared = (await sharedJournal.read()).find(
+  let continuesBatch = intent.batchReceipt !== undefined;
+  if (sharedJournal) {
+    const records = await sharedJournal.read();
+    if (!fresh) {
+      const shared = records.find(
+        (item) =>
+          !item.acknowledged &&
+          !isBatchAddition(item) &&
+          matchesTarget(item.event),
+      );
+      if (shared && (!intent.id || shared.event.id === intent.id))
+        sharedJournal.adopt(shared);
+    }
+    continuesBatch ||= records.some(
       (item) =>
         !item.acknowledged &&
-        !isBatchAddition(item) &&
-        matchesTarget(item.event),
+        isBatchAddition(item) &&
+        matchesTarget(item.event) &&
+        migrationSource(item.event.tags) === intent.migration,
     );
-    if (shared && (!intent.id || shared.event.id === intent.id))
-      sharedJournal.adopt(shared);
   }
   const saved = journal.snapshot();
   const pending = fresh
@@ -531,7 +543,17 @@ async function addOneMember(
 
   const send = () => {
     check();
-    if (!pending) return sendNewAddition(outbox, invitation(), recovery, check);
+    if (!pending)
+      return sendNewAddition(
+        outbox,
+        invitation(),
+        recovery,
+        () => {
+          check();
+          return !channel()?.members?.includes(pubkey);
+        },
+        continuesBatch,
+      );
     if (pending.delivery === "failed" || pending.delivery === "unknown")
       outbox.retry(pending.event.id);
     return pending.event.id;
@@ -566,6 +588,10 @@ async function addOneMember(
             return resume();
           },
         );
+  if (id === undefined) {
+    intent.confirmed = true;
+    return;
+  }
   return confirmAddition(id);
 
   function invitation() {
@@ -798,6 +824,7 @@ async function addMemberBatch(
               throw new Error(
                 "Membership changed before the addition. Try again.",
               );
+            return true;
           };
           const id = await attempt(async () => {
             let origin: string | undefined;
@@ -898,6 +925,7 @@ async function addMemberBatch(
                   value: origin ?? "1",
                 },
                 checkRecipients,
+                batchReceipt !== undefined,
               );
             };
             return batchReceipt === undefined

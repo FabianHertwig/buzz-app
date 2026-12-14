@@ -1542,7 +1542,7 @@ it("includes migration receipts saved by another window in the admission budget"
         ],
       },
       { key: "member-add:room", value: "1" },
-      () => {},
+      () => true,
     ),
   ).rejects.toThrow(/pending migration additions/);
   expect(outbox.snapshot()).toEqual([]);
