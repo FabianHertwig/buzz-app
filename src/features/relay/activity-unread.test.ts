@@ -362,6 +362,32 @@ test("a DM with an unread reply stays unread when its timeline or another thread
   expect(unreadIds(h.unread)).toEqual(["timeline-first", "thread-first"]);
 });
 
+test("a DM flagged unread on its timeline from another device shows unread and opens the DM, even when its last message was a reply", async () => {
+  const h = await setup(
+    [],
+    [
+      conversationRow(DM, { kind: "dm", unread: true }),
+      threadRow(ROOT_A, DM, { unread: false }),
+    ],
+  );
+  // Read here, so no unread message: the item shows its latest reply's thread.
+  vi.spyOn(h.base, "inbox").mockReturnValue({
+    status: "ready",
+    freshness: "observed",
+    items: [
+      {
+        ...inboxItem(DM),
+        rootId: ROOT_A,
+        threadOnly: true,
+        unreadCount: 0,
+      } as InboxItem,
+    ],
+  });
+  await h.loaded();
+  expect(unreadIds(h.unread)).toEqual([DM]);
+  expect(h.unread.inbox().items[0]).not.toHaveProperty("threadOnly");
+});
+
 test("live messages count only the relay's eligible kinds", () => {
   const event = message(peer, CHANNEL, "hello", 5);
   expect(liveMessage(event, me.pubkey)?.channelId).toBe(CHANNEL);

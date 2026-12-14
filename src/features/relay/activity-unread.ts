@@ -223,6 +223,12 @@ function relayUnread(
   event: EventLookup,
 ): InboxItem {
   if (item.target.kind !== "channel" || locallyUnread(item)) return item;
+  // A `threadOnly` item holds no unread message, so it names its latest
+  // reply's thread alone; a flag on the DM's own timeline is not that thread's,
+  // and opening it should target the DM.
+  const { threadOnly, ...whole } = item;
+  const timeline = threadOnly && index.conversation.get(item.channelId)?.unread;
+  if (timeline) return Object.freeze({ ...whole, unreadCount: 1 });
   const flagged = itemRows(item, index, event).some((row) => row?.unread);
   return flagged ? Object.freeze({ ...item, unreadCount: 1 }) : item;
 }
