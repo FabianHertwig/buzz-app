@@ -1103,3 +1103,83 @@ test("Clear cache forgets the saved list but keeps the carryover and mute flags"
   purgeActivityStorage(relayPartition(origin, ME));
   expect(values.size).toBe(0);
 });
+
+const markUnread = {
+  type: "mark_unread",
+  target: { channelId: CHANNEL },
+} as const;
+
+test("a mark the relay never answered survives a restart and is sent again", async () => {
+  const { store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  // Offline: the write gets no answer.
+  await store.send([markUnread]);
+  expect(store.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(true);
+  // Stable builds read the list from this record and ignore `intents`.
+  expect(storage.value).toMatchObject({
+    v: 1,
+    marker: "100.5",
+    rows: [{ id: CHANNEL, unread: false }],
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  store.dispose();
+
+  const again = scriptedRelay();
+  const restarted = createActivityStore({ host: again.host, storage });
+  // The saved relay row is read; the owed mark still shows over it.
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  again.read({ rows: [], marker: "101.0" });
+  again.write(applied(1, [conversationRow(CHANNEL, { unread: true })]));
+  again.read({ rows: [], marker: "102.0" });
+  await restarted.sync();
+  await vi.waitFor(() => expect(again.writes()).toHaveLength(1));
+  expect(again.writes()[0]?.body).toEqual({
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+});
+
+test("a mark held before any list has loaded is saved and sent after the carryover on restart", async () => {
+  const relay = scriptedRelay();
+  const storage = memoryStorage();
+  const store = createActivityStore({ host: relay.host, storage });
+  void store.send([markUnread]);
+  expect(storage.value).toEqual({
+    v: 1,
+    intents: [{ type: "mark_unread", target: { channel_id: CHANNEL } }],
+  });
+  store.dispose();
+
+  const restarted = createActivityStore({ host: relay.host, storage });
+  relay.read(firstPage([conversationRow(CHANNEL, { unread: false })]));
+  relay.write(applied(1));
+  await restarted.sync();
+  expect(relay.writes()).toEqual([]);
+  expect(restarted.snapshot().rows.get(`channel:${CHANNEL}`)?.unread).toBe(
+    true,
+  );
+  restarted.settleCarryover();
+  await vi.waitFor(() => expect(relay.writes()).toHaveLength(1));
+  await vi.waitFor(() => expect(storage.value).not.toHaveProperty("intents"));
+});
+
+test("clear drops the marks still owed", async () => {
+  const { store, storage } = loaded([
+    conversationRow(CHANNEL, { unread: false }),
+  ]);
+  await store.sync();
+  store.settleCarryover();
+  await store.send([markUnread]);
+  store.clear();
+  expect(storage.value).toBeUndefined();
+  const restarted = createActivityStore({
+    host: scriptedRelay().host,
+    storage,
+  });
+  expect(restarted.snapshot().rows.size).toBe(0);
+});

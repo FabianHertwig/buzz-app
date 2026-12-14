@@ -13,6 +13,7 @@ import {
   intentWire,
   parseActivityPage,
   parseIntentResponse,
+  parseIntentWire,
   type ActivityApiHost,
   type ActivityPage,
   type ActivityRow,
@@ -62,6 +63,7 @@ const BACKOFF_MAX_MS = 5 * 60_000;
 /** The longest `Retry-After` honoured, so a huge one can't overflow a timer
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
+const NO_INTENTS = "[]";
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
@@ -99,6 +101,18 @@ function loadSaved(storage: ActivityStorage): ActivityPage | undefined {
     });
   } catch {
     return;
+  }
+}
+
+/** The marks the saved record still owes the relay, with their targets and
+ * order. Anything unreadable is skipped, so older data loads as none. */
+function loadIntents(storage: ActivityStorage): ReadIntent[] {
+  try {
+    const raw = storage.load() as Record<string, unknown> | undefined;
+    if (raw?.v !== 1 || !Array.isArray(raw.intents)) return [];
+    return raw.intents.flatMap((wire) => parseIntentWire(wire) ?? []);
+  } catch {
+    return [];
   }
 }
 
@@ -504,6 +518,13 @@ export class ActivityStore {
    * sent later; a later mark that covers one (an unread and a read that
    * cross) drops it instead. */
   private owed: ReadIntent[] = [];
+  /** The owed marks a retry has in flight, which stay outstanding until it
+   * answers. */
+  private resending: readonly ReadIntent[] = [];
+  /** Marks saved from an earlier run, still to be sent. */
+  private restored = false;
+  /** The outstanding marks as last saved, to save again only on a change. */
+  private savedIntents = NO_INTENTS;
   private refreshed = false;
   private failures = 0;
   private retryAt = 0;
@@ -536,6 +557,14 @@ export class ActivityStore {
     this.carried = flags.carried;
     this.mutesMoved = flags.mutesMoved;
     this.pending = new PendingMarks(this.carried);
+    // Marks the last run never saw answered show again and go out again,
+    // after the gate, in their original order.
+    const intents = loadIntents(storage);
+    if (intents.length) {
+      this.pending.add(intents, this.list, () => undefined);
+      this.savedIntents = JSON.stringify(intents.map(intentWire));
+      this.restored = true;
+    }
   }
 
   /** A copy per change, so a consumer can compare snapshots by identity. */
@@ -564,17 +593,51 @@ export class ActivityStore {
   private emit() {
     this.state = undefined;
     if (this.closed) return;
+    this.saveIntents();
     for (const listener of [...this.listeners]) listener();
   }
 
+  /** Every mark the relay has not answered, in the order it will see them:
+   * a retry in flight, owed retries, then the rest as asked. */
+  private outstanding() {
+    const all = [...this.resending, ...this.owed, ...this.pending.shown];
+    return [...new Set(all)].map(intentWire);
+  }
+
+  /** Saves the list, its marker and the outstanding marks. Stable builds
+   * read only the list and ignore `intents`. */
   private persist() {
-    if (this.closed || this.list.marker === null) return;
+    if (this.closed) return;
+    const intents = this.outstanding();
+    const { marker } = this.list;
+    if (marker === null) return this.persistIntentsOnly(intents);
+    this.savedIntents = JSON.stringify(intents);
     this.storage.save({
       v: 1,
-      marker: this.list.marker,
+      marker,
       rows: this.list.wire(),
       totals: this.list.totals,
+      ...(intents.length ? { intents } : {}),
     });
+  }
+
+  /** Before any list has loaded, a record with no marker holds only the
+   * outstanding marks, and is dropped when none are left. */
+  private persistIntentsOnly(intents: readonly unknown[]) {
+    const saved = JSON.stringify(intents);
+    if (saved === this.savedIntents) return;
+    this.savedIntents = saved;
+    if (intents.length) this.storage.save({ v: 1, intents });
+    else this.storage.clear();
+  }
+
+  /** Saves again when the outstanding marks differ from what is saved. */
+  private saveIntents() {
+    const quiet = !this.owed.length && !this.resending.length;
+    if (quiet && !this.pending.shown.length && this.savedIntents === NO_INTENTS)
+      return;
+    if (JSON.stringify(this.outstanding()) !== this.savedIntents)
+      this.persist();
   }
 
   /** Saves the flags, keeping any another window saved on: an older window
@@ -698,6 +761,7 @@ export class ActivityStore {
    * read, plus one more after it when asked meanwhile. Waits out a backoff. */
   sync = (): Promise<void> => {
     if (this.closed || this.now() < this.retryAt) return Promise.resolve();
+    this.resend();
     if (this.reading) {
       this.again = true;
       return this.reading;
@@ -804,6 +868,14 @@ export class ActivityStore {
     return outcomes;
   }
 
+  /** Marks saved from an earlier run go out, once, on the first read asked
+   * for: the connection is up by then. */
+  private resend() {
+    if (!this.restored) return;
+    this.restored = false;
+    void this.dispatch();
+  }
+
   /** Inside a write job only. Unknown outcomes go again, once each, with the
    * same operands. A second unknown waits for the next read rather than
    * looping, no longer shown. */
@@ -812,6 +884,7 @@ export class ActivityStore {
     const retry = this.owed;
     const epoch = this.epoch;
     this.owed = [];
+    this.resending = retry;
     const outcomes = await this.postAll(retry, false);
     if (epoch !== this.epoch) return;
     const gone = replaced(retry, outcomes);
@@ -820,6 +893,8 @@ export class ActivityStore {
         (intent, index) => outcomes[index] === "unknown" && !gone.has(intent),
       ),
     );
+    this.resending = [];
+    this.saveIntents();
   }
 
   private flushOwed() {
@@ -840,6 +915,11 @@ export class ActivityStore {
     if (this.closed || !intents.length) return;
     this.pending.add(intents, this.list, timeOf);
     this.emit();
+    await this.dispatch();
+  };
+
+  /** Sends the marks queued so far, once the carryover has settled. */
+  private async dispatch() {
     await this.pending.gate;
     const batch = this.pending.take();
     if (this.closed || !batch.length) return;
@@ -854,7 +934,7 @@ export class ActivityStore {
     };
     await this.serial(epoch, job, () => undefined);
     void this.sync();
-  };
+  }
 
   /** A retry still unknown after its one resend gives way to a newer mark
    * that covers it rather than landing after it. */
@@ -942,6 +1022,9 @@ export class ActivityStore {
     this.refreshed = false;
     this.pending.clear();
     this.owed = [];
+    this.resending = [];
+    this.restored = false;
+    this.savedIntents = NO_INTENTS;
     this.storage.clear();
     this.failures = 0;
     this.retryAt = 0;
