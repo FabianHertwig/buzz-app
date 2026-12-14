@@ -190,7 +190,7 @@ export function SecuritySettings({
               <PreferenceRow
                 key={tool.id}
                 title={tool.client}
-                subtitle={`${tool.relay} · Paired ${date(tool.created)} · Last used ${date(tool.lastUsed)} · Expires ${date(tool.expires)} unless used`}
+                subtitle={`${tool.relay} · ${tool.posting ? "Can post as you" : "Can’t post as you"} · Paired ${date(tool.created)} · Last used ${date(tool.lastUsed)} · Expires ${date(tool.expires)} unless used`}
                 trailing={
                   <Button
                     ref={(button) => {

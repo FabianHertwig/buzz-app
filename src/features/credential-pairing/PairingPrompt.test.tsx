@@ -89,8 +89,44 @@ it("names the tool, community and process, with Deny focused", async () => {
   expect(invoke).toHaveBeenCalledWith("credential_pair_answer", {
     id: "r1",
     approve: true,
+    posting: false,
   });
   expect(screen.queryByRole("alertdialog")).toBeNull();
+});
+
+it("offers Can post as you, off by default, and approves with the choice", async () => {
+  render(<PairingPrompt communities={["wss://relay.example"]} active={null} />);
+  await ask(request);
+  const grant = await screen.findByRole("checkbox", {
+    name: /Can post as you/,
+  });
+  expect(grant).not.toBeChecked();
+  await userEvent.click(grant);
+  expect(grant).toBeChecked();
+  await userEvent.click(screen.getByRole("button", { name: "Allow" }));
+  expect(invoke).toHaveBeenCalledWith("credential_pair_answer", {
+    id: "r1",
+    approve: true,
+    posting: true,
+  });
+});
+
+it("never grants posting when it denies, and starts the next request unchecked", async () => {
+  render(<PairingPrompt communities={["wss://relay.example"]} active={null} />);
+  await ask(request);
+  await userEvent.click(
+    await screen.findByRole("checkbox", { name: /Can post as you/ }),
+  );
+  await userEvent.click(screen.getByRole("button", { name: "Deny" }));
+  expect(invoke).toHaveBeenCalledWith("credential_pair_answer", {
+    id: "r1",
+    approve: false,
+    posting: false,
+  });
+  await ask({ ...request, id: "r2" });
+  expect(
+    await screen.findByRole("checkbox", { name: /Can post as you/ }),
+  ).not.toBeChecked();
 });
 
 it("tells native code the communities saved here and the one open", async () => {
@@ -167,6 +203,7 @@ it("refuses a request heard after it stopped, since nobody can show it", async (
     expect(invoke).toHaveBeenCalledWith("credential_pair_answer", {
       id: "r1",
       approve: false,
+      posting: false,
     });
   } finally {
     listeners.releaseAll();

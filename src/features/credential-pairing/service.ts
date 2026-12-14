@@ -21,10 +21,14 @@ export type PairedTool = {
   created: number;
   lastUsed: number;
   expires: number;
+  /** Whether it may post as the person; see `answerPairing`. */
+  posting: boolean;
 };
 
-export const answerPairing = (id: string, approve: boolean) =>
-  invoke<void>("credential_pair_answer", { id, approve });
+/** `posting` grants a tool approved here the right to have posts signed as
+ * the person; without it a tool can read as them but not post. */
+export const answerPairing = (id: string, approve: boolean, posting = false) =>
+  invoke<void>("credential_pair_answer", { id, approve, posting });
 
 /** Tells native code the communities saved here, so a tool pairs only for
  * one of them, and the one open, for a tool that names none. */

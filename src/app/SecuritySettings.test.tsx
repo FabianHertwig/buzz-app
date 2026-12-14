@@ -28,8 +28,15 @@ const tool = {
   created: 1_800_000_000,
   lastUsed: 1_800_000_000,
   expires: 1_802_592_000,
+  posting: true,
 };
-const other = { ...tool, id: "p2", client: "notes", relay: "wss://other/" };
+const other = {
+  ...tool,
+  id: "p2",
+  client: "notes",
+  relay: "wss://other/",
+  posting: false,
+};
 const third = { ...tool, id: "p3", client: "deploy", relay: "wss://third/" };
 const revoked = ["credential_pairing_revoke", expect.anything()] as const;
 /** Settings passes a viewer whenever there is a native identity, mounting
@@ -178,7 +185,10 @@ it("lists paired tools and revokes one after asking", async () => {
   render(<SecuritySettings />);
   expect(await screen.findByText("buzz-cli")).toBeInTheDocument();
   expect(
-    screen.getByText(/wss:\/\/relay\.example\/ · Paired/),
+    screen.getByText(/wss:\/\/relay\.example\/ · Can post as you · Paired/),
+  ).toBeInTheDocument();
+  expect(
+    screen.getByText(/wss:\/\/other\/ · Can’t post as you · Paired/),
   ).toBeInTheDocument();
   const [first] = screen.getAllByRole("button", { name: "Revoke" });
   const dialog = await ask(first, "buzz-cli");

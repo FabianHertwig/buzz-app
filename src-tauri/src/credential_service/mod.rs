@@ -601,7 +601,7 @@ impl CredentialService {
             ("get_public_key", []) => Ok(caller.pubkey.clone()),
             ("sign_event", [event]) => {
                 let event = Unsigned::parse(event, &caller.pubkey)?;
-                permitted(&event, &caller.relay)?;
+                permitted(&event, &caller.relay, policy::Role::Agent)?;
                 let (agent, key) = key().await.map_err(Failure::unavailable)?;
                 let artifact = event.kind == 45010;
                 let signed = agent
@@ -683,13 +683,14 @@ impl CredentialService {
 
 /// Whether the operation policy lets a caller bound to `relay` have `event`
 /// signed. Sensitive kinds are refused outright: there is no approval prompt.
-fn permitted(event: &Unsigned, relay: &str) -> Result<(), Failure> {
+fn permitted(event: &Unsigned, relay: &str, role: policy::Role) -> Result<(), Failure> {
     match policy::classify(
         event.kind,
         &event.tags,
         event.created_at,
         unix_now()?,
         relay,
+        role,
     ) {
         policy::Verdict::Sign => Ok(()),
         policy::Verdict::Deny(reason) => Err(Failure::new("denied", &reason)),
@@ -948,8 +949,14 @@ pub(crate) fn credential_pair_answer(
     service: tauri::State<'_, CredentialService>,
     id: String,
     approve: bool,
+    posting: bool,
 ) {
-    service.0.pairings.answer(&id, approve);
+    let answer = if approve {
+        pairing::Answer::Approved { posting }
+    } else {
+        pairing::Answer::Declined
+    };
+    service.0.pairings.answer(&id, answer);
 }
 
 #[tauri::command]

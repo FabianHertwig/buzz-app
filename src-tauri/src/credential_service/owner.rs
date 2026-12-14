@@ -1,6 +1,8 @@
 //! Paired tools: `pair`, and requests made with a paired token, which act as
-//! the human under the same operation policy as an agent's.
+//! the human under the same operation policy as an agent's, except that
+//! posting needs the grant its approval gave.
 use super::pairing::{Approver, Human, Record, SIGN_IN_AGAIN};
+use super::policy::Role;
 use super::{digest, on_relay, permitted, unsupported};
 use super::{full_budgets, spend, CredentialService, Failure, Unsigned};
 use crate::identity::EventTemplate;
@@ -125,7 +127,13 @@ impl CredentialService {
             ("get_public_key", []) => Ok(pubkey.to_owned()),
             ("sign_event", [event]) => {
                 let event = Unsigned::parse(event, pubkey)?;
-                permitted(&event, &record.relay)?;
+                permitted(
+                    &event,
+                    &record.relay,
+                    Role::Owner {
+                        posting: record.posting,
+                    },
+                )?;
                 bounded(event.kind, &event.content, &event.tags)
                     .map_err(|error| Failure::new("invalid_request", &error))?;
                 let limit = signing_limit(event.kind);

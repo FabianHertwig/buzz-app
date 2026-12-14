@@ -1,4 +1,4 @@
-use super::policy::{classify, Verdict};
+use super::policy::{classify, Role, Verdict};
 use super::*;
 use crate::federated_identity::{agent::AgentTokens, FederatedIdentity};
 use buzz_agent_controller::{AppAgent, Secret};
@@ -834,7 +834,7 @@ async fn auth_proofs_are_signed_only_for_its_community_and_now() {
 #[test]
 fn the_policy_binds_each_proof_to_the_community() {
     let tags = |value: Value| serde_json::from_value::<Vec<Vec<String>>>(value).unwrap();
-    let verdict = |kind, value, at| classify(kind, &tags(value), at, NOW, RELAY);
+    let verdict = |kind, value, at| classify(kind, &tags(value), at, NOW, RELAY, Role::Agent);
     // NIP-42: its relay, one challenge.
     assert_eq!(
         verdict(
@@ -961,20 +961,23 @@ fn the_policy_binds_each_proof_to_the_community() {
         ["u", "http://localhost:3000/events"],
         ["method", "POST"]
     ]));
-    assert_eq!(classify(27235, &tags_for, NOW, NOW, local), Verdict::Sign);
+    assert_eq!(
+        classify(27235, &tags_for, NOW, NOW, local, Role::Agent),
+        Verdict::Sign
+    );
     let tags_for = tags(json!([
         ["u", "http://localhost:3001/events"],
         ["method", "POST"]
     ]));
     assert!(matches!(
-        classify(27235, &tags_for, NOW, NOW, local),
+        classify(27235, &tags_for, NOW, NOW, local, Role::Agent),
         Verdict::Deny(_)
     ));
 }
 
 #[test]
 fn every_kind_has_one_class() {
-    let classes = |kind| classify(kind, &[], NOW, NOW, RELAY);
+    let classes = |kind| classify(kind, &[], NOW, NOW, RELAY, Role::Agent);
     for kind in [
         7, 9, 30174, 20001, 24200, 40002, 40010, 40011, 41010, 45010, 46020, 1621,
     ] {

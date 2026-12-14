@@ -1,3 +1,4 @@
+use super::super::pairing::Answer;
 use super::*;
 use crate::federated_identity::testing;
 use std::sync::atomic::Ordering;
@@ -35,12 +36,20 @@ async fn asked(notices: &Arc<Mutex<Vec<Notice>>>) -> String {
     panic!("no pairing request reached the page");
 }
 
-/// Pairs and approves; the paired token.
+const POSTING: Answer = Answer::Approved { posting: true };
+const NOT_POSTING: Answer = Answer::Approved { posting: false };
+
+/// Pairs and approves with the posting grant; the paired token.
 async fn paired(fixture: &Fixture) -> String {
+    paired_with(fixture, POSTING).await
+}
+
+/// Pairs and approves as `answer`; the paired token.
+async fn paired_with(fixture: &Fixture, answer: Answer) -> String {
     let service = fixture.service.clone();
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, answer);
     let (status, reply) = pairing.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{reply}");
     let result: Value = serde_json::from_str(reply["result"].as_str().unwrap()).unwrap();
@@ -81,7 +90,7 @@ async fn a_declined_pairing_is_denied_and_saves_nothing() {
     let service = fixture.service.clone();
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, false);
+    fixture.service.0.pairings.answer(&id, Answer::Declined);
     assert_eq!(
         error(&pairing.await.unwrap()),
         (StatusCode::FORBIDDEN, "denied")
@@ -170,7 +179,7 @@ async fn an_unanswered_pairing_needs_approval_and_closes_its_prompt() {
         .iter()
         .any(|notice| matches!(notice, Notice::Closed(closed) if *closed == id)));
     // A late answer issues nothing.
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     assert!(fixture.keychain.value.lock().unwrap().is_none());
 }
 
@@ -185,7 +194,7 @@ async fn one_request_waits_at_a_time_and_three_per_window() {
         error(&second),
         (StatusCode::TOO_MANY_REQUESTS, "rate_limited")
     );
-    fixture.service.0.pairings.answer(&id, false);
+    fixture.service.0.pairings.answer(&id, Answer::Declined);
     first.await.unwrap();
     // Paused only now: the human's key is read off this runtime, and while a
     // request waits that idle time would jump its clock past the approval.
@@ -221,7 +230,7 @@ async fn a_pairing_without_a_relay_uses_the_open_community() {
     let service = fixture.service.clone();
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     let (status, reply) = pairing.await.unwrap();
     assert_eq!(status, StatusCode::OK, "{reply}");
     let result: Value = serde_json::from_str(reply["result"].as_str().unwrap()).unwrap();
@@ -440,7 +449,7 @@ async fn a_keychain_failure_issues_nothing_and_keeps_rows() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     };
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     let reply = pairing.await.unwrap();
     assert_eq!(error(&reply).1, "unavailable");
     assert!(reply.1["result"].as_str().unwrap().is_empty());
@@ -486,6 +495,100 @@ async fn a_paired_token_signs_only_what_the_policy_allows() {
     assert_eq!(error(&reply), (StatusCode::FORBIDDEN, "denied"));
     let message = reply.1["message"].as_str().unwrap();
     assert!(message.contains("can't be signed by a local tool"));
+}
+
+const POSTING_KINDS: [u16; 8] = [7, 9, 1621, 30023, 40100, 43001, 45002, 46020];
+const NON_POSTING_KINDS: [u16; 6] = [20001, 24200, 30078, 30174, 30315, 41010];
+
+async fn signs(fixture: &Fixture, token: &str, kind: u16) -> (StatusCode, Value) {
+    ask(
+        fixture,
+        token,
+        "sign_event",
+        &[&unsigned(kind, json!([]), now())],
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_pairing_approved_without_the_grant_signs_no_posting_kind() {
+    let fixture = fixture();
+    let token = paired_with(&fixture, NOT_POSTING).await;
+    for kind in POSTING_KINDS {
+        let reply = signs(&fixture, &token, kind).await;
+        assert_eq!(error(&reply), (StatusCode::FORBIDDEN, "denied"), "{kind}");
+        let message = reply.1["message"].as_str().unwrap();
+        assert!(message.contains(&format!("Kind {kind} isn't signed for tools paired as you")));
+        assert!(message.contains("\"Can post as you\""));
+    }
+    for kind in NON_POSTING_KINDS {
+        let reply = signs(&fixture, &token, kind).await;
+        assert_eq!(reply.0, StatusCode::OK, "{kind}: {}", reply.1);
+    }
+    let reply = signs(&fixture, &token, 0).await;
+    assert!(reply.1["message"]
+        .as_str()
+        .unwrap()
+        .contains("can't be signed by a local tool"));
+}
+
+#[tokio::test]
+async fn a_pairing_approved_with_the_grant_signs_posting_kinds() {
+    let fixture = fixture();
+    let token = paired_with(&fixture, POSTING).await;
+    for kind in POSTING_KINDS {
+        let reply = signs(&fixture, &token, kind).await;
+        assert_eq!(reply.0, StatusCode::OK, "{kind}: {}", reply.1);
+    }
+}
+
+#[tokio::test]
+async fn the_grant_is_saved_with_the_pairing_and_listed() {
+    let fixture = fixture();
+    paired_with(&fixture, NOT_POSTING).await;
+    paired_with(&fixture, POSTING).await;
+    let saved: Vec<Value> =
+        serde_json::from_slice(fixture.keychain.value.lock().unwrap().as_ref().unwrap()).unwrap();
+    let granted: Vec<_> = saved
+        .iter()
+        .map(|record| record["posting"].clone())
+        .collect();
+    assert_eq!(granted, [json!(false), json!(true)]);
+    let listed = fixture.service.0.pairings.list().await.unwrap();
+    let listed: Vec<_> = listed
+        .iter()
+        .map(|tool| serde_json::to_value(tool).unwrap()["posting"].clone())
+        .collect();
+    assert_eq!(listed, [json!(false), json!(true)]);
+}
+
+/// Pairings saved before the grant existed carry no `posting`, and keep
+/// posting; a saved refusal stays one.
+#[tokio::test]
+async fn pairings_saved_before_the_grant_keep_posting_across_a_restart() {
+    let fixture = fixture();
+    let before = paired_with(&fixture, POSTING).await;
+    let refused = paired_with(&fixture, NOT_POSTING).await;
+    let mut saved: Vec<Value> =
+        serde_json::from_slice(fixture.keychain.value.lock().unwrap().as_ref().unwrap()).unwrap();
+    saved[0].as_object_mut().unwrap().remove("posting");
+    *fixture.keychain.value.lock().unwrap() = Some(serde_json::to_vec(&saved).unwrap());
+    drop(fixture.service);
+    let restarted = Fixture {
+        service: service_over(
+            &fixture.host,
+            &fixture.identity,
+            &fixture.keychain,
+            &fixture.notices,
+            IdentityHost::fixture(),
+        ),
+        ..fixture
+    };
+    assert_eq!(signs(&restarted, &before, 9).await.0, StatusCode::OK);
+    assert_eq!(
+        error(&signs(&restarted, &refused, 9).await),
+        (StatusCode::FORBIDDEN, "denied")
+    );
 }
 
 /// A paired tool's Canvas is bounded as an agent's is: by its content, then
@@ -708,7 +811,7 @@ async fn an_approval_saved_during_a_revoke_all_returns_no_token() {
     let service = fixture.service.clone();
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
         .await
         .unwrap();
@@ -737,7 +840,7 @@ async fn an_approval_saved_during_a_community_removal_returns_no_token() {
     let service = fixture.service.clone();
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
         .await
         .unwrap();
@@ -780,7 +883,7 @@ async fn an_approval_after_a_revoke_all_saves_nothing() {
     let pairing = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
     fixture.service.clear_pairings().await.unwrap();
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     assert_eq!(error(&pairing.await.unwrap()).1, "denied");
     assert!(fixture.keychain.value.lock().unwrap().is_none());
 }
@@ -1103,7 +1206,7 @@ async fn a_saved_community_matches_as_a_whole_normalized_url() {
             async move { pair_request(&service, &[CLIENT, "WSS://Relay.Example:443/"]).await },
         );
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, false);
+    fixture.service.0.pairings.answer(&id, Answer::Declined);
     assert_eq!(
         pairing.await.unwrap().1["message"],
         "Pairing was declined in Buzz"
@@ -1139,7 +1242,7 @@ async fn removing_the_community_declines_the_waiting_request() {
         .unwrap()
         .iter()
         .any(|notice| matches!(notice, Notice::Closed(closed) if *closed == id)));
-    fixture.service.0.pairings.answer(&id, true);
+    fixture.service.0.pairings.answer(&id, POSTING);
     assert!(fixture.keychain.value.lock().unwrap().is_none());
 }
 
@@ -1160,7 +1263,7 @@ async fn the_caller_is_looked_up_only_for_a_request_that_is_asked() {
     let ready = || fixture.service.human();
     let limited = pairings.pair(CLIENT, RELAY, unlooked, ready).await;
     assert_eq!(limited.err().unwrap().code, "rate_limited");
-    pairings.answer(&id, false);
+    pairings.answer(&id, Answer::Declined);
     waiting.await.unwrap();
 }
 
@@ -1174,7 +1277,7 @@ async fn a_removal_left_nothing_waiting(fixture: &Fixture, code: &str) {
     let service = fixture.service.clone();
     let next = tokio::spawn(async move { pair_request(&service, &[CLIENT, RELAY]).await });
     let id = asked(&fixture.notices).await;
-    fixture.service.0.pairings.answer(&id, false);
+    fixture.service.0.pairings.answer(&id, Answer::Declined);
     let (status, reply) = next.await.unwrap();
     assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
     assert_eq!(reply["message"], "Pairing was declined in Buzz");

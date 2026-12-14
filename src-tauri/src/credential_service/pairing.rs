@@ -40,6 +40,14 @@ pub(crate) struct Record {
     pub(crate) created: u64,
     pub(crate) last_used: u64,
     pub(crate) approved_by: Approver,
+    /// Whether it may have posting kinds signed as the human. Records saved
+    /// before the grant existed lack it, and keep posting.
+    #[serde(default = "granted")]
+    pub(crate) posting: bool,
+}
+
+fn granted() -> bool {
+    true
 }
 
 /// One row of the paired-tools list.
@@ -52,6 +60,14 @@ pub(crate) struct Listed {
     created: u64,
     last_used: u64,
     expires: u64,
+    posting: bool,
+}
+
+/// The human's answer to a pairing request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Answer {
+    Declined,
+    Approved { posting: bool },
 }
 
 /// What the page is told.
@@ -107,7 +123,7 @@ struct State {
     /// When `last_used` last reached the keychain.
     flushed: u64,
     /// The request waiting for the human: its id, relay and answer.
-    pending: Option<(String, String, oneshot::Sender<bool>)>,
+    pending: Option<(String, String, oneshot::Sender<Answer>)>,
     asked: VecDeque<Instant>,
     /// Prompts the page has listening to ask the human; with none, nothing is
     /// asked, since nobody could answer.
@@ -509,8 +525,8 @@ impl Pairings {
                 expires_in: APPROVAL.as_secs(),
             }));
         }
-        match tokio::time::timeout(APPROVAL, answer).await {
-            Ok(Ok(true)) => {}
+        let posting = match tokio::time::timeout(APPROVAL, answer).await {
+            Ok(Ok(Answer::Approved { posting })) => posting,
             Ok(_) if !self.saved(relay)? => return Err(unsaved()),
             Ok(_) => return Err(Failure::new("denied", "Pairing was declined in Buzz")),
             Err(_) => {
@@ -519,7 +535,7 @@ impl Pairings {
                     "Nobody approved the pairing in Buzz in time",
                 ))
             }
-        }
+        };
         match human().await {
             Human::Ready(now) if now == approver => {}
             _ => return Err(Failure::new("denied", "Your Buzz account changed")),
@@ -535,6 +551,7 @@ impl Pairings {
             created: now,
             last_used: now,
             approved_by: approver.clone(),
+            posting,
         };
         let account_changed = || Failure::new("denied", "Your Buzz account changed");
         // Saved only under the generation it was approved in, and returned
@@ -577,7 +594,7 @@ impl Pairings {
     }
 
     /// The human's answer to request `id`; a stale id does nothing.
-    pub(crate) fn answer(&self, id: &str, approve: bool) {
+    pub(crate) fn answer(&self, id: &str, answer: Answer) {
         let pending = {
             let mut state = self.state();
             match &state.pending {
@@ -586,7 +603,7 @@ impl Pairings {
             }
         };
         if let Some((.., send)) = pending {
-            let _ = send.send(approve);
+            let _ = send.send(answer);
         }
     }
 
@@ -621,6 +638,7 @@ impl Pairings {
                 relay: record.relay,
                 created: record.created,
                 last_used: record.last_used,
+                posting: record.posting,
             })
             .collect())
     }
@@ -806,7 +824,7 @@ mod tests {
             .await
             .unwrap();
         assert!(held, "Ask was emitted without the state lock");
-        made.answer(&id, false);
+        made.answer(&id, Answer::Declined);
         assert_eq!(pairing.await.unwrap().err().unwrap().code, "denied");
     }
 }

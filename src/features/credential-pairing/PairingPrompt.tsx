@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
 import { Button } from "../../shared/design-system/ui/Button";
+import { Checkbox } from "../../shared/design-system/ui/Checkbox";
 import {
   answerPairing,
   onPairingEvents,
@@ -21,6 +22,7 @@ export function PairingPrompt({
 }) {
   const [request, setRequest] = useState<PairRequest | null>(null);
   const [left, setLeft] = useState(0);
+  const [posting, setPosting] = useState(false);
   const deny = useRef<HTMLButtonElement>(null);
   const saved = communities.join("\n");
   useEffect(() => {
@@ -39,6 +41,7 @@ export function PairingPrompt({
           return;
         }
         setRequest(next);
+        setPosting(false);
         setLeft(next.expiresIn);
       },
       closed(id) {
@@ -80,7 +83,7 @@ export function PairingPrompt({
   }, [left]);
   if (!request) return null;
   const answer = (approve: boolean) => {
-    void answerPairing(request.id, approve);
+    void answerPairing(request.id, approve, approve && posting);
     setRequest(null);
   };
   return (
@@ -91,7 +94,7 @@ export function PairingPrompt({
           <strong>{request.relay}</strong>
         </>
       }
-      description="It can post and read as you. It can’t change your profile, contacts or memberships."
+      description="It can read as you. It can’t change your profile, contacts or memberships."
       initialFocus={deny}
       onClose={() => answer(false)}
       actions={
@@ -111,6 +114,12 @@ export function PairingPrompt({
             ? `Requested by ${request.process}`
             : "Requested by an unknown process"}
         </p>
+        <Checkbox
+          checked={posting}
+          onCheckedChange={setPosting}
+          label="Can post as you"
+          description="Lets it send messages, reactions and other posts that appear as written by you."
+        />
         <p className="text-muted" role="timer" aria-live="off">
           Expires in {left} s
         </p>

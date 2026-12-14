@@ -22,6 +22,7 @@ let tools = [
     created: now - 12 * day,
     lastUsed: now - day,
     expires: now + 29 * day,
+    posting: true,
   },
   {
     id: "p2",
@@ -30,6 +31,7 @@ let tools = [
     created: now - 3 * day,
     lastUsed: now - 3 * day,
     expires: now + 27 * day,
+    posting: false,
   },
 ];
 // `release-notes` refuses to be revoked, to show the failure path. The mock
