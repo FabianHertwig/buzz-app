@@ -13,6 +13,8 @@ export type ModelProxyRequest = ModelProxyScope &
   Readonly<{
     path: string;
     body: string;
+    /** Schemas for the session bound by the harness. */
+    mcpTools?: readonly unknown[];
   }>;
 /** A complete local response. Credentials and upstream headers stay with Buzz. */
 export type ModelProxyResponse = Readonly<{

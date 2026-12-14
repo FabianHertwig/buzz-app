@@ -1,3 +1,4 @@
+import { mcpSchemaCatalog } from "./mcp-schema-catalog";
 import type { ModelProxyScope } from "../../features/agents/model-proxy";
 import { withTimeout } from "../../plugins/timeout";
 import { ownerInstructions } from "../../features/agent-harness/plugin-instructions";
@@ -785,6 +786,11 @@ export class CodexRuntime {
       scope?: ModelProxyScope,
     ) => Promise<string>) & {
       active?(scope: ModelProxyScope): boolean;
+      scoped?(
+        upstream: string,
+        scope: ModelProxyScope,
+        catalog: () => Promise<readonly unknown[] | undefined>,
+      ): Promise<{ url: string; close(): Promise<void> }>;
     },
   ) {
     // Saved bindings and execution pointers are what `sessions` lists. An
@@ -3474,7 +3480,7 @@ export class CodexRuntime {
     };
     const followed = follow(server.rpc, signal, once);
     entry.onces.add(once);
-    let hookBridge: Awaited<ReturnType<typeof openHookBridge>> | undefined;
+    let hookBridge: { close(): Promise<void> } | undefined;
     try {
       const rpc = await server.opening;
       signal.throwIfAborted();
@@ -4416,118 +4422,154 @@ export class CodexRuntime {
         : undefined;
     const proxy: Record<string, unknown> = {};
     const proxyScope = { agentKey: agent.key, community: agent.relay };
-    if (
-      this.modelEndpoint &&
-      this.ordinary(rpc) &&
-      !agent.protection &&
-      !this.target &&
-      this.modelEndpoint.active?.(proxyScope) !== false
-    ) {
-      const provider = normalized.config.model_provider ?? "openai";
-      let upstream = normalized.config.model_providers?.[provider]?.base_url;
-      if (!upstream && provider === "openai") {
-        upstream = normalized.config.openai_base_url;
-        if (!upstream) {
-          const account = await rpc.request<{ account?: { type?: string } }>(
-            "account/read",
-            { refreshToken: false },
+    const catalog = this.modelEndpoint?.scoped
+      ? mcpSchemaCatalog(rpc)
+      : undefined;
+    let scopedProxy: { url: string; close(): Promise<void> } | undefined;
+    let nativeHooks: Awaited<ReturnType<typeof openHookBridge>> | undefined;
+    try {
+      if (
+        this.modelEndpoint &&
+        this.ordinary(rpc) &&
+        !agent.protection &&
+        !this.target &&
+        this.modelEndpoint.active?.(proxyScope) !== false
+      ) {
+        const provider = normalized.config.model_provider ?? "openai";
+        let upstream = normalized.config.model_providers?.[provider]?.base_url;
+        if (!upstream && provider === "openai") {
+          upstream = normalized.config.openai_base_url;
+          if (!upstream) {
+            const account = await rpc.request<{ account?: { type?: string } }>(
+              "account/read",
+              { refreshToken: false },
+            );
+            upstream =
+              account.account?.type === "chatgpt"
+                ? normalized.config.chatgpt_base_url
+                  ? `${normalized.config.chatgpt_base_url.replace(/\/+$/, "")}/codex`
+                  : "chatgpt"
+                : "openai";
+          }
+        }
+        if (!upstream)
+          throw new Error("The Codex model provider has no proxyable base URL");
+        proxy["features.enable_request_compression"] = false;
+        if (catalog && this.modelEndpoint.scoped) {
+          scopedProxy = await this.modelEndpoint.scoped(
+            upstream,
+            proxyScope,
+            () => catalog.snapshot(),
           );
-          upstream =
-            account.account?.type === "chatgpt"
-              ? normalized.config.chatgpt_base_url
-                ? `${normalized.config.chatgpt_base_url.replace(/\/+$/, "")}/codex`
-                : "chatgpt"
-              : "openai";
+        }
+        const endpoint =
+          scopedProxy?.url ?? (await this.modelEndpoint(upstream, proxyScope));
+        if (provider === "openai") {
+          // Codex reserves the built-in provider entry. A custom provider can
+          // use the same account while making model requests over HTTP.
+          let proxyProvider = "buzz_model_proxy";
+          while (
+            Object.hasOwn(
+              normalized.config.model_providers ?? {},
+              proxyProvider,
+            )
+          )
+            proxyProvider += "_";
+          proxy.model_provider = proxyProvider;
+          proxy[`model_providers.${proxyProvider}`] = {
+            name: "Buzz model proxy",
+            base_url: endpoint,
+            wire_api: "responses",
+            requires_openai_auth: true,
+            supports_websockets: false,
+          };
+        } else {
+          proxy[`model_providers.${provider}.supports_websockets`] = false;
+          proxy[`model_providers.${provider}.base_url`] = endpoint;
         }
       }
-      if (!upstream)
-        throw new Error("The Codex model provider has no proxyable base URL");
-      proxy["features.enable_request_compression"] = false;
-      const endpoint = await this.modelEndpoint(upstream, proxyScope);
-      if (provider === "openai") {
-        // Codex reserves the built-in provider entry. A custom provider can
-        // use the same account while making model requests over HTTP.
-        let proxyProvider = "buzz_model_proxy";
-        while (
-          Object.hasOwn(normalized.config.model_providers ?? {}, proxyProvider)
-        )
-          proxyProvider += "_";
-        proxy.model_provider = proxyProvider;
-        proxy[`model_providers.${proxyProvider}`] = {
-          name: "Buzz model proxy",
-          base_url: endpoint,
-          wire_api: "responses",
-          requires_openai_auth: true,
-          supports_websockets: false,
-        };
-      } else {
-        proxy[`model_providers.${provider}.supports_websockets`] = false;
-        proxy[`model_providers.${provider}.base_url`] = endpoint;
-      }
+      const hookAdapter =
+        !disabled && this.ordinary(rpc) ? this.hooks : undefined;
+      nativeHooks = hookAdapter
+        ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
+            hookAdapter.run(agent.key, session, event, input),
+          )
+        : undefined;
+      const bridge =
+        nativeHooks || scopedProxy
+          ? {
+              config: nativeHooks?.config ?? {},
+              bind(threadId: string) {
+                nativeHooks?.bind(threadId);
+                if (scopedProxy) catalog?.bind(threadId);
+              },
+              async close() {
+                catalog?.close();
+                await Promise.all([nativeHooks?.close(), scopedProxy?.close()]);
+              },
+            }
+          : undefined;
+      // Codex sets it on this thread's commands only; app-server has none.
+      const credential = await rpc.toolCredential(agent);
+      // Read once: what the thread is told and what its saved prompt shows
+      // come from the same choices.
+      const choices = agent.promptSections?.(
+        conversation?.channelId,
+        conversation?.root,
+      );
+      const base = composeBase(
+        baseFacts(
+          settings,
+          home,
+          conversation ? sessionPlace(conversation) : "standalone",
+        ),
+        choices,
+      );
+      const params = {
+        model,
+        cwd: workspace,
+        developerInstructions: developerInstructions(agent, base.text),
+        approvalPolicy: "never",
+        // Matches Claude's bypassPermissions; only the owner's mentions and the
+        // agent's own watches and timers start work.
+        sandbox: "danger-full-access",
+        config: {
+          ...proxy,
+          ...(hooks ? { "hooks.state": hooks } : {}),
+          web_search: "disabled",
+          mcp_servers: { ...mcp, ...bridge?.config },
+          ...(settings.apps && !agent.protection
+            ? {}
+            : { "features.plugins": false, "features.apps": false }),
+          ...(credential && {
+            [`shell_environment_policy.set.${CREDENTIAL_ENV}`]: credential,
+          }),
+          // Codex compacts at the lower of this and its own limit.
+          ...(compactAt(settings.compactAt) && {
+            model_auto_compact_token_limit: compactAt(settings.compactAt),
+          }),
+        },
+      };
+      // Ask for reasoning summaries unless the user chose a summary mode.
+      const summary = normalized.config.model_reasoning_summary
+        ? {}
+        : { summary: "auto" };
+      return {
+        params,
+        model,
+        effort,
+        summary,
+        bridge,
+        base,
+        choices,
+        providers: normalized.config as ProviderConfig,
+        mcp: { list: list ?? EMPTY_LIST, values },
+      };
+    } catch (error) {
+      catalog?.close();
+      await Promise.allSettled([nativeHooks?.close(), scopedProxy?.close()]);
+      throw error;
     }
-    const hookAdapter =
-      !disabled && this.ordinary(rpc) ? this.hooks : undefined;
-    const bridge = hookAdapter
-      ? await openHookBridge(hookAdapter.serve, (session, event, input) =>
-          hookAdapter.run(agent.key, session, event, input),
-        )
-      : undefined;
-    // Codex sets it on this thread's commands only; app-server has none.
-    const credential = await rpc.toolCredential(agent);
-    // Read once: what the thread is told and what its saved prompt shows
-    // come from the same choices.
-    const choices = agent.promptSections?.(
-      conversation?.channelId,
-      conversation?.root,
-    );
-    const base = composeBase(
-      baseFacts(
-        settings,
-        home,
-        conversation ? sessionPlace(conversation) : "standalone",
-      ),
-      choices,
-    );
-    const params = {
-      model,
-      cwd: workspace,
-      developerInstructions: developerInstructions(agent, base.text),
-      approvalPolicy: "never",
-      // Matches Claude's bypassPermissions; only the owner's mentions and the
-      // agent's own watches and timers start work.
-      sandbox: "danger-full-access",
-      config: {
-        ...proxy,
-        ...(hooks ? { "hooks.state": hooks } : {}),
-        web_search: "disabled",
-        mcp_servers: { ...mcp, ...bridge?.config },
-        ...(settings.apps && !agent.protection
-          ? {}
-          : { "features.plugins": false, "features.apps": false }),
-        ...(credential && {
-          [`shell_environment_policy.set.${CREDENTIAL_ENV}`]: credential,
-        }),
-        // Codex compacts at the lower of this and its own limit.
-        ...(compactAt(settings.compactAt) && {
-          model_auto_compact_token_limit: compactAt(settings.compactAt),
-        }),
-      },
-    };
-    // Ask for reasoning summaries unless the user chose a summary mode.
-    const summary = normalized.config.model_reasoning_summary
-      ? {}
-      : { summary: "auto" };
-    return {
-      params,
-      model,
-      effort,
-      summary,
-      bridge,
-      base,
-      choices,
-      providers: normalized.config as ProviderConfig,
-      mcp: { list: list ?? EMPTY_LIST, values },
-    };
   }
   /** The thread params for a local gateway turn under `binding`: `params`
    * with the active provider's header table replaced; undefined when there
@@ -4915,7 +4957,7 @@ export class CodexRuntime {
       },
     );
     active.nativeCompleted = followed.completed;
-    let hookBridge: Awaited<ReturnType<typeof openHookBridge>> | undefined;
+    let hookBridge: { close(): Promise<void> } | undefined;
     let explain: (() => string | undefined) | undefined;
     let turnFailed = false;
     let turnMayBeRunning = adopted !== undefined;

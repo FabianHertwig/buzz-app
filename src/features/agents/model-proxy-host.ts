@@ -30,6 +30,23 @@ export function modelProxyEndpoints(ctx: Context, harness: string) {
     return opening;
   };
   return Object.assign(endpoint, {
+    async scoped(
+      upstream: string,
+      scope: ModelProxyScope,
+      catalog: () => Promise<readonly unknown[] | undefined>,
+    ) {
+      const serve = ctx.host.serveModelProxy?.bind(ctx.host);
+      if (!serve) throw new Error("This Buzz host cannot serve model proxies");
+      return serve(upstream, async ({ path, body }) => {
+        const mcpTools = await catalog().catch(() => undefined);
+        return ctx.agents.dispatchModelProxy(harness, {
+          path,
+          body,
+          ...scope,
+          ...(mcpTools ? { mcpTools } : {}),
+        });
+      });
+    },
     active: (scope?: ModelProxyScope) =>
       ctx.agents.hasModelProxy?.(harness, scope) === true,
   });
