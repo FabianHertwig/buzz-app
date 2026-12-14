@@ -109,6 +109,10 @@ export type ClaudeLaunch = Readonly<{
   resume?: string;
   /** The id a new session takes, so it is known before its first turn. */
   sessionId?: string;
+  /** With `resume` and `sessionId`: leaves the saved session as it is and
+   * starts session `sessionId` as a copy of it that ends at this assistant
+   * record's uuid. */
+  forkAt?: string;
   /** The in-process MCP server's tools. */
   tools?: ToolServer;
   hook?: ClaudeHook;
@@ -358,6 +362,10 @@ export class ClaudeProcess {
   ) {
     launch.protection?.gate.assertAvailable();
     const security = launch.protection;
+    const fork =
+      launch.resume && launch.sessionId && launch.forkAt
+        ? { id: launch.sessionId, at: launch.forkAt }
+        : undefined;
     const pinned =
       security || launch.pinned
         ? await protectedRuntime(launch.platform)
@@ -443,6 +451,15 @@ export class ClaudeProcess {
             : []),
           ...(launch.effort ? ["--effort", launch.effort] : []),
           ...(launch.resume ? ["--resume", launch.resume] : []),
+          ...(fork
+            ? [
+                "--fork-session",
+                "--resume-session-at",
+                fork.at,
+                "--session-id",
+                fork.id,
+              ]
+            : []),
           ...(!launch.resume && launch.sessionId
             ? ["--session-id", launch.sessionId]
             : []),
@@ -550,7 +567,7 @@ export class ClaudeProcess {
       void process.exited.then(() => file.remove().catch(() => undefined));
     claude = new ClaudeProcess(
       process,
-      launch.resume ?? launch.sessionId,
+      fork?.id ?? launch.resume ?? launch.sessionId,
       launch.tools,
       launch.model,
       launch.hook,

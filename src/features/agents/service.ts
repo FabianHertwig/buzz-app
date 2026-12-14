@@ -4863,6 +4863,53 @@ export class AgentsService extends Service implements Agents {
     });
   }
 
+  canForkSession(key: AgentKey, place: SessionPlace) {
+    const agent = this.agent(key);
+    const type = agent && this.types().find((kind) => kind.key === agent.type);
+    return (
+      !!type?.sessionControls?.fork &&
+      !agent?.protection &&
+      this.sessionState(key, place) !== "unavailable"
+    );
+  }
+  async forkSession(
+    key: AgentKey,
+    source: SessionPlace,
+    target: SessionPlace,
+    event: string,
+  ) {
+    const shown = () => this.state.agents.find((agent) => agent.key === key);
+    const agent = shown();
+    const type = agent && this.types().find((kind) => kind.key === agent.type);
+    if (!agent || !type || !this.canForkSession(key, source))
+      throw new Error("This agent's sessions cannot be copied here.");
+    if (!/^[0-9a-f]{64}$/.test(event))
+      throw new Error("A session is copied up to a message, named by its id");
+    // The copy holds what the agent read where it worked. Only its owner's
+    // own Solo chat takes it, as the owner can already read its sessions.
+    const reads = ownerReads(this.relay(key), pubkeyOf(key));
+    if (
+      !(await reads?.soloChat(
+        agent.owner,
+        target.channelId,
+        new AbortController().signal,
+      ))
+    )
+      throw new Error("A session is copied only to the owner's own Solo chat");
+    await runnersOf(this).control(key, async () => {
+      const current = shown();
+      const fork = type.sessionControls?.fork;
+      if (current?.type !== agent.type || !this.types().includes(type) || !fork)
+        throw new Error("The agent's harness changed. Try again.");
+      await fork(
+        current,
+        this.sessionPlace(current, type, source),
+        this.sessionPlace(current, type, target),
+        event,
+      );
+    });
+  }
+
   async assignConversationFolder(
     key: AgentKey,
     place: SessionPlace,

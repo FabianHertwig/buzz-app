@@ -4592,6 +4592,55 @@ it("resumes a stopped session on its Buzz session, and New session starts anothe
   f.runtime.dispose();
 });
 
+it("starts another conversation as a copy of a session, cut at the end of a message's turn", async () => {
+  const f = setup();
+  const { root } = threadPair();
+  await f.deliver({ type: "mention", event: root }, dispatched(root.id));
+  await settled(f);
+  const agent = { ...f.agent, config: DEFAULT_CONFIG } as unknown as Agent;
+  const source = { channelId: channel, root: root.id };
+  const target = { channelId: "22222222-2222-4222-8222-222222222222" };
+  const line = (type: string, uuid: string, content: unknown) =>
+    JSON.stringify({ type, uuid, message: { role: type, content } });
+  f.native.readFile.mockImplementation(async () =>
+    Buffer.from(
+      [
+        line(
+          "user",
+          "u1",
+          `<buzz-event>\n${JSON.stringify({ id: root.id })}\n</buzz-event>`,
+        ),
+        line("assistant", "a1", [{ type: "text", text: "hello" }]),
+      ].join("\n"),
+    ),
+  );
+  // A message the session never took in has no turn to end the copy at.
+  await expect(
+    f.runtime.fork(agent, source, target, "f".repeat(64)),
+  ).rejects.toThrow("not in the session's history");
+  await expect(f.runtime.fork(agent, source, source, root.id)).rejects.toThrow(
+    "another conversation",
+  );
+  await f.runtime.fork(agent, source, target, root.id);
+  await expect(f.runtime.fork(agent, source, target, root.id)).rejects.toThrow(
+    "already has a session",
+  );
+  // The copy is the target's to start from: the source resumes as before.
+  const next = message("5", "@Claude again", {
+    tags: [
+      ["h", channel],
+      ["e", root.id, "", "reply"],
+      ["p", self],
+    ],
+  });
+  f.claudes()[0]?.exit(0);
+  await flush();
+  await f.deliver({ type: "mention", event: next }, dispatched(next.id));
+  await settled(f);
+  expect(f.claudes().at(-1)?.options.args).not.toContain("--fork-session");
+  f.runtime.dispose();
+});
+
 it("checks for custom headers in the environment the agent's claude starts with", async () => {
   const f = setup([], { env: onGateway });
   const { root } = threadPair();

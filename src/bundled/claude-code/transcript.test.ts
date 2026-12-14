@@ -25,6 +25,7 @@ import {
   projectName,
   OVERSIZED_READ_MS,
   readLatestTurns,
+  readForkPoint,
   readTranscript,
   TURN_LIMIT,
   withNotices,
@@ -980,6 +981,41 @@ it("merges the agent's other sessions for the thread, oldest turn first", async 
     "unnamed",
     "session-1",
   ]);
+  // A copy made for another conversation opens as this one's sessions do.
+  const apart = await readTranscript(
+    native,
+    "~/.buzz",
+    { ...conversation, elsewhere: new Set(["unnamed"]) },
+    false,
+    signal,
+  );
+  expect(apart?.turns.map((turn) => turn.sessionId)).toEqual([
+    "earlier",
+    "session-1",
+  ]);
+});
+
+it("finds where a saved session is cut for a copy that ends at a message", async () => {
+  clock = 0;
+  const event = "f".repeat(64);
+  const { native } = host({
+    "./-Users-me--buzz/session-1.jsonl": [
+      line(
+        "user",
+        `<buzz-event>\n${JSON.stringify({ id: event, content: "hi" })}\n</buzz-event>`,
+      ),
+      line("assistant", [{ type: "text", text: "hello" }]),
+      line("user", prompt("later")),
+      line("assistant", [{ type: "text", text: "re: later" }]),
+    ].join("\n"),
+  });
+  const signal = new AbortController().signal;
+  const point = (session: string, id: string) =>
+    readForkPoint(native, "~/.buzz", session, id, signal);
+  await expect(point("session-1", event)).resolves.toBe("u2");
+  await expect(point("session-1", "e".repeat(64))).resolves.toBeUndefined();
+  // A session whose file is gone has nothing to copy.
+  await expect(point("deleted", event)).resolves.toBeUndefined();
 });
 
 it("finds a session by its own context, not one quoted in its thread context", async () => {

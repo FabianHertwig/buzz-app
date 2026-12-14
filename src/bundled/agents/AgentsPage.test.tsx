@@ -435,6 +435,8 @@ function setup(
     interrupt: vi.fn(async () => false),
     assignConversationFolder: vi.fn(async () => "/folder"),
     conversationFolder: () => undefined,
+    canForkSession: () => false,
+    forkSession: async () => {},
     setConversationInstructions: vi.fn(async () => {}),
     conversationInstructions: async () => undefined,
     setConversationSections: vi.fn(async () => {}),

@@ -39,6 +39,8 @@ export const claudeRun = (
     state: (agent, place) => runtime.sessionState(agent, place),
     run: (agent, place, action, reset) =>
       runtime.session(agent, place, action, reset),
+    fork: (agent, source, target, event) =>
+      runtime.fork(agent, source, target, event),
     subscribe: (listener) => runtime.subscribe(listener),
   },
   run: async (delivery) => {

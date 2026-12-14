@@ -151,7 +151,11 @@ export function fakeSpawn(
       return index >= 0 ? args[index + 1] : undefined;
     };
     const resume = flag("--resume");
-    const session = resume ?? flag("--session-id") ?? "fresh";
+    // A copy of the resumed session takes the id it is given.
+    const session =
+      (args.includes("--fork-session") ? undefined : resume) ??
+      flag("--session-id") ??
+      "fresh";
     let open = 0;
     let started = false;
     let alive = true;

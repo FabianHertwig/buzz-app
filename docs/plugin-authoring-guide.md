@@ -166,6 +166,26 @@ Use `ctx.agents.registerMentionContext?.({ id, note })` to add a private note wh
 
 An in-memory Retry can read the startup note if the harness never took it or returned it because the prompt did not start. Buzz does not save startup notes, so a turn resumed after a reload has no startup note, even if the reload interrupted it before the harness took the notes. Replies and turns that land in an existing thread skip the hook. Solo chats, DMs, system channels, and channels with an unconfirmed roster or an unknown type also skip it.
 
+Use `ctx.agents.forkSession?.(agent, source, target, eventId)` to start
+another conversation of the owner's local agent from its session in `source`.
+The agent's first turn in `target` continues a copy of that session, ending
+with the turn that message `eventId` began, steered or was posted in, so it
+knows what it knew then and nothing later. The session in `source` is left as
+it is, and the two go on apart. `source` and `target` name conversations as
+session controls do (`{ channelId, root? }`). `target` must be the owner's own
+Solo chat with no session yet; when `ctx.agents.conversationFolder(agent,
+source)` returns a folder, give `target` the same one first with
+`assignConversationFolder`. Only the session is copied: no messages, members,
+Canvas, files or instructions, and both conversations still work in the same
+folder. The copy is kept on this device until that first turn. Check
+`ctx.agents.canForkSession?.(agent, source) === true` before offering it:
+false means the agent's harness cannot copy a session (only Claude Code
+does), the agent is protected or on an execution target, or it runs in another
+copy of Buzz. The call rejects, with a message to show, when a turn is running
+in `source`, `target` already has a session, or the message is not in the
+session's history on this device, which a harness may delete after some
+weeks. Older hosts have neither method.
+
 When the first shown Solo region's source sets `composeWorkspaces: true`, it
 takes over the host's workspace sections: it gets `ui.Workspace`, `ui.Chats`
 and `ui.ChatList` and draws the person's ordinary Solo chats beside its own,

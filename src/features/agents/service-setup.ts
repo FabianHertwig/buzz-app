@@ -47,7 +47,10 @@ export async function setup({
   jev = undefined as ConstructorParameters<typeof TypeSafeKey>[0] | undefined,
   binding = undefined as ((agent: Agent) => ConfigBinding) | undefined,
   sessionControls = undefined as
-    | Pick<NonNullable<AgentType<Config>["sessionControls"]>, "state" | "run">
+    | Pick<
+        NonNullable<AgentType<Config>["sessionControls"]>,
+        "state" | "run" | "fork"
+      >
     | undefined,
   resumes = false,
   invocationRouting = false,

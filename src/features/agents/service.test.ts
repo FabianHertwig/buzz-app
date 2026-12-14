@@ -6195,6 +6195,44 @@ it.each([false, new Error("Custody unavailable")])(
   },
 );
 
+it("copies a session only into the owner's own Solo chat, and only where the harness can", async () => {
+  const fork = vi.fn<
+    NonNullable<NonNullable<AgentType<Config>["sessionControls"]>["fork"]>
+  >(async () => {});
+  const controls = { state: () => "idle" as const, run: async () => {} };
+  const f = await setup({ sessionControls: { ...controls, fork } });
+  await f.service.create({ type: "example/echo", name: "Echo" });
+  const source = { channelId: channel };
+  const target = { channelId: "11111111-1111-4111-8111-111111111111" };
+  const event = "e".repeat(64);
+  await vi.waitFor(() =>
+    expect(f.service.canForkSession(bot, source)).toBe(true),
+  );
+  // Any other channel could show the copied history to other members.
+  await expect(
+    f.service.forkSession(bot, source, target, event),
+  ).rejects.toThrow("only to the owner's own Solo chat");
+  const list = f.session.channels.list();
+  const [row] = list.channels;
+  if (!row) throw new Error("no channel");
+  const solo = { ...row, id: target.channelId, channelType: "solo" as const };
+  vi.spyOn(f.session.channels, "list").mockReturnValue({
+    ...list,
+    channels: [...list.channels, solo],
+  });
+  await expect(
+    f.service.forkSession(bot, source, target, "not an id"),
+  ).rejects.toThrow("named by its id");
+  expect(fork).not.toHaveBeenCalled();
+  await f.service.forkSession(bot, source, target, event);
+  expect(fork).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ key: bot }),
+    source,
+    target,
+    event,
+  );
+});
+
 it("claims an agent as it comes into view, and releases it as it leaves, without waiting for a tick", async () => {
   const { service, native, connect } = await setup();
   await service.create({ type: "example/echo", name: "Echo" });

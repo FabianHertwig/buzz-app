@@ -13,6 +13,7 @@ import {
   type TranscriptItem,
   type TranscriptTurn,
 } from "../../features/agents/activity-transcript";
+import { forkPoint } from "./fork";
 import { readProject, type Start } from "./history";
 import { type ClaudeNative, until } from "./native";
 
@@ -48,6 +49,10 @@ export type Conversation = Readonly<{
   community?: true;
   channelId: string;
   root?: string;
+  /** Sessions saved for the agent's other conversations. One copied from
+   * this conversation's session opens with its first prompt, yet is not this
+   * conversation's to show. */
+  elsewhere?: ReadonlySet<string>;
 }>;
 
 const object = (value: unknown): Json | undefined =>
@@ -630,6 +635,34 @@ async function readSession(
   };
 }
 
+/** Where session `sessionId`, which ran in `workspace`, is cut for a copy
+ * that ends at Buzz event `event` (`forkPoint`). Undefined when this computer
+ * has no file for it, or the event is not in what could be read of it. */
+export async function readForkPoint(
+  native: ClaudeNative,
+  workspace: SessionsPlace,
+  sessionId: string,
+  event: string,
+  signal: AbortSignal,
+) {
+  const project = await workspaceProject(native, workspace, signal);
+  if (!project) return undefined;
+  try {
+    const file = await readSession(
+      native,
+      `./${project}/${sessionId}.jsonl`,
+      signal,
+      (text) => !!forkPoint(text, event),
+    );
+    return forkPoint(file.text, event);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (/no such file/i.test(error instanceof Error ? error.message : ""))
+      return undefined;
+    throw error;
+  }
+}
+
 /** The title Claude Code generated for a session (its latest `ai-title`
  * record), or undefined before it has one. */
 export async function readSessionTitle(
@@ -702,7 +735,10 @@ export async function readTranscript(
     ...(saved ? [saved] : []),
     ...[...starts]
       .filter(([, start]) => indexedFor(start, conversation))
-      .map(([name]) => name),
+      .map(([name]) => name)
+      .filter(
+        (name) => !conversation.elsewhere?.has(name.slice(0, -".jsonl".length)),
+      ),
   ]);
   signal.throwIfAborted();
   const turns: TranscriptTurn[] = [];
