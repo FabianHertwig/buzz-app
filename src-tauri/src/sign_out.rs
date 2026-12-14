@@ -49,7 +49,7 @@ const ALREADY: &str = "Buzz is already signing out.";
 const LINKED: &str = "Erasing is unavailable because a Buzz storage folder is a link or couldn't be checked; nothing was removed";
 const DEV_WIPE: &str = "Erasing is unavailable in development builds because they share agent keys with the installed Buzz";
 const LEFT: &str = "Signed out, but some saved plugin credentials may not have been removed. \
-    Buzz won't try again, and restoring their storage could make them usable.";
+    Buzz won't try again; signing in again or restoring their storage could make them usable.";
 pub(crate) mod legacy_identifier;
 mod recorded;
 // TEMPORARY agents rename: remove after 2026-10-18; see the migration module.
@@ -717,8 +717,9 @@ impl Startup<'_> {
                     (None, false) => Ok(()),
                 });
             }
-            // Named none, because its plugin home couldn't be found then.
-            None => optional(paths.home.as_ref().map(drop).map_err(Clone::clone)),
+            // Named none, because its plugin home couldn't be found then, so
+            // nothing says which home's credentials remain.
+            None => optional(Err(secret_vault::Error::Invalid("plugin home"))),
         }
         if let Some(choices) = native {
             finish(

@@ -2670,12 +2670,12 @@ fn a_plugin_home_that_cant_be_found_is_left_out_of_a_sign_out() {
     );
     sign_out_as(&paths, PLAIN, Some(OWNER_A));
     assert!(matches!(intent(&paths), Some(Some(owed)) if owed.home.is_none()));
-    // A launch that still can't find it can't tell what remains.
+    // Even a launch that finds it can't tell which home the sign-out meant.
+    paths.home = found;
     let instance = boot(&paths, no_agents, |_| Ok(())).unwrap();
     assert_eq!(instance.warning(), Some(LEFT));
     assert_eq!(intent(&paths), None);
     drop(instance);
-    paths.home = found;
     assert!(keys.has(OWNER_A));
     assert_eq!(read_saved(&paths, OWNER_A).unwrap(), SAVED_VALUE);
 }
