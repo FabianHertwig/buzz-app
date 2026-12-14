@@ -221,6 +221,6 @@ it("shows a mentioned profile's safe avatar in plain reference text and keeps th
     "https://example.org/ada.png?small",
   );
   expect(bo?.querySelector("img")).toBeNull();
-  expect(bo?.querySelector("svg")).not.toBeNull();
+  expect(bo).toHaveTextContent("@Bo");
   expect(media).toHaveBeenCalledWith("https://example.org/ada.png", "small");
 });

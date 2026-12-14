@@ -519,12 +519,12 @@ it("shows each line's resolved mentions as chips, keeping the hit's highlight", 
   });
   const lines = [...document.querySelectorAll(".search-peek-text")];
   expect(lines.map((line) => line.textContent)).toEqual([
-    "ping tomb",
-    "tomb the hit",
+    "ping @tomb",
+    "@tomb the hit",
   ]);
   expect(
     lines.map((line) => line.querySelector("[data-mention-kind]")?.textContent),
-  ).toEqual(["tomb", "tomb"]);
+  ).toEqual(["@tomb", "@tomb"]);
   expect(lines[1]?.querySelector("mark.search-match")).toHaveTextContent("hit");
   expect(session.profiles.ensure).toHaveBeenCalledWith(
     expect.arrayContaining(["author", tomb]),

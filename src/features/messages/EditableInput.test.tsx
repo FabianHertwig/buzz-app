@@ -1005,7 +1005,7 @@ it.each([
     );
     expect(sent.container.querySelector("em")).toHaveTextContent("!");
     expect(sent.container).toHaveTextContent(
-      `Honey*!${suffix}${collision ? "Honey" : ""}`.trim(),
+      `@Honey*!${suffix}${collision ? "@Honey" : ""}`.trim(),
     );
   },
 );
@@ -1033,7 +1033,7 @@ it("keeps source offsets when a raw span has both a leading star and a star-suff
   expect(
     [...sent.container.querySelectorAll("em")].map((el) => el.textContent),
   ).toEqual(["b", "!"]);
-  expect(sent.container).toHaveTextContent("ab* see Honey*!c Honey");
+  expect(sent.container).toHaveTextContent("ab* see @Honey*!c @Honey");
 });
 
 it("preserves italic punctuation immediately before a signed mention", async () => {
@@ -1049,7 +1049,7 @@ it("preserves italic punctuation immediately before a signed mention", async () 
   expect(sent.container.querySelector("em")).toHaveTextContent("!");
   fireEvent.click(sent.getByRole("button", { name: "View Honey profile" }));
   expect(sent.open).toHaveBeenLastCalledWith(profileTarget(honey.pubkey));
-  expect(sent.container).toHaveTextContent("a!Honey");
+  expect(sent.container).toHaveTextContent("a!@Honey");
 });
 
 it("converts a span typed on a heading line, which the timeline renders as a heading", async () => {

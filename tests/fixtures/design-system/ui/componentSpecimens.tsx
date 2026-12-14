@@ -99,6 +99,7 @@ import { TypingDots } from "../../../../src/shared/design-system/ui/TypingDots";
 import {
   InlineChip,
   InlineChipFrame,
+  InlineChipLabel,
 } from "../../../../src/shared/design-system/ui/InlineChip";
 import { Button } from "../../../../src/shared/design-system/ui/Button";
 import { IconButton } from "../../../../src/shared/design-system/ui/IconButton";
@@ -1978,6 +1979,7 @@ function InlineChipSpecimen() {
         label="States"
         code={`<InlineChipFrame as="button" kind="plugin" data-popup-open="" … />
 <InlineChip address={CHIP_PERSON} muted="Not in this channel" />
+<InlineChipFrame kind="person" self label={<InlineChipLabel kind="person" face={…} />} />
 <InlineChip address={CHIP_UNRESOLVED} />
 <InlineChip
   address={{ kind: "agent", id: "pending-1" }}
@@ -1996,6 +1998,20 @@ function InlineChipSpecimen() {
             <Specimen prop='muted: "Not in this channel"'>
               <InlineChip address={CHIP_PERSON} muted="Not in this channel" />
             </Specimen>
+            <Specimen prop="self">
+              <InlineChipFrame
+                kind="person"
+                state="resolved"
+                self
+                label={
+                  <InlineChipLabel
+                    kind="person"
+                    face={{ label: "You", loading: false, resolved: true }}
+                  />
+                }
+                aria-label="Person You"
+              />
+            </Specimen>
             <Specimen prop='state: "unresolved"'>
               <InlineChip address={CHIP_UNRESOLVED} />
             </Specimen>
@@ -2008,9 +2024,10 @@ function InlineChipSpecimen() {
             </Specimen>
           </div>
           <p className="max-w-md text-body-sm text-tertiary">
-            An unresolved chip has no name or destination, so it stays inert. A
-            resolving mention&apos;s spinner sits in the sigil&apos;s box, so
-            the chip does not move when it settles.
+            A mention of the reader takes the strong fill, so it stands out in a
+            busy conversation. An unresolved chip has no name or destination, so
+            it stays inert. A resolving mention&apos;s spinner sits in the
+            sigil&apos;s box, so the chip does not move when it settles.
           </p>
         </div>
       </SpecimenGroup>

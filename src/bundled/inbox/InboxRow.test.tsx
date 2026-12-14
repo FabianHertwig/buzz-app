@@ -82,11 +82,11 @@ it("shows a preview's resolved mentions as chips", () => {
   );
   const preview = view.container.querySelector("#preview");
   expect(preview?.querySelector("[data-mention-kind]")).toHaveTextContent(
-    "tomb",
+    "@tomb",
   );
-  expect(preview).toHaveTextContent("ugh tomb now getting");
+  expect(preview).toHaveTextContent("ugh @tomb now getting");
   // Names built from the preview still say someone was mentioned.
-  expect(view.getByRole("img", { name: "@" })).toBeInTheDocument();
+  expect(view.getByRole("img", { name: "Person tomb" })).toBeInTheDocument();
 });
 
 const viewer = keypair(),

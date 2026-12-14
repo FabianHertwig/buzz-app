@@ -110,10 +110,10 @@ const preview = (
       channelId="room"
     />,
   ).container;
+/** Each chip's name, after the sigil every person and agent chip draws. */
+const named = (chip: Element) => chip.textContent?.replace(/^@/, "");
 const chips = (container: HTMLElement) =>
-  [...container.querySelectorAll("[data-mention-kind]")].map(
-    (chip) => chip.textContent,
-  );
+  [...container.querySelectorAll("[data-mention-kind]")].map(named);
 const targets = (container: HTMLElement) =>
   [...container.querySelectorAll("[data-profile-target]")].map((chip) =>
     chip.getAttribute("data-profile-target"),
@@ -127,9 +127,9 @@ it("shows signed mentions as message chips and leaves unresolved ones as text", 
   expect(chips(view)).toEqual(["tomb", "me"]);
   const [first, self] = view.querySelectorAll("[data-mention-kind]");
   expect(first).toHaveAttribute("data-mention-kind", "person");
-  expect(first).not.toHaveAttribute("data-mention-self");
-  expect(self).toHaveAttribute("data-mention-self", "");
-  expect(view).toHaveTextContent("ugh tomb and me, not @stranger");
+  expect(first).not.toHaveAttribute("data-self");
+  expect(self).toHaveAttribute("data-self", "");
+  expect(view).toHaveTextContent("ugh @tomb and @me, not @stranger");
 });
 
 it.each([
@@ -209,7 +209,7 @@ it("keeps a mention a search snippet cuts beside as a chip", () => {
   expect(tail.text).toMatch(/@tomb…$/);
   const tailView = preview(body, { mentions: [tomb] }, { ...tail, full });
   expect(chips(tailView)).toEqual(["tomb"]);
-  expect(tailView).toHaveTextContent(tail.text.replace("@tomb", "tomb"));
+  expect(tailView).toHaveTextContent(tail.text);
   const spaced = `${"foo ".repeat(60)}\n\n@tomb  needle`;
   const flat = messagePreview(spaced, { limit: 4000 });
   const lead = snippet(flat, ["needle"]);
@@ -217,7 +217,7 @@ it("keeps a mention a search snippet cuts beside as a chip", () => {
   const view = preview(spaced, { mentions: [tomb] }, { ...lead, full: flat });
   expect(chips(view)).toEqual(["tomb"]);
   expect(view.querySelector("mark.search-match")).toHaveTextContent("needle");
-  expect(view).toHaveTextContent(lead.text.replace("@tomb", "tomb"));
+  expect(view).toHaveTextContent(lead.text);
 });
 
 it("keeps a name a cut splits literal rather than binding its prefix", () => {
@@ -258,7 +258,7 @@ const placed = (container: HTMLElement) =>
     let before = "";
     for (let node = chip.previousSibling; node; node = node.previousSibling)
       before = (node.textContent ?? "") + before;
-    return `${before}|${chip.textContent}`;
+    return `${before}|${named(chip)}`;
   });
 const activity = (body: string, signed: Signed) =>
   preview(body, signed, { text: messagePreview(body) });
@@ -363,9 +363,9 @@ it("keeps search highlights around chips, counting code points", () => {
     { matches: [...positions("tomb"), ...positions("getting")] },
   );
   const marks = [...view.querySelectorAll("mark.search-match")];
-  expect(marks.map((mark) => mark.textContent)).toEqual(["tomb", "getting"]);
+  expect(marks.map((mark) => mark.textContent)).toEqual(["@tomb", "getting"]);
   expect(marks[0]?.querySelector("[data-mention-kind]")).not.toBeNull();
-  expect(view).toHaveTextContent("😀 tomb now getting");
+  expect(view).toHaveTextContent("😀 @tomb now getting");
 });
 
 it("keeps chips beside a repaired wrapped link", () => {
@@ -374,9 +374,7 @@ it("keeps chips beside a repaired wrapped link", () => {
   const text = messagePreview(body);
   const view = preview(body, { mentions: [tomb, mic, wes] }, { text });
   expect(chips(view)).toEqual(["tomb", "Wes"]);
-  expect(view).toHaveTextContent(
-    text.replace("@tomb", "tomb").replace("@Wes", "Wes"),
-  );
+  expect(view).toHaveTextContent(text);
 });
 
 it("does not prepare a body without signed mentions or channel links", () => {
@@ -426,7 +424,7 @@ it("names joined channels a link reads as, as the conversation does", () => {
       channelId="room"
     />,
   ).container;
-  expect(view).toHaveTextContent("#Beta:x, #Beta. and #Betatomb");
+  expect(view).toHaveTextContent("#Beta:x, #Beta. and #Beta@tomb");
   expect(chips(view)).toEqual(["tomb"]);
 });
 
@@ -555,7 +553,7 @@ it("shares its conversation's preparation and flattens the bound body once", () 
   parse.mockClear();
   const view = preview(body, { mentions: [tomb] }, { text });
   expect(chips(view)).toEqual(["tomb"]);
-  expect(view).toHaveTextContent(text.replace("@", ""));
+  expect(view).toHaveTextContent(text);
   expect(parse).toHaveBeenCalledTimes(1);
 });
 
@@ -768,6 +766,6 @@ it("shows a mentioned profile's safe avatar in a preview chip and keeps the icon
     "https://example.org/tomb.png?small",
   );
   expect(unsafe?.querySelector("img")).toBeNull();
-  expect(unsafe?.querySelector("svg")).not.toBeNull();
+  expect(unsafe).toHaveTextContent("@");
   expect(media).toHaveBeenCalledWith("https://example.org/tomb.png", "small");
 });

@@ -36,8 +36,7 @@
     border-radius: var(--mention-radius, var(--radius-pill));
   }
 
-  .inline-chip[data-kind="agent"],
-  [data-mention-kind="agent"] {
+  .inline-chip[data-kind="agent"] {
     --mention-radius: 0.4em;
     @supports (corner-shape: squircle) {
       --mention-radius: 0.675em;
@@ -58,6 +57,46 @@
   html[data-keyboard-navigation] button.inline-chip:focus-visible,
   button.inline-chip[data-popup-open] {
     background: var(--affordance-subtle-hover);
+  }
+
+  /**
+   * People and agents. A host whose surface the neutral fill would vanish on,
+   * such as your own message bubble, sets the --mention-* trio, which wins
+   * over every fill below.
+   */
+  .inline-chip:is([data-kind="person"], [data-kind="agent"]) {
+    background: var(--mention-fill, var(--affordance-subtle));
+    color: var(--mention-text, var(--text-standard));
+  }
+
+  button.inline-chip:is([data-kind="person"], [data-kind="agent"]):is(
+    :hover,
+    [data-popup-open]
+  ),
+  html[data-keyboard-navigation]
+    button.inline-chip:is(
+      [data-kind="person"],
+      [data-kind="agent"]
+    ):focus-visible {
+    background: var(--mention-hover, var(--affordance-subtle-hover));
+  }
+
+  .inline-chip:has(.inline-chip-avatar) {
+    background-color: var(--mention-fill, var(--affordance-mention));
+  }
+
+  /**
+   * A reference to the reader: the strong pairing, so a mention of you stands
+   * out in a busy conversation.
+   */
+  .inline-chip[data-self] {
+    background: var(--mention-fill, var(--affordance-mention-self));
+    color: var(--mention-text, var(--text-mention-self));
+  }
+
+  button.inline-chip[data-self]:hover,
+  html[data-keyboard-navigation] button.inline-chip[data-self]:focus-visible {
+    background: var(--mention-hover, var(--affordance-mention-self-hover));
   }
 
   html[data-keyboard-navigation] .inline-chip:focus-visible {
@@ -154,12 +193,10 @@
   .inline-chip:has(.inline-chip-avatar) {
     padding-block: var(--space-half);
     padding-inline: var(--space-half) var(--space-1h);
-    background-color: var(--affordance-mention);
   }
 
   /* Use the same font box for artwork in the composer and in messages. */
-  .inline-chip .inline-chip-avatar,
-  [data-mention-kind] .inline-chip-avatar {
+  .inline-chip .inline-chip-avatar {
     line-height: normal;
     width: 1lh;
     height: 1lh;

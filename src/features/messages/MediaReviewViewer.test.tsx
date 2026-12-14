@@ -212,8 +212,8 @@ it("renders comment mentions as names even though comment links stay inert", asy
   await screen.findByText(/^Ask/);
   const mentions = [...document.querySelectorAll("[data-mention-kind]")];
   expect(mentions.map((mention) => mention.textContent)).toEqual([
-    "Tyler",
-    "Tyler",
+    "@Tyler",
+    "@Tyler",
   ]);
   for (const mention of mentions) {
     expect(mention).toHaveAttribute("data-mention-kind", "person");

@@ -11,7 +11,7 @@ import {
 import userEvent from "@testing-library/user-event";
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { renderToStaticMarkup } from "react-dom/server";
-import { LockIcon, RobotIcon } from "../../shared/design-system/icons/index";
+import { LockIcon } from "../../shared/design-system/icons/index";
 import referenceStyles from "../../shared/InlineReference.module.css";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ComponentProps } from "react";
@@ -942,14 +942,14 @@ describe("Markdown profile mentions", () => {
     const view = renderDom(<MessageMarkdown {...initial} />);
     const bound = () =>
       screen.queryAllByRole("button").map((button) => button.textContent);
-    expect(bound()).toEqual(["Reader Example"]);
+    expect(bound()).toEqual(["@Reader Example"]);
     view.rerender(
       <MessageMarkdown
         {...initial}
         participantProfiles={person("Reader Updated")}
       />,
     );
-    expect(bound()).toEqual(["Reader Updated"]);
+    expect(bound()).toEqual(["@Reader Updated"]);
     // A handle's check completing rebinds it ahead of a namesake.
     const holder = (status: "cached" | "checked") =>
       new Map([
@@ -970,14 +970,14 @@ describe("Markdown profile mentions", () => {
     view.rerender(
       <MessageMarkdown {...handle} participantProfiles={holder("checked")} />,
     );
-    expect(bound()).toEqual(["asmith"]);
+    expect(bound()).toEqual(["@asmith"]);
   });
 
   it("binds exact signed names longest-first through surrounding emphasis", () => {
     const html = render("**@Mic Smith**, _@Mic_! @Other @Missing @Microscopic");
     expect(html).toContain("<strong><button");
     expect(html).toContain('aria-label="View Mic Smith profile"');
-    expect(html).toContain("</svg></span>M</span>ic Smith</button></strong>");
+    expect(html).toContain("@</span>Mic Smith</span></button></strong>");
     // The raw helper conservatively treats trailing underscore as a name suffix.
     expect(html.match(/<button/g)).toHaveLength(1);
     expect(html).toContain("<em>@Mic</em>");
@@ -994,9 +994,7 @@ describe("Markdown profile mentions", () => {
       extensions,
     });
     expect(html).toContain(`aria-label="View ${name} profile"`);
-    expect(html).toContain(
-      `</svg></span>M</span>${name.slice(1)}</button></strong>`,
-    );
+    expect(html).toContain(`@</span>${name}</span></button></strong>`);
     expect(html).not.toContain("<em>");
     expect(html).not.toContain("<img");
   });
@@ -1204,7 +1202,7 @@ describe("Markdown profile mentions", () => {
     expect(
       mounted.getByRole("button", { name: "View Renamed Mic profile" }),
     ).toBe(button);
-    expect(button.textContent).toBe("Renamed Mic");
+    expect(button.textContent).toBe("@Renamed Mic");
     fireEvent.click(button);
     expect(open).toHaveBeenCalledWith(profileTarget(mic));
     expect(profiles.get(mic)?.name).toBe("Mic");
@@ -1261,7 +1259,7 @@ describe("Markdown profile mentions", () => {
     );
     const button = mounted.getByRole("button", { name: "View asmith profile" });
     expect(mounted.getAllByRole("button")).toHaveLength(1);
-    expect(button.textContent).toBe("asmith");
+    expect(button.textContent).toBe("@asmith");
     fireEvent.click(button);
     expect(open).toHaveBeenCalledWith(profileTarget(smith));
     // A link or a qualified span keeps the name that tells people apart.
@@ -1289,7 +1287,7 @@ describe("Markdown profile mentions", () => {
     );
     expect(
       mounted.getAllByRole("button").map((control) => control.textContent),
-    ).toEqual(["Alice Canonical", "Alice Canonical"]);
+    ).toEqual(["@Alice Canonical", "@Alice Canonical"]);
     // A handle someone else known also holds reads as the resolved name.
     mounted.rerender(
       <MessageMarkdown
@@ -1326,7 +1324,7 @@ describe("Markdown profile mentions", () => {
     );
     expect(
       mounted.getAllByRole("button").map((control) => control.textContent),
-    ).toEqual(["Alice Canonical"]);
+    ).toEqual(["@Alice Canonical"]);
     // A forwarded copy's handle is the forwarder's claim: the key's own
     // resolved name labels it, with or without a profile here.
     const forwarded = (participantProfiles: Map<string, Profile>) =>
@@ -1349,9 +1347,9 @@ describe("Markdown profile mentions", () => {
     const chips = () =>
       mounted.getAllByRole("button").map((control) => control.textContent);
     forwarded(new Map());
-    expect(chips()).toEqual(["Alice Canonical"]);
+    expect(chips()).toEqual(["@Alice Canonical"]);
     forwarded(new Map([[smith, { name: "Alice Canonical" } as Profile]]));
-    expect(chips()).toEqual(["Alice Canonical"]);
+    expect(chips()).toEqual(["@Alice Canonical"]);
     fireEvent.click(mounted.getByRole("button"));
     expect(open).toHaveBeenLastCalledWith(profileTarget(smith));
     mounted.unmount();
@@ -1621,7 +1619,7 @@ it("keeps resolved private channel labels and lock icons for Buzz links", () => 
   expect(html.split(lock)).toHaveLength(3);
 });
 
-it("renders tagged agent library names and profile names with the same agent icon", () => {
+it("renders tagged agent library names and profile names as the same agent chip", () => {
   const directory = {
     profiles: new Map([[mic, { name: "Fizz" }]]),
     channels: [],
@@ -1637,10 +1635,7 @@ it("renders tagged agent library names and profile names with the same agent ico
     const html = render(`@${name} can you also join`, options);
     expect(html).toContain('data-mention-kind="agent"');
     expect(html).toContain(`aria-label="View ${name} profile"`);
-    expect(html).toContain('role="img" aria-label="agent @"');
-    expect(html).toContain(
-      renderToStaticMarkup(<RobotIcon className={referenceStyles.icon} />),
-    );
+    expect(html).toContain('data-kind="agent"');
   }
   expect(
     render("@Fast Fizz", { ...options, participantProfiles: new Map() }),
@@ -1667,20 +1662,7 @@ it("renders tagged agent library names and profile names with the same agent ico
 });
 
 it.each(["@Mic", `[@Mic](${profileTarget(mic)})`])(
-  "keeps the %s chip icon on the line with the first character",
-  (mention) => {
-    const view = renderDom(<MessageMarkdown {...props(`Hello ${mention}`)} />);
-    const chip = view.container.querySelector("[data-mention-kind]");
-    const lead = chip?.firstElementChild;
-    expect(lead).toHaveClass(referenceStyles.lead ?? "");
-    expect(lead?.querySelector("svg")).not.toBeNull();
-    expect(lead?.textContent).toBe("M");
-    expect(chip?.textContent).toBe("Mic");
-  },
-);
-
-it.each(["@Mic", `[@Mic](${profileTarget(mic)})`])(
-  "shows the %s identity's avatar in place of its chip icon",
+  "shows the %s identity's avatar in place of its sigil",
   (mention) => {
     const media = vi.fn((url: string) => `${url}?small`);
     const view = renderDom(
@@ -1693,19 +1675,17 @@ it.each(["@Mic", `[@Mic](${profileTarget(mic)})`])(
         })}
       />,
     );
-    const lead = view.container.querySelector(
-      "[data-mention-kind]",
-    )?.firstElementChild;
-    expect(lead?.querySelector("svg")).toBeNull();
-    expect(lead?.querySelector("img")).toHaveAttribute(
+    const chip = view.container.querySelector("[data-mention-kind]");
+    expect(chip?.querySelector("img")).toHaveAttribute(
       "src",
       "https://example.org/mic.png?small",
     );
-    expect(lead?.querySelector("[data-avatar-shape]")).toHaveAttribute(
+    expect(chip?.querySelector("[data-avatar-shape]")).toHaveAttribute(
       "data-avatar-shape",
       "circle",
     );
-    expect(lead?.textContent).toBe("M");
+    // The sigil stays in the chip's text for screen readers and copying.
+    expect(chip?.textContent).toBe("@Mic");
     expect(media).toHaveBeenCalledWith("https://example.org/mic.png", "small");
   },
 );
@@ -1719,7 +1699,7 @@ it.each([
     (url: string) => url,
   ],
   ["no media path", "https://example.org/mic.png", () => undefined],
-])("keeps the chip icon for %s", (_, picture, media) => {
+])("keeps the sigil for %s", (_, picture, media) => {
   const view = renderDom(
     <MessageMarkdown
       {...props("Hello @Mic", {
@@ -1728,11 +1708,9 @@ it.each([
       })}
     />,
   );
-  const lead = view.container.querySelector(
-    "[data-mention-kind]",
-  )?.firstElementChild;
-  expect(lead?.querySelector("img")).toBeNull();
-  expect(lead?.querySelector("svg")).not.toBeNull();
+  const chip = view.container.querySelector("[data-mention-kind]");
+  expect(chip?.querySelector("img")).toBeNull();
+  expect(chip?.textContent).toBe("@Mic");
 });
 
 it("shows the chip icon, not a letter, while a mention's avatar fails", () => {
@@ -1754,7 +1732,7 @@ it("shows the chip icon, not a letter, while a mention's avatar fails", () => {
   });
   const fallback = chip?.querySelector("[data-avatar-fallback]");
   expect(fallback?.querySelector("svg")).not.toBeNull();
-  expect(chip?.textContent).toBe("Mic");
+  expect(chip?.textContent).toBe("@Mic");
 });
 
 it("draws an agent mention's avatar as a squircle", () => {
@@ -1806,7 +1784,7 @@ it.each<[string, RenderOptions]>([
   const chip = view.container.querySelector("[data-mention-kind]");
   expect(chip?.tagName).toBe("SPAN");
   expect(chip).toHaveAttribute("data-profile-target", target);
-  expect(view.container.textContent).toBe("Mic");
+  expect(view.container.textContent).toBe("@Mic");
 });
 
 it.each([
@@ -2328,7 +2306,7 @@ it("keeps one channel Larry plain despite global namesakes and follows membershi
     };
     for (const listener of listeners) listener();
   });
-  expect(button.textContent).toMatch(/^Larry · /);
+  expect(button.textContent).toMatch(/^@Larry · /);
   act(() => {
     list = {
       ...list,
@@ -2336,7 +2314,7 @@ it("keeps one channel Larry plain despite global namesakes and follows membershi
     };
     for (const listener of listeners) listener();
   });
-  expect(button.textContent).toBe("Larry");
+  expect(button.textContent).toBe("@Larry");
   mounted.unmount();
   names.dispose();
   owned.dispose();
@@ -2349,10 +2327,10 @@ it("marks only a mention of the viewer as a mention of you", () => {
   );
   expect(
     view.getByRole("button", { name: "View Mic Smith profile" }),
-  ).toHaveAttribute("data-mention-self", "");
+  ).toHaveAttribute("data-self", "");
   expect(
     view.getByRole("button", { name: "View Mic profile" }),
-  ).not.toHaveAttribute("data-mention-self");
+  ).not.toHaveAttribute("data-self");
 });
 
 it("opens a plugin page link in message content through the host opener", () => {
@@ -2374,14 +2352,14 @@ it("marks a mention the message named only as a reference, since it notified nob
     participantProfiles: profiles,
     patch: { mentions: [], mentionReferences: [other] },
   });
-  expect(reference).toContain("data-mention-reference");
+  expect(reference).toContain("data-muted");
   expect(reference).toContain("Sam wasn&#x27;t notified");
   const addressed = render("@Sam can you look", {
     participantProfiles: profiles,
     patch: { mentions: [other], mentionReferences: [other] },
   });
   expect(addressed).toContain("data-mention-kind");
-  expect(addressed).not.toContain("data-mention-reference");
+  expect(addressed).not.toContain("data-muted");
   // A thread reply's channel copy keeps every name as a reference, including
   // the people the reply did notify.
   const copy = render("@Sam can you look", {
@@ -2393,7 +2371,7 @@ it("marks a mention the message named only as a reference, since it notified nob
     },
   });
   expect(copy).toContain("data-mention-kind");
-  expect(copy).not.toContain("data-mention-reference");
+  expect(copy).not.toContain("data-muted");
 });
 
 it("renders frozen forwarded mention labels without source profiles or notifications", () => {

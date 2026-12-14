@@ -41,6 +41,8 @@ export type InlineChipFrameProps = Omit<
   kind?: InlineChipKind | undefined;
   state?: "resolved" | "unresolved" | "loading" | undefined;
   muted?: boolean | undefined;
+  /** A person or agent chip that names the reader: the strong pairing. */
+  self?: boolean | undefined;
   /** Artwork for the icon holder. The chip sizes it, whatever it draws. */
   icon?: ReactNode;
   label: ReactNode;
@@ -53,6 +55,7 @@ export function InlineChipFrame({
   kind,
   state,
   muted,
+  self,
   icon,
   label,
   trailing,
@@ -66,6 +69,7 @@ export function InlineChipFrame({
     "data-kind": kind,
     "data-state": state,
     "data-muted": muted ? "" : undefined,
+    "data-self": self ? "" : undefined,
   };
   const content = (
     <>
@@ -140,60 +144,8 @@ export function InlineChip({
 }) {
   const face = useChipFace(address, suppliedFace);
   const Icon = KIND_ICON[address.kind];
-  const trigger = CHIP_KIND_TRIGGER[address.kind];
   const kind = accessibleKind(address.kind);
-  // A resolved identity's avatar takes the sigil's place; a loading chip keeps
-  // the sigil so its spinner has a box to borrow.
-  const avatar =
-    (address.kind === "person" || address.kind === "agent") &&
-    face.resolved &&
-    !face.loading
-      ? face.avatarUrl
-      : undefined;
-
-  const label = (
-    <>
-      {avatar ? (
-        <>
-          {/* The sigil stays in the chip's text, as without an avatar. */}
-          <span className="sr-only">{trigger}</span>
-          <span className="inline-chip-avatar">
-            <Avatar
-              src={avatar}
-              alt=""
-              fallback={face.label}
-              fallbackContent={
-                address.kind === "agent" ? (
-                  <RobotIcon aria-hidden="true" />
-                ) : (
-                  <AtIcon aria-hidden="true" />
-                )
-              }
-              size="fill"
-              shape={address.kind === "agent" ? "squircle" : "circle"}
-            />
-          </span>
-        </>
-      ) : trigger ? (
-        // While the face resolves, a spinner borrows the sigil's box: the
-        // glyph stays in the flow (painted transparent) so nothing shifts
-        // when it returns. A kind without a sigil carries its icon instead.
-        <span
-          className="inline-chip-trigger"
-          data-loading={face.loading || undefined}
-        >
-          {trigger}
-          {face.loading ? (
-            <CircleNotchIcon
-              className="inline-chip-spinner"
-              aria-hidden="true"
-            />
-          ) : null}
-        </span>
-      ) : null}
-      {face.label}
-    </>
-  );
+  const label = <InlineChipLabel kind={address.kind} face={face} />;
   const trailing = qualifier ? (
     <span
       className="inline-chip-qualifier"
@@ -250,6 +202,70 @@ export function InlineChip({
         <span className="text-body-sm text-secondary">{face.status}</span>
       ) : null}
     </PreviewCard>
+  );
+}
+
+/**
+ * A chip's label: the kind's sigil, or a resolved identity's avatar in its
+ * place, then the name. Shared by every surface that draws a person, agent or
+ * channel reference, so a name reads the same written or sent.
+ */
+export function InlineChipLabel({
+  kind,
+  face,
+}: {
+  kind: ChipKind;
+  face: Pick<ChipFace, "label" | "avatarUrl" | "loading" | "resolved">;
+}) {
+  const trigger = CHIP_KIND_TRIGGER[kind];
+  // A resolved identity's avatar takes the sigil's place; a loading chip keeps
+  // the sigil so its spinner has a box to borrow.
+  const avatar =
+    (kind === "person" || kind === "agent") && face.resolved && !face.loading
+      ? face.avatarUrl
+      : undefined;
+  return (
+    <>
+      {avatar ? (
+        <>
+          {/* The sigil stays in the chip's text, as without an avatar. */}
+          <span className="sr-only">{trigger}</span>
+          <span className="inline-chip-avatar">
+            <Avatar
+              src={avatar}
+              alt=""
+              fallback={face.label}
+              fallbackContent={
+                kind === "agent" ? (
+                  <RobotIcon aria-hidden="true" />
+                ) : (
+                  <AtIcon aria-hidden="true" />
+                )
+              }
+              size="fill"
+              shape={kind === "agent" ? "squircle" : "circle"}
+            />
+          </span>
+        </>
+      ) : trigger ? (
+        // While the face resolves, a spinner borrows the sigil's box: the
+        // glyph stays in the flow (painted transparent) so nothing shifts
+        // when it returns. A kind without a sigil carries its icon instead.
+        <span
+          className="inline-chip-trigger"
+          data-loading={face.loading || undefined}
+        >
+          {trigger}
+          {face.loading ? (
+            <CircleNotchIcon
+              className="inline-chip-spinner"
+              aria-hidden="true"
+            />
+          ) : null}
+        </span>
+      ) : null}
+      {face.label}
+    </>
   );
 }
 

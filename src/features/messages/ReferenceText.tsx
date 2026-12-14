@@ -2,8 +2,10 @@ import { publishStable } from "../../shared/freeze-array.ts";
 import { checkedHandle } from "./profile-mentions";
 import { useChannelIdentityNames } from "../identity-names/react";
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
-import { AtIcon, RobotIcon } from "../../shared/design-system/icons/index";
-import { Avatar } from "../../shared/design-system/ui/Avatar";
+import {
+  InlineChipFrame,
+  InlineChipLabel,
+} from "../../shared/design-system/ui/InlineChip";
 import { avatarMedia } from "../../shared/avatar-source";
 import type { RelaySession } from "../relay/session";
 import type { ComposerSession } from "./composer-session";
@@ -14,7 +16,6 @@ import type { ConversationExtensions } from "../conversation/contracts";
 import { parseBuzzLink } from "../navigation/buzz-links";
 import type { AgentLibrary } from "../agents/library";
 import { profileKey } from "../profiles/target";
-import styles from "../../shared/InlineReference.module.css";
 
 const emptyProfiles: ReadonlyMap<string, Profile> = new Map();
 /** Each directory snapshot's verified usernames, with how many people hold
@@ -35,47 +36,6 @@ function holdersOf(profiles: ReadonlyMap<string, Profile>) {
     holders = counts;
   }
   return holders;
-}
-const graphemes = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-
-/** A mention chip's contents. The icon stays with the first character, so a
- * chip at a line end never strands its icon; the rest wraps within the message.
- * With a picture, the identity's avatar takes the icon's place. */
-export function MentionLabel({
-  agent,
-  label,
-  avatar,
-}: {
-  agent: boolean;
-  label: string;
-  avatar?: string | undefined;
-}) {
-  const Icon = agent ? RobotIcon : AtIcon;
-  const lead = graphemes.segment(label).containing(0)?.segment ?? "";
-  return (
-    <>
-      <span className={styles.lead}>
-        <span role="img" aria-label={agent ? "agent @" : "@"}>
-          {avatar ? (
-            <span className="inline-chip-avatar">
-              <Avatar
-                src={avatar}
-                alt=""
-                fallback={label}
-                fallbackContent={<Icon aria-hidden="true" />}
-                size="fill"
-                shape={agent ? "squircle" : "circle"}
-              />
-            </span>
-          ) : (
-            <Icon aria-hidden="true" className={styles.icon} />
-          )}
-        </span>
-        {lead}
-      </span>
-      {label.slice(lead.length)}
-    </>
-  );
 }
 
 /** A bound profile mention's chip, as messages and their previews show it:
@@ -148,20 +108,27 @@ export function ProfileMention({
   const avatar = key
     ? avatarMedia(profiles.get(key)?.picture, media)
     : undefined;
-  const Mention = onOpen ? "button" : "span";
-  // Selection copy reads the identity and the whole label (selection-copy.ts).
+  const kind = agent ? "agent" : "person";
+  // A chip truncates a long name, so its title and accessible name carry the
+  // whole of it, and selection copy reads the identity and the whole label
+  // (selection-copy.ts).
   return (
-    <Mention
-      type={onOpen ? "button" : undefined}
-      className={styles.link}
-      data-mention-kind={agent ? "agent" : "person"}
-      data-mention-self={key && key === viewer ? "" : undefined}
-      data-mention-reference={reference ? "" : undefined}
-      title={reference ? `${label} wasn't notified` : undefined}
+    <InlineChipFrame
+      as={onOpen ? "button" : "span"}
+      kind={kind}
+      state="resolved"
+      self={!!key && key === viewer}
+      muted={reference}
+      label={<MentionChipLabel kind={kind} label={label} avatar={avatar} />}
+      data-mention-kind={kind}
       data-profile-target={target}
       data-mention-name={label}
-      data-mention-avatar={avatar ? "" : undefined}
-      aria-label={onOpen ? `View ${label} profile` : undefined}
+      title={reference ? `${label} wasn't notified` : label}
+      aria-label={
+        onOpen
+          ? `View ${label} profile`
+          : `${agent ? "Agent" : "Person"} ${label}${reference ? ", wasn't notified" : ""}`
+      }
       onClick={
         onOpen
           ? (event) => {
@@ -170,9 +137,30 @@ export function ProfileMention({
             }
           : undefined
       }
-    >
-      <MentionLabel agent={agent} label={label} avatar={avatar} />
-    </Mention>
+    />
+  );
+}
+
+/** A resolved identity's label, as the composer's chip draws it. */
+function MentionChipLabel({
+  kind,
+  label,
+  avatar,
+}: {
+  kind: "person" | "agent";
+  label: string;
+  avatar: string | undefined;
+}) {
+  return (
+    <InlineChipLabel
+      kind={kind}
+      face={{
+        label,
+        avatarUrl: avatar ?? null,
+        loading: false,
+        resolved: true,
+      }}
+    />
   );
 }
 /** The only channel fields a reference may read; the rest can be out of date. */
@@ -388,20 +376,22 @@ export function ReferenceText({
           channelPrivate={!!reference.private}
         />
       ) : (
-        <span
+        <InlineChipFrame
           key={reference.start}
-          className={styles.link}
+          kind={reference.kind}
+          state="resolved"
+          self={reference.id === session?.viewer}
+          label={
+            <MentionChipLabel
+              kind={reference.kind}
+              label={label}
+              avatar={avatar}
+            />
+          }
           data-mention-kind={reference.kind}
-          data-mention-self={reference.id === session?.viewer ? "" : undefined}
-          data-mention-avatar={avatar ? "" : undefined}
+          aria-label={`${reference.kind === "agent" ? "Agent" : "Person"} ${label}`}
           title={`${reference.kind === "agent" ? "Agent" : "Person"}: ${label}\n${reference.id}`}
-        >
-          <MentionLabel
-            agent={reference.kind === "agent"}
-            label={label}
-            avatar={avatar}
-          />
-        </span>
+        />
       ),
     );
     offset = reference.end;

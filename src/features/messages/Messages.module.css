@@ -3606,14 +3606,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
   color: var(--message-link);
   background: transparent;
 }
-.messageBubble .text [data-mention-kind] {
-  font-weight: var(--type-weight-medium);
-  padding-inline: var(--space-1h);
-}
-/* An avatar keeps the same inset before it as above and below it. */
-.messageBubble .text [data-mention-kind][data-mention-avatar] {
-  padding-inline-start: var(--space-half);
-}
 .messageBubble .text :is(pre, .codeBlock, table) {
   border-radius: var(--message-inner-radius);
   background: var(--surface-panel);
@@ -3815,12 +3807,6 @@ html[data-keyboard-navigation] .rawDiff:focus-visible {
 }
 :where(html[data-message-density="compact"]) .message .author {
   font-weight: var(--type-weight-medium);
-}
-:where(html[data-message-density="compact"])
-  .messageBubble
-  .text
-  [data-mention-kind] {
-  padding-inline-start: var(--space-half);
 }
 :where(html[data-message-density="compact"])
   .message
