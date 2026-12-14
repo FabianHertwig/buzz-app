@@ -95,6 +95,14 @@ function leftOutMentions(
   return top + replies;
 }
 
+type RelayCount = Readonly<{
+  state: CommunityUnread;
+  stale: boolean;
+  /** The left-out channels whose mention evidence the count subtracted: it
+   * changes when theirs does. */
+  leftOut: readonly string[];
+}>;
+
 /** The session's unread from the relay, when it serves `/buzz/v1` and its
  * list has loaded, counting only `channels` and, until mutes have moved,
  * leaving out channels muted in preferences; `stale` when the last read
@@ -108,7 +116,7 @@ function relayCounter(session: RelaySession) {
         key: readonly unknown[];
         /** The activity evidence the value read, by channel. */
         evidence: readonly (readonly [string, ThreadActivitySnapshot])[];
-        value: { state: CommunityUnread; stale: boolean } | undefined;
+        value: RelayCount | undefined;
       }
     | undefined;
   return (
@@ -139,9 +147,32 @@ function relayCounter(session: RelaySession) {
         return leftOutMentions(read, relay.rows, channelId);
       },
     });
-    const value = state && { state, stale: relay.status === "stale" };
+    const value = state && {
+      state,
+      stale: relay.status === "stale",
+      leftOut: evidence.map(([id]) => id),
+    };
     last = { key, evidence, value };
     return value;
+  };
+}
+
+/** Left-out channels hear only their own evidence changes, so the relay count
+ * listens to each one whose mentions it subtracted. */
+function leftOutWatcher(session: RelaySession, changed: () => void) {
+  const stops = new Map<string, () => void>();
+  return {
+    watch(ids: readonly string[]) {
+      const wanted = new Set(ids);
+      for (const [id, stop] of stops)
+        if (!wanted.has(id)) {
+          stop();
+          stops.delete(id);
+        }
+      for (const id of wanted)
+        if (!stops.has(id))
+          stops.set(id, session.unread.subscribeActivity(id, changed));
+    },
   };
 }
 
@@ -192,6 +223,7 @@ export function observeCommunityUnread(
   let unsampledCount = 0;
   let staleCount = 0;
   let current = false;
+  const leftOut = leftOutWatcher(session, () => changed());
   const recount = (watch: Watch) => {
     const snapshot = session.unread.snapshot(watch.target);
     const stale = known && snapshot.freshness === "stale";
@@ -242,6 +274,7 @@ export function observeCommunityUnread(
     // contributions aren't kept then, so `current` stays false and every
     // channel's change comes back here.
     const relay = relayCount(channels, preferences, rosterVersion);
+    leftOut.watch(relay?.leftOut ?? []);
     if (relay) {
       current = false;
       return publish(known && relay.stale ? undefined : relay.state, known);
@@ -356,6 +389,7 @@ export function observeCommunityUnread(
     stopGates();
     stopLive();
     stopRelay();
+    leftOut.watch([]);
     for (const { stop } of channels.values()) stop();
     channels.clear();
     watches = [];

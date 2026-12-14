@@ -74,6 +74,7 @@ function fakeSession() {
     list = signal(),
     live = signal();
   const watchers = new Map<string, Set<() => void>>();
+  const activityWatchers = new Map<string, Set<() => void>>();
   const rows = {
     get size() {
       return [...watchers.values()].reduce((sum, set) => sum + set.size, 0);
@@ -138,6 +139,14 @@ function fakeSession() {
         }
         return snapshot;
       },
+      subscribeActivity: (channelId: string, listener: () => void) => {
+        const set = activityWatchers.get(channelId) ?? new Set<() => void>();
+        activityWatchers.set(channelId, set);
+        set.add(listener);
+        return () => {
+          set.delete(listener);
+        };
+      },
       ensure,
     },
   } as unknown as RelaySession;
@@ -145,6 +154,9 @@ function fakeSession() {
     session,
     ensure,
     rows,
+    /** Channels whose activity evidence is being listened to. */
+    activityListening: () =>
+      [...activityWatchers].filter(([, set]) => set.size).map(([id]) => id),
     live,
     connection(status: string) {
       liveStatus = status;
@@ -186,8 +198,8 @@ function fakeSession() {
     activity(id: string, snapshot: Partial<ThreadActivitySnapshot>) {
       activity.set(id, snapshot);
       activitySnapshots.delete(id);
-      for (const set of [...watchers.values()])
-        for (const listener of [...set]) listener();
+      // Only this channel's listeners hear it, as in the real capability.
+      for (const listener of [...(activityWatchers.get(id) ?? [])]) listener();
     },
     preferences(next: typeof preferences) {
       preferences = next;
@@ -958,4 +970,38 @@ it("on /buzz/v1, a left-out channel's mentions come off once its evidence arrive
   const mention = { channelId: "c", messageId: "m", authorId: "p" };
   fake.activity("c", { mentions: [mention as never] });
   expect(published()).toEqual({ unread: false, attention: 0 });
+});
+
+it("on /buzz/v1, a left-out channel's evidence is listened to only while the count subtracts it", () => {
+  const fake = fakeSession();
+  const state: ActivityState = {
+    status: "ready",
+    totals: relayTotals({ channel: 1, mention: 1 }),
+    carried: true,
+    mutesMoved: true,
+    rows: new Map([
+      [
+        "channel:c",
+        {
+          kind: "channel",
+          id: "c",
+          channelId: "c",
+          unread: true,
+        } as ActivityRow,
+      ],
+    ]),
+  };
+  const changes = signal();
+  Object.assign(fake.session, {
+    relayActivity: { snapshot: () => state, subscribe: changes.subscribe },
+  });
+  const publish = vi.fn();
+  const stop = observeCommunityUnread(fake.session, viewer, one, publish, {
+    allows: (target: { channelId?: string }) => target.channelId === "a",
+    subscribe: () => () => {},
+  } as UnreadGates);
+  fake.join("a", "c");
+  expect(fake.activityListening()).toEqual(["c"]);
+  stop();
+  expect(fake.activityListening()).toEqual([]);
 });
