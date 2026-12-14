@@ -1150,7 +1150,7 @@ export function createOutbox(
       ) as unknown as string[][],
       id,
     });
-    const operation = Object.freeze({
+    const operation: OutgoingEvent = Object.freeze({
       event,
       delivery: "sending" as const,
       ...(savedRecovery ? { recovery: savedRecovery } : {}),
