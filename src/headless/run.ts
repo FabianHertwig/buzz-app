@@ -24,6 +24,8 @@ import { postEvent } from "./profiles";
 
 /** How long an agent waits for its first config discovery before it starts. */
 const FIRST_CONFIG_MS = 30_000;
+/** How many agents connect at once when the host starts. */
+const STARTING = 4;
 
 /** Runs every paired agent, each on its own relay connection, until SIGTERM. */
 export async function run(root: string) {
@@ -198,16 +200,19 @@ export async function run(root: string) {
     );
     return shutdown;
   };
-  // One agent that can't connect doesn't stop the others.
+  // A few agents connect at a time, and one that can't doesn't stop the others.
   const stops: (() => Promise<void>)[] = [];
-  for (const [index, result] of (
-    await Promise.allSettled(agents.map(start))
-  ).entries())
-    if (result.status === "fulfilled") stops.push(result.value);
-    else
-      console.error(
-        `${agents[index]?.name} could not connect: ${String(result.reason)}`,
+  const queue = [...agents];
+  const starter = async () => {
+    for (let agent = queue.shift(); agent; agent = queue.shift()) {
+      const { name } = agent;
+      await start(agent).then(
+        (stop) => void stops.push(stop),
+        (error) => console.error(`${name} could not connect: ${String(error)}`),
       );
+    }
+  };
+  await Promise.all(Array.from({ length: STARTING }, starter));
   await new Promise<void>((resolve) => {
     process.once("SIGTERM", resolve);
     process.once("SIGINT", resolve);
