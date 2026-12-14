@@ -986,17 +986,38 @@ describe("the disabled Attention runner prototype", () => {
     ).toEqual(["Report", "Pair"]);
   });
 
-  it("gives a wake's model calls the standalone deadline, not the handover watchdog", async () => {
-    const realWait = (ms: number) =>
-      new Promise((resolve) => setTimeout(resolve, ms));
+  /** Replaces the handover watchdog (the type's `timeoutMs`) with a signal
+   * the test aborts. */
+  const controlledWatchdog = (timeoutMs: number) => {
+    const watchdog = new AbortController();
+    const timeout = AbortSignal.timeout.bind(AbortSignal);
+    const spy = vi
+      .spyOn(AbortSignal, "timeout")
+      .mockImplementation((ms) =>
+        ms === timeoutMs ? watchdog.signal : timeout(ms),
+      );
+    onTestFinished(() => spy.mockRestore());
+    return () =>
+      watchdog.abort(new DOMException("Handover expired", "TimeoutError"));
+  };
+  const runFailures = (calls: readonly unknown[][]) =>
+    calls.filter((call) => String(call[0]).startsWith("Agent run failed"));
+
+  it("lets a handed-over model call outlive the handover watchdog without reporting a failure", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
+    const expire = controlledWatchdog(4321);
+    const error = vi.spyOn(console, "error");
+    onTestFinished(() => error.mockRestore());
+    const calling = runnerGate<AbortSignal>();
+    const answer = runnerGate();
     const f = await setup({
-      timeoutMs: 200,
+      timeoutMs: 4321,
       attentionPrototypeRoute:
         () =>
         async ({ history, signal }) => {
           if (history.length) return undefined;
-          await realWait(400);
+          calling.resolve(signal);
+          await answer.promise;
           signal.throwIfAborted();
           return {
             id: "send",
@@ -1014,21 +1035,58 @@ describe("the disabled Attention runner prototype", () => {
       },
     });
     await vi.advanceTimersByTimeAsync(60_000);
-    await vi.waitFor(
-      () =>
-        expect(f.activity.reader.work()).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              attentionTimerId: "watch/timer",
-              state: "done",
-            }),
-          ]),
-        ),
-      { timeout: 3000 },
+    const modelSignal = await calling.promise;
+    await vi.advanceTimersByTimeAsync(0);
+    expire();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(modelSignal.aborted).toBe(false);
+    answer.resolve();
+    await vi.waitFor(() =>
+      expect(f.activity.reader.work()).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            attentionTimerId: "watch/timer",
+            state: "done",
+          }),
+        ]),
+      ),
     );
     expect(
       (await published(f.native, 9)).map(({ content }) => content),
     ).toEqual(["Slow report"]);
+    expect(runFailures(error.mock.calls)).toEqual([]);
+  });
+
+  it("starts no model turn when startup runs past the handover watchdog", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    const expire = controlledWatchdog(4321);
+    const complete = vi.fn<NonNullable<ReturnType<AttentionPrototypeRoute>>>(
+      async () => undefined,
+    );
+    const f = await setup({
+      timeoutMs: 4321,
+      attentionPrototypeRoute: () => {
+        expire();
+        return complete;
+      },
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() =>
+      expect(
+        f.activity.reader.work().some((work) => work.state === "error"),
+      ).toBe(true),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(complete).not.toHaveBeenCalled();
+    expect(await published(f.native, 9)).toEqual([]);
   });
 
   it("refuses a send that mentions a relay-archived identity", async () => {

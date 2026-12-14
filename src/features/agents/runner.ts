@@ -4357,18 +4357,22 @@ export class AgentRunners {
           .filter(Boolean)
           .join("\n\n");
         const authority = prototype.authority(configured);
-        await standalone(lifetime, (turn) => {
-          woke();
-          return runAttentionPrototype(
-            complete,
-            handle,
-            authority,
-            context,
-            instructions,
-            turn,
-            current,
-          );
-        });
+        signal.throwIfAborted();
+        // Handed over: the model turn runs to the standalone deadline.
+        working.hold(
+          standalone(lifetime, (turn) => {
+            woke();
+            return runAttentionPrototype(
+              complete,
+              handle,
+              authority,
+              context,
+              instructions,
+              turn,
+              current,
+            );
+          }),
+        );
         return;
       }
       if (
