@@ -925,7 +925,7 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
     ).rejects.toThrow("An edit can't move a scheduled message.");
   });
 
-  it("keeps a scheduled message's mentions through a text-only edit and takes only its emoji from the new text", async () => {
+  it("keeps a scheduled message's mentions through a text-only edit but drops a hidden channel-wide audience from a plain-text edit", async () => {
     const h = makeHarness();
     const id = "e".repeat(32);
     const mention = ["p", otherPk];
@@ -936,6 +936,8 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
       tags: [
         ["h", "c1"],
         mention,
+        ["mention-all", "people"],
+        ["client", "fixture"],
         ["emoji", "old", "https://example.org/old.png"],
       ],
     });
@@ -954,6 +956,7 @@ describe("NIP-SL status trust, NIP-11 refresh, live delivery & refusals", () => 
     expect(openScheduledInstruction(edited, authorPk)?.message?.tags).toEqual([
       ["h", "c1"],
       mention,
+      ["client", "fixture"],
       added,
     ]);
   });
