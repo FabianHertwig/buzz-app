@@ -419,9 +419,14 @@ export function createCarryover(
     if (!due(source, store)) return;
     const moved = await move(source, store, evidence.proceed);
     if (moved === true || closed) return;
+    // `waiting` stays set until the refresh lands: a run the read's own
+    // emit starts would judge the old list and spend an attempt on it.
     waiting = setTimeout(() => {
-      waiting = undefined;
-      void refreshFor(moved, store).then(() => carryover.run());
+      const retry = () => {
+        waiting = undefined;
+        void carryover.run();
+      };
+      void refreshFor(moved, store).then(retry, retry);
     }, backoff(moved));
   }
   const carryover = {

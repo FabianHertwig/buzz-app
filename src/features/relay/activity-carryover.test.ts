@@ -732,6 +732,38 @@ test("the evidence wait reads the relay list again, so a preview listed later de
   carryover.dispose();
 });
 
+test("a run the evidence wait's own read starts waits for that read, spending no attempt and arming no second timer", async () => {
+  const { relay, store, carryover } = await waitingCarryover(
+    [unrebuilt(conversationRow(CHANNEL, { unread: false }))],
+    [
+      {
+        rows: [conversationRow(CHANNEL, { unread: false })],
+        totals: null,
+        marker: "2.0",
+      },
+    ],
+  );
+  // As the binding does: every store change runs the carryover.
+  const stop = store.subscribe(() => void carryover.run());
+  const request = relay.host.request;
+  const held: (() => void)[] = [];
+  relay.host.request = async (path, body, signal) => {
+    if (body === undefined) await new Promise<void>((go) => held.push(go));
+    return request(path, body, signal);
+  };
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(held).toHaveLength(1);
+  for (const go of held.splice(0)) go();
+  await vi.advanceTimersByTimeAsync(10);
+  expect(relay.writes().map((request) => request.body)).toEqual([
+    { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
+  ]);
+  // A run on the old list would have armed a second wait, left pending.
+  expect(vi.getTimerCount()).toBe(0);
+  stop();
+  carryover.dispose();
+});
+
 test("a scope still showing no preview when the evidence wait runs out is carried, not dropped", async () => {
   const { relay, store, carryover } = await waitingCarryover(
     [
