@@ -1168,16 +1168,19 @@ it.each([
 it("keeps a move a newer Buzz started, with its staged heads and refused removals", async () => {
   const storage = memoryStorage();
   const attentionStaged = { "watch/once": "a".repeat(64) };
+  const attentionPending = { "interest/x": "b".repeat(64) };
   const attentionRefused = { "watch/once": "a".repeat(64) };
   await writeRecord(storage, {
     ...record,
     attentionJoining: "channel",
     attentionStaged,
+    attentionPending,
     attentionRefused,
   });
   expect(readRecords(storage)[pubkey]).toMatchObject({
     attentionJoining: "channel",
     attentionStaged,
+    attentionPending,
     attentionRefused,
   });
 });

@@ -238,10 +238,12 @@ export type AgentRecord = Readonly<{
    * device started: the attention channel it sent the agent's add to. Until
    * that move switches, its attention takes no edits here, because the
    * community's copy may already be the one that counts. Kept on every
-   * save, with the two fields below, so the move can finish. */
+   * save, with the three fields below, so the move can finish. */
   attentionJoining?: string;
   /** The head that move wrote for each slug. */
   attentionStaged?: Readonly<Record<string, string>>;
+  /** The revision that move sent for each slug, its answer not yet in. */
+  attentionPending?: Readonly<Record<string, string>>;
   /** Runtime removals that move refused, each at the head it staged. */
   attentionRefused?: Readonly<Record<string, string>>;
 }>;
@@ -509,6 +511,9 @@ function readRecord(
         : {}),
     ...(heads(record.attentionStaged) && {
       attentionStaged: record.attentionStaged,
+    }),
+    ...(heads(record.attentionPending) && {
+      attentionPending: record.attentionPending,
     }),
     ...(heads(record.attentionRefused) && {
       attentionRefused: record.attentionRefused,
