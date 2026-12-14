@@ -4281,10 +4281,8 @@ export class AgentRunners {
         if (
           anchor?.root &&
           !(await this.rootInChannel(agent, anchor.channel, anchor.root))
-        ) {
-          rootRefused = true;
+        )
           throw new Error("The delivery root is not in its channel");
-        }
         const start = await this.host.start(agent);
         if (!start.ok) throw new Error(start.reason);
         const configured = { ...agent, config: start.config };
