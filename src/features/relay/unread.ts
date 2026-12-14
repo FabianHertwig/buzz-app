@@ -147,6 +147,8 @@ export type ThreadActivityItem = Readonly<{
   participating?: true;
   /** The newest unread reply that mentions the viewer. */
   mention?: MentionActivityItem;
+  /** How many unread replies mention the viewer: `mention` is only the newest. */
+  mentionCount?: number;
 }>;
 export type MentionActivityItem = Readonly<{
   channelId: string;
@@ -1607,8 +1609,9 @@ export function createUnread({
       const participating = conversation(evidence)
         ? true
         : current?.participating;
+      const mentioning = category(evidence, dm) === "mention";
       const mention =
-        category(evidence, dm) === "mention" &&
+        mentioning &&
         (!current?.mention ||
           event.created_at > current.mention.createdAt ||
           (event.created_at === current.mention.createdAt &&
@@ -1622,9 +1625,10 @@ export function createUnread({
               preview,
             })
           : current?.mention;
+      const mentionCount = (current?.mentionCount ?? 0) + (mentioning ? 1 : 0);
       const marks = {
         ...(participating ? { participating } : {}),
-        ...(mention ? { mention } : {}),
+        ...(mention ? { mention, mentionCount } : {}),
       };
       if (!current) {
         grouped.set(
@@ -1706,6 +1710,7 @@ export function createUnread({
             item.preview === other.preview &&
             item.unreadCount === other.unreadCount &&
             item.participating === other.participating &&
+            item.mentionCount === other.mentionCount &&
             item.mention?.messageId === other.mention?.messageId &&
             item.mention?.authorId === other.mention?.authorId &&
             item.mention?.preview === other.mention?.preview
