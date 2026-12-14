@@ -1029,9 +1029,14 @@ it("stops an exact view's overlapped window when the root is missing", async () 
   release();
 });
 
-it.each([true, false])(
-  "publishes live root proof without revealing a new root before the strict window (root already visible: %s)",
-  async (rootVisible) => {
+it.each([
+  [true, false],
+  [false, false],
+  [true, true],
+  [false, true],
+])(
+  "publishes live root proof without revealing a new root before the strict window (root already visible: %s, root named: %s)",
+  async (rootVisible, named) => {
     const row = reply(0);
     let admitRoot!: () => void;
     const rootAdmitted = new Promise<void>((resolve) => {
@@ -1058,9 +1063,12 @@ it.each([true, false])(
           return [row, bounds(filter)];
         },
       },
-      seed: undefined,
+      // A named root is read before the target answers, so only a cached
+      // target lets the view keep a root shown from that read.
+      seed: named ? row : undefined,
       local: undefined,
       exact: true,
+      openedRoot: named ? root.id : undefined,
       canAccess: () => true,
       visible: (events) => events,
       notify: () => {},

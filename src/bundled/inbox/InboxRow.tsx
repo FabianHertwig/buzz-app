@@ -42,10 +42,14 @@ type ResolveName = (
  * rows again, remounting rows a filter hid. The budget counts the source
  * text, which is the key. */
 const previews = new ByteLru<string>(500, 1024 * 1024);
+// Keep enough of the flattened preview for whole HTTPS `/open/message` thread
+// links (~225-260 chars in UUID channels) to reach `PreviewText` intact so they
+// resolve to channel chips instead of raw truncated URLs.
+const ROW_PREVIEW_LIMIT = 512;
 const rowPreview = (content: string) => {
   let text = previews.get(content);
   if (text === undefined) {
-    text = messagePreview(content);
+    text = messagePreview(content, { limit: ROW_PREVIEW_LIMIT });
     previews.set(content, text, content.length);
   }
   return text;

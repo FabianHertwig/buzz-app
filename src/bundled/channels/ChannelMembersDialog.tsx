@@ -32,6 +32,7 @@ import { useAgentChoices } from "../../features/agents/use-choices";
 import { AgentCommunityScope } from "../../features/agents/AgentCommunityScope";
 import type { CommunityReader } from "../../features/communities/service";
 import { communityPresentation } from "../../features/communities/community-icon";
+import { buzzOpenUrl } from "../../features/navigation/buzz-links";
 import { splitPartition } from "../../features/relay/partition";
 import { useIdentityNames } from "../../features/identity-names/react";
 import { usePresenceStatus } from "../../features/presence/react";
@@ -2048,8 +2049,15 @@ export function ChannelMembersDialog({
     (person) => person.pubkey === highlight.active,
   );
 
+  const fallbackLink = soloChatLink(channelId);
   const copyLink =
-    shareLink ?? (memberActions ? undefined : soloChatLink(channelId));
+    shareLink ??
+    (memberActions
+      ? undefined
+      : (buzzOpenUrl(
+          fallbackLink,
+          splitPartition(session.scope)?.communityOrigin,
+        ) ?? fallbackLink));
   const copy = async () => {
     if (!copyLink) return;
     try {
