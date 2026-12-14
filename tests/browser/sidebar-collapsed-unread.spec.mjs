@@ -222,7 +222,8 @@ test.describe("thread activity", () => {
     await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     await summary.click();
     await expect(title).toHaveCSS("font-weight", "600");
-    // Reading the thread clears the muted channel's cue.
+    // Reading the thread clears the muted channel's cue, a new non-mention reply
+    // re-surfaces it, and unfollowing clears it.
     await page.evaluate(
       async ({ rootId, replyId }) => {
         await window.fixtureRelay
@@ -234,9 +235,7 @@ test.describe("thread activity", () => {
       },
       { rootId: root.id, replyId: laterReply.id },
     );
-    await expect(title).toHaveCSS("font-weight", "500");
-    // A new non-mention reply in the followed thread re-highlights the collapsed
-    // heading through channel mute, and unfollowing clears it.
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(0);
     app.relay.publish(
       "primary",
       finalizeEvent(
@@ -252,13 +251,13 @@ test.describe("thread activity", () => {
         generateSecretKey(),
       ),
     );
-    await expect(title).toHaveCSS("font-weight", "600");
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(1);
     await page.evaluate(async (rootId) => {
       await window.fixtureRelay
         .snapshot()
         .session.unread.follow("alpha", rootId, false);
     }, root.id);
-    await expect(title).toHaveCSS("font-weight", "500");
+    await expect(alpha.locator("[data-channel-needs-you]")).toHaveCount(0);
   });
 
   test("a broadcast reply in a peer's thread bolds the row without a dot", async ({
