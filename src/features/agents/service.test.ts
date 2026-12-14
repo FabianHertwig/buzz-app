@@ -811,6 +811,91 @@ describe("the disabled Attention runner prototype", () => {
     expect(complete).toHaveBeenCalledTimes(1);
   });
 
+  it("replays a repeated call ID's outcome and runs a new ID as a new attempt", async () => {
+    vi.useFakeTimers({ now: 1_000_000 });
+    let failRead = false;
+    let failSend = false;
+    const read = (id: string) => ({ id, name: "read", arguments: { channel } });
+    const send = (id: string, text: string) => ({
+      id,
+      name: "send",
+      arguments: { text, audience: "everyone" },
+    });
+    const calls = [
+      read("read-1"),
+      read("read-1"),
+      read("read-2"),
+      send("send-1", "Possibly delivered"),
+      send("send-1", "Possibly delivered"),
+      send("send-1", "Changed text"),
+      send("send-2", "Report"),
+    ];
+    let finished: readonly { result: { ok: boolean } }[] = [];
+    const f = await setup({
+      attentionPrototypeRoute:
+        () =>
+        async ({ history }) => {
+          const call = calls[history.length];
+          failRead = history.length === 0;
+          failSend = history.length === 3;
+          if (!call) finished = history;
+          return call;
+        },
+    });
+    const publish = f.native.publish.getMockImplementation();
+    f.native.publish.mockImplementation(async (member, template) => {
+      if (template.kind === 9 && failSend) {
+        failSend = false;
+        throw new Error("Relay acknowledgement lost");
+      }
+      return publish?.(member, template) as never;
+    });
+    f.native.query.mockImplementation(async () => {
+      if (failRead) {
+        failRead = false;
+        throw new Error("Buzz is not ready yet. Try again.");
+      }
+      return [];
+    });
+    await f.service.create({ type: "example/echo", name: "Echo" });
+    await f.service.save(bot, {
+      attentionEnabled: true,
+      attention: {
+        "interest/default": prototypeInterest,
+        "watch/timer": prototypeTimer(1000),
+      },
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    await vi.waitFor(() => expect(finished).toHaveLength(calls.length));
+    expect(finished.map(({ result }) => result.ok)).toEqual([
+      false,
+      false,
+      true,
+      false,
+      false,
+      false,
+      true,
+    ]);
+    expect(finished[1]?.result).toEqual(finished[0]?.result);
+    expect(finished[4]?.result).toEqual(finished[3]?.result);
+    expect(finished[5]?.result).toMatchObject({
+      error: expect.stringContaining("other arguments"),
+    });
+    const attempts = await Promise.allSettled(
+      f.native.publish.mock.results.map(({ value }) => value),
+    );
+    expect(
+      attempts.flatMap((attempt) =>
+        attempt.status === "fulfilled" && attempt.value.kind === 9
+          ? [attempt.value.content]
+          : attempt.status === "rejected"
+            ? [String(attempt.reason)]
+            : [],
+      ),
+    ).toEqual(["Error: Relay acknowledgement lost", "Report"]);
+    expect(f.run).not.toHaveBeenCalled();
+  });
+
   it("runs a source wake in its own read/send session", async () => {
     vi.useFakeTimers({ now: 1_000_000 });
     const complete = vi.fn<ReturnType<AttentionPrototypeRoute> & {}>(

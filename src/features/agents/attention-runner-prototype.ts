@@ -70,6 +70,10 @@ export async function runAttentionPrototype(
 ) {
   const sessionId = crypto.randomUUID();
   const history: ToolExchange[] = [];
+  /** A call ID names one attempt. Within a wake, repeating an ID with the same
+   * arguments replays its outcome, failure included, without another publish
+   * attempt. A new ID is a new attempt and can publish again, so a send whose
+   * acknowledgement was lost leaves delivery uncertain. */
   const calls = new Map<string, { request: string; result: Promise<Reply> }>();
   let published = false;
   const check = () => {
