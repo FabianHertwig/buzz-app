@@ -1,4 +1,5 @@
 import type { ChannelSummary } from "../relay/contracts";
+import { knownAgentPubkeys } from "./known";
 import type { RelayData } from "../relay/service";
 import type { RelayEvent } from "../relay/events";
 import { threadReference } from "../relay/thread-reference";
@@ -109,8 +110,20 @@ export async function nameSoloChat(
   // Same-second messages do not prove authoring order. Do not choose a winner.
   if (messages[1]?.created_at === original.created_at)
     return skip("first message unclear");
-  if (original.tags.find(([tag]) => tag === "p")?.[1] !== agent)
-    return skip("another agent was tagged first");
+  // People typed into the text don't count: the first agent tagged names it.
+  // Only a loaded non-agent profile is a person, so an unknown key still
+  // counts as an agent that may have been tagged first.
+  const profiles = session.profiles.snapshot();
+  const agents = knownAgentPubkeys(profiles, session.agentChoices.snapshot());
+  const person = (key: string) =>
+    key !== agent &&
+    !agents.has(key) &&
+    !!profiles.get(key) &&
+    !profiles.get(key)?.isAgent;
+  const firstAgent = original.tags.find(
+    ([tag, key]) => tag === "p" && !!key && !person(key),
+  )?.[1];
+  if (firstAgent !== agent) return skip("another agent was tagged first");
   const recipients: DraftRecipient[] = [];
   let offset = 0;
   for (const part of profileMentionParts(

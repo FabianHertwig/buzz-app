@@ -486,3 +486,58 @@ it("names a New chat started with only an agent in the pill", async () => {
   await nameSoloChat(relay, owner, first, start, "Launch plan");
   expect(name).toBe("Launch plan");
 });
+
+it("a person typed before the agent doesn't stop the agent naming the chat", async () => {
+  const person = "d".repeat(64);
+  const start = {
+    ...event,
+    content: "@Pat plan the launch",
+    tags: [
+      ["h", "chat"],
+      ["p", person],
+      ["p", first],
+    ],
+  } as unknown as RelayEvent;
+  const chat = {
+    id: "chat",
+    channelType: "stream",
+    creator: owner,
+    labels: [CHAT_LABEL],
+  } as const;
+  let name = "@Pat plan the launch";
+  const save = vi.fn(async (_base, draft) => {
+    name = draft.name;
+  });
+  const relay = connection(() => ({
+    status: "ready",
+    viewer: owner,
+    session: {
+      channels: { list: () => ({ status: "ready", channels: [chat] }) },
+      read: async () => [start],
+      // Pat is a loaded person; the agent is known from the library.
+      profiles: {
+        snapshot: () =>
+          new Map([[person, { pubkey: person, displayName: "Pat" }]]),
+      },
+      agentChoices: {
+        snapshot: () => ({ identities: [{ pubkey: first }] }),
+      },
+      channelDetails: {
+        available: true,
+        load: async () => ({
+          name,
+          canEdit: true,
+          channelId: "chat",
+          version: "v1",
+          labels: chat.labels,
+        }),
+        save,
+      },
+    },
+  }));
+  // A second agent tagged after the first still can't name it.
+  await nameSoloChat(relay, owner, second, start, "Second agent");
+  expect(save).not.toHaveBeenCalled();
+  await nameSoloChat(relay, owner, first, start, "Launch plan");
+  expect(name).toBe("Launch plan");
+});
