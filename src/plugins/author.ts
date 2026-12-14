@@ -1,5 +1,9 @@
 // FOUNDATION: Type-only author entry. Runtime capabilities come from injected ctx.
-export type { AgentHook, AgentHookContext } from "../features/agents/hooks";
+export type {
+  AgentHook,
+  AgentHookContext,
+  AgentTurnEntry,
+} from "../features/agents/hooks";
 export type { PluginManifest, PluginModule } from "./api";
 // Keep injected-context augmentation reachable in generated declarations.
 export type * from "./status";

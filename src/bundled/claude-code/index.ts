@@ -1,4 +1,5 @@
 import { nativeHookOutput } from "../hook-output";
+import { claudeTurn, hookTurn } from "../hook-turn";
 import { CLAUDE_HOOK_EVENTS } from "./hooks";
 import { repositoriesContext } from "../../features/communities/repositories";
 // Claude agents: an agent type whose agents are Claude sessions on
@@ -208,7 +209,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
         typeKey,
         event,
         input,
-        { agent, session },
+        { agent, session, ...hookTurn(host, input, session, claudeTurn) },
         {
           accepts: (output) =>
             !!output &&

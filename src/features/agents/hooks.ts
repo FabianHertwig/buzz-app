@@ -2,10 +2,21 @@ import { withTimeout } from "../../plugins/timeout";
 import type { Context } from "@deepseek-ai/cordis";
 import { createContributions } from "../../plugins/contributions";
 
+/** One step of an agent's current turn, as its harness recorded it. */
+export type AgentTurnEntry = Readonly<{
+  role: "user" | "assistant" | "tool_call" | "tool_result";
+  text: string;
+}>;
 /** Trusted routing supplied by the harness adapter, never by hook input. */
 export type AgentHookContext = Readonly<{
   agent: string;
   session: string;
+  /** The current turn from its latest user prompt, read on first call from
+   * the harness's own transcript once that is verified to belong to
+   * `session`. Long entries keep their end and the oldest are dropped, to at
+   * most 100 entries and about 50 KB. Undefined when the transcript can't be
+   * read or verified; absent when the harness keeps none. */
+  turn?: () => Promise<readonly AgentTurnEntry[] | undefined>;
 }>;
 /** Event names, input and output formats belong to the selected agent type. */
 export type AgentHook = Readonly<{

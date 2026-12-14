@@ -1,4 +1,5 @@
 import { nativeHookOutput } from "../hook-output";
+import { codexTurn, hookTurn } from "../hook-turn";
 import { CODEX_HOOK_EVENTS } from "./hook-bridge";
 import { repositoriesContext } from "../../features/communities/repositories";
 import { communityDestination } from "../../features/communities/destination";
@@ -91,7 +92,11 @@ export const apply: PluginModule["apply"] = (ctx) => {
               typeKey,
               event,
               input,
-              { agent, session },
+              {
+                agent,
+                session,
+                ...hookTurn(ctx.host, input, session, codexTurn),
+              },
               {
                 accepts: (output) =>
                   !!output &&
