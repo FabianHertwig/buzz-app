@@ -421,10 +421,7 @@ export function createCarryover(
     if (moved === true || closed) return;
     waiting = setTimeout(() => {
       waiting = undefined;
-      // Evidence the wait is for may be a relay row with no preview yet: only
-      // a read of the relay list can bring one, and nothing else asks for it.
-      const read = moved === "evidence" ? store.sync() : Promise.resolve();
-      void read.then(() => carryover.run());
+      void refreshFor(moved, store).then(() => carryover.run());
     }, backoff(moved));
   }
   const carryover = {
@@ -439,6 +436,13 @@ export function createCarryover(
     },
   };
   return carryover;
+}
+
+/** What a retry reads first. Evidence the wait is for may be a relay row with
+ * no preview yet: only a read of the relay list can bring one, and nothing
+ * else asks for it. A failed move needs nothing new before trying again. */
+function refreshFor(moved: false | "evidence", store: ActivityStore) {
+  return moved === "evidence" ? store.sync() : Promise.resolve();
 }
 
 /** After mutes have moved, a mute or unmute in sidebar preferences is sent

@@ -117,10 +117,10 @@ type SavedIntents = Record<string, readonly unknown[]>;
 function loadWindows(storage: ActivityIntentStorage): SavedIntents {
   try {
     const raw = storage.load() as Record<string, unknown> | null | undefined;
-    if (raw?.v !== 1 || typeof raw.windows !== "object" || !raw.windows)
-      return {};
+    const windows = raw?.v === 1 ? raw.windows : undefined;
+    if (typeof windows !== "object" || !windows) return {};
     return Object.fromEntries(
-      Object.entries(raw.windows).filter(([, wires]) => Array.isArray(wires)),
+      Object.entries(windows).filter(([, wires]) => Array.isArray(wires)),
     ) as SavedIntents;
   } catch {
     return {};

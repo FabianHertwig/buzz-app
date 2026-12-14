@@ -613,6 +613,10 @@ const cutOffChannel = () =>
     },
   );
 
+/** A carryover for `cutOffChannel` whose backoff waits the full delay. */
+const cutOffCarryover = (store: ActivityStore) =>
+  createCarryover(source(cutOffChannel(), stored, new Set()), store, () => 1);
+
 test("a cut-off channel and thread the relay lists as read are carried by their rows", async () => {
   // The batch left out the unread messages, so there is no local item. The
   // relay lists both as read (they predate the account), but their newest
@@ -690,25 +694,36 @@ test("a cut-off scope the relay shows no preview for holds the carryover", async
   );
 });
 
-test("the evidence wait reads the relay list again, so a preview listed later decides the carry", async () => {
+/** Starts `cutOffCarryover` over `listed` rows with no preview, answers
+ * later list reads with `later`, and checks the first run carries nothing. */
+async function waitingCarryover(
+  listed: unknown[],
+  later: Parameters<ReturnType<typeof scriptedRelay>["read"]>[0][],
+) {
   vi.useFakeTimers();
-  const { relay, store } = await loadedStore([
-    { ...conversationRow(CHANNEL, { unread: false }), preview: null },
-  ]);
-  // The second read lists the rebuilt row: its newest message is unread.
-  relay.read({
-    rows: [conversationRow(CHANNEL, { unread: false })],
-    totals: null,
-    marker: "2.0",
-  });
-  relay.write(applied(1));
-  const carryover = createCarryover(
-    source(cutOffChannel(), stored, new Set()),
-    store,
-    () => 1,
-  );
+  const { relay, store } = await loadedStore(listed);
+  for (const read of later) relay.read(read);
+  relay.write(applied(listed.length));
+  const carryover = cutOffCarryover(store);
   await carryover.run();
   expect(relay.writes()).toEqual([]);
+  return { relay, store, carryover };
+}
+
+const unrebuilt = <Row extends object>(row: Row) => ({ ...row, preview: null });
+
+test("the evidence wait reads the relay list again, so a preview listed later decides the carry", async () => {
+  // The second read lists the rebuilt row: its newest message is unread.
+  const { relay, store, carryover } = await waitingCarryover(
+    [unrebuilt(conversationRow(CHANNEL, { unread: false }))],
+    [
+      {
+        rows: [conversationRow(CHANNEL, { unread: false })],
+        totals: null,
+        marker: "2.0",
+      },
+    ],
+  );
   await vi.advanceTimersByTimeAsync(2000);
   expect(relay.writes().map((request) => request.body)).toEqual([
     { intents: [{ type: "carry_unread", target: { channel_id: CHANNEL } }] },
@@ -718,20 +733,17 @@ test("the evidence wait reads the relay list again, so a preview listed later de
 });
 
 test("a scope still showing no preview when the evidence wait runs out is carried, not dropped", async () => {
-  vi.useFakeTimers();
-  const { relay, store } = await loadedStore([
-    { ...conversationRow(CHANNEL, { unread: false }), preview: null },
-    { ...threadRow(ROOT, CHANNEL, { unread: false }), preview: null },
-  ]);
-  for (let read = 0; read < 20; read++)
-    relay.read({ rows: [], totals: null, marker: "1.0" });
-  relay.write(applied(2));
-  const carryover = createCarryover(
-    source(cutOffChannel(), stored, new Set()),
-    store,
-    () => 1,
+  const { relay, store, carryover } = await waitingCarryover(
+    [
+      unrebuilt(conversationRow(CHANNEL, { unread: false })),
+      unrebuilt(threadRow(ROOT, CHANNEL, { unread: false })),
+    ],
+    Array.from({ length: 20 }, () => ({
+      rows: [],
+      totals: null,
+      marker: "1.0",
+    })),
   );
-  await carryover.run();
   await vi.advanceTimersByTimeAsync(9 * 60_000);
   expect(relay.writes()).toEqual([]);
   await vi.advanceTimersByTimeAsync(5 * 60_000);
