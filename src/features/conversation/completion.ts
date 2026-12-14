@@ -29,6 +29,8 @@ export type HostCompletionSuggestion = Omit<CompletionSuggestion, "edit"> &
     edit: HostCompletionEdit;
     /** The heading the host shows above a run of rows; bundled providers only. */
     group?: string;
+    /** Skip automatic highlighting; explicit keyboard/pointer selection remains available. */
+    passOver?: boolean;
   }>;
 export type HostCompletionResult = Omit<CompletionResult, "items"> &
   Readonly<{ items: readonly HostCompletionSuggestion[] }>;
@@ -205,6 +207,11 @@ export function completionResult(
         provider &&
         isBundledContribution(provider)
           ? { group: item.group }
+          : {}),
+        ...(item.passOver === true &&
+        provider &&
+        isBundledContribution(provider)
+          ? { passOver: true }
           : {}),
         ...(typeof item.disabled === "string"
           ? { disabled: item.disabled }

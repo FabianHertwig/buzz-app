@@ -674,8 +674,10 @@ The host composer offers `@everyone` after a nonempty prefix of `everyone`,
 `all`, `channels` (including `channel`), or `here`, only in known streams/forums.
 A bare `@` never offers it. Matching people and teams rank above it; otherwise
 it is the initial highlight once people and directory matches have settled.
-While those matches are pending, everyone cannot be selected; the untouched
-highlight follows the first real match. Everyone stays outside the pinned
+While matches are loading, everyone cannot be selected. Missing member names
+or a failed directory lookup also prevent automatic highlighting. After a
+failed lookup, an explicit arrow-key or mouse choice remains available, as does
+Retry. The untouched highlight follows the first real match. Everyone stays outside the pinned
 people/team order, below names that arrive later. Enter or Tab in the composer
 inserts the channel-bound semantic chip without sending; a second Enter sends.
 The toolbar picker highlights its first match and Enter selects it. Space and

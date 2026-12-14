@@ -1586,9 +1586,13 @@ it("projects confirmed synced teams through the real service without colliding w
   }
 });
 
-it.each(["completion", "picker"])(
-  "%s keeps everyone behind delayed people and blocks early keyboard selection",
-  async (mode) => {
+it.each(
+  ["completion", "picker"].flatMap((mode) =>
+    ["directory", "member", "failure"].map((source) => [mode, source]),
+  ),
+)(
+  "%s keeps everyone behind incomplete %s name evidence",
+  async (mode, source) => {
     vi.stubGlobal(
       "ResizeObserver",
       class {
@@ -1601,17 +1605,30 @@ it.each(["completion", "picker"])(
       people: { pubkey: string; name: string }[];
       hasMore: boolean;
     }) => void;
+    let reject!: (error: Error) => void;
     const people = vi.fn(
       () =>
         new Promise<{
           people: { pubkey: string; name: string }[];
           hasMore: boolean;
-        }>((done) => {
+        }>((done, fail) => {
           resolve = done;
+          reject = fail;
         }),
     );
+    let profileRows =
+      source === "member" ? new Map() : h.session.profiles.snapshot();
+    const profileListeners = new Set<() => void>();
     const session = {
       ...h.session,
+      profiles: {
+        ...h.session.profiles,
+        snapshot: () => profileRows,
+        subscribe: (f: () => void) => {
+          profileListeners.add(f);
+          return () => profileListeners.delete(f);
+        },
+      },
       directMessages: { ...h.session.directMessages, people },
     };
     const choose = vi.fn((_value: unknown) => true),
@@ -1689,18 +1706,53 @@ it.each(["completion", "picker"])(
       }
       await waitFor(() => expect(people).toHaveBeenCalled());
       await screen.findByText("@everyone");
+      if (source === "failure") {
+        await act(async () => reject(new Error("directory unavailable")));
+        await screen.findByText(
+          "Could not search community people. Retry to refresh.",
+        );
+      } else if (source === "member") {
+        await act(async () => resolve({ people: [], hasMore: false }));
+      }
       if (mode === "completion") {
+        expect(
+          screen.getByRole("option", { name: /@everyone/ }),
+        ).toHaveAttribute("aria-selected", "false");
         press("Enter");
         press("Tab");
-      } else await user.keyboard("{Enter}");
+      } else {
+        expect(screen.getByRole("searchbox")).not.toHaveAttribute(
+          "aria-activedescendant",
+        );
+        await user.keyboard("{Enter}");
+      }
       expect(choose).not.toHaveBeenCalled();
       expect(insert).not.toHaveBeenCalled();
-      await act(async () =>
-        resolve({
-          people: [{ pubkey: "f".repeat(64), name: "Alice" }],
-          hasMore: false,
-        }),
-      );
+      if (source === "failure") {
+        if (mode === "completion") {
+          press("ArrowDown");
+          press("Enter");
+          expect(choose.mock.lastCall?.[0]).toMatchObject({
+            token: { kind: "channel" },
+          });
+        } else {
+          await user.click(screen.getByText("@everyone"));
+          expect(insert).toHaveBeenCalledOnce();
+        }
+        return;
+      }
+      await act(async () => {
+        if (source === "member") {
+          profileRows = new Map([[h.agent.pubkey, { name: "Alice" }]]);
+          profileListeners.forEach((f) => {
+            f();
+          });
+        } else
+          resolve({
+            people: [{ pubkey: "f".repeat(64), name: "Alice" }],
+            hasMore: false,
+          });
+      });
       if (mode === "completion") {
         await waitFor(() =>
           expect(

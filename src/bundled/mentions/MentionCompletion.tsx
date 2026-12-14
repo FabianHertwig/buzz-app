@@ -417,6 +417,12 @@ export function MentionCompletion({
               {
                 id: "channel:everyone",
                 label: "@everyone",
+                passOver: !!(
+                  model.pending ||
+                  model.directory.loading ||
+                  model.missingNames ||
+                  model.directory.error
+                ),
                 detail: everyone.disabled ?? everyone.detail,
                 disabled:
                   everyone.disabled ??

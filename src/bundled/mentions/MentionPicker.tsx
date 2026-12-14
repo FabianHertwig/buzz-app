@@ -238,7 +238,9 @@ export function MentionPicker({
   const highlight = useSearchHighlight({
     query: search,
     followFirst: true,
-    passOver: (key) => key === "channel:everyone" && everyonePending,
+    passOver: (key) =>
+      key === "channel:everyone" &&
+      !!(everyonePending || model.missingNames || model.directory.error),
     keys: disabled
       ? []
       : rows
