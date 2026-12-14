@@ -156,7 +156,13 @@ type SendObserver = (
 export type MigrationAdmission = {
   continuesBatch: boolean;
   /** The caller holds this receipt's recovery lock. */
-  renew?: { id: string; coversOriginal(): boolean } | undefined;
+  renew?:
+    | {
+        id: string;
+        canReplace(saved: OutgoingEvent): boolean;
+        onReplaced?(): void;
+      }
+    | undefined;
 };
 export type LocalEvents = Pick<Outbox, "snapshot" | "subscribe">;
 export interface OutboxStorage {
@@ -1532,6 +1538,7 @@ export function createOutbox(
             ...(replacing ? { replacing } : {}),
           });
         let next: ReturnType<typeof enqueueMigration>;
+        let replaced = false;
         try {
           next = enqueueMigration();
         } catch (error) {
@@ -1545,19 +1552,21 @@ export function createOutbox(
             !saved.signed ||
             saved.event.kind !== 9000 ||
             saved.acknowledged ||
-            (saved.delivery !== "failed" && saved.delivery !== "unknown") ||
+            saved.delivery === "sending" ||
             !local?.recovery ||
-            (local.delivery !== "failed" && local.delivery !== "unknown") ||
+            local.delivery === "sending" ||
             local.recovery.key !== saved.recovery.key ||
             local.recovery.value !== saved.recovery.value ||
             attempts.has(renew.id) ||
             dismissing.has(renew.id) ||
-            !renew.coversOriginal()
+            !renew.canReplace(saved)
           )
             throw error;
           next = enqueueMigration(renew.id);
+          replaced = true;
         }
         await next.persisted;
+        if (replaced) renew?.onReplaced?.();
         return next.id;
       });
     },

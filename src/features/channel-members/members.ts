@@ -156,31 +156,35 @@ export const isBatchAddition = (item: OutgoingEvent) =>
 const batchOrigin = (item: OutgoingEvent) =>
   item.recovery?.value === "1" ? item.event.id : item.recovery?.value;
 
-function expiredBatchFor(
+function renewableBatchFor(
   candidates: readonly OutgoingEvent[],
-  covers: (item: OutgoingEvent) => boolean,
+  canReplace: (item: OutgoingEvent) => boolean,
 ) {
-  const cutoff = Math.floor(Date.now() / 1000) - additionLifetimeSeconds;
-  const eligible = candidates.filter(
-    (item) =>
-      item.signed &&
-      (item.delivery === "failed" || item.delivery === "unknown") &&
-      item.event.created_at < cutoff &&
-      covers(item),
-  );
+  const eligible = candidates.filter(canReplace);
   return eligible.find((item) => item.recovery?.value !== "1") ?? eligible[0];
 }
 
-function coversBatch(
+function canReplaceBatch(
   item: OutgoingEvent,
   recipients: readonly string[],
   members: readonly string[] | undefined,
 ) {
-  return item.event.tags.every(
-    ([tag, value]) =>
-      tag !== "p" ||
-      (value !== undefined &&
-        (members?.includes(value) || recipients.includes(value))),
+  if (!item.signed || item.delivery === "sending") return false;
+  const people = item.event.tags.filter(([tag]) => tag === "p");
+  if (
+    people.some(
+      ([, key]) =>
+        !key || (!members?.includes(key) && !recipients.includes(key)),
+    )
+  )
+    return false;
+  // A saved acceptance can restore as unknown. The fresh roster shows which
+  // people are already covered and allows the receipt to narrow.
+  if (people.some(([, key]) => key && !recipients.includes(key))) return true;
+  return (
+    (item.delivery === "failed" || item.delivery === "unknown") &&
+    item.event.created_at <
+      Math.floor(Date.now() / 1000) - additionLifetimeSeconds
   );
 }
 
@@ -304,6 +308,7 @@ async function addOneMember(
   receipts: LocalEvents | undefined = session.outbox,
   soloParticipant = false,
   sharedJournal?: RecoveryJournal,
+  batchReceipt = intent.batchReceipt,
 ): Promise<void> {
   if (!keyPattern.test(pubkey))
     throw new Error("Choose a valid person or agent.");
@@ -349,10 +354,10 @@ async function addOneMember(
     event.tags.some(([tag, value]) => tag === "p" && value === pubkey);
   const noRole = (event: Pick<RelayEvent, "tags">) =>
     !event.tags.some(([tag]) => tag === "role");
-  let continuesBatch = intent.batchReceipt !== undefined;
+  let continuesBatch = batchReceipt !== undefined;
   let renewable: OutgoingEvent | undefined;
-  const coversOriginal = (item: OutgoingEvent) =>
-    coversBatch(item, [pubkey], channel()?.members);
+  const canReplace = (item: OutgoingEvent) =>
+    canReplaceBatch(item, [pubkey], channel()?.members);
   if (sharedJournal) {
     const records = await sharedJournal.read();
     if (!fresh) {
@@ -373,9 +378,7 @@ async function addOneMember(
         migrationSource(item.event.tags) === intent.migration,
     );
     continuesBatch ||= batches.length > 0;
-    const original = batches.find(
-      (item) => item.event.id === intent.batchReceipt,
-    );
+    const original = batches.find((item) => item.event.id === batchReceipt);
     const role = additionRole(
       session,
       channelId,
@@ -383,14 +386,14 @@ async function addOneMember(
       soloParticipant,
       intent,
     );
-    renewable = expiredBatchFor(
+    renewable = renewableBatchFor(
       batches.filter(
         (item) =>
-          (intent.batchReceipt === undefined ||
+          (batchReceipt === undefined ||
             (original && batchOrigin(item) === batchOrigin(original))) &&
           item.event.tags.find(([tag]) => tag === "role")?.[1] === role,
       ),
-      coversOriginal,
+      canReplace,
     );
   }
   const saved = journal.snapshot();
@@ -494,6 +497,7 @@ async function addOneMember(
       receipts,
       soloParticipant,
       sharedJournal,
+      batchReceipt,
     );
   }
   if (soloParticipant && pending && noRole(pending.event))
@@ -610,7 +614,7 @@ async function addOneMember(
           ...(predecessor && {
             renew: {
               id: predecessor.event.id,
-              coversOriginal: () => coversOriginal(predecessor),
+              canReplace,
             },
           }),
         },
@@ -634,7 +638,7 @@ async function addOneMember(
     return id;
   };
   const predecessor = !pending ? renewable : undefined;
-  const ownerId = predecessor?.event.id ?? intent.batchReceipt;
+  const ownerId = predecessor?.event.id ?? batchReceipt;
   const withBatch = (
     id: string,
     start: () => string | undefined | Promise<string | undefined>,
@@ -648,8 +652,8 @@ async function addOneMember(
       [pubkey],
       start,
     );
-  if (intent.batchReceipt !== undefined && intent.batchReceipt !== ownerId)
-    await withBatch(intent.batchReceipt, () => undefined);
+  if (batchReceipt !== undefined && batchReceipt !== ownerId)
+    await withBatch(batchReceipt, () => undefined);
   const id =
     ownerId === undefined
       ? await resume()
@@ -862,6 +866,178 @@ async function addMemberBatch(
       );
       groups.set(role, [...(groups.get(role) ?? []), key]);
     }
+  const sendBatch = (
+    role: string | undefined,
+    recipients: readonly string[],
+    receipt: string | undefined,
+    onReplaced: () => void,
+  ) => {
+    const checkRecipients = () => {
+      signal.throwIfAborted();
+      const members = channelOf(session, channelId)?.members;
+      if (
+        !allowed() ||
+        recipients.some(
+          (key) => agentUnavailable(session, key) || members?.includes(key),
+        )
+      )
+        throw new Error("Membership changed before the addition. Try again.");
+      return true;
+    };
+    return attempt(async () => {
+      let origin: string | undefined;
+      let matchingBatch: OutgoingEvent | undefined;
+      let renewableBatch: OutgoingEvent | undefined;
+      const canReplace = (item: OutgoingEvent) =>
+        canReplaceBatch(
+          item,
+          recipients,
+          channelOf(session, channelId)?.members,
+        );
+      if (sharedJournal) {
+        const records = await sharedJournal.read();
+        const original =
+          receipt === undefined
+            ? undefined
+            : (records.find((item) => item.event.id === receipt) ??
+              outbox.snapshot().find((item) => item.event.id === receipt));
+        if (
+          receipt !== undefined &&
+          (!original || !isBatchAddition(original) || original.acknowledged)
+        )
+          throw new Error(
+            "The original migration batch is unavailable. Refresh the Outbox before retrying.",
+          );
+        origin = original && batchOrigin(original);
+        const matching = records.filter((item) => {
+          if (
+            item.event.kind !== 9000 ||
+            (origin !== undefined && batchOrigin(item) !== origin) ||
+            !isBatchAddition(item) ||
+            item.acknowledged
+          )
+            return false;
+          const { tags } = item.event;
+          const people = new Set(
+            tags.flatMap(([tag, key]) => (tag === "p" && key ? [key] : [])),
+          );
+          return (
+            migrationSource(tags) === migration &&
+            tags.some(([tag, value]) => tag === "h" && value === channelId) &&
+            tags.find(([tag]) => tag === "role")?.[1] === role &&
+            recipients.every((key) => people.has(key))
+          );
+        });
+        const now = Date.now() / 1000;
+        const saved = matching.find(
+          (item) =>
+            item.signed &&
+            ["failed", "unknown", "sending"].includes(item.delivery) &&
+            now - item.event.created_at < additionLifetimeSeconds &&
+            new Set(
+              item.event.tags.flatMap(([tag, key]) =>
+                tag === "p" && key ? [key] : [],
+              ),
+            ).size === recipients.length,
+        );
+        if (saved?.recovery) {
+          const id = saved.event.id;
+          const { withRecovery } = outbox;
+          const { recovery } = saved;
+          if (!withRecovery)
+            throw new Error(
+              "The original migration batch cannot be retried on this host.",
+            );
+          // The older receipt authorizes the selection. The smaller
+          // batch owns its own signed delivery and has a separate lock.
+          const target =
+            receipt !== undefined && id !== receipt
+              ? await withMigrationBatch(
+                  outbox,
+                  sharedJournal,
+                  receipt,
+                  migration,
+                  channelId,
+                  recipients,
+                  () => id,
+                )
+              : id;
+          await withRecovery(target, recovery, () => {
+            checkRecipients();
+            sharedJournal.adopt(saved);
+            outbox.retry(target);
+            return waitForAddition(outbox, target, signal);
+          });
+          return target;
+        }
+        matchingBatch = matching[0];
+        renewableBatch = renewableBatchFor(matching, canReplace);
+        const predecessor = renewableBatch ?? matchingBatch;
+        if (origin === undefined && predecessor)
+          origin = batchOrigin(predecessor);
+      }
+      const send = () => {
+        if (sharedJournal) checkRecipients();
+        const renewable = renewableBatch;
+        return sendNewAddition(
+          outbox,
+          {
+            kind: 9000,
+            content: "",
+            tags: [
+              ["h", channelId],
+              ...recipients.map((key) => ["p", key]),
+              ...(role ? [["role", role]] : []),
+              ...(migration ? [["migration", migration]] : []),
+            ],
+          },
+          {
+            key: `${batchPrefix}${crypto.randomUUID()}`,
+            value: origin ?? "1",
+          },
+          checkRecipients,
+          {
+            continuesBatch:
+              receipt !== undefined || matchingBatch !== undefined,
+            ...(renewable && {
+              renew: {
+                id: renewable.event.id,
+                canReplace,
+                onReplaced,
+              },
+            }),
+          },
+        );
+      };
+      const predecessor = renewableBatch ?? matchingBatch;
+      const ownerId =
+        renewableBatch?.event.id ?? receipt ?? predecessor?.event.id;
+      if (receipt !== undefined && ownerId !== receipt)
+        await withMigrationBatch(
+          outbox,
+          sharedJournal,
+          receipt,
+          migration,
+          channelId,
+          recipients,
+          () => undefined,
+        );
+      return ownerId === undefined
+        ? send()
+        : withMigrationBatch(
+            outbox,
+            sharedJournal,
+            ownerId,
+            migration,
+            channelId,
+            recipients,
+            () => {
+              if (renewableBatch) sharedJournal?.adopt(renewableBatch);
+              return send();
+            },
+          );
+    });
+  };
   let sent = false;
   try {
     let roster: ChannelSummary | undefined = before;
@@ -874,7 +1050,7 @@ async function addMemberBatch(
           // admitted meanwhile, whose role an explicit one would overwrite.
           if (dispatched) roster = await attempt(refreshMembership);
           if (!roster || !allowed()) break;
-          const recipients = keys.slice(start, start + batchLimit).filter(
+          let recipients = keys.slice(start, start + batchLimit).filter(
             (key) =>
               !roster?.members?.includes(key) &&
               // Archives may refresh during any read, as the single addition rechecks.
@@ -882,185 +1058,52 @@ async function addMemberBatch(
           );
           if (!recipients.length) continue;
           dispatched = true;
-          const checkRecipients = () => {
-            signal.throwIfAborted();
-            const members = channelOf(session, channelId)?.members;
-            if (
-              !allowed() ||
-              recipients.some(
-                (key) =>
-                  agentUnavailable(session, key) || members?.includes(key),
-              )
-            )
+          let receipt = batchReceipt;
+          let replaced = false;
+          while (recipients.length) {
+            const id = await sendBatch(role, recipients, receipt, () => {
+              replaced = true;
+            });
+            if (!id) break;
+            sent = true;
+            // For ordinary additions, a refusal or unknown result leaves the roster to decide.
+            await attempt(() => waitForAddition(outbox, id, signal));
+            if (!replaced) break;
+            // The transferred receipt owns any remaining people. On a relay
+            // that only adds the first, narrow that receipt after each signed roster.
+            await sharedJournal?.flush();
+            const current = await refreshMembership();
+            if (!allowed())
               throw new Error(
                 "Membership changed before the addition. Try again.",
               );
-            return true;
-          };
-          const id = await attempt(async () => {
-            let origin: string | undefined;
-            let matchingBatch: OutgoingEvent | undefined;
-            let expiredBatch: OutgoingEvent | undefined;
-            const coversOriginal = (item: OutgoingEvent) =>
-              coversBatch(
-                item,
-                recipients,
-                channelOf(session, channelId)?.members,
+            const remaining = recipients.filter(
+              (key) => !current.members?.includes(key),
+            );
+            if (remaining.length === recipients.length)
+              throw new Error(
+                "Addition is not confirmed in the member list yet. Retry to check again.",
               );
-            if (sharedJournal) {
-              const records = await sharedJournal.read();
-              const original =
-                batchReceipt === undefined
-                  ? undefined
-                  : (records.find((item) => item.event.id === batchReceipt) ??
-                    outbox
-                      .snapshot()
-                      .find((item) => item.event.id === batchReceipt));
-              if (
-                batchReceipt !== undefined &&
-                (!original ||
-                  !isBatchAddition(original) ||
-                  original.acknowledged)
-              )
-                throw new Error(
-                  "The original migration batch is unavailable. Refresh the Outbox before retrying.",
-                );
-              origin = original && batchOrigin(original);
-              const matching = records.filter((item) => {
-                if (
-                  item.event.kind !== 9000 ||
-                  (origin !== undefined && batchOrigin(item) !== origin) ||
-                  !isBatchAddition(item) ||
-                  item.acknowledged
-                )
-                  return false;
-                const { tags } = item.event;
-                const people = new Set(
-                  tags.flatMap(([tag, key]) =>
-                    tag === "p" && key ? [key] : [],
-                  ),
-                );
-                return (
-                  migrationSource(tags) === migration &&
-                  tags.some(
-                    ([tag, value]) => tag === "h" && value === channelId,
-                  ) &&
-                  tags.find(([tag]) => tag === "role")?.[1] === role &&
-                  recipients.every((key) => people.has(key))
-                );
-              });
-              const now = Date.now() / 1000;
-              const saved = matching.find(
-                (item) =>
-                  item.signed &&
-                  ["failed", "unknown", "sending"].includes(item.delivery) &&
-                  now - item.event.created_at < additionLifetimeSeconds &&
-                  new Set(
-                    item.event.tags.flatMap(([tag, key]) =>
-                      tag === "p" && key ? [key] : [],
-                    ),
-                  ).size === recipients.length,
-              );
-              if (saved?.recovery) {
-                const id = saved.event.id;
-                const { withRecovery } = outbox;
-                const { recovery } = saved;
-                if (!withRecovery)
-                  throw new Error(
-                    "The original migration batch cannot be retried on this host.",
-                  );
-                // The older receipt authorizes the selection. The smaller
-                // batch owns its own signed delivery and has a separate lock.
-                const target =
-                  batchReceipt !== undefined && id !== batchReceipt
-                    ? await withMigrationBatch(
-                        outbox,
-                        sharedJournal,
-                        batchReceipt,
-                        migration,
-                        channelId,
-                        recipients,
-                        () => id,
-                      )
-                    : id;
-                await withRecovery(target, recovery, () => {
-                  checkRecipients();
-                  sharedJournal.adopt(saved);
-                  outbox.retry(target);
-                  return waitForAddition(outbox, target, signal);
-                });
-                return target;
-              }
-              matchingBatch = matching[0];
-              expiredBatch = expiredBatchFor(matching, coversOriginal);
-              const predecessor = expiredBatch ?? matchingBatch;
-              if (origin === undefined && predecessor)
-                origin = batchOrigin(predecessor);
-            }
-            const send = () => {
-              if (sharedJournal) checkRecipients();
-              const renewable = expiredBatch;
-              return sendNewAddition(
-                outbox,
-                {
-                  kind: 9000,
-                  content: "",
-                  tags: [
-                    ["h", channelId],
-                    ...recipients.map((key) => ["p", key]),
-                    ...(role ? [["role", role]] : []),
-                    ...(migration ? [["migration", migration]] : []),
-                  ],
-                },
-                {
-                  key: `${batchPrefix}${crypto.randomUUID()}`,
-                  value: origin ?? "1",
-                },
-                checkRecipients,
-                {
-                  continuesBatch:
-                    batchReceipt !== undefined || matchingBatch !== undefined,
-                  ...(renewable && {
-                    renew: {
-                      id: renewable.event.id,
-                      coversOriginal: () => coversOriginal(renewable),
-                    },
-                  }),
-                },
-              );
-            };
-            const predecessor = expiredBatch ?? matchingBatch;
-            const ownerId =
-              expiredBatch?.event.id ?? batchReceipt ?? predecessor?.event.id;
-            if (batchReceipt !== undefined && ownerId !== batchReceipt)
-              await withMigrationBatch(
-                outbox,
-                sharedJournal,
-                batchReceipt,
-                migration,
+            const [last] = remaining;
+            if (last && remaining.length === 1) {
+              // Give the last invitation its normal single-person receipt so
+              // Outbox can replay it exactly if publish fails.
+              await addOneMember(
+                session,
                 channelId,
-                recipients,
-                () => undefined,
+                last,
+                signal,
+                intents.get(last) ?? { migration },
+                receipts,
+                soloParticipant,
+                sharedJournal,
+                id,
               );
-            return ownerId === undefined
-              ? send()
-              : withMigrationBatch(
-                  outbox,
-                  sharedJournal,
-                  ownerId,
-                  migration,
-                  channelId,
-                  recipients,
-                  () => {
-                    if (expiredBatch) sharedJournal?.adopt(expiredBatch);
-                    return send();
-                  },
-                );
-          });
-          if (!id) continue;
-          sent = true;
-          // For ordinary additions, a refusal or unknown result leaves the roster to decide.
-          await attempt(() => waitForAddition(outbox, id, signal));
+              break;
+            }
+            recipients = remaining;
+            receipt = id;
+          }
         }
     const after = sent ? await attempt(refreshMembership) : before;
     for (const key of eligible)

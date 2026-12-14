@@ -1913,20 +1913,36 @@ it.each([
 );
 
 it.each([
-  { applyAll: true, count: 128, outboxRetry: true },
-  { applyAll: false, count: 128, outboxRetry: true },
-  { applyAll: true, count: 128, outboxRetry: false },
-  { applyAll: true, count: 144, outboxRetry: false },
-  { applyAll: false, count: 144, outboxRetry: false },
+  { applyAll: true, count: 128, outboxRetry: true, hasSuccessor: false },
+  { applyAll: false, count: 128, outboxRetry: true, hasSuccessor: false },
+  { applyAll: true, count: 128, outboxRetry: false, hasSuccessor: false },
+  { applyAll: true, count: 144, outboxRetry: false, hasSuccessor: true },
+  { applyAll: false, count: 144, outboxRetry: false, hasSuccessor: true },
+  { applyAll: false, count: 144, outboxRetry: false, hasSuccessor: false },
+  { applyAll: false, count: 144, outboxRetry: true, hasSuccessor: false },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "save",
+  },
+  {
+    applyAll: false,
+    count: 144,
+    outboxRetry: true,
+    hasSuccessor: false,
+    interrupt: "publish",
+  },
 ])(
-  "recovers a full-budget migration batch and preserves Send (batch relay=$applyAll, receipts=$count, Outbox Retry=$outboxRetry)",
-  async ({ applyAll, count, outboxRetry }) => {
+  "recovers a full-budget migration batch and preserves Send (batch relay=$applyAll, receipts=$count, Outbox Retry=$outboxRetry, successor=$hasSuccessor, interrupted=$interrupt)",
+  async ({ applyAll, count, outboxRetry, hasSuccessor, interrupt }) => {
     const recipients = people(2);
     const t = batchSetup(applyAll, (viewer, channelId) => {
       const records: OutgoingEvent[] = [];
       for (let index = 0; index < count; index++) {
         const predecessor =
-          count === 144 && index === 1 ? records[0] : undefined;
+          hasSuccessor && index === 1 ? records[0] : undefined;
         const event = signed(viewer, {
           kind: 9000,
           content: "",
@@ -1959,14 +1975,17 @@ it.each([
     await t.ready();
     const original = t.records()[0];
     assert(original);
-    const start = () =>
+    const start = (
+      session = t.session,
+      batchReceipt = outboxRetry ? original.event.id : undefined,
+    ) =>
       recipients.map((pubkey) =>
-        t.session.memberAdditions.add(t.id, pubkey, {
+        session.memberAdditions.add(t.id, pubkey, {
           migration: "example-import",
-          ...(outboxRetry && { batchReceipt: original.event.id }),
+          batchReceipt,
         }),
       );
-    const successor = count === 144 ? t.records()[1] : undefined;
+    const successor = hasSuccessor ? t.records()[1] : undefined;
     if (successor) {
       let failed = false;
       t.onJournalSave((next) => {
@@ -1999,31 +2018,94 @@ it.each([
       ).toEqual(structuredClone(successor));
       expect(t.publish).not.toHaveBeenCalled();
     }
+    let previous = original.event.id;
     t.onPublish((event) => {
-      if (event.kind !== 9000 || t.published.some((item) => item.kind === 9000))
-        return;
-      expect(
-        t
-          .records()
-          .some(
-            (item) => item.event.id === original.event.id && !item.acknowledged,
-          ),
-      ).toBe(true);
-      expect(t.records().some((item) => item.event.id === event.id)).toBe(true);
+      if (event.kind !== 9000) return;
+      const rows = t.records();
+      const current = rows.find((item) => item.event.id === event.id);
+      expect(current?.recovery).toBeDefined();
+      if (count === 144 && !hasSuccessor) {
+        if (event.id !== previous)
+          expect(
+            rows.find((item) => item.event.id === previous)?.acknowledged,
+          ).toBe(true);
+        expect(
+          rows.filter((item) => item.event.kind === 9000 && item.recovery),
+        ).toHaveLength(144);
+      } else if (!t.published.some((item) => item.kind === 9000)) {
+        expect(
+          rows.find((item) => item.event.id === original.event.id)
+            ?.acknowledged,
+        ).toBeUndefined();
+      }
+      const failPublish =
+        interrupt === "publish" &&
+        previous !== original.event.id &&
+        previous !== event.id;
+      previous = event.id;
+      if (failPublish)
+        throw new PublishRejected("Legacy relay refused the last invitation");
     });
     const message = t.session.messages.send(t.id, "Can still send");
     await vi.waitFor(() =>
       expect(t.published.some((event) => event.id === message)).toBe(true),
     );
-    await Promise.all(start());
+    if (interrupt === "save") {
+      t.onJournalSave((next) => {
+        if (
+          previous === original.event.id ||
+          !next.find((item) => item.event.id === previous)?.acknowledged
+        )
+          return;
+        t.onJournalSave(() => {});
+        throw new Error("Journal unavailable during fallback");
+      });
+      expect(await Promise.allSettled(start())).toEqual(
+        recipients.map(() => ({
+          status: "rejected",
+          reason: new Error("Journal unavailable during fallback"),
+        })),
+      );
+      expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
+        1,
+      );
+      expect(
+        t.records().find((item) => item.event.id === previous)?.recovery?.value,
+      ).toBe(original.event.id);
+      const restarted = t.openWindow();
+      await t.ready(restarted);
+      await Promise.all(start(restarted, previous));
+    } else if (interrupt === "publish") {
+      expect(await Promise.allSettled(start())).toEqual(
+        recipients.map(() => ({
+          status: "rejected",
+          reason: new Error("Legacy relay refused the last invitation"),
+        })),
+      );
+      const last = recipients.find((key) => !t.members().includes(key));
+      assert(last);
+      const unfinished = previous;
+      await t.session.memberAdditions.add(t.id, last, {
+        migration: "example-import",
+        retry: true,
+      });
+      expect(t.published.at(-1)?.id).toBe(unfinished);
+    } else await Promise.all(start());
     expect(t.members()).toEqual(expect.arrayContaining(recipients));
     expect(t.published.filter((event) => event.kind === 9000)).toHaveLength(
       applyAll ? 1 : 2,
     );
     expect(
-      t.records().find((item) => item.event.id === original.event.id)
-        ?.acknowledged,
-    ).toBe(true);
+      t
+        .records()
+        .filter(
+          (item) =>
+            item.recovery &&
+            item.event.tags.some(
+              ([tag, value]) => tag === "h" && value === t.id,
+            ),
+        ),
+    ).toEqual([]);
   },
 );
 
