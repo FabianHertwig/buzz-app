@@ -47,9 +47,7 @@ export function composerMarkdown(
   }: { authored?: boolean; mode?: ComposerMarkdownMode } = {},
 ): string {
   const project = (node: EditorNode): EditorNode =>
-    node.type.name === "token" &&
-    node.attrs.semantic &&
-    node.attrs.semantic.kind !== "channel"
+    node.type.name === "token" && node.attrs.semantic
       ? node.mark(composerSchema.marks.literal.create().addToSet(node.marks))
       : node.isLeaf
         ? node

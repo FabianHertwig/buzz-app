@@ -101,7 +101,6 @@ export function createMessages(
   ) => Promise<
     { row: ChannelMessage; events: readonly EventData[] } | undefined
   >,
-  supportsEveryone: (channelId: string) => boolean = () => false,
 ) {
   const writer = (
     kind: number,
@@ -487,7 +486,7 @@ export function createMessages(
           shortcode,
           url,
         ]),
-        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
+        ...signedMessageTokenTags(),
       ],
     };
     // Reserve the outbox's client-id and millisecond tags as well.
@@ -517,7 +516,7 @@ export function createMessages(
         ...pickTags(channelId, mentions, picks),
         ...emojiTags(content),
         ...message.tags,
-        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
+        ...signedMessageTokenTags(),
       ],
     };
   };
@@ -561,7 +560,7 @@ export function createMessages(
         ...(mediaTarget ? [[MEDIA_TARGET_TAG, mediaTarget]] : []),
         ...emojiTags(content),
         ...message.tags,
-        ...signedMessageTokenTags(channelId, supportsEveryone(channelId)),
+        ...signedMessageTokenTags(),
       ],
     };
   };

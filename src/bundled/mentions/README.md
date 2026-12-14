@@ -668,33 +668,6 @@ bin/pnpm exec vitest run src/bundled/mentions/mention-ranking.test.ts \
 Keep one canonical spec and fixture set. Other clients can link here or vendor a
 pinned version.
 
-### Selecting a people-only channel-wide mention
-
-The host composer offers `@everyone` after a nonempty prefix of `everyone`,
-`all`, `channels` (including `channel`), or `here`, only in known streams/forums.
-A bare `@` never offers it. Matching people and teams rank above it; otherwise
-it is the initial highlight, just like a name. Enter or Tab in the composer
-inserts the channel-bound semantic chip without sending; a second Enter sends.
-The toolbar picker highlights its first match and Enter selects it. Space and
-closing punctuation never accept everyone. A click or explicit keyboard
-movement can also select it. Workflows and sent-message edits
-have no such host context. Pasted text has no addressing provenance.
-
-The consequence line counts other people from the current roster and existing
-agent classification; thread drafts explain that the whole channel is reached.
-With no other people the row stays focusable but cannot be selected. Personal
-mentions keep their own `p` tags and 32-recipient budget. The selected chip adds
-one `["mention-all", "people"]` tag, never per-person expansion. Publication
-rechecks the destination type and the chip's original channel. Forwarded bodies,
-quotes and sent-to-channel copies do not inherit it.
-
-The chip uses the existing version-1 draft envelope. Older readers keep its
-literal text and drop its unfamiliar addressing semantics; they do not lose the
-text. Outbox retries and scheduled time changes keep the signed event's tags
-unchanged. Editing scheduled content restores its channel-wide audience as a
-removable chip; deleting it removes the marker from the replacement. Ordinary
-sent-message edits remain inert.
-
 ### Durable Activity recipient evidence
 
 On relays advertising `buzz_v1.channel_mentions` version 1, Activity opts into
@@ -711,7 +684,6 @@ the evidence feed. A bounded read retains its continuation and offers Load more
 activity instead of claiming an exhausted list. History retrieval never replays
 notifications or changes the existing live channel unread policy.
 
-The composer recipient count is an estimate from profiles and known agents. The
-relay snapshots active readable people using registered ownership and bot roles.
+The relay snapshots active readable people using registered ownership and bot roles.
 Older clients and relays retain direct-only history; no encrypted saved-data
 format changes. CLI, mobile, search, and phone push do not adopt the new evidence.

@@ -166,32 +166,3 @@ it("gives the chips being signed only to the first send inside it", () => {
   // A refused send leaves nothing for the next one.
   expect(signedMessageTokenTags()).toEqual([]);
 });
-
-it("publishes a selected everyone chip as one scoped marker, never individual recipients", () => {
-  const everyone = { kind: "channel", id: "room", label: "@everyone" } as const;
-  const draft = projectComposerDocument(
-    composerSchema.nodes.doc.create(
-      null,
-      composerSchema.nodes.paragraph.create(null, [
-        composerSchema.text("Hello "),
-        composerSchema.nodes.token.create({
-          source: "@everyone",
-          semantic: everyone,
-        }),
-      ]),
-    ),
-  ).draft;
-  expect(composerMarkdown(draft)).toBe("Hello @everyone");
-  expect(
-    signMessageTokens([everyone], () => signedMessageTokenTags("room", true)),
-  ).toEqual([["mention-all", "people"]]);
-  expect(signedMessageTokenTags("room", true)).toEqual([]);
-  expect(() =>
-    signMessageTokens([everyone], () =>
-      signedMessageTokenTags("elsewhere", true),
-    ),
-  ).toThrow();
-  expect(() =>
-    signMessageTokens([everyone], () => signedMessageTokenTags("room", false)),
-  ).toThrow();
-});

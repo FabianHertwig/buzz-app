@@ -1,10 +1,3 @@
-import type { HostCompletionResult } from "../../features/conversation/completion";
-import type { CompletionResult } from "../../features/conversation/contracts";
-import {
-  EveryoneComposer,
-  EveryoneAvatar,
-  matchesEveryone,
-} from "../../features/messages/everyone-composer";
 import { useProfileGeneration } from "../../features/relay/react";
 import { TeamMentionAvatars } from "./TeamMentionAvatars";
 import {
@@ -108,7 +101,6 @@ export function MentionCompletion({
     model,
   );
   const selected = useContext(SelectedMentionContext);
-  const everyone = useContext(EveryoneComposer);
   const roster = useContext(DraftMentionRoster);
   const community = useContext(AgentsContext);
   const draftRoster = roster?.recipients;
@@ -219,9 +211,7 @@ export function MentionCompletion({
   }, [session, memberKey, attempt, draftRoster, profileGeneration, evictions]);
   useEffect(() => {
     const members = memberKey ? memberKey.split(":") : [];
-    const everyoneMatches = everyone && matchesEveryone(query.query);
     const admitted =
-      everyoneMatches ||
       matchesMentionQuery(
         query.query,
         // Both rules need a name that starts with the query.
@@ -386,7 +376,7 @@ export function MentionCompletion({
         ),
         query.query,
       );
-    const result: HostCompletionResult = {
+    const withdraw = publish({
       spaceId: teams.blocksSpace ? undefined : model.spaceId,
       ...(undecided
         ? {
@@ -410,22 +400,7 @@ export function MentionCompletion({
             },
           }
         : {}),
-      items: [
-        ...next.flatMap((id) => byId.get(id) ?? []),
-        ...(everyoneMatches
-          ? [
-              {
-                id: "channel:everyone",
-                label: "@everyone",
-                detail: everyone.disabled ?? everyone.detail,
-                disabled: everyone.disabled,
-                canSelect: (key: string) => !mentionTerminator(key),
-                preview: <EveryoneAvatar />,
-                edit: { token: everyone.token },
-              },
-            ]
-          : []),
-      ],
+      items: next.flatMap((id) => byId.get(id) ?? []),
       ...(model.pending
         ? { status: "Loading recipients…" }
         : model.directory.error
@@ -475,14 +450,12 @@ export function MentionCompletion({
             },
           }
         : {}),
-    };
-    const withdraw = publish(result as unknown as CompletionResult);
+    });
     return () => {
       if (withdraw) withdraw();
     };
   }, [
     session,
-    everyone,
     publish,
     query.query,
     query.start,

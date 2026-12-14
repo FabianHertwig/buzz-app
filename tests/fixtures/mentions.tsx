@@ -258,9 +258,7 @@ const owner = createRelaySession(
           ),
           profile(viewer, { name: "Viewer" }),
           profile(first, {
-            name:
-              new URLSearchParams(location.search).get("person-name") ??
-              (delayed ? "Mary Jane" : "Honey"),
+            name: delayed ? "Mary Jane" : "Honey",
             picture: "https://avatars.test/bestie.png",
           }),
           secondProfile(),

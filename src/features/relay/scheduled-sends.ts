@@ -1477,10 +1477,8 @@ export function createScheduledSends(options: {
         // As a message edit keeps its source's metadata, it keeps the tags it
         // was scheduled with (recipients, attachments, routing): only its
         // custom emoji follow the new text, a removed file goes and an added
-        // file joins. Channel-wide addressing follows the explicitly selected
-        // draft chip, so deleting it removes that audience.
-        const authored = (value: readonly string[]) =>
-          value[0] === "emoji" || value[0] === "mention-all";
+        // file joins.
+        const emoji = (value: readonly string[]) => value[0] === "emoji";
         const removed = (value: readonly string[]) =>
           !!files &&
           value[0] === "imeta" &&
@@ -1500,11 +1498,9 @@ export function createScheduledSends(options: {
             ...template,
             tags: [
               ...current.message.tags.filter(
-                (value) => !authored(value) && !removed(value),
+                (value) => !emoji(value) && !removed(value),
               ),
-              ...template.tags.filter(
-                (value) => authored(value) || added(value),
-              ),
+              ...template.tags.filter((value) => emoji(value) || added(value)),
             ],
           },
         );
