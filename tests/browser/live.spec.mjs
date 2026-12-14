@@ -17,11 +17,7 @@ test.use({
 });
 const history = (page) =>
   page.getByRole("region", { name: "Channel message history" });
-const notice = (page) =>
-  page.getByRole("dialog", {
-    name: "Buzz is having trouble connecting",
-    exact: true,
-  });
+const notice = (page) => page.locator("[data-recovery-notice]");
 const heads = (app, channel) =>
   app.report.queries.filter(
     ({ filter }) =>

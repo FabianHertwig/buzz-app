@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { useLayoutEffect, useState } from "react";
+import { memo, useLayoutEffect, useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { stubAvatarBrowserApis } from "../../features/agents/avatar-testing";
 import { readView } from "../../shared/view-state";
@@ -200,6 +200,30 @@ it("re-arms only explicit current reveals using the latest location and preserve
   expect(viewport.scrollTop).toBe(0);
   view.rerender(<View location="source" ready />);
   expect(viewport.scrollTop).toBe(160);
+});
+
+it("keeps the sidebar state the same across navigation, so rows that read it do not rerender", () => {
+  const renders = vi.fn();
+  const Row = memo(function Row({
+    sidebar,
+  }: {
+    sidebar: ReturnType<typeof useSidebarView>;
+  }) {
+    renders(sidebar.retryReveal);
+    return null;
+  });
+  function View({ location }: { location: string }) {
+    const sidebar = useSidebarView("fixture", true, location);
+    return (
+      <nav ref={sidebar.list}>
+        <Row sidebar={sidebar} />
+      </nav>
+    );
+  }
+  const view = render(<View location="A" />);
+  view.rerender(<View location="B" />);
+  view.rerender(<View location="C" />);
+  expect(renders).toHaveBeenCalledTimes(1);
 });
 
 it("reveals a row past a resized card's edge through the card", () => {

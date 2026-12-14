@@ -7,6 +7,7 @@ import { nativeToolClient } from "../features/agents/tool-operation";
 import { prepareAttachment } from "../features/messages/prepare-attachment";
 import { imageType } from "../features/relay/attachment-limits";
 import type {
+  AgentAttention,
   AgentHandle,
   AgentHandoff,
   WorkspaceAudience,
@@ -38,6 +39,9 @@ export function appClient(
      * directory. */
     read(path: string): Promise<Uint8Array>;
     relayAuthor?: string | undefined;
+    /** As `BuzzClient.verifiedProfileAuthority`; the agent's community's by
+     * default. */
+    verifiedProfileAuthority?: BuzzClient["verifiedProfileAuthority"];
     /** As `BuzzClient.signingAuthority`; undefined when unknown. */
     signingAuthority?: string | null | undefined;
     /** Whether the relay advertises `buzz-search-from`; undefined when unknown. */
@@ -219,12 +223,37 @@ export function appClient(
           check();
           return result;
         },
+        create: async (name: string) => {
+          check();
+          const result = await workspaces.create(name, options.signal);
+          check();
+          return result;
+        },
+        rename: async (workspace: string, name: string) => {
+          check();
+          await workspaces.rename(workspace, name, options.signal);
+          check();
+        },
+        remove: async (workspace: string) => {
+          check();
+          await workspaces.remove(workspace, options.signal);
+          check();
+        },
+        order: async (keys?: readonly string[]) => {
+          check();
+          const result = await workspaces.order(keys, options.signal);
+          check();
+          return result;
+        },
       },
     }),
     pubkey: agent.pubkey,
     key: agent.key,
     owner: agent.owner,
     relayAuthor: options.relayAuthor,
+    verifiedProfileAuthority:
+      options.verifiedProfileAuthority ??
+      (() => agent.verifiedProfileAuthority?.()),
     // Absent when the host can't learn the relay's key.
     ...(options.signingAuthority !== undefined
       ? { signingAuthority: options.signingAuthority }
@@ -249,6 +278,14 @@ export function appClient(
         check();
         return agent.attention.watches(filter);
       },
+      wakes: (filter) => {
+        check();
+        return agent.attention.wakes(filter);
+      },
+      cancelWake: (id, interest) => {
+        check();
+        return agent.attention.cancelWake(id, interest);
+      },
       show: async (slug, interest) => {
         check();
         const result = await agent.attention.show(slug, interest);
@@ -261,6 +298,16 @@ export function appClient(
         check();
         return result;
       },
+      ...(agent.attention.spend && {
+        spend: async () => {
+          check();
+          const result = await (
+            agent.attention.spend as NonNullable<AgentAttention["spend"]>
+          )();
+          check();
+          return result;
+        },
+      }),
     },
     ...(readArtifactSummaries
       ? {

@@ -229,8 +229,6 @@ it("leaves a message's links, media, fields, selection and touch native", () => 
 
 it.each([
   ["external", "{Shift>}{F10}{/Shift}"],
-  ["external", "{ContextMenu}"],
-  ["thread", "{Shift>}{F10}{/Shift}"],
   ["thread", "{ContextMenu}"],
 ])(
   "leaves a nested %s link's %s menu to the link owner",

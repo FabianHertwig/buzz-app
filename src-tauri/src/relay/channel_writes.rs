@@ -137,6 +137,12 @@ fn member_administration(event: &EventTemplate) -> bool {
     let role = matches!(tag(event, 2, "role"), Some("admin" | "member" | "guest"));
     match (event.kind, event.tags.len()) {
         (9000, 3) => ownership_transfer(event).is_some() || (target && role),
+        // Outbox admin additions carry a `client-id` (Solo owned-agent add, Doc admin share).
+        (9000, 4) => {
+            target
+                && tag(event, 2, "role") == Some("admin")
+                && tag(event, 3, "client-id").is_some_and(uuid)
+        }
         (9001, 2) => target,
         (9050, 4) => {
             target
@@ -1171,6 +1177,57 @@ mod member_administration_tests {
                 error.to_string().contains("Invalid"),
                 "{}: {error}",
                 case["name"]
+            );
+        }
+        // Outbox single-admin additions (4-tag kind 9000 with `client-id`) sign via
+        // `member-administration` (never `relay_sign`) and keep the `p != viewer` check.
+        let admin_addition = |target: &str, role: &str, client_id: &str| {
+            serde_json::json!({
+                "kind": 9000,
+                "created_at": 1_700_000_010,
+                "content": "",
+                "tags": [
+                    ["h", "11111111-1111-4111-8111-111111111111"],
+                    ["p", target],
+                    ["role", role],
+                    ["client-id", client_id]
+                ]
+            })
+        };
+        let valid_addition = admin_addition(
+            &"e".repeat(64),
+            "admin",
+            "22222222-2222-4222-8222-222222222222",
+        );
+        let signed_addition: Value = invoke("relay_channel_sign", valid_addition.clone())
+            .unwrap()
+            .deserialize()
+            .unwrap();
+        super::super::verify_signature(&signed_addition).unwrap();
+        assert_eq!(signed_addition["tags"], valid_addition["tags"]);
+        assert!(validate("member-administration", &signed_addition, Some(&viewer)).is_ok());
+        assert!(super::super::validate_event(
+            "https://relay.test",
+            &serde_json::from_value(valid_addition).unwrap(),
+        )
+        .is_err());
+        for rejected in [
+            admin_addition(&viewer, "admin", "22222222-2222-4222-8222-222222222222"),
+            admin_addition(
+                &"e".repeat(64),
+                "member",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+            admin_addition(
+                &"e".repeat(64),
+                "owner",
+                "22222222-2222-4222-8222-222222222222",
+            ),
+            admin_addition(&"e".repeat(64), "admin", "not-a-uuid"),
+        ] {
+            assert!(
+                invoke("relay_channel_sign", rejected.clone()).is_err(),
+                "accepted {rejected}"
             );
         }
     }

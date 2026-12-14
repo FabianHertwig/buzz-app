@@ -211,6 +211,16 @@ export function agentSections({
           memories={memories}
           links={memoryLinks}
           communities={communities}
+          editor={
+            agents.memoryEditable(agent)
+              ? {
+                  write: async (slug, body, expected) =>
+                    agents.writeMemory(agent, slug, body, expected),
+                  remove: async (slug, expected) =>
+                    agents.deleteMemory(agent, slug, expected),
+                }
+              : undefined
+          }
         />
       ),
     },

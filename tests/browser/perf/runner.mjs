@@ -39,6 +39,33 @@ function observe({ selector, ids, click, hoverMs, timeoutMs, chromium }) {
         blockingDurationMs: entry.blockingDuration,
       });
   };
+  // The measured rows that intersect the viewport, kept by the browser: an
+  // intersection observer follows each one from when it mounts. `unreported`
+  // holds a row until the browser's first word on it.
+  const inView = new Set();
+  const unreported = new Set();
+  const followed = new WeakSet();
+  const intersections = new IntersectionObserver((entries) => {
+    for (const { target, isIntersecting } of entries) {
+      unreported.delete(target);
+      if (isIntersecting) inView.add(target);
+      else inView.delete(target);
+    }
+  });
+  const follow = (node) => {
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    for (const row of [node, ...node.querySelectorAll("[data-message-id]")])
+      if (allowed.has(row.dataset.messageId) && !followed.has(row)) {
+        followed.add(row);
+        unreported.add(row);
+        intersections.observe(row);
+      }
+  };
+  const mounts = new MutationObserver((records) => {
+    for (const { addedNodes } of records) addedNodes.forEach(follow);
+  });
+  follow(document.body);
+  mounts.observe(document.body, { childList: true, subtree: true });
   let wheels = 0;
   let inputAt, hoverAt;
   let gestureStartMs, gestureEndMs;
@@ -65,6 +92,8 @@ function observe({ selector, ids, click, hoverMs, timeoutMs, chromium }) {
     end = performance.now();
     cancelAnimationFrame(raf);
     clearTimeout(timer);
+    intersections.disconnect();
+    mounts.disconnect();
     document.removeEventListener("wheel", wheel);
     document.removeEventListener("click", clicked, true);
     document.removeEventListener("pointerover", hovered, true);
@@ -87,28 +116,39 @@ function observe({ selector, ids, click, hoverMs, timeoutMs, chromium }) {
     const now = performance.now();
     const element = document.querySelector(selector);
     const bounds = element?.getBoundingClientRect();
-    const rows = element
-      ? [...element.querySelectorAll("[data-message-id]")].flatMap((row) => {
-          if (
-            !allowed.has(row.dataset.messageId) ||
-            !row.checkVisibility({
-              opacityProperty: true,
-              visibilityProperty: true,
-            })
-          )
-            return [];
-          const rect = row.getBoundingClientRect();
-          return rect.bottom > bounds.top && rect.top < bounds.bottom
-            ? [[row.dataset.messageId, rect.y, rect.height]]
-            : [];
-        })
-      : [];
-    const frame = {
-      t: now - start,
-      top: element?.scrollTop ?? null,
-      height: element?.scrollHeight ?? null,
-      rows,
+    const top = element?.scrollTop ?? null;
+    const height = element?.scrollHeight ?? null;
+    const shown = (candidates) => {
+      const rows = [];
+      for (const row of candidates) {
+        if (
+          !allowed.has(row.dataset.messageId) ||
+          !element.contains(row) ||
+          !row.checkVisibility({
+            opacityProperty: true,
+            visibilityProperty: true,
+          })
+        )
+          continue;
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > bounds.top && rect.top < bounds.bottom)
+          rows.push([row.dataset.messageId, rect.y, rect.height]);
+      }
+      return rows.sort((a, b) => a[1] - b[1]);
     };
+    // Reading only the rows the browser reports in view costs a frame the same
+    // however many rows a build mounts. That report trails movement by a
+    // frame, so a frame that moved or just lost its rows reads every row
+    // before it counts as empty.
+    let rows = element ? shown([...inView, ...unreported]) : [];
+    const last = frames.at(-1);
+    if (
+      element &&
+      !rows.length &&
+      (top !== last?.top || height !== last?.height || last?.rows.length)
+    )
+      rows = shown(element.querySelectorAll("[data-message-id]"));
+    const frame = { t: now - start, top, height, rows };
     frames.push(frame);
     // rAF is before paint: require visible rows in two successive rendering
     // updates, providing a paint opportunity, not proof of compositor pixels.
@@ -234,12 +274,13 @@ export const test = base.extend({
       async setup(id) {
         await page.goto(app.origin);
         await openPage(page, "Messages");
+        await perf.open(id);
+      },
+      // Every load starts without its fonts: none may arrive while measuring.
+      async open(id) {
         await page.evaluate(async () => {
           await Promise.all([...document.fonts].map((font) => font.load()));
         });
-        await perf.open(id);
-      },
-      async open(id) {
         await page.locator(sidebar(id)).evaluate((row) => row.click());
         await expect(
           page.locator(`${timeline(id)} [data-message-id]`).first(),

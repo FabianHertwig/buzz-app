@@ -51,10 +51,8 @@
       scrollTop: element.scrollTop,
       scrollHeight: element.scrollHeight,
       clientHeight: element.clientHeight,
+      // Reported with each run, never a condition: a build mounts what it likes.
       mounted: element.querySelectorAll("[data-message-id]").length,
-      topLevel: element.querySelectorAll(
-        ":scope > [data-thread-rows] > ol > li[data-layout]",
-      ).length,
       positioning: element.hasAttribute("data-positioning"),
     };
   }
@@ -119,15 +117,41 @@
     return status();
   }
 
-  // Load every older page the thread holds. Upward wheel input records the
-  // panel's older-page demand; the host releases each page immediately.
+  // The reply is drawn somewhere in the thread pane.
+  function shown(element, id) {
+    const row = element.querySelector(`[data-message-id="${id}"]`);
+    if (!row) return false;
+    const box = element.getBoundingClientRect();
+    const rect = row.getBoundingClientRect();
+    return rect.bottom > box.top && rect.top < box.bottom;
+  }
+  // At rest: the scroll offset and extent have stopped changing.
+  async function rest(element) {
+    let previous;
+    let stable = 0;
+    await until(
+      () => {
+        const now = `${element.scrollTop}/${element.scrollHeight}`;
+        stable = now === previous ? stable + 1 : 0;
+        previous = now;
+        return stable >= 5;
+      },
+      30_000,
+      "the thread never came to rest",
+    );
+  }
+
+  // Load every older page the thread holds. Loaded is the relay having been
+  // asked for the page that reaches the oldest reply and that reply showing;
+  // rows mounted say nothing about it. Upward wheel input at the top asks for
+  // any page still missing.
   async function preload({ timeoutMs = 120_000 } = {}) {
     const element = thread();
     if (!element) throw new Error("thread is not open");
     const deadline = performance.now() + timeoutMs;
-    let previous = -1;
-    let stable = 0;
-    while (stable < 15) {
+    for (;;) {
+      const { threadComplete, oldestReplyId } = await workloadNow();
+      if (threadComplete && shown(element, oldestReplyId)) break;
       if (performance.now() > deadline)
         throw new Error("thread history did not finish loading");
       element.scrollTop = 0;
@@ -135,16 +159,9 @@
         new WheelEvent("wheel", { deltaY: -120, bubbles: true }),
       );
       await pause(200);
-      const count = element.querySelectorAll(
-        ":scope > [data-thread-rows] > ol > li[data-layout]",
-      ).length;
-      stable = count === previous ? stable + 1 : 0;
-      previous = count;
     }
-    element.scrollTop = element.scrollHeight;
-    await pause(100);
-    const { topLevel } = await workloadNow();
-    return { ...status(), expectedTopLevel: topLevel };
+    await rest(element);
+    return { ...status(), complete: (await workloadNow()).threadComplete };
   }
 
   // Per frame: time, scroll offset and extent. Painted pixels come from the
@@ -200,9 +217,21 @@
     else if (element) element.scrollTop = element.scrollHeight;
     return { jumped: true };
   }
-  function bottom() {
+  // To the latest reply as a reader goes there, and at rest on it: one write
+  // of the scroll offset can land short of an end that is still being measured.
+  async function bottom() {
     const element = thread();
-    if (element) element.scrollTop = element.scrollHeight;
+    if (!element) throw new Error("thread is not open");
+    const { latestReplyId } = await workloadNow();
+    jump();
+    await until(
+      () =>
+        shown(element, latestReplyId) &&
+        element.scrollHeight - element.clientHeight - element.scrollTop < 2,
+      30_000,
+      "the thread never reached its latest reply",
+    );
+    await rest(element);
     return status();
   }
   // The macOS window starts hidden until the app's launch script shows it;
@@ -258,8 +287,13 @@
     stop,
     jump,
     bottom,
+    // From the app's home, as on its first load: the address would otherwise
+    // bring the open thread back, with whatever it had loaded.
     reload: () => {
-      setTimeout(() => location.reload(), 50);
+      setTimeout(() => {
+        history.replaceState(null, "", location.pathname + location.search);
+        location.reload();
+      }, 50);
       return { reloading: true };
     },
   };

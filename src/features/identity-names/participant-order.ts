@@ -18,14 +18,13 @@ export function dmNamedParticipants(
   return people.length ? people : participants;
 }
 
-/** What a DM shows as its avatar, from whom its name lists: that one member's
- * face, or how many it lists. Undefined for notes to self. */
+/** What a DM shows as its avatar: its one other member's face, or how many
+ * members it has, agents included, so a 1:1 never looks like a DM with that
+ * person and their agent. Undefined for notes to self. */
 export function dmIdentity(
   participants: readonly string[],
-  profiles: ReadonlyMap<string, { isAgent?: true | undefined }>,
 ): { face: string } | { count: number } | undefined {
-  const named = dmNamedParticipants(participants, profiles);
-  const [face] = named;
+  const [face] = participants;
   if (face === undefined) return undefined;
-  return named.length === 1 ? { face } : { count: named.length };
+  return participants.length === 1 ? { face } : { count: participants.length };
 }

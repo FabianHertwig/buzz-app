@@ -183,36 +183,58 @@ it("falls back to ordinary content for mismatched, unsupported or malformed meta
     expect(readForward(changed)).toBeUndefined();
 });
 
-it.each(["diagram.png", "diagram.svg", "image?id=123"])(
-  "preserves Markdown-only media %s as destination attachment references",
-  async (file) => {
-    const source = eventDto(
-      message(
-        author,
-        "private-source",
-        `See diagram\n\n![diagram](https://example.org/${file})`,
-        100,
-      ),
-    );
-    const { messages, row, outbox, writer } = setup([source]);
-    expect(row.attachments).toHaveLength(1);
-    await outbox.ready();
-    messages.forward("destination", row, "Author", "");
-    await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
-    const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
-    const received = foldMessages("destination", recipient.pubkey, [
-      forwarded,
-    ])[0];
-    expect(received?.attachments).toMatchObject([
-      { url: `https://example.org/${file}`, kind: "image" },
-    ]);
-    expect(received?.forward?.snapshot.content).toContain(
-      `![diagram](https://example.org/${file})`,
-    );
-    // External Markdown media must not be promoted to relay-local upload tags.
-    expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
-  },
-);
+it("drops verification a forwarded copy claims for its labels", () => {
+  const snapshot = {
+    id: "a".repeat(64),
+    channelId: "source",
+    authorId: "b".repeat(64),
+    authorName: "Author",
+    createdAt: 100,
+    content: "@Kai Rivers",
+    mentionLabels: [{ id: "c".repeat(64), names: ["Kai Rivers"] }],
+    emoji: [],
+  };
+  const claimed = {
+    ...snapshot,
+    mentionLabels: [{ ...snapshot.mentionLabels[0], verified: ["kai"] }],
+  };
+  expect(
+    readForward({
+      ...eventDto(message(author, "copy", "", 100)),
+      tags: [["buzz:forward", "1", JSON.stringify(claimed)]],
+      content: forwardBody(snapshot, ""),
+    })?.snapshot.mentionLabels,
+  ).toEqual(snapshot.mentionLabels);
+});
+
+it("preserves extensionless Markdown-only media as destination attachment references", async () => {
+  const file = "image?id=123";
+  const source = eventDto(
+    message(
+      author,
+      "private-source",
+      `See diagram\n\n![diagram](https://example.org/${file})`,
+      100,
+    ),
+  );
+  const { messages, row, outbox, writer } = setup([source]);
+  expect(row.attachments).toHaveLength(1);
+  await outbox.ready();
+  messages.forward("destination", row, "Author", "");
+  await vi.waitFor(() => expect(writer.publish).toHaveBeenCalledOnce());
+  const forwarded = eventDto(writer.publish.mock.calls[0]?.[0]);
+  const received = foldMessages("destination", recipient.pubkey, [
+    forwarded,
+  ])[0];
+  expect(received?.attachments).toMatchObject([
+    { url: `https://example.org/${file}`, kind: "image" },
+  ]);
+  expect(received?.forward?.snapshot.content).toContain(
+    `![diagram](https://example.org/${file})`,
+  );
+  // External Markdown media must not be promoted to relay-local upload tags.
+  expect(forwarded.tags.some(([name]) => name === "imeta")).toBe(false);
+});
 
 it("refuses local Markdown media without an admitted upload reference instead of sending broken images", () => {
   const source = eventDto(
@@ -357,7 +379,7 @@ it("keeps a forwarded verified handle ahead of a namesake through a second forwa
   ).toEqual(frozen.mentionLabels);
 });
 
-it("preflights inaccessible local emoji and oversized content without publishing", () => {
+it("preflights inaccessible local emoji without publishing", () => {
   const source = eventDto(
     message(author, "private-source", ":wave:", 100, [
       ["emoji", "wave", `https://relay.example/media/${"a".repeat(64)}.png`],
@@ -367,14 +389,6 @@ it("preflights inaccessible local emoji and oversized content without publishing
   expect(messages.forwardProblem("destination", row, "Author", "")).toMatch(
     /attachment/,
   );
-  expect(
-    messages.forwardProblem(
-      "destination",
-      { ...row, emoji: [], content: "界".repeat(12000) },
-      "Author",
-      "",
-    ),
-  ).toMatch(/too long/);
   expect(outbox.snapshot()).toEqual([]);
 });
 

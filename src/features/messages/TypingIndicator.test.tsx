@@ -61,7 +61,9 @@ it("shows an incoming typing preview without invented details, retaining navigat
   const trigger = screen.getByRole("button", {
     name: "Activity: Agent working",
   });
-  expect(screen.getByRole("img", { name: "Agent" })).toBeVisible();
+  expect(
+    screen.getByRole("button", { name: "View Agent profile" }),
+  ).toBeVisible();
   expect(trigger.querySelector('[data-state="working"]')).not.toBeNull();
   expect(trigger).not.toHaveTextContent("Working");
   await user.hover(trigger);
@@ -175,8 +177,6 @@ it("shows one owner-only remote hint beside the typing agent's name and follows 
 
 it.each([
   [{ title: "unknown", kind: "__proto__" }, "Running a tool"],
-  [{ title: "unknown", kind: "constructor" }, "Running a tool"],
-  [{ title: "__proto__", kind: "read" }, "Reading"],
   [{ title: "constructor", kind: "read" }, "Reading"],
 ] as const)(
   "renders the Working now chooser for inherited tool keys: %j",

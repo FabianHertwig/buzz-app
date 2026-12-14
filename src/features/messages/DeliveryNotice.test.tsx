@@ -26,20 +26,16 @@ const row: ChannelMessage = {
 };
 
 it.each(["sending", "accepted", "unknown", "failed"] as const)(
-  "keeps %s feedback visible without a retry handler",
+  "shows %s feedback without a retry handler, and hides it only when Retry is available",
   (delivery) => {
-    render(<DeliveryNotice row={{ ...row, delivery }} />);
+    const view = render(<DeliveryNotice row={{ ...row, delivery }} />);
     expect(screen.getByRole("status")).not.toHaveClass("sr-only");
     expect(
       screen.queryByRole("button", { name: "Retry" }),
     ).not.toBeInTheDocument();
-  },
-);
-
-it.each(["sending", "accepted", "unknown", "failed"] as const)(
-  "hides %s feedback only when its retry action is available",
-  (delivery) => {
-    render(<DeliveryNotice row={{ ...row, delivery }} retry={vi.fn()} />);
+    view.rerender(
+      <DeliveryNotice row={{ ...row, delivery }} retry={vi.fn()} />,
+    );
     const canRetry = delivery === "unknown" || delivery === "failed";
     expect(screen.getByRole("status").classList.contains("sr-only")).toBe(
       canRetry,

@@ -23,9 +23,10 @@ import { listen } from "@tauri-apps/api/event";
 import type { EventTemplate } from "nostr-tools";
 import { communityDestination, relayOrigin } from "../communities/destination";
 import {
-  audioDemuxer,
+  audioUploadDemuxer,
   isHeic,
   isVoiceNote,
+  preparedAudioName,
   videoDemuxer,
 } from "./video-preparation";
 import {
@@ -53,7 +54,10 @@ import { parseEvents, type RelayWriter } from "./transport";
 import type { ChannelMedia } from "./store";
 import { communityGitRepository } from "../repos/git";
 import { validateLifecycleTemplate } from "./channel-lifecycle-protocol";
-import { validateMemberAdministrationTemplate } from "../channel-members/administration-protocol";
+import {
+  isAdminAddition,
+  validateMemberAdministrationTemplate,
+} from "../channel-members/administration-protocol";
 import { validateDetailsTemplate } from "./channel-details-protocol";
 import { validateArchiveRequestTemplate } from "./identity-archive-protocol";
 import { workflowHost, workflowRunsPath } from "../workflows/http";
@@ -63,6 +67,12 @@ import { repoGitHost } from "../repos/git";
 import { OLD_EVENT_NOT_FOUND, PublishNotSent, PublishRejected } from "./outbox";
 
 import { readCoordinate, parseReadBlob } from "./read-state-model";
+import {
+  ACTIVITY_API_BASE,
+  activityApiSupported,
+  activityFailure,
+  intentBody,
+} from "./activity-api";
 import {
   followCoordinate,
   readStateRefusal,
@@ -93,6 +103,8 @@ import {
   type Signer,
 } from "./transport";
 import { nativeSidebar } from "./native-sidebar";
+import { liveReplayLag } from "./live";
+import { scheduledSendLimits as readScheduledSendLimits } from "./scheduled-sends-protocol";
 import { readApiFailure, type CommunityRefusal } from "./http-admission";
 
 async function nativeReadInvoke<T>(
@@ -130,6 +142,8 @@ export const nativeWriteKinds = [
   ...WORKFLOW_KINDS,
 ] as const;
 
+/** The signed list read, which native also lets a caller cancel. */
+const ACTIVITY_READ = `${ACTIVITY_API_BASE}/me/activity?`;
 /** Searches and reads native code may abandon. Mirrors `cancellable_read` in
  * `src-tauri/src/relay.rs`. */
 const CANCELLABLE_READS = new Set([
@@ -151,8 +165,9 @@ export async function nativeRelayRequest(
     AbortSignal.timeout(30_000),
   ]);
   bounded.throwIfAborted();
+  const activityRead = body === undefined && path.startsWith(ACTIVITY_READ);
   const id =
-    body !== undefined && CANCELLABLE_READS.has(path)
+    (body !== undefined && CANCELLABLE_READS.has(path)) || activityRead
       ? crypto.randomUUID()
       : undefined;
   const cancel = () => {
@@ -175,12 +190,11 @@ export async function nativeRelayRequest(
     // once for a cancelled read, otherwise within its timeout.
     bounded.throwIfAborted();
     const response = nativeResponse(result);
-    // Only a signed request speaks for the session, as native decides (`send`
-    // in relay.rs signs only POST): a refused GET says nothing about it.
-    if (
-      body !== undefined &&
-      (response.status === 401 || response.status === 403)
-    )
+    // Only a signed request speaks for the session, as native decides
+    // (`signed_http` in relay.rs): every POST and the viewer's own activity
+    // read. A refused unsigned GET says nothing about it.
+    const signed = body !== undefined || activityRead;
+    if (signed && (response.status === 401 || response.status === 403))
       await announceRefusal(community, response);
     return response;
   } finally {
@@ -333,14 +347,10 @@ async function nativeAttachmentUpload(
   if (!file.size || file.size > UPLOAD_MAX_BYTES) throw new UploadError("size");
   const header = new Uint8Array(await file.slice(0, 4096).arrayBuffer());
   signal.throwIfAborted();
-  const voice = isVoiceNote(file.name);
+  const audio = audioUploadDemuxer(file.name, header);
+  const voice = isVoiceNote(file.name) || !!audio;
   const heic = !voice && isHeic(header, file.name);
-  if (voice && file.size > 128 * 1024 * 1024) throw new UploadError("size");
-  const demuxer = voice
-    ? audioDemuxer(header)
-    : heic
-      ? "mov"
-      : videoDemuxer(header);
+  const demuxer = voice ? audio : heic ? "mov" : videoDemuxer(header);
   if (!demuxer) {
     if (voice || file.type.startsWith("video/")) throw new UploadError("video");
     return hostUpload(
@@ -365,7 +375,9 @@ async function nativeAttachmentUpload(
   bounded.throwIfAborted();
   const body = await readUploadResponse(response);
   const type = heic ? "image/jpeg" : "video/mp4";
-  const name = `${file.name.replace(/\.[^.]+$/, "") || "Attachment"}.${heic ? "jpg" : "mp4"}`;
+  const name = voice
+    ? preparedAudioName(file.name)
+    : `${file.name.replace(/\.[^.]+$/, "") || "Attachment"}.${heic ? "jpg" : "mp4"}`;
   bounded.throwIfAborted();
   const size = (body as { size?: number } | null)?.size;
   if (
@@ -523,15 +535,18 @@ export async function connectNativeTransport(
     | undefined;
   const artifactSync = artifacts?.sync?.version === 1;
   const artifactFrameBytes = artifactFrameLimit(info);
+  const scheduledSendLimits = readScheduledSendLimits(info);
   const transport = await connectSignedTransport(
     nativeRelaySigner(origin),
     origin,
     author,
     nativeSocket,
+    liveReplayLag(info),
   );
   signal?.throwIfAborted();
   const writer = transport.writer;
   const readCommunity = readSnapshotCommunity(info.read_state_snapshot);
+  const activityApi = activityApiSupported(info);
   if (!writer) throw new Error("Native relay writer is unavailable");
   const commandWriter = (
     route:
@@ -577,10 +592,44 @@ export async function connectNativeTransport(
       );
     },
   });
+  const memberAdministrationWriter = commandWriter(
+    "member-administration",
+    (event) => {
+      if (!isAdminAddition(event, transport.viewer ?? ""))
+        validateMemberAdministrationTemplate(event, transport.viewer ?? "");
+    },
+  );
   // Capabilities describe implemented host operations, not everything this key can sign.
   return {
     ...transport,
     observeRefusal,
+    ...(activityApi
+      ? {
+          activityApi: {
+            request: (path: string, body: unknown, signal: AbortSignal) => {
+              const signed = body === undefined ? undefined : intentBody(body);
+              if (body !== undefined && !signed)
+                return Promise.reject(
+                  new Error("Read state intents are malformed"),
+                );
+              return admitSignedRequest(
+                origin,
+                transport.viewer,
+                () =>
+                  nativeRelayRequest(
+                    origin,
+                    `${ACTIVITY_API_BASE}${path}`,
+                    signed,
+                    signal,
+                  ),
+                signal,
+                "background",
+                activityFailure,
+              );
+            },
+          },
+        }
+      : {}),
     ...(artifactSummaryCapability(info)
       ? {
           artifactSummaries: createArtifactSummaryReader(
@@ -672,9 +721,7 @@ export async function connectNativeTransport(
     ),
     channelDetails: commandWriter("channel-details", validateDetailsTemplate),
     memberAdministration: {
-      ...commandWriter("member-administration", (event) =>
-        validateMemberAdministrationTemplate(event, transport.viewer ?? ""),
-      ),
+      ...memberAdministrationWriter,
       ...(soloMemberRoleUpdates
         ? { soloMemberRoleUpdates: true as const }
         : {}),
@@ -964,6 +1011,18 @@ export async function connectNativeTransport(
       return { repository, token };
     },
     ...nativeSidebar(transport),
+    ...(scheduledSendLimits
+      ? {
+          scheduledSends: {
+            limits: scheduledSendLimits,
+            async readLimits(readSignal: AbortSignal) {
+              return readScheduledSendLimits(
+                await nativeRelayInfo(origin, readSignal),
+              );
+            },
+          },
+        }
+      : {}),
     reminders: {
       async decode(events, signal) {
         signal.throwIfAborted();
@@ -1140,6 +1199,11 @@ export async function connectNativeTransport(
     writer: {
       ...writer,
       kinds: [...nativeWriteKinds, ...(creation ? [9007] : [])],
+      async sign(event, signal) {
+        if (isAdminAddition(event, transport.viewer ?? ""))
+          return memberAdministrationWriter.sign(event, signal);
+        return writer.sign(event, signal);
+      },
       async publish(event, signal) {
         // The relay rejects old events before deduplication. An explicit retry
         // can confirm the original ID, but must never silently re-date it.
@@ -1159,6 +1223,10 @@ export async function connectNativeTransport(
           if (found.some((value) => value.id === event.id)) return "";
           throw new PublishRejected(OLD_EVENT_NOT_FOUND);
         }
+        if (isAdminAddition(event, transport.viewer ?? ""))
+          return (
+            (await memberAdministrationWriter.publish(event, signal)) ?? ""
+          );
         return (await writer.publish(event, signal)) ?? "";
       },
     },

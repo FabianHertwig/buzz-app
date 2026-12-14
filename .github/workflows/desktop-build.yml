@@ -37,6 +37,9 @@ env:
   # the stable feed, previews the preview feed; both trust the same key.
   BUZZ_UPDATER_PUBLIC_KEY: ${{ !inputs.candidates && 'dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDJDQjQ2RDZFMUEwOERFMTEKUldRUjNnZ2FibTIwTE10QkVaMzFyYkZlY0R4ajhmbFBjdncvNVRCYnNpSm9kaFNBaHQzemZlZHkK' || '' }}
   BUZZ_UPDATER_ENDPOINT: ${{ !inputs.candidates && (inputs.release_version && 'https://github.com/block/buzz-app/releases/download/stable-feed/latest.json' || 'https://github.com/block/buzz-app/releases/download/preview-feed/latest.json') || '' }}
+  # Every updater build offers both feeds, so a saved choice survives updates.
+  # The endpoint above stays the default for a fresh install.
+  BUZZ_UPDATER_CHANNELS: ${{ !inputs.candidates && '[{"id":"stable","label":"Stable","endpoint":"https://github.com/block/buzz-app/releases/download/stable-feed/latest.json"},{"id":"beta","label":"Beta","endpoint":"https://github.com/block/buzz-app/releases/download/preview-feed/latest.json"}]' || '' }}
   # Read by scripts/candidate-version.mjs; an empty RELEASE_VERSION selects PREVIEW_VERSION.
   RELEASE_VERSION: ${{ inputs.release_version }}
   PREVIEW_VERSION: ${{ inputs.preview_version }}
@@ -104,10 +107,17 @@ jobs:
           echo "RUSTUP_TOOLCHAIN=$version" >> "$GITHUB_ENV"
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: macos-prerelease-${{ matrix.arch }}
           cache-all-crates: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: ${{ matrix.target }}
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Set release version
@@ -354,9 +364,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "RUSTUP_TOOLCHAIN=$env:RUST_VERSION" >> $env:GITHUB_ENV
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: windows-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-pc-windows-msvc
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
@@ -445,14 +462,18 @@ jobs:
         with:
           persist-credentials: false
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
-      # Inlined cashapp/activate-hermit: its action.yml references unpinned actions/cache@v5.
-      - name: Activate Hermit
-        shell: bash
-        run: ./bin/hermit env --raw >> "$GITHUB_ENV"
+      - uses: cashapp/activate-hermit@8b06fc4d5d6244e2dda86b9fedcfd10510f03483 # v1.1.6
       # Previews from main save; stable and beta tags only restore main's cache.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: $/.github/actions/rust-cache
         with:
           key: linux-release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Stable/beta tag builds always compile buzz-cli fresh from source.
+      - if: inputs.release_version == ''
+        uses: $/.github/actions/buzz-cli-cache
+        with:
+          target: x86_64-unknown-linux-gnu
+          profile: release
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: pnpm install --frozen-lockfile
       - name: Install pinned AppImage repacking tools

@@ -134,7 +134,6 @@ it("shows description immediately with Name focused and creates an ongoing open 
     expect(screen.getByRole("textbox", { name: "Name" })).toHaveFocus(),
   );
   expect(screen.queryByText("Optional")).not.toBeInTheDocument();
-  expect(screen.getByText("Duration")).toHaveClass("sr-only");
   expect(screen.getByRole("radiogroup", { name: "Duration" })).toBeVisible();
   expect(screen.getByRole("radio", { name: /Ongoing/ })).toBeChecked();
   const privateSwitch = screen.getByRole("switch", { name: "Private" });

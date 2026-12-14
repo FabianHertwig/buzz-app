@@ -124,7 +124,10 @@ export const unsupportedTypes = (names: readonly string[]) =>
 /** A composer's view scope and key for its uploaded files. */
 type SavedFiles = readonly [scope: string, key: string];
 
-const uploadedItem = (attachment: UploadedAttachment): DraftAttachment => ({
+/** A chip for a file that is already uploaded. */
+export const uploadedItem = (
+  attachment: UploadedAttachment,
+): DraftAttachment => ({
   id: crypto.randomUUID(),
   file: new File([], attachment.name, { type: attachment.type }),
   status: "ready",

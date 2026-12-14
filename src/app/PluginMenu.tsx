@@ -14,6 +14,7 @@ import { Button } from "../shared/design-system/ui/Button";
 import { AlertDialog } from "../shared/design-system/ui/AlertDialog";
 import { Dialog } from "../shared/design-system/ui/Dialog";
 import { PluginAccessReview } from "./PluginAccessReview";
+import { useProtectionNotice } from "./plugin-protection";
 
 export function PluginMenu({
   plugin,
@@ -39,17 +40,27 @@ export function PluginMenu({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const protection = useProtectionNotice(
+    plugins,
+    plugin.manifest.id,
+    confirmDelete,
+  );
   const [confirmRollback, setConfirmRollback] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
   const [rollbackError, setRollbackError] = useState<string | null>(null);
   const [showAccess, setShowAccess] = useState(false);
   if (plugin.source !== "external") return null;
+  const updates =
+    plugin.updateSource && !("url" in plugin.updateSource)
+      ? plugin.manifest.updates
+      : undefined;
+  const openUpdateChoice = openUpdateSettings && !!updates;
   return (
     <>
       <MenuRoot
-        defaultOpen={openUpdateSettings}
+        defaultOpen={openUpdateChoice}
         onOpenChangeComplete={(open) => {
-          if (open && openUpdateSettings) updateChoice.current?.focus();
+          if (open && openUpdateChoice) updateChoice.current?.focus();
         }}
       >
         <MenuTrigger
@@ -73,25 +84,21 @@ export function PluginMenu({
           }
         >
           <MenuItem onClick={() => setShowAccess(true)}>Review access</MenuItem>
-          {plugin.manifest.updates &&
-            plugin.updateSource &&
-            "repository" in plugin.updateSource && (
-              <MenuCheckboxItem
-                ref={updateChoice}
-                checked={
-                  plugin.updateChecks ?? plugin.manifest.updates.defaultEnabled
-                }
-                disabled={busy}
-                onCheckedChange={(checked) =>
-                  void plugins.change(
-                    checked ? "enable-update-checks" : "disable-update-checks",
-                    plugin.manifest.id,
-                  )
-                }
-              >
-                Check for updates automatically
-              </MenuCheckboxItem>
-            )}
+          {updates && (
+            <MenuCheckboxItem
+              ref={updateChoice}
+              checked={plugin.updateChecks ?? updates.defaultEnabled}
+              disabled={busy}
+              onCheckedChange={(checked) =>
+                void plugins.change(
+                  checked ? "enable-update-checks" : "disable-update-checks",
+                  plugin.manifest.id,
+                )
+              }
+            >
+              Check for updates automatically
+            </MenuCheckboxItem>
+          )}
           {toggle && (
             <MenuItem disabled={toggle.disabled} onClick={toggle.run}>
               {toggle.label}
@@ -194,7 +201,7 @@ export function PluginMenu({
       {confirmDelete && (
         <AlertDialog
           title={`Delete ${plugin.manifest.name}?`}
-          description="Removes this plugin and its rollback history from Buzz. You can install it again later."
+          description={`Removes this plugin and its rollback history from Buzz. You can install it again later.${protection ?? ""}`}
           pending={busy || deleting}
           finalFocus={deleteTrigger}
           initialFocus={cancelDelete}
@@ -210,7 +217,7 @@ export function PluginMenu({
               </Button>
               <Button
                 variant="destructive"
-                disabled={busy || deleting}
+                disabled={busy || deleting || protection === undefined}
                 onClick={async () => {
                   if (busy || deleting) return;
                   setDeleting(true);

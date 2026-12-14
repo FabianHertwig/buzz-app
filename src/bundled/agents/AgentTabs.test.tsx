@@ -99,6 +99,7 @@ function editingFixture(split: boolean, save = vi.fn(async () => {})) {
       classifier: () => "unavailable",
       memberships: () => [],
       configHistory: () => undefined,
+      memoryEditable: () => false,
       addedTabs: () => [],
       registerTab: () => {},
       controlAttention: () => {},
@@ -408,6 +409,7 @@ it.each(["here", "hosted"] as const)(
             subscribe: () => () => {},
             memberships: () => [],
             configHistory: () => undefined,
+            memoryEditable: () => false,
             addedTabs: () => [],
             registerTab: () => {},
             controlAttention: () => {},
@@ -457,49 +459,6 @@ it.each(["here", "hosted"] as const)(
   },
 );
 
-it("leaves History out of the agent page tabs", () => {
-  const agent: Agent = {
-    key: "a".repeat(64),
-    pubkey: "a".repeat(64),
-    name: "Ada",
-    place: "here",
-    type: "test",
-    owner: "c".repeat(64),
-    relay: "wss://example.com",
-    config: {},
-    attention: {},
-    skipped: {},
-    timers: {},
-    attentionEnabled: true,
-  };
-  const history = { read: async () => [], sides: [], revise: vi.fn() };
-  render(
-    <AgentTabs
-      agents={
-        {
-          save: vi.fn(),
-          configHistory: () => history,
-          addedTabs: () => [],
-          registerTab: () => {},
-          controlAttention: () => {},
-          snapshot: () => ({ agents: [agent] }),
-          subscribe: () => () => {},
-        } as unknown as Agents
-      }
-      agent={agent}
-      type={undefined}
-      channels={[]}
-      memories={undefined}
-      settingsHost={{ typeControl: () => <p>Provider</p> }}
-      settingsContent={<p>Agent settings</p>}
-    />,
-    { wrapper: ToastProvider },
-  );
-  expect(
-    screen.queryByRole("tab", { name: "History" }),
-  ).not.toBeInTheDocument();
-});
-
 it("places plugin tabs after Activity and before Settings", () => {
   const { props } = editingFixture(true);
   const Page = () => <p />;
@@ -522,6 +481,7 @@ it("places plugin tabs after Activity and before Settings", () => {
       agents={
         {
           ...props.agents,
+          memoryEditable: () => false,
           addedTabs: () => [
             {
               id: "watching",

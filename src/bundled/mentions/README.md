@@ -12,7 +12,7 @@ Find and mention people, agents, and teams while you write.
 
 # Mention rules
 
-`version 5` · `client contract` · `uses existing tags`
+`version 6` · `client contract` · `uses existing tags`
 
 ## Abstract
 
@@ -202,11 +202,15 @@ aliases. Partial keys, partial npubs and key fallback labels MUST NOT match.
 
 ## 4. Order (normative)
 
+The viewer's **own agents here** are the agents of this community that are the
+viewer's own (Scope and authority), not only by a verified owner claim, and not
+from their other communities (section 1, item 3).
+
 Remove choices that do not match. Sort the rest by the first rule that differs:
 
-1. Members before outside choices.
-2. Everyone in this community before the viewer's agents from their other
+1. Everyone in this community before the viewer's agents from their other
    communities.
+2. Members and the viewer's own agents here before other outside choices.
 3. **Leading** choices before the others. Only a choice whose label matches
    the query (section 3, any tier) can lead, and only its aliases decide it,
    never generated label parts such as an owner prefix or key qualifier. A
@@ -216,32 +220,48 @@ Remove choices that do not match. Sort the rest by the first rule that differs:
    digit, so `Sol 6` and `Sol-6` continue `sol` but `Solana` does not. Compare
    with the section 3 normalization. Other agents never lead, and an empty
    query leads no one. So `sol` puts the viewer's `Sol 6` above another
-   person's agent named `Sol`, but not above a person named `Sol`.
+   person's agent named `Sol`, in the channel or not, but not above a person
+   named `Sol`.
 4. Lower match.
 5. Lower best alias tier (the **base match**). This lets `Fizz` rank above
    `Fast Fizz` when both labels match at the same tier.
-6. Agents that the viewer owns before all other choices, people included.
-7. Block label, by UTF-16 code unit order of normalized labels. Agents with the
-   same values for rules 1 to 6 and the same normalized name form one **block**.
+6. The viewer's own agents here first, then other agents that the viewer owns
+   (often an old copy, the viewer's only by a verified owner claim), then all
+   other choices, people included.
+7. Members before outside choices.
+8. Block label, by UTF-16 code unit order of normalized labels. Agents with the
+   same values for rules 1 to 7 and the same normalized name form one **block**.
    A block's label is the lowest normalized label among its agents. A person, or
    an agent with a name of its own, is a block by itself.
-8. On an equal block label: a person before an agent block. Two agent blocks
+9. On an equal block label: a person before an agent block. Two agent blocks
    are ordered by normalized name, and two people by key.
-9. Inside a block:
-   1. the viewer's own agents before agents that are the viewer's only by a
-      verified owner claim (often an old copy);
-   2. more recent explicit choice in this channel first;
-   3. managed agents first;
-   4. presence: online, then away, then unknown.
-10. Normalized label, by UTF-16 code unit order.
-11. Key.
+10. Inside a block:
+    1. more recent explicit choice in this channel first;
+    2. managed agents first;
+    3. presence: online, then away, then unknown.
+11. Normalized label, by UTF-16 code unit order.
+12. Key.
 
 Every rule is a key of one choice, so the order is the same for any input order.
-A person or another name never sorts between two agents of one block. Ownership
-and recency never override membership. Ownership overrides match only through
-rule 3, and recency never does. Recency is the
-client's memory of explicit selections in this channel. The desktop keeps it in
-memory for 100 channels and 100 keys each.
+A person or another name never sorts between two agents of one block. So a bare
+`@` lists the viewer's own agents here (members first), then the other members,
+then outside choices, then the viewer's agents from other communities.
+Ownership overrides membership only for the viewer's own agents here, and never
+for a copy owned only by a verified owner claim. Ownership overrides match only
+through rule 3, and recency never overrides either. Recency is the client's
+memory of explicit selections in this channel. The desktop keeps it in memory
+for 100 channels and 100 keys each.
+
+**Saved teams** (desktop behavior; not in the fixtures). A saved team row ranks
+as one of the viewer's own agents here named by the team name, for rules 1 to 5
+only: it leads when its name equals or continues the query. A team comes before
+every choice it does not rank below on those rules, so a bare `@` lists teams
+first, then the viewer's own agents, and an equal match puts a team ahead of
+the viewer's agents. A better match still wins: `art` lists a person or agent
+named `ART` before the team `art-crew`, while `review` lists the team
+`review-crew` before another person's agent `Review Bot`. Teams that tie keep
+name order. While its search is empty, the Solo toolbar's agent menu keeps
+the agents addressed when it opened above everything, teams included.
 
 ## 5. Space or closing punctuation selects only an exact, unique name
 

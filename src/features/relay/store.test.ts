@@ -1,3 +1,5 @@
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { cachedRoster } from "./testing";
 import { assert, afterEach, describe, expect, it, vi } from "vitest";
 import { huddleDescription } from "../huddle/lifecycle";
@@ -7,7 +9,10 @@ import { isStableArray } from "../../shared/freeze-array";
 import { createRelaySession } from "./session";
 import type { LiveCallbacks } from "./live";
 import type { HeadPersistence } from "./persistence";
-import type { RelayEvent } from "./events";
+import { eventDto, type RelayEvent } from "./events";
+import { createChannelStore, FRESH_FOR } from "./store";
+import { createRelayReader } from "./reader";
+import { createProfileDirectory } from "./profile-directory";
 import {
   bounds,
   flush,
@@ -508,12 +513,13 @@ describe("channel store", () => {
       expect(queries.window("c").rows.map((row) => row.id)).toEqual([newer.id]);
     });
     it("a read-ahead closure trim forgets the live rows it drops", async () => {
-      const target = row(10);
+      // Assign the same-second rows by ID instead of signing until a random
+      // target happens to sort first: that search has no bounded cost.
+      const first = row(10);
+      const second = message(alice, "c", "late", 10);
+      const target = first.id < second.id ? first : second;
+      const late = target === first ? second : first;
       const edit = on(40003, target, "edited");
-      // A late send in the oldest second, sorting below the row paged to.
-      let late = message(alice, "c", "late", 10);
-      for (let n = 0; late.id < target.id; n++)
-        late = message(alice, "c", `late ${n}`, 10);
       const { queries, take, live, scripted } = await opened({
         maxHistoryBytes: listByteSize([newer, late, target, edit]) - 1,
       });
@@ -1045,7 +1051,7 @@ describe("channel store", () => {
       expect(row(older[1])?.reactions).toEqual([]);
     },
   );
-  it("replaces paged rows with a revisit head that meets only their live tail", async () => {
+  it("replaces paged rows with a revisit head that meets only their live tail, dropping live rows below its cursor", async () => {
     const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
     let live!: LiveCallbacks;
     let clock = 1_000_000;
@@ -1091,78 +1097,12 @@ describe("channel store", () => {
       }),
     ]);
     await flush();
-    // The stream delivers a row; what it missed before it is unknown.
-    live.receive([stray, tail]);
-    queries.ensure("d");
-    await flush();
-    scripted.pending.length = 0;
-    clock += 61_000;
-    queries.ensure("c");
-    const revisit = scripted.pending.find(
-      (entry) => entry.filters[0]?.top_level && !entry.filters[0]?.until,
-    );
-    assert(revisit);
-    revisit.respond([
-      latest,
-      tail,
-      bounds(relay, "c", "head", {
-        has_more: true,
-        next_cursor: { created_at: 30, id: tail.id },
-      }),
-    ]);
-    await flush();
-    expect(queries.window("c").rows.map((row) => row.id)).toEqual([
-      tail.id,
-      latest.id,
-    ]);
-  });
-  it("a revisit head drops live rows below its cursor in the cursor's second", async () => {
-    const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
-    let live!: LiveCallbacks;
-    let clock = 1_000_000;
-    const queries = createRelaySession(
-      {
-        ...scripted.transport,
-        subscribe(callbacks) {
-          live = callbacks;
-          return { update() {}, retry() {}, dispose() {} };
-        },
-      },
-      { prepared: true, now: () => clock },
-    ).session.channels;
-    live.receive([roster(relay, "c", [viewer.pubkey])]);
-    queries.ensure("c");
-    const [older, head, latest] = [5, 10, 40].map((at) =>
-      message(alice, "c", `at ${at}`, at),
-    );
     // Relay order at a tie is ID ascending: `after` sorts below the cursor.
-    const [tail, after] = ["a", "c"]
-      .map((name) => message(alice, "c", name, 30))
-      .sort((a, b) => a.id.localeCompare(b.id));
-    assert(older && head && latest && tail && after);
-    scripted.next().respond([
-      head,
-      bounds(relay, "c", "head", {
-        has_more: true,
-        next_cursor: { created_at: 10, id: head.id },
-      }),
-    ]);
-    await flush();
-    queries.loadOlder("c");
-    const page = scripted.pending.find(
-      (entry) => entry.filters[0]?.until && !entry.filters[0]?.include_aux,
-    );
-    assert(page);
-    scripted.pending.splice(scripted.pending.indexOf(page), 1);
-    page.respond([
-      older,
-      bounds(relay, "c", `10:${head.id}`, {
-        has_more: false,
-        next_cursor: null,
-      }),
-    ]);
-    await flush();
-    live.receive([tail, after]);
+    let after = message(alice, "c", "after", 30);
+    for (let n = 0; after.id < tail.id; n++)
+      after = message(alice, "c", `after ${n}`, 30);
+    // The stream delivers rows; what it missed before them is unknown.
+    live.receive([stray, tail, after]);
     queries.ensure("d");
     await flush();
     scripted.pending.length = 0;
@@ -1722,6 +1662,27 @@ describe("channel store", () => {
       newer.id,
       live.id,
     ]);
+    store.dispose();
+  });
+  it("changes its retained revision whenever a window's events may differ, and only then", async () => {
+    const { queries, store, next } = setup(2);
+    const first = store.retainedRevision();
+    expect(store.retainedRevision()).toBe(first);
+    queries.ensure("b");
+    const read = next();
+    // A window that has not loaded yet still counts as retained.
+    const opened = store.retainedRevision();
+    expect(opened).not.toBe(first);
+    const loaded = message(alice, "b", "hello", 1);
+    read.respond([
+      loaded,
+      bounds(relay, "b", "head", { has_more: false, next_cursor: null }),
+    ]);
+    await flush();
+    const after = store.retainedRevision();
+    expect(after).not.toBe(opened);
+    expect(queries.window("b").rows.map((row) => row.id)).toEqual([loaded.id]);
+    expect(store.retainedRevision()).toBe(after);
     store.dispose();
   });
   it("evicts the least recently ensured window beyond capacity, aborting its request and rejecting late results", async () => {
@@ -2940,5 +2901,155 @@ it("settles a metadata retry during quota cooldown without issuing another read"
   } finally {
     store.dispose();
     clock.mockRestore();
+  }
+});
+
+it("re-reads an unchanged head as it was and a changed one with its change", async () => {
+  let clock = 1_000_000;
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  const store = createRelaySession(scripted.transport, {
+    prepared: true,
+    now: () => clock,
+  });
+  const queries = store.session.channels;
+  try {
+    queries.ensureList();
+    scripted
+      .next()
+      .respond([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "A"),
+      ]);
+    await flush();
+    const first = message(alice, "a", "first", 10);
+    const second = message(alice, "a", "second", 20);
+    const edit = signed(alice, {
+      kind: 40003,
+      content: "second, edited",
+      created_at: 30,
+      tags: [
+        ["h", "a"],
+        ["e", second.id],
+      ],
+    });
+    // Each read returns new verified copies, as a relay transport does.
+    const readHead = async (...events: RelayEvent[]) => {
+      clock += FRESH_FOR;
+      queries.prepare?.("a");
+      const read = scripted.pending.find(
+        (entry) => entry.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(read);
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      read.respond([
+        ...events.map((event) => eventDto(JSON.parse(JSON.stringify(event)))),
+        bounds(relay, "a", "head", { has_more: false, next_cursor: null }),
+      ]);
+      await flush();
+      return queries.list().channels.find((channel) => channel.id === "a")
+        ?.preview;
+    };
+    expect(await readHead(first, second)).toBe("second");
+    expect(await readHead(first, second)).toBe("second");
+    expect(await readHead(first, second, edit)).toBe("second, edited");
+    expect(await readHead(first, second, edit)).toBe("second, edited");
+    expect(await readHead(first)).toBe("first");
+  } finally {
+    store.dispose();
+  }
+});
+
+it("reuses a head's event copies and takes the latest signed bounds", async () => {
+  setFlagsFromString("--expose-gc");
+  const collect = runInNewContext("gc") as () => void;
+  let clock = 1_000_000;
+  const scripted = scriptedTransport(viewer.pubkey, relay.pubkey);
+  // The channel store alone: a session also keeps copies, as unread
+  // evidence and recent events.
+  const { reader, dispose } = createRelayReader(scripted.transport);
+  const profiles = createProfileDirectory(reader);
+  const store = createChannelStore(
+    {
+      read: (filters, settings) => reader.read(filters, settings),
+      viewer: viewer.pubkey,
+      relayAuthor: relay.pubkey,
+      media: () => undefined,
+      revokeAccess: (commit) => commit(),
+      visible: (events) => events,
+    },
+    profiles,
+    { prepared: true, now: () => clock },
+  );
+  const queries = store.queries;
+  try {
+    queries.ensureList();
+    scripted
+      .next()
+      .respond([
+        roster(relay, "a", [viewer.pubkey]),
+        metadata(relay, "a", "A"),
+      ]);
+    await flush();
+    const events = Array.from({ length: 50 }, (_, index) =>
+      message(alice, "a", `message ${index}`, 10 + index),
+    );
+    const oldest = events[0];
+    assert(oldest);
+    const latestBounds = bounds(relay, "a", "head", {
+      has_more: true,
+      next_cursor: { created_at: oldest.created_at, id: oldest.id },
+    });
+    const copies = new Map<string, WeakRef<RelayEvent>[]>();
+    // Each read returns new verified copies, as a relay transport does.
+    const readHead = async (last: boolean) => {
+      clock += FRESH_FOR;
+      queries.prepare?.("a");
+      const read = scripted.pending.find(
+        (entry) => entry.filters[0]?.["#h"]?.[0] === "a",
+      );
+      assert(read);
+      scripted.pending.splice(scripted.pending.indexOf(read), 1);
+      const page = events.map((event) => {
+        const copy = eventDto(JSON.parse(JSON.stringify(event)));
+        copies.set(copy.id, [
+          ...(copies.get(copy.id) ?? []),
+          new WeakRef(copy),
+        ]);
+        return copy;
+      });
+      read.respond(
+        last
+          ? [latestBounds, ...page]
+          : [
+              ...page,
+              bounds(relay, "a", "head", {
+                has_more: false,
+                next_cursor: null,
+              }),
+            ],
+      );
+      await flush();
+      // A pending profile read holds its head until it answers.
+      for (const other of scripted.pending.splice(0)) other.respond([]);
+      await flush();
+      return queries.list().channels.find((channel) => channel.id === "a")
+        ?.preview;
+    };
+    for (let read = 0; read < 20; read += 1)
+      expect(await readHead(read === 19)).toBe("message 49");
+
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    collect();
+    const reachable = [...copies.values()].map((refs) =>
+      refs.flatMap((ref, read) => (ref.deref() ? [read] : [])),
+    );
+    expect(reachable).toEqual(events.map(() => [0]));
+    queries.ensure("a");
+    expect(queries.window("a").hasMore).toBe(true);
+    expect(store.retainedEvent(latestBounds.id)).toBe(latestBounds);
+  } finally {
+    store.dispose();
+    profiles.dispose();
+    dispose();
   }
 });

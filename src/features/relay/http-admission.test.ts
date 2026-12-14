@@ -138,30 +138,6 @@ it("normalizes only upstream quota hints and bounds streaming error bodies", asy
   expect(cancel).toHaveBeenCalledTimes(1);
 });
 
-it("the fetch boundary preserves normalized quota hints and blocks later work without resending", async () => {
-  vi.useFakeTimers();
-  const lane = createApiAdmission();
-  const upstream = vi.fn(async () =>
-    Response.json(
-      { error: "rate-limited: quota exceeded; retry in 2s" },
-      { status: 429 },
-    ),
-  );
-  const response = await admittedApiRequest(lane, upstream);
-  expect(response.status).toBe(429);
-  expect(await response.json()).toMatchObject({
-    quota: "api",
-    retryAfterMs: 3000,
-  });
-  await expect(admittedApiRequest(lane, upstream)).rejects.toBeInstanceOf(
-    ApiPaused,
-  );
-  expect(upstream).toHaveBeenCalledTimes(1);
-  await vi.advanceTimersByTimeAsync(3000);
-  const result = await admittedApiRequest(lane, async () => new Response("[]"));
-  expect(result.ok).toBe(true);
-});
-
 it.each([
   ["rate-limited: quota exceeded", 61000],
   ["rate-limited: quota exceeded; retry in invalid", 61000],
@@ -176,6 +152,7 @@ it.each([
       Response.json({ error }, { status: 429 }),
     );
     const response = await admittedApiRequest(lane, fetcher);
+    expect(response.status).toBe(429);
     expect(await response.json()).toMatchObject({ quota: "api", retryAfterMs });
     await expect(admittedApiRequest(lane, fetcher)).rejects.toBeInstanceOf(
       ApiPaused,

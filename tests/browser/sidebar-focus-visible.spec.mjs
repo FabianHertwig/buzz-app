@@ -109,6 +109,31 @@ test("closing a heading's dialog with the mouse leaves its menu button visible",
   await expect.poll(() => more.evaluate(unseen)).toBe("");
 });
 
+test("clicking a heading menu closed releases its trigger", async ({
+  page,
+  app,
+}) => {
+  await page.goto(app.origin);
+  await openPage(page, "Messages");
+  const more = page.getByRole("button", {
+    name: "More actions for Work",
+    exact: true,
+  });
+  const menu = page.getByRole("menu", {
+    name: "More actions for Work",
+    exact: true,
+  });
+  await page.getByRole("button", { name: "Beta", exact: true }).hover();
+  await more.click();
+  await expect(menu).toBeVisible();
+  await more.click();
+  await expect(menu).toBeHidden();
+  await page.mouse.move(0, 0);
+  await expect.poll(() => more.evaluate(unseen)).not.toBe("");
+  await page.keyboard.press("Space");
+  await expect(menu).toBeHidden();
+});
+
 test.describe("passive channel removal", () => {
   const soloIds = Array.from(
     { length: 16 },

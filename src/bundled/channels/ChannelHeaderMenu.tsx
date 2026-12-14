@@ -1,3 +1,7 @@
+import {
+  useThreadTitlePresentation,
+  setThreadTitlePresentation,
+} from "../../features/messages/thread-title-preference";
 import { useRef, useState, type ReactNode, type RefObject } from "react";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelaySession } from "../../features/relay/session";
@@ -11,6 +15,8 @@ import {
 import { DotsThreeIcon, InfoIcon } from "../../shared/design-system/icons";
 import { IconButton } from "../../shared/design-system/ui/IconButton";
 import {
+  ContextMenuRoot,
+  ContextMenuTrigger,
   MenuRoot,
   MenuTrigger,
   MenuPopup,
@@ -18,6 +24,9 @@ import {
   MenuIcon,
   MenuNote,
   MenuSeparator,
+  MenuGroupLabel,
+  MenuRadioGroup,
+  MenuRadioItem,
 } from "../../shared/design-system/ui/Menu";
 import { ChannelLifecycleMenu } from "./ChannelLifecycleMenu";
 import { lifecycleNoun } from "./ChannelLifecycleDialog";
@@ -37,6 +46,7 @@ export function ChannelHeaderMenu({
   afterDetails,
   size = "toolbar",
   label = "Channel actions",
+  children,
 }: {
   channel: ChannelSummary | undefined;
   session: RelaySession;
@@ -51,7 +61,11 @@ export function ChannelHeaderMenu({
   finishConversion?: (() => void) | undefined;
   menuPanels?: readonly RegisteredPanel[] | undefined;
   openMenuPanel?: ((panel: RegisteredPanel) => void) | undefined;
+  /** Opens the same menu on right-click of these, instead of a `…` button. */
+  children?: ReactNode;
 }) {
+  const titles = useThreadTitlePresentation(session.scope, channel?.id ?? "");
+  const [preferenceError, setPreferenceError] = useState(false);
   const [open, setOpen] = useState(false);
   const finalFocus = useRef<(() => HTMLElement | false) | undefined>(undefined);
   const handoff = useChannelNavigation();
@@ -78,7 +92,7 @@ export function ChannelHeaderMenu({
   const popup = (lifecycle: ReactNode) => (
     <MenuPopup
       size="default"
-      align="end"
+      align={children ? "start" : "end"}
       finalFocus={() =>
         finalFocus.current ? finalFocus.current() : (trigger.current ?? false)
       }
@@ -122,31 +136,62 @@ export function ChannelHeaderMenu({
       {readAction.state?.error && (
         <MenuNote role="alert">{readAction.state.error}</MenuNote>
       )}
+      {channel && (
+        <>
+          <MenuSeparator />
+          <MenuRadioGroup
+            value={titles}
+            onValueChange={(value) => {
+              setPreferenceError(
+                !setThreadTitlePresentation(
+                  session.scope,
+                  channel.id,
+                  value === "gutter" ? "gutter" : "rows",
+                ),
+              );
+            }}
+          >
+            <MenuGroupLabel>Thread titles</MenuGroupLabel>
+            <MenuRadioItem value="rows">Compact rows</MenuRadioItem>
+            <MenuRadioItem value="gutter">Gutter marks</MenuRadioItem>
+          </MenuRadioGroup>
+          {preferenceError && (
+            <MenuNote role="alert">
+              Couldn’t save this choice on this device. Try again.
+            </MenuNote>
+          )}
+        </>
+      )}
       {lifecycle}
     </MenuPopup>
   );
+  const onOpenChange = (next: boolean) => {
+    readAction.reset();
+    setOpen(next);
+    if (next) finalFocus.current = undefined;
+  };
+  const Root = children ? ContextMenuRoot : MenuRoot;
   return (
-    <MenuRoot
-      open={open}
-      onOpenChange={(next) => {
-        readAction.reset();
-        setOpen(next);
-        if (next) finalFocus.current = undefined;
-      }}
-    >
-      <MenuTrigger
-        render={
-          <IconButton
-            hint="familiar"
-            ref={trigger}
-            size={size}
-            aria-label={label}
-            title={label}
-            data-highlight-expanded="false"
-            icon={<DotsThreeIcon size="1rem" aria-hidden="true" />}
-          />
-        }
-      />
+    <Root open={open} onOpenChange={onOpenChange}>
+      {children ? (
+        <ContextMenuTrigger render={<span className="contents" />}>
+          {children}
+        </ContextMenuTrigger>
+      ) : (
+        <MenuTrigger
+          render={
+            <IconButton
+              hint="familiar"
+              ref={trigger}
+              size={size}
+              aria-label={label}
+              title={label}
+              data-highlight-expanded="false"
+              icon={<DotsThreeIcon size="1rem" aria-hidden="true" />}
+            />
+          }
+        />
+      )}
       {popup(
         channel &&
           handoff &&
@@ -170,7 +215,7 @@ export function ChannelHeaderMenu({
           />
         ) : null,
       )}
-    </MenuRoot>
+    </Root>
   );
 }
 

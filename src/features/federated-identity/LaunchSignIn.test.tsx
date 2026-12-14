@@ -234,6 +234,46 @@ it("offers a retry when the saved sign-in can't be checked", async () => {
   expect(h.service.signIn).toHaveBeenCalledOnce();
 });
 
+it("blames the device key, not the connection, when it can't be used", async () => {
+  const h = launchFixture();
+  render(
+    <LaunchSignIn identity={h.service}>
+      <Workspace />
+    </LaunchSignIn>,
+  );
+  h.set({
+    status: "unavailable",
+    failure: "device-key-temporarily-unavailable",
+  });
+  expect(
+    await screen.findByText(
+      "Buzz can’t use this computer’s secure key right now. Try again in a moment.",
+    ),
+  ).toBeVisible();
+  expect(screen.queryByText(/connection/i)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Try again" })).toBeVisible();
+});
+
+it.each([
+  ["device-key-unavailable", "missing or can’t be used. Sign in again."],
+  [
+    "credential-mode-changed",
+    "doesn’t match how this server now signs you in.",
+  ],
+  ["dpop-refused", "didn’t accept this computer’s sign-in. Sign in again."],
+])("explains %s in plain words", async (failure, text) => {
+  const h = launchFixture();
+  render(
+    <LaunchSignIn identity={h.service}>
+      <Workspace />
+    </LaunchSignIn>,
+  );
+  h.set({ status: "signed-out" });
+  h.set({ status: "reauthentication-required", failure });
+  expect(await screen.findByRole("alert")).toHaveTextContent(text);
+  expect(screen.getByRole("alert")).not.toHaveTextContent(failure);
+});
+
 it("waits for the build's policy before mounting the app, then mounts it once", () => {
   mounts.mockClear();
   const h = federatedFixture();

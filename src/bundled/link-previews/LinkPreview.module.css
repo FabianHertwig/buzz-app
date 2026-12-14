@@ -1,38 +1,5 @@
-.card {
-  display: flex;
-  align-items: stretch;
-  gap: var(--space-3);
-  box-sizing: border-box;
-  width: 28rem;
-  max-width: 100%;
-  overflow: hidden;
-  /* Site, one title line and two description lines. `--preview-media` comes
-   * from `THUMBNAIL_REM`, which images are resampled to. */
-  height: calc(var(--preview-media) + 2 * var(--space-2) + 2px);
-  padding: var(--space-2) var(--space-3);
-  border: 1px solid var(--border-standard);
-  border-radius: var(--radius-icon-button);
-  background: var(--surface-inset);
-  color: var(--text-standard);
-  text-decoration: none;
-  cursor: pointer;
-}
-@media (hover: hover) and (pointer: fine) {
-  .card:hover {
-    background: var(--surface-hover);
-  }
-}
-html[data-keyboard-navigation] .card:focus-visible {
-  outline: 2px solid var(--focus);
-  outline-offset: 2px;
-}
-.body {
-  display: grid;
-  align-content: start;
-  gap: var(--space-half);
-  min-width: 0;
-  flex: 1;
-}
+/* `SmallCard` lays out the card; this draws its caption: the site name,
+ * then the domain. */
 .site {
   display: flex;
   min-width: 0;
@@ -82,66 +49,8 @@ html[data-keyboard-navigation] .card:focus-visible {
 .registered > :last-child {
   flex-shrink: 0;
 }
-.title {
-  display: -webkit-box;
-  overflow: hidden;
-  color: var(--text-link);
-  font-size: var(--text-body-sm);
-  font-weight: var(--type-weight-medium);
-  line-height: var(--text-body-sm--line-height);
-  letter-spacing: var(--text-body-sm--letter-spacing);
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 1;
-  overflow-wrap: anywhere;
-}
-.description {
-  display: -webkit-box;
-  overflow: hidden;
-  color: var(--text-secondary);
-  font-size: var(--text-body-sm);
-  line-height: var(--text-body-sm--line-height);
-  letter-spacing: var(--text-body-sm--letter-spacing);
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  overflow-wrap: anywhere;
-}
+/* The address shown until the page is read. */
 .fallback {
   color: var(--text-subtle);
-}
-.title.fallback {
-  font-weight: normal;
-}
-.media {
-  display: grid;
-  place-items: center;
-  flex-shrink: 0;
-  overflow: hidden;
-  color: var(--text-subtle);
-  width: var(--preview-media);
-  height: var(--preview-media);
-  border-radius: var(--radius-control);
-  background: var(--surface-hover);
-}
-.media img {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-}
-/* Holds the card and its remove control, which can't sit inside the link. */
-.frame {
-  position: relative;
-  display: block;
-  width: 28rem;
-  max-width: 100%;
-}
-.dismiss {
-  position: absolute;
-  top: var(--space-1);
-  right: var(--space-1);
-}
-@media (hover: hover) and (pointer: fine) {
-  .frame:not(:hover, :focus-within) .dismiss {
-    opacity: 0;
-  }
+  font-weight: var(--type-weight-normal);
 }

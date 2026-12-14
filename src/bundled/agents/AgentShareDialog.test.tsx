@@ -819,7 +819,6 @@ it("exports without the picture when it does not load in time", async () => {
     expect(screen.queryByRole("status")).not.toBeInTheDocument();
     await vi.advanceTimersByTimeAsync(1000);
     expect(screen.getByRole("status")).toHaveTextContent("Drawing the card…");
-    expect(screen.getByRole("status")).not.toHaveClass("sr-only");
     await vi.advanceTimersByTimeAsync(3999);
     expect(screen.getByRole("button", { name: "Save card" })).toBeDisabled();
     await vi.advanceTimersByTimeAsync(1);

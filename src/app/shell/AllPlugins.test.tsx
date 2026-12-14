@@ -15,7 +15,6 @@ import {
   ALL_PLUGINS_SEARCH_THRESHOLD,
   AllPlugins,
   arrangePlugins,
-  pluginColumns,
   resolvePluginDrop,
   type AllPluginsEntry,
 } from "./AllPlugins";
@@ -216,34 +215,6 @@ it("resolves drags between pinned and unpinned plugins", () => {
   expect(resolvePluginDrop(plugins, "docs", "workflows", "before")).toBe(
     undefined,
   );
-});
-
-it("spreads long lists into up to four columns", () => {
-  expect(pluginColumns(19)).toBe(1);
-  expect(pluginColumns(20)).toBe(2);
-  expect(pluginColumns(39)).toBe(2);
-  expect(pluginColumns(40)).toBe(3);
-  expect(pluginColumns(59)).toBe(3);
-  expect(pluginColumns(60)).toBe(4);
-  expect(pluginColumns(200)).toBe(4);
-});
-
-it("keeps the popover's width while searching and lists results in one column", async () => {
-  setup(
-    Array.from({ length: 50 }, (_, index) =>
-      entry(`plugin${String(index).padStart(2, "0")}`),
-    ),
-  );
-  const { user, popup } = await openPopover();
-  const list = within(popup).getByRole("list", { name: "Your plugins" });
-  const frame = list.closest<HTMLElement>("[style]");
-  expect(frame?.style.getPropertyValue("--plugin-columns")).toBe("3");
-  await user.type(
-    within(popup).getByRole("searchbox", { name: "Search plugins" }),
-    "plugin1",
-  );
-  expect(frame?.style.getPropertyValue("--plugin-columns")).toBe("3");
-  expect(list).toHaveAttribute("data-searching");
 });
 
 /** Browsers take focus off an element when it moves in the page; jsdom keeps

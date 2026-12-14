@@ -495,56 +495,50 @@ it("retires failed activity only when the last Recent demand ends and recovers o
     h.owner.dispose();
   }
 });
-it.each(["recent", "plugin:example.plugin/rows/oldest"] as const)(
-  "%s cancels only after the last section clears and refreshes unchanged rosters on re-entry",
-  async (mode) => {
-    const h = setup();
-    try {
-      await h.initial();
-      await h.preferences.setSort("channels", mode, []);
-      const retired = take(h.pending);
-      await h.preferences.setSort("dms", mode, []);
-      await h.preferences.setSort("channels", "alpha", []);
-      expect(retired.signal.aborted).toBe(false);
-      expect(h.activity).toHaveBeenCalledOnce();
-      await h.preferences.setSort("dms", "alpha", []);
-      expect(retired.signal.aborted).toBe(true);
-      expect(h.channels.list().activityStatus).toBe("idle");
-      // Ignoring transport cancellation must not let late history win. Live
-      // activity remains valid even while every section is A–Z.
-      retired.resolve([message(h.peer, "alpha", "retired history", 200)]);
-      h.live().receive([message(h.peer, "alpha", "live", 90)]);
-      await flush();
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(90);
-      await h.preferences.setSort("channels", mode, []);
-      expect(h.activity).toHaveBeenCalledTimes(2);
-      const resumed = take(h.pending);
-      expect(resumed.ids).toEqual(["alpha", "beta"]);
-      resumed.resolve([message(h.peer, "alpha", "fresh history", 120)]);
-      await flush();
-      expect(h.channels.list().activityStatus).toBe("ready");
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(120);
-      // Completed data stays useful, but a new demand lifetime still refreshes it.
-      await h.preferences.setSort("channels", "alpha", []);
-      expect(
-        h.channels.list().channels.find((c) => c.id === "alpha")
-          ?.lastActivityAt,
-      ).toBe(120);
-      await h.preferences.setSort("channels", mode, []);
-      expect(h.activity).toHaveBeenCalledTimes(3);
-      take(h.pending).resolve([]);
-      await flush();
-    } finally {
-      h.owner.dispose();
-    }
-  },
-);
+it("Recent cancels only after the last section clears and refreshes unchanged rosters on re-entry", async () => {
+  const h = setup();
+  try {
+    await h.initial();
+    await h.preferences.setSort("channels", "recent", []);
+    const retired = take(h.pending);
+    await h.preferences.setSort("dms", "recent", []);
+    await h.preferences.setSort("channels", "alpha", []);
+    expect(retired.signal.aborted).toBe(false);
+    expect(h.activity).toHaveBeenCalledOnce();
+    await h.preferences.setSort("dms", "alpha", []);
+    expect(retired.signal.aborted).toBe(true);
+    expect(h.channels.list().activityStatus).toBe("idle");
+    // Ignoring transport cancellation must not let late history win. Live
+    // activity remains valid even while every section is A–Z.
+    retired.resolve([message(h.peer, "alpha", "retired history", 200)]);
+    h.live().receive([message(h.peer, "alpha", "live", 90)]);
+    await flush();
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(90);
+    await h.preferences.setSort("channels", "recent", []);
+    expect(h.activity).toHaveBeenCalledTimes(2);
+    const resumed = take(h.pending);
+    expect(resumed.ids).toEqual(["alpha", "beta"]);
+    resumed.resolve([message(h.peer, "alpha", "fresh history", 120)]);
+    await flush();
+    expect(h.channels.list().activityStatus).toBe("ready");
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(120);
+    // Completed data stays useful, but a new demand lifetime still refreshes it.
+    await h.preferences.setSort("channels", "alpha", []);
+    expect(
+      h.channels.list().channels.find((c) => c.id === "alpha")?.lastActivityAt,
+    ).toBe(120);
+    await h.preferences.setSort("channels", "recent", []);
+    expect(h.activity).toHaveBeenCalledTimes(3);
+    take(h.pending).resolve([]);
+    await flush();
+  } finally {
+    h.owner.dispose();
+  }
+});
 // Clearing every value on one channel's access loss flashed Recent sections to
 // A–Z until the next read finished.
 it("losing one channel keeps the others' activity while the roster rereads", async () => {

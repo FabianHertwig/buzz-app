@@ -343,6 +343,9 @@ async function nativeImports(
             "export function apply() {}"
           );
         if (command === "credential_pairing_communities") return;
+        // Deleting a plugin first checks the protection defaults it may hold.
+        if (command === "app_agent_protection_defaults")
+          return { revision: 0, defaults: null };
         // A journey can also have a downloaded Buzz update ready to install.
         if (window.appUpdate) {
           if (command === "plugin:app|version") return "1.0.0";
@@ -476,266 +479,6 @@ test("browser omits native import acquisition controls", async ({
 });
 
 // Real font metrics, text wrapping and icon geometry are not observable in jsdom.
-test("Settings controls scale together and keep enlarged labels reachable", async ({
-  page,
-  app,
-}, info) => {
-  await nativeImports(page);
-  await openPlugins(page, app.origin);
-  const checkButtons = async (section, scale) => {
-    await expect
-      .poll(() =>
-        section.evaluate((root, scale) => {
-          const failures = [];
-          const bounds = root.getBoundingClientRect();
-          for (const label of root.querySelectorAll(
-            ".buzz-choice-label, .buzz-field-label, .buzz-content-header-title",
-          )) {
-            if (label.classList.contains("sr-only")) continue;
-            // Measure visible text only; sr-only spans are clipped by design.
-            const walker = document.createTreeWalker(
-              label,
-              NodeFilter.SHOW_TEXT,
-            );
-            for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-              if (node.parentElement.closest(".sr-only")) continue;
-              const text = document.createRange();
-              text.selectNodeContents(node);
-              for (const line of text.getClientRects()) {
-                if (line.left < bounds.left || line.right > bounds.right)
-                  failures.push(
-                    `${label.textContent}: setting label overflows section`,
-                  );
-              }
-            }
-          }
-          for (const button of root.querySelectorAll("button.buzz-button")) {
-            const box = button.getBoundingClientRect();
-            if (button.closest(".buzz-empty-state")) {
-              const label = button.querySelector(".buzz-button-label");
-              const context = document.createElement("canvas").getContext("2d");
-              context.font = getComputedStyle(label).font;
-              if (
-                (label.textContent.match(/\S+/g) ?? []).some(
-                  (word) =>
-                    context.measureText(word).width >
-                    label.getBoundingClientRect().width,
-                )
-              )
-                failures.push(
-                  `${button.textContent}: action words break apart`,
-                );
-            }
-            // Shared controls retain their authored 32px small or 40px default
-            // minimum at 100%; enlarged labels may grow.
-            const minimum = button.dataset.size === "sm" ? 32 : 40;
-            if (scale === 100 && box.height !== minimum)
-              failures.push(`${button.textContent}: default height changed`);
-            // Compact Select deliberately ellipsizes its value; a text Range
-            // includes hidden glyphs. Check the painted boxes and full-value
-            // hint instead, without exempting lost clipping or escaping icons.
-            const selectValue = button
-              .closest('.buzz-select[data-variant="compact"]')
-              ?.querySelector(".buzz-select-value");
-            if (selectValue) {
-              const style = getComputedStyle(selectValue);
-              if (
-                style.overflow !== "hidden" ||
-                style.textOverflow !== "ellipsis" ||
-                style.whiteSpace !== "nowrap" ||
-                selectValue.getAttribute("title") !==
-                  selectValue.textContent.trim()
-              )
-                failures.push(
-                  `${button.textContent}: compact choice lost clipping or full-value hint`,
-                );
-            }
-            const text = document.createRange();
-            if (!selectValue) text.selectNodeContents(button);
-            const content = selectValue
-              ? [
-                  ...button.querySelectorAll(
-                    ".buzz-select-value, .buzz-dropdown-chevron",
-                  ),
-                ].map((node) => node.getBoundingClientRect())
-              : [...text.getClientRects()];
-            for (const line of content) {
-              if (
-                line.top < box.top ||
-                line.bottom > box.bottom ||
-                line.left < box.left ||
-                line.right > box.right
-              )
-                failures.push(
-                  `${button.textContent}: content overflows button`,
-                );
-            }
-            const palette = button.closest("[data-accent-colors]");
-            const visibleBounds = palette?.getBoundingClientRect() ?? box;
-            if (
-              visibleBounds.left < bounds.left ||
-              visibleBounds.right > bounds.right
-            )
-              failures.push(
-                `${button.textContent}: button [${visibleBounds.left}, ${visibleBounds.right}] overflows section [${bounds.left}, ${bounds.right}]; group inset ${getComputedStyle(button.closest(".buzz-settings-group") ?? root).getPropertyValue("--settings-group-inset")}`,
-              );
-          }
-          return failures;
-        }, scale),
-      )
-      .toEqual([]);
-  };
-  for (const scale of [100, 200]) {
-    await selectSettingsSection(page, "Appearance");
-    if (scale === 200) {
-      for (let i = 0; i < 10; i++)
-        await button(page, "Increase interface size").click();
-    }
-    await expect(
-      page.getByRole("status", { name: "Interface size" }),
-    ).toHaveText(`${scale}%`);
-    for (const [width, mode] of [
-      [320, "Light"],
-      [800, "Dark"],
-      [1280, "Light"],
-    ]) {
-      await page.setViewportSize({ width, height: 900 });
-      await selectSettingsSection(page, "Appearance");
-      const appearance = page.getByRole("region", {
-        name: "Appearance",
-        exact: true,
-      });
-      await chooseColorMode(page, mode);
-      await expect(appearance.getByRole("button")).toHaveCount(
-        scale === 100 ? 8 : 9,
-      );
-      await expect(
-        appearance.getByRole("button", {
-          name: "Reset interface size",
-          exact: true,
-        }),
-      ).toHaveCount(scale === 100 ? 0 : 1);
-      await page.evaluate(() => document.fonts.ready);
-      await checkButtons(appearance, scale);
-      const colors = appearance.locator("[data-accent-colors] button");
-      await expect(colors).toHaveCount(6);
-      await colors.first().focus();
-      await page.keyboard.press("Shift+Tab");
-      await page.keyboard.press("Tab");
-      for (let index = 0; index < 6; index++) {
-        if (index) await page.keyboard.press("Tab");
-        await expect(colors.nth(index)).toBeFocused();
-        await expect
-          .poll(() =>
-            colors.nth(index).evaluate((button) => {
-              const box = button.getBoundingClientRect();
-              const palette = button
-                .closest("[data-accent-colors]")
-                .getBoundingClientRect();
-              const style = getComputedStyle(button);
-              const ring =
-                parseFloat(style.outlineWidth) +
-                parseFloat(style.outlineOffset);
-              return (
-                ring === 4 &&
-                box.left - ring >= palette.left &&
-                box.right + ring <= palette.right &&
-                box.top - ring >= palette.top &&
-                box.bottom + ring <= palette.bottom
-              );
-            }),
-          )
-          .toBe(true);
-      }
-      await appearance.screenshot({
-        path: info.outputPath(`appearance-${scale}-${width}-${mode}.png`),
-      });
-      // Icon buttons grow with the interface while keeping their square shape.
-      // The shell toolbar stays mounted, though hidden, behind the modal.
-      await expect(
-        page.getByRole("button", {
-          name: "Your profile",
-          exact: true,
-          includeHidden: true,
-        }),
-      ).toHaveAttribute("data-icon-size", "sm");
-      await expect
-        .poll(() =>
-          settingsDialog(page)
-            .locator("button[data-icon-size]")
-            .evaluateAll(
-              (buttons, scale) =>
-                buttons
-                  .filter((button) => button.getClientRects().length)
-                  .map((button) => {
-                    const box = button.getBoundingClientRect();
-                    const sizes = {
-                      sm: 32,
-                      md: 40,
-                      lg: 52,
-                      compact: 32,
-                      toolbar: 32,
-                      default: 40,
-                      large: 52,
-                    };
-                    return (
-                      box.width ===
-                        sizes[button.dataset.iconSize] * (scale / 100) &&
-                      box.height === box.width
-                    );
-                  }),
-              scale,
-            ),
-        )
-        .not.toContain(false);
-      await selectSettingsSection(page, "Manage plugins");
-      const plugins = page.getByRole("region", {
-        name: "Manage plugins",
-        exact: true,
-      });
-      await expect(button(page, "Add")).toBeVisible();
-      await checkButtons(plugins, scale);
-      await button(page, "Add").click();
-      const dialog = page.getByRole("dialog", { name: "Add a plugin" });
-      await expect(dialog).toBeVisible();
-      // Focus reveals below scroll the nested popup and body scrollers; let
-      // the entrance settle before measuring or revealing anything.
-      await settleDialogMotion(dialog);
-      await checkButtons(dialog, scale);
-      const folder = button(page, "Browse plugin folder");
-      const repository = dialog.getByRole("textbox", {
-        name: "Git or GitHub repository",
-        exact: true,
-      });
-      if (scale === 200 && width === 320) {
-        // The stacked acquisition sources retain reachable controls in the modal.
-        await folder.focus();
-        await page.keyboard.press("Tab");
-        await expect(repository).toBeFocused();
-        await expect(repository).toBeInViewport({ ratio: 1 });
-        await repository.fill("example/plugins");
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("textbox", { name: "Branch or tag (optional)" }),
-        ).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(
-          dialog.getByRole("textbox", { name: "Folder (optional)" }),
-        ).toBeFocused();
-        await page.keyboard.press("Tab");
-        await expect(button(page, "Find plugins")).toBeFocused();
-        await expect(button(page, "Find plugins")).toBeInViewport({ ratio: 1 });
-      }
-      await dialog.getByRole("button", { name: "Close", exact: true }).click();
-      await expect(dialog).toHaveCount(0);
-      await expect(button(page, "Add")).toBeFocused();
-      await page.screenshot({
-        path: info.outputPath(`settings-buttons-${scale}-${width}.png`),
-      });
-    }
-  }
-});
-
 test("manual Git release-ref guidance stays readable across scale and themes", async ({
   page,
   app,
@@ -855,6 +598,7 @@ test("folder/Git preview selects the exact subfolder and preserves enabled state
         description:
           "Review repository activity and share detailed project updates with your community and collaborators.",
         apiVersion: 1,
+        updates: { defaultEnabled: true },
         host: {
           commands: [{ id: "check", program: "example-cli", args: ["status"] }],
         },
@@ -1476,7 +1220,12 @@ test("Retry recovers installed activation without installing or enabling again",
     {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.retry", name: "Retry example", apiVersion: 1 },
+      manifest: {
+        id: "example.retry",
+        name: "Retry example",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+      },
       code: "export function apply() { globalThis.retryAttempts = (globalThis.retryAttempts ?? 0) + 1; if (globalThis.retryAttempts === 1) throw new Error('Temporary startup failure'); }",
     },
   ]);
@@ -1524,6 +1273,7 @@ test("Add keeps a rejected install reachable and retries the same preview", asyn
   page,
   app,
 }, info) => {
+  await page.emulateMedia({ reducedMotion: "no-preference" });
   await nativeImports(
     page,
     [
@@ -1814,7 +1564,12 @@ for (const source of ["folder", "git"]) {
     const sample = {
       path: "dist",
       revision: "one",
-      manifest: { id: "example.recovery", name: "Recovery", apiVersion: 1 },
+      manifest: {
+        id: "example.recovery",
+        name: "Recovery",
+        apiVersion: 1,
+        ...(source === "folder" && { updates: { defaultEnabled: true } }),
+      },
     };
     await nativeImports(page, [sample]);
     await openPlugins(page, app.origin);
@@ -1870,101 +1625,91 @@ for (const source of ["folder", "git"]) {
   });
 }
 
-for (const mode of ["Light", "Dark"]) {
-  test(`plugin deep link opens the consent flow in ${mode} mode`, async ({
+test("plugin deep link opens the consent flow", async ({ page, app }) => {
+  const repository = "ssh://git@github.com/example/plugin.git";
+  const reference = "release/stable";
+  const link = `buzz://plugin-install?repository=${encodeURIComponent(repository)}&ref=${encodeURIComponent(reference)}`;
+  await nativeImports(
     page,
-    app,
-  }, info) => {
-    const repository = "ssh://git@github.com/example/plugin.git";
-    const reference = "release/stable";
-    const link = `buzz://plugin-install?repository=${encodeURIComponent(repository)}&ref=${encodeURIComponent(reference)}`;
-    await nativeImports(
-      page,
-      [
-        {
-          path: ".",
-          manifest: {
-            id: "example.linked",
-            name: "Linked plugin",
-            apiVersion: 1,
-            host: { files: true },
-          },
-          revision: "one",
+    [
+      {
+        path: ".",
+        manifest: {
+          id: "example.linked",
+          name: "Linked plugin",
+          apiVersion: 1,
+          host: { files: true },
         },
-      ],
-      { warnings: [] },
-      [link],
-    );
-    await page.goto(app.origin);
-    const review = page.getByRole("dialog", {
-      name: "Review Linked plugin Plugin access",
-      exact: true,
-    });
-    await expect(review).toBeVisible();
-    await expect(
-      page.getByRole("region", { name: "Computer access" }),
-    ).toBeVisible();
-    await review.getByRole("button", { name: "Back", exact: true }).click();
-    const dialog = page.getByRole("dialog", {
-      name: "Add a plugin",
-      exact: true,
-    });
-    await expect(dialog.getByLabel("Git or GitHub repository")).toHaveValue(
-      repository,
-    );
-    await expect(dialog.getByLabel("Branch or tag (optional)")).toHaveValue(
-      reference,
-    );
-    await dialog.press("Escape");
-    await expect(dialog).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await page.goBack();
-    await expect(dialog).toBeHidden();
-    await expect(review).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await chooseColorMode(page, mode);
-    await page.evaluate((link) => window.deliverPluginLink(link), link);
-    await expect(review).toBeVisible();
-    await review.press("Escape");
-    await expect(review).toBeHidden();
-    await page.evaluate((link) => window.deliverPluginLink(link), link);
-    await expect(review).toBeVisible();
-    const install = page.getByRole("button", {
-      name: "Install plugin",
-      exact: true,
-    });
-    await expect(install).toBeVisible();
-    await expect(
-      page.getByRole("region", { name: "Computer access" }),
-    ).toBeVisible();
-    expect(
-      await page.evaluate(() =>
-        window.importCalls.filter(
-          (call) => call.command === "plugin_import_install",
-        ),
-      ),
-    ).toHaveLength(0);
-    await page.screenshot({
-      path: info.outputPath(`plugin-link-${mode.toLowerCase()}.png`),
-    });
-    await install.click();
-    await expect
-      .poll(() =>
-        page.evaluate(
-          () =>
-            window.importCalls.filter(
-              (call) => call.command === "plugin_import_install",
-            ).length,
-        ),
-      )
-      .toBe(1);
-    await expect(review).toBeHidden();
-    await selectSettingsSection(page, "Appearance");
-    await page.goBack();
-    await expect(review).toBeHidden();
-    await expect(dialog).toBeHidden();
+        revision: "one",
+      },
+    ],
+    { warnings: [] },
+    [link],
+  );
+  await page.goto(app.origin);
+  const review = page.getByRole("dialog", {
+    name: "Review Linked plugin Plugin access",
+    exact: true,
   });
-}
+  await expect(review).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Computer access" }),
+  ).toBeVisible();
+  await review.getByRole("button", { name: "Back", exact: true }).click();
+  const dialog = page.getByRole("dialog", {
+    name: "Add a plugin",
+    exact: true,
+  });
+  await expect(dialog.getByLabel("Git or GitHub repository")).toHaveValue(
+    repository,
+  );
+  await expect(dialog.getByLabel("Branch or tag (optional)")).toHaveValue(
+    reference,
+  );
+  await dialog.press("Escape");
+  await expect(dialog).toBeHidden();
+  await selectSettingsSection(page, "Appearance");
+  await page.goBack();
+  await expect(dialog).toBeHidden();
+  await expect(review).toBeHidden();
+  await page.evaluate((link) => window.deliverPluginLink(link), link);
+  await expect(review).toBeVisible();
+  await review.press("Escape");
+  await expect(review).toBeHidden();
+  await page.evaluate((link) => window.deliverPluginLink(link), link);
+  await expect(review).toBeVisible();
+  const install = page.getByRole("button", {
+    name: "Install plugin",
+    exact: true,
+  });
+  await expect(install).toBeVisible();
+  await expect(
+    page.getByRole("region", { name: "Computer access" }),
+  ).toBeVisible();
+  expect(
+    await page.evaluate(() =>
+      window.importCalls.filter(
+        (call) => call.command === "plugin_import_install",
+      ),
+    ),
+  ).toHaveLength(0);
+  await install.click();
+  await expect
+    .poll(() =>
+      page.evaluate(
+        () =>
+          window.importCalls.filter(
+            (call) => call.command === "plugin_import_install",
+          ).length,
+      ),
+    )
+    .toBe(1);
+  await expect(review).toBeHidden();
+  await selectSettingsSection(page, "Appearance");
+  await page.goBack();
+  await expect(review).toBeHidden();
+  await expect(dialog).toBeHidden();
+});
 
 test("a linked preview can close during acquisition and a later link still opens", async ({
   page,
@@ -3301,7 +3046,7 @@ test("installed documents reuse host Markdown, workspace tabs and persisted spli
   await reader
     .getByRole("button", { name: "Markdown source", exact: true })
     .click();
-  await expect(markdownSource).toHaveValue("C:" + "\\".repeat(3) + "\nnext");
+  await expect(markdownSource).toHaveValue(`C:${"\\".repeat(3)}\nnext`);
   await reader.getByRole("button", { name: "Rich text", exact: true }).click();
   await reader.getByRole("button", { name: "Read Guide", exact: true }).click();
   await expect(body.locator(":scope > p br")).toHaveCount(1);

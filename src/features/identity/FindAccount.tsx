@@ -22,6 +22,7 @@ export function FindAccount({
   onSignIn,
   onImport,
   onBack,
+  next,
 }: {
   /** Old Buzz was used on this computer; `undefined` while still checking. */
   legacy: boolean | undefined;
@@ -39,6 +40,8 @@ export function FindAccount({
   onSignIn?: (() => void) | undefined;
   onImport: () => void;
   onBack: () => void;
+  /** What first run does after this page, shown above its Back. */
+  next?: ReactNode;
 }) {
   return (
     <>
@@ -84,6 +87,7 @@ export function FindAccount({
                     : "Use the email you signed in with before. If your identity was backed up, Buzz brings it back."
                 }
                 disabled={busy}
+                returnFocus="sign-in"
                 onClick={onSignIn}
               />
             )}
@@ -120,6 +124,7 @@ export function FindAccount({
           {error}
         </p>
       )}
+      {next}
       <div data-onboarding-actions="">
         <OnboardingBack disabled={busy} onClick={onBack} />
       </div>
@@ -150,6 +155,7 @@ function Choice({
           variant="prominent"
           size="lg"
           disabled={disabled}
+          data-return-focus={returnFocus}
           onClick={onClick}
         >
           {label}

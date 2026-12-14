@@ -305,14 +305,6 @@ it("discloses public image reads, their limits and that sites see the IP address
     ),
   ).toBeVisible();
 });
-it("shows no public image access when it isn't declared", () => {
-  render(<PluginAccessReview manifest={publicImages(false)} />);
-  expect(
-    screen.queryByRole("button", {
-      name: /Contact any public website for images/,
-    }),
-  ).toBeNull();
-});
 const publicPages = (granted: boolean): PluginManifest => ({
   ...manifest(false),
   host: { publicPages: granted },
@@ -327,14 +319,6 @@ it("discloses public page reads and that only preview fields come back", async (
   await waitFor(() =>
     expect(screen.getByText(/returns only its preview fields/)).toBeVisible(),
   );
-});
-it("shows no public page access when it isn't declared", () => {
-  render(<PluginAccessReview manifest={publicPages(false)} />);
-  expect(
-    screen.queryByRole("button", {
-      name: /Contact any public website for link previews/,
-    }),
-  ).toBeNull();
 });
 it("discloses device setting writes only when declared, and counts adding them as more access", () => {
   const writes = (deviceSettingWrites: boolean): PluginManifest => ({
@@ -383,13 +367,17 @@ it("discloses webhook gateway access and that the community check can be bypasse
     expect(screen.getByText(/could name another relay/)).toBeVisible(),
   );
 });
-it("shows no webhook gateway access when it isn't declared", () => {
-  render(<PluginAccessReview manifest={webhookGateway(false)} />);
-  expect(
-    screen.queryByRole("button", {
-      name: /Create, list and delete your webhooks in a community/,
-    }),
-  ).toBeNull();
+it.each([
+  ["public image", publicImages, /Contact any public website for images/],
+  ["public page", publicPages, /Contact any public website for link previews/],
+  [
+    "webhook gateway",
+    webhookGateway,
+    /Create, list and delete your webhooks in a community/,
+  ],
+] as const)("shows no %s access when it isn't declared", (_, access, name) => {
+  render(<PluginAccessReview manifest={access(false)} />);
+  expect(screen.queryByRole("button", { name })).toBeNull();
 });
 
 const copy = (

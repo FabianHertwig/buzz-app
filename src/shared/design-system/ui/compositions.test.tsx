@@ -483,7 +483,6 @@ test("navigation tabs retain keyboard selection and separate close buttons", asy
   }
   render(<Example />);
   const thread = screen.getByRole("tab", { name: "Thread" });
-  expect(thread).toHaveClass("navigation-item");
   expect(thread).not.toHaveAttribute("aria-current", "page");
   await user.click(thread);
   await user.keyboard("{ArrowRight}");

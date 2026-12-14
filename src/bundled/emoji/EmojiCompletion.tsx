@@ -16,8 +16,8 @@ import {
 } from "./emoji-search";
 import { emojiUsage, recordEmojiUsage } from "./emoji-usage";
 
-const OPTICAL_SAMPLE_SIZE = 64;
-const OPTICAL_CANVAS_SIZE = 128;
+const OPTICAL_SAMPLE_SIZE = 16;
+const OPTICAL_CANVAS_SIZE = 32;
 const opticalCenterCache = new Map<string, number>();
 let sharedOpticalContext: CanvasRenderingContext2D | null | undefined;
 
@@ -43,7 +43,7 @@ function emojiInkCenter(text: string, font: string) {
   context.font = font;
   context.textAlign = "center";
   context.textBaseline = "alphabetic";
-  context.fillText(text, OPTICAL_CANVAS_SIZE / 2, 88);
+  context.fillText(text, OPTICAL_CANVAS_SIZE / 2, 22);
   const pixels = context.getImageData(
     0,
     0,

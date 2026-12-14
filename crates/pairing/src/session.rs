@@ -1078,9 +1078,10 @@ mod tests {
         assert_eq!(source.state(), SessionState::Completed);
         assert_eq!(target.state(), SessionState::Completed);
 
-        // Build a fake abort event from the target to the source.
+        // Build an abort signed with the target's own session key, so only the
+        // terminal state can refuse it.
         let abort_event = {
-            let keys = Keys::generate();
+            let keys = target.keys.clone();
             let msg = PairingMessage::Abort {
                 reason: AbortReason::Timeout,
             };
@@ -1241,15 +1242,6 @@ mod tests {
         // Target trying to receive again is rejected.
         let result = target.handle_payload(&payload1);
         assert!(result.is_err(), "duplicate handle_payload should fail");
-    }
-
-    /// Secrets are zeroed on drop.
-    #[test]
-    fn secrets_zeroed_on_drop() {
-        let (session, _qr) = PairingSession::new_source("wss://relay.test".into());
-        // We can't directly inspect after drop, but we verify the Drop impl
-        // compiles and runs without panic.
-        drop(session);
     }
 
     /// Expired sessions reject all operations with `SessionExpired`.

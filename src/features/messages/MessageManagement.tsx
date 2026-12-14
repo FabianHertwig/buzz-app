@@ -158,19 +158,7 @@ export function useMessageKeyActions(session: RelaySession) {
   const editor = useMessageEditScope();
   return useMemo(() => {
     if (!management) return undefined;
-    const joined = (row: ChannelMessage) => {
-      const channel = session.channels
-        .list()
-        .channels.find((item) => item.id === row.channelId);
-      return channel &&
-        !channel.cached &&
-        (!channel.readOnly || channel.viewerRole === "guest") &&
-        !row.membership &&
-        !row.diff &&
-        (!row.delivery || ["accepted", "seen"].includes(row.delivery))
-        ? channel
-        : undefined;
-    };
+    const joined = (row: ChannelMessage) => joinedChannel(row, session);
     return {
       canDelete(row: ChannelMessage) {
         const channel = joined(row);
@@ -187,9 +175,7 @@ export function useMessageKeyActions(session: RelaySession) {
         management.remove(row, undefined, () => editor?.focusTarget() ?? null);
       },
       canMarkUnread(row: ChannelMessage) {
-        // Your own messages and coordination between agents are never unread,
-        // so they have no read state.
-        if (!readable(row, session) || !joined(row)) return false;
+        if (!canMarkMessageUnread(row, session)) return false;
         return !session.unread.attention(row.channelId, row.id).unread;
       },
       markUnread(row: ChannelMessage) {
@@ -218,6 +204,28 @@ export function useMessageKeyActions(session: RelaySession) {
 const readable = (row: ChannelMessage, session: RelaySession) =>
   row.audience !== "agents" &&
   (row.authorId !== session.viewer || !!row.workflowOwnerId);
+
+/** The listed channel of a delivered message the viewer can manage there. */
+function joinedChannel(row: ChannelMessage, session: RelaySession) {
+  const channel = session.channels
+    .list()
+    .channels.find((item) => item.id === row.channelId);
+  return channel &&
+    !channel.cached &&
+    (!channel.readOnly || channel.viewerRole === "guest") &&
+    !row.membership &&
+    !row.diff &&
+    (!row.delivery || ["accepted", "seen"].includes(row.delivery))
+    ? channel
+    : undefined;
+}
+
+/** Whether the viewer can mark `row` unread, whatever its read state now:
+ * someone else's delivered message in a channel they have joined. */
+export const canMarkMessageUnread = (
+  row: ChannelMessage,
+  session: RelaySession,
+) => readable(row, session) && !!joinedChannel(row, session);
 
 /** A failed or unconfirmed send is still this device's outbox intent. */
 const unsent = (row: ChannelMessage) =>

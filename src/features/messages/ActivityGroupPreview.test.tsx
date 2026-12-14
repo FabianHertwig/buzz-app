@@ -872,3 +872,46 @@ it("shows an expanded row's time only when its minute changes, unless seconds sh
     act(() => setClockPreference({ seconds: false }));
   }
 });
+
+it.each([
+  { case: "another person's agent", own: false, label: "Logan’s agent" },
+  { case: "the viewer's agent", own: true, label: undefined },
+])("names the agent's owner in the group header ($case)", ({ own, label }) => {
+  const agent = keypair().pubkey;
+  const ownerId = keypair().pubkey;
+  const owner = createRelaySession(null);
+  const known = new Map([[ownerId, { name: "Logan" }]]);
+  const session = {
+    ...owner.session,
+    viewer: own ? ownerId : keypair().pubkey,
+    profiles: {
+      ...owner.session.profiles,
+      owner: (pubkey: string) => (pubkey === agent ? ownerId : undefined),
+      snapshot: () => known,
+    },
+  };
+  const group = activityPresentation(
+    [{ ...step, authorId: agent }],
+    undefined,
+    new Set([agent]),
+  ).groups[0];
+  if (!group) throw new Error("Missing group");
+  try {
+    render(
+      <ActivityGroupPreview
+        session={session}
+        group={group}
+        profiles={new Map([[agent, { name: "Dawg", isAgent: true as const }]])}
+        media={() => undefined}
+        expanded={false}
+        onToggle={() => {}}
+      />,
+    );
+    expect(screen.getByText("Dawg")).toBeVisible();
+    if (label) expect(screen.getByText(label)).toBeVisible();
+    else expect(screen.queryByText(/’s agent/)).toBeNull();
+  } finally {
+    cleanup();
+    owner.dispose();
+  }
+});

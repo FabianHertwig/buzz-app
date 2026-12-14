@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished, vi } from "vitest";
 import { activityOf, indexContext } from "./context";
 import { matches, preview, sentEntries, type ReadEvent } from "./model";
 
@@ -114,6 +114,39 @@ it("follows Buzz's thread-reference rule: last marked root and reply win, and a 
     }),
   ]);
   expect(index.byThread.get(root)).toBeUndefined();
+});
+
+it("uses relay ID order for tied messages and keeps the selected Sent edit", () => {
+  const lower = "aa".padEnd(64, "0");
+  const higher = "ab".padEnd(64, "0");
+  const messages = [event({ id: higher }), event({ id: lower })];
+  const edit = (id: string, content: string) =>
+    event({ id, kind: 40003, content, tags: [["e", lower]] });
+  const danish = new Intl.Collator("da");
+  const defaultLocale = vi
+    .spyOn(String.prototype, "localeCompare")
+    .mockImplementation(function (this: string, other: string) {
+      return danish.compare(this, other);
+    });
+  onTestFinished(() => {
+    defaultLocale.mockRestore();
+  });
+
+  expect(
+    indexContext(messages)
+      .byRoom.get("team")
+      ?.map((row) => row.id),
+  ).toEqual([lower, higher]);
+  const sent = sentEntries(
+    [
+      ...messages,
+      edit("ab".padEnd(64, "1"), "Alternate edit"),
+      edit("aa".padEnd(64, "1"), "Previously selected edit"),
+    ],
+    viewer,
+  );
+  expect(sent.map((row) => row.id)).toEqual([higher, lower]);
+  expect(sent[1]?.text).toBe("Previously selected edit");
 });
 
 it("shows sent messages as they read now: latest edit, deletions dropped, in Buzz's millisecond order", () => {

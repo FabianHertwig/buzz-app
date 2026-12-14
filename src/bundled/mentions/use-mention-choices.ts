@@ -627,8 +627,13 @@ export function useMentionChoices(
         : archivedMention(session, row.recipient.pubkey)
           ? "Archived"
           : "No longer available. Change your search to refresh choices.";
+      // Keep the claim mark the row was ranked with: withTeams reads the
+      // same keys rankMentions did, or a team jumps an attested agent.
+      const fresh = now ?? row;
+      const attested = !fresh.owned && row.attested;
       return {
-        ...(now ?? row),
+        ...fresh,
+        ...(attested ? { owned: true, attested } : {}),
         disabled: reason,
         member: now?.member ?? row.member,
       };

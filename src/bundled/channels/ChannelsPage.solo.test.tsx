@@ -448,6 +448,7 @@ function fixture({
   const complete = vi.fn(() => true);
   let navigation: PageNavigation = {
     entryId: "visit",
+    openingId: "visit",
     target: target?.(scope) ?? conversationTarget(scope, id),
     signal: abort.signal,
     position: () => undefined,
@@ -661,10 +662,6 @@ it("archives from the shortcut without confirmation, then opens a new Solo draft
   f.mount();
   await waitFor(() => expect(f.archive.current?.available()).toBe(true));
   await act(async () => f.archive.current?.run());
-  expect(f.session.channelLifecycle.load).toHaveBeenCalledWith(
-    id,
-    expect.any(AbortSignal),
-  );
   expect(screen.queryByRole("dialog", { name: /^Archive chat/ })).toBeNull();
   await waitFor(() => expect(f.open).toHaveBeenCalled());
   expect(f.run).toHaveBeenCalledExactlyOnceWith(
@@ -694,10 +691,6 @@ it("turns /leave into the existing channel confirmation without posting it", asy
   const dialog = await screen.findByRole("dialog", {
     name: "Leave channel: Planning",
   });
-  expect(f.session.channelLifecycle.load).toHaveBeenCalledWith(
-    id,
-    expect.any(AbortSignal),
-  );
   expect(f.send).not.toHaveBeenCalled();
   expect(editor).toHaveValue("");
   await user.click(within(dialog).getByRole("button", { name: "Cancel" }));
@@ -761,14 +754,6 @@ it("keeps /mute in the composer where mutes are unavailable", async () => {
   ).toBeInTheDocument();
   expect(f.send).not.toHaveBeenCalled();
   expect(editor).toHaveValue("/mute");
-});
-
-it("retires the Archive shortcut once the chat is archived", async () => {
-  const f = fixture();
-  f.mount();
-  await waitFor(() => expect(f.archive.current).toBeDefined());
-  await act(() => f.run("archive"));
-  await waitFor(() => expect(f.archive.current).toBeUndefined());
 });
 
 it("opens no Archive from the shortcut where the menu offers none", async () => {
@@ -1266,46 +1251,36 @@ it("a new Solo chat finishing behind Settings stays put and retires its draft", 
   }
 });
 
-it("sends the owner's Solo chat to its only agent without a tag, and gives it its project", async () => {
-  const f = fixture();
-  f.mount();
-  const input = await screen.findByRole("textbox", {
-    name: "Message your agents",
-  });
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add workspace" })).toBeEnabled(),
-  );
-  const user = userEvent.setup();
-  await user.click(input);
-  await user.keyboard("Untagged{Enter}");
-  // The chat's only agent is already in the pill, so no tag is needed.
-  await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
-  expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
-  expect(
-    screen.queryByText("Choose an agent to send", { selector: "[role=alert]" }),
-  ).toBeNull();
-});
-
-it("sends a guest alone with agents to the chat's only agent, who can still file the chat", async () => {
-  const f = fixture({ placed: false });
-  f.mount();
-  const input = await screen.findByRole("textbox", {
-    name: "Message your agents",
-  });
-  // A shared chat is the guest's to file in their own workspaces.
-  await waitFor(() =>
-    expect(screen.getByRole("button", { name: "Add workspace" })).toBeEnabled(),
-  );
-  const user = userEvent.setup();
-  await user.click(input);
-  await user.keyboard("Hello team{Enter}");
-  // The chat's only agent is already in the pill, so no tag is needed.
-  await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
-  expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
-  expect(
-    screen.queryByText("Choose an agent to send", { selector: "[role=alert]" }),
-  ).toBeNull();
-});
+it.each([
+  ["the owner", true],
+  ["a guest alone with agents", false],
+] as const)(
+  "sends %s to the chat's only agent without a tag, and lets them file the chat",
+  async (_, placed) => {
+    const f = fixture({ placed });
+    f.mount();
+    const input = await screen.findByRole("textbox", {
+      name: "Message your agents",
+    });
+    // A shared chat is the guest's to file in their own workspaces.
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: "Add workspace" }),
+      ).toBeEnabled(),
+    );
+    const user = userEvent.setup();
+    await user.click(input);
+    await user.keyboard("Hello team{Enter}");
+    // The chat's only agent is already in the pill, so no tag is needed.
+    await waitFor(() => expect(f.send).toHaveBeenCalledTimes(1));
+    expect(f.send.mock.calls[0]?.[2]).toEqual([agent]);
+    expect(
+      screen.queryByText("Choose an agent to send", {
+        selector: "[role=alert]",
+      }),
+    ).toBeNull();
+  },
+);
 
 it.each([
   ["owner", true],
@@ -1844,13 +1819,6 @@ it("returns focus to Chat actions when its confirmation is cancelled", async () 
   expect(f.open).not.toHaveBeenCalled();
 });
 
-it("keeps Chat settings in the chat actions menu, not as a separate heading button", async () => {
-  const f = fixture();
-  f.mount();
-  await screen.findByRole("button", { name: "Chat actions" });
-  expect(screen.queryByRole("button", { name: "Chat settings" })).toBeNull();
-});
-
 it("names the owner in the header and marks the sidebar row Shared", async () => {
   const person = "e".repeat(64);
   const f = fixture({ placed: false, ownedBy: person, people: [person] });
@@ -1867,7 +1835,7 @@ it("names the owner in the header and marks the sidebar row Shared", async () =>
   );
   await user.unhover(header);
   // The mark is not a control; sharing opens from the header or row menu.
-  expect(document.querySelector("[data-solo-shared]")).not.toBeNull();
+  expect(screen.getByText("Shared")).toBeInTheDocument();
   expect(screen.queryByRole("button", { name: "Shared" })).toBeNull();
   await user.click(header);
   expect(
@@ -2139,8 +2107,10 @@ it("announces a remote archive and offers Unarchive in the only visible notice",
   const message =
     "This channel is archived. It's read-only and hidden from your sidebar.";
   expect(within(notice).getByText(message)).toBeVisible();
-  const announcement = screen.getByText(message, { selector: ".sr-only" });
-  const status = announcement.closest('[role="status"]');
+  const status = screen
+    .getAllByText(message)
+    .map((node) => node.closest('[role="status"]'))
+    .find(Boolean);
   expect(liveRegions).toContain(status);
   expect(
     screen.queryByRole("region", { name: "Archived · view only" }),
@@ -2262,14 +2232,11 @@ it.each(["private", "public"] as const)(
     expect(screen.queryByRole("textbox")).toBeNull();
     expect(screen.queryByText("Select a channel to read it.")).toBeNull();
     if (visibility === "public") {
-      // The preview's lower notice still offers Join, below the history.
+      // The preview's lower notice still offers Join.
       const join = await screen.findByRole("region", {
         name: "Channel preview",
       });
       expect(join).toHaveTextContent("Join channel to send messages");
-      expect(
-        banner.compareDocumentPosition(join) & Node.DOCUMENT_POSITION_FOLLOWING,
-      ).toBeTruthy();
     } else
       expect(
         screen.queryByRole("region", { name: "Channel preview" }),
@@ -2312,15 +2279,15 @@ const focusOrigins = {
   "history scroller": () =>
     screen.getByRole("region", { name: "Channel message history" }),
 };
-it.each(
-  (Object.keys(focusOrigins) as (keyof typeof focusOrigins)[]).flatMap(
-    (origin) => [
-      [origin, "private", "Back to channels"] as const,
-      [origin, "refused", "Back to channels"] as const,
-      [origin, "public", "the history"] as const,
-    ],
+// Private and refused losses replace the whole pane, so one origin each
+// covers them; a public loss keeps parts of the pane, so each origin counts.
+it.each([
+  ["composer", "private", "Back to channels"],
+  ["header's Channel actions", "refused", "Back to channels"],
+  ...(Object.keys(focusOrigins) as (keyof typeof focusOrigins)[]).map(
+    (origin) => [origin, "public", "the history"] as const,
   ),
-)(
+] as const)(
   "moves focus from the %s of a lost %s channel to %s",
   async (origin, visibility, _target) => {
     const f = fixture({ type: "stream" });

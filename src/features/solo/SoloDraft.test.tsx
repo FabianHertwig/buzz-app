@@ -1991,6 +1991,7 @@ it("`#` chooses New chat's workspace without leaving text, and Send files the ch
       id: "channel-typeahead",
       key: "buzz.channels/channel-typeahead",
       pluginId: "buzz.channels",
+      style: "channel",
       revision: "1",
       title: "Channel",
       match: ({ text, start }) => channelQuery(text, start),
@@ -3235,19 +3236,19 @@ it.each([
   },
 );
 
-it.each(
-  ["missing", "rejected"].flatMap((ownership) => [
-    ...["transfer", "restore"].flatMap((failureAt) =>
-      [false, true].map((newer) => ({
-        ownership,
-        failureAt,
-        newer,
-        reset: false,
-      })),
-    ),
-    { ownership, failureAt: "transfer", newer: false, reset: true },
-  ]),
-)(
+it.each([
+  // SoloDraft sees the same rejection whether locks are missing or refuse.
+  { ownership: "missing", failureAt: "transfer", newer: false, reset: false },
+  ...["transfer", "restore"].flatMap((failureAt) =>
+    [false, true].map((newer) => ({
+      ownership: "rejected",
+      failureAt,
+      newer,
+      reset: false,
+    })),
+  ),
+  { ownership: "rejected", failureAt: "transfer", newer: false, reset: true },
+])(
   "retains a refused start for retry after $ownership ownership at $failureAt, protecting newer work=$newer, reset=$reset",
   async ({ ownership, failureAt, newer, reset }) => {
     const test = setup(),
@@ -3847,6 +3848,7 @@ function soloDraftWithInventory(
       key: "buzz.mentions/typeahead",
       pluginId: "buzz.mentions",
       endKeys: MENTION_END_KEYS,
+      style: "mention",
       revision: "1",
       title: "Mention",
       match: ({ text, start }) => mentionQuery(text, start),

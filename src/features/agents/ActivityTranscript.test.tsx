@@ -110,7 +110,7 @@ it.each([
   ).not.toHaveAttribute("open");
 });
 
-it("shows the recorded tool name, highlights tool calls, and keeps script text intact without raw details", async () => {
+it("shows the recorded tool name, shows each tool call, and keeps script text intact without raw details", async () => {
   const turns = codexTurns(
     [
       {
@@ -167,10 +167,9 @@ it("shows the recorded tool name, highlights tool calls, and keeps script text i
   await user.click(screen.getByText("exec", { exact: true }));
   const channels = screen.getByText("tools.buzz__channels", { exact: true });
   expect(channels).toBeVisible();
-  expect(channels).toHaveClass("text-accent");
   expect(
     screen.getByText("tools.clock__curr_time", { exact: true }),
-  ).toHaveClass("text-accent");
+  ).toBeVisible();
   expect(channels.closest("pre")?.textContent).toBe(script);
   expect(
     screen.getByText(/^Script completed Output: channel list$/),

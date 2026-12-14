@@ -1,14 +1,61 @@
-.previews {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: var(--space-half);
-  margin-top: var(--space-half);
-  min-width: 0;
-  max-width: 100%;
+/* The small slot is the box every opted-in card gets, whatever it draws, in
+   any rail: a message's or the composer's. */
+.rail {
+  /* SmallCard's height: a 2.5rem tile, card padding and a 1px edge. Rem, so
+     the slot grows with enlarged text instead of clipping it. */
+  --rail-small-height: calc(3.5rem + 2px);
+  --rail-small-width: min(100%, 24rem);
+  --rail-large-height: 15rem;
 }
-.previews:empty {
-  margin-top: 0;
+/* Scrolling sideways clips the block axis too, so the inset gives focus rings
+   room and the negative margin keeps the row where the cards sit. */
+.previews {
+  align-items: flex-start;
+  gap: var(--space-2);
+  margin: calc(var(--space-half) - var(--space-1)) calc(-1 * var(--space-1))
+    calc(-1 * var(--space-1));
+  padding: var(--space-1);
+  scroll-padding-inline: var(--space-1);
+  min-width: 0;
+  max-width: calc(100% + 2 * var(--space-1));
+}
+/* `clip`, not `hidden`: a card can't scroll its overflow back into view. The
+   padding, taken back by the margin, keeps the card's focus ring, which sits
+   just outside its edge; WebKit has no `overflow-clip-margin`. */
+.slot {
+  flex: none;
+  box-sizing: content-box;
+  width: var(--rail-small-width);
+  height: var(--rail-small-height);
+  padding: var(--space-1);
+  margin: calc(-1 * var(--space-1));
+  overflow: clip;
+}
+/* Under a viewer's own bubble the cards end at its edge. A row too wide to
+   fit still starts at its first card. */
+.previews[data-align="end"] {
+  justify-content: safe flex-end;
+}
+/* A large card's height never shrinks. The width is definite, not `min(100%,
+   …)`, so a bubble sized to its content still grows to the slot; the row's
+   max-width narrows it to the column. */
+.slot[data-rail-slot="large"] {
+  width: calc(var(--rail-large-height) * var(--rail-ratio));
+  height: var(--rail-large-height);
+}
+.previews:not([data-drawn]) {
+  margin: 0;
+  padding: 0;
+}
+/* A sent message's cards sit apart from the bubble above and the message
+   below. */
+.previews[data-sent][data-drawn] {
+  margin-block: calc(var(--space-2) - var(--space-1))
+    calc(var(--space-4) - var(--space-1));
+}
+/* A large rail below sits a card gap away, as the cards in a rail do. */
+.previews[data-sent][data-drawn]:has(+ [data-large-rail][data-drawn]) {
+  margin-block-end: calc(-1 * var(--space-1));
 }
 .previews:focus {
   outline: none;
@@ -18,10 +65,11 @@ html[data-keyboard-navigation] .previews:focus-visible {
   outline-offset: 2px;
   border-radius: var(--radius-container);
 }
-.previews:empty:focus-visible {
+.previews:not([data-drawn]):focus-visible {
   min-height: var(--space-2);
 }
-.previews > * {
+/* A card's wrapper is the row's item; the card fills it. */
+.card > * {
   max-width: 100%;
 }
 .setup {

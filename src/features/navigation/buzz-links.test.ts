@@ -259,7 +259,21 @@ it("opens Settings links, an agent type's setup included, without a community", 
     section: "plugins",
   });
 });
+it("opens one plugin's details from a Settings link", () => {
+  const link = "buzz://settings?section=plugins&pluginId=example.notes";
+  const target = {
+    version: 1,
+    kind: "settings",
+    section: "plugins",
+    pluginId: "example.notes",
+  };
+  expect(buzzLinkTarget(link, scope)).toEqual(target);
+  expect(deepLinkStep(link, { selected: null })).toEqual({ open: target });
+});
 it.each([
+  "buzz://settings?pluginId=example.notes",
+  "buzz://settings?section=agents&pluginId=example.notes",
+  "buzz://settings?section=plugins&pluginId=a&pluginId=b",
   "buzz://settings?provider=buzz.claude-code%2Fclaude-code",
   "buzz://settings?section=agents&section=plugins",
   "buzz://settings?section=Agents!",

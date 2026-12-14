@@ -8,7 +8,6 @@ import {
   afterEach,
   assert,
   beforeEach,
-  describe,
   expect,
   it,
   onTestFinished,
@@ -188,6 +187,7 @@ function setup({ archived = [] as string[] } = {}) {
     agentLibrary: {
       snapshot: () => agents,
       subscribe: () => () => {},
+      retain: () => () => {},
       refresh: async () => {},
     },
     emoji: {
@@ -894,18 +894,6 @@ it("reveals the highlighted person on every arrow key and when the list reopens"
   );
 });
 
-it("stays out of Back history until a message is written, whoever it addresses", async () => {
-  const t = setup();
-  const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
-  t.mount({ passThrough } as unknown as PageNavigation);
-  const passes = passThrough.mock.lastCall?.[0];
-  expect(passes?.()).toBe(true);
-  await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
-  expect(passes?.()).toBe(true);
-  await t.user.type(screen.getByRole("textbox"), "Hello");
-  expect(passes?.()).toBe(false);
-});
-
 it("stays in Back history once a message is written, even if it cannot be saved", async () => {
   const draftStorageKey = `buzz-view.v1:${JSON.stringify([scope, `direct-message:draft:${people[0]?.pubkey}`])}`;
   const setItem = Storage.prototype.setItem;
@@ -932,12 +920,15 @@ it("stays in Back history once a message is written, even if it cannot be saved"
   }
 });
 
-it("leaves Back history once its written message is sent", async () => {
+it("joins Back history only once a message is written, and leaves it once sent", async () => {
   const t = setup();
   const passThrough = vi.fn<PageNavigation["passThrough"]>(() => () => {});
   t.mount({ passThrough } as unknown as PageNavigation);
   const passes = passThrough.mock.lastCall?.[0];
+  // Out of Back history until a message is written, whoever it addresses.
+  expect(passes?.()).toBe(true);
   await t.user.click(await screen.findByRole("option", { name: "Person 1" }));
+  expect(passes?.()).toBe(true);
   await t.user.type(screen.getByRole("textbox"), "Hello");
   expect(passes?.()).toBe(false);
   await t.user.click(send());
@@ -1409,16 +1400,16 @@ it("matches an exact public key without exposing short key substrings", async ()
   }
 });
 
-describe.each([
-  ["a complete", true],
-  ["an incomplete", false],
-])("in %s directory", (_directory, complete) => {
-  const avery = { pubkey: "a".repeat(64), name: "Avery" };
-  it.each([
-    ["hex key", avery.pubkey],
-    ["npub", npubEncode(avery.pubkey)],
-    ["nostr: npub", `nostr:${npubEncode(avery.pubkey)}`],
-  ])("finds the person named by a pasted %s", async (_case, key) => {
+// Key forms are parsed by typedPublicKey (public-key.test.ts); these rows
+// cover each directory mode and each parse branch (hex, nostr:npub).
+const avery = { pubkey: "a".repeat(64), name: "Avery" };
+it.each([
+  ["a complete", "hex key", true, avery.pubkey],
+  ["a complete", "nostr: npub", true, `nostr:${npubEncode(avery.pubkey)}`],
+  ["an incomplete", "nostr: npub", false, `nostr:${npubEncode(avery.pubkey)}`],
+])(
+  "in %s directory, finds the person named by a pasted %s",
+  async (_directory, _case, complete, key) => {
     const t = setup();
     // A complete directory matches typed text locally; an incomplete one
     // sends it to the relay.
@@ -1435,12 +1426,11 @@ describe.each([
     await t.user.paste(key);
     expect(await screen.findByRole("option", { name: "Avery" })).toBeVisible();
     expect(screen.queryByText("No matching people.")).toBeNull();
-  });
-});
+  },
+);
 
 it.each([
   ["hex key", (key: string) => key],
-  ["npub", (key: string) => npubEncode(key)],
   ["nostr: npub", (key: string) => `nostr:${npubEncode(key)}`],
 ])(
   "finds a local agent the directory has no profile for by its pasted %s",

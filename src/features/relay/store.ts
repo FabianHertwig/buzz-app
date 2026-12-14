@@ -33,7 +33,14 @@ import {
   compareChannelAge,
 } from "./channel-labels";
 import { foldMessages } from "./fold";
-import { eventDto, hasTag, newer, tag, type RelayEvent } from "./events";
+import {
+  eventDto,
+  hasEventProof,
+  hasTag,
+  newer,
+  tag,
+  type RelayEvent,
+} from "./events";
 import { USER_STATUS_KIND } from "./user-status-policy";
 import {
   LARGE_READ_DEADLINE_MS,
@@ -62,7 +69,7 @@ import type {
 import { createMediaPreparation, saveData } from "./media";
 import { relayDebug } from "./debug";
 import { clientMetrics } from "../developer/client-metrics";
-import { MessageClock } from "./message-order";
+import { compareIds, MessageClock } from "./message-order";
 import { yieldToHost } from "./yield";
 import { locate, SEEK_PAGE, type SeekRead } from "./history-seek";
 import type { WindowPage } from "./window";
@@ -71,6 +78,24 @@ import { RESUME_READ_AGE } from "./live";
 import { freezeArray, publishStable } from "../../shared/freeze-array.ts";
 
 type Listener = () => void;
+// Windows replace their event arrays and never edit one in place, so an index
+// per array stays right for as long as that array is held.
+const eventIndexes = new WeakMap<
+  readonly RelayEvent[],
+  ReadonlyMap<string, RelayEvent>
+>();
+function eventIndex(events: readonly RelayEvent[]) {
+  const index = eventIndexes.get(events);
+  if (!index) {
+    // A repeated ID keeps its first row, as a linear search would.
+    const built = new Map<string, RelayEvent>();
+    for (const event of events)
+      if (!built.has(event.id)) built.set(event.id, event);
+    eventIndexes.set(events, built);
+    return built;
+  }
+  return index;
+}
 type WindowState = {
   projection: MessageProjection;
   traffic: Map<string, RelayEvent>;
@@ -290,9 +315,16 @@ function retainAbout(events: readonly RelayEvent[], ids: ReadonlySet<string>) {
     for (const event of about.get(id) ?? []) kept.add(event.id);
   return events.filter((event) => kept.has(event.id));
 }
+/** Whether more than `limit` of `events` are row kinds. */
+function rowEventsOver(events: readonly RelayEvent[], limit: number) {
+  let count = 0;
+  for (const event of events)
+    if (channelRowKind(event.kind) && ++count > limit) return true;
+  return false;
+}
 /** Relay query order: time descending, then ID ascending at ties. */
 const newestFirst = (a: RelayEvent, b: RelayEvent) =>
-  b.created_at - a.created_at || a.id.localeCompare(b.id);
+  b.created_at - a.created_at || compareIds(a.id, b.id);
 /** Whether `event` sorts below `cursor` in relay order: unread by its page. */
 const belowCursor = (event: RelayEvent, cursor: WindowCursor) =>
   event.created_at < cursor.createdAt ||
@@ -352,6 +384,10 @@ export function createChannelStore(
         verifyStored?: ReadTransport["verifyStored"];
         /** Returns true when session post-subscribe catch-up owns this demand. */
         demand?(channelId: string): boolean;
+        /** Where the relay advertises a scheduled-send release window, how
+         * much later than its created_at it may store an event (the live
+         * replay overlap); a catch-up reads that far below its kept rows. */
+        liveLag?: number;
         rosterChanged?(strong?: boolean): void;
         /** The relay advertises NIP-CL; label lookups are refused without it. */
         channelIdentity?: true | undefined;
@@ -370,11 +406,45 @@ export function createChannelStore(
     readonly ChannelMessage[],
     ReadonlyMap<string, string | undefined>
   >();
+  // What each fold read, so a fold of the same events returns its rows again.
+  const foldInputs = new WeakMap<
+    readonly ChannelMessage[],
+    Readonly<{
+      channelId: string;
+      author: string;
+      events: readonly import("./events").EventData[];
+    }>
+  >();
+  // A read returns new objects for the events it read before. The same id
+  // with a checked hash is the same signed content.
+  const sameEvent = (
+    a: import("./events").EventData | undefined,
+    b: import("./events").EventData,
+  ) => a === b || (a?.id === b.id && hasEventProof(a) && hasEventProof(b));
+  const sameEvents = (
+    a: readonly import("./events").EventData[],
+    b: readonly import("./events").EventData[],
+  ) =>
+    a.length === b.length &&
+    b.every((event, index) => sameEvent(a[index], event));
+  /** Fold a channel's events. `previous` rows, from an earlier fold, come
+   * back as they are when that fold read the same events in the same order
+   * and no owner answer it used has changed. */
   const foldChannelMessages = (
     channelId: string,
     author: string,
     events: readonly import("./events").EventData[],
-  ) => {
+    previous?: readonly ChannelMessage[],
+  ): readonly ChannelMessage[] => {
+    const input = previous && foldInputs.get(previous);
+    if (
+      previous &&
+      input?.channelId === channelId &&
+      input.author === author &&
+      sameEvents(input.events, events) &&
+      !ownersChanged(foldOwners.get(previous))
+    )
+      return previous;
     const started = performance.now();
     const owners = new Map<string, string | undefined>();
     const rows = foldMessages(channelId, author, events, {
@@ -386,6 +456,7 @@ export function createChannelStore(
       },
     });
     foldOwners.set(rows, owners);
+    foldInputs.set(rows, { channelId, author, events });
     clientMetrics.cpu("fold", performance.now() - started, events.length);
     return rows;
   };
@@ -396,6 +467,24 @@ export function createChannelStore(
     [...owners].some(
       ([pubkey, owner]) => directory.queries.owner?.(pubkey) !== owner,
     );
+  // What each tail preview fold depended on: its owner answers and which head
+  // events it included. Marks, not the events, so a tail does not keep an
+  // evicted head alive.
+  const previewFolds = new WeakMap<
+    object,
+    {
+      owners: ReadonlyMap<string, string | undefined> | undefined;
+      head: number | undefined;
+    }
+  >();
+  const headMarks = new WeakMap<readonly RelayEvent[], number>();
+  let headMark = 0;
+  const markHead = (events: readonly RelayEvent[] | undefined) => {
+    if (!events) return;
+    const mark = headMarks.get(events) ?? ++headMark;
+    headMarks.set(events, mark);
+    return mark;
+  };
   const {
     maxWindows = 3,
     unavailableReason,
@@ -466,8 +555,27 @@ export function createChannelStore(
   let confirmingMetadata = false,
     metadataOwed = false;
   const checkedMetadata = new Set<string>();
-  const heads = new ByteLru<Head>(maxHeads, maxHeadBytes);
+  // `byteSize` of a head, without serializing its retained events and rows
+  // again: each list is sized once per member.
+  const heads = new ByteLru<Head>(
+    maxHeads,
+    maxHeadBytes,
+    undefined,
+    (head) =>
+      byteSize({
+        ...head,
+        rows: [],
+        events: [],
+        ...(head.notices ? { notices: [] } : {}),
+      }) -
+      (head.notices ? 6 : 4) +
+      listByteSize(head.rows) +
+      listByteSize(head.events) +
+      (head.notices ? listByteSize(head.notices) : 0),
+  );
   const windows = new Map<string, WindowState>();
+  let retainedRevision = 0;
+  let retainedSeen = new Map<string, readonly RelayEvent[]>();
   const tails = new ByteLru<{
     events: readonly RelayEvent[];
     preview?: string | undefined;
@@ -539,6 +647,35 @@ export function createChannelStore(
   function savedMetadata(id: string) {
     return pendingMetadata.has(id) ? (true as const) : undefined;
   }
+  function previewOf(id: string) {
+    return (
+      windows.get(id)?.preview ??
+      tails.peek(id)?.preview ??
+      messagePreview(heads.peek(id)?.rows)
+    );
+  }
+  /** Live traffic moves only the previews of the channels it reaches. Patch
+   * those rows rather than rebuild the list for each message. A changed
+   * roster still rebuilds it. */
+  function setPreviews(ids: ReadonlySet<string>) {
+    if ((discovery?.revision ?? 0) !== publishedDiscoveryRevision)
+      return setList(list);
+    const patched = new Map<string, ChannelSummary>();
+    for (const channel of list.channels) {
+      if (!ids.has(channel.id)) continue;
+      const preview = previewOf(channel.id);
+      if (preview !== channel.preview)
+        patched.set(channel.id, Object.freeze({ ...channel, preview }));
+    }
+    if (!patched.size) return;
+    list = Object.freeze({
+      ...list,
+      channels: publishStable(
+        list.channels.map((channel) => patched.get(channel.id) ?? channel),
+      ),
+    });
+    notify(listListeners);
+  }
   function setList(next: ChannelList, discoveryChanged = false) {
     const previous = new Map(
       list.channels.map((channel) => [channel.id, channel]),
@@ -549,10 +686,7 @@ export function createChannelStore(
     const channels = next.channels.map((channel) => {
       const pending = metadataPending(channel.id);
       const metadataCached = savedMetadata(channel.id);
-      const preview =
-        windows.get(channel.id)?.preview ??
-        tails.peek(channel.id)?.preview ??
-        messagePreview(heads.peek(channel.id)?.rows);
+      const preview = previewOf(channel.id);
       const old = previous.get(channel.id);
       return old &&
         old.name === channel.name &&
@@ -1438,13 +1572,32 @@ export function createChannelStore(
         throw new DOMException("Stale request", "AbortError");
       const retained = heads.peek(channelId);
       if (retained?.events === events) return retained;
-      head = {
-        rows: freezeArray(
-          foldChannelMessages(channelId, transport.relayAuthor, page.events),
+      const rows = freezeArray(
+        foldChannelMessages(
+          channelId,
+          transport.relayAuthor,
+          page.events,
+          retained?.rows,
         ),
+      );
+      // The reused rows share text with the events they came from. Keep those
+      // events and take the new signed bounds for the current cursor.
+      const retainedPage =
+        retained && rows === retained.rows
+          ? retained.events.filter((event) => event.kind !== 39006)
+          : undefined;
+      let retainedIndex = 0;
+      head = {
+        rows,
         cursor: page.cursor,
         hasMore: page.hasMore,
-        events,
+        events: retainedPage
+          ? events.map((event) =>
+              event.kind === 39006
+                ? event
+                : (retainedPage[retainedIndex++] ?? event),
+            )
+          : events,
         // Notices outside the channel are left to the window's own read,
         // which rejects them (see `fillNotices`).
         ...(notices?.every(
@@ -1581,9 +1734,15 @@ export function createChannelStore(
         freezeArray(
           foldChannelMessages(state.channelId, transport.relayAuthor, events),
         );
-      const over = (events: readonly RelayEvent[], folded = fold(events)) =>
-        folded.length > maxHistoryRows ||
-        listByteSize(events) > maxHistoryBytes;
+      // A fold makes at most one row per row event, so a slide's trial
+      // windows fold only when their row events pass the row limit.
+      const over = (
+        events: readonly RelayEvent[],
+        folded?: readonly ChannelMessage[],
+      ) =>
+        listByteSize(events) > maxHistoryBytes ||
+        (rowEventsOver(events, maxHistoryRows) &&
+          (folded ?? fold(events)).length > maxHistoryRows);
       let rows = fold(retained);
       // An older page past the budget slides the window down to it.
       let ceiling: number | undefined;
@@ -2739,7 +2898,7 @@ export function createChannelStore(
                 tag(event, "d"),
             )
             .sort(
-              (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+              (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
             );
           const last = members.at(-1);
           if (
@@ -2796,7 +2955,7 @@ export function createChannelStore(
               tag(event, "d"),
           )
           .sort(
-            (a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id),
+            (a, b) => b.created_at - a.created_at || compareIds(a.id, b.id),
           );
         for (const event of members) {
           const id = tag(event, "d");
@@ -3346,7 +3505,7 @@ export function createChannelStore(
       landed();
       // Relay query order is time descending, then ID ascending (also at ties).
       const last = [...page]
-        .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
         .at(-1);
       if (
         !last ||
@@ -4717,24 +4876,6 @@ export function createChannelStore(
   let previousLocal = new Map(
     (local?.snapshot() ?? []).map((item) => [item.event.id, item]),
   );
-  // What each tail preview this listener computed depended on: its fold's
-  // owner answers and which head events it included. Marks, not the events,
-  // so a tail does not keep an evicted head alive.
-  const previewFolds = new WeakMap<
-    object,
-    {
-      owners: ReadonlyMap<string, string | undefined> | undefined;
-      head: number | undefined;
-    }
-  >();
-  const headMarks = new WeakMap<readonly RelayEvent[], number>();
-  let headMark = 0;
-  const markHead = (events: readonly RelayEvent[] | undefined) => {
-    if (!events) return;
-    const mark = headMarks.get(events) ?? ++headMark;
-    headMarks.set(events, mark);
-    return mark;
-  };
   const unsubscribeStatuses = transport?.statuses?.subscribe(() => {
     profileSave ??= setTimeout(saveProfiles, 1000);
   });
@@ -4842,20 +4983,31 @@ export function createChannelStore(
         if (event.tags.some((tag) => tag[0] === "h" && tag[1] === channelId))
           merged.set(event.id, event);
       const retained = [...merged.values()]
-        .sort((a, b) => b.created_at - a.created_at || a.id.localeCompare(b.id))
+        .sort((a, b) => b.created_at - a.created_at || compareIds(a.id, b.id))
         .slice(0, 256);
-      const preview = windows.has(channelId)
-        ? tails.peek(channelId)?.preview
-        : messagePreview(
-            foldChannelMessages(channelId, transport.relayAuthor, [
-              ...new Map(
-                [...(heads.peek(channelId)?.events ?? []), ...retained].map(
-                  (event) => [event.id, event],
-                ),
-              ).values(),
-            ]),
-          );
+      const previous = tails.peek(channelId);
+      const head = heads.peek(channelId)?.events;
+      const folded = previous && previewFolds.get(previous);
+      // Events seen before leave the preview as their last fold found it.
+      let inputs =
+        folded &&
+        folded.head === markHead(head) &&
+        !ownersChanged(folded.owners) &&
+        sameEvents(previous.events, retained)
+          ? folded
+          : undefined;
+      let preview = previous?.preview;
+      if (!windows.has(channelId) && !inputs) {
+        const rows = foldChannelMessages(channelId, transport.relayAuthor, [
+          ...new Map(
+            [...(head ?? []), ...retained].map((event) => [event.id, event]),
+          ).values(),
+        ]);
+        preview = messagePreview(rows);
+        inputs = { owners: foldOwners.get(rows), head: markHead(head) };
+      }
       const tail = { events: retained, preview };
+      if (inputs) previewFolds.set(tail, inputs);
       tails.set(channelId, tail, tailBytes(tail));
     }
     for (const state of windows.values()) {
@@ -4955,7 +5107,7 @@ export function createChannelStore(
         tails.set(channelId, next, tailBytes(next));
       }
     }
-    setList(list);
+    setPreviews(changedChannels);
   }
   /** Re-evaluate retained channel inputs at the session's access boundary, not
    * only the revoked channel: an auxiliary may reference several channels. */
@@ -5101,6 +5253,8 @@ export function createChannelStore(
     canAccess: authorized,
     canParticipate: (id: string) => discovery?.canParticipate(id) ?? false,
     canWrite: (id: string) => discovery?.canWrite(id) ?? false,
+    /** A reader has this conversation's timeline mounted. */
+    watched: (id: string) => !!windowListeners.get(id)?.size,
     unlisted,
     purgeAccess,
     denyChannel,
@@ -5337,6 +5491,45 @@ export function createChannelStore(
           accept(page.events);
           contiguous = reached(page);
         }
+        // A late event (a scheduled send released within its window) keeps an
+        // older created_at, so it can sit below the kept row reached, where no
+        // older page goes. Read on through the overlap below the newest kept
+        // row, within the kept rows; the window's cursor stays where it was.
+        // Continuity is already settled, so its own page bound only stops it.
+        const keptAt = retained.events
+          .filter((event) => kept.has(event.id))
+          .map((event) => event.created_at);
+        const lag = transport?.liveLag;
+        if (contiguous && keptAt.length && lag !== undefined) {
+          const floor = Math.max(
+            Math.max(...keptAt) - lag,
+            Math.min(...keptAt),
+          );
+          let gap: Page = page;
+          let oldest = Math.min(...gap.events.map((event) => event.created_at));
+          for (
+            let pages = 0;
+            gap.hasMore &&
+            gap.cursor &&
+            oldest > floor &&
+            pages < CATCH_UP_PAGES;
+            pages++
+          ) {
+            gap = (
+              await readPage(channelId, gap.cursor, {
+                signal: controller.signal,
+                priority,
+              })
+            ).page;
+            if (!valid())
+              throw new DOMException("Stale live catch-up", "AbortError");
+            accept(gap.events);
+            oldest = Math.min(
+              oldest,
+              ...gap.events.map((event) => event.created_at),
+            );
+          }
+        }
         if (!valid())
           throw new DOMException("Stale live catch-up", "AbortError");
         if (retained.atHead) moveCursor(retained, page.cursor);
@@ -5428,10 +5621,28 @@ export function createChannelStore(
       state.grantKept ??= rowIds(state);
     },
     retainedChannels: () => [...windows.keys()],
+    /** Changes whenever a window's retained events may differ from the last
+     * call: windows replace their event arrays, so array identity is enough. */
+    retainedRevision() {
+      let changed = retainedSeen.size !== windows.size;
+      if (!changed)
+        for (const [id, state] of windows)
+          if (retainedSeen.get(id) !== state.events) {
+            changed = true;
+            break;
+          }
+      if (changed) {
+        retainedRevision++;
+        retainedSeen = new Map(
+          [...windows].map(([id, state]) => [id, state.events]),
+        );
+      }
+      return retainedRevision;
+    },
     retainedEvent(id: string) {
       for (const state of windows.values()) {
         if (!authorized(state.channelId)) continue;
-        const event = state.events.find((candidate) => candidate.id === id);
+        const event = eventIndex(state.events).get(id);
         if (event) return event;
       }
     },

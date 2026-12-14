@@ -68,19 +68,6 @@ it("falls back to a mime-derived file label", () => {
   expect(screen.getByText("Download file")).toBeInTheDocument();
 });
 
-it("falls back to a generic file label", () => {
-  render(
-    <FileAttachment
-      attachment={{ url: "https://fixture.test/file", kind: "file" }}
-      source={proxySource}
-      onOpenLink={() => false}
-    />,
-  );
-  expect(
-    screen.getByRole("link", { name: "Download File" }),
-  ).toBeInTheDocument();
-});
-
 it("keeps nameless downloads on the media href", () => {
   render(
     <FileAttachment
@@ -252,29 +239,6 @@ it.each([
   );
   expect(screen.getByRole("status")).toHaveTextContent("File unavailable");
   expect(screen.queryByRole("link")).toBeNull();
-});
-
-it("reports native download failures without navigating", async () => {
-  vi.mocked(downloadNativeMedia).mockRejectedValueOnce(
-    new Error("unavailable"),
-  );
-  render(
-    <FileAttachment
-      attachment={{
-        url: "https://relay.test/file",
-        kind: "file",
-        name: "report.pdf",
-      }}
-      source={nativeSource}
-      onOpenLink={() => false}
-    />,
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Download report.pdf" }));
-  await waitFor(() =>
-    expect(screen.getByRole("alert")).toHaveTextContent(
-      "Couldn’t download report.pdf. Try again.",
-    ),
-  );
 });
 
 function heldDownload() {
@@ -777,6 +741,9 @@ it("keeps a failed download on the card and recovers through retry", async () =>
   });
   expect(retry).toHaveTextContent("Couldn’t download · Retry");
   expect(screen.getByRole("alert")).toHaveClass("sr-only");
+  expect(screen.getByRole("alert")).toHaveTextContent(
+    "Couldn’t download report.pdf. Try again.",
+  );
   // Nothing was saved, so there is no saved copy's menu.
   fireEvent.contextMenu(retry, { clientX: 20, clientY: 20 });
   await act(async () => {});

@@ -8,7 +8,7 @@ test.use({ historyCounts: { alpha: 1, beta: 0 } });
 test("a PR opens on its checklist, with failing checks linked and wrapping in a narrow pane", async ({
   page,
   app,
-}, testInfo) => {
+}) => {
   const target = "https://github.com/sample/project/pull/1";
   const requests = [];
   await page.route(
@@ -98,10 +98,4 @@ test("a PR opens on its checklist, with failing checks linked and wrapping in a 
     "/repos/sample/project/pulls/1",
     "/repos/sample/project/pulls/1",
   ]);
-  for (const mode of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme: mode });
-    await panel.screenshot({
-      path: testInfo.outputPath(`github-checklist-${mode}.png`),
-    });
-  }
 });

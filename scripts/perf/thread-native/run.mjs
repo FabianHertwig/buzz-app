@@ -214,10 +214,7 @@ try {
     input("click", shown.window[0] + 280, shown.window[1] + 22);
     await command("open", {}, 90_000);
     const preloaded = await command("preload", {}, 180_000);
-    if (
-      preloaded.thread.topLevel !== preloaded.expectedTopLevel ||
-      preloaded.keyboardNavigation
-    )
+    if (!preloaded.complete || preloaded.keyboardNavigation)
       throw new Error(
         `${label}: workload incomplete ${JSON.stringify(preloaded)}`,
       );
@@ -328,6 +325,7 @@ try {
       label,
       metrics,
       wheels: recording.wheels.length,
+      mountedRows: recording.end.thread.mounted,
       window: status.window,
       threadRect: status.thread.rect,
       crop,

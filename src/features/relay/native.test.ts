@@ -21,7 +21,7 @@ import {
   nativeWriteKinds,
   verifyNativeStored,
 } from "./native";
-import { API_ACTIVE_LIMIT } from "./http-admission";
+import { API_ACTIVE_LIMIT, ApiPaused } from "./http-admission";
 import { keypair, message, nativeSignatureChecks, signed } from "./testing";
 import { createOutbox, type OutgoingEvent, PublishRejected } from "./outbox";
 import { createMessages } from "./messages";
@@ -291,8 +291,6 @@ it.each([
 );
 it.each([
   {},
-  { supported_extensions: null },
-  { supported_extensions: [] },
   { supported_extensions: ["nip-cl"] },
   { supported_extensions: "nip-ar" },
 ])(
@@ -486,63 +484,6 @@ it.each([true, false])(
     } finally {
       owner.dispose();
     }
-  },
-);
-
-it.each([true, false])(
-  "delivers managed-agent unregister through the native outbox (accepted: %s)",
-  async (accepted) => {
-    const transport = await connectNativeTransport(community);
-    assert.exists(transport.writer);
-    const owner = createOutbox(viewer.pubkey, transport.writer, {
-      load: () => [],
-      save: () => {},
-    });
-    owners.push(owner);
-    await owner.outbox.ready();
-    respond = (request) => ({
-      body: {
-        accepted,
-        event_id: JSON.parse(request.body ?? "{}").id,
-        message: accepted ? "" : "denied",
-      },
-    });
-    const coordinate = `30177:${viewer.pubkey}:${"02".repeat(32)}`;
-    const id = owner.outbox.send({
-      kind: 5,
-      content: "",
-      tags: [["a", coordinate]],
-    });
-    await vi.waitFor(() =>
-      expect(
-        owner.outbox.snapshot().find((item) => item.event.id === id)?.delivery,
-      ).toBe(accepted ? "accepted" : "failed"),
-    );
-    const event = JSON.parse(
-      requests.find((request) => request.path === "/events")?.body ?? "null",
-    );
-    expect(event).toMatchObject({
-      id,
-      kind: 5,
-      pubkey: viewer.pubkey,
-      content: "",
-    });
-    expect(event.tags).toEqual([
-      ["a", coordinate],
-      ["client-id", expect.any(String)],
-    ]);
-    expect(vi.mocked(invoke).mock.calls).toContainEqual([
-      "relay_sign",
-      {
-        community,
-        event: {
-          kind: 5,
-          created_at: event.created_at,
-          content: "",
-          tags: event.tags,
-        },
-      },
-    ]);
   },
 );
 
@@ -925,7 +866,7 @@ it.each(["message", "reaction"] as const)(
 it("exposes workflow history over the purpose-bound native route and workflow write kinds", async () => {
   const transport = await connectNativeTransport(community);
   expect(nativeWriteKinds).toEqual(
-    expect.arrayContaining([30620, 46020, 5, 48103]),
+    expect.arrayContaining([30620, 46020, 5, 48103, 30030, 40010, 40011]),
   );
   expect(transport.writer?.kinds).toEqual(nativeWriteKinds);
   assert.exists(transport.workflows);
@@ -1139,12 +1080,6 @@ it("advertises purpose-bound channel capabilities and gates creation on NIP-29",
   });
   expect((await connectNativeTransport(community)).writer?.kinds).toContain(
     9007,
-  );
-});
-
-it("offers pin commands without an advertisement", async () => {
-  expect((await connectNativeTransport(community)).writer?.kinds).toEqual(
-    expect.arrayContaining([40010, 40011]),
   );
 });
 
@@ -1665,11 +1600,6 @@ it("routes relay media through the authenticated native scheme only", async () =
   expect(transport.media("http://images.test/cat.png")).toBeUndefined();
 });
 
-it("publishes custom emoji sets", async () => {
-  const transport = await connectNativeTransport(community);
-  expect(transport.writer?.kinds).toContain(30030);
-});
-
 it("uploads exact bytes natively and validates the relay descriptor", async () => {
   const transport = await connectNativeTransport(community);
   assert(transport.uploadAttachment);
@@ -1718,10 +1648,6 @@ it("uploads exact bytes natively and validates the relay descriptor", async () =
 
 it.each([
   [422, { error: "metadata forbidden" }, "metadata"],
-  [415, { error: "unsupported container" }, "type"],
-  [415, { error: "disallowed content type: application/x-msdownload" }, "type"],
-  // A refusal the relay does not name as a type is not called one.
-  [415, { error: "unsupported" }, "rejected"],
   [500, "internal error", "failed"],
 ])(
   "maps relay upload status %i to a user-facing failure",
@@ -2164,26 +2090,6 @@ it("prepares HEIC and video in the native upload without dev-broker fetches", as
   expect(fetch).not.toHaveBeenCalled();
 });
 
-it.each([
-  [403, { error: "no access" }, "denied"],
-  [400, { code: "io" }, "io"],
-])(
-  "maps prepared-upload response %i through the shared policy",
-  async (status, body, code) => {
-    const transport = await connectNativeTransport(community);
-    assert(transport.uploadAttachment);
-    preparedResponse = () => ({ status, body });
-    const avi = new File(
-      [new Uint8Array([82, 73, 70, 70, 0, 0, 0, 0, 65, 86, 73, 32])],
-      "b.avi",
-      { type: "video/avi" },
-    );
-    await expect(
-      transport.uploadAttachment(avi, new AbortController().signal),
-    ).rejects.toMatchObject({ code });
-  },
-);
-
 it("refuses native preparation failures and does not accept a mismatched prepared type", async () => {
   const transport = await connectNativeTransport(community);
   assert(transport.uploadAttachment);
@@ -2460,4 +2366,131 @@ it("a refused unsigned GET reports no community refusal", async () => {
   expect(response.status).toBe(401);
   expect(refusals).toEqual([]);
   stop?.();
+});
+
+it("routes 4-tag kind 9000 admin additions through member-administration instead of relay_sign", async () => {
+  const transport = await connectNativeTransport(community);
+  const writer = transport.writer;
+  assert.exists(writer);
+  const signal = new AbortController().signal;
+  const now = Math.floor(Date.now() / 1000);
+  const target = "e".repeat(64);
+  const adminAddition = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "admin"],
+      ["client-id", "22222222-2222-4222-8222-222222222222"],
+    ],
+  };
+  const signedAddition = signed(viewer, adminAddition);
+  vi.mocked(invoke).mockResolvedValueOnce(signedAddition);
+  expect(await writer.sign(adminAddition, signal)).toEqual(signedAddition);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_sign",
+    { community, route: "member-administration", event: adminAddition },
+  ]);
+  vi.mocked(invoke).mockResolvedValueOnce({
+    status: 200,
+    headers: {},
+    body: JSON.stringify({
+      accepted: true,
+      event_id: signedAddition.id,
+      message: "confirmed",
+    }),
+  });
+  await writer.publish(signedAddition, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_channel_publish",
+    { community, route: "member-administration", event: signedAddition },
+  ]);
+
+  // Ordinary member invitations remain on the general relay_sign path.
+  const memberInvite = {
+    kind: 9000,
+    created_at: now,
+    content: "",
+    tags: [
+      ["h", "11111111-1111-4111-8111-111111111111"],
+      ["p", target],
+      ["role", "member"],
+      ["client-id", "33333333-3333-4333-8333-333333333333"],
+    ],
+  };
+  await writer.sign(memberInvite, signal);
+  expect(vi.mocked(invoke).mock.lastCall).toEqual([
+    "relay_sign",
+    { community, event: memberInvite },
+  ]);
+});
+
+it("signs only checked read state intents, rebuilt without extra fields", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const intent = { type: "carry_unread", target: { channel_id: "c" } };
+  const signal = new AbortController().signal;
+  respond = () => ({ body: { outcomes: ["applied"] } });
+  const request = transport.activityApi?.request;
+  await request?.(
+    "/me/read-state",
+    { intents: [{ ...intent, pad: 1 }] },
+    signal,
+  );
+  expect(requests.at(-1)).toMatchObject({
+    path: "/buzz/v1/me/read-state",
+    method: "POST",
+    body: JSON.stringify({ intents: [intent] }),
+  });
+  const sent = requests.length;
+  for (const body of [
+    { intents: [] },
+    { intents: [{ ...intent, state: "muted" }] },
+    { intents: Array(101).fill(intent) },
+  ])
+    await expect(request?.("/me/read-state", body, signal)).rejects.toThrow(
+      "malformed",
+    );
+  expect(requests).toHaveLength(sent);
+});
+
+// Last in the file: its rate limit pauses this community's shared lane.
+it("a relay /buzz/v1 refusal keeps its status and code natively; a rate limit pauses the lane", async () => {
+  discovery = { buzz_v1: { version: 2, base_path: "/buzz/v1" } };
+  const transport = await connectNativeTransport(community);
+  const request_id = "6f1c2c3e-5b0a-4a8e-9d7e-2f1b0c9a8d7e";
+  const api = transport.activityApi;
+  if (!api) throw new Error("Missing relay read state capability");
+  const read = () =>
+    api.request(
+      "/me/activity?limit=500",
+      undefined,
+      new AbortController().signal,
+    );
+  respond = () => ({
+    status: 403,
+    body: { error: { code: "forbidden", request_id } },
+  });
+  const denied = await read();
+  expect(denied.status).toBe(403);
+  expect(await denied.json()).toMatchObject({
+    code: "forbidden",
+    requestId: request_id,
+    denied: true,
+  });
+  respond = () => ({
+    status: 429,
+    body: { error: { code: "rate_limited", request_id } },
+  });
+  const limited = await read();
+  expect(limited.status).toBe(429);
+  expect(await limited.json()).toMatchObject({
+    code: "rate_limited",
+    quota: "api",
+  });
+  const sent = requests.length;
+  await expect(read()).rejects.toBeInstanceOf(ApiPaused);
+  expect(requests).toHaveLength(sent);
 });

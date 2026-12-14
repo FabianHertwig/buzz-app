@@ -30,6 +30,7 @@ import { gooseRun } from "./run";
 import { readModelSettings } from "../../features/agents/model-settings";
 import { explainTurn, GooseSetup, REVIEW_REFUSED } from "./setup";
 import { createTabs } from "./tabs";
+import { SubagentsSetting } from "./SubagentsSetting";
 import { GooseHistory } from "./transcript";
 import { usageCache } from "../../features/agents/session-usage";
 import { readUsage } from "./usage";
@@ -203,6 +204,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
       DialogBody: ProviderDialogBody,
       DefaultControl,
     },
+    Behavior: SubagentsSetting,
     adopt: (carry, saved) => ({
       ...saved,
       instructions: carry.instructions ?? saved.instructions,

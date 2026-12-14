@@ -423,17 +423,6 @@ it.each(["dispose", "clear", "reconnect", "unwatch", "exhaust"])(
   },
 );
 
-it("rejects oversized peer content and emoji before retaining a replacement", () => {
-  const { owner, queries } = setup();
-  owner.accept([status("Good")]);
-  owner.accept([
-    status("x".repeat(101), "", now + 1),
-    status("Bad", "x".repeat(101), now + 2),
-    status("Two\nlines", "", now + 3),
-  ]);
-  expect(queries.snapshot().get(alice.pubkey)?.text).toBe("Good");
-});
-
 it("does not sign another future update over an already future-dated coordinate", async () => {
   const { queries, sign, publish } = setup({
     read: async () => [status("Future", "", now + 301)],

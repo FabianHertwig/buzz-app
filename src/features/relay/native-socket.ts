@@ -7,6 +7,7 @@ export class NativeSocket implements LiveSocket {
   // Cold native admission can use three bounded 30s phases: discovery,
   // assertion issuance and socket upgrade. NIP-42 gets 10s after native open.
   readonly connectionTimeoutMs = 90000;
+  federated = false;
   onopen: LiveSocket["onopen"] = null;
   onmessage: LiveSocket["onmessage"] = null;
   onerror: LiveSocket["onerror"] = null;
@@ -35,11 +36,15 @@ export class NativeSocket implements LiveSocket {
           this.finish(undefined, undefined, true);
         else this.finish(event.code ?? undefined, event.reason ?? undefined);
       });
-      const mode = await invoke<"public" | "native">("relay_socket_connect", {
-        id: this.id,
-        relay: this.url,
-        onEvent,
-      });
+      const mode = await invoke<"public" | "native" | "federated">(
+        "relay_socket_connect",
+        {
+          id: this.id,
+          relay: this.url,
+          onEvent,
+        },
+      );
+      this.federated = mode === "federated";
       if (this.closed) {
         void invoke("relay_socket_close", { id: this.id }).catch(() => {});
         return;
@@ -95,6 +100,9 @@ export class NativeSocket implements LiveSocket {
         "invalid-expiry",
         "invalid-viewer",
         "adapter-refused",
+        "fresh-authentication-required",
+        "invalid-dpop-proof",
+        "sign-in-again",
         // The relay's 403: a decision, not an outage. 401/503 reconnect.
         "relay-forbidden",
         "response-too-large",

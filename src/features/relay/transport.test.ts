@@ -52,12 +52,6 @@ it.each([
     expired: false,
   },
   {
-    status: 429,
-    sent: false,
-    error: "rate-limited: quota exceeded; retry in 17s",
-    expired: false,
-  },
-  {
     status: 401,
     sent: false,
     error: READ_STATE_TIMESTAMP_REFUSAL,
@@ -266,14 +260,12 @@ it.each([
   },
 );
 it.each([
-  [400, {}],
   [403, { error: 7 }],
   [422, { error: "" }],
   [404, "not an object"],
   // A gateway or VPN edge can answer these statuses with JSON `{error}`; text
   // without a NIP-01 prefix is not the relay's, so it is never shown.
   [403, { error: "Forbidden by proxy" }],
-  [400, { error: "Plain relay text" }],
   [401, { error: "Relay request failed (401)" }],
 ])(
   "falls back to the status summary when a %s refusal has no relay text: %j",

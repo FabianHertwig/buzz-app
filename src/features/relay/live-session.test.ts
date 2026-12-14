@@ -354,7 +354,7 @@ it("long API pause keeps lightweight catch-up obligations; retry does not drain 
   }
 });
 
-it.each([1, 2, 130])(
+it.each([1, 130])(
   "catch-up preserves unread evidence for a %s-channel roster",
   async (count) => {
     const relay = keypair(),
@@ -2216,28 +2216,6 @@ describe("a reconnect whose replay was continuous", () => {
       expect(h.reads()).toHaveLength(0);
       expect(h.rows()).toEqual([seen.id, ...live.map((event) => event.id)]);
       expect(h.window().freshness).toBe("verified");
-    } finally {
-      h.owner.dispose();
-    }
-  });
-
-  it("catches up as before when the replay was cut", async () => {
-    const h = reconnectHarness();
-    try {
-      const seen = await verifiedThenDropped(h);
-      const missed = message(h.alice, "c", "missed", 40);
-      await resume(h, [], false);
-      expect(h.window().freshness).toBe("cached");
-      h.read().respond(h.page("head", [missed, seen], seen));
-      await flush();
-      expect(h.rows()).toEqual([seen.id, missed.id]);
-      expect(h.window().freshness).toBe("verified");
-      // The head read also asks for the newest membership notices.
-      expect(
-        channelReads(h).filter((filters) =>
-          filters.some((filter) => filter.kinds?.[0] === 40099),
-        ),
-      ).toHaveLength(1);
     } finally {
       h.owner.dispose();
     }

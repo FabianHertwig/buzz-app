@@ -81,9 +81,14 @@ describe("previewLinks", () => {
 });
 
 describe("previewCards", () => {
-  it("names no position for a link that has a label of its own", () => {
-    expect(previewCards("See [docs](https://a.example/)")).toEqual([
-      { url: "https://a.example/", at: undefined },
+  it("names the position of a labeled link and skips one in angle brackets", () => {
+    expect(
+      previewCards(
+        'See [docs](https://a.example/), [quiet](<https://b.example/>) and [titled](https://c.example/ "C")',
+      ),
+    ).toEqual([
+      { url: "https://a.example/", at: 4 },
+      { url: "https://c.example/", at: undefined },
     ]);
   });
 });

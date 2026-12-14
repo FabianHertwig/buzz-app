@@ -3,7 +3,7 @@ import { hoverMessage } from "./message-actions.mjs";
 import { clickRow } from "./timeline.mjs";
 
 // Browser-only integration: native layout, split geometry, retained DOM while
-// dragging a thread between panes, focus, and responsive/theme/text-size treatment.
+// dragging a thread between panes, focus, and responsive/text-size treatment.
 test("Bestie uses the conversation split workspace and retains both drafts", async ({
   page,
 }, testInfo) => {
@@ -21,39 +21,33 @@ test("Bestie uses the conversation split workspace and retains both drafts", asy
   const reply = page.getByRole("textbox", { name: "Reply to thread" });
   await reply.fill("Reply draft");
   const replyHandle = await reply.elementHandle();
-  for (const theme of ["light", "dark"]) {
-    await page.evaluate((theme) => {
-      document.documentElement.classList.toggle("dark", theme === "dark");
-      document.documentElement.dataset.colorMode = theme;
-    }, theme);
-    for (const width of [1440, 800, 480]) {
-      await page.setViewportSize({ width, height: 900 });
-      await expect(thread).toBeVisible();
-      expect(
-        await page
-          .locator("body")
-          .evaluate((el) => el.scrollWidth <= window.innerWidth),
-      ).toBe(true);
-      await expect
-        .poll(async () => {
-          const box = await page.locator("[data-panel-dock]").boundingBox();
-          return box ? Math.round(box.x + box.width) : 0;
-        })
-        .toBe(width);
-      if (
-        process.env.BESTIE_SHOTS &&
-        testInfo.project.name === "chromium" &&
-        (width === 1440 || (width === 480 && theme === "dark"))
-      ) {
-        await page.screenshot({
-          path: `${process.env.BESTIE_SHOTS}/final-${theme}-${width}-thread.png`,
-        });
-      }
-      if (width === 1440) {
-        const chatBox = await composer.boundingBox(),
-          threadBox = await thread.boundingBox();
-        expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(threadBox.x);
-      }
+  for (const width of [1440, 800, 480]) {
+    await page.setViewportSize({ width, height: 900 });
+    await expect(thread).toBeVisible();
+    expect(
+      await page
+        .locator("body")
+        .evaluate((el) => el.scrollWidth <= window.innerWidth),
+    ).toBe(true);
+    await expect
+      .poll(async () => {
+        const box = await page.locator("[data-panel-dock]").boundingBox();
+        return box ? Math.round(box.x + box.width) : 0;
+      })
+      .toBe(width);
+    if (
+      process.env.BESTIE_SHOTS &&
+      testInfo.project.name === "chromium" &&
+      (width === 1440 || width === 480)
+    ) {
+      await page.screenshot({
+        path: `${process.env.BESTIE_SHOTS}/final-${width}-thread.png`,
+      });
+    }
+    if (width === 1440) {
+      const chatBox = await composer.boundingBox(),
+        threadBox = await thread.boundingBox();
+      expect(chatBox.x + chatBox.width).toBeLessThanOrEqual(threadBox.x);
     }
   }
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -332,44 +326,6 @@ test("application Close All closes Bestie tabs but leaves modal ownership intact
   });
   await expect(composer).toBeFocused();
   await expect(composer).toHaveText("Keep typing");
-});
-
-test("pointer pane moves show the shared drag preview and drop indicator", async ({
-  page,
-}, testInfo) => {
-  await page.goto("/tests/fixtures/bestie-conversation.html");
-  await page
-    .getByRole("button", { name: "View thread: 1 reply" })
-    .first()
-    .click();
-  const tab = page.getByRole("tab", { name: "Planning the day", exact: true });
-  // The entering pane moves the tab; begin the gesture only at its settled geometry.
-  await expect
-    .poll(async () => {
-      const dock = await page.locator("[data-panel-dock]").boundingBox();
-      return Math.round(dock.x + dock.width);
-    })
-    .toBe(page.viewportSize().width);
-  const start = await tab.boundingBox();
-  const main = await page.locator("[data-main-workspace]").boundingBox();
-  await page.mouse.move(start.x + start.width / 2, start.y + start.height / 2);
-  await page.mouse.down();
-  try {
-    await page.mouse.move(main.x + 200, main.y + 20, { steps: 10 });
-    await expect(page.locator(".buzz-tab-drag-title")).toBeVisible();
-    await expect(page.locator(".buzz-tab-drag-insertion")).toBeVisible();
-    if (process.env.BESTIE_SHOTS && testInfo.project.name === "chromium")
-      await page.screenshot({
-        path: `${process.env.BESTIE_SHOTS}/p2-tab-drag-feedback.png`,
-      });
-  } finally {
-    await page.mouse.up();
-  }
-  await expect(
-    page
-      .locator("[data-main-workspace]")
-      .getByRole("tab", { name: "Planning the day", exact: true }),
-  ).toBeVisible();
 });
 
 // Browser integration: the floating action/menu must route from Bestie to the

@@ -17,6 +17,7 @@
 }
 .body {
   flex: 1;
+  mask-image: var(--scroll-fade-start);
 }
 .document {
   height: 100%;
@@ -95,11 +96,74 @@
 .fullView > section > header > [class~="panel-header-title"] {
   flex-basis: 0;
 }
-.fullView > section > header [class~="panel-header-label"] {
-  padding-inline-start: 0;
-}
 .docView {
   flex: 1;
+}
+.breadcrumb {
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: var(--space-1);
+  margin: 0;
+  padding: var(--space-1) 0;
+  list-style: none;
+}
+.breadcrumb > li {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+}
+/* Only the current page truncates; ancestors and separators keep their size. */
+.breadcrumb > li:last-child {
+  flex: 0 1 auto;
+  min-width: 0;
+}
+.breadcrumb svg {
+  flex: none;
+}
+.breadcrumb h2 {
+  color: var(--text-standard);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: inherit;
+  font-weight: bold;
+}
+.folders {
+  display: grid;
+  grid-template-columns: repeat(
+      auto-fill,
+      minmax(min(100%, max(10rem, (100% - var(--space-4)) / 2)), 1fr)
+    );
+  gap: var(--space-4);
+}
+.folder {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-3);
+  border-radius: var(--radius-row);
+  background: var(--affordance-subtle);
+  color: var(--text-standard);
+  text-align: start;
+}
+.folderIcon {
+  display: grid;
+  place-items: center;
+  flex: none;
+  padding: calc(var(--space-2) + var(--space-half));
+  border-radius: var(--space-2);
+  background: var(--affordance-subtle-pressed);
+}
+.folder:is(:hover, :focus-visible) {
+  background: var(--affordance-subtle-hover);
+}
+.docGroup > [class~="buzz-content-header"] {
+  gap: var(--space-2);
+}
+.docGroup + .docGroup {
+  margin-block-start: var(--space-6);
 }
 .docGrid {
   list-style: none;

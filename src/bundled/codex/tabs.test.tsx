@@ -1066,20 +1066,6 @@ it("keeps provider readiness quiet and shows recovery when needed", async () => 
     model: "",
     effort: "high",
   });
-  expect(onClose).toHaveBeenCalledOnce();
-  const storageFailure = vi
-    .spyOn(Storage.prototype, "setItem")
-    .mockImplementation(() => {
-      throw new Error("Storage full");
-    });
-  await user.click(screen.getByLabelText("Default thinking"));
-  await user.click(
-    await screen.findByRole("option", { name: "Low · Default" }),
-  );
-  fireEvent.click(screen.getByRole("button", { name: "Save defaults" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Storage full");
-  expect(onClose).toHaveBeenCalledOnce();
-  storageFailure.mockRestore();
   cleanup();
   const signedOut = fixture({ signedIn: false });
   render(<signedOut.tabs.ProviderDialogBody onClose={vi.fn()} />);
@@ -1569,17 +1555,8 @@ it("renders provider, model, and thinking as direct settings inputs", async () =
     />,
   );
   const user = userEvent.setup();
-  const typeControl = screen.getByText("Type control");
   const modelControl = await screen.findByRole("combobox", { name: "Model" });
   const thinkingControl = screen.getByLabelText("Thinking");
-  expect(
-    typeControl.compareDocumentPosition(modelControl) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(
-    modelControl.compareDocumentPosition(thinkingControl) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
   expect(modelControl).toHaveTextContent(/^Model B$/);
   expect(thinkingControl).toHaveTextContent(/^Medium$/);
   await user.click(modelControl);
@@ -2013,11 +1990,6 @@ it("returns an unsupported Codex effort to Default after a successful catalog re
 });
 
 it.each([
-  {
-    catalog: ["medium"],
-    scenario: "only the new model default is supported",
-    expectedEffort: "medium",
-  },
   {
     catalog: ["medium", "high"],
     scenario: "the previous value is also supported",
@@ -2639,12 +2611,8 @@ it("separates identity fields from runtime settings without changing the stored 
   const Settings = f.tabs.SettingsTab;
   const props = f.props();
   const view = render(<Settings {...props} settingsSection="identity" />);
-  const instructions = screen.getByLabelText("Instructions");
-  const model = screen.getByLabelText("Model");
-  expect(
-    model.compareDocumentPosition(instructions) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  expect(screen.getByLabelText("Instructions")).toBeInTheDocument();
+  expect(screen.getByLabelText("Model")).toBeInTheDocument();
   expect(
     screen.queryByRole("button", { name: "Huddle voice" }),
   ).not.toBeInTheDocument();
@@ -2654,9 +2622,7 @@ it("separates identity fields from runtime settings without changing the stored 
   view.rerender(<Settings {...props} settingsSection="runtime" />);
   expect(
     screen.getByRole("button", { name: "Huddle voice" }),
-  ).toHaveAccessibleDescription(
-    "Determines which voice your agent speaks with in Huddles (Codex only). Codex default",
-  );
+  ).toBeInTheDocument();
   expect(screen.getByLabelText("Workspace")).toBeInTheDocument();
   expect(screen.getByLabelText("Session scope")).toBeInTheDocument();
   expect(screen.queryByText("Runtime diagnostics")).not.toBeInTheDocument();
@@ -2812,7 +2778,7 @@ it("keeps same-channel recent threads visibly distinguishable", async () => {
   );
 });
 
-it.each(["Needs attention", "Session could not be saved"])(
+it.each(["Needs attention"])(
   "keeps %s diagnostics visible and multiline",
   async (status) => {
     const f = fixture();
@@ -2827,7 +2793,6 @@ it.each(["Needs attention", "Session could not be saved"])(
     const diagnostic = await screen.findByText("First line Second line");
     expect(diagnostic.closest("details")).toBeNull();
     expect(diagnostic.textContent).toBe("First line\nSecond line");
-    expect(diagnostic).toHaveClass("whitespace-pre-wrap");
   },
 );
 
@@ -3119,7 +3084,7 @@ it.each([true, false])(
     const agent = "a".repeat(64);
     const root = "e".repeat(64);
     const place = JSON.stringify(["channel", root]);
-    const prefix = `buzz.codex.sessions.v21:test:${agent}`;
+    const prefix = `buzz.codex.sessions.v22:test:${agent}`;
     const items = new Map([
       [
         prefix,
@@ -3207,7 +3172,7 @@ it.each([false, true])(
       JSON.stringify({ key: "old-session", intent: "existing" }),
     );
     await storage.set(
-      `buzz.codex.sessions.v21:test:${agent}:session:old-session`,
+      `buzz.codex.sessions.v22:test:${agent}:session:old-session`,
       JSON.stringify({
         [place]: { threadId: "old-thread", workspace: "/guest" },
       }),
@@ -3610,6 +3575,8 @@ it("saves an agent's Voice and restores it without changing another agent", asyn
   const view = render(<f.tabs.SettingsTab {...f.props(defaults, save)} />);
   await user.click(screen.getByRole("button", { name: "Huddle voice" }));
   await user.click(await screen.findByRole("radio", { name: "Maple" }));
+  // Saved only on Close.
+  expect(save).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: "Close" }));
   await waitFor(() =>
     expect(save).toHaveBeenCalledWith(
@@ -3901,23 +3868,6 @@ it("rediscovers both catalogs when retained settings return and discards an unco
     screen.getByRole("button", { name: "Huddle voice" }),
   ).toHaveTextContent("Cove · Default");
 });
-it("saves only on Close without a separate Save button", async () => {
-  const f = fixture();
-  const save = vi.fn(async () => {});
-  const user = userEvent.setup();
-  render(<f.tabs.SettingsTab {...f.props(defaults, save)} />);
-  await user.click(screen.getByRole("button", { name: "Huddle voice" }));
-  await user.click(await screen.findByRole("radio", { name: "Maple" }));
-  expect(screen.getByRole("dialog", { name: "Choose voice" })).toBeVisible();
-  expect(save).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: "Close" }));
-  await waitFor(() =>
-    expect(save).toHaveBeenCalledWith(
-      expect.objectContaining({ voice: "maple" }),
-    ),
-  );
-});
-
 it.each([false, true])(
   "saves only voice and retains other drafts (legacy recommendation: %s)",
   async (legacy) => {

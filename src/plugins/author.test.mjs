@@ -33,7 +33,7 @@ test("generated author package exposes shared messages, captured-read Undo, host
       join(dir, "consumer.ts"),
       `
 import { createElement } from "react";
-import type { Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
+import type { ChannelCreationErrorCode, ChannelCreationNames, Context, DocumentEditorProps, DocumentEditorHandle, DocumentEditorSelection, ChannelMembersDialogProps, ChannelGeneralAccessProps, GeneralAccessPolicy, MemberChange, Delivery, HarnessConversation, McpHandler, StandaloneTurn, TurnResult, DecisionResult, Host, HostRequestOnceOptions, AddedTool, AddedToolContext, AddedToolReply, BuzzClient, Media, HostByteUpload, HostByteRequest, HostByteResponse, HostBytePostRequest, HostBytePostResponse, HostSavedBytes, WebhookGatewayError, PluginManifest, NamingPolicy, PageNavigation, PageReloadHandler, PagePreviewProps, PageSidebarProps, SidebarCardBodyProps, SidebarCardContribution, SidebarSectionContribution, SidebarSections, SidebarRowContribution, SidebarRows, SoloNavigation, SoloRegionBinding, ReadMutationResult, UnreadCapability, Backdrops, PluginUi, OutgoingMessage, SendGate, ComposerDefault, DetailsPolicy, DetailsPolicyContext, ConversationKind, Seen, Notices, NotificationDockBadge, DeviceSettings, SettingState } from "@buzz/author";
 export const manifest: PluginManifest = {
   id: "example.plugin", name: "Example", apiVersion: 1,
   host: {
@@ -57,6 +57,12 @@ export function apply(ctx: Context) {
   const settings: DeviceSettings | undefined = ctx.reflect.get("deviceSettings");
   const mode: SettingState | undefined = settings?.get("appearance.mode");
   void mode?.schema.type;
+  const stopReload: (() => void) | undefined = ctx.shortcuts.onReload?.(async () => {});
+  stopReload?.();
+  // @ts-expect-error Reload observers receive no context or event payload.
+  ctx.shortcuts.onReload?.((event: KeyboardEvent) => {});
+  // @ts-expect-error Old hosts omit the observer API; feature-detect it.
+  ctx.shortcuts.onReload(() => {});
   const seen: Seen | undefined = ctx.reflect.get("seen");
   const key = "example.plugin/welcome";
   if (seen?.has(key) === false) seen.mark(key);
@@ -69,9 +75,23 @@ export function apply(ctx: Context) {
   }
   void independentWorkspaces;
   const relaySession = ctx.relay.snapshot().session;
+  const threadTitleAttachments: true =
+    relaySession.messages.threadTitleAttachments;
+  if (
+    typeof relaySession.messages.setThreadTitle === "function" &&
+    threadTitleAttachments === true
+  ) {
+    void relaySession.messages.setThreadTitle;
+  }
   if (relaySession.supportsMigrationWrites === true) {
     void relaySession.channelCreation.create({ name: "Imported", visibility: "private", migration: "example-import" });
     void relaySession.memberAdditions.add("channel", "person", { migration: "example-import" });
+  }
+  if (relaySession.channelCreation.supportsSectionAndTemplate === true) {
+    const [first]: readonly Readonly<{ id: string; name: string }>[] = relaySession.channelCreation.templates();
+    const stopTemplates: () => void = relaySession.channelCreation.subscribeTemplates(() => {});
+    const names: ChannelCreationNames = { section: "Review", template: first?.id };
+    void relaySession.channelCreation.create({ name: "review", visibility: "open", ...names }).catch((error: { code?: ChannelCreationErrorCode }) => error.code === "section_not_found");
   }
   const sharingPolicy: GeneralAccessPolicy = { subject: "record", allowPublic: false, visibilityDescription: () => "Record access changes." };
   const general: ChannelGeneralAccessProps = { capability: ctx.relay.snapshot().session.channelDetails, channelId: "record", policy: sharingPolicy };
@@ -80,8 +100,18 @@ export function apply(ctx: Context) {
     memberActions: { canAdd: true, pending: false, async change(change: MemberChange, signal: AbortSignal) { void [change.expectedRole, signal.aborted]; } },
     accessSettings: createElement(ctx.conversation.ui.GeneralAccess, general), shareLink: "buzz://plugin?id=example.plugin" };
   createElement(ctx.conversation.ui.MembersDialog, picker);
+  // @ts-expect-error The deprecated icon may be absent; callers must check it first.
+  createElement(ctx.conversation.ui.SubtaskIcon, { size: 13 });
+  const KindBadge = ({ className }: { className?: string }) => createElement("svg", { className, viewBox: "0 0 24 24", "aria-hidden": true });
+  // @ts-expect-error Older hosts may not support gutter contributions.
+  ctx.conversation.registerGutterMark({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
+  ctx.conversation.registerGutterMark?.({ id: "review", title: "Review", matches: () => true, badge: KindBadge });
   const gate: SendGate = { id: "later", hold: (message: OutgoingMessage) => message.text === "Later" };
   ctx.conversation.registerSendGate(gate);
+  const detailsPolicy: DetailsPolicy = { id: "solo", title: "Solo", opensByDefault: (_message, context: DetailsPolicyContext) => { const kind: ConversationKind | undefined = context.conversationKind; return kind === "solo" && !context.isLatest ? true : undefined; } };
+  ctx.conversation.registerDetailsPolicy(detailsPolicy);
+  const composerDefault: ComposerDefault = { id: "owner", recipient: (channelId: string) => (channelId === "record" ? "a".repeat(64) : undefined), subscribe: () => () => {} };
+  ctx.conversation.registerComposerDefault(composerDefault);
   const held: OutgoingMessage = { channelId: "record", text: "Later", recipients: [], references: [], attachments: [], picks: {} };
   const sent: Promise<string> = ctx.conversation.publish(ctx.relay.snapshot().session, held);
   void sent;
@@ -109,7 +139,7 @@ export function apply(ctx: Context) {
     // @ts-expect-error Menu is missing on hosts from before it was added and must be checked.
     void createElement(ui.Menu, { "aria-label": "More", items: [] });
     if (ui.Menu)
-      void createElement(ui.Menu, { "aria-label": "More", align: "end",
+      void createElement(ui.Menu, { "aria-label": "More", align: "end", tooltip: "More actions",
         items: [{ label: "Dismiss", tone: "destructive", onSelect: () => {} }] });
     if (ui.Menu && ui.menuItemKinds === true)
       void createElement(ui.Menu, { "aria-label": "View", items: [
@@ -346,16 +376,21 @@ export function apply(ctx: Context) {
   const badCount: SidebarSectionContribution = { ...section, rows: { snapshot: () => [{ id: "bad", label: "Bad", count: "two" }], subscribe: () => () => {} } };
   void badCount;
   const hostRows: SidebarRows | undefined = ctx.reflect.get("sidebarRows");
+  const supportsSortModifiers: true | undefined = hostRows?.sortModifiers;
+  void supportsSortModifiers;
   const decoration: SidebarRowContribution = {
     version: 1, id: "details",
     render: (row, Default) => row.kind === "dm" ? createElement("div", { title: row.label }, Default) : Default,
     sortModes: [{ id: "reverse", label: "Reverse", compare: (a, b) => b.label.localeCompare(a.label) }],
+    sortModifiers: [{ id: "active", label: "Active first", defaultEnabled: false, compare: (a, b) => Number(b.selected) - Number(a.selected) }],
   };
   hostRows?.register(decoration);
   // @ts-expect-error Host row contribution versions are explicit.
   hostRows?.register({ ...decoration, version: 2 });
   // @ts-expect-error Render results must be elements or an intentional null.
   hostRows?.register({ version: 1, id: "invalid", render: () => "text" });
+  // @ts-expect-error Sort modifier defaults are booleans.
+  hostRows?.register({ version: 1, id: "bad-mod", sortModifiers: [{ id: "x", label: "X", defaultEnabled: "yes", compare: () => 0 }] });
   ctx.pages.register({
     id: "other",
     title: "Other",
@@ -529,6 +564,24 @@ export function apply(ctx: Context) {
   const missing: PanelWorkspaceItem = { id: "page", label: "Page" };
   const picture: ImageViewerProps = { src: "https://example.test/a.png", name: "A", onClose: () => {} };
   React.createElement(ctx.conversation.ui.ImageViewer, picture);
+  const supportsActionHeaderRef: true | undefined = ctx.conversation.ui.Message.supportsActionHeaderRef;
+  // @ts-expect-error Older hosts omit supportsActionHeaderRef; callers must check === true.
+  const alwaysSupportsActionHeaderRef: true = ctx.conversation.ui.Message.supportsActionHeaderRef;
+  if (ctx.conversation.ui.Message.supportsActionHeaderRef === true) {
+    const headingRef: { current: HTMLElement | null } = { current: null };
+    const messageProps: Parameters<typeof ctx.conversation.ui.Message>[0] = {
+      row: { id: "m1", channelId: "c1", authorId: "a1", content: "Hello", createdAt: 1, mentions: [], participants: [], reactions: [], replyCount: 0, attachments: [] },
+      scope: "example",
+      profile: undefined,
+      day: false,
+      retry: undefined,
+      media: (url) => url,
+      onOpenLink: () => false,
+      actionHeaderRef: headingRef,
+    };
+    React.createElement(ctx.conversation.ui.Message, messageProps);
+  }
+  void [supportsActionHeaderRef, alwaysSupportsActionHeaderRef];
   // @ts-expect-error The caller owns closing.
   const unclosable: ImageViewerProps = { src: "https://example.test/a.png" };
   void [bad, missing, unclosable];
@@ -542,6 +595,8 @@ import type {
   Context,
   PluginInstallationArtifactHash,
   PluginInstaller,
+  PluginUpdateBatchOutcome,
+  UrlPluginUpdateOffer,
 } from "@buzz/author";
 type OptionalArtifactHash = {} extends Pick<
   PluginInstaller,
@@ -550,6 +605,16 @@ type OptionalArtifactHash = {} extends Pick<
   ? true
   : false;
 const artifactHashRemainsOptional: OptionalArtifactHash = true;
+type OptionalUpdateBatch = {} extends Pick<PluginInstaller, "requestUpdateBatch">
+  ? true
+  : false;
+const updateBatchRemainsOptional: OptionalUpdateBatch = true;
+const updateOffer: UrlPluginUpdateOffer = {
+  id: "example.plugin",
+  url: "https://example.test/next.json",
+  sha256: "b".repeat(64),
+  installedSha256: "a".repeat(64),
+};
 const availableHash: PluginInstallationArtifactHash = {
   status: "available",
   sha256: "a".repeat(64),
@@ -557,8 +622,15 @@ const availableHash: PluginInstallationArtifactHash = {
 const absentHash: PluginInstallationArtifactHash = { status: "absent" };
 const unavailableHash: PluginInstallationArtifactHash = { status: "unavailable" };
 export function observePlugin(ctx: Context) {
-  const installer = ctx.reflect.get("pluginInstaller");
+  const installer: Context["pluginInstaller"] = ctx.reflect.get("pluginInstaller");
   const hash = installer?.getInstallationArtifactHash?.("example.plugin");
+  const review: Promise<PluginUpdateBatchOutcome> | undefined =
+    installer?.requestUpdateBatch?.([updateOffer]);
+  installer?.requestUpdateBatch?.([
+    // @ts-expect-error The current installation's digest is required too.
+    { id: updateOffer.id, url: updateOffer.url, sha256: updateOffer.sha256 },
+  ]);
+  void [review, updateBatchRemainsOptional];
   if (hash?.status === "available") {
     const sha256: string = hash.sha256;
     void sha256;

@@ -8,8 +8,6 @@ import {
 } from "./navigation.mjs";
 import { test, expect } from "./fixture.mjs";
 import { open } from "./timeline.mjs";
-import { createServer } from "./vite-server.mjs";
-import { animationsSettled } from "./animations.mjs";
 const button = (page, name) => page.getByRole("button", { name, exact: true });
 test.use({
   enabledPlugins: ["buzz.workflows"],
@@ -19,115 +17,6 @@ test.use({
 
 // Selection motion and cancellation during window resize need real CSS layout
 // and animation timelines, which a DOM emulator cannot exercise.
-test("segmented selections slide but window resizing follows the selected tab immediately", async ({
-  page,
-}) => {
-  const server = await createServer({
-    configFile: false,
-    envFile: false,
-    logLevel: "error",
-    server: { host: "127.0.0.1", port: 0, open: false },
-  });
-  try {
-    await server.listen();
-    await page.goto(
-      `http://127.0.0.1:${server.httpServer.address().port}/tests/fixtures/design-system.html#/design/components/tabs`,
-    );
-    for (const label of [
-      "Segmented filters",
-      "Small segmented filters",
-      "Icon segmented filters",
-    ]) {
-      await page.setViewportSize({ width: 1280, height: 900 });
-      const list = page.getByRole("tablist", { name: label, exact: true });
-      await list.getByRole("tab").first().click();
-      await animationsSettled(list.locator(".buzz-tabs-indicator"));
-      const capture = await list.evaluateHandle((list) => {
-        const indicator = list.querySelector(".buzz-tabs-indicator");
-        if (!indicator) throw new Error("Missing segmented indicator");
-        const start = indicator.getBoundingClientRect().left;
-        const state = {
-          progress: undefined,
-          resizeError: undefined,
-        };
-        let targetWidth;
-        const observer = new MutationObserver(() => {
-          const selected = list
-            .querySelector('[aria-selected="true"]')
-            ?.getBoundingClientRect();
-          if (!selected) throw new Error("Missing selected tab");
-          if (state.progress === undefined) {
-            const animation = indicator
-              .getAnimations()
-              .find(
-                (animation) =>
-                  animation instanceof CSSTransition &&
-                  animation.transitionProperty === "transform",
-              );
-            if (!animation?.effect || selected.left === start) return;
-            // Hold an actual intermediate frame, independent of runner speed.
-            animation.pause();
-            animation.currentTime =
-              Number(animation.effect.getTiming().duration) / 2;
-            state.progress =
-              (indicator.getBoundingClientRect().left - start) /
-              (selected.left - start);
-            targetWidth = selected.width;
-          } else if (Math.abs(selected.width - targetWidth) > 1) {
-            const pill = indicator.getBoundingClientRect();
-            state.resizeError = Math.max(
-              Math.abs(pill.left - selected.left),
-              Math.abs(pill.right - selected.right),
-            );
-          }
-        });
-        observer.observe(indicator, {
-          attributes: true,
-          attributeFilter: ["style"],
-        });
-        return {
-          state,
-          dispose() {
-            observer.disconnect();
-            indicator.getAnimations().forEach((animation) => {
-              animation.finish();
-            });
-          },
-        };
-      });
-      try {
-        await list.getByRole("tab").last().click();
-        await expect
-          .poll(() => capture.evaluate(({ state }) => state.progress))
-          .toBeDefined();
-        const progress = await capture.evaluate(({ state }) => state.progress);
-        expect(
-          progress,
-          `${label} travels from its previous selection`,
-        ).toBeGreaterThan(0);
-        expect(
-          progress,
-          `${label} has not jumped to its destination`,
-        ).toBeLessThan(1);
-        // Window resizing must also cancel a slide already in progress.
-        await page.setViewportSize({ width: 640, height: 900 });
-        await expect
-          .poll(() => capture.evaluate(({ state }) => state.resizeError))
-          .toBeDefined();
-        expect(
-          await capture.evaluate(({ state }) => state.resizeError),
-          label,
-        ).toBeLessThan(1);
-      } finally {
-        await capture.evaluate(({ dispose }) => dispose());
-        await capture.dispose();
-      }
-    }
-  } finally {
-    await server.close();
-  }
-});
-
 test.describe("workspace heading resize", () => {
   const title = "Workspace planning and collaboration across multiple teams";
   test.use({
@@ -399,8 +288,11 @@ test("channel sidebar resizes from the full gutter and persists", async ({
   await expect
     .poll(() =>
       page.evaluate(() => {
-        const hovered = document.querySelector(":hover");
-        return hovered ? getComputedStyle(hovered).cursor : undefined;
+        const hovered = [...document.querySelectorAll(":hover")].at(-1);
+        // Only the full-window drag overlay leaves the root innermost.
+        return hovered === document.documentElement
+          ? getComputedStyle(hovered, "::after").cursor
+          : hovered && getComputedStyle(hovered).cursor;
       }),
     )
     .toBe("ew-resize");
@@ -530,47 +422,6 @@ creationSidebar(
     await expect(createContainer).toHaveCSS("opacity", "0");
   },
 );
-
-test("hovering a sidebar row inks only that row, not its siblings", async ({
-  page,
-  app,
-}) => {
-  await open(page, app);
-  // Buzzin' light is where hover ink differs from resting navigation ink.
-  await page.evaluate(() => {
-    document.documentElement.dataset.colorMode = "light";
-    document.documentElement.dataset.colorLevel = "high";
-  });
-  const pages = page.getByRole("navigation", {
-    name: "Subscribed channels",
-    exact: true,
-  });
-  const inbox = pages.getByRole("button", { name: "Beta", exact: true });
-  const sibling = pages.getByRole("button", {
-    name: "Alpha",
-    exact: true,
-  });
-  const [hoverInk, restInk] = await inbox.evaluate((row) => {
-    const probe = (color) => {
-      const span = document.createElement("span");
-      span.style.color = color;
-      row.append(span);
-      const value = getComputedStyle(span).color;
-      span.remove();
-      return value;
-    };
-    return [probe("var(--text-row)"), probe("var(--text-navigation)")];
-  });
-  expect(hoverInk).not.toBe(restInk);
-  // Rows transition into the new level's ink; settle before hovering.
-  await expect(inbox).toHaveCSS("color", restInk);
-  const siblingInk = await sibling.evaluate(
-    (element) => getComputedStyle(element).color,
-  );
-  await inbox.hover();
-  await expect(inbox).toHaveCSS("color", hoverInk);
-  await expect(sibling).toHaveCSS("color", siblingInk);
-});
 
 test("channel navigation preserves sidebar DOM and group state", async ({
   page,

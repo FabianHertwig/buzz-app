@@ -26,6 +26,7 @@ import {
   signInServers,
   type FederatedIdentity,
   type SessionSnapshot,
+  type SignInEnding,
 } from "../features/federated-identity/service";
 import type { Membership } from "../features/communities/service";
 import {
@@ -225,6 +226,7 @@ export function IdentitySettings({
   landing?: string | undefined;
 }) {
   const land = useLanding(landing, "#community-sign-ins-title");
+  const reauthenticator = federatedIdentity ?? builderlabIdentity;
   const [signingOut, setSigningOut] = useState(false);
   const [offered, setOffered] = useState(false);
   useEffect(() => {
@@ -484,6 +486,10 @@ export function IdentitySettings({
                           accountError={accountBackup.failed}
                           accountPending={accountBackup.pending}
                           onStatusError={setPolicyError}
+                          signIn={
+                            reauthenticator &&
+                            (() => reauthenticator.signIn({ forceLogin: true }))
+                          }
                           finalFocus={() => badgeAction.current}
                           onRetry={() => {
                             badgeAction.current?.focus({ preventScroll: true });
@@ -661,15 +667,13 @@ function OrganizationSignIns({
         failure: state.failure ?? "",
       });
   });
-  const problems = [...unfinished].map(([session, { authority, failure }]) => (
-    <div key={authority.id}>
-      <p role="alert" className="text-body-sm text-danger">
-        {`Couldn’t sign out of ${serverName(authority)}. ${recoveryMessage(failure)}`}
-      </p>
-      <Button type="button" onClick={() => signOut(session)}>
-        Try again
-      </Button>
-    </div>
+  const problems = [...unfinished].map(([session, problem]) => (
+    <UnfinishedSignOut
+      key={problem.authority.id}
+      problem={problem}
+      state={states[sessions.indexOf(session)]}
+      onRetry={() => signOut(session)}
+    />
   ));
   // The first server's own row would repeat its failure without naming it.
   const first = identity.snapshot().authority?.id;
@@ -747,6 +751,166 @@ function needsRenewal(state: SessionSnapshot) {
     state.status === "signed-in" &&
     !!state.expiresAt &&
     new Date(state.expiresAt).getTime() <= Date.now() + 7 * 86_400_000
+  );
+}
+
+const ENDING_REASONS: Record<SignInEnding["reason"], string> = {
+  expired: "Sign-in expired",
+  "ended-by-server": "The server ended this sign-in",
+  "signed-out": "Signed out on this device",
+  // Found marked for removal: by a sign-out, an expiry or the server, in
+  // another Buzz window or before a restart. Only the outcome is known, and
+  // its time is when Buzz logged it.
+  "already-ended": "Sign-in ended",
+  "not-confirmed": "Sign-in check couldn’t finish",
+  // A saved sign-in this device can't use stays saved until a new sign-in
+  // replaces it; native doesn't list it again while its entry is kept.
+  unusable: "Saved sign-in couldn’t be used",
+};
+
+/** What held up a check that left a sign-in unconfirmed (`unconfirmed()` in
+ * mod.rs). Settings words its codes rather than showing them. */
+const UNCONFIRMED_DETAILS: Readonly<Record<string, string>> = {
+  "network-unavailable":
+    "Buzz couldn’t complete the check with the sign-in server.",
+  "network-timeout": "The sign-in check took too long.",
+  "clock-unavailable": "Buzz couldn’t read this device’s clock.",
+  "storage-unavailable": "Buzz couldn’t access secure storage.",
+  "storage-busy": "Secure storage was busy.",
+};
+
+/** Why a saved sign-in couldn't be used here (`unusable_saved_record` in
+ * mod.rs). */
+const UNUSABLE_DETAILS: Readonly<Record<string, string>> = {
+  "device-key-unavailable":
+    "This computer’s secure key for it was missing or couldn’t be used.",
+  "credential-mode-changed":
+    "It was saved for another way of signing in than the server uses now.",
+  "dpop-refused": "The server didn’t accept this computer’s secure key.",
+};
+
+/** The detail lines for each reason whose failure code Settings words. */
+const ENDING_DETAILS: Partial<
+  Record<SignInEnding["reason"], Readonly<Record<string, string>>>
+> = {
+  "not-confirmed": UNCONFIRMED_DETAILS,
+  unusable: UNUSABLE_DETAILS,
+};
+
+/** What lets the next check pass, for each `UNCONFIRMED_DETAILS` code. */
+const UNCONFIRMED_ADVICE: Readonly<Record<string, string>> = {
+  "network-unavailable": "Check your connection, then choose Check again.",
+  "network-timeout": "Check your connection, then choose Check again.",
+  "clock-unavailable":
+    "Check your device’s date and time settings, then choose Check again.",
+  "storage-unavailable":
+    "Check your system’s credential permissions, then choose Check again.",
+  "storage-busy": "Close another Buzz instance, then choose Check again.",
+};
+
+/** Network and clock checks run only once a saved sign-in was read. A
+ * storage failure can come before Buzz knows whether one is saved. */
+const READ_SAVED_SIGN_IN = new Set([
+  "network-unavailable",
+  "network-timeout",
+  "clock-unavailable",
+]);
+
+/** A failed check's live error: what it knows of the saved sign-in, what
+ * held it up and what lets Check again pass. */
+function uncheckedSignIn(failure: string) {
+  const detail = UNCONFIRMED_DETAILS[failure];
+  const saved = READ_SAVED_SIGN_IN.has(failure)
+    ? "Your sign-in is still saved on this device."
+    : "Buzz couldn’t check for a saved sign-in on this device.";
+  return detail && `${saved} ${detail} ${UNCONFIRMED_ADVICE[failure]}`;
+}
+
+/** What held up a check that couldn't finish, or why a saved sign-in
+ * couldn't be used, when Buzz knows. */
+function endingDetail({ reason, failure }: SignInEnding) {
+  return failure ? ENDING_DETAILS[reason]?.[failure] : undefined;
+}
+
+/** A sign-out native couldn't finish, with Try again. Its server's card
+ *  isn't shown meanwhile, so the card's recent sign-in events are listed
+ *  here; a session still signed in keeps its card, and them. */
+function UnfinishedSignOut({
+  problem: { authority, failure },
+  state,
+  onRetry,
+}: {
+  problem: SignOutFailure;
+  state: SessionSnapshot | undefined;
+  onRetry: () => void;
+}) {
+  return (
+    <div>
+      <p role="alert" className="text-body-sm text-danger">
+        {`Couldn’t sign out of ${serverName(authority)}. ${recoveryMessage(failure)}`}
+      </p>
+      <Button type="button" onClick={onRetry}>
+        Try again
+      </Button>
+      {state?.status !== "signed-in" && (
+        <SignInEndings endings={state?.endings} />
+      )}
+    </div>
+  );
+}
+/** Why this host's latest sign-ins ended, newest first, so a sign-in
+ * prompt has a visible cause. */
+function SignInEndings({
+  endings = [],
+}: {
+  endings?: readonly SignInEnding[] | undefined;
+}) {
+  if (endings.length === 0) return null;
+  // Two endings can share a second and a reason: each repeat keys by how
+  // many came before it.
+  const repeats = new Map<string, number>();
+  const keyed = endings.map((ending) => {
+    const same = `${ending.at} ${ending.reason} ${ending.failure ?? ""}`;
+    const count = repeats.get(same) ?? 0;
+    repeats.set(same, count + 1);
+    return { ending, key: `${same} ${count}` };
+  });
+  // Closed at first, below the account's status and actions; opening it
+  // grows the page in place. Every time is when Buzz logged the event.
+  return (
+    <details
+      aria-label="Recent sign-in events"
+      className={`text-caption ${styles.signInEvents}`}
+    >
+      <summary className="text-secondary">Recent sign-in events</summary>
+      {/* biome-ignore lint/a11y/noRedundantRoles: WebKit drops the implicit list role under list-style: none, so VoiceOver in the desktop app loses the count. */}
+      <ul role="list" className={styles.signInEventList}>
+        {keyed.reverse().map(({ ending, key }) => {
+          const detail = endingDetail(ending);
+          return (
+            <li key={key} className={styles.signInEvent}>
+              <span className="text-standard">
+                {ENDING_REASONS[ending.reason] ?? ending.reason}
+              </span>
+              <span className="text-subtle">
+                Recorded{" "}
+                <time dateTime={ending.at}>
+                  {new Date(ending.at).toLocaleString(undefined, {
+                    dateStyle: "medium",
+                    timeStyle: "short",
+                  })}
+                </time>
+              </span>
+              {detail && (
+                <span className={`text-secondary ${styles.signInEventDetail}`}>
+                  {detail}
+                </span>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </details>
   );
 }
 
@@ -900,6 +1064,7 @@ function AccountCard({
         {endnote && <div>{endnote}</div>}
         <div className={styles.accountActions}>{children}</div>
       </div>
+      <SignInEndings endings={state.endings} />
     </article>
   );
 }
@@ -963,15 +1128,15 @@ function OrganizationSignIn({
   if (!state.authority || state.status === "unconfigured") return null;
   // A failed restore keeps its stored session, which may still be valid: no
   // sign-in or sign-out, only a check that retries the restore.
-  // An unreachable server means no browser step ever ran: say what Check
-  // again does instead of the generic sign-in advice.
+  // A check that couldn't finish ran no browser step: say what kept it
+  // from finishing and what Check again does, not the generic sign-in advice.
   const explanation =
     problem &&
-    (state.status === "unavailable" &&
-    identity.recheck &&
-    /^network-(unavailable|timeout)$/.test(problem)
-      ? "Buzz couldn’t check your saved sign-in. Check your connection, then choose Check again."
-      : recoveryMessage(problem));
+    ((state.status === "unavailable" &&
+      identity.recheck &&
+      !state.cleanup &&
+      uncheckedSignIn(problem)) ||
+      recoveryMessage(problem));
   const recheck = state.status === "unavailable" && identity.recheck && (
     <Button
       size="sm"
@@ -990,6 +1155,7 @@ function OrganizationSignIn({
           </p>
         )}
         {recheck && <div className={styles.accountActions}>{recheck}</div>}
+        <SignInEndings endings={state.endings} />
       </>
     );
   const organization =
@@ -1237,6 +1403,7 @@ function BackupRecovery({
   accountPending,
   onStatusError,
   onRetry,
+  signIn,
   finalFocus,
 }: {
   viewer: string;
@@ -1254,6 +1421,9 @@ function BackupRecovery({
   accountPending: boolean;
   onStatusError(failed: boolean): void;
   onRetry(): void;
+  /** Signs in again, asking for credentials, where the session needs a fresh
+   * authentication; undefined when this build can't. */
+  signIn: (() => Promise<unknown>) | undefined;
   finalFocus(): HTMLButtonElement | null;
 }) {
   const { backup } = identity;
@@ -1307,6 +1477,12 @@ function BackupRecovery({
     openBuilderlab && onBuilderlab
       ? (feedback?.indexOf("Builderlab") ?? -1)
       : -1;
+  // The session is still live but the issuer wants a fresh sign-in, which
+  // retrying the same session can't give: signing in again here does, then retries.
+  const reauthenticates =
+    status?.status === "failed" &&
+    status.kind === "reauthentication_required" &&
+    !!signIn;
   // Retry backup is offered only where another attempt can change the answer:
   // after the fix on Builderlab's page, or for a failure that may clear. With
   // no session, a sign-in on this page hands native one, which starts its own
@@ -1347,6 +1523,22 @@ function BackupRecovery({
       pending.current = false;
       if (current.current) setStarting(false);
     }
+  }
+  async function signInAgain() {
+    if (!signIn || pending.current || running) return;
+    pending.current = true;
+    setStarting(true);
+    let signedIn = false;
+    try {
+      await signIn();
+      signedIn = true;
+    } catch {
+      // A sign-in that didn't finish leaves this failure, and its button, showing.
+    } finally {
+      pending.current = false;
+      if (current.current) setStarting(false);
+    }
+    if (signedIn && current.current) await retry();
   }
   // A confirmed backup needs no recovery: a failed re-check leaves it backed up.
   const recovery =
@@ -1407,6 +1599,15 @@ function BackupRecovery({
           onClick={() => setAsking(true)}
         >
           Back up key
+        </Button>
+      ) : reauthenticates ? (
+        <Button
+          loading={busy}
+          loadingAppearance="disabled"
+          disabled={busy}
+          onClick={() => void signInAgain()}
+        >
+          Sign in again
         </Button>
       ) : (
         (busy || retryable) && (

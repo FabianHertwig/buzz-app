@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { isNativeMediaSource } from "./attachment-source";
+import { isNativeMediaSource, isProxySource } from "./attachment-source";
 
 const media = `https://relay.test/media/${"a".repeat(64)}.thumb.jpg`;
 it.each(["buzz-media://localhost", "http://buzz-media.localhost"])(
@@ -35,4 +35,14 @@ it.each([
   "javascript:alert(1)",
 ])("rejects untrusted native lookalike %s", (source) => {
   expect(isNativeMediaSource(source)).toBe(false);
+});
+
+it("accepts only same-origin relay proxy media paths", () => {
+  expect(isProxySource("/api/relay/media?url=https%3A%2F%2Frelay.test")).toBe(
+    true,
+  );
+  expect(isProxySource("/api/relay/primary/media")).toBe(true);
+  expect(isProxySource("//other.example/api/relay/x/media")).toBe(false);
+  expect(isProxySource("/\\other.example/api/relay/x/media")).toBe(false);
+  expect(isProxySource("https://other.example/api/relay/x/media")).toBe(false);
 });

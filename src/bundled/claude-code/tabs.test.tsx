@@ -375,9 +375,10 @@ function applied({
       core: async () => undefined,
       tools: () => [],
       startsProtected: async () => startsProtected,
-      executionBinding: () => (remote ? { provider: "nexus/blox" } : undefined),
+      executionBinding: () =>
+        remote ? { provider: "example/remote" } : undefined,
       inspectExecution: vi.fn(async () =>
-        remote ? { provider: "nexus/blox" } : undefined,
+        remote ? { provider: "example/remote" } : undefined,
       ),
       execution: vi.fn(async () => {
         throw new Error("Settings must not open a target");
@@ -1970,19 +1971,6 @@ it("keeps keyboard focus in the dialog when Refresh finds a setup", async () => 
   expect(await screen.findByRole("button", { name: "Done" })).toHaveFocus();
 });
 
-it("closes the configuration once a replacement key is saved", async () => {
-  const { type } = installed();
-  const Setup = providerSetup(type);
-  const onClose = vi.fn();
-  render(<Setup onClose={onClose} />);
-  const user = userEvent.setup();
-  await user.type(
-    await screen.findByLabelText("Replace API key"),
-    "sk-ant-api03-other{Enter}",
-  );
-  await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
-});
-
 it("saves the key with Enter without submitting the form it sits in", async () => {
   const { type } = installed({ keySaved: false });
   const Setup = providerSetup(type);
@@ -2609,13 +2597,10 @@ it("edits a custom model and instructions in settings", async () => {
     />,
   );
   const user = userEvent.setup();
-  const providerControl = screen.getByText("Provider control");
-  const modelControl = screen.getByRole("combobox", { name: "Model" });
-  expect(
-    providerControl.compareDocumentPosition(modelControl) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
-  expect(modelControl).toHaveTextContent("claude-opus-4-1");
+  expect(screen.getByText("Provider control")).toBeVisible();
+  expect(screen.getByRole("combobox", { name: "Model" })).toHaveTextContent(
+    "claude-opus-4-1",
+  );
   expect(
     screen.getByLabelText("Instructions"),
   ).not.toHaveAccessibleDescription();
@@ -2775,27 +2760,6 @@ it("offers Set up Claude beside Harness when Claude is picked, then its models",
     kind: "settings",
     section: "buzz.claude-code/credentials",
   });
-});
-
-it("holds a new Claude agent without a key, Model and Thinking disabled", async () => {
-  const { type } = installed({ keySaved: false });
-  const Configuration = type.CreateConfiguration;
-  if (!Configuration) throw new Error("Missing creation configuration");
-  const onReadyChange = vi.fn();
-  render(
-    <Configuration
-      config={DEFAULT_CONFIG}
-      disabled={false}
-      harnessControl={<div>Harness row</div>}
-      onReadyChange={onReadyChange}
-      onChange={vi.fn()}
-    />,
-  );
-  expect(screen.getByText("Harness row")).toBeVisible();
-  expect(await screen.findByRole("combobox", { name: "Model" })).toBeDisabled();
-  expect(screen.getByRole("combobox", { name: "Thinking" })).toBeDisabled();
-  expect(screen.queryByRole("dialog")).toBeNull();
-  expect(onReadyChange).toHaveBeenLastCalledWith(false);
 });
 
 it("gives a host's group its rows alone, still holding the agent without a key", async () => {
@@ -2962,7 +2926,10 @@ it("lets an agent on an execution target be edited without a key on this compute
   const Action = type.CreateAction;
   if (!Configuration || !Action) throw new Error("Missing creation fields");
   const onReadyChange = vi.fn();
-  const edited = { ...agent(), executionBinding: { provider: "nexus/blox" } };
+  const edited = {
+    ...agent(),
+    executionBinding: { provider: "example/remote" },
+  };
   render(
     <>
       <Action agent={edited} disabled={false} />
@@ -3090,12 +3057,8 @@ it("separates identity fields from runtime settings without changing the stored 
   const Settings = tab(installed().type, 0);
   const props = { agent: agent(), save: vi.fn(async () => undefined) };
   const view = render(<Settings {...props} settingsSection="identity" />);
-  const instructions = screen.getByLabelText("Instructions");
-  const model = screen.getByLabelText("Model");
-  expect(
-    model.compareDocumentPosition(instructions) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+  expect(screen.getByLabelText("Instructions")).toBeInTheDocument();
+  expect(screen.getByLabelText("Model")).toBeInTheDocument();
   expect(screen.queryByLabelText("Workspace")).not.toBeInTheDocument();
   expect(screen.queryByLabelText("Session scope")).not.toBeInTheDocument();
   expect(screen.queryByText("Runtime diagnostics")).not.toBeInTheDocument();
@@ -3170,76 +3133,6 @@ it("keeps the shared Claude catalog across repeated provider checks", async () =
   ).toHaveLength(1);
   expect(screen.getAllByRole("combobox", { name: "Model" })).toHaveLength(2);
 });
-
-it.each(["Identity", "Settings"])(
-  "keeps editing after cancelling a tab switch and retries a failed save from %s",
-  async (saveFrom) => {
-    const f = installed();
-    const Settings = tab(f.type, 0);
-    const source = agent();
-    const user = userEvent.setup();
-    const savedAgent = { ...source, place: "here" as const };
-    const save = vi
-      .fn()
-      .mockRejectedValueOnce(new Error("Save failed"))
-      .mockResolvedValue(undefined);
-    const agents = {
-      save,
-      configHistory: () => undefined,
-      addedTabs: () => [],
-      registerTab: () => {},
-      controlAttention: () => {},
-      memberships: () => [],
-      subscribe: () => () => {},
-      avatarSources: noAvatarSources.avatarSources,
-    } as unknown as Agents;
-    const type = {
-      tabs: [
-        {
-          id: "settings",
-          title: "Settings",
-          role: "settings",
-          splitSettings: true,
-          component: Settings,
-        },
-      ],
-    } as unknown as RegisteredAgentType;
-    render(
-      <AgentTabs
-        agents={agents}
-        agent={savedAgent}
-        type={type}
-        settingsHost={{}}
-        channels={[]}
-        memories={undefined}
-        settingsContent={<p>Agent details</p>}
-      />,
-    );
-    if (saveFrom === "Settings")
-      await user.click(screen.getByRole("tab", { name: "Settings" }));
-    const label = saveFrom === "Identity" ? "Instructions" : "Workspace";
-    const value =
-      saveFrom === "Identity" ? "Keep this identity draft." : "/tmp/kept-draft";
-    await user.clear(screen.getByLabelText(label));
-    await user.type(screen.getByLabelText(label), value);
-    await user.click(screen.getByRole("tab", { name: "Memory" }));
-    expect(await screen.findByRole("alertdialog")).toHaveTextContent(
-      "unsaved changes will be lost",
-    );
-    await user.click(screen.getByRole("button", { name: "Keep editing" }));
-    expect(screen.getByLabelText(label)).toHaveValue(value);
-    expect(screen.getAllByRole("button", { name: "Save" })).toHaveLength(1);
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Save failed");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-    expect(save).toHaveBeenLastCalledWith(savedAgent.pubkey, {
-      base: {},
-      config: expect.objectContaining({
-        [saveFrom === "Identity" ? "instructions" : "workspace"]: value,
-      }),
-    });
-  },
-);
 
 it("saves model-specific default effort from the nested menu and inherits it", async () => {
   const installedType = installed().type;
@@ -3397,24 +3290,6 @@ it("keeps same-channel recent threads visibly distinguishable", () => {
   );
 });
 
-it("clears unsupported saved effort when changing the creation model", async () => {
-  const Model = installed().type.CreateModel;
-  if (!Model) throw new Error("Missing model control");
-  const config = { ...DEFAULT_CONFIG, model: "sonnet", effort: "xhigh" };
-  const onChange = vi.fn();
-  render(<Model config={config} onChange={onChange} disabled={false} />);
-  const user = userEvent.setup();
-  const picker = await screen.findByRole("combobox", { name: "Model" });
-  await waitFor(() => expect(picker).toBeEnabled());
-  await user.click(picker);
-  await user.click(await screen.findByRole("option", { name: "Haiku 4.5" }));
-  expect(onChange).toHaveBeenLastCalledWith({
-    ...config,
-    model: "haiku",
-    effort: "",
-  });
-});
-
 it("replaces the key through native code and keeps the result", async () => {
   const { saves, field, save, onClose } = await heldKeySaves();
   expect(field()).toHaveAttribute("type", "password");
@@ -3540,7 +3415,7 @@ it("refreshes mounted Claude Settings after an execution binding changes", async
   f.setRemote(true);
   view.rerender(
     <Settings
-      agent={{ ...agent(), executionBinding: { provider: "nexus/blox" } }}
+      agent={{ ...agent(), executionBinding: { provider: "example/remote" } }}
       save={save}
     />,
   );

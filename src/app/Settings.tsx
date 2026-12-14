@@ -63,11 +63,19 @@ import {
   pluginUpdateAvailable,
   type PluginUpdateChecks,
 } from "../plugins/update-checks";
-import { canRetryPlugin, type PluginManager } from "../plugins/manager";
+import {
+  canRetryPlugin,
+  pluginEnabled,
+  type PluginManager,
+} from "../plugins/manager";
+import { DRAFTS_AND_SENT } from "../features/messages/draft-places";
 import type { Catalog, PluginInfo } from "../plugins/types";
 import type { Communities, Membership } from "../features/communities/service";
 import { PluginImport } from "./PluginImport";
-import { PluginUpdateFailure } from "./PluginUpdates";
+import {
+  PluginUpdateFailure,
+  PluginUpdateNoticeSetting,
+} from "./PluginUpdates";
 import { AgentPluginRequests } from "./AgentPluginRequests";
 import {
   ManagedPluginUpdate,
@@ -112,6 +120,7 @@ import { pluginSection as replaceableSection } from "../features/agent-harness/s
 import type { SettingsCards } from "../features/settings/service";
 import { OwnedContribution } from "../plugins/OwnedContribution";
 import type { Updates } from "../features/updates/updates";
+import type { InstallSchedule } from "../features/updates/schedule";
 import { UpdateSettings } from "../features/updates/UpdateSettings";
 import { CommunityDepartureSettings } from "./CommunityDepartureSettings";
 import {
@@ -123,6 +132,8 @@ import { SettingsSectionLink } from "../features/navigation/SettingsSectionLink"
 
 import { pluginCategoryDefinitions } from "./plugin-categories";
 import { scrollport } from "./scrollport";
+
+const EMPTY_PLUGIN_GROUPS: ReturnType<typeof groupPlugins> = [];
 
 // Exit animations retain DOM briefly; retired results must stop accepting focus.
 const PluginListEntry = forwardRef<HTMLDivElement, HTMLMotionProps<"div">>(
@@ -675,6 +686,7 @@ export function Settings({
   shortcutBindings,
   notifications,
   updates,
+  installSchedule,
   navigation,
   installRequests,
   onSection,
@@ -701,6 +713,7 @@ export function Settings({
   shortcutBindings: ShortcutBindings;
   notifications: NotificationsService;
   updates: Updates;
+  installSchedule?: InstallSchedule | undefined;
   navigation?:
     | import("../features/navigation/service").PageNavigation
     | undefined;
@@ -962,20 +975,6 @@ export function Settings({
   const pluginFiltersActive =
     pluginFilter !== "all" || pluginQuery.trim() !== "";
   const reducedMotion = useReducedMotion();
-  const listMotion = {
-    layout: reducedMotion ? (false as const) : ("position" as const),
-    initial: reducedMotion ? (false as const) : { opacity: 0, y: 8 },
-    animate: { opacity: 1, y: 0 },
-    ...(reducedMotion ? {} : { exit: { opacity: 0 } }),
-    transition: {
-      duration: reducedMotion ? 0 : 0.16,
-      layout: { type: "spring" as const, stiffness: 420, damping: 38 },
-    },
-  };
-  const layoutMotion = {
-    layout: listMotion.layout,
-    transition: listMotion.transition,
-  };
   const pluginsVisited = visited.has("plugins");
   const coreGroup = useMemo(
     () =>
@@ -987,7 +986,7 @@ export function Settings({
     [pluginsVisited, catalog?.plugins],
   );
   const pluginGroups = useMemo(() => {
-    if (!pluginsVisited) return [];
+    if (!pluginsVisited) return EMPTY_PLUGIN_GROUPS;
     const query = pluginQuery.trim().toLowerCase();
     return groupPlugins(
       (catalog?.plugins ?? []).filter(
@@ -1003,6 +1002,22 @@ export function Settings({
       ),
     );
   }, [pluginsVisited, catalog?.plugins, pluginFilter, pluginQuery]);
+  const listMotion = {
+    layout: reducedMotion ? (false as const) : ("position" as const),
+    layoutDependency: pluginGroups,
+    initial: reducedMotion ? (false as const) : { opacity: 0, y: 8 },
+    animate: { opacity: 1, y: 0 },
+    ...(reducedMotion ? {} : { exit: { opacity: 0 } }),
+    transition: {
+      duration: reducedMotion ? 0 : 0.16,
+      layout: { type: "spring" as const, stiffness: 420, damping: 38 },
+    },
+  };
+  const layoutMotion = {
+    layout: listMotion.layout,
+    layoutDependency: listMotion.layoutDependency,
+    transition: listMotion.transition,
+  };
   const [selectedPluginId, setSelectedPluginId] = useState<string>();
   const shownPluginId = useRef(selectedPluginId);
   shownPluginId.current = selectedPluginId;
@@ -1577,7 +1592,14 @@ export function Settings({
         )}
         <div hidden={selected !== "updates"}>
           {visited.has("updates") && (
-            <UpdateSettings updates={updates} active={selected === "updates"} />
+            <UpdateSettings
+              updates={updates}
+              schedule={installSchedule}
+              agentStorage={agents?.storage}
+              onSection={openSection}
+              draftsListed={pluginEnabled(configuration, DRAFTS_AND_SENT)}
+              active={selected === "updates"}
+            />
           )}
         </div>
         {contributed.map(
@@ -1713,6 +1735,15 @@ export function Settings({
               <AnimatePresence initial={false} mode="popLayout">
                 {coreGroup && renderPluginGroup(coreGroup)}
               </AnimatePresence>
+
+              {plugins.imports && catalog && (
+                <motion.div
+                  {...layoutMotion}
+                  className={styles.pluginCoreSection}
+                >
+                  <PluginUpdateNoticeSetting />
+                </motion.div>
+              )}
               {catalog && (
                 <AgentPluginRequests
                   plugins={plugins}

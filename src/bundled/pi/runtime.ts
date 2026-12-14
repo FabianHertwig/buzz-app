@@ -307,6 +307,9 @@ export class PiRuntime {
   usageOn: () => boolean = () => false;
   /** The agents of this type that run here now. */
   private running = new Set<AgentKey>();
+  /** Each agent's usage reads in flight, stopped when it is retired: a read
+   * after that would open its storage again. */
+  private readonly reading = new Map<AgentKey, Set<AbortController>>();
   /** Agents with a protection binding, which never use the shared host. */
   private bound = new Set<AgentKey>();
   /** Each agent's MCP servers as last sent to Pi, values included, by the
@@ -420,6 +423,9 @@ export class PiRuntime {
   }
 
   async retire(pubkey: string) {
+    for (const read of this.reading.get(pubkey) ?? [])
+      read.abort(new Error("The agent is not running"));
+    this.reading.delete(pubkey);
     this.controls.interrupt(`${pubkey}/${COMMUNITY_SESSION}`, true);
     const entry = this.agents.get(pubkey);
     if (entry) {
@@ -620,16 +626,27 @@ export class PiRuntime {
     // it, and it is read whenever it last answered.
     const starts = standaloneSessions(this.storage, "pi", agent).list();
     const standalone = starts.map(({ id }) => ({ conversation: Number(id) }));
-    return withWakes(
-      await readUsage(
-        this.pi,
-        agent,
-        [...(await this.places(agent)), ...standalone],
-        since,
-        signal,
-      ),
-      starts,
-    );
+    const read = new AbortController();
+    const reads = this.reading.get(agent) ?? new Set();
+    this.reading.set(agent, reads.add(read));
+    try {
+      return withWakes(
+        await readUsage(
+          this.pi,
+          agent,
+          [...(await this.places(agent)), ...standalone],
+          since,
+          AbortSignal.any([signal, read.signal]),
+        ),
+        starts,
+      );
+    } finally {
+      // A failed conversation ends the read early; stop the rest with it.
+      read.abort(new Error("The usage read ended"));
+      reads.delete(read);
+      if (!reads.size && this.reading.get(agent) === reads)
+        this.reading.delete(agent);
+    }
   }
   /** The conversations a Buzz request of the agent's is working in. */
   working(agent: AgentKey) {
@@ -2073,6 +2090,7 @@ export class PiRuntime {
       context: unseen,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(projectContext ? { project: projectContext } : {}),
       ...(scope === "community" && project && entry

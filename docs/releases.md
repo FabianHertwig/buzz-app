@@ -1,13 +1,13 @@
 # Desktop releases
 
-Buzz ships on two channels. **Previews** build from `main` every day and reach
-preview installs automatically. **Stable** releases (and betas) are cut by an
-admin from a tag, and reach installed apps only after a second, approved step
+Buzz ships on two channels. **Previews** build from `main` every two hours and
+reach preview installs automatically. **Stable** releases (and betas) are cut by
+an admin from a tag, and reach installed apps only after a second, approved step
 promotes them to the stable updater feed.
 
-Public builds use one compiled updater feed. Distributors can also supply
-[selectable channels](#distributor-channel-selection). Without that setting,
-the installed build decides which feed Buzz uses.
+Public builds offer two [selectable channels](#distributor-channel-selection):
+**Stable** (the stable feed) and **Beta** (the preview feed). A fresh install
+starts on the feed of the build it came from.
 
 | Feed | URL |
 | --- | --- |
@@ -47,8 +47,7 @@ and matching `plugins.updater` configuration too. The endpoint must match one
 entry; that entry is the default when no choice has been saved. All channels
 must serve builds with the same app/data identity and updater signing key.
 Keep channel IDs stable across releases. Each destination build must retain the
-channel list to keep offering the choice. No public release workflow enables
-this setting automatically.
+channel list to keep offering the choice.
 
 Settings → Software updates shows **Update channel** for configured builds.
 The choice is saved in this app's local WebView storage on this device, across
@@ -72,12 +71,18 @@ history when they save an agent record. Buzz offers an older release only when
 the feed has a top-level JSON field `"preservesCalendarTimerHistory": true`.
 Set it only for a verified release that preserves this history on ordinary
 saves. Older releases without confirmation stay unavailable for installation.
+Feed promotion (`scripts/promote-updater-feed.sh`) sets it when the release's
+tag contains calendar timers (#4526), and stops if GitHub can't answer that
+comparison.
 
 ## Previews
 
 The **Desktop previews** workflow (`release.yml`) runs:
-- daily from `main` at 09:37 UTC (Sunday's run also rebuilds the CI caches from
-  scratch);
+- every two hours from `main`, at 37 minutes past odd hours UTC. A scheduled
+  run builds nothing when the preview feed already serves `main`'s head (the
+  commit its `v<version>` tag points to); it builds whenever that can't be
+  checked. Sunday's 09:37 run always builds and also rebuilds the CI caches
+  from scratch;
 - after each stable release, so preview installs get the release's code;
 - by hand: `gh workflow run release.yml --repo block/buzz-app --ref main`.
 
@@ -162,10 +167,8 @@ clients break, people need to install a new build by hand.
 ## External release tags
 
 Builds outside GitHub Actions use separate `desktop-vX.Y.Z` (or
-`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. Create one with
-**Desktop release tag** from `main`, giving the version and a full commit SHA
-in `main`. Until the release GitHub App is set up, an admin tags by hand the same
-way as above, with a `desktop-v` prefix.
+`desktop-vX.Y.Z-beta.N`) tags, which never start a workflow. An admin creates
+them by hand the same way as above, with a `desktop-v` prefix.
 
 ## One-time setup
 
@@ -184,12 +187,10 @@ A repository admin does these before the first release:
   workflow could then create a stable tag. Activate the ruleset before any `v*`
   tag exists.
 - **`desktop-v*` ruleset:** a separate one with no exclusions, restricting
-  create, update, delete and non-fast-forward, with the release App as its only
-  bypass actor. The workflow can't see the bypass list, so check it by hand.
-- **Environments:** `desktop-stable-feed` with required reviewers and only
-  `main` allowed to deploy; `desktop-release-tag`, also `main` only, holding the
-  `BUZZ_RELEASE_TAGGER_CLIENT_ID` variable and `BUZZ_RELEASE_TAGGER_PRIVATE_KEY`
-  secret.
+  create, update, delete and non-fast-forward, allowing only the admin role to
+  bypass.
+- **Environment:** `desktop-stable-feed` with required reviewers and only
+  `main` allowed to deploy.
 - **Sign-in servers:** builds sign in to `https://app.builderlab.xyz`. A
   nonempty `BUZZ_BUILD_FEDERATED_IDENTITY_CONFIG` Actions variable adds more
   (see [configuration](configuration.md#federated-identity-build-input)).

@@ -880,11 +880,12 @@ describe("Leave confirmation across access revocation", () => {
     },
   );
 
-  it.each(
-    ["caller", "clear", "dispose", "deadline"].flatMap((stop) =>
-      ["ACK", "readback"].map((phase) => ({ stop, phase })),
-    ),
-  )(
+  it.each([
+    { stop: "caller", phase: "ACK" },
+    { stop: "clear", phase: "readback" },
+    { stop: "dispose", phase: "ACK" },
+    { stop: "deadline", phase: "readback" },
+  ])(
     "$stop still cancels Leave during $phase after revocation",
     async ({ stop, phase }) => {
       const h = harness("member");
@@ -1121,8 +1122,8 @@ it("a signer cannot mutate the input in place to bypass command equality", async
 it("distinguishes a rejected publication from an uncertain delivery without replay", async () => {
   const h = harness();
   h.publish.mockRejectedValueOnce(new PublishRejected("permission revoked"));
-  await expect(h.owner.capability.run("delete", id)).rejects.toThrow(
-    "permission revoked",
+  await expect(h.owner.capability.run("delete", id)).rejects.toBeInstanceOf(
+    PublishRejected,
   );
   expect(h.removed).not.toHaveBeenCalled();
   h.publish.mockRejectedValueOnce(new Error("connection lost"));
@@ -1504,15 +1505,6 @@ describe("channel owner-agent Archive and Delete eligibility", () => {
         filters.flatMap((filter) => filter.kinds ?? []),
       ),
     ).toEqual([0]);
-    h.owner.dispose();
-  });
-  it("a direct admin archives without owner-profile reads", async () => {
-    const h = ownedAgent("admin");
-    await h.owner.capability.run("archive", id);
-    expect(h.publish).toHaveBeenCalledOnce();
-    expect(
-      h.read.mock.calls.some(([filters]) => filters[0]?.kinds?.[0] === 0),
-    ).toBe(false);
     h.owner.dispose();
   });
   it("a member's Archive fails closed when the owner check fails", async () => {
@@ -2119,25 +2111,6 @@ describe("Unarchive", () => {
       }
     },
   );
-  it("keeps rejection retryable and uncertain delivery non-replayable", async () => {
-    const h = archived();
-    try {
-      h.publish.mockRejectedValueOnce(
-        new PublishRejected("permission revoked"),
-      );
-      await expect(
-        h.owner.capability.run("unarchive", id),
-      ).rejects.toBeInstanceOf(PublishRejected);
-      h.publish.mockRejectedValueOnce(new Error("connection lost"));
-      await expect(
-        h.owner.capability.run("unarchive", id),
-      ).rejects.toBeInstanceOf(ChannelLifecycleUnconfirmed);
-      expect(h.acceptDiscovery).not.toHaveBeenCalled();
-      expect(h.removed).not.toHaveBeenCalled();
-    } finally {
-      h.owner.dispose();
-    }
-  });
   it.each([
     [
       ["archived", "false"],
@@ -2319,42 +2292,33 @@ describe("auto-join switch", () => {
 });
 
 describe("caller publication guard", () => {
-  function setup(action: "archive" | "unarchive") {
+  it("publishes no archive once the caller's guard turns false during signing", async () => {
     const h = harness();
-    if (action === "unarchive")
-      h.setEvents([h.metadata(true), ...h.getEvents().slice(1)]);
-    return h;
-  }
-  it.each(["archive", "unarchive"] as const)(
-    "publishes no %s once the caller's guard turns false during signing",
-    async (action) => {
-      const h = setup(action);
-      let eligible = true;
-      const active = vi.fn(() => eligible);
-      const sign = h.sign.getMockImplementation();
-      assert(sign);
-      h.sign.mockImplementationOnce(async (event) => {
-        eligible = false;
-        return sign(event);
-      });
-      try {
-        const error = await h.owner.capability
-          .run(action, id, undefined, active)
-          .catch((error: unknown) => error);
-        expect(error).toMatchObject({ name: "AbortError" });
-        expect(error).not.toBeInstanceOf(ChannelLifecycleUnconfirmed);
-        expect(active).toHaveBeenCalled();
-        expect(h.publish).not.toHaveBeenCalled();
-        // Nothing reached the relay, so a later eligible run is not blocked.
-        await h.owner.capability.run(action, id);
-        expect(h.publish).toHaveBeenCalledOnce();
-      } finally {
-        h.owner.dispose();
-      }
-    },
-  );
+    let eligible = true;
+    const active = vi.fn(() => eligible);
+    const sign = h.sign.getMockImplementation();
+    assert(sign);
+    h.sign.mockImplementationOnce(async (event) => {
+      eligible = false;
+      return sign(event);
+    });
+    try {
+      const error = await h.owner.capability
+        .run("archive", id, undefined, active)
+        .catch((error: unknown) => error);
+      expect(error).toMatchObject({ name: "AbortError" });
+      expect(error).not.toBeInstanceOf(ChannelLifecycleUnconfirmed);
+      expect(active).toHaveBeenCalled();
+      expect(h.publish).not.toHaveBeenCalled();
+      // Nothing reached the relay, so a later eligible run is not blocked.
+      await h.owner.capability.run("archive", id);
+      expect(h.publish).toHaveBeenCalledOnce();
+    } finally {
+      h.owner.dispose();
+    }
+  });
   it("checks a true guard after re-authorization and publishes as before", async () => {
-    const h = setup("archive");
+    const h = harness();
     const active = vi.fn(() => true);
     try {
       await h.owner.capability.run("archive", id, undefined, active);

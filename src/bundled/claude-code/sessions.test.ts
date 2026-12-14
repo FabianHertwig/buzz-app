@@ -50,6 +50,8 @@ function sessions(
     launched: Promise<void>;
     /** Holds each process's `initialize` write, as a stalled pipe would. */
     initialized: Promise<void>;
+    /** Holds each process's kill, as a slow exit would. */
+    killing: Promise<void>;
     /** The shared spare its new conversations look for. */
     spare: Spare;
     tools: ToolServer;
@@ -79,13 +81,18 @@ function sessions(
     const started = fake.processes.at(-1);
     if (options.hold && started) started.hold = true;
     if (options.mcp && started) started.mcpServers = options.mcp.statuses;
-    const { initialized } = options;
-    if (!initialized) return process;
+    const { initialized, killing } = options;
+    if (!initialized && !killing) return process;
     return process.then((host) => ({
       ...host,
       write: async (data: string) => {
-        if (data.includes('"subtype":"initialize"')) await initialized;
+        if (initialized && data.includes('"subtype":"initialize"'))
+          await initialized;
         return host.write(data);
+      },
+      kill: async () => {
+        await killing;
+        return host.kill();
       },
     }));
   };
@@ -1385,6 +1392,119 @@ it("shares a temporary metadata lookup, releases its process, and refreshes afte
   pool.reconfigure();
   expect((await pool.metadata()).model).toBe("claude-haiku-5-5");
   expect(live()).toHaveLength(0);
+  pool.dispose();
+});
+
+it("reads metadata again when settings change before Claude lists its models", async () => {
+  let release!: () => void;
+  const initialized = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { pool, claudes, setModel } = sessions({ initialized });
+  const result = pool.metadata();
+  await flush();
+  const [first] = claudes();
+  if (!first) throw new Error("no discovery process");
+  first.withhold = "initialize";
+  release();
+  await flush();
+  setModel("haiku");
+  pool.reconfigure();
+  const metadata = await result;
+  expect(first.killed).toBe(true);
+  expect(metadata.models).not.toHaveLength(0);
+  expect(claudes()).toHaveLength(2);
+  expect(metadata.model).toBe("claude-haiku-5-5");
+  pool.dispose();
+});
+
+it("reads a live process's metadata when the lookup it shares is stopped", async () => {
+  let release!: () => void;
+  const initialized = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { pool, claudes } = sessions({ initialized });
+  const first = pool.metadata();
+  await flush();
+  const [discovery] = claudes();
+  if (!discovery) throw new Error("no discovery process");
+  discovery.withhold = "initialize";
+  release();
+  await flush();
+  await pool.deliver("c/root", "hello", 1);
+  const second = pool.metadata();
+  const results = Promise.allSettled([first, second]);
+  await flush();
+  pool.reconfigure();
+  await results;
+  pool.dispose();
+  await expect(first).resolves.toMatchObject({ model: "claude-opus-5-5" });
+  await expect(second).resolves.toMatchObject({ model: "claude-opus-5-5" });
+});
+
+it("reopens a conversation whose admission check settings changed under", async () => {
+  let release!: () => void;
+  const initialized = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { pool, claudes, setModel } = sessions({ initialized });
+  const checks: (string | undefined)[] = [];
+  const admit = async () => {
+    const reading = pool.metadata();
+    if (!checks.length) {
+      await flush();
+      setModel("haiku");
+      pool.reconfigure();
+    }
+    const { models, model } = await reading;
+    checks.push(model);
+    if (!models.length) throw new Error("Couldn't check the effort");
+  };
+  const delivered = pool.deliver("c/root", "hello", 1, { admit });
+  await flush();
+  const [first] = claudes();
+  if (!first) throw new Error("no conversation process");
+  first.withhold = "initialize";
+  release();
+  await expect(delivered).resolves.toMatchObject({ ok: true });
+  expect(first.killed).toBe(true);
+  expect(first.prompts).toHaveLength(0);
+  expect(claudes().at(-1)?.prompts).toEqual(["hello"]);
+  expect(checks.at(-1)).toBe("claude-haiku-5-5");
+  pool.dispose();
+});
+
+it("settles an admission whose process keeps exiting before Claude lists its models", async () => {
+  const { pool, claudes } = sessions();
+  const admit = async () => {
+    const process = claudes().at(-1);
+    process?.exit(1, "bad flag\n");
+    const { models } = await pool.metadata();
+    if (!models.length) throw new Error("Couldn't check the effort");
+  };
+  await expect(
+    pool.deliver("c/root", "hello", 1, { admit }),
+  ).resolves.toMatchObject({ ok: false, undelivered: true });
+  expect(claudes().length).toBeLessThan(10);
+  pool.dispose();
+});
+
+it("reads metadata again when settings change while its lookup stops", async () => {
+  let release!: () => void;
+  const killing = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const { pool, claudes, setModel } = sessions({ killing });
+  const result = pool.metadata();
+  await flush(10);
+  const [first] = claudes();
+  if (!first) throw new Error("no discovery process");
+  expect(first.killed).toBe(false);
+  setModel("haiku");
+  pool.reconfigure();
+  release();
+  await expect(result).resolves.toMatchObject({ model: "claude-haiku-5-5" });
+  expect(claudes()).toHaveLength(2);
   pool.dispose();
 });
 

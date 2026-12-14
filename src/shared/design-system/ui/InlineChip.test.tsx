@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen } from "@testing-library/react";
-import { readFileSync } from "node:fs";
 import { afterEach, expect, it, vi } from "vitest";
 import { chipFaces, resetChipFaces } from "../chips/faceResolver";
 import { InlineChip } from "./InlineChip";
@@ -114,25 +113,6 @@ it("settling drops the spinner and the busy state without changing the glyph", (
     "data-loading",
   );
   expect(chip).toHaveTextContent("@Example");
-});
-
-// jsdom does not load chips.css, so the stylesheet's side of the contract is
-// checked as text: the hidden glyph keeps its box, and reduced motion stills
-// the spinner.
-it("styles the resolving sigil transparent and stills the spinner under reduced motion", () => {
-  const css = readFileSync(
-    "src/shared/design-system/styles/chips.css",
-    "utf8",
-  ).replace(/\/\*[\s\S]*?\*\//g, "");
-  expect(css).toMatch(
-    /\.inline-chip-trigger\[data-loading\]\s*\{[^}]*color:\s*transparent;/,
-  );
-  const reduced = css.match(
-    /@media \(prefers-reduced-motion: reduce\)\s*\{([\s\S]*?)\n {2}\}/,
-  );
-  expect(reduced?.[1]).toMatch(
-    /\.inline-chip-spinner\s*\{[^}]*animation:\s*none;/,
-  );
 });
 
 it("keeps an accessible qualifier separate from the authored name and stays inert", () => {

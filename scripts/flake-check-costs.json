@@ -2,9 +2,6 @@
   "runs": ["41990511962", "41980968364", "41979442279"],
   "browser": {
     "tests/browser/account-profile.spec.mjs": {
-      "account menu choices remain reachable across themes, widths and enlarged text": [
-        13.9, 26.2
-      ],
       "profile Settings opens after a failed connection": [3.7, 13.5]
     },
     "tests/browser/activity-groups.spec.mjs": {
@@ -13,9 +10,6 @@
       ],
       "activity details keep readable text through both handoffs and survive new updates": [
         6.7, 8.4
-      ],
-      "fractional activity heights never rebound and detail collapse keeps its width": [
-        8.3, 6.2
       ]
     },
     "tests/browser/activity-lifecycle.spec.mjs": {
@@ -36,15 +30,6 @@
       "working reply returns focus to the originating sidebar row": [12.5, 40.4]
     },
     "tests/browser/agent-activity-overhaul.spec.mjs": {
-      "Activity alignment for incoming messages › activity follows the bubble edge in channels and threads": [
-        6, 10.8
-      ],
-      "Activity alignment for outgoing messages › activity follows the bubble edge in channels and threads": [
-        6, 10.3
-      ],
-      "activity avatar stack stays one height with overflow at every supported width": [
-        7.4, 14.6
-      ],
       "message activity opens a grouped preview and the agent's profile without losing the thread": [
         20.9, 41.1
       ],
@@ -55,12 +40,6 @@
     "tests/browser/agent-activity.spec.mjs": {
       "channel activity consumes telemetry, opens each agent's profile, and resets on disable": [
         19.3, 36.7
-      ],
-      "channel activity control fits wide and narrow layouts in dark": [
-        8.9, 16.1
-      ],
-      "channel activity control fits wide and narrow layouts in light": [
-        8.8, 17.4
       ],
       "mention picker demands the relay's protected archive snapshot": [
         3.5, 6.3
@@ -84,52 +63,20 @@
         3.2, 2.6
       ]
     },
-    "tests/browser/agent-avatar-edit.spec.mjs": {
-      "avatar editing shares the creation picker in responsive dialogs": [
-        8.6, 21.9
-      ]
-    },
-    "tests/browser/agent-avatar.spec.mjs": {
-      "agent initials retain shared avatar typography at DM and chat sizes": [
-        1.3, 1.6
-      ],
-      "cached agent artwork is visible immediately when avatars remount": [
-        1.3, 1.6
-      ]
-    },
     "tests/browser/agent-creation-review.spec.mjs": {
-      "agent creation waits for owner review in the existing editable form": [
-        3.3, 6.4
-      ],
       "failed agent creation keeps its error above sticky actions and allows retry": [
         2.6, 3.7
-      ]
-    },
-    "tests/browser/agent-harness-menu.spec.mjs": {
-      "hosted harness help consumes Escape before its menu after pointer entry": [
-        3.1, 4.5
-      ],
-      "local harness help consumes Escape before its menu after pointer entry": [
-        2.8, 4.3
       ]
     },
     "tests/browser/agent-library.spec.mjs": {
       "agent cards expose selection and creation preserves focus and avatar choices": [
         7.5, 10.1
       ],
-      "card model and effort labels do not overlap": [6, 5.4],
-      "long memory labels truncate within the agent pane": [3.9, 3.7],
       "opening Save keeps the active textarea line above the footer": [
         4.8, 5.4
       ],
       "owner profile keeps its pane and caret stable during inline name editing": [
         3.2, 6.6
-      ],
-      "scaled import controls keep pointer actions on their own agent": [
-        10.4, 13.9
-      ],
-      "settings footer opens and closes gradually without moving editing focus": [
-        2.7, 4
       ],
       "shared settings help and tab discards keep Memory scope clear": [4.2, 9],
       "team imports explain scope before running and restore the trigger on cancellation": [
@@ -139,19 +86,6 @@
     "tests/browser/agent-search-chat.spec.mjs": {
       "search opens a new Solo chat with one of the viewer's agents": [3.7, 5.7]
     },
-    "tests/browser/agent-share-card.spec.mjs": {
-      "the export card fits whole at 1280×900": [1.2, 7.1],
-      "the export card fits whole at 480×640": [1.1, 3.7],
-      "the export card fits whole at 600×600 with enlarged text": [1.1, 2.6],
-      "the export card fits whole at 600×600 with enlarged text after a save fails": [
-        1.2, 2.7
-      ]
-    },
-    "tests/browser/agent-update-review.spec.mjs": {
-      "agent changes wait for owner review in the agent's own settings form": [
-        6.5, 4.5
-      ]
-    },
     "tests/browser/appearance.spec.mjs": {
       "Appearance changes and restores both modes, shared keyboard controls, dialogs and narrow layout": [
         20.2, 38.9
@@ -159,13 +93,9 @@
       "System appearance follows computer changes and keeps the selected choice after reload": [
         11.1, 18.6
       ],
-      "compiled host preserves compatibility utility meanings": [8.6, 16.2],
       "production startup owns keyboard modality": [4.8, 5.9],
       "saved dark document paints before the application module is allowed to execute": [
         4.6, 5.8
-      ],
-      "saved vibe levels cannot tint the shell after choosing an accent or reloading": [
-        12.7, 22.6
       ],
       "storage denial is visible and retryable; another window updates a live conversation without remount": [
         14.8, 23.4
@@ -174,13 +104,7 @@
     "tests/browser/apps-panel.spec.mjs": {
       "Apps keeps its last native URL after Cordis rerenders and pool eviction": [
         2.1, 2.1
-      ],
-      "hover hints stay readable beside an app (dark, 260px)": [3.4, 3.4],
-      "hover hints stay readable beside an app (dark, 420px)": [3.4, 3.6],
-      "hover hints stay readable beside an app (dark, 720px)": [3.4, 3.3],
-      "hover hints stay readable beside an app (light, 260px)": [3.3, 3.8],
-      "hover hints stay readable beside an app (light, 420px)": [3.1, 3.4],
-      "hover hints stay readable beside an app (light, 720px)": [3.1, 3.3]
+      ]
     },
     "tests/browser/artifact-storage.spec.mjs": {
       "aborts page and progress commits when the owner closes": [0.3, 0.4],
@@ -226,28 +150,12 @@
         1.5, 2.2
       ]
     },
-    "tests/browser/audio-attachment.spec.mjs": {
-      "audio attachment errors keep the warning treatment in light and dark": [
-        9.9, 4.3
-      ],
-      "audio controls fit regular and narrow message widths": [2.1, 1.6],
-      "audio scrubber previews the hovered time without seeking": [2.6, 2.1]
-    },
     "tests/browser/avatar-edit.spec.mjs": {
       "avatar custom spectrum supports dragging, keyboard hue and return focus": [
         5.2, 4.6
       ],
-      "avatar image controls retain their hover fill and accessible URL label": [
-        7, 2.8
-      ],
       "avatar picker previews pointer selections and respects reduced motion": [
         4.9, 4.3
-      ],
-      "custom color and footer resize together without reversing direction": [
-        3.2, 3.1
-      ],
-      "emoji avatar artwork is centered and sized for faces, symbols, and joined glyphs": [
-        2.2, 1.5
       ],
       "emoji picker load failure fits above the footer and retries on reopen": [
         5.2, 3.8
@@ -259,22 +167,6 @@
         1.8, 3.6
       ]
     },
-    "tests/browser/avatar-shapes.spec.mjs": {
-      "representative avatars preserve identity, inset artwork and profile controls": [
-        6.6, 11.3
-      ]
-    },
-    "tests/browser/bestie-tab.spec.mjs": {
-      "The bestie Bestie tab fits the side panel at every width and text size": [
-        2.5, 3.4
-      ],
-      "The edited Bestie tab fits the side panel at every width and text size": [
-        2.4, 2.6
-      ],
-      "The former Bestie tab fits the side panel at every width and text size": [
-        2.2, 2.2
-      ]
-    },
     "tests/browser/builderlab-session.spec.mjs": {
       "a late failed login response cannot overwrite another page's pending login": [
         16, 20.7
@@ -282,9 +174,6 @@
       "a login POST rejected before broker admission recovers and can be retried": [
         7.8, 7.8
       ]
-    },
-    "tests/browser/builtin-conversation.spec.mjs": {
-      "old disabled flags cannot hide built-in emoji or mentions": [6.9, 13.4]
     },
     "tests/browser/buzz-links.spec.mjs": {
       "Buzz channel and message links render, reveal verified targets, and preserve navigation history": [
@@ -327,17 +216,6 @@
       ],
       "Canvas reconciliation preserves focus: saved": [4.3, 9.8]
     },
-    "tests/browser/channel-access-layout.spec.mjs": {
-      "access rejected feedback stays full-width below the policy row": [
-        6.8, 12.5
-      ],
-      "access uncertain feedback stays full-width below the policy row": [
-        6.8, 13.6
-      ],
-      "general access starts the member list and footer actions stay reachable with enlarged text": [
-        15.5, 28.5
-      ]
-    },
     "tests/browser/channel-archive-delete-pane.spec.mjs": {
       "management archive › cancels to its pane trigger, reports pending in a toast, and preserves the confirmed destination on reload": [
         14.7, 22.6
@@ -353,9 +231,6 @@
       ]
     },
     "tests/browser/channel-completion.spec.mjs": {
-      "channel completion finds an open channel the viewer has not joined": [
-        10.9, 10.9
-      ],
       "channel completion preserves native editing, focus, popup geometry and signed send/reply content": [
         18, 18.8
       ]
@@ -436,8 +311,6 @@
       "identity menus preserve modal focus and addition returns focus only to its owner": [
         3.6, 3.9
       ],
-      "initial member spinner preserves list geometry at 1280px": [1.4, 1.4],
-      "initial member spinner preserves list geometry at 390px": [0.8, 1.3],
       "large known-agent searches mount only the first invitation page": [
         14.2, 19.5
       ],
@@ -453,7 +326,6 @@
       "member identity filter sits inside search and preserves modal focus": [
         14.9, 18.7
       ],
-      "member identity geometry and separate addition focus": [3.4, 5.3],
       "member menus toggle and dismiss through shared owners": [2.1, 3.5],
       "member search reuses unchanged rows and owner observations": [4.2, 5.2],
       "multiword candidate Add actions stay clickable": [8, 9.2],
@@ -633,9 +505,6 @@
       "a typed fence opens a code block at once, and the block sends fenced": [
         4.7, 4.3
       ],
-      "caret keys at the end of a composed message never insert a character": [
-        5.5, 5.2
-      ],
       "caret keys at the end of a composed message never insert a character, and a caret key reported as a control character still moves the caret": [
         5.1, 4.4
       ],
@@ -645,9 +514,6 @@
       ],
       "native code corrections preserve explicit mode but clearing the span exits it": [
         5.1, 4.5
-      ],
-      "sent spoilers hide content and links behind a keyboard-accessible reduced-motion sparkle": [
-        4.2, 5.6
       ],
       "typed lists use Enter to split and exit, preserve mentions and send by button": [
         4.5, 5.1
@@ -666,7 +532,6 @@
         1.3, 1.4
       ],
       "Solo choice purge waits for already queued saves": [1.7, 1.7],
-      "Solo first-send choices stay selected until explicit reset": [2.8, 4.3],
       "Solo model persistence shares storage and lock ownership across pages": [
         5.7, 5.9
       ],
@@ -685,19 +550,11 @@
       "a triple-clicked heading message pastes into the current line": [
         3.8, 6.6
       ],
-      "external linked text stays linked in the composer and sent message": [
-        3.7, 5.4
-      ],
-      "pasting a URL over selected text links it in the composer and sent message": [
-        4.5, 6.4
-      ],
       "pasting copied messages into the composer restores chips, the recipient and links": [
         6.2, 11.7
       ]
     },
     "tests/browser/composer-recipients.spec.mjs": {
-      "recipient replacement keeps explicitly disabled bold typing": [4.5, 4.6],
-      "recipient replacement keeps explicitly enabled bold typing": [5.1, 4.9],
       "recipient replacement preserves native selection, formatting, focus and undo": [
         6.4, 6
       ]
@@ -707,11 +564,6 @@
         4.2, 7.1
       ],
       "a failed resource check keeps focus in the picker": [3.9, 6.2]
-    },
-    "tests/browser/conversation-name.spec.mjs": {
-      "a long channel name truncates beside a full-size icon in Activity": [
-        0.6, 0.8
-      ]
     },
     "tests/browser/conversation.spec.mjs": {
       "independent packed author consumer and native-installed contribution survive removal, replacement and retarget": [
@@ -774,20 +626,8 @@
       "GitHub API errors offer prominent external opening before retry": [
         4.8, 8
       ],
-      "GitHub object identities use their intended artwork at one size": [
-        4.3, 7.2
-      ],
-      "GitHub owns status mappings while shared colors and accent stay independent": [
-        6.2, 13.3
-      ],
       "PR Last updated remains relative in the built pane beside its checklist": [
         3.9, 7.7
-      ],
-      "PR state, changes and branch links use shared roles in both themes": [
-        5.8, 10.2
-      ],
-      "message link context menus bypass the pane and return keyboard focus": [
-        5.6, 9.7
       ],
       "unhandled links open externally and disabling GitHub restores the fallback": [
         9.8, 20.7
@@ -827,16 +667,8 @@
       ]
     },
     "tests/browser/gallery-theme.spec.mjs": {
-      "an open image gallery follows host appearance while retaining its dark stage": [
-        17, 39.9
-      ],
       "primary gallery keeps hidden media and keyboard navigation through thread retry": [
         3.9, 8.3
-      ]
-    },
-    "tests/browser/gif-presentation.spec.mjs": {
-      "sent images and extensionless GIFs keep full frames with captions and multiple attachments": [
-        8.5, 10.3
       ]
     },
     "tests/browser/gifs.spec.mjs": {
@@ -870,9 +702,6 @@
         4, 9.1
       ]
     },
-    "tests/browser/github-metadata.spec.mjs": {
-      "PR metadata wraps into readable rows at enlarged text size": [3.7, 6.3]
-    },
     "tests/browser/global-search.spec.mjs": {
       "a resting pointer does not steal the typed selection when results move under it": [
         2.3, 5
@@ -904,9 +733,6 @@
       "search arrows traverse the conversation action and recent activity, Enter opens and Escape restores focus": [
         3.1, 5
       ]
-    },
-    "tests/browser/goose-model-row.spec.mjs": {
-      "a long goose model name stays inside its Settings row": [0.7, 1.1]
     },
     "tests/browser/hidden-conversation-retry.spec.mjs": {
       "hidden-conversation exhaustion exposes the existing action and manual retry recovers": [
@@ -985,9 +811,6 @@
       "Huddle chat expands beside the call and stays separate from Live transcript": [
         5.3, 5.2
       ],
-      "accepting preserves both request avatars until connected, then moves them into the call": [
-        5.2, 4.8
-      ],
       "active chat has a split Huddle menu for members and a join-path link": [
         5.4, 6.9
       ],
@@ -1019,9 +842,6 @@
       ],
       "lifecycle read errors preserve Join and later View for active calls": [
         3.1, 3.4
-      ],
-      "live participant avatars enter on top and reflow without growing the shell": [
-        4.2, 5.3
       ],
       "long caller names keep compact request controls inside the shell": [
         10.1, 6.8
@@ -1168,13 +988,6 @@
     "tests/browser/inbox-reading.spec.mjs": {
       "Inbox DM composer focus reads a visible peer arrival after dwell without reselecting": [
         4.5, 7.6
-      ]
-    },
-    "tests/browser/inbox-refresh-layout.spec.mjs": {
-      "Inbox refresh status preserves layout at 1280px": [4, 6.8],
-      "Inbox refresh status preserves layout at 280px": [4, 5.1],
-      "narrow enlarged-text rows overlay Archive without erasing their labels": [
-        4.1, 10.9
       ]
     },
     "tests/browser/inbox-restoration.spec.mjs": {
@@ -1348,23 +1161,11 @@
       "the published-activity tab shows turns its agent published": [4.7, 6.2]
     },
     "tests/browser/media-controls.spec.mjs": {
-      "file previews keep dark stage colors when host appearance changes": [
-        5.1, 9.8
-      ],
       "image review keeps its header and controls usable across panel widths": [
         5.4, 7.1
       ],
       "media popovers support hover and keyboard without stealing playback focus": [
         8.2, 10.4
-      ],
-      "mute glides the volume knob and keyboard changes stay immediate": [
-        5.2, 6.3
-      ],
-      "narrow image comments slide downward while retaining their full width": [
-        3.9, 5.4
-      ],
-      "narrow video comments slide downward while retaining their full width": [
-        6.1, 5.9
       ],
       "narrow video thumbnails keep play clear of the progress controls": [
         3.7, 5
@@ -1426,9 +1227,6 @@
       "a selection that starts at a mention paints only its own range (one-word labels)": [
         8.1, 8.1
       ],
-      "composer code and recipient fills remain distinct in both themes": [
-        9.8, 10.7
-      ],
       "keyboard and pointer selection cross a mention as one unit in both directions (a label with a space)": [
         9.1, 8.5
       ],
@@ -1473,7 +1271,6 @@
       "keyboard search covers a toolbar under the pointer and restores its actions": [
         3.3, 10.6
       ],
-      "long bubbles expand to 32px before the opposite avatar": [3.8, 7.1],
       "menus keep their actions showing; pickers and dialogs cover them": [
         5.1, 18.9
       ],
@@ -1512,37 +1309,10 @@
       ],
       "touch › opens the message menu without hover": [2.8, 5.1]
     },
-    "tests/browser/message-avatar-stacking.spec.mjs": {
-      "later reply avatars stack above earlier avatars": [3.9, 5.8]
-    },
-    "tests/browser/message-content-polish.spec.mjs": {
-      "file anchors and native download buttons stay readable and keyboard reachable": [
-        4.9, 6.9
-      ],
-      "long links wrap inside their bubble in a narrow pane": [2.6, 3.3],
-      "message references and inset surfaces remain legible in dark": [8, 11.1],
-      "message references and inset surfaces remain legible in light": [
-        7.9, 11.9
-      ],
-      "reactions under an unboxed own table stay contained and readable": [
-        8.3, 8.6
-      ],
-      "standalone table and diff hover stays transparent in dark": [2.8, 3.5],
-      "standalone table and diff hover stays transparent in light": [3.5, 3.2]
-    },
-    "tests/browser/message-delivery-polish.spec.mjs": {
-      "app delivery › delivery Retry fits the app at enlarged text sizes": [
-        17.3, 26.1
-      ],
-      "delivery Retry explains its state on hover and focus": [7.6, 27.5]
-    },
     "tests/browser/message-edit.spec.mjs": {
       "Cmd+Up edits in the existing composer and restores native focus, draft history and attachments": [
         15.9, 12.9
       ]
-    },
-    "tests/browser/message-gallery-polish.spec.mjs": {
-      "layout message presentation": [4.5, 6.2]
     },
     "tests/browser/message-management.spec.mjs": {
       "DM menus edit own messages but never expose destructive actions for peers": [
@@ -1638,20 +1408,11 @@
         4.6, 4.3
       ],
       "destination previews yield to modals they are outside": [4.2, 4],
-      "enlarged media review reflows comments and keeps playback controls reachable": [
-        7.6, 9.1
-      ],
       "focused actions follow sibling growth and shrinkage without scrolling": [
         4, 3.1
       ],
       "reaction previews and the inline picker do not reveal message hover actions": [
         6.7, 7
-      ],
-      "resolved chip previews fit narrow, intermediate and wide themed views": [
-        5.4, 3.8
-      ],
-      "unavailable dark media review keeps Retry readable in a light host": [
-        3.4, 2.8
       ],
       "video speed options escape the thread and restore focus after selection and Escape": [
         7.1, 8.9
@@ -1672,9 +1433,6 @@
       "inline video controls follow playback, hover and keyboard focus": [
         13.7, 9.3
       ],
-      "media review chrome follows host colors while stage controls stay dark": [
-        12, 9.2
-      ],
       "media review completions stay visible and preserve modal keyboard ownership": [
         11.4, 11.7
       ],
@@ -1694,9 +1452,6 @@
       "mocked native IPC admission and uncertain delivery survive page reload without the broker": [
         8, 7.1
       ]
-    },
-    "tests/browser/model-picker-row.spec.mjs": {
-      "a Model preference row aligns its trigger with sibling rows": [0.5, 0.7]
     },
     "tests/browser/navigation-authority.spec.mjs": {
       "a static pending page retains authority across a relay reconnect": [
@@ -1736,12 +1491,6 @@
       "Move conversation saves a DM in a section and restores it there after reload": [
         8.5, 11.4
       ]
-    },
-    "tests/browser/navigation-group-icons.spec.mjs": {
-      "group icons resolve custom media without overlapping labels, and the move dialog fits narrow widths": [
-        4.5, 7.9
-      ],
-      "section labels fade on overflow and recover when widened": [4.4, 10.3]
     },
     "tests/browser/navigation-group-order.spec.mjs": {
       "dragging a group header moves the whole group, keeps its state, and persists": [
@@ -1898,21 +1647,9 @@
       "community picker stays available across pages and restores focus after joining": [
         8.5, 11.2
       ],
-      "hovering a sidebar row inks only that row, not its siblings": [
-        4.9, 10.4
-      ],
       "invalid saved sidebar fields fall back": [7.7, 9.8],
       "navigation reveals the current sidebar entry without moving a visible one": [
         7.5, 16.6
-      ],
-      "rail loads relay-owned image icons for inactive communities without acquiring sessions": [
-        4.6, 6.2
-      ],
-      "scope indicator › scope selection follows sidebar resize at normal and enlarged text": [
-        6, 16.4
-      ],
-      "segmented selections slide but window resizing follows the selected tab immediately": [
-        5.8, 8
       ],
       "sidebar state survives Messages → Back/Forward → Messages": [6.6, 8.8],
       "sidebar state survives Messages → Settings → Messages": [5.9, 7.9],
@@ -1922,36 +1659,6 @@
     "tests/browser/navigation-sorting.spec.mjs": {
       "cold sidebar presentation › reveals saved placement and Recent together without blocking the conversation": [
         1.8, 3.9
-      ],
-      "distant channel motion › fades a distant jump at its endpoints without a long slide": [
-        3.6, 6.2
-      ],
-      "keeps a stationary selected row visible while its neighbors exchange places": [
-        3.7, 8.8
-      ],
-      "live reduced-motion preference › updates an already-mounted list when reduced motion changes": [
-        3.9, 6.3
-      ],
-      "live sidebar motion: no-preference › slides a live reorder without replacing the focused row": [
-        3.4, 8.4
-      ],
-      "live sidebar motion: reduce › slides a live reorder without replacing the focused row": [
-        2.9, 5
-      ],
-      "membership changes after layout changes › keeps retained rows still and fades additions/removals after Solo to Team": [
-        5.1, 11.3
-      ],
-      "membership changes after layout changes › keeps retained rows still and fades additions/removals after interface text size": [
-        4.5, 12.9
-      ],
-      "nearby motion after layout changes › starts a nearby reorder at the live positions after Solo to Team": [
-        3.8, 7
-      ],
-      "nearby motion after layout changes › starts a nearby reorder at the live positions after interface text size": [
-        3.6, 7.1
-      ],
-      "retargets an unfinished slide without jumping or losing focus": [
-        4.6, 7.7
       ],
       "retires Recent failures on A–Z and recovers selected ordering on retry": [
         5, 16.5
@@ -2036,17 +1743,8 @@
       "an exact linked reply stays readable when its parent is outside loaded history": [
         3.7, 7.2
       ],
-      "branch hooks land on each reply's avatar across sides and row shapes": [
-        8.7, 34.3
-      ],
-      "crowded capped branches expand once with readable actions at 1024": [
-        17.2, 39.2
-      ],
       "crowded capped branches expand once with readable actions at 1280": [
         17.5, 38.4
-      ],
-      "crowded capped branches expand once with readable actions at 1492": [
-        18.5, 42.6
       ],
       "crowded capped branches expand once with readable actions at 390": [
         17, 28.9
@@ -2060,9 +1758,6 @@
       "touch branch controls › expands with a visible touch target and removes it once open": [
         5, 7.8
       ]
-    },
-    "tests/browser/new-menu-layout.spec.mjs": {
-      "New remains clickable beside enlarged navigation filters": [3.5, 4.4]
     },
     "tests/browser/new-message-boundary.spec.mjs": {
       "keeps the first unread boundary stable through reading and live appends": [
@@ -2090,11 +1785,6 @@
         14.3, 20.2
       ],
       "profile Message opens a fresh DM and restores a hidden one": [11.9, 22.2]
-    },
-    "tests/browser/notification-settings.spec.mjs": {
-      "Notifications keeps settings separated and button labels contained at supported interface sizes": [
-        6.4, 12.2
-      ]
     },
     "tests/browser/notifications.spec.mjs": {
       "a fully visible incoming row stays quiet without publishing read intent": [
@@ -2139,9 +1829,6 @@
         0.5, 0.4
       ]
     },
-    "tests/browser/own-video.spec.mjs": {
-      "a stacked own video keeps its size without a byline": [3.4, 4.6]
-    },
     "tests/browser/owned-agent-message-deletion.spec.mjs": {
       "the verified owner confirms a NIP-09 delete for an agent message": [
         4.5, 7.4
@@ -2170,7 +1857,6 @@
       ],
       "expired QR refreshes automatically and leaving stops it": [4.8, 6.9],
       "leaving during native setup cancels its late result": [4.2, 6.5],
-      "pairing positions stay fixed across states": [7.5, 8.6],
       "phone confirmation, retry after expiry, and leaving Settings cancel the session": [
         5.8, 7.5
       ],
@@ -2183,17 +1869,8 @@
       "Messages main and secondary panels resize without resetting content": [
         3.7, 6.4
       ],
-      "Messages split opens and closes continuously and reverses without losing content": [
-        3.3, 6
-      ],
       "Workflows main and secondary panels resize without resetting content": [
         3.5, 5.9
-      ],
-      "Workflows split opens and closes continuously and reverses without losing content": [
-        3.6, 6.2
-      ],
-      "joined header seams, drag feedback, and pointer-only overlay motion": [
-        4.3, 5.4
       ]
     },
     "tests/browser/plugin-cli-reload.spec.mjs": {
@@ -2223,9 +1900,6 @@
       "Retry recovers installed activation without installing or enabling again": [
         4.4, 9.3
       ],
-      "Settings controls scale together and keep enlarged labels reachable": [
-        18.8, 54
-      ],
       "a linked preview can close during acquisition and a later link still opens": [
         2.9, 3.9
       ],
@@ -2235,8 +1909,6 @@
         19.1, 43.4
       ],
       "leaving Settings discards a late preview without installing": [3.2, 7.2],
-      "plugin deep link opens the consent flow in Dark mode": [4.7, 11.2],
-      "plugin deep link opens the consent flow in Light mode": [4.7, 11.6],
       "resizing over the catalog keeps focus in visible plugin details": [
         3.4, 9.1
       ],
@@ -2276,9 +1948,6 @@
       "profile snapshot and same-socket renewal coexist with real chat while optional response is held": [
         8.5, 12
       ],
-      "profile trigger stays transparent through hover, press, and open menu": [
-        4.4, 6.5
-      ],
       "real same-origin windows queue one publisher and transfer its Web Lock on close": [
         13.8, 16.7
       ]
@@ -2292,27 +1961,6 @@
       ],
       "production composer catalogue preserves source and controls at responsive widths": [
         4.9, 4.3
-      ]
-    },
-    "tests/browser/profile-channel-focus.spec.mjs": {
-      "profile channel focus ring paints on one row and both list boundaries": [
-        9.9, 12.2
-      ]
-    },
-    "tests/browser/profile-contrast.spec.mjs": {
-      "profile avatar and Availability stay readable through hover and press in both themes": [
-        4.7, 9.6
-      ]
-    },
-    "tests/browser/profile-verification.spec.mjs": {
-      "profile verification checkmark follows the verified full name": [
-        8.6, 9.3
-      ],
-      "profile verification checkmark follows the verified username": [7.9, 6.3]
-    },
-    "tests/browser/profiles-appearance.spec.mjs": {
-      "Profiles keeps controls contained and keyboard reachable across text size and widths": [
-        4, 8.3
       ]
     },
     "tests/browser/profiles.spec.mjs": {
@@ -2341,9 +1989,6 @@
       "profile plumbing: exact avatar/mention targets, thread enrichment, lifecycle and recovery": [
         18.9, 16.7
       ],
-      "profile preview fits enlarged text and stops its status with reduced motion": [
-        5.1, 5.6
-      ],
       "profile preview stays inside a Solo conversation beside another pane": [
         4.3, 4.1
       ],
@@ -2352,46 +1997,15 @@
       ],
       "touch member actions › keeps the ellipsis available without hover": [
         4.9, 4.3
-      ],
-      "transient profiles replace without retiring Back/Forward return paths": [
-        8.8, 6.4
-      ]
-    },
-    "tests/browser/quote-styling.spec.mjs": {
-      "sent quotes stay contained and keep their bar in forced colors": [
-        5.2, 3.3
       ]
     },
     "tests/browser/reactions-polish.spec.mjs": {
       "all reactor names wrap and remain reachable with pointer and keyboard": [
         27.2, 18.8
       ],
-      "counted reaction hover leaves the count and capsule stationary": [
-        3.7, 3
-      ],
-      "grouped reaction counts fit and preview in both themes and text sizes": [
-        5.1, 4.4
-      ],
-      "long native reactions and unavailable shortcode artwork stay inside the hit area": [
-        3, 2.4
-      ],
-      "reaction bubbles wrap, preview, toggle, and add from the inline control": [
-        8.5, 5.6
-      ],
-      "reaction control rendering › add-reaction icon stays still while neighboring emojis animate": [
-        6.1, 5.7
-      ],
-      "reaction emojis and hit areas grow together without clipping": [
-        5.5, 3.6
-      ],
-      "reaction previews center above each emoji bubble": [7.1, 5],
-      "reaction previews use the delayed first open, immediate warm switch, and reset delay": [
-        4.3, 3.1
-      ],
       "scrolling a reaction preview loads previously uncached names": [
         6.2, 3.7
       ],
-      "short bubbles keep one reaction beside the add-reaction pill": [5.5, 3],
       "short reactor lists do not add a keyboard stop": [3.9, 2.9]
     },
     "tests/browser/reactions.spec.mjs": {
@@ -2417,16 +2031,6 @@
       "relay reads recover automatically after the network returns": [
         11.1, 14.3
       ]
-    },
-    "tests/browser/reminders-layout.spec.mjs": {
-      "completion preserves section alignment and avatar opens its conversation": [
-        2.1, 2.9
-      ],
-      "pointer completion animates surviving rows in a scrolled list": [
-        0.9, 1.1
-      ],
-      "reminder rows stay readable and contained at 390px": [1.2, 1.5],
-      "reminder rows stay readable and contained at 480px": [1.2, 1.6]
     },
     "tests/browser/right-pane-dismissal.spec.mjs": {
       "Close all retires mixed active and inactive content visits": [6.6, 14.2],
@@ -2489,27 +2093,12 @@
         13.2, 21
       ]
     },
-    "tests/browser/settings-layout.spec.mjs": {
-      "hosted settings empty and setup cards fit without covering their actions": [
-        16.5, 35.9
-      ],
-      "settings empty collections › empty cards fit the settings column and their actions lead to the editor": [
-        15.7, 32.2
-      ],
-      "settings share a centered, bounded column and keep controls contained across themes and widths": [
-        40.2, 80.3
-      ]
-    },
     "tests/browser/settings-sidebar-width.spec.mjs": {
       "Settings keeps the channel sidebar width across navigation and reload": [
         9.7, 17.7
       ],
       "narrow Settings keeps the clamped channel drawer behind its modal": [
         5.3, 8.2
-      ],
-      "sidebar width survives route remounts when saving it fails": [4.4, 7.5],
-      "sidebar width updates across open windows without losing a draft": [
-        12.2, 18.2
       ]
     },
     "tests/browser/settings.spec.mjs": {
@@ -2533,15 +2122,6 @@
       "discarding community setup leaves the published profile unchanged": [
         4.5, 5.6
       ],
-      "hosted deletion keeps a foreign owner's full npub inside the dialog and notice": [
-        3.5, 4.5
-      ],
-      "hosted deletion reload keeps the UUID until an enabled manual replay": [
-        4.5, 5.1
-      ],
-      "long Settings sections end with the dialog padding at every width": [
-        3.1, 4.5
-      ],
       "narrow plugin details moves focus, skips covered rows, and restores the trigger on Escape": [
         5.8, 6.3
       ],
@@ -2550,9 +2130,6 @@
       ],
       "plugin details preserves the catalog scroll position on open and close": [
         3.5, 5.4
-      ],
-      "short narrow Settings keeps plugin copy and controls reachable at 200% interface size": [
-        5.1, 7.5
       ]
     },
     "tests/browser/shortcuts.spec.mjs": {
@@ -2603,11 +2180,6 @@
         17.3, 49.2
       ]
     },
-    "tests/browser/sidebar-headings.spec.mjs": {
-      "sidebar headings keep readable space and compact disclosure targets at enlarged sizes": [
-        8.5, 25.3
-      ]
-    },
     "tests/browser/sidebar-reveal.spec.mjs": {
       "a user scroll before a delayed entry renders keeps that position for its destination": [
         0.5, 1.1
@@ -2648,54 +2220,23 @@
       "DM hide control removes a row and a new message restores it": [
         21.3, 38.5
       ],
-      "DM preview wiring › production sidebar wires only 1:1 avatars and preserves their shape and overlap": [
-        5.2, 8.8
-      ],
       "channel establishment preserves an in-flight unread batch and its sidebar badges": [
         9.7, 14.4
       ],
       "edge controls follow scroll and reveal the nearest unread without selection or reads; focus retains existing preparation": [
         13.3, 19.2
       ],
-      "priority dots stay aligned and use the prominent mark color in both modes": [
-        9, 16.3
-      ],
       "resizing, collapsed groups and new unread evidence update only the displayed roster": [
         14.8, 36.1
-      ],
-      "session changes discard the previous sidebar targets and manual unread still participates": [
-        14.9, 27.8
       ]
     },
     "tests/browser/sidenav-polish.spec.mjs": {
       "Inbox and Bestie pages retain companion layout across navigation and resize": [
         6.9, 12.7
       ],
-      "Personal space preserves scope control and global-row geometry": [
-        3.4, 4.8
-      ],
       "Settings retains the sidebar toggle across desktop and narrow layouts": [
         6.1, 14.9
-      ],
-      "channel name fades follow renames without resizing the sidebar": [
-        4.2, 8
-      ],
-      "compact sidenav keeps its geometry across persistent page navigation": [
-        4.9, 9.1
-      ],
-      "non-ready sidebar keeps page rows and Retry reachable by pointer scrolling": [
-        4.2, 6.2
-      ],
-      "section disclosure toggles content and honors reduced motion": [
-        3.5, 6.3
-      ],
-      "shell toggle restores the shared sidebar for Channels and Agents": [
-        6.2, 13
-      ],
-      "sidebar scrollbar stays close to the divider without clipping its native thumb": [
-        2.9, 4.4
-      ],
-      "top bar swaps its pages for an overflow menu when narrow": [3.8, 7.2]
+      ]
     },
     "tests/browser/solo-chats.spec.mjs": {
       "Berd-style Solo project organization › a project retains two chats and their exact tagged drafts": [
@@ -2792,15 +2333,6 @@
       ],
       "View only channel share › shares View only links with accessible disclosure": [
         25.8, 46.6
-      ],
-      "a Solo chat link card opens the same authorized conversation in the channel side pane": [
-        4, 6.8
-      ],
-      "owned Solo invitation headings › wrapped saved-agent headings preserve keyboard reachability in dark": [
-        2.3, 5
-      ],
-      "owned Solo invitation headings › wrapped saved-agent headings preserve keyboard reachability in light": [
-        2.4, 5.5
       ]
     },
     "tests/browser/solo-workspace.spec.mjs": {
@@ -2834,9 +2366,6 @@
       "document launch uses dark background and a centered logo before React": [
         3.1, 5.5
       ],
-      "document launch uses light background and a centered logo before React": [
-        2.7, 5.5
-      ],
       "fresh roster omission removes cached conversation and its next-launch record": [
         11.6, 13.7
       ],
@@ -2864,11 +2393,6 @@
     },
     "tests/browser/tab-close-others.spec.mjs": {
       "a tab's Close other tabs keeps only that tab": [7.3, 13.8]
-    },
-    "tests/browser/terminal-motion.spec.mjs": {
-      "terminal drawer shares panel motion without delaying close or losing the session": [
-        4.7, 3.9
-      ]
     },
     "tests/browser/terminal-renderer.spec.mjs": {
       "focused terminal follows rebind, restore and reset without swallowing the chord or writing it to the shell": [
@@ -3075,8 +2599,6 @@
       "custom emoji completion keeps the large preview and caret on one line": [
         6.5, 3.4
       ],
-      "dark emoji keyboard selection is visible against its popup": [5.4, 3.7],
-      "dark mention keyboard selection is visible against its popup": [5.5, 4],
       "editable composer exposes its listbox popup relationship only while suggestions are open": [
         6.4, 3.2
       ],
@@ -3192,17 +2714,6 @@
     "tests/browser/user-status.spec.mjs": {
       "statuses edit, synchronize, clear, reject stale traffic and retain failed drafts": [
         16.2, 16.3
-      ]
-    },
-    "tests/browser/video-preview-sizing.spec.mjs": {
-      "extreme video metadata stays bounded with reachable controls and uncropped content": [
-        3.5, 3.9
-      ],
-      "portrait and tall images keep proportional bounded frames without side bars": [
-        51.6, 25.8
-      ],
-      "video-only outgoing messages keep a readable, proportional preview": [
-        4, 3.2
       ]
     },
     "tests/browser/voice-notes.spec.mjs": {
@@ -3481,7 +2992,6 @@
     "src/bundled/discovery.test.ts": 0,
     "src/bundled/emoji/CustomEmoji.test.tsx": 0.2,
     "src/bundled/emoji/CustomEmojiSettings.test.tsx": 4.5,
-    "src/bundled/emoji/EmojiPicker.appearance.test.tsx": 0.8,
     "src/bundled/emoji/EmojiPicker.requests.test.tsx": 1.3,
     "src/bundled/emoji/copy-emoji.test.ts": 0.2,
     "src/bundled/emoji/emoji-mart.test.ts": 1.4,
@@ -3567,7 +3077,6 @@
     "src/bundled/profiles/ProfilePanel.message.test.tsx": 1.6,
     "src/bundled/profiles/ProfilePanel.status.test.tsx": 2.5,
     "src/bundled/profiles/ProfilePanel.test.tsx": 2.3,
-    "src/bundled/readmes.test.ts": 0,
     "src/bundled/relay-notes/NotesPage.test.tsx": 6.5,
     "src/bundled/relay-notes/index.test.ts": 0,
     "src/bundled/relay-staff/RelayStaff.test.tsx": 45.8,
@@ -3711,7 +3220,6 @@
     "src/features/artifact-storage/service.test.ts": 0,
     "src/features/browser/BrowserHostView.test.tsx": 3,
     "src/features/browser/platform.test.ts": 0,
-    "src/features/browser/service.test.ts": 0,
     "src/features/browser/sessions.test.ts": 0.2,
     "src/features/channel-members/administration.test.ts": 2.5,
     "src/features/channel-members/members.test.ts": 14.9,
@@ -3859,7 +3367,6 @@
     "src/features/messages/TerminalMentionEdit.regression.test.tsx": 0.4,
     "src/features/messages/ThreadPanel.identity.test.tsx": 1.1,
     "src/features/messages/ThreadPanel.nesting.test.tsx": 3.4,
-    "src/features/messages/ThreadPanel.profile.test.tsx": 3.6,
     "src/features/messages/ThreadPanel.test.tsx": 4.5,
     "src/features/messages/TypingIndicator.stop.test.tsx": 1,
     "src/features/messages/TypingIndicator.test.tsx": 5.6,
@@ -4151,13 +3658,11 @@
     "src/plugins/review-access.test.ts": 0,
     "src/plugins/runtime.test.mjs": 0.1,
     "src/plugins/storage-imports.test.ts": 0,
-    "src/plugins/storage.desktop.test.ts": 0,
     "src/plugins/storage.test.ts": 0,
     "src/shared/datetime.test.ts": 0,
     "src/shared/design-system/chips/address.test.ts": 0,
     "src/shared/design-system/chips/faceResolver.test.ts": 0,
     "src/shared/design-system/overlayLayer.test.tsx": 0.9,
-    "src/shared/design-system/tokens/brand.test.ts": 0,
     "src/shared/design-system/tokens/contrast.test.mjs": 8.8,
     "src/shared/design-system/tokens/registry.test.ts": 0,
     "src/shared/design-system/ui/Avatar.lifecycle.test.tsx": 0.4,
@@ -4170,7 +3675,6 @@
     "src/shared/design-system/ui/PreferenceRow.test.tsx": 0.4,
     "src/shared/design-system/ui/RadioGroup.test.tsx": 0.4,
     "src/shared/design-system/ui/Select.test.tsx": 0.5,
-    "src/shared/design-system/ui/SidebarNavigation.test.tsx": 1.5,
     "src/shared/design-system/ui/SplitButton.test.tsx": 0.4,
     "src/shared/design-system/ui/Toast.test.tsx": 1.5,
     "src/shared/design-system/ui/Tooltip.test.tsx": 1.3,
@@ -4186,7 +3690,6 @@
     "src/shared/theme/service.test.ts": 0.1,
     "src/shared/theme/tokens.test.ts": 0.3,
     "src/shared/view-state.test.ts": 0.1,
-    "tests/fixtures/design-system/ui/BrandColors.test.ts": 0.1,
     "tests/fixtures/design-system/ui/ExamplePreview.test.ts": 0.2,
     "tests/fixtures/design-system/ui/MarkdownPage.test.ts": 0.2,
     "tests/fixtures/design-system/ui/ToastSpecimens.test.ts": 0.7,

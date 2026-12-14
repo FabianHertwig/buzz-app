@@ -27,7 +27,11 @@ const ACQUISITION_RETRY_COOLDOWN: std::time::Duration = std::time::Duration::fro
 fn transient_acquisition_failure(code: &str) -> bool {
     matches!(
         code,
-        "clock-unavailable" | "identity-unavailable" | "network-unavailable" | "network-timeout"
+        "clock-unavailable"
+            | "device-key-signing-unavailable"
+            | "identity-unavailable"
+            | "network-unavailable"
+            | "network-timeout"
     )
 }
 
@@ -643,6 +647,10 @@ impl FederatedIdentity {
                     if !state.closed && state.snapshot.revision == revision {
                         if failure.session_denied {
                             self.signal(super::SessionChange::Expired);
+                            let reason = super::denial_reason(&session.record);
+                            let code = (reason == super::endings::Reason::EndedByServer)
+                                .then_some(failure.code);
+                            state.ending = Some(super::Ended::of(&session, reason, code));
                             let retired = self.retire_state(
                                 &mut state,
                                 Status::ReauthenticationRequired,
@@ -857,7 +865,7 @@ impl FederatedIdentity {
             .ok_or("unconfigured")?
             .endpoint("/v1/identity/assertions");
         let client = protocol::client()?;
-        let payload = format!("{:x}", Sha256::digest(body.as_bytes()));
+        let payload = hex::encode(Sha256::digest(body.as_bytes()));
         // Every transmitted attempt carries its own proof: the issuer accepts
         // each proof once, so a retry resending one would be refused as a
         // replay. The nonce keeps two attempts in one second distinct.
@@ -898,10 +906,17 @@ impl FederatedIdentity {
         }
         let proof = &proof;
         let (issued, request_start): (Issued, _) = protocol::json_with(move || async move {
-            Ok(client
-                .post(endpoint.clone())
-                .bearer_auth(token)
-                .header("Nostr-Authorization", proof().await?)
+            let proof = proof().await?;
+            // The proof binds this session's token; a session replaced since
+            // the call started refuses instead of sending the new one.
+            let (auth, current) = self.authorization().ok_or("session-changed")?;
+            if current != revision || auth.token.as_str() != token {
+                return Err("session-changed".into());
+            }
+            Ok(auth
+                .authorize(client.post(endpoint.clone()), "POST", endpoint)
+                .await?
+                .header("Nostr-Authorization", proof)
                 .header("Content-Type", "application/json")
                 .body(body.clone()))
         })
@@ -950,7 +965,8 @@ impl FederatedIdentity {
 /// not retried automatically; the refusal stands for its session revision,
 /// viewer and relay until one of them changes or the app restarts. A 401
 /// `invalid_grant` decodes as `grant-refused`; on this route it is an
-/// undefined 401 code, so it is terminal too (NIP-FA).
+/// undefined 401 code, so it is terminal too (NIP-FA). A failure to sign
+/// here is not the issuer's answer and is retried (`transient_acquisition_failure`).
 fn refused(failure: &Failure) -> bool {
     matches!(
         failure.code,
@@ -958,11 +974,14 @@ fn refused(failure: &Failure) -> bool {
             | "authorization-denied"
             | "binding-mismatch"
             | "clock-skew"
+            | "fresh-authentication-required"
             | "grant-refused"
+            | "invalid-dpop-proof"
             | "invalid-proof"
             | "invalid-response"
             | "invalid-assertion"
             | "response-too-large"
+            | "sign-in-again"
     )
 }
 fn validate_jwt(
@@ -1696,6 +1715,56 @@ mod tests {
         assert_eq!(requests.load(Ordering::SeqCst), 2);
     }
     #[tokio::test]
+    async fn human_issuance_retry_after_lost_response_signs_a_new_body_bound_proof() {
+        use super::super::tests::{adapter_with_status, at_adapter, Memory};
+        let identity = IdentityHost::fixture();
+        let viewer = identity.viewer().await.unwrap();
+        let relay = "wss://relay.example:8443";
+        let minted = now().unwrap() as u64;
+        let expires = minted + 86400;
+        let (base, server) = adapter_with_status(vec![
+            (0, serde_json::json!({})),
+            (200, serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})),
+        ]).await;
+        let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
+        host.issue(
+            &identity,
+            relay,
+            &viewer,
+            &host.snapshot().revision,
+            "fixture-session-token",
+            expires + 100,
+        )
+        .await
+        .unwrap();
+        let seen = server.await.unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(seen[0].body, seen[1].body);
+        let events: Vec<nostr::event::Event> = seen
+            .iter()
+            .map(|wire| {
+                let header = &wire
+                    .headers
+                    .iter()
+                    .find(|(name, _)| name == "nostr-authorization")
+                    .unwrap()
+                    .1;
+                serde_json::from_slice(
+                    &STANDARD
+                        .decode(header.strip_prefix("Nostr ").unwrap())
+                        .unwrap(),
+                )
+                .unwrap()
+            })
+            .collect();
+        for event in &events {
+            event.verify().unwrap();
+        }
+        assert_ne!(events[0].id, events[1].id);
+    }
+
+    #[tokio::test]
     async fn issuance_wire_has_separate_session_and_body_bound_same_key_nostr_proof() {
         use super::super::tests::{adapter, at_adapter, Memory};
         let identity = IdentityHost::fixture();
@@ -1706,6 +1775,7 @@ mod tests {
         let (base,server)=adapter(vec![serde_json::json!({"assertion":jwt(&viewer,relay,minted,expires),"nostr_pubkey":viewer,"expires_at":expires})]).await;
         let endpoint = format!("{base}/v1/identity/assertions");
         let host = at_adapter(Arc::new(Memory::default()), base);
+        host.install_session(&mut host.state(), super::super::tests::record());
         let assertion = host
             .issue(
                 &identity,
@@ -1757,10 +1827,7 @@ mod tests {
             serde_json::json!([
                 ["u", endpoint],
                 ["method", "POST"],
-                [
-                    "payload",
-                    format!("{:x}", Sha256::digest(expected.as_bytes()))
-                ]
+                ["payload", hex::encode(Sha256::digest(expected.as_bytes()))]
             ])
             .as_array()
             .unwrap()[..]
@@ -2026,33 +2093,52 @@ mod tests {
     #[tokio::test]
     async fn a_manual_retry_asks_again_after_a_cached_refusal() {
         use super::super::tests::{adapter_with_status, at_adapter, Memory};
-        let denied = serde_json::json!({"error":"authorization_denied"});
-        let (base, server) = adapter_with_status(vec![(403, denied.clone()), (403, denied)]).await;
-        let host = at_adapter(Arc::new(Memory::default()), base);
-        signed_in(&host);
-        let identity = IdentityHost::fixture();
-        let relay = "wss://relay.example";
-        host.discovered(relay, true);
-        let url = Url::parse(relay).unwrap();
-        let ask = || async {
-            host.assertion_for_relay(&identity, &url)
+        for (status, error, code) in [
+            (403, "authorization_denied", "authorization-denied"),
+            (400, "invalid_grant", "sign-in-again"),
+            (401, "invalid_dpop_proof", "invalid-dpop-proof"),
+            (
+                401,
+                "fresh_authentication_required",
+                "fresh-authentication-required",
+            ),
+        ] {
+            let denied = serde_json::json!({ "error": error });
+            let (base, server) =
+                adapter_with_status(vec![(status, denied.clone()), (status, denied)]).await;
+            let host = at_adapter(Arc::new(Memory::default()), base);
+            signed_in(&host);
+            let identity = IdentityHost::fixture();
+            let relay = "wss://relay.example";
+            host.discovered(relay, true);
+            let url = Url::parse(relay).unwrap();
+            let ask = || async {
+                host.assertion_for_relay(&identity, &url)
+                    .await
+                    .err()
+                    .as_deref()
+                    .map(str::to_owned)
+            };
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // Another community's retry, or an automatic one, repeats the refusal.
+            host.forget_refusals("wss://other.example");
+            assert_eq!(ask().await.as_deref(), Some(code));
+            // This community's manual retry asks the issuer again, once.
+            host.forget_refusals(relay);
+            assert_eq!(ask().await.as_deref(), Some(code));
+            assert_eq!(ask().await.as_deref(), Some(code));
+            let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
                 .await
-                .err()
-                .as_deref()
-                .map(str::to_owned)
-        };
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        // Another community's retry, or an automatic one, repeats the refusal.
-        host.forget_refusals("wss://other.example");
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        // This community's manual retry asks the issuer again, once.
-        host.forget_refusals(relay);
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        assert_eq!(ask().await.as_deref(), Some("authorization-denied"));
-        let served = tokio::time::timeout(std::time::Duration::from_secs(5), server)
-            .await
-            .expect("the manual retry asks the issuer again");
-        assert_eq!(served.unwrap().len(), 2);
+                .expect("the manual retry asks the issuer again");
+            assert_eq!(served.unwrap().len(), 2, "{code}");
+        }
+    }
+
+    #[test]
+    fn a_local_signing_failure_is_retried_not_cached_as_a_refusal() {
+        let failure = Failure::from("device-key-signing-unavailable");
+        assert!(transient_acquisition_failure(failure.code));
+        assert!(!refused(&failure));
     }
 
     #[tokio::test]
@@ -2410,7 +2496,8 @@ mod tests {
     /// A session past its fixed lifetime still signs out: the request goes
     /// unsigned, so the relay's refusal reads as sign-in required.
     #[tokio::test]
-    async fn an_expired_session_still_signs_out() {
+    async fn an_expired_session_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
         use super::super::tests::{host, record, Memory};
         let store = Arc::new(Memory::default());
         let mut expired = record();
@@ -2433,12 +2520,14 @@ mod tests {
         assert_eq!(unsigned.refusal(401), Some(SIGNED_OUT));
         let snapshot = host.snapshot();
         assert!(snapshot.status == Status::ReauthenticationRequired);
+        assert_eq!(snapshot.endings.last().unwrap().reason, Reason::Expired);
         assert!(store.raw.lock().unwrap().is_none());
     }
     /// The issuer ending the session still signs out, whatever this device
-    /// last saw.
+    /// last saw, and the ending names the server.
     #[tokio::test]
-    async fn a_session_the_server_ended_still_signs_out() {
+    async fn a_session_the_server_ended_still_signs_out_and_says_why() {
+        use super::super::endings::Reason;
         use super::super::tests::{adapter_with_status, at_adapter, record, Memory};
         let store = Arc::new(Memory::default());
         *store.raw.lock().unwrap() = Some(record().raw.clone());
@@ -2453,6 +2542,9 @@ mod tests {
         let snapshot = host.snapshot();
         assert!(snapshot.status == Status::ReauthenticationRequired);
         assert_eq!(snapshot.failure, Some("reauthentication-required"));
+        let ending = snapshot.endings.last().unwrap();
+        assert_eq!(ending.reason, Reason::EndedByServer);
+        assert_eq!(ending.failure.as_deref(), Some("reauthentication-required"));
         assert!(store.raw.lock().unwrap().is_none());
         server.await.unwrap();
     }

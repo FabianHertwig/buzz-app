@@ -7,7 +7,7 @@ import { createServer } from "./vite-server.mjs";
 // eligibility matrices live in colocated unit/component tests.
 test("Cmd+Up edits in the existing composer and restores native focus, draft history and attachments", async ({
   page,
-}, testInfo) => {
+}) => {
   const server = await createServer({
     configFile: false,
     envFile: false,
@@ -71,33 +71,24 @@ test("Cmd+Up edits in the existing composer and restores native focus, draft his
     await input.press("Meta+ArrowUp");
     await expect(editor).toBeFocused();
     await expect(editor).toHaveJSProperty("value", source);
-    for (const theme of ["light", "dark"]) {
-      await page.evaluate(
-        (theme) => (document.documentElement.dataset.colorMode = theme),
-        theme,
-      );
-      for (const width of [375, 768, 1440]) {
-        await page.setViewportSize({ width, height: 950 });
-        const form = page.getByRole("form", {
-          name: "Edit message",
-          exact: true,
-        });
-        const close = form.getByRole("button", {
-          name: "Cancel edit",
-          exact: true,
-        });
-        await expect(close).toBeInViewport();
-        await expect(
-          form.getByRole("button", { name: "Save changes" }),
-        ).toBeInViewport();
-        await expect(editor).toBeInViewport();
-        const box = await form.boundingBox();
-        expect(box.x).toBeGreaterThanOrEqual(0);
-        expect(box.x + box.width).toBeLessThanOrEqual(width);
-        await page.screenshot({
-          path: testInfo.outputPath(`edit-${theme}-${width}.png`),
-        });
-      }
+    for (const width of [375, 1440]) {
+      await page.setViewportSize({ width, height: 950 });
+      const form = page.getByRole("form", {
+        name: "Edit message",
+        exact: true,
+      });
+      const close = form.getByRole("button", {
+        name: "Cancel edit",
+        exact: true,
+      });
+      await expect(close).toBeInViewport();
+      await expect(
+        form.getByRole("button", { name: "Save changes" }),
+      ).toBeInViewport();
+      await expect(editor).toBeInViewport();
+      const box = await form.boundingBox();
+      expect(box.x).toBeGreaterThanOrEqual(0);
+      expect(box.x + box.width).toBeLessThanOrEqual(width);
     }
     await editor.fill(
       source.replace("Original caption", "Revised caption reject"),

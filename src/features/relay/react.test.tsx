@@ -137,6 +137,44 @@ it("keeps the roster through preview and activity changes only while ready", () 
   expect(result.current).toBe(retried);
 });
 
+it("replaces the roster when a channel gains or loses a field that is not activity", () => {
+  let list: ChannelList = { status: "loading", channels: [] };
+  const listeners = new Set<() => void>();
+  const queries = {
+    list: () => list,
+    subscribeList(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    ensureList: () => {},
+  } as unknown as ChannelQueries;
+  const publish = (next: ChannelList) => {
+    list = next;
+    for (const listener of listeners) listener();
+  };
+  const { result } = renderHook(() => useChannelRoster(queries));
+  const named = {
+    status: "ready" as const,
+    channels: [{ id: "c", name: "general", preview: "hi" }],
+  };
+  act(() => publish(named));
+  const described = {
+    ...named,
+    channels: [{ id: "c", name: "general", preview: "hi", description: "d" }],
+  };
+  act(() => publish(described));
+  expect(result.current).toBe(described);
+  const bare = { ...named, channels: [{ id: "c", name: "general" }] };
+  act(() => publish(bare));
+  expect(result.current).toBe(bare);
+  const quiet = {
+    ...bare,
+    channels: [{ id: "c", name: "general", preview: "later" }],
+  };
+  act(() => publish(quiet));
+  expect(result.current).toBe(bare);
+});
+
 it("keeps activity changes with a rank only when the selected channels' ranking changes", () => {
   let list: ChannelList = { status: "loading", channels: [] };
   const listeners = new Set<() => void>();

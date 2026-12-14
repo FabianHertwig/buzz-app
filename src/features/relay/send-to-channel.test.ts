@@ -263,48 +263,6 @@ it("shares a relay-attributed reply with edited media only under explicit signin
   ).toBe(false);
 });
 
-it("mirrors an edit between a thread reply and its channel copy", async () => {
-  const { messages, row, outbox, writer } = setup();
-  await outbox.ready();
-  messages.sendToChannel(row);
-  const copy = outbox.snapshot()[0]?.event;
-  assert.exists(copy);
-  expect(copy.tags).toContainEqual(["buzz:copy-of", reply.id]);
-  const events = [root, reply, copy];
-  const linked = createMessages(
-    outbox,
-    author.pubkey,
-    (id) => events.find((event) => event.id === id),
-    () => [],
-    () => {},
-    () => true,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    undefined,
-    (id) =>
-      events.filter((event) =>
-        event.tags.some(([n, v]) => n === "buzz:copy-of" && v === id),
-      ),
-  );
-  const targets = (before: number) =>
-    outbox
-      .snapshot()
-      .slice(before)
-      .map((item) => item.event)
-      .filter((event) => event.kind === 40003)
-      .map((event) => event.tags.find(([n]) => n === "e")?.[1])
-      .sort();
-  const start = outbox.snapshot().length;
-  linked.edit(copy.id, "Changed", copy.id);
-  expect(targets(start)).toEqual([copy.id, reply.id].sort());
-  const next = outbox.snapshot().length;
-  linked.edit(reply.id, "Changed again", reply.id);
-  expect(targets(next)).toEqual([copy.id, reply.id].sort());
-  void writer;
-});
-
 function linkedSetup() {
   const { messages: base, row, outbox } = setup();
   const copies: EventData[] = [];
@@ -349,7 +307,7 @@ function linkedSetup() {
       .sort();
   return { messages, outbox, send, targets, copies };
 }
-it("editing one of two copies also updates the reply and the sibling copy", async () => {
+it("editing the reply or one of two copies also updates the others", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();
   await outbox.ready();
   send();
@@ -360,6 +318,9 @@ it("editing one of two copies also updates the reply and the sibling copy", asyn
   const before = outbox.snapshot().length;
   messages.edit(a.id, "Changed", a.id);
   expect(targets(before, 40003)).toEqual([a.id, b.id, reply.id].sort());
+  const next = outbox.snapshot().length;
+  messages.edit(reply.id, "Changed again", reply.id);
+  expect(targets(next, 40003)).toEqual([a.id, b.id, reply.id].sort());
 });
 it("deleting the reply or either copy removes every linked copy", async () => {
   const { messages, outbox, send, targets, copies } = linkedSetup();

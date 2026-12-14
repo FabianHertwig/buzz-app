@@ -54,8 +54,64 @@ function createMenuActions() {
     },
   };
 }
+/** A panel's button on the selected channel's sidebar row. */
+export type ChannelRowButton = Readonly<{
+  key: string;
+  /** Visible text after the host's plus. */
+  text: string;
+  /** Accessible name: the panel's channel menu label. */
+  label: string;
+  activate(trigger: HTMLElement | null): void;
+}>;
+type RowButtons = Readonly<{
+  channelId: string;
+  /** Read when the row renders, so eligibility is current as it is shown. */
+  buttons(channel: ChannelSummary): readonly ChannelRowButton[];
+}>;
+/** The open conversation lends its row the channel menu's row buttons. */
+function createRowButtons() {
+  let current: RowButtons | undefined;
+  const listeners = new Set<() => void>();
+  const notify = () => {
+    for (const listener of [...listeners]) listener();
+  };
+  return {
+    snapshot: () => current,
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    publish(buttons: RowButtons) {
+      current = buttons;
+      notify();
+      return () => {
+        if (current !== buttons) return;
+        current = undefined;
+        notify();
+      };
+    },
+  };
+}
 const noActions = () => undefined;
 const noSubscribe = () => () => {};
+const noRowButtons: readonly ChannelRowButton[] = [];
+/**
+ * The row buttons of the channel the conversation shows, if this is its row.
+ * `lent` holds whenever the row is lent buttons, even if none is eligible now,
+ * so the row knows to read their eligibility again.
+ */
+export function useChannelRowButtons(channel: ChannelSummary, shown: boolean) {
+  const handoff = useChannelNavigation();
+  const lent = useSyncExternalStore(
+    handoff?.rowButtons.subscribe ?? noSubscribe,
+    handoff?.rowButtons.snapshot ?? noActions,
+  );
+  return shown && lent?.channelId === channel.id
+    ? { lent: true, buttons: lent.buttons(channel) }
+    : { lent: false, buttons: noRowButtons };
+}
 export function useChannelMenuActions() {
   const handoff = useChannelNavigation();
   return useSyncExternalStore(
@@ -120,6 +176,7 @@ type ActivityAgent = {
 };
 type Handoff = State & {
   menuActions: ReturnType<typeof createMenuActions>;
+  rowButtons: ReturnType<typeof createRowButtons>;
   mute: ReturnType<typeof useOptimisticMute>;
   muteRecovery: RefObject<
     { focus(channelId: string): void; closeMenu(): void } | undefined
@@ -166,6 +223,8 @@ export function ChannelNavigationProvider({
   >(undefined);
   // biome-ignore lint/correctness/useExhaustiveDependencies: retire all sidebar callbacks when the relay session or scope changes.
   const menuActions = useMemo(createMenuActions, [connection.session, scope]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: retire the row's buttons when the relay session or scope changes.
+  const rowButtons = useMemo(createRowButtons, [connection.session, scope]);
   const lifecycleCallbacks = useRef<LifecycleCallbacks | undefined>(undefined);
   const soloNeighbors = useRef<((channelId: string) => string[]) | undefined>(
     undefined,
@@ -266,6 +325,7 @@ export function ChannelNavigationProvider({
     () => ({
       ...state,
       menuActions,
+      rowButtons,
       mute,
       muteRecovery,
       lifecycleCallbacks,
@@ -364,6 +424,7 @@ export function ChannelNavigationProvider({
     [
       state,
       menuActions,
+      rowButtons,
       mute,
       connection.session,
       connection.viewer,
@@ -448,6 +509,12 @@ export function ChannelNavigationProvider({
             action={state.lifecycleDialog.action}
             confirmed={state.lifecycleDialog.confirmed ?? false}
             autoJoin={state.lifecycleDialog.channel.autoJoin ?? false}
+            visibility={
+              state.lifecycleDialog.channel.archived ||
+              state.lifecycleDialog.channel.metadataCached
+                ? undefined
+                : state.lifecycleDialog.channel.visibility
+            }
             undo={() => {
               // The toast outlives this dialog: Undo restores the channel it archived.
               if (archived) value.undoArchive(archived);

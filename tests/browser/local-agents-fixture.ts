@@ -45,11 +45,11 @@ const controls = {
   outboxStorage: browserOutboxStorage,
   pending: () => pending.map((row) => row.id),
   stopped: () => [...stopped],
-  /** Hands over and, like a real harness, reports a first step. */
-  handover(id: string) {
+  /** Hands over and, like a real harness, reports a first step unless told not to. */
+  handover(id: string, step = true) {
     const row = latest(id);
     row.handover();
-    row.step("Read", "notes.txt");
+    if (step) row.step("Read", "notes.txt");
   },
   step(id: string, tool: string, target?: string) {
     latest(id).step(tool, target);

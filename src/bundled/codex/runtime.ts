@@ -635,12 +635,13 @@ export function shouldResetCodexThread(turnError: TurnError) {
 }
 /** Puts back the notes a request took, for a turn that never took it in. */
 function restoreNotes(request: Request) {
-  if (request.notes)
-    request.agent.restoreNotes?.(
-      request.conversation.channelId,
-      request.notes,
-      request.conversation.root,
-    );
+  if (!request.notes || !request.agent.restoreNotes) return;
+  request.agent.restoreNotes(
+    request.conversation.channelId,
+    request.notes,
+    request.conversation.root,
+  );
+  delete request.notes;
 }
 /** The note at the end of a request's turn input, if any. */
 function noteOf(request: Request) {
@@ -2259,8 +2260,9 @@ export class CodexRuntime {
     // channels into the channel_* tools; v17 split members into the
     // member_* tools; v18 adds search and removes read's q; v19 replaces
     // solo_workspace_list with workspace_list and adds channel_move; v20
-    // adds canvas versions; v21 adds workspace lookups.
-    return `buzz.codex.sessions.v21:${scope}:${agent}${sessionKey ? `:session:${sessionKey}` : ""}`;
+    // adds canvas versions; v21 adds workspace lookups; v22 adds
+    // workspace_create, workspace_rename, workspace_remove and workspace_order.
+    return `buzz.codex.sessions.v22:${scope}:${agent}${sessionKey ? `:session:${sessionKey}` : ""}`;
   }
   private save(request: Request, entry: Entry, key: string, saved: Saved) {
     // Reinserted so the bounded set keeps the most recently used bindings.
@@ -3158,7 +3160,7 @@ export class CodexRuntime {
                 threadId: active.threadId,
                 expectedTurnId: active.turnId,
                 input: input(
-                  `${context}${project ? `${project}\n\n` : ""}${(active.elsewhere === undefined ? request.project : request.projectAt?.(active.elsewhere)) ?? ""}${turnInput(request.agent.key, request.event, request.conversation, true, noteOf(request), wake, this.reads(request.agent.key)?.authorNames?.(request.event.pubkey))}`,
+                  `${context}${project ? `${project}\n\n` : ""}${(active.elsewhere === undefined ? request.project : request.projectAt?.(active.elsewhere)) ?? ""}${turnInput(request.agent.key, request.event, request.conversation, true, noteOf(request), wake, this.people(request))}`,
                 ),
               });
               request.steering = steered.then(
@@ -3902,6 +3904,7 @@ export class CodexRuntime {
               pending,
             }
           : undefined,
+        request.agent.owner,
       );
     } catch (error) {
       // The relay session already retried; a slow relay costs the turn its
@@ -3912,6 +3915,14 @@ export class CodexRuntime {
       await readAuthorNames(reads, [request.event]);
       return "";
     }
+  }
+  /** The owner and author names a turn's event record shows. */
+  private people(request: Pick<Request, "agent">) {
+    const reads = this.reads(request.agent.key);
+    return {
+      owner: request.agent.owner,
+      names: reads?.authorNames?.bind(reads),
+    };
   }
   // Tags the owner even when a sibling asked: tagging the sibling would wake
   // it, and two agents failing alike would wake each other without end.
@@ -5046,7 +5057,7 @@ export class CodexRuntime {
                 ]
                   .filter(Boolean)
                   .join("\n\n")) ??
-              `${context}${request.project ?? ""}${turnInput(request.agent.key, request.event, request.conversation, false, noteOf(request), wake, this.reads(request.agent.key)?.authorNames?.(request.event.pubkey))}`,
+              `${context}${request.project ?? ""}${turnInput(request.agent.key, request.event, request.conversation, false, noteOf(request), wake, this.people(request))}`,
           ),
           model,
           effort,

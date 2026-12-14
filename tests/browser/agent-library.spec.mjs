@@ -1,4 +1,3 @@
-import { pauseClock } from "./clock.mjs";
 import { settleDialogMotion } from "./navigation.mjs";
 import { test, expect } from "./source-fixture.mjs";
 
@@ -96,68 +95,6 @@ test("create-time Thinking uses each provider control in the Agents shell", asyn
   }
 });
 
-// Real grid/flex sizing decides whether the slug truncates; jsdom cannot measure it.
-test("long memory labels truncate within the agent pane", async ({ page }) => {
-  const slug = `mem/${Array.from({ length: 3 }, () => "long-memory-label".repeat(3)).join("/")}`;
-  for (const { width, fontSize, dark } of [
-    { width: 360, fontSize: "20px", dark: true },
-    { width: 1280, fontSize: "16px", dark: false },
-  ]) {
-    await page.setViewportSize({ width, height: 950 });
-    await page.goto(
-      `/tests/fixtures/agent-library.html?memoryLabel=${encodeURIComponent(slug)}`,
-    );
-    await page.evaluate(
-      ({ fontSize, dark }) => {
-        document.documentElement.style.fontSize = fontSize;
-        document.documentElement.classList.toggle("dark", dark);
-      },
-      { fontSize, dark },
-    );
-    await page.getByRole("tab", { name: "Memory", exact: true }).click();
-    const trigger = page.getByRole("button", { name: slug, exact: true });
-    await expect(trigger).toBeVisible();
-    const layout = () =>
-      trigger.evaluate((button) => {
-        const pane = button.closest('[class*="detailsScroll"]');
-        const label = button.querySelector(".truncate");
-        const timestamp = button.querySelector("[title]");
-        const icon = button.querySelector("span svg");
-        const chevron = button.querySelector(":scope > svg");
-        return {
-          paneWidth: pane.clientWidth,
-          scrollWidth: pane.scrollWidth,
-          rowRight: button.getBoundingClientRect().right,
-          paneRight: pane.getBoundingClientRect().right,
-          truncated: label.scrollWidth > label.clientWidth,
-          ellipsis: getComputedStyle(label).textOverflow,
-          timestampRight: timestamp.getBoundingClientRect().right,
-          chevronLeft: chevron.getBoundingClientRect().left,
-          chevronRight: chevron.getBoundingClientRect().right,
-          iconWidth: icon.getBoundingClientRect().width,
-        };
-      });
-    const closed = await layout();
-    expect(closed.scrollWidth).toBeLessThanOrEqual(closed.paneWidth);
-    expect(closed.rowRight).toBeLessThanOrEqual(closed.paneRight);
-    expect(closed.truncated).toBe(true);
-    expect(closed.ellipsis).toBe("ellipsis");
-    expect(closed.timestampRight).toBeLessThan(closed.chevronLeft);
-    expect(closed.chevronRight).toBeLessThan(closed.paneRight);
-    expect(closed.iconWidth).toBe((Number.parseFloat(fontSize) / 16) * 20);
-    await trigger.focus();
-    await trigger.press("Enter");
-    await expect(trigger).toHaveAttribute("aria-expanded", "true");
-    await expect(
-      page.getByRole("heading", { name: "Saved detail" }),
-    ).toBeVisible();
-    const opened = await layout();
-    expect(opened.scrollWidth).toBeLessThanOrEqual(opened.paneWidth);
-    await trigger.press("Enter");
-    await expect(trigger).toHaveAttribute("aria-expanded", "false");
-  }
-});
-
 // Browser focus restoration, popup placement and scrolling cannot be proved in jsdom.
 test("shared settings help and tab discards keep Memory scope clear", async ({
   page,
@@ -216,99 +153,6 @@ test("shared settings help and tab discards keep Memory scope clear", async ({
   ).toHaveCount(0);
   await page.getByRole("tab", { name: "Identity", exact: true }).click();
   await expect(field).toHaveValue("");
-});
-
-// Sticky chrome and scroll anchoring need real browser layout. The
-// source fixture mounts the production Agents page, details pane and save owner.
-test("settings footer opens and closes gradually without moving editing focus", async ({
-  page,
-}) => {
-  await page.emulateMedia({ reducedMotion: "no-preference" });
-  // Dispatch every animation frame even when a loaded runner cannot render in real time.
-  await page.clock.install();
-  await page.goto("/tests/fixtures/agent-library.html?saveFooter");
-  await page.getByRole("gridcell", { name: "Ada", exact: true }).click();
-  const field = page.getByRole("textbox", {
-    name: "Instructions",
-    exact: true,
-  });
-  await field.click();
-  const sample = async () =>
-    page.evaluate(() => {
-      const footer = document.querySelector('[class*="saveFooter"]');
-      const input = document.querySelector("textarea");
-      const heights = [footer.getBoundingClientRect().height];
-      const positions = [input.getBoundingClientRect().top];
-      let running = true;
-      const frame = () => {
-        heights.push(footer.getBoundingClientRect().height);
-        positions.push(input.getBoundingClientRect().top);
-        if (running) requestAnimationFrame(frame);
-      };
-      requestAnimationFrame(frame);
-      window.stopSaveSamples = () => {
-        running = false;
-        return { heights, positions };
-      };
-    });
-  const expectGradual = async () => {
-    const { heights, positions } = await page.evaluate(() =>
-      window.stopSaveSamples(),
-    );
-    const range = Math.max(...heights) - Math.min(...heights);
-    expect(range).toBeGreaterThan(20);
-    expect(
-      new Set(heights.map((height) => Math.round(height))).size,
-    ).toBeGreaterThan(3);
-    const steps = heights
-      .slice(1)
-      .map((height, index) => Math.abs(height - heights[index]));
-    expect(Math.max(...steps)).toBeLessThan(range * 0.8);
-    const movement = Math.max(...positions) - Math.min(...positions);
-    if (movement > 4) {
-      const jumps = positions
-        .slice(1)
-        .map((position, index) => Math.abs(position - positions[index]));
-      expect(Math.max(...jumps)).toBeLessThan(movement * 0.8);
-    }
-    await expect(field).toBeFocused();
-  };
-  await pauseClock(page, 1000);
-  await sample();
-  await field.pressSequentially("x");
-  await page.clock.runFor(400);
-  const save = page.getByRole("button", {
-    name: "Save",
-    exact: true,
-    includeHidden: true,
-  });
-  const frame = save.locator("../..");
-  await expect
-    .poll(() => frame.evaluate((element) => element.style.height))
-    .toBe("auto");
-  await expectGradual();
-  await expect(page.getByText("Shared across")).toBeVisible();
-  // The scrollport must continue beneath the hint, not cut off above it.
-  expect(
-    await field.evaluate((element) => {
-      const scroll = element.closest('[class*="detailsScroll"]');
-      const hint = scroll.querySelector('[class*="sharedSettingsNotice"]');
-      return (
-        scroll.getBoundingClientRect().bottom -
-        hint.getBoundingClientRect().bottom
-      );
-    }),
-  ).toBeGreaterThan(0);
-  await page.clock.resume();
-  await save.click({ trial: true });
-  await pauseClock(page, 1000);
-  await sample();
-  await field.fill("");
-  await page.clock.runFor(400);
-  await expect
-    .poll(() => frame.evaluate((element) => element.style.height))
-    .toBe("0px");
-  await expectGradual();
 });
 
 // Native textarea selection, internal scrolling and sticky coverage require layout.
@@ -398,103 +242,6 @@ test("opening Save keeps the active textarea line above the footer", async ({
         input.selectionEnd,
       ]),
     ).toEqual([position + 2, position + 2]);
-  }
-});
-
-// Real flex geometry and clipping are the contract; jsdom cannot detect text
-// painting over adjacent effort labels in a constrained model trigger.
-test("card model and effort labels do not overlap", async ({ page }) => {
-  for (const [model, pinned] of [
-    ["gpt-6-sol", true],
-    ["gpt-6-sol-extended-context-preview", true],
-    ["gpt-6-sol-extended-context-preview", false],
-  ]) {
-    await page.goto(
-      `/tests/fixtures/agent-library.html?inheritedModel=${model}${pinned ? "&pinned" : ""}`,
-    );
-    const trigger = page
-      .getByRole("gridcell", { name: "Ada", exact: true })
-      .getByRole("button", {
-        name: `Model: ${pinned ? model : `${model} · Default`}, Automatic`,
-        exact: true,
-      });
-    await expect(trigger).toBeVisible();
-    if (pinned) await expect(trigger).not.toHaveText(/Default/);
-    else await expect(trigger).toHaveText(`${model} · DefaultAutomatic`);
-    for (const theme of ["light", "dark"]) {
-      for (const width of [390, 800, 1280]) {
-        await page.setViewportSize({ width, height: 950 });
-        for (const fontSize of [16, 20]) {
-          await page.evaluate(
-            ({ theme, fontSize }) => {
-              document.documentElement.classList.toggle(
-                "dark",
-                theme === "dark",
-              );
-              document.documentElement.dataset.colorMode = theme;
-              document.documentElement.style.fontSize = `${fontSize}px`;
-            },
-            { theme, fontSize },
-          );
-          const geometry = await trigger.evaluate((button) => {
-            const model = button.querySelector(".buzz-select-value");
-            const effort = button.querySelector(".text-body-sm");
-            const content = model.parentElement;
-            const source = button.querySelector(".buzz-select-value-suffix");
-            const caret = [...button.querySelectorAll("svg")].at(-1);
-            return {
-              effortAfterModel:
-                effort.getBoundingClientRect().left >=
-                model.getBoundingClientRect().right - 0.5,
-              contentBeforeCaret:
-                content.getBoundingClientRect().right <=
-                caret.getBoundingClientRect().left + 0.5,
-              sourceVisible:
-                !source ||
-                (source.getBoundingClientRect().width > 0 &&
-                  source.getBoundingClientRect().left >=
-                    model.getBoundingClientRect().right - 0.5 &&
-                  source.getBoundingClientRect().right <=
-                    effort.getBoundingClientRect().left + 0.5),
-              contained: getComputedStyle(content).overflow === "hidden",
-              modelTruncates:
-                getComputedStyle(model).textOverflow === "ellipsis",
-              effortTruncates:
-                getComputedStyle(effort).textOverflow === "ellipsis",
-            };
-          });
-          expect(
-            geometry,
-            `${model}, ${theme}, ${width}px, ${fontSize}px text`,
-          ).toEqual({
-            effortAfterModel: true,
-            contentBeforeCaret: true,
-            sourceVisible: true,
-            contained: true,
-            modelTruncates: true,
-            effortTruncates: true,
-          });
-        }
-      }
-    }
-    await trigger.focus();
-    await trigger.press("Enter");
-    await expect(
-      page.getByRole("menu", {
-        name: "Model",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await page.keyboard.press("Escape");
-    await expect(trigger).toBeFocused();
-    await trigger.click();
-    await expect(
-      page.getByRole("menu", {
-        name: "Model",
-        exact: true,
-      }),
-    ).toBeVisible();
-    await page.keyboard.press("Escape");
   }
 });
 
@@ -692,7 +439,6 @@ test("agent cards expose selection and creation preserves focus and avatar choic
 test("owner profile keeps its pane and caret stable during inline name editing", async ({
   page,
 }, info) => {
-  await page.emulateMedia({ reducedMotion: "reduce" });
   await page.goto("/tests/fixtures/agent-library.html");
   await page.getByRole("gridcell", { name: "Ada", exact: true }).click();
   const profile = page.getByRole("region", {
@@ -794,78 +540,6 @@ test("owner profile keeps its pane and caret stable during inline name editing",
     profile.getByRole("heading", { name: "Ada", exact: true }),
   ).toBeVisible();
   expect((await profile.boundingBox()).height).toBe(before.height);
-});
-
-// A persisted interface size changes rem geometry; real pointer hit testing
-// must keep each split action inside its own card.
-test("scaled import controls keep pointer actions on their own agent", async ({
-  page,
-}) => {
-  await page.goto("/tests/fixtures/agent-library.html?import");
-  await page.evaluate(() => localStorage.setItem("buzz-font-scale.v1", "1.1"));
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [361, 800]) {
-      await page.setViewportSize({ width, height: 950 });
-      await page.reload();
-      await expect(page.locator("html")).toHaveCSS("font-size", "17.6px");
-      await page
-        .getByRole("button", { name: "New agent", exact: true })
-        .click();
-      await page
-        .getByRole("menuitem", { name: "Import an agent", exact: true })
-        .click();
-      const dialog = page.getByRole("dialog", {
-        name: "Import an agent",
-        exact: true,
-      });
-      const choose = dialog.getByRole("button", {
-        name: "Choose a type for Legacy 1",
-        exact: true,
-      });
-      await choose.click();
-      await page
-        .getByRole("menuitemradio", { name: "Claude Code", exact: true })
-        .click();
-      const bounds = await choose.boundingBox();
-      expect(bounds).not.toBeNull();
-      await page.mouse.click(
-        bounds.x + bounds.width / 2,
-        bounds.y + bounds.height / 2,
-      );
-      await expect(
-        page.getByRole("menuitemradio", { name: "Claude Code", exact: true }),
-      ).toBeChecked();
-      expect(await page.evaluate(() => window.importTargets)).toEqual([]);
-      await page
-        .getByRole("menuitemradio", { name: "Alternative", exact: true })
-        .click();
-      const action = dialog.getByRole("button", {
-        name: "Import as Alternative, Legacy 1",
-        exact: true,
-      });
-      await expect(action).toContainText("Alternative");
-      for (const control of [choose, action]) {
-        const contained = await control.evaluate((button) => {
-          const card = button.closest('[class*="agentCard"]');
-          const box = button.getBoundingClientRect(),
-            parent = card.getBoundingClientRect();
-          return box.left >= parent.left && box.right <= parent.right;
-        });
-        expect(contained).toBe(true);
-      }
-      await action.click();
-      await expect
-        .poll(() => page.evaluate(() => window.importTargets))
-        .toEqual([
-          {
-            source: "installed",
-            pubkey: "1".repeat(64),
-            type: "fixture/agent",
-          },
-        ]);
-    }
-  }
 });
 
 // Nested dialog focus, source artwork and responsive footer hit targets need

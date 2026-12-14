@@ -89,13 +89,14 @@ export function builderlabSpeechProvider(
     status: (): SpeechProviderStatus => {
       const state = session.snapshot();
       const credential = signedIn();
-      if (!native || !credential) return "needs-setup";
+      if (!native || !credential || state.deviceBound) return "needs-setup";
       if (permitted(credential)) return "ready";
       return state.checkingPermissions ? "checking" : "needs-setup";
     },
     subscribe: session.subscribe,
     connect: async (request, { signal }): Promise<SpeechConnectReply> => {
-      if (!native) return { outcome: "failed", reason: "unavailable" };
+      if (!native || session.snapshot().deviceBound)
+        return { outcome: "failed", reason: "unavailable" };
       if (!signedIn())
         return { outcome: "failed", reason: "missing_credentials" };
       let credential: Credential;
@@ -143,7 +144,13 @@ export function builderlabSpeechProvider(
             showHeading={false}
             openIdentity={openIdentity}
           />
+          {state.status === "signed-in" && state.deviceBound && (
+            <p role="status" className="text-body-sm text-secondary">
+              Voice is not available with device-bound sign-in.
+            </p>
+          )}
           {state.status === "signed-in" &&
+            !state.deviceBound &&
             !state.checkingPermissions &&
             !state.account?.canUseHostedTranscription && (
               <p role="status" className="text-body-sm text-secondary">

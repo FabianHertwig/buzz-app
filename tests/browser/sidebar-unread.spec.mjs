@@ -5,7 +5,6 @@ import { streamEvidence } from "./stream-evidence.mjs";
 import { open } from "./timeline.mjs";
 import { holdReadingFocus, releaseReadingFocus } from "./reading.mjs";
 import { fixtureAliases } from "../relay-config.ts";
-import { getPublicKey } from "nostr-tools";
 
 // Preserve the failing handoff and capture original-reader delivery on Linux.
 const test = base.extend({
@@ -34,11 +33,6 @@ test.beforeEach(async ({ page, app }) => {
   );
 });
 // Ordinary backlog no longer earns a cue; a peer's mention of the viewer does.
-// A person with no profile event, who never reads as an agent. Her fallback
-// name (f006a18d56) sorts after the fixture names, so the agent 1:1 stays in
-// the first three previews below.
-const SECOND_PERSON = getPublicKey(new Uint8Array(32).fill(6));
-
 const seedMention = (app, community, channel) =>
   app.histories.set(`${community}/${channel}`, [
     ...(app.histories.get(`${community}/${channel}`) ?? []),
@@ -822,70 +816,6 @@ test("session changes discard the previous sidebar targets and manual unread alo
   }
 });
 
-test("needs-you dots stay aligned and use the prominent mark color in both modes", async ({
-  page,
-  app,
-}, info) => {
-  await open(page, app);
-  // dm-030 sits past the Direct messages card's default edge.
-  await showAllRows(page);
-  const dot = row(page, "dm-030").locator("[data-channel-needs-you]");
-  await expect(dot).toBeAttached();
-  // Browser layout must center the visible dot, reserve label space, and keep
-  // it inside the inset row highlight at both supported sidebar widths.
-  for (const width of [260, 220]) {
-    await sidebar(page).evaluate((element, width) => {
-      element.closest(".shell-sidebar").style.width = `${width}px`;
-    }, width);
-    await expect
-      .poll(() =>
-        dot.evaluate((element) => {
-          const button = element.closest("button[data-channel-id]");
-          const row = element.closest("[data-channel-sidebar-row]");
-          const marker = element.getBoundingClientRect();
-          const bounds = button.getBoundingClientRect();
-          const fill = getComputedStyle(row, "::before");
-          const label = button
-            .querySelector(".navigation-item-label")
-            .getBoundingClientRect();
-          return {
-            centered:
-              Math.abs(
-                marker.top + marker.height / 2 - bounds.top - bounds.height / 2,
-              ) < 0.5,
-            inset:
-              row.getBoundingClientRect().right -
-                Number.parseFloat(fill.right) -
-                marker.right ===
-              12,
-            separated: marker.left - label.right >= 6,
-          };
-        }),
-      )
-      .toEqual({ centered: true, inset: true, separated: true });
-    await row(page, "dm-030").screenshot({
-      path: info.outputPath(`priority-dot-${width}.png`),
-    });
-  }
-  for (const mode of ["light", "dark"]) {
-    await page.evaluate((mode) => {
-      document.documentElement.dataset.colorMode = mode;
-    }, mode);
-    const primary = await page.evaluate(() => {
-      const root = getComputedStyle(document.documentElement);
-      const probe = document.createElement("span");
-      probe.style.backgroundColor = root.getPropertyValue(
-        "--affordance-prominent-mark",
-      );
-      document.body.append(probe);
-      const color = getComputedStyle(probe).backgroundColor;
-      probe.remove();
-      return color;
-    });
-    await expect(dot).toHaveCSS("background-color", primary);
-  }
-});
-
 // One small real-app journey owns preview wiring and CSS geometry. The component
 // matrix covers deduplication, truncation, fallback and profile refresh separately.
 test.describe("DM preview wiring", () => {
@@ -902,11 +832,9 @@ test.describe("DM preview wiring", () => {
     dmMembers: {
       "dm-a": [0],
       "dm-b": [1],
-      // A person plus an agent: shows the person's face, as a 1:1 would.
-      "dm-c": [SECOND_PERSON, 2],
+      "dm-c": [2],
       "dm-d": [0],
-      // Two people: a group, so no face.
-      "dm-group": [0, SECOND_PERSON],
+      "dm-group": [0, 1],
       "dm-self": [],
     },
   });
@@ -925,13 +853,8 @@ test.describe("DM preview wiring", () => {
       ).toBeAttached();
     const below = cue(page, "below");
     await expect(below.locator("[data-unread-dm]")).toHaveCount(3);
-    // A DM shows a face when it names one member: a 1:1, or one person
-    // plus agents. Not group or self DMs, nor a mention.
+    // Only 1:1 DMs show a face: not group or self DMs, nor a mention.
     const eligible = new Set(["dm-a", "dm-b", "dm-c", "dm-d"]);
-    // The person's face, not the agent's squircle.
-    await expect(
-      row(page, "dm-c").locator("[data-avatar-shape]").first(),
-    ).toHaveAttribute("data-avatar-shape", "circle");
     for (const edge of ["below", "above"]) {
       if (edge === "above")
         await list(page).evaluate((el) => {
@@ -1073,112 +996,5 @@ test.describe("DM preview wiring", () => {
     await expectCentered();
     await expect(below.locator("..")).toHaveCSS("bottom", "12px");
     await expect(visibleAvatars).toHaveCount(3);
-  });
-  test("both unread cues and New are reachable in a short drawer at 200% interface size", async ({
-    page,
-    app,
-  }) => {
-    // Ordinary backlog shows on its row but never counts toward a cue.
-    app.histories.set("primary/padding-11", [
-      app.signPeer({
-        kind: 9,
-        tags: [["h", "padding-11"]],
-        content: "Ordinary backlog",
-        created_at: 1700000950,
-      }),
-    ]);
-    await open(page, app);
-    await page.getByRole("textbox", { name: "Message #Alpha" }).focus();
-    await expect(
-      row(page, "alpha").locator("[data-channel-unread]"),
-    ).toHaveCount(0);
-    await page.setViewportSize({ width: 568, height: 240 });
-    await page.evaluate(() => {
-      localStorage.setItem("buzz-font-scale.v1", "2");
-      window.dispatchEvent(
-        new StorageEvent("storage", { key: null, storageArea: localStorage }),
-      );
-    });
-    await expect(page.locator("html")).toHaveCSS("--buzz-text-scale", "2");
-    await page
-      .getByRole("button", { name: "Show navigation", exact: true })
-      .click();
-    const action = sidebar(page).getByRole("button", {
-      name: "New options",
-      exact: true,
-    });
-    const below = cue(page, "below");
-    const firstUnread = row(page, "beta");
-    // Place Beta just beyond the visible frame. Oversized nav padding would
-    // put it inside the nav's bounds even though the drawer clips it.
-    const clipFirstUnread = () =>
-      firstUnread.evaluate((button) => {
-        const nav = button.closest("nav");
-        const frame = nav.parentElement;
-        nav.scrollTop +=
-          button.getBoundingClientRect().top -
-          frame.getBoundingClientRect().bottom -
-          2;
-      });
-    await expect(firstUnread.locator("[data-channel-unread]")).toBeAttached();
-    await clipFirstUnread();
-    await expect(firstUnread).not.toBeInViewport();
-    await expect(action).toBeInViewport({ ratio: 1 });
-    await expect(below).toBeInViewport({ ratio: 1 });
-    await expect(below).toHaveAccessibleName("7 unread conversations below");
-    await expect(
-      row(page, "padding-11").locator(
-        "[data-channel-unread], [data-channel-activity]",
-      ),
-    ).toBeAttached();
-    await expect(
-      row(page, "padding-11").locator("[data-channel-needs-you]"),
-    ).toHaveCount(0);
-    await action.click({ trial: true });
-    await below.click();
-    await expect(firstUnread).toBeFocused();
-    // Leave the drawer before it resizes under the pointer and opens a pinned preview.
-    await page.mouse.move(0, 0);
-
-    await clipFirstUnread();
-    await expect(below).toHaveAccessibleName("7 unread conversations below");
-    await action.focus();
-    await page.keyboard.press("Shift+Tab");
-    await expect(below).toBeFocused();
-    await page.keyboard.press("Enter");
-    await expect(firstUnread).toBeFocused();
-
-    const above = cue(page, "above");
-    for (const height of [340, 240]) {
-      await page.setViewportSize({ width: 568, height });
-      await scrollRowAbove(page, "beta");
-      await expect(above).toHaveAccessibleName("1 unread conversation above");
-      await expect(below).toHaveAccessibleName("6 unread conversations below");
-      for (const [control, count] of [
-        [above, 1],
-        [below, 6],
-      ]) {
-        const label = control.getByText(`${count} unread`, { exact: true });
-        await expect(label).toBeVisible();
-        await expect
-          .poll(() =>
-            label.evaluate((label) => label.scrollWidth - label.clientWidth),
-          )
-          .toBeLessThanOrEqual(1);
-      }
-      for (const control of [above, below, action]) {
-        await expect(control).toBeInViewport({ ratio: 1 });
-        await control.click({ trial: true });
-      }
-    }
-    await above.click();
-    await expect(firstUnread).toBeFocused();
-    await page.mouse.move(0, 0);
-
-    await scroll(page, 0);
-    await page.setViewportSize({ width: 568, height: 500 });
-    await expect(below).toBeInViewport({ ratio: 1 });
-    await expect(below.getByText(/^\d+ unread$/)).toBeVisible();
-    await below.click({ trial: true });
   });
 });

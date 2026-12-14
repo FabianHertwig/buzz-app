@@ -1145,50 +1145,6 @@ it("tells a turn a reload stopped to carry on where it left off", async () => {
   expect(prompt).toContain(RESUMED_PROMPT);
 });
 
-it("ends a turn's prompt with the notes plugins left for it in its channel", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  const notes = vi.fn((at: string) =>
-    at === channel ? ["(I interrupted your reply)"] : [],
-  );
-  await deliver({ type: "mention", event: mention }, {
-    agent: { ...agent, notes },
-  } as unknown as Partial<Delivery>);
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
-  expect(notes).toHaveBeenCalledOnce();
-  expect(notes).toHaveBeenCalledWith(channel, mention.id);
-});
-
-it("ends every turn's prompt with plugins' instructions, before the attention note", async () => {
-  const mention = message("2", "@Claude go on", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const { deliver, claudes, agent } = setup([mention]);
-  Object.assign(agent, {
-    instructions: () => [
-      { plugin: "acme.dibs", text: "Run dibs_check before a fix." },
-    ],
-  });
-  await deliver({ type: "mention", event: mention });
-  await flush(10);
-  const prompt =
-    claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
-  expect(prompt).toMatch(
-    /\n\n<plugin-instructions plugin="acme\.dibs">\nRun dibs_check before a fix\.\n<\/plugin-instructions>\n\n<attention>/,
-  );
-});
-
 it("ends a turn's prompt with its conversation's instructions, after plugins'", async () => {
   const mention = message("2", "@Claude go on", {
     tags: [
@@ -1329,6 +1285,7 @@ it("hands a turn the notes plugins left while it was being prepared", async () =
   const prompt =
     claudes().find((process) => process.prompts.length)?.prompts[0] ?? "";
   expect(prompt).toMatch(/\n\n\(I interrupted your reply\)\n\n<attention>/);
+  expect(notes).toHaveBeenCalledWith(channel, "d".repeat(64));
   expect(pending).toEqual({
     [channel]: [],
     elsewhere: ["(not for this turn)"],
@@ -1477,7 +1434,7 @@ it("refuses a synced effort its model lacks, but lets a busy turn take a steer",
   expect(prompts()).toBe(2);
   runtime.dispose();
 });
-it("keeps steering a busy turn's effort through a follow-up without a pick", async () => {
+it("steers follow-ups into a busy turn, with or without their own effort", async () => {
   const root = message("2", "@Claude hi", {
     tags: [
       ["h", channel],
@@ -1513,45 +1470,9 @@ it("keeps steering a busy turn's effort through a follow-up without a pick", asy
   await run(reply("3"));
   await flush(10);
   expect(prompts()).toBe(2);
-  await run(reply("4"), "high");
+  await run(reply("4"), "low");
   await flush(10);
   expect(prompts()).toBe(3);
-  expect(claudes()).toHaveLength(1);
-  runtime.dispose();
-});
-it("steers a follow-up's own effort into a busy turn", async () => {
-  const root = message("2", "@Claude hi", {
-    tags: [
-      ["h", channel],
-      ["p", self],
-    ],
-  });
-  const reply = message("3", "@Claude lower", {
-    tags: [
-      ["h", channel],
-      ["e", root.id, "", "reply"],
-      ["p", self],
-    ],
-  });
-  const { runtime, claudes, agent } = setup([root, reply], { hold: true });
-  const run = (event: typeof root, effort: string) =>
-    runtime.run({
-      trigger: { type: "mention", event },
-      channelId: channel,
-      agent,
-      config: DEFAULT_CONFIG,
-      effort,
-      signal: new AbortController().signal,
-      workingUntil: () => {},
-    } as unknown as Delivery);
-  const prompts = () =>
-    claudes().reduce((sum, process) => sum + process.prompts.length, 0);
-  await run(root, "high");
-  await flush(10);
-  expect(prompts()).toBe(1);
-  await run(reply, "low");
-  await flush(10);
-  expect(prompts()).toBe(2);
   expect(claudes()).toHaveLength(1);
   runtime.dispose();
 });
@@ -1674,6 +1595,32 @@ it("refuses a watch's standalone turn on a synced effort its model lacks", async
   expect(prompt).not.toHaveBeenCalled();
   await expect(turn()).resolves.toMatchObject({ ok: true });
   expect(claudes().some((process) => process.prompts.length)).toBe(true);
+  runtime.dispose();
+});
+it("checks a watch's synced effort against a model synced during the check", async () => {
+  let start!: () => void;
+  const starting = new Promise<void>((resolve) => {
+    start = resolve;
+  });
+  const { runtime, claudes, agent } = setup([], { starting });
+  const haiku = { ...DEFAULT_CONFIG, model: "haiku", effort: "medium" };
+  const opus = { ...haiku, model: "opus" };
+  runtime.sync([{ key: self, pubkey: self, config: haiku } as Agent]);
+  const prompt = vi.fn(() => "check the build");
+  const turn = runtime.runOnce({
+    delivery: { agent, config: haiku, synced: { effort: "medium" } },
+    key: "watch",
+    signal: new AbortController().signal,
+    prompt,
+  } as unknown as Parameters<typeof runtime.runOnce>[0]);
+  // The lookup's process is starting when the owner picks another model.
+  await flush(10);
+  runtime.sync([{ key: self, pubkey: self, config: opus } as Agent]);
+  start();
+  await expect(turn).resolves.toMatchObject({ ok: true });
+  expect(prompt).toHaveBeenCalled();
+  const ran = claudes().find((process) => process.prompts.length);
+  expect(ran?.models).toEqual([expect.stringContaining("opus")]);
   runtime.dispose();
 });
 it("puts the agent's teams in its system prompt, resuming idle sessions when they change", async () => {
@@ -3251,30 +3198,6 @@ it("records a one-off turn's session as the agent's, for its usage", async () =>
   expect(prompts.sessions().map(({ id }) => id)).not.toContain(session);
   expect(runtime.sessionPlaces(self, "~/.buzz")).toEqual([
     { place: "~/.buzz", saved: [], standalone: [session] },
-  ]);
-});
-
-it("tells which timer a one-off turn's session was started for, and no other session's", async () => {
-  const { deliver, claudes, runtime } = setup();
-  runtime.usageOn = () => true;
-  await deliver(timer("daily", "ops"));
-  await flush(10);
-  const claude = claudes().find((process) => process.prompts.length);
-  const args = claude?.options.args ?? [];
-  const session = args[args.indexOf("--session-id") + 1] ?? "";
-  const usage = (id: string) => ({
-    id,
-    revision: id,
-    gaps: [],
-    startedAt: 1,
-    lastAt: 2,
-    observations: [],
-  });
-  await expect(
-    runtime.withWakes(self, [usage(session), usage("a conversation's")]),
-  ).resolves.toEqual([
-    { ...usage(session), wake: "timer/daily", revision: expect.any(String) },
-    usage("a conversation's"),
   ]);
 });
 

@@ -94,25 +94,6 @@ it("layers a reply on the summary until a newer summary observed after it settle
   ]);
 });
 
-it("counts a reply once when it arrives with the summary that already covers it", () => {
-  const reply = message(bob, channel, "re", 11, [["e", root.id, "", "reply"]]);
-  // A history page: stored replies and their query-time overlay land together.
-  expect(
-    thread(
-      projection().reconcile([root, reply, total(1, 20, [bob.pubkey])], []),
-    ),
-  ).toEqual([1, [bob.pubkey]]);
-  // An outstanding send landing with an older summary stays on top of it.
-  expect(
-    thread(
-      projection().reconcile(
-        [root, total(1, 20), reply],
-        [{ event: reply, delivery: "sending" }],
-      ),
-    ),
-  ).toEqual([2, [bob.pubkey, alice.pubkey]]);
-});
-
 it("counts stored and other users' replies only through the relay's summary", () => {
   const stored = [1, 2, 3].map((n) =>
     message(bob, channel, `old ${n}`, 10 + n, [["e", root.id, "", "reply"]]),

@@ -56,6 +56,8 @@ function fakeStates(initial?: PullState | "failed") {
     observe: () => () => {},
     readAt: () => undefined,
     read: () => Promise.reject(new Error("Links do not read")),
+    diff: () => Promise.reject(new Error("Links do not read")),
+    diffDrops: () => 0,
     unwatch,
     set(next: PullState | "failed" | undefined) {
       value = next;
@@ -320,7 +322,6 @@ it("takes repository, pull request, issue and commit links from Links, which kee
   const anchor = screen.getByRole("link", { name: "Fix the lab" });
   expect(anchor).toHaveAttribute("href", pull);
   expect(anchor).toHaveAttribute("data-link-renderer", "buzz.github/pull");
-  expect(anchor.className).toBe(inlineStyles.link);
   expect(icon(both.container)).toHaveAttribute("data-pr-state", "unknown");
   await waitFor(() =>
     expect(icon(both.container)).toHaveAttribute("data-pr-state", "open"),

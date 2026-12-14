@@ -294,7 +294,10 @@ function SignInScreen({
   const checking = !signingIn && state.status === "restoring";
   const unreachable = state.status === "unavailable";
   const ended = state.status === "reauthentication-required";
-  const stored = unreachable && !!state.failure?.startsWith("storage-");
+  const stored =
+    unreachable &&
+    (!!state.failure?.startsWith("storage-") ||
+      state.failure === "device-key-temporarily-unavailable");
   // Code-only failures; the description already covers expiry and the network.
   const problem =
     failure ||

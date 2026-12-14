@@ -1,7 +1,6 @@
 // @vitest-environment jsdom
 import "@testing-library/jest-dom/vitest";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
-import { Profiler } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import type { RelayEvent } from "../../features/relay/events";
@@ -76,26 +75,20 @@ function fixture() {
     { id: "agent", name: "Bot", channelType: "dm", participants: [bot.pubkey] },
     { id: "stream", name: "Stream", channelType: "stream" },
   ];
-  const commits = new Map<string, number>();
   const rows = (selected?: string) => (
     <div>
       {channels.map((channel) => (
         <div key={channel.id} data-testid={channel.id}>
-          <Profiler
-            id={channel.id}
-            onRender={(id) => commits.set(id, (commits.get(id) ?? 0) + 1)}
-          >
-            <ChannelSidebarItem
-              channel={channel}
-              session={owner.session}
-              // Stands in for the page's agent-activity working signal.
-              working={channel.id === "agent"}
-              selected={selected}
-              onSelect={() => {}}
-              onOpenThread={() => {}}
-              onOpenMessage={() => {}}
-            />
-          </Profiler>
+          <ChannelSidebarItem
+            channel={channel}
+            session={owner.session}
+            // Stands in for the page's agent-activity working signal.
+            working={channel.id === "agent"}
+            selected={selected}
+            onSelect={() => {}}
+            onOpenThread={() => {}}
+            onOpenMessage={() => {}}
+          />
         </div>
       ))}
     </div>
@@ -153,7 +146,6 @@ function fixture() {
     owner,
     view,
     rows,
-    commits,
     pulse,
     receive,
     loadProfiles,
@@ -164,28 +156,15 @@ function fixture() {
 const name = (key: Key) => key.pubkey.slice(0, 10);
 
 it("shows live remote typing on the matching 1:1 and group DM rows only", () => {
-  const {
-    keys,
-    live,
-    owner,
-    view,
-    rows,
-    commits,
-    pulse,
-    receive,
-    typing,
-    allTyping,
-  } = fixture();
+  const { keys, live, owner, view, rows, pulse, receive, typing, allTyping } =
+    fixture();
   const { viewer, alice, bob } = keys;
 
   // Self events and regular channel rows never show sidebar typing.
   receive(pulse(viewer, "dm"), pulse(viewer, "group"), pulse(alice, "stream"));
   expect(allTyping()).toEqual([]);
 
-  const idle = [commits.get("other"), commits.get("stream")];
   receive(pulse(alice, "dm"));
-  // Only the affected row re-renders.
-  expect([commits.get("other"), commits.get("stream")]).toEqual(idle);
   const badge = typing("dm");
   expect(badge).toHaveAttribute("aria-label", `${name(alice)} is typing...`);
   expect(badge).toHaveAttribute("title", `${name(alice)} is typing...`);

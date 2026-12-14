@@ -11,6 +11,8 @@
   gap: var(--space-4);
   /* When enlarged text leaves too little room, scroll the whole layout. */
   overflow-y: auto;
+  /* Leave room for the focus outline when the layout scrolls. */
+  scroll-padding-block: var(--space-1);
   /* Contain the member list's edge bleed so the fallback never scrolls sideways. */
   --member-bleed: min(
     var(--dialog-padding),
@@ -63,9 +65,10 @@
 .memberList > * {
   flex-shrink: 0;
 }
-/* Headings already provide their top inset; tighten only adjacent member groups. */
-.memberList > section + section:not(.memberGroup) {
-  margin-block-start: calc(-1 * var(--space-2));
+.memberTabs {
+  min-width: 0;
+  /* Align the labels while leaving the shared list's focus inset intact. */
+  margin-inline: calc(-1 * var(--space-1));
 }
 .loadingMembers {
   display: grid;
@@ -89,6 +92,7 @@
   }
 }
 .listNote {
+  padding-block: var(--space-4);
   padding-inline: var(--space-control-inset);
 }
 .memberGroup {

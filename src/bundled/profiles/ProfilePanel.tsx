@@ -334,6 +334,10 @@ function OwnedAgentProfile({
   const [unsaved, reportUnsaved] = useAgentSaveReports();
   const [leaving, setLeaving] = useState<string>();
   const pane = useContext(PanelPane);
+  // Follow the entry: the panel renders for its own changes, not its host's.
+  useSyncExternalStore(navigation?.subscribe ?? noSubscribe, () =>
+    JSON.stringify(navigation?.snapshot().entry),
+  );
   if (leaving && !unsaved.dirty) setLeaving(undefined);
   if (!owned) return null;
   const address = navigation?.snapshot().entry.target;

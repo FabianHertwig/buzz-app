@@ -41,6 +41,8 @@ import type {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+  // The plugin update notice interval and last notice time are saved per device.
+  localStorage.clear();
 });
 
 function refreshBackground() {
@@ -163,6 +165,78 @@ const host = {
     relay,
   },
 } as unknown as Parameters<typeof Settings>[0];
+
+it.each([
+  [
+    "without update support",
+    { updates: undefined },
+    { root: "/plugins", path: "." },
+  ],
+  ["installed from a URL", {}, { url: "https://example.com/notes.zip" }],
+])(
+  "opens an addressed plugin %s without opening its menu",
+  async (_, manifest, updateSource) => {
+    const { cards } = registry([]);
+    const plugin = {
+      manifest: {
+        id: "example.notes",
+        name: "Notes",
+        apiVersion: 1,
+        updates: { defaultEnabled: true },
+        ...manifest,
+      },
+      source: "external",
+      enabled: false,
+      revision: "one",
+      previous: null,
+      reloadable: false,
+      error: null,
+      updateSource,
+    };
+    const state = {
+      ...pluginState,
+      configuration: {
+        status: "ready",
+        externalPluginsPaused: false,
+        catalog: { profile: "test", location: "test", plugins: [plugin] },
+      },
+    };
+    render(
+      <Settings
+        {...host}
+        cards={cards}
+        navigation={
+          {
+            entryId: "plugin-link",
+            target: {
+              version: 1,
+              kind: "settings",
+              section: "plugins",
+              pluginId: "example.notes",
+            },
+            complete: vi.fn(),
+            savePosition: vi.fn(),
+          } as unknown as Parameters<typeof Settings>[0]["navigation"]
+        }
+        plugins={
+          {
+            subscribe: () => () => {},
+            snapshot: () => state,
+            requests: noRequests,
+            change: vi.fn(async () => true),
+          } as unknown as Parameters<typeof Settings>[0]["plugins"]
+        }
+      />,
+    );
+    expect(
+      await screen.findByRole("complementary", { name: "Notes details" }),
+    ).toBeVisible();
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(
+      screen.queryByRole("menuitem", { name: "Review access" }),
+    ).toBeNull();
+  },
+);
 
 it("opens the addressed plugin's update checkbox and keeps its action separate from Close", async () => {
   const { cards } = registry([]);
@@ -1109,7 +1183,7 @@ it("sorts Essentials first and names alphabetically", () => {
   ]);
 });
 
-it("features bundled Core plugins once, preserving filters, colors and controls", async () => {
+it("features bundled Core plugins once, preserving filters and controls", async () => {
   const { snapshot, publish, manager, external } = reviewPluginFixture();
   const bundled = snapshot.configuration.catalog.plugins[0];
   if (!bundled) throw new Error("Missing bundled fixture");
@@ -1171,10 +1245,6 @@ it("features bundled Core plugins once, preserving filters, colors and controls"
     name: "View Agents details",
   });
   expect(trigger).toHaveAccessibleDescription("A Core plugin. Essential");
-  expect(trigger.querySelector("[data-category]")).toHaveAttribute(
-    "data-category",
-    "agents",
-  );
   fireEvent.click(trigger);
   expect(
     screen.getByRole("complementary", { name: "Agents details" }),

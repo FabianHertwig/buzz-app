@@ -19,7 +19,12 @@ export const AGENT_CARD_ID = /^[A-Za-z0-9_-]{1,64}$/;
 
 type BuzzLink =
   | { format: "plugin-install"; source: PluginLinkSource }
-  | { format: "settings"; section?: string; provider?: string }
+  | {
+      format: "settings";
+      section?: string;
+      provider?: string;
+      pluginId?: string;
+    }
   | { format: "agent-card"; card: string }
   | { format: "new-message"; to: string }
   | { format: "removed" }
@@ -106,7 +111,8 @@ function parsePluginLink(url: URL, href: string): BuzzLink | null {
 }
 
 /** `buzz://settings[?section=<section>][&provider=<agent type>]`, such as
- * an agent type's setup in Agent setup. Presentation only, like the Settings
+ * an agent type's setup in Agent setup, or
+ * `buzz://settings?section=plugins&pluginId=<id>` for one plugin's details. Presentation only, like the Settings
  * target it becomes: opening one changes nothing. */
 function parseSettingsLink(url: URL, href: string): BuzzLink | null {
   if (
@@ -115,25 +121,28 @@ function parseSettingsLink(url: URL, href: string): BuzzLink | null {
   )
     return null;
   if (
-    ["section", "provider"].some(
+    ["section", "provider", "pluginId"].some(
       (key) => url.searchParams.getAll(key).length > 1,
     )
   )
     return null;
   const section = url.searchParams.get("section");
   const provider = url.searchParams.get("provider");
+  const pluginId = url.searchParams.get("pluginId");
   try {
     const target = parseOpenTarget({
       version: 1,
       kind: "settings",
       ...(section !== null ? { section } : {}),
       ...(provider !== null ? { provider } : {}),
+      ...(pluginId !== null ? { pluginId } : {}),
     });
     if (target.kind !== "settings") return null;
     return {
       format: "settings",
       ...(target.section !== undefined && { section: target.section }),
       ...(target.provider !== undefined && { provider: target.provider }),
+      ...(target.pluginId !== undefined && { pluginId: target.pluginId }),
     };
   } catch {
     return null;
@@ -293,12 +302,14 @@ export function parseBuzzLink(href: string): BuzzLink | null {
 export const settingsTarget = ({
   section,
   provider,
-}: Readonly<{ section?: string; provider?: string }>) =>
+  pluginId,
+}: Readonly<{ section?: string; provider?: string; pluginId?: string }>) =>
   ({
     version: 1,
     kind: "settings",
     ...(section !== undefined && { section }),
     ...(provider !== undefined && { provider }),
+    ...(pluginId !== undefined && { pluginId }),
   }) as const;
 
 export function buzzLinkKind(href: string) {

@@ -4289,13 +4289,7 @@ it("retains the Solo Canvas when a source is invalidated during preparation", as
   }
 });
 
-it.each([
-  "waiting",
-  "submitting",
-  "scope changed",
-  "thread scope",
-  "channel scope",
-] as const)(
+it.each(["waiting", "submitting", "scope changed", "thread scope"] as const)(
   "cancels a community Pi request while %s without losing native ownership",
   async (phase) => {
     const firstDone = deferred<unknown>();
@@ -4334,18 +4328,11 @@ it.each([
       await vi.waitFor(() =>
         expect(f.host.requests("deliver")).toHaveLength(1),
       );
-      if (
-        phase === "scope changed" ||
-        phase === "thread scope" ||
-        phase === "channel scope"
-      )
+      if (phase === "scope changed" || phase === "thread scope")
         f.runtime.sync([
           {
             ...f.agent,
-            config: {
-              ...config,
-              scope: phase === "channel scope" ? "channel" : "thread",
-            },
+            config: { ...config, scope: "thread" },
           } as unknown as Agent,
         ]);
       const b = f.deliver(
@@ -4360,12 +4347,7 @@ it.each([
         },
         {
           config:
-            phase === "thread scope" || phase === "channel scope"
-              ? {
-                  ...config,
-                  scope: phase === "thread scope" ? "thread" : "channel",
-                }
-              : config,
+            phase === "thread scope" ? { ...config, scope: "thread" } : config,
           channelId: "other",
           interruptible,
           agent: {
@@ -4761,7 +4743,7 @@ it("does not submit a community request stopped during source metadata storage",
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "retains accepted %s work past its handover deadline during Compact",
   async (scope) => {
     const gate = deferred<void>();
@@ -4839,7 +4821,7 @@ it("retains a community mention accepted behind a running turn past its handover
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "stops %s work while Pi prepares its first submission",
   async (scope) => {
     const gate = deferred<{ seen: number }>();
@@ -5261,7 +5243,7 @@ it("drains an addressed Pi community abort before its successor", async () => {
   }
 });
 
-it.each(["community", "channel", "thread"] as const)(
+it.each(["community", "thread"] as const)(
   "preserves queued Pi %s work when compaction is interrupted",
   async (scope) => {
     const gate = deferred<void>();
@@ -5774,4 +5756,74 @@ it("keeps a newer MCP list sent while an older one's values were read", async ()
     vi.unstubAllGlobals();
     await f.runtime.dispose();
   }
+});
+
+it("stops reading an agent's usage once it is retired", async () => {
+  // More conversations than are read at once, so some wait their turn.
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let retired = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (retired) late += 1;
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (retired) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  read.catch(() => {});
+  await vi.waitFor(() => expect(answers.length).toBeGreaterThan(0));
+  retired = true;
+  runtime.sync([]);
+  for (const answer of answers.splice(0)) answer();
+  await expect(read).rejects.toThrow("not running");
+  expect(late).toBe(0);
+});
+
+it("stops the rest of a usage read when one conversation fails", async () => {
+  const places = Array.from({ length: 6 }, (_, index) => ({
+    key: `chan/${index}`,
+    conversation: 10 + index,
+    seen: 20,
+  }));
+  const answers: (() => void)[] = [];
+  let failed = false;
+  let late = 0;
+  const { runtime } = setup({
+    places: () => ({ places }),
+    recorded: () => {
+      if (failed) late += 1;
+      if (answers.length === 0 && !failed) {
+        answers.push(() => {});
+        return Promise.reject(new Error("store gone"));
+      }
+      return new Promise((resolve) =>
+        answers.push(() => resolve({ models: {} })),
+      );
+    },
+    entries: () => {
+      if (failed) late += 1;
+      return { entries: [] };
+    },
+  });
+  runtime.sync([{ key: self, pubkey: self, config: DEFAULT_CONFIG }] as never);
+  const read = runtime.usage(self, 0, new AbortController().signal);
+  await expect(read).rejects.toThrow("store gone");
+  failed = true;
+  for (const answer of answers.splice(0)) answer();
+  for (let tick = 0; tick < 10; tick += 1)
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(late).toBe(0);
 });

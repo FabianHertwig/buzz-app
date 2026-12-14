@@ -65,6 +65,90 @@ const plugin = (id: string, revision = "one"): PluginInfo => ({
   error: null,
 });
 
+it("keeps reload observers independent and drops queued notifications after cleanup or replacement", async () => {
+  const b = browser();
+  const root = new Context();
+  const observed: string[] = [];
+  const unregister = new Map<string, () => void>();
+  let release = () => {};
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+  const runtime = new PluginRuntime(root, async (info) => ({
+    inject: ["shortcuts"],
+    apply(ctx) {
+      const id = info.manifest.id;
+      const stop = ctx.shortcuts.onReload?.((...args) => {
+        expect(args).toEqual([]);
+        observed.push(`${id}:${info.revision}`);
+        if (id === "throws") throw new Error("Observer threw");
+        if (id === "rejects")
+          return Promise.reject(new Error("Observer rejected"));
+        if (id === "pending") return pending;
+        // JavaScript consumers can return anything; it never consumes Reload.
+        return true as never;
+      });
+      if (stop) unregister.set(id, stop);
+    },
+  }));
+  const service = new ShortcutsService(root, b.host);
+  const initial = ["throws", "rejects", "pending", "last"].map((id) =>
+    plugin(id),
+  );
+  const active = async (count: number) => {
+    await vi.waitFor(() => {
+      const states = Object.values(runtime.snapshot());
+      expect(states).toHaveLength(count);
+      expect(states.every(({ status }) => status === "active")).toBe(true);
+    });
+  };
+  try {
+    runtime.reconcile(initial);
+    await active(4);
+    service.notifyReload();
+    expect(observed).toEqual([]);
+    await vi.waitFor(() => expect(observed).toHaveLength(4));
+    expect(observed).toEqual(
+      expect.arrayContaining(
+        initial.map(({ manifest }) => `${manifest.id}:one`),
+      ),
+    );
+    await vi.waitFor(() => expect(errors).toHaveBeenCalledTimes(2));
+
+    // The returned cleanup revokes a notification already queued for this scope.
+    observed.length = 0;
+    service.notifyReload();
+    unregister.get("throws")?.();
+    unregister.get("throws")?.();
+    await vi.waitFor(() => expect(observed).toHaveLength(3));
+    expect(observed).not.toContain("throws:one");
+
+    // Replace a still-registered predecessor: neither revision may receive
+    // the old command, and only the replacement receives the next one.
+    observed.length = 0;
+    service.notifyReload();
+    runtime.reconcile([plugin("last", "two")]);
+    await active(1);
+    expect(observed).toEqual([]);
+    service.notifyReload();
+    await vi.waitFor(() => expect(observed).toEqual(["last:two"]));
+
+    observed.length = 0;
+    service.notifyReload();
+    await runtime.dispose();
+    expect(observed).toEqual([]);
+    service.notifyReload();
+    await Promise.resolve();
+    expect(observed).toEqual([]);
+  } finally {
+    release();
+    await runtime.dispose();
+    await root.fiber.dispose();
+    errors.mockRestore();
+  }
+});
+
 it.each([true, false])(
   "matches platform Mod and exact modifiers; protects local handlers, IME and focus (Apple=%s)",
   async (apple) => {

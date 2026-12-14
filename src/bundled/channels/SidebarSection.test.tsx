@@ -176,6 +176,42 @@ it("sorts from the card's Sort submenu and turns unreads first off", async () =>
   expect(first).not.toBeChecked();
 });
 
+it("renders plugin sort modifiers as checkboxes beside Unreads first in the Sort submenu", async () => {
+  const user = userEvent.setup();
+  const toggle = vi.fn();
+  render(
+    <SidebarSection
+      sectionKey="channels"
+      title="Channels"
+      open
+      onToggle={() => {}}
+      heightScope="sort-modifiers-menu-test"
+      sort={{ value: "alpha", change: () => {} }}
+      sortModifiers={[
+        {
+          id: "plugin:example.plugin/rows/unmuted",
+          label: "Unmuted first",
+          on: false,
+          set: toggle,
+        },
+      ]}
+    >
+      <p>Rows</p>
+    </SidebarSection>,
+  );
+  await user.click(
+    screen.getByRole("button", { name: "More actions for Channels" }),
+  );
+  await user.click(await screen.findByRole("menuitem", { name: "Sort" }));
+  const sort = await screen.findByRole("menu", { name: "Sort Channels" });
+  const unmuted = within(sort).getByRole("menuitemcheckbox", {
+    name: "Unmuted first",
+  });
+  expect(unmuted).not.toBeChecked();
+  fireEvent.click(unmuted);
+  expect(toggle).toHaveBeenCalledExactlyOnceWith(true);
+});
+
 it("filters from the card's Filter submenu, applies a custom window and opens what it hides", async () => {
   const user = userEvent.setup();
   const change = vi.fn();

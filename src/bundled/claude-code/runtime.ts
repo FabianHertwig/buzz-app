@@ -880,13 +880,14 @@ export class ClaudeRuntime {
   /** `models`, saying whether Claude itself lists the current model. */
   private async catalog(agent: AgentKey) {
     const entry = this.agents.get(agent);
-    const saved = entry?.config.model.trim();
-    const configured = saved && launchModel(saved);
     const {
       models: listed,
       model: reported,
       effort,
     } = (await entry?.sessions.metadata()) ?? { models: [] };
+    // After the read: a settings sync during it replaces the config.
+    const saved = entry?.config.model.trim();
+    const configured = saved && launchModel(saved);
     // A turn without a pick keeps the session's effort on any model.
     const resting = (efforts: readonly Effort[]) =>
       effort && efforts.some((level) => level.id === effort) ? { effort } : {};
@@ -2395,6 +2396,7 @@ export class ClaudeRuntime {
       contextRoot,
       total: earlier.length + 1,
       names,
+      owner,
       ...(signingAuthority ? { signingAuthority } : {}),
       ...(section ? { project: section } : {}),
       ...(scope === "community" && project

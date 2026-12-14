@@ -1,4 +1,5 @@
 use super::*;
+use buzz_agent_controller::ARTIFACT_CONTENT_BYTES;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
@@ -48,6 +49,64 @@ fn routes_cannot_retarget_credentials_or_expand_http_access() {
             .as_str(),
         "https://relay.test/query"
     );
+}
+
+#[test]
+fn activity_api_routes_are_bounded_and_signed() {
+    let allowed = |method, path: &str| request_url("https://relay.test", path, method).is_ok();
+    let cursor = format!("/buzz/v1/me/activity?limit=500&before={}", "A".repeat(512));
+    for path in [
+        "/buzz/v1/me/activity?limit=500",
+        "/buzz/v1/me/activity?limit=1",
+        "/buzz/v1/me/activity?before=MTc5Njc0MS4x-_&limit=20",
+        "/buzz/v1/me/activity?since=0.1796741518774179",
+        cursor.as_str(),
+    ] {
+        let route = (
+            allowed("GET", path),
+            signed_http("GET", path),
+            allowed("POST", path),
+        );
+        assert_eq!(route, (true, true, false), "{path}");
+    }
+    let long_cursor = format!("/buzz/v1/me/activity?before={}", "A".repeat(513));
+    for path in [
+        "/buzz/v1/me/activity",
+        "/buzz/v1/me/activity?",
+        "/buzz/v1/me/activity?limit=0",
+        "/buzz/v1/me/activity?limit=501",
+        "/buzz/v1/me/activity?limit=0500",
+        "/buzz/v1/me/activity?limit=5&limit=5",
+        "/buzz/v1/me/activity?since=1.2&limit=5",
+        "/buzz/v1/me/activity?since=1.2%26x",
+        "/buzz/v1/me/activity?before=a/b",
+        "/buzz/v1/me/activity?kinds=channel",
+        "/buzz/v1/me/activity?limit",
+        "/buzz/v1/me/activity/../query?limit=5",
+        "/buzz/v1/me/mentions?limit=5",
+        long_cursor.as_str(),
+    ] {
+        assert_eq!(
+            (allowed("GET", path), signed_http("GET", path)),
+            (false, false),
+            "{path}"
+        );
+    }
+    let write = "/buzz/v1/me/read-state";
+    let route = (
+        allowed("POST", write),
+        signed_http("POST", write),
+        allowed("GET", write),
+    );
+    assert_eq!(route, (true, true, false));
+    // A reconnecting fleet abandons list reads; each must free its slot at once.
+    let cancel = |method, path| cancellable_read(method, path);
+    let cancels = (
+        cancel("GET", "/buzz/v1/me/activity?limit=500"),
+        cancel("POST", write),
+        allowed("POST", "/buzz/v1/me/read-state?x=1"),
+    );
+    assert_eq!(cancels, (true, false, false));
 }
 
 #[test]
@@ -278,7 +337,7 @@ async fn native_http_signs_exact_bytes_and_never_follows_redirects() {
     assert_eq!(event["tags"][1], serde_json::json!(["method", "POST"]));
     assert_eq!(
         event["tags"][2],
-        serde_json::json!(["payload", format!("{:x}", Sha256::digest(body.as_bytes()))])
+        serde_json::json!(["payload", hex::encode(Sha256::digest(body.as_bytes()))])
     );
     // A fresh credential per dispatched request: a nonce and the current time.
     assert_eq!(event["tags"][3][0], "nonce");
@@ -329,12 +388,10 @@ fn verify(event: &serde_json::Value) {
     ]))
     .unwrap();
     let hash = Sha256::digest(serialized);
-    assert_eq!(event["id"], format!("{hash:x}"));
+    assert_eq!(event["id"], hex::encode(hash));
     let signature: secp256k1::schnorr::Signature = event["sig"].as_str().unwrap().parse().unwrap();
     let public: secp256k1::XOnlyPublicKey = event["pubkey"].as_str().unwrap().parse().unwrap();
-    secp256k1::Secp256k1::verification_only()
-        .verify_schnorr(&signature, &hash, &public)
-        .unwrap();
+    signature.verify(&hash, &public).unwrap();
 }
 
 #[test]
@@ -1967,14 +2024,28 @@ async fn sidebar_decoder_loads_four_populated_bounded_coordinates() {
 
 #[test]
 fn js_signs_emoji_sets_but_never_blossom_tokens() {
-    let template = |kind| EventTemplate {
+    let emoji_set = EventTemplate {
+        kind: 30030,
+        created_at: 1,
+        content: String::new(),
+        tags: vec![
+            vec!["d".into(), "buzz:custom-emoji".into()],
+            vec![
+                "emoji".into(),
+                "party".into(),
+                "https://relay.test/media/party.png".into(),
+            ],
+        ],
+    };
+    let blossom_shaped = |kind| EventTemplate {
         kind,
         created_at: 1,
         content: "Upload attachment".into(),
         tags: vec![vec!["t".into(), "upload".into()]],
     };
-    assert!(validate_event("https://relay.test", &template(30030)).is_ok());
-    assert!(validate_event("https://relay.test", &template(24242)).is_err());
+    assert!(validate_event("https://relay.test", &emoji_set).is_ok());
+    assert!(validate_event("https://relay.test", &blossom_shaped(30030)).is_err());
+    assert!(validate_event("https://relay.test", &blossom_shaped(24242)).is_err());
 }
 
 /// Answers each request with `status` for `.thumb.webp` and the JPEG
@@ -3395,7 +3466,7 @@ async fn upload(
 }
 
 fn upload_descriptor(bytes: &[u8]) -> serde_json::Value {
-    let hash = format!("{:x}", Sha256::digest(bytes));
+    let hash = hex::encode(Sha256::digest(bytes));
     serde_json::json!({
         "url": format!("/media/{hash}"),
         "type": "application/octet-stream",
@@ -3415,7 +3486,7 @@ fn upload_reply(status: &str, body: &str) -> String {
 async fn upload_signs_the_exact_bytes_it_sends() {
     // ASCII: the fixture server compares lengths on decoded text.
     let body = b"PNG fixture bytes".to_vec();
-    let hash = format!("{:x}", Sha256::digest(&body));
+    let hash = hex::encode(Sha256::digest(&body));
     let descriptor = upload_descriptor(&body).to_string();
     let (base, task) = fixture_server(upload_reply("201 Created", &descriptor));
     let url = base.join("/upload").unwrap();
@@ -3728,11 +3799,9 @@ async fn read_state_unread_v2_codec_is_its_own_paired_shape() {
             ]))
             .unwrap(),
         );
-        let secp = secp256k1::Secp256k1::new();
-        let keypair = secp256k1::Keypair::from_seckey_byte_array(&secp, [1; 32]).unwrap();
-        event["id"] = format!("{hash:x}").into();
-        event["sig"] = secp
-            .sign_schnorr_no_aux_rand(&hash, &keypair)
+        let keypair = secp256k1::Keypair::from_secret_bytes([1; 32]).unwrap();
+        event["id"] = hex::encode(hash).into();
+        event["sig"] = secp256k1::schnorr::sign_no_aux_rand(&hash, &keypair)
             .to_string()
             .into();
         verify(&event);
@@ -3856,11 +3925,9 @@ async fn thread_follows_codec_is_a_separate_exact_shape() {
         ]))
         .unwrap(),
     );
-    let secp = secp256k1::Secp256k1::new();
-    let keypair = secp256k1::Keypair::from_seckey_byte_array(&secp, [1; 32]).unwrap();
-    unreadable["id"] = format!("{hash:x}").into();
-    unreadable["sig"] = secp
-        .sign_schnorr_no_aux_rand(&hash, &keypair)
+    let keypair = secp256k1::Keypair::from_secret_bytes([1; 32]).unwrap();
+    unreadable["id"] = hex::encode(hash).into();
+    unreadable["sig"] = secp256k1::schnorr::sign_no_aux_rand(&hash, &keypair)
         .to_string()
         .into();
     let decoded = host
@@ -3903,31 +3970,6 @@ fn general_signing_never_accepts_read_state_kind() {
     assert!(validate_event("https://relay.test", &event).is_err());
 }
 
-#[tokio::test]
-#[ignore = "local performance measurement; run with --ignored --nocapture"]
-async fn measure_preference_batch_decode() {
-    let host = IdentityHost::fixture();
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
-    let blob = serde_json::json!({"v":1,"client_id":"fixture","contexts":{"channel":now}});
-    let event = host
-        .sign_read_state("a".repeat(32), now, blob)
-        .await
-        .unwrap();
-    let events = vec![event; 16];
-    host.decode_read_state(events.clone()).await.unwrap();
-    let started = Instant::now();
-    for _ in 0..100 {
-        std::hint::black_box(host.decode_read_state(events.clone()).await.unwrap());
-    }
-    eprintln!(
-        "read-state batch: 16 slots, 100 iterations: {:?}",
-        started.elapsed()
-    );
-}
-
 #[test]
 fn upload_hash_reads_exact_bytes_from_disk() {
     let directory = tempfile::tempdir().unwrap();
@@ -3935,7 +3977,7 @@ fn upload_hash_reads_exact_bytes_from_disk() {
     std::fs::write(&path, b"upload bytes").unwrap();
     let (size, hash) = upload_spool::hash_file(&path).unwrap();
     assert_eq!(size, 12);
-    assert_eq!(hash, format!("{:x}", Sha256::digest(b"upload bytes")));
+    assert_eq!(hash, hex::encode(Sha256::digest(b"upload bytes")));
     std::fs::write(&path, []).unwrap();
     assert!(upload_spool::hash_file(&path).is_err());
     assert!(validate_upload_size(0).is_err());
@@ -4389,7 +4431,7 @@ async fn converted_spool_streams_signed_output_then_removes_both_files() {
     assert!(body.windows(4).any(|part| part == b"ftyp"));
     assert_ne!(body, bytes);
     assert!(header.lines().any(|line| line == "content-type: video/mp4"));
-    let hash = format!("{:x}", Sha256::digest(&body));
+    let hash = hex::encode(Sha256::digest(&body));
     assert_eq!(tag(&blossom_event(&header), "x"), [hash.as_str()]);
     assert_eq!(response.body, upload_descriptor(&body).to_string());
     assert!(!path.exists());
@@ -4544,7 +4586,7 @@ fn upload_ingress_commands_validate_raw_chunks_and_finalize_owned_bytes() {
     .unwrap();
     let (spool, _) = app.state::<Spools>().take("valid").unwrap();
     assert_eq!(std::fs::read(spool.source()).unwrap(), b"abc");
-    assert_eq!(spool.hash, format!("{:x}", Sha256::digest(b"abc")));
+    assert_eq!(spool.hash, hex::encode(Sha256::digest(b"abc")));
     app.state::<Uploads>().finish("valid");
 }
 
@@ -4568,6 +4610,18 @@ async fn snapshot_media_read_preserves_auth_and_enforces_the_tighter_file_cap() 
         let server = &url[url::Position::BeforeHost..url::Position::AfterPort];
         assert_strict(&blossom_event(&headers), "get", server);
     }
+}
+
+#[test]
+fn artifact_limits_mirror_the_shared_policy() {
+    let policy = include_str!("../../../src/features/relay/artifact-event-limits.ts");
+    assert_eq!(ARTIFACT_CONTENT_BYTES, 256 * 1024);
+    assert!(policy.contains("export const ARTIFACT_RELAY_CONTENT_BYTES = 256 * 1024;"));
+    assert_eq!(ARTIFACT_MAX_EVENT_BYTES, 512 * 1024 - 16);
+    assert!(policy.contains("export const ARTIFACT_MAX_FRAME_BYTES = 512 * 1024;"));
+    assert!(
+        policy.contains("export const ARTIFACT_MAX_EVENT_BYTES = ARTIFACT_MAX_FRAME_BYTES - 16;")
+    );
 }
 
 #[tokio::test]
@@ -4623,6 +4677,12 @@ async fn artifact_signing_through_ipc_admits_a_maximum_config_event_and_bounds_t
         tags: tags.clone(),
         content: content.clone(),
     };
+    let mut doc = event(45010, &vec![]);
+    doc.content = "x".repeat(ARTIFACT_CONTENT_BYTES);
+    assert!(sign(&doc).is_ok());
+    doc.content.push('x');
+    assert!(sign(&doc).is_err());
+
     let largest = event(45010, &tags);
     let signed = sign(&largest).unwrap();
     verify(&signed);
@@ -4768,7 +4828,7 @@ mod federated_header {
             match body {
                 Some(body) => assert_eq!(
                     payload.unwrap()[1],
-                    format!("{:x}", Sha256::digest(body.as_bytes()))
+                    hex::encode(Sha256::digest(body.as_bytes()))
                 ),
                 None => assert!(payload.is_none()),
             }
@@ -5015,10 +5075,8 @@ async fn cancelled_native_reads_close_their_connection_and_writes_refuse_an_id()
 
 #[tokio::test]
 async fn native_signature_checks_reject_tampered_and_malformed_claims() {
-    let secp = secp256k1::Secp256k1::new();
     let keys = secp256k1::Keypair::from_secret_key(
-        &secp,
-        &secp256k1::SecretKey::from_byte_array([7; 32]).unwrap(),
+        &secp256k1::SecretKey::from_secret_bytes([7; 32]).unwrap(),
     );
     let digest = [9u8; 32];
     let claim = |id: [u8; 32], sig: &str| SignatureClaim {
@@ -5026,7 +5084,7 @@ async fn native_signature_checks_reject_tampered_and_malformed_claims() {
         pubkey: keys.x_only_public_key().0.to_string(),
         sig: sig.into(),
     };
-    let sig = secp.sign_schnorr_no_aux_rand(&digest, &keys).to_string();
+    let sig = secp256k1::schnorr::sign_no_aux_rand(&digest, &keys).to_string();
     let checked = relay_verify_signatures(vec![
         claim(digest, &sig),
         claim([8; 32], &sig),

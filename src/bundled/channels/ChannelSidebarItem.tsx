@@ -59,17 +59,11 @@ import {
   type SidebarRowKind,
 } from "./sidebar-sections";
 
-const everyonePerson = new Map<string, never>();
-
 type ItemProps = {
   chatIcon?: ChatIcon["component"] | undefined;
   rowContributions?: readonly RegisteredSidebarRows[] | undefined;
   onHiddenChange?: ((id: string, hidden: boolean) => () => void) | undefined;
   channel: ChannelSummary;
-  /** A DM's avatar, by `dmIdentity`: the one member it shows, whose profile
-   * is `profile`, or how many it counts. Without either, every member counts. */
-  dmFace?: string | undefined;
-  dmCount?: number | undefined;
   profile?: Profile | undefined;
   session: RelaySession;
   working: boolean;
@@ -177,8 +171,6 @@ function ChannelSidebarItemCore({
   chatIcon: ChatIconComponent,
   onHiddenChange,
   channel,
-  dmFace,
-  dmCount,
   profile,
   session,
   selected,
@@ -213,11 +205,7 @@ function ChannelSidebarItemCore({
 }) {
   const dm =
     channel.channelType === "dm"
-      ? dmFace
-        ? { face: dmFace }
-        : dmCount
-          ? { count: dmCount }
-          : dmIdentity(channel.participants ?? [], everyonePerson)
+      ? dmIdentity(channel.participants ?? [])
       : undefined;
   const peer = dm && "face" in dm ? dm.face : undefined;
   const presence = usePresenceStatus(peer ? session.presence : undefined, peer);
@@ -459,7 +447,11 @@ function ChannelSidebarItemCore({
       selected={selected}
       held={held}
       presenceDescription={
-        presence === "unknown" ? undefined : `Presence: ${presence}`
+        dm && "count" in dm
+          ? `${dm.count} other participants`
+          : presence === "unknown"
+            ? undefined
+            : `Presence: ${presence}`
       }
       onPrepare={(id) => session.channels.prepare?.(id)}
       onSelect={onSelect}
@@ -473,7 +465,11 @@ function ChannelSidebarItemCore({
   const row =
     sectionKey &&
     (channel.channelType === "stream" || channel.channelType === "forum") ? (
-      <TeamRowChannelGroup session={session} channelId={channel.id}>
+      <TeamRowChannelGroup
+        session={session}
+        channelId={channel.id}
+        tiled={tiled}
+      >
         {plainRow}
       </TeamRowChannelGroup>
     ) : (

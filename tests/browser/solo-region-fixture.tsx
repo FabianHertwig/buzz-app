@@ -1,6 +1,7 @@
 import type { BundledPlugin } from "../../src/plugins/manager";
 import { type ReactNode, useState, useSyncExternalStore } from "react";
 import { StarFilledIcon } from "../../src/shared/design-system/icons";
+import { Avatar } from "../../src/shared/design-system/ui/Avatar";
 import { IconButton } from "../../src/shared/design-system/ui/IconButton";
 import type {
   SoloRegionBinding,
@@ -98,6 +99,27 @@ export const soloRegionFixture: BundledPlugin = {
       const teamRowChannelGroup = new URL(location.href).searchParams.has(
         "team-row-channel-group",
       );
+      const teamRowControls = new URL(location.href).searchParams.has(
+        "team-row-controls",
+      );
+      const teamRowSecondControl = new URL(location.href).searchParams.has(
+        "team-row-second-control",
+      );
+      const teamRowReadOnly = new URL(location.href).searchParams.has(
+        "team-row-read-only",
+      );
+      const teamRowTiles = new URL(location.href).searchParams.has(
+        "team-row-tiles",
+      );
+      // A plugin that hides a row, as one does for channels it shows itself.
+      const hiddenRow =
+        new URL(location.href).searchParams.get("team-row-hide") ?? "beta";
+      if (teamRowTiles)
+        ctx.reflect.get("sidebarRows")?.register({
+          version: 1,
+          id: "hide-row",
+          render: (row, Default) => (row.id === hiddenRow ? null : Default),
+        });
       const channelMenuAction = new URL(location.href).searchParams.has(
         "channel-menu-action",
       );
@@ -145,9 +167,12 @@ export const soloRegionFixture: BundledPlugin = {
               id={workspace.id}
               selected={selected === workspace.id}
               onSelect={() => select(workspace.id)}
-              onNewTask={() => {
-                if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
-                else select(undefined);
+              headerCreateAction={{
+                label: "New doc",
+                onActivate: () => {
+                  if (onCreateInWorkspace) onCreateInWorkspace(workspace.id);
+                  else select(undefined);
+                },
               }}
               headerLeading={
                 leadingHeader && workspace.id === "work" ? summary : undefined
@@ -194,26 +219,79 @@ export const soloRegionFixture: BundledPlugin = {
       }: Pick<SoloRegionProps, "ui"> & { id: string }) {
         const [expanded, setExpanded] = useState(false);
         const [selected, select] = useState(false);
-        const [creatingTask, setCreatingTask] = useState(false);
+        const [openControl, setOpenControl] = useState<string>();
+        const [loggingCall, setLoggingCall] = useState(false);
         const summary = useHeaderSummary("Alpha");
         if (!ui.ChannelGroup) return null;
         return (
           <ui.ChannelGroup
             channelId={id}
             {...(teamRowChannelGroup ? { placement: "team-row" as const } : {})}
+            {...(teamRowTiles && id === "alpha"
+              ? { tileAttention: "2 tasks need you" }
+              : {})}
             selected={selected}
-            onSelect={() => select(true)}
+            onSelect={() => {
+              select(true);
+              setOpenControl(undefined);
+            }}
+            rowControls={
+              teamRowControls && id === "alpha"
+                ? [
+                    {
+                      id: "agent",
+                      icon: (
+                        <Avatar
+                          alt=""
+                          fallback="Contact"
+                          size="fill"
+                          shape="squircle"
+                        />
+                      ),
+                      text: "Contact",
+                      label: `Open contact: ${id}`,
+                      menuItem: { label: "Open contact" },
+                      selected: openControl === "agent",
+                      onActivate: () => {
+                        select(false);
+                        setOpenControl("agent");
+                      },
+                    },
+                    ...(teamRowSecondControl
+                      ? [
+                          {
+                            id: "notes",
+                            text: "Notes",
+                            label: `Open notes: ${id}`,
+                            selected: openControl === "notes",
+                            onActivate: () => {
+                              select(false);
+                              setOpenControl("notes");
+                            },
+                          },
+                        ]
+                      : []),
+                  ]
+                : undefined
+            }
             expanded={expanded}
             controls={`fixture-group-${id}`}
             disclosureLabel={`Toggle ${id} tasks`}
             onToggle={() => setExpanded(!expanded)}
-            onNewTask={() => {
-              select(false);
-              if (teamRowChannelGroup) {
-                setExpanded(true);
-                setCreatingTask(true);
-              }
-            }}
+            {...(teamRowReadOnly
+              ? {}
+              : {
+                  headerCreateAction: {
+                    label: "Log call",
+                    onActivate: () => {
+                      select(false);
+                      if (teamRowChannelGroup) {
+                        setExpanded(true);
+                        setLoggingCall(true);
+                      }
+                    },
+                  },
+                })}
             headerLeading={
               leadingHeader && id === "alpha" ? summary : undefined
             }
@@ -248,7 +326,7 @@ export const soloRegionFixture: BundledPlugin = {
             }
           >
             <button type="button">Channel task</button>
-            {creatingTask && <input aria-label="New task title" />}
+            {loggingCall && <input aria-label="Call summary" />}
           </ui.ChannelGroup>
         );
       }

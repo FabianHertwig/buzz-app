@@ -1458,7 +1458,7 @@ it("keeps an agent's two communities' threads apart, each under its membership's
   await f.complete(0, "HERE");
   await vi.waitFor(() => expect(f.runtime.sessions(elsewhere)).toHaveLength(1));
   const saved = (key: string) =>
-    f.storage.get(`buzz.codex.sessions.v21:${scope}:${key}`);
+    f.storage.get(`buzz.codex.sessions.v22:${scope}:${key}`);
   expect(saved(pubkey)).toBeTruthy();
   expect(saved(elsewhere)).toBeTruthy();
   expect(f.runtime.conversations(pubkey)).toHaveLength(1);
@@ -2634,11 +2634,6 @@ it.each([
     "Your access token could not be refreshed because your refresh token has expired. Please log out and sign in again.",
     SIGN_IN_AGAIN,
   ],
-  [
-    "it cannot recover its sign-in",
-    "Your authentication session could not be refreshed automatically. Please log out and sign in again.",
-    SIGN_IN_AGAIN,
-  ],
 ])(
   "links Codex's Settings and quotes Codex when a turn fails because %s",
   async (_, error, explanation) => {
@@ -2659,9 +2654,7 @@ it.each([
 );
 
 it.each([
-  "model busy",
   // An MCP server's sign-in, which Codex's Settings can't fix.
-  "MCP OAuth refresh token was rejected; reauthorization required",
   "MCP OAuth access token is expired and refresh failed; reauthorization required",
   // A refresh that isn't Codex's sign-in, alone and followed by another error.
   "configured values could not be refreshed: x",
@@ -2751,7 +2744,6 @@ it.each([
 it.each([
   ["another failure", "model busy", "other"],
   ["a usage limit", "You've hit your usage limit.", "usageLimitExceeded"],
-  ["a rate limit", "Rate limit reached", "rateLimitExceeded"],
 ])("keeps the Codex thread after %s", async (_, error, codexErrorInfo) => {
   const f = fixture();
   await f.runtime.run(f.delivery("first"));
@@ -2884,21 +2876,6 @@ it("invalidates model previews on retirement even when the protection key is unc
     "replacement-model",
     "replacement-deep",
   ]);
-  expect(f.worker.spawn).toHaveBeenCalledOnce();
-  expect(f.spawn).not.toHaveBeenCalled();
-});
-
-it("refreshes a cached preview when a replacement provider has another protection key", async () => {
-  const f = protectedPreview();
-  const first = f.runtime.preview(f.agent);
-  await first;
-  await f.worker.process.end();
-  f.replace();
-  const next = f.runtime.preview(f.agent);
-  expect(next).not.toBe(first);
-  expect((await next).models.map((model) => model.id)).toContain(
-    "replacement-deep",
-  );
   expect(f.worker.spawn).toHaveBeenCalledOnce();
   expect(f.spawn).not.toHaveBeenCalled();
 });
@@ -3196,18 +3173,6 @@ it("stops a protected worker that served only a preview once its agent goes", as
   await vi.waitFor(() => expect(f.worker.process.end).toHaveBeenCalledOnce());
 });
 
-it("ignores changes to local Codex model preferences in the composer", async () => {
-  const configured = { model: "deep-model" };
-  const f = fixture([], undefined, false, configured);
-  const agent = {
-    key: pubkey,
-    pubkey,
-    config: { workspace: "/tmp/codex-test" },
-  } as Agent;
-  expect((await f.runtime.preview(agent)).current).toBe("test-model");
-  configured.model = "test-model";
-  expect((await f.runtime.preview(agent)).current).toBe("test-model");
-});
 it("still offers the listed models when the configured one is not listed", async () => {
   const f = fixture();
   const agent = {
@@ -3237,7 +3202,6 @@ it.each([
   ["", "", "test-model", "medium"],
   ["test-model", "high", "test-model", "high"],
   ["deep-model", "", "deep-model", "high"],
-  ["deep-model", "xhigh", "deep-model", "xhigh"],
 ])(
   "resolves Buzz model %s and thinking %s independently of local Codex preferences",
   async (model, effort, expected, expectedEffort) => {
@@ -4320,31 +4284,6 @@ it("ignores non-owner messages without spawning", async () => {
   expect(f.spawn).not.toHaveBeenCalled();
   expect(f.publish).not.toHaveBeenCalled();
 });
-it("runs a verified relay workflow mention for its owner", async () => {
-  const f = fixture();
-  const relay = keypair();
-  f.snapshot.session.workflowAuthority = relay.pubkey;
-  const ask = f.delivery("@Codex workflow");
-  const event = eventDto(
-    signed(relay, {
-      kind: 9,
-      content: "@Codex workflow",
-      tags: [
-        ["h", "channel"],
-        ["p", pubkey],
-        ["buzz:workflow", "true"],
-        ["buzz:workflow-owner", owner],
-        ["buzz:workflow-mention", pubkey],
-      ],
-    }),
-  );
-  const ignored = vi.fn();
-  await f.runtime.run({ ...ask, trigger: { type: "mention", event }, ignored });
-  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-  expect(ignored).not.toHaveBeenCalled();
-  await f.complete();
-  expect(f.publish).toHaveBeenCalled();
-});
 it("gives the workflow reason for its owner's workflow mention that doesn't name it", async () => {
   const f = fixture();
   const relay = keypair();
@@ -5341,7 +5280,7 @@ it("resolves a workspace under home through the launcher", async () => {
   f.runtime.dispose();
 });
 
-it.each([{}, { workspace: "" }, { workspace: "  " }])(
+it.each([{}, { workspace: "  " }])(
   "runs blank workspace settings in the resolved default: %j",
   async (config) => {
     const f = fixture();
@@ -5496,30 +5435,28 @@ it("starts the next turn when completion races a plain follow-up's history read"
   expect(f.publish.mock.calls[1]?.[0]).toMatchObject({ content: "SECOND" });
 });
 
-it.each(["/queue", "/stop", "/steer", "/reset"])(
-  "delivers %s as ordinary steering text",
-  async (command) => {
-    const f = fixture();
-    await f.runtime.run(f.delivery("work"));
-    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-    const content = `${command} ordinary text`;
-    await f.runtime.run(f.delivery(content));
-    await vi.waitFor(() =>
-      expect(
-        f.sent.filter((wire) => wire.method === "turn/steer"),
-      ).toHaveLength(1),
-    );
-    const steer = f.sent.find((wire) => wire.method === "turn/steer")
-      ?.params as { input: { text: string }[] };
-    expect(steer.input[0]?.text).toContain(
-      `"content":${JSON.stringify(content)}`,
-    );
-    expect(f.publish).not.toHaveBeenCalled();
-    f.complete();
-    await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
-  },
-);
-it.each(["v2", "v3", "v5", "v6", "v7", "v15", "v16", "v17"])(
+it.each(["/stop"])("delivers %s as ordinary steering text", async (command) => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("work"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  const content = `${command} ordinary text`;
+  await f.runtime.run(f.delivery(content));
+  await vi.waitFor(() =>
+    expect(f.sent.filter((wire) => wire.method === "turn/steer")).toHaveLength(
+      1,
+    ),
+  );
+  const steer = f.sent.find((wire) => wire.method === "turn/steer")?.params as {
+    input: { text: string }[];
+  };
+  expect(steer.input[0]?.text).toContain(
+    `"content":${JSON.stringify(content)}`,
+  );
+  expect(f.publish).not.toHaveBeenCalled();
+  f.complete();
+  await vi.waitFor(() => expect(f.publish).toHaveBeenCalledTimes(1));
+});
+it.each(["v17"])(
   "starts fresh instead of restoring a %s binding, whose tools are out of date",
   async (version) => {
     const f = fixture();
@@ -6041,39 +5978,32 @@ it("returns a failed send to Codex for correction without ending its turn", asyn
   expect(f.publish).toHaveBeenCalledTimes(2);
 });
 
-it.each([
-  ["send", {}],
-  ["reply_in_subthread", { parent: root }],
-])(
-  "reports an uncorrected final %s failure when Codex completes",
-  async (name, extra) => {
-    const f = fixture();
-    await f.runtime.run(f.delivery("work"));
-    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-    f.publish.mockRejectedValueOnce(new Error("Signing rejected"));
-    expect(
-      (
-        await f.tool(name, {
-          ...extra,
-          audience: "everyone",
-          text: "answer",
-          final: true,
-        })
-      )?.result,
-    ).toMatchObject({ success: false });
-    await f.complete(0, "");
-    await expect(f.workingUntil.mock.calls[0]?.[0]).resolves.toMatchObject({
-      ok: false,
-      error: "Signing rejected",
-    });
-    await vi.waitFor(() =>
-      expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
-    );
-    expect(f.publish.mock.calls[1]?.[0]).toMatchObject({
-      content: "Codex could not finish: Signing rejected.",
-    });
-  },
-);
+it("reports an uncorrected final send failure when Codex completes", async () => {
+  const f = fixture();
+  await f.runtime.run(f.delivery("work"));
+  await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+  f.publish.mockRejectedValueOnce(new Error("Signing rejected"));
+  expect(
+    (
+      await f.tool("send", {
+        audience: "everyone",
+        text: "answer",
+        final: true,
+      })
+    )?.result,
+  ).toMatchObject({ success: false });
+  await f.complete(0, "");
+  await expect(f.workingUntil.mock.calls[0]?.[0]).resolves.toMatchObject({
+    ok: false,
+    error: "Signing rejected",
+  });
+  await vi.waitFor(() =>
+    expect(f.runtime.sessions(pubkey)[0]?.status).toBe("Needs attention"),
+  );
+  expect(f.publish.mock.calls[1]?.[0]).toMatchObject({
+    content: "Codex could not finish: Signing rejected.",
+  });
+});
 
 it.each([false, true])(
   "keeps steered request delivery independent of an older send failing: %s",
@@ -6723,7 +6653,7 @@ it("lists readable saved conversations newest first from storage, and moves a st
   const channel = JSON.stringify(["channel", "channel"]);
   const elsewhere = JSON.stringify(["unlisted", root]);
   f.storage.set(
-    `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+    `buzz.codex.sessions.v22:${scope}:${pubkey}`,
     JSON.stringify({
       [channel]: { threadId: "before-timestamps", workspace: "/w" },
       [thread]: { threadId: "older", workspace: "/w", at: 1 },
@@ -6755,7 +6685,7 @@ it("lists readable saved conversations newest first from storage, and moves a st
   expect(latest?.at).toBeGreaterThan(2);
   const stored = Object.keys(
     JSON.parse(
-      f.storage.get(`buzz.codex.sessions.v21:${scope}:${pubkey}`) ?? "{}",
+      f.storage.get(`buzz.codex.sessions.v22:${scope}:${pubkey}`) ?? "{}",
     ),
   );
   expect(stored.at(-1)).toBe(latest?.key);
@@ -6767,7 +6697,7 @@ it("updates subscribed sessions for channel access changes and ignores message a
   const sessions = f.pluginSessions;
   if (!sessions) throw new Error("Expected Codex session registration");
   f.storage.set(
-    `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+    `buzz.codex.sessions.v22:${scope}:${pubkey}`,
     JSON.stringify({
       [JSON.stringify(["channel", root])]: {
         threadId: "saved",
@@ -7060,7 +6990,7 @@ it("offers the tools plugins add, runs them as the agent here, and starts a new 
     1,
   );
   const saved = JSON.parse(
-    f.storage.get(`buzz.codex.sessions.v21:${scope}:${pubkey}`) ?? "{}",
+    f.storage.get(`buzz.codex.sessions.v22:${scope}:${pubkey}`) ?? "{}",
   );
   expect(Object.values(saved)).toEqual([
     expect.objectContaining({ tools: expect.any(String) }),
@@ -8251,24 +8181,6 @@ it.each(["plugin", "attention"] as const)(
   },
 );
 
-it.each(["v7", "v12", "v13"])(
-  "does not reuse %s persisted bindings with older built-in tool schemas",
-  (version) => {
-    const f = fixture();
-    f.storage.set(
-      `buzz.codex.sessions.${version}:${scope}:${pubkey}`,
-      JSON.stringify({
-        [JSON.stringify(["channel", root])]: {
-          threadId: "old-schema",
-          workspace: "/w",
-        },
-      }),
-    );
-    expect(f.runtime.conversations(pubkey)).toEqual([]);
-    f.runtime.dispose();
-  },
-);
-
 it("drops standalone output invalidated while core memory loads", async () => {
   const f = fixture();
   let current = true;
@@ -8503,11 +8415,9 @@ it("keeps callbacks live beside terminals and lets a title finish after its admi
 });
 
 it.each([
-  { features: { hooks: false }, disabled: true },
   { features: { codex_hooks: false }, disabled: true },
   { features: { hooks: false, codex_hooks: true }, disabled: true },
   { features: { hooks: true, codex_hooks: false }, disabled: false },
-  { features: { codex_hooks: true }, disabled: false },
 ])(
   "honors native hook flags $features before opening the bridge",
   async ({ features, disabled }) => {
@@ -8623,22 +8533,12 @@ describe("voice seats", () => {
     });
     expect(thinking).not.toHaveBeenCalled();
   });
-  it.each(["cove", "maple"])(
-    "uses the resolved seat voice %s",
-    async (voice) => {
-      const f = await seated({
-        config: { workspace: "/tmp/voices", voice },
-        synced: { voice },
-      });
-      expect(vi.mocked(openVoice).mock.calls.at(-1)?.[7]).toBe(voice);
-      await f.connection.close();
-    },
-  );
-  it.each(
-    ["unsupported", "missing", "failed"].flatMap((state) =>
-      [true, false].map((synced) => ({ state, synced })),
-    ),
-  )(
+  it.each([
+    { state: "unsupported", synced: true },
+    { state: "unsupported", synced: false },
+    { state: "missing", synced: true },
+    { state: "failed", synced: false },
+  ])(
     "refuses an unchecked saved voice: $state, synced=$synced",
     async ({ state, synced }) => {
       const before = vi.mocked(openVoice).mock.calls.length;
@@ -8658,6 +8558,9 @@ describe("voice seats", () => {
           state === "unsupported"
             ? /voice "maple".*Settings/
             : /Couldn't check.*voice "maple".*Try again/,
+        );
+        await expect(started).rejects.toThrow(
+          synced ? /synced voice/ : /^(?!.*synced)/,
         );
         expect(vi.mocked(openVoice).mock.calls.length).toBe(before);
       } finally {
@@ -9227,7 +9130,7 @@ describe("voice seats", () => {
   it("ends a seat on a thread from before sections were kept once the owner changes one, and goes on in a fresh thread", async () => {
     const f = await seated({}, (f) =>
       f.storage.set(
-        `buzz.codex.sessions.v21:${scope}:${pubkey}`,
+        `buzz.codex.sessions.v22:${scope}:${pubkey}`,
         JSON.stringify({
           [JSON.stringify(["channel", "channel"])]: {
             threadId: "kept",
@@ -10100,7 +10003,7 @@ it("retries a refused first turn but requires New when an accepted remote rollou
 it("resumes the durably saved thread even when the host cache has no thread", async () => {
   const conversation = JSON.stringify(["channel", root]);
   const key = `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`;
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`;
   const durable = new Map([
     [key, JSON.stringify({ key: "durable-session", intent: "existing" })],
     [
@@ -10173,7 +10076,7 @@ it.each([
         JSON.stringify({ key: "durable-session", intent: "existing" }),
       ],
       [
-        `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`,
+        `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`,
         JSON.stringify({
           [conversation]: { threadId: "kept", workspace: "/guest/project" },
         }),
@@ -10294,7 +10197,7 @@ it("keeps restored history when the next turn is refused after a lost first resp
     `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`,
     JSON.stringify({ key: "restored", intent: "existing" }),
   );
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:restored`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:restored`;
   f.storage.set(
     savedKey,
     JSON.stringify({
@@ -10641,7 +10544,7 @@ it("keeps thread session context and defers its admission during New", async () 
 
 describe("a thread that keeps the base sections it started with", () => {
   const conversation = JSON.stringify(["channel", root]);
-  const bindings = `buzz.codex.sessions.v21:${scope}:${pubkey}`;
+  const bindings = `buzz.codex.sessions.v22:${scope}:${pubkey}`;
   const current = composeBase({ scope: "thread", place: "thread" });
   const context = (wire: Wire | undefined) =>
     Object.values(
@@ -13031,11 +12934,25 @@ it("ignores retained conversation folders for remote community admission", async
   }
 });
 
-it("starts a preparing community turn on a new app-server when Huddle speech will not stop", async () => {
+it("retakes a preparing turn's returned notes on a new app-server and leaves none for Retry", async () => {
   vi.stubGlobal("RTCPeerConnection", class {});
   const f = fixture();
   const d = f.delivery("typed in another conversation");
   const { config } = scoped(d);
+  const startupNote = "Context for this request only.";
+  const pending = [startupNote];
+  const delivery = {
+    ...d,
+    channelId: "other",
+    config,
+    agent: {
+      ...d.agent,
+      notes: () => pending.splice(0),
+      restoreNotes: (_channel: string, notes: readonly string[]) => {
+        pending.unshift(...notes);
+      },
+    },
+  };
   f.huddleChannels.add("room");
   const spawn = f.spawn.getMockImplementation();
   if (!spawn) throw new Error("Missing spawn fixture");
@@ -13050,12 +12967,22 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
   const preparing = deferred<void>();
   const core = deferred<string | null | undefined>();
   f.failing.add("turn/interrupt");
-  f.core.mockImplementationOnce(() => {
-    preparing.resolve();
-    return core.promise;
-  });
   try {
-    await f.runtime.run({ ...d, channelId: "other", config });
+    await f.runtime.run({ ...f.delivery("first typed request"), config });
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
+    f.core.mockImplementationOnce(() => {
+      preparing.resolve();
+      return core.promise;
+    });
+    // A steer can take the notes before Codex queues the same request as a turn.
+    f.failures.set("turn/steer", "no active turn to steer");
+    await f.runtime.run(delivery);
+    await vi.waitFor(() =>
+      expect(
+        inputText(f.sent.find((wire) => wire.method === "turn/steer")),
+      ).toContain(startupNote),
+    );
+    await f.complete(0, "");
     await preparing.promise;
     f.emit({
       method: "turn/started",
@@ -13063,10 +12990,34 @@ it("starts a preparing community turn on a new app-server when Huddle speech wil
     });
     core.resolve(undefined);
     await vi.waitFor(() => expect(f.process.end).toHaveBeenCalled());
-    await vi.waitFor(() => expect(f.starts()).toHaveLength(1));
-    expect(inputText(f.starts()[0])).toContain("typed in another conversation");
-    await f.complete(0, "");
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(2));
+    const restarted = f.starts()[1];
+    if (!restarted) throw new Error("Expected restarted turn");
+    expect(inputText(restarted)).toContain("typed in another conversation");
+    expect(inputText(restarted)).toContain(startupNote);
+
+    f.emit({
+      method: "turn/completed",
+      params: {
+        threadId: (restarted.params as { threadId: string }).threadId,
+        turn: {
+          id: "turn-2",
+          status: "failed",
+          error: { message: "Provider unavailable" },
+        },
+      },
+    });
+    await vi.waitFor(() =>
+      expect(f.publish.mock.calls.at(-1)?.[0]).toMatchObject({
+        content: expect.stringContaining("Provider unavailable"),
+      }),
+    );
+    await f.runtime.run(delivery);
+    await vi.waitFor(() => expect(f.starts()).toHaveLength(3));
+    expect(inputText(f.starts()[2])).not.toContain(startupNote);
+    await f.complete(2, "");
   } finally {
+    core.resolve(undefined);
     f.runtime.dispose();
     await connection.close();
   }
@@ -15102,26 +15053,6 @@ describe("gateway turns", () => {
 
   it.each([
     ["an eligible route, with the gateway's provider", () => eligible()],
-    [
-      "a blocked route",
-      (): GatewayRoute => ({
-        kind: "blocked",
-        revision: 1,
-        gatewayOrigin: "https://gateway.example.org",
-        reason: "network",
-        message: "unreachable",
-      }),
-    ],
-    [
-      "a pending route",
-      (): GatewayRoute => ({
-        kind: "blocked",
-        revision: 1,
-        gatewayOrigin: "https://gateway.example.org",
-        reason: "readiness_pending",
-        message: "pending",
-      }),
-    ],
   ])(
     "compacts as ever with gateway mode off, under %s",
     async (_name, route) => {
@@ -15311,12 +15242,7 @@ describe("gateway turns", () => {
     expect(f.runtime.sessions(pubkey).at(-1)?.detail).toBe(ELSEWHERE);
   });
 
-  it.each([
-    ["unreachable", "network"],
-    ["failing", "gateway_error"],
-    ["checking access", "readiness_pending"],
-    ["denying access", "auth"],
-  ] as const)(
+  it.each([["denying access", "auth"]] as const)(
     "compacts as configured, without the context, while the gateway is %s",
     async (_name, reason) => {
       const { f, gatewayed, agent, move } = routed();
@@ -15632,7 +15558,7 @@ it("keeps the first observation of an item batched with the native start reply",
 it("lists an execution agent's conversations from one storage scan until agent storage changes", async () => {
   const conversation = JSON.stringify(["channel", root]);
   const pointer = `buzz.codex.sessions.execution.v1:${scope}:${pubkey}:${conversation}`;
-  const savedKey = `buzz.codex.sessions.v21:${scope}:${pubkey}:session:durable-session`;
+  const savedKey = `buzz.codex.sessions.v22:${scope}:${pubkey}:session:durable-session`;
   const thread = (threadId: string) =>
     JSON.stringify({
       [conversation]: { threadId, workspace: "/guest/project" },

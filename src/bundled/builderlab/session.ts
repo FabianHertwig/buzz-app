@@ -36,6 +36,9 @@ export type LoginSnapshot = Readonly<{
   /** Signed in, and re-reading the account's permissions; `account` holds
    * the previous values until the read settles. */
   checkingPermissions?: boolean;
+  /** Signed in with a device-bound session: Builderlab features that need a
+   * bearer token are not available. */
+  deviceBound?: boolean;
 }>;
 /** A call under the Builderlab API root; `path` starts with `/`. */
 export type BuilderlabRequest = Readonly<{
@@ -173,7 +176,8 @@ export function createNativeSession(
       next.account === state.account &&
       next.error === state.error &&
       next.checking === state.checking &&
-      next.checkingPermissions === state.checkingPermissions
+      next.checkingPermissions === state.checkingPermissions &&
+      next.deviceBound === state.deviceBound
     )
       return;
     state = Object.freeze(next);
@@ -184,6 +188,7 @@ export function createNativeSession(
       status: "signed-in",
       account: current.account,
       ...(checkingPermissions ? { checkingPermissions } : {}),
+      ...(identity.snapshot().deviceBound ? { deviceBound: true } : {}),
     });
   const replace = (next: Native | undefined) => {
     if (next === credential) return;

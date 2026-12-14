@@ -7,6 +7,7 @@ import {
   selectSettingsSection,
   settleShellToggle,
   openSortMenu,
+  closeMenus,
 } from "./navigation.mjs";
 import { setPluginEnabled } from "./plugin-settings.mjs";
 import { animationsSettled } from "./animations.mjs";
@@ -50,6 +51,9 @@ appTest(
     await expect(
       options.getByRole("menuitemradio", { name: "Reverse name" }),
     ).toBeVisible();
+    await expect(
+      options.getByRole("menuitemcheckbox", { name: "Beta first" }),
+    ).toBeVisible();
     await animationsSettled(options, { subtree: true });
     await page.screenshot({
       path: testInfo.outputPath("sidebar-rows-sort-menu.png"),
@@ -60,8 +64,19 @@ appTest(
     expect(response.ok()).toBe(true);
     await response.finished();
     await expectOrder(["gamma", "beta", "alpha"]);
+    const betaFirst = options.getByRole("menuitemcheckbox", {
+      name: "Beta first",
+    });
+    await betaFirst.click();
+    await expect(betaFirst).toHaveAttribute("aria-checked", "true");
+    await expectOrder(["beta", "gamma", "alpha"]);
+    await animationsSettled(options, { subtree: true });
+    await page.screenshot({
+      path: testInfo.outputPath("sidebar-rows-sort-menu-stacked.png"),
+    });
+    await closeMenus(page);
     await page.reload();
-    await expectOrder(["gamma", "beta", "alpha"]);
+    await expectOrder(["beta", "gamma", "alpha"]);
     for (const [width, mode, fontSize] of [
       [1440, "light", "16px"],
       [1440, "dark", "20px"],

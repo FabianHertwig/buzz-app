@@ -12,6 +12,8 @@ import {
 import userEvent from "@testing-library/user-event";
 import type { ReactElement, ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { composerDOMFixture } from "./composer-testing";
+import { writeView } from "../../shared/view-state";
 import {
   MenuItem,
   MenuPopup,
@@ -21,6 +23,7 @@ import {
 import { ToastProvider } from "../../shared/design-system/ui/Toast";
 import { createNavigationController } from "../navigation/controller";
 import { createMemoryHistory } from "../navigation/history";
+import type { OpenTarget } from "../navigation/targets";
 import { forwardBody } from "../relay/forwarded-message";
 import type { ChannelSummary, ChannelMessage } from "../relay/contracts";
 import type { OutboxRecovery, OutgoingEvent } from "../relay/outbox";
@@ -142,17 +145,27 @@ function pendingForward(note = "Saved note"): OutgoingEvent {
     delivery: "unknown",
   };
 }
+composerDOMFixture();
+const emptyEmoji = { status: "ready", entries: [] };
+const emptyLibrary = { status: "ready", definitions: [], identities: [] };
 function setup({
   saved = [] as OutgoingEvent[],
   nested = false,
   content = <Trigger />,
   unavailable = false,
+  initialTarget = {
+    version: 1,
+    kind: "conversation",
+    channelId: "alpha",
+    scope: { viewer, communityOrigin: "https://relay.example" },
+  } as OpenTarget,
 }: {
   saved?: OutgoingEvent[];
   nested?: boolean;
   content?: ReactNode;
   /** The source message can't be read: deleted, or no longer the viewer's. */
   unavailable?: boolean;
+  initialTarget?: OpenTarget;
 } = {}) {
   const history = createMemoryHistory();
   const controller = createNavigationController(history);
@@ -164,12 +177,7 @@ function setup({
   };
   navigation.subscribe(complete);
   complete();
-  void navigation.open({
-    version: 1,
-    kind: "conversation",
-    channelId: "alpha",
-    scope: { viewer, communityOrigin: "https://relay.example" },
-  });
+  void navigation.open(initialTarget);
   stops.push(controller.dispose);
   const channels = { status: "ready", channels: [] as ChannelSummary[] },
     profiles = new Map();
@@ -212,6 +220,7 @@ function setup({
     acknowledge: vi.fn(async (id: string) =>
       publish(operations.filter((item) => item.event.id !== id)),
     ),
+    supports: () => true,
   };
   const messages = {
     forwardProblem: vi.fn<RelaySession["messages"]["forwardProblem"]>(
@@ -266,8 +275,22 @@ function setup({
       }),
     },
     profiles: { snapshot: () => profiles, subscribe: () => () => {} },
-    agentChoices: { snapshot: () => choices, subscribe: () => () => {} },
+    agentChoices: {
+      snapshot: () => choices,
+      subscribe: () => () => {},
+      retain: () => () => {},
+    },
     media: (url: string) => url,
+    emoji: {
+      snapshot: () => emptyEmoji,
+      subscribe: () => () => {},
+      ensure: async () => {},
+    },
+    agentLibrary: {
+      snapshot: () => emptyLibrary,
+      subscribe: () => () => {},
+      refresh: async () => {},
+    },
     thread: () => {
       const snapshot = unavailable
         ? { status: "ready", replies: [], canLoadMore: false }
@@ -563,7 +586,7 @@ it("keeps an uncertain send locked and retries its exact event without another D
   ).not.toBeNull();
   expect(
     screen.getByRole("textbox", { name: "Note (optional)" }),
-  ).toBeDisabled();
+  ).toHaveAttribute("aria-disabled", "true");
   expect(retry).toBeEnabled();
   await user.click(screen.getByRole("button", { name: "Cancel" }));
   await user.click(screen.getByRole("button", { name: "Forward another" }));
@@ -600,7 +623,7 @@ it("restores a saved forward after reload and confirms its exact event instead o
   );
   expect(
     screen.getByRole("textbox", { name: "Note (optional)" }),
-  ).toBeDisabled();
+  ).toHaveAttribute("aria-disabled", "true");
   await user.click(retry);
   await waitFor(() =>
     expect(
@@ -745,7 +768,7 @@ it("keeps pending work through passive Back and completes without replay on Forw
     expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
     expect(
       screen.getByRole("textbox", { name: "Note (optional)" }),
-    ).toBeDisabled();
+    ).toHaveAttribute("aria-disabled", "true");
     act(() => navigation.back());
     await waitFor(() =>
       expect(
@@ -767,14 +790,75 @@ it("keeps pending work through passive Back and completes without replay on Forw
   expect(messages.send).toHaveBeenCalledTimes(1);
 });
 
-it("keeps the quoted snapshot renderable when a literal note contains an unclosed Markdown fence", async () => {
+it("tags the note's mentions on the forward, naming outsiders as references", async () => {
+  const user = userEvent.setup();
+  const { messages } = setup();
+  const morgan = "d".repeat(64);
+  // The note keeps its draft under the dialog's own key.
+  const id = "00000000-0000-4000-8000-000000000000";
+  vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
+  writeView(scope, `message:forward-note:${id}`, {
+    text: "@Avery Chen and @Morgan Lee",
+    recipients: [
+      { pubkey: recipient, name: "Avery Chen", start: 0, end: 11 },
+      { pubkey: morgan, name: "Morgan Lee", start: 16, end: 27 },
+    ],
+  });
+  await choose(user);
+  await waitFor(() =>
+    expect(
+      screen.getByRole("textbox", { name: "Note (optional)" }),
+    ).toHaveTextContent("@Avery Chen and @Morgan Lee"),
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Forward to Avery Chen" }),
+  );
+  await waitFor(() => expect(messages.forward).toHaveBeenCalledOnce());
+  expect(messages.forward.mock.calls[0]?.[5]).toEqual({
+    mentions: [recipient],
+    references: [morgan],
+  });
+});
+it("tags a channel's members from the note, naming outsiders as references", async () => {
+  const user = userEvent.setup();
+  const { channels, messages } = setup();
+  const morgan = "d".repeat(64);
+  channels.channels.push({
+    id: destination,
+    name: "design",
+    channelType: "stream",
+    members: [viewer, recipient],
+  } as ChannelSummary);
+  const id = "00000000-0000-4000-8000-000000000001";
+  vi.spyOn(crypto, "randomUUID").mockReturnValue(id);
+  writeView(scope, `message:forward-note:${id}`, {
+    text: "@Avery Chen and @Morgan Lee",
+    recipients: [
+      { pubkey: recipient, name: "Avery Chen", start: 0, end: 11 },
+      { pubkey: morgan, name: "Morgan Lee", start: 16, end: 27 },
+    ],
+  });
+  await user.click(screen.getByRole("button", { name: "Forward source" }));
+  await user.type(
+    screen.getByRole("combobox", { name: "Message recipients" }),
+    "#",
+  );
+  await user.click(await screen.findByRole("option", { name: /design/ }));
+  await user.click(screen.getByRole("button", { name: "Forward to #design" }));
+  await waitFor(() => expect(messages.forward).toHaveBeenCalledOnce());
+  expect(messages.forward.mock.calls[0]?.[5]).toEqual({
+    mentions: [recipient],
+    references: [morgan],
+  });
+});
+it("keeps the quoted snapshot renderable when the note holds a code block", async () => {
   const user = userEvent.setup();
   const { messages } = setup();
   await choose(user);
-  const note = "```\nPlease check this";
+  // The note is a composer: a fence starts a code block, closed on send.
   await user.type(
     screen.getByRole("textbox", { name: "Note (optional)" }),
-    note,
+    "```{Shift>}{Enter}{/Shift}Please check this",
   );
   await user.click(
     screen.getByRole("button", { name: "Forward to Avery Chen" }),
@@ -801,9 +885,7 @@ it("keeps the quoted snapshot renderable when a literal note contains an unclose
   expect(document.querySelector("blockquote")).toHaveTextContent(
     "Source message",
   );
-  expect(screen.getByText(/Please check this/).innerHTML).toBe(
-    "```<br>Please check this",
-  );
+  expect(screen.getByText(/Please check this/)).toBeVisible();
 });
 
 it.each([true, false])(
@@ -811,7 +893,8 @@ it.each([true, false])(
   async (selectedAgent) => {
     const user = userEvent.setup();
     const { directMessages, messages, choices, profiles } = setup();
-    choices.identities = [{ pubkey: recipient, managed: true }];
+    // Owned, but run by another machine's app.
+    choices.identities = [{ pubkey: recipient, managed: false }];
     directMessages.people.mockResolvedValue({
       people: [
         {
@@ -1107,6 +1190,55 @@ it("offers only writable channels and forwards there without opening a DM", asyn
   expect(directMessages.open).not.toHaveBeenCalled();
   await screen.findByText("Message forwarded to #design");
 });
+it("offers group DMs and Solo chats by their labels, never a 1:1 DM", async () => {
+  const user = userEvent.setup();
+  const { channels, directMessages, messages, profiles } = setup();
+  const [blake, casey] = ["b".repeat(64), "c".repeat(64)];
+  profiles.set(blake, { name: "Blake" });
+  profiles.set(casey, { name: "Casey" });
+  channels.channels.push(
+    {
+      id: destination,
+      name: "dm-group",
+      channelType: "dm",
+      participants: [casey, blake],
+    } as ChannelSummary,
+    {
+      id: "one-to-one",
+      name: "dm-one",
+      channelType: "dm",
+      participants: [blake],
+    } as ChannelSummary,
+    { id: "solo", name: "Planning", channelType: "solo" } as ChannelSummary,
+  );
+  await user.click(screen.getByRole("button", { name: "Forward source" }));
+  const field = screen.getByRole("combobox", { name: "Message recipients" });
+  await user.type(field, "Plan");
+  expect(
+    await screen.findByRole("option", { name: "Planning, solo chat" }),
+  ).toBeVisible();
+  await user.clear(field);
+  await user.type(field, "Blake");
+  await user.click(
+    await screen.findByRole("option", { name: "Blake, Casey, group DM" }),
+  );
+  expect(screen.queryByRole("option", { name: /dm-one/ })).toBeNull();
+  await user.click(
+    screen.getByRole("button", { name: "Forward to Blake, Casey" }),
+  );
+  await waitFor(() => expect(messages.forward).toHaveBeenCalledOnce());
+  expect(messages.forward.mock.calls[0]?.[0]).toBe(destination);
+  expect(
+    JSON.parse(messages.forward.mock.calls[0]?.[4]?.value ?? "").channel,
+  ).toEqual({
+    id: destination,
+    name: "Blake, Casey",
+    private: true,
+    kind: "dm",
+  });
+  expect(directMessages.open).not.toHaveBeenCalled();
+  await screen.findByText("Message forwarded to Blake, Casey");
+});
 it("retains the source and note when a forward exceeds the payload budget", async () => {
   const user = userEvent.setup();
   const { messages } = setup();
@@ -1255,4 +1387,114 @@ it("reports a refused Copy as forward in a toast, and leaves the button's label 
   expect(refusal.closest(".buzz-toast")).not.toBeNull();
   expect(copy).toHaveTextContent(/^Copy as forward$/);
   expect(copyStatus()).toBe("");
+});
+
+it("forwards in place on a non-conversation page without leaving it, and retires on Cancel or send", async () => {
+  const user = userEvent.setup();
+  const pageTarget = {
+    version: 1 as const,
+    kind: "page" as const,
+    pluginId: "buzz.inbox",
+    pageId: "inbox",
+  };
+  const { navigation, messages } = setup({ initialTarget: pageTarget });
+  await user.click(screen.getByRole("button", { name: "Forward source" }));
+  await screen.findByRole("dialog", { name: "Forward message" });
+  expect(navigation.snapshot().entry.target).toEqual(pageTarget);
+
+  await user.click(screen.getByRole("button", { name: "Cancel" }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Forward message" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(navigation.snapshot().entry.target).toEqual(pageTarget);
+
+  await choose(user);
+  expect(navigation.snapshot().entry.target).toEqual(pageTarget);
+  await user.click(
+    screen.getByRole("button", { name: "Forward to Avery Chen" }),
+  );
+  await screen.findByText("Message forwarded to Avery Chen");
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Forward message" }),
+    ).not.toBeInTheDocument(),
+  );
+  expect(navigation.snapshot().entry.target).toEqual(pageTarget);
+  expect(messages.send).toHaveBeenCalledTimes(1);
+
+  await user.click(screen.getByRole("button", { name: "Open Avery Chen" }));
+  await waitFor(() =>
+    expect(navigation.snapshot().entry.target).toEqual({
+      version: 1,
+      kind: "conversation",
+      scope: { viewer, communityOrigin: "https://relay.example" },
+      channelId: destination,
+      messageId: "e".repeat(64),
+    }),
+  );
+  act(() => navigation.back());
+  expect(navigation.snapshot().entry.target).toEqual(pageTarget);
+});
+
+it("hides a local forward dialog when navigating to a different page visit", async () => {
+  const user = userEvent.setup();
+  const pageTarget = {
+    version: 1 as const,
+    kind: "page" as const,
+    pluginId: "buzz.inbox",
+    pageId: "inbox",
+  };
+  const { navigation } = setup({ initialTarget: pageTarget });
+  await user.click(screen.getByRole("button", { name: "Forward source" }));
+  await screen.findByRole("dialog", { name: "Forward message" });
+
+  act(() => {
+    void navigation.open({
+      version: 1,
+      kind: "page",
+      pluginId: "buzz.inbox",
+      pageId: "inbox",
+      route: { version: 1, params: { activity: "mentions" } },
+    });
+  });
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("dialog", { name: "Forward message" }),
+    ).not.toBeInTheDocument(),
+  );
+});
+
+it("preserves an outer non-dialog forward handler when nested without navigation", async () => {
+  const user = userEvent.setup();
+  const history = createMemoryHistory();
+  const controller = createNavigationController(history);
+  const navigation = controller.navigation;
+  stops.push(controller.dispose);
+  const session = {
+    viewer,
+    directMessages: { available: true },
+  } as unknown as RelaySession;
+  render(
+    <ForwardMessageProvider
+      session={session}
+      scope={scope}
+      navigation={navigation}
+    >
+      <ForwardMessageProvider
+        session={session}
+        scope={scope}
+        navigation={undefined}
+      >
+        <Trigger />
+      </ForwardMessageProvider>
+    </ForwardMessageProvider>,
+  );
+  await user.click(screen.getByRole("button", { name: "Forward source" }));
+  expect(navigation.snapshot().entry.target).toMatchObject({
+    kind: "conversation",
+    channelId: "alpha",
+    forward: messageId,
+  });
 });

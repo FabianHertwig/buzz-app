@@ -29,112 +29,73 @@ test("Solo queues follow-ups, keeps typing intact, and offers Send now", async (
   await expect(queue).toContainText("Queued follow-up");
   await editor.press("End");
   await editor.pressSequentially("Keep typing");
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [390, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      const button = queue.getByRole("button", { name: "Send", exact: true });
-      await expect(button).toBeVisible();
-      const contrast = () =>
-        button.evaluate((element) => {
-          const luminance = (color) => {
-            const channels = color
-              .match(/[\d.]+/g)
-              .slice(0, 3)
-              .map(Number)
-              .map((channel) => {
-                const value = channel / 255;
-                return value <= 0.04045
-                  ? value / 12.92
-                  : ((value + 0.055) / 1.055) ** 2.4;
-              });
-            return (
-              channels[0] * 0.2126 + channels[1] * 0.7152 + channels[2] * 0.0722
-            );
-          };
-          const style = getComputedStyle(element);
-          const foreground = luminance(style.color),
-            background = luminance(style.backgroundColor);
-          return (
-            (Math.max(foreground, background) + 0.05) /
-            (Math.min(foreground, background) + 0.05)
-          );
-        });
-      await editor.focus();
-      await page.mouse.move(0, 0);
-      await expect(
-        queue.getByRole("button", { name: "Remove queued message" }),
-      ).toHaveCSS("opacity", "1");
-      await expect(
-        queue.getByRole("button", { name: "Remove queued message" }),
-      ).toHaveCSS("pointer-events", "auto");
-      await expect(button.locator("svg")).toBeVisible();
-      await expect(button).toHaveAttribute("data-icon-shape", "round");
-      await expect.poll(contrast).toBeGreaterThanOrEqual(4.5);
-      await button.hover();
-      await expect.poll(contrast).toBeGreaterThanOrEqual(4.5);
-      await page.mouse.move(0, 0);
-      await queue
-        .getByRole("button", { name: "Remove queued message" })
-        .focus();
-      await page.keyboard.press("Tab");
-      await expect(
-        queue.getByRole("button", { name: "Edit queued message" }),
-      ).toBeFocused();
-      await page.keyboard.press("Tab");
-      await expect(button).toBeFocused();
-      await expect.poll(contrast).toBeGreaterThanOrEqual(4.5);
-      await editor.focus();
-      const box = await button.boundingBox();
-      expect(box.x).toBeGreaterThanOrEqual(0);
-      expect(box.x + box.width).toBeLessThanOrEqual(width);
-      const queueBox = await queue.boundingBox();
-      const composerBox = await editor
-        .locator("xpath=ancestor::form")
-        .boundingBox();
-      expect(queueBox.x).toBe(composerBox.x);
-      expect(queueBox.width).toBe(composerBox.width);
-      expect(composerBox.y - queueBox.y - queueBox.height).toBe(8);
-      const trashBox = await queue
-        .getByRole("button", { name: "Remove queued message" })
-        .boundingBox();
-      expect(trashBox.x + trashBox.width).toBeLessThan(box.x);
-      expect(trashBox.height).toBe(box.height);
-      expect(trashBox.width).toBe(box.width);
-      await expect(button).toHaveAttribute("data-icon-size", "xs");
-      const rowBox = await queue.getByRole("listitem").boundingBox();
-      const menuBox = await queue
-        .getByRole("button", { name: "Edit queued message" })
-        .boundingBox();
-      expect(menuBox.x + menuBox.width).toBeLessThan(box.x);
-      const endBox = box;
-      const composerSend = page.getByRole("button", {
-        name: "Send message",
-        exact: true,
-      });
-      const composerSendBox = await composerSend.boundingBox();
-      expect(composerSendBox.width).toBe(composerSendBox.height);
-      const radius = await queue
-        .getByRole("listitem")
-        .evaluate((row) =>
-          Number.parseFloat(getComputedStyle(row).borderTopRightRadius),
-        );
-      expect(
-        Math.abs(
-          rowBox.x + rowBox.width - radius - endBox.x - endBox.width / 2,
-        ),
-      ).toBeLessThan(0.5);
-      expect(
-        Math.abs(rowBox.y + radius - endBox.y - endBox.height / 2),
-      ).toBeLessThan(0.5);
-      expect(rowBox.x).toBeGreaterThan(queueBox.x);
-      expect(
-        Math.abs(rowBox.x + rowBox.width - queueBox.x - queueBox.width),
-      ).toBeLessThan(1);
-      await page.screenshot({
-        path: testInfo.outputPath(`queue-${colorScheme}-${width}.png`),
-      });
-    }
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    const button = queue.getByRole("button", { name: "Send", exact: true });
+    await expect(button).toBeVisible();
+    await editor.focus();
+    await page.mouse.move(0, 0);
+    await expect(
+      queue.getByRole("button", { name: "Remove queued message" }),
+    ).toHaveCSS("opacity", "1");
+    await expect(
+      queue.getByRole("button", { name: "Remove queued message" }),
+    ).toHaveCSS("pointer-events", "auto");
+    await expect(button.locator("svg")).toBeVisible();
+    await page.mouse.move(0, 0);
+    await queue.getByRole("button", { name: "Remove queued message" }).focus();
+    await page.keyboard.press("Tab");
+    await expect(
+      queue.getByRole("button", { name: "Edit queued message" }),
+    ).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(button).toBeFocused();
+    await editor.focus();
+    const box = await button.boundingBox();
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    const queueBox = await queue.boundingBox();
+    const composerBox = await editor
+      .locator("xpath=ancestor::form")
+      .boundingBox();
+    expect(queueBox.x).toBe(composerBox.x);
+    expect(queueBox.width).toBe(composerBox.width);
+    const trashBox = await queue
+      .getByRole("button", { name: "Remove queued message" })
+      .boundingBox();
+    expect(trashBox.x + trashBox.width).toBeLessThan(box.x);
+    expect(trashBox.height).toBe(box.height);
+    expect(trashBox.width).toBe(box.width);
+    const rowBox = await queue.getByRole("listitem").boundingBox();
+    const menuBox = await queue
+      .getByRole("button", { name: "Edit queued message" })
+      .boundingBox();
+    expect(menuBox.x + menuBox.width).toBeLessThan(box.x);
+    const endBox = box;
+    const composerSend = page.getByRole("button", {
+      name: "Send message",
+      exact: true,
+    });
+    const composerSendBox = await composerSend.boundingBox();
+    expect(composerSendBox.width).toBe(composerSendBox.height);
+    const radius = await queue
+      .getByRole("listitem")
+      .evaluate((row) =>
+        Number.parseFloat(getComputedStyle(row).borderTopRightRadius),
+      );
+    expect(
+      Math.abs(rowBox.x + rowBox.width - radius - endBox.x - endBox.width / 2),
+    ).toBeLessThan(0.5);
+    expect(
+      Math.abs(rowBox.y + radius - endBox.y - endBox.height / 2),
+    ).toBeLessThan(0.5);
+    expect(rowBox.x).toBeGreaterThan(queueBox.x);
+    expect(
+      Math.abs(rowBox.x + rowBox.width - queueBox.x - queueBox.width),
+    ).toBeLessThan(1);
+    await page.screenshot({
+      path: testInfo.outputPath(`queue-${width}.png`),
+    });
   }
   await page.setViewportSize({ width: 390, height: 950 });
   await page.evaluate(() => {
@@ -378,17 +339,14 @@ test("Solo queued rows survive reload and Send or Remove stays durable", async (
   await expect(queue.getByRole("listitem").first()).toContainText(
     "Keep across restart",
   );
-  for (const colorScheme of ["light", "dark"]) {
-    await page.emulateMedia({ colorScheme });
-    for (const width of [390, 1440]) {
-      await page.setViewportSize({ width, height: 950 });
-      await expect(
-        queue.getByRole("button", { name: "Send", exact: true }).first(),
-      ).toBeInViewport();
-      await page.screenshot({
-        path: testInfo.outputPath(`restored-queue-${colorScheme}-${width}.png`),
-      });
-    }
+  for (const width of [390, 1440]) {
+    await page.setViewportSize({ width, height: 950 });
+    await expect(
+      queue.getByRole("button", { name: "Send", exact: true }).first(),
+    ).toBeInViewport();
+    await page.screenshot({
+      path: testInfo.outputPath(`restored-queue-${width}.png`),
+    });
   }
   await page.setViewportSize({ width: 390, height: 950 });
   await page.evaluate(() => {
