@@ -34,6 +34,18 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
     await menu.getByRole("menuitem", { name, exact: true }).click();
     await expect(menu).toBeHidden();
   };
+  // A renamable heading's click waits out a double-click before it toggles,
+  // and a click inside that wait replaces the pending toggle. A real second
+  // click would be a double-click that renames the section, so every click
+  // here waits for its toggle to land before the next one.
+  const collapse = async () => {
+    await summary.click();
+    await expect(beta).toBeHidden();
+  };
+  const expand = async () => {
+    await summary.click();
+    await expect(beta).toBeVisible();
+  };
   const ink = (role) =>
     title.evaluate((element, role) => {
       const probe = document.createElement("span");
@@ -52,8 +64,7 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   };
   await expect(badge).toHaveCount(1);
   await expectQuiet();
-  await summary.click();
-  await expect(beta).toBeHidden();
+  await collapse();
   for (const mode of ["light", "dark"]) {
     await page.evaluate((mode) => {
       localStorage.setItem("buzz-appearance.v1", mode);
@@ -100,19 +111,19 @@ test("collapsed headings follow unread, confirmed mute and read changes", async 
   await expect(
     beta.getByRole("img", { name: "Muted", exact: true }),
   ).toBeVisible();
-  await summary.click();
+  await collapse();
   await expectQuiet();
-  await summary.click();
+  await expand();
   await action("Unmute");
   await expect(
     beta.getByRole("img", { name: "Muted", exact: true }),
   ).toHaveCount(0);
-  await summary.click();
+  await collapse();
   await expect(title).toHaveCSS("color", await ink("text-navigation-unread"));
-  await summary.click();
+  await expand();
   await action("Mark as read");
   await expect(badge).toHaveCount(0);
-  await summary.click();
+  await collapse();
   await expectQuiet();
   // New evidence must update the heading without reopening its hidden rows.
   await expect.poll(() => app.relay.hasRoute("primary", "beta")).toBe(true);
