@@ -553,11 +553,11 @@ export function ChannelInventory({
   );
   const lifecycleFocus = useRef<string | undefined>(undefined);
   const lifecycleTrigger = useRef<HTMLElement | undefined>(undefined);
-  const { channels, profiles: dmProfiles } = useChannelLabels(
-    list.channels,
-    queries.profiles,
-    queries.names,
-  );
+  const {
+    channels,
+    profiles: dmProfiles,
+    dmAgents,
+  } = useChannelLabels(list.channels, queries.profiles, queries.names);
   const unreadDmPreviews = useMemo(
     () => unreadPreviews(channels, dmProfiles, queries.media),
     [channels, dmProfiles, queries.media],
@@ -2914,6 +2914,7 @@ export function ChannelInventory({
                                     : undefined;
                                 return (
                                   <ChannelSidebarItem
+                                    dmAgents={dmAgents.get(channel.id)}
                                     profile={
                                       identity && "face" in identity
                                         ? dmProfiles.get(identity.face)

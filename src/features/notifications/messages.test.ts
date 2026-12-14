@@ -14,6 +14,7 @@ import {
   flush,
 } from "../relay/testing";
 import { eventDto } from "../relay/events";
+import { RECOVERY_DELAYS_MS } from "../relay/recovery";
 import { createHash } from "node:crypto";
 import { schnorr } from "@noble/curves/secp256k1.js";
 import { bytesToHex } from "nostr-tools/utils";
@@ -389,29 +390,109 @@ it("viewing suppression uses the shared lease, and suppressed candidates never b
   visible.dispose();
   view.dispose();
 });
-it("community switching stops new production but keeps prior scoped click intent", async () => {
+it("alerts for every community with a held session, selected or not, and a click opens the message in its own community", async () => {
   const h = await setup();
-  const row = h.make("fresh");
-  h.emit([row], "live");
+  const other = h.other();
+  // Channel ids repeat across communities; each alert keeps its own.
+  const elsewhere = h.make("from another community");
+  other.emit([elsewhere]);
   await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(1));
-  h.deselect();
   h.click();
-  // The real host navigation will select/check the target community and channel;
-  // this service must not silently discard it because another community is selected.
   expect(h.navigation.navigation.snapshot().entry.target).toMatchObject({
     kind: "conversation",
-    messageId: row.id,
-    scope: { viewer: h.viewer.pubkey },
+    channelId: "room",
+    messageId: elsewhere.id,
+    scope: { viewer: h.viewer.pubkey, communityOrigin: other.origin },
   });
-  h.emit([h.make("unselected")], "live");
+  // With no community selected, both still alert.
+  h.deselect();
+  h.emit([h.make("from the first community")], "live");
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(2));
+  other.emit([h.make("another from the second")]);
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledTimes(3));
+  // A community whose session is no longer held gets none.
+  other.release();
+  other.emit([h.make("after its session closed")]);
   await flush();
-  expect(h.show).toHaveBeenCalledTimes(1);
+  expect(h.show).toHaveBeenCalledTimes(3);
+});
+it.each([
+  ["reads", false],
+  ["retries a failed read of", true],
+])(
+  "a thread reply from a held community that was never selected alerts once its own connection %s its preferences",
+  async (_, fails) => {
+    const decode = vi.fn<SidebarDecoder>().mockResolvedValue({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+    });
+    if (fails)
+      decode.mockRejectedValueOnce(new TypeError("network unavailable"));
+    const h = await setup();
+    const other = h.other({ decode });
+    const preferences = other.session.sidebarPreferences;
+    await flush();
+    // Not selected and no sidebar mounted, so nothing has asked for them.
+    expect(preferences.snapshot().status).toBe("idle");
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    cleanups.push(() => vi.useRealTimers());
+    other.connect();
+    await vi.advanceTimersByTimeAsync(0);
+    const now = Math.floor(Date.now() / 1000);
+    const root = message(h.viewer, "room", "root", now - 1);
+    other.emit([root], "replay");
+    other.emit([
+      message(h.peer, "room", "reply", now, [["e", root.id, "", "reply"]]),
+    ]);
+    await vi.advanceTimersByTimeAsync(0);
+    if (fails) {
+      expect(preferences.snapshot()).toMatchObject({
+        status: "error",
+        transient: true,
+      });
+      expect(h.show).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(RECOVERY_DELAYS_MS[0] ?? 0);
+    }
+    await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+    expect(h.show.mock.calls[0]?.[0].body).toBe("reply");
+  },
+);
+it("a thread reply alerts for a community selected after its session was held, before its connection is established", async () => {
+  const h = await setup();
+  const other = h.other({
+    decode: async () => ({
+      sections: [],
+      assignments: {},
+      starred: [],
+      muted: [],
+    }),
+  });
+  await flush();
+  expect(other.session.sidebarPreferences.snapshot().status).toBe("idle");
+  other.select();
+  const now = Math.floor(Date.now() / 1000);
+  const root = message(h.viewer, "room", "root", now - 1);
+  other.emit([root], "replay");
+  other.emit([
+    message(h.peer, "room", "reply", now, [["e", root.id, "", "reply"]]),
+  ]);
+  await vi.waitFor(() => expect(h.show).toHaveBeenCalledOnce());
+  expect(h.show.mock.calls[0]?.[0].body).toBe("reply");
 });
 it("revalidates the plugin Dock count on access and selected-session changes", async () => {
   const h = await setup();
   const revalidate = vi.spyOn(h.notifications, "revalidateDockBadge");
   h.emit([roster(h.relay, "room", [], Math.floor(Date.now() / 1000) + 1)]);
   await vi.waitFor(() => expect(revalidate).toHaveBeenCalled());
+  // The selected community's connection drops, is ready again, and then is
+  // ready on a new session.
+  for (const change of [h.drop, h.restore, () => h.restore(true)]) {
+    revalidate.mockClear();
+    change();
+    expect(revalidate).toHaveBeenCalled();
+  }
   revalidate.mockClear();
   h.deselect();
   expect(revalidate).toHaveBeenCalled();
@@ -466,7 +547,7 @@ it.each([
   "revoked",
   "muted",
   "viewed",
-  "switched",
+  "released",
 ] as const)(
   "a loading live candidate stays quiet after readiness when %s",
   async (condition) => {
@@ -489,7 +570,7 @@ it.each([
         h.emit([roster(h.relay, "room", [], Math.floor(now / 1000))]);
       if (condition === "muted")
         h.notifications.updatePreferences({ enabled: false });
-      if (condition === "switched") h.deselect();
+      if (condition === "released") h.release();
       if (condition === "viewed") {
         const lease = h.owner.session.unread.reading("room");
         lease.view([row.id], () => true);
@@ -716,7 +797,7 @@ it.each([
   },
 );
 
-it.each(["failed", "cancelled", "switched", "disposed"] as const)(
+it.each(["failed", "cancelled", "disposed"] as const)(
   "remote marker observation keeps candidates quiet when %s",
   async (condition) => {
     const marker = deferred();
@@ -736,7 +817,6 @@ it.each(["failed", "cancelled", "switched", "disposed"] as const)(
             ? new Error("decode unavailable")
             : new DOMException("cancelled", "AbortError"),
         );
-      if (condition === "switched") h.deselect();
       if (condition === "disposed") h.stop();
       marker.release();
       await vi.waitFor(() =>
