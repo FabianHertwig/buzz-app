@@ -31,8 +31,15 @@ export type RelayActivityBinding = Readonly<{
   target?: Pick<EventTarget, "addEventListener" | "removeEventListener">;
 }>;
 
-/** Applies new live messages to the rows once each. */
-function liveObserver(store: ActivityStore, viewer: string) {
+/** Applies new live messages to the rows once each. A tag on the viewer
+ * counts as a mention only as the unread owner classifies it, which has
+ * already accepted the event: a DM's recipient tag, a message for agents and
+ * the workflow owner's attribution tag are not mentions. */
+function liveObserver(
+  store: ActivityStore,
+  viewer: string,
+  base: CarryoverSource["base"],
+) {
   const seen = new Set<string>();
   return (events: readonly RelayEvent[]) => {
     for (const event of events) {
@@ -42,7 +49,11 @@ function liveObserver(store: ActivityStore, viewer: string) {
       if (seen.size > SEEN_LIMIT)
         seen.delete(seen.values().next().value as string);
       store.observe(message);
-      if (message.mentionsViewer) store.mentioned();
+      if (
+        message.mentionsViewer &&
+        base.attention(message.channelId, message.id).category === "mention"
+      )
+        store.mentioned();
     }
   };
 }
@@ -92,7 +103,7 @@ export function bindRelayActivity({
   sync();
   return {
     /** New live events only, never replay or history. */
-    live: liveObserver(store, source.viewer),
+    live: liveObserver(store, source.viewer, source.base),
     reconnect() {
       clearTimeout(reconnectTimer);
       reconnectTimer = setTimeout(sync, random() * RECONNECT_JITTER_MS);

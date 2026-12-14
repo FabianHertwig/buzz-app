@@ -59,9 +59,17 @@ export function liveMessage(event: RelayEvent, viewer: string) {
     ),
     agents: agentAudience(event),
     own: event.pubkey === viewer,
+    /** Only the tag: whether it is a mention is the unread owner's call
+     * (`attention`), as a DM's recipient tag is not. */
     mentionsViewer: event.pubkey !== viewer && tagsViewer(event, viewer),
   };
 }
+
+/** The local target a relay row stands for. */
+const rowTarget = (row: ActivityRow): ReadTarget =>
+  row.kind === "thread"
+    ? { kind: "thread", channelId: row.channelId, rootId: row.id }
+    : { kind: "channel", channelId: row.channelId };
 
 const activityTarget = (target: ReadTarget): ActivityTarget =>
   target.kind === "thread"
@@ -102,10 +110,17 @@ function channelSnapshot(
   row: ActivityRow,
   threads: readonly ActivityRow[],
 ): UnreadSnapshot {
-  const attention = row.unread || row.muted ? (base.attentionCount ?? 0) : 0;
-  // A muted row's mention still shows, as it does on the NIP-RS path.
+  const unreadThreads = threads.filter((thread) => thread.unread).length;
+  const timeline = row.unread || row.muted ? (base.attentionCount ?? 0) : 0;
+  // An unread thread is attention, as an unread reply is on the NIP-RS path.
+  const attention = Math.max(timeline, unreadThreads);
+  // A muted row's mention still shows, as it does on the NIP-RS path. With
+  // the timeline read, observed is the attention alone, so a channel is not
+  // bold for a thread's reply.
   const observed =
-    row.unread || attention > 0 ? Math.max(1, base.observedCount ?? 0) : 0;
+    row.unread || timeline > 0
+      ? Math.max(1, base.observedCount ?? 0, attention)
+      : attention;
   return Object.freeze({
     ...base,
     observedCount: observed,
@@ -114,7 +129,7 @@ function channelSnapshot(
     row: Object.freeze({
       observedCount: observed,
       attentionCount: attention,
-      threadCount: threads.filter((thread) => thread.unread).length,
+      threadCount: unreadThreads,
       markedCount: 0,
     }),
   });
@@ -128,14 +143,40 @@ const readOnRelay = (row: ActivityRow | undefined) =>
 /** The relay rows an Inbox item's messages are unread on. Only a DM item
  * targets its channel, and a reply in a DM is unread on its thread's row, not
  * the DM's: a `threadOnly` item is that thread alone, and one that mixes
- * timeline messages with a reply needs both rows read. */
-function itemRows(item: InboxItem, index: RowIndex) {
+ * timeline messages with a reply needs both rows read. A thread item that
+ * holds its own root (a mention of you that has replies) also needs the
+ * timeline row read, since the root is a timeline message. A reply whose
+ * root isn't known here is unread on its thread's row when the relay lists
+ * it, as replies never make the timeline row unread. */
+function itemRows(item: InboxItem, index: RowIndex, event: EventLookup) {
   const { target } = item;
-  if (target.kind === "thread") return [index.thread.get(target.rootId)];
   const conversation = index.conversation.get(item.channelId);
+  if (target.kind === "thread") return threadItemRows(item, target, index);
+  if (item.rootUnknown)
+    return [unknownRootRow(item, index, event) ?? conversation];
   if (target.kind !== "channel" || !item.rootId) return [conversation];
   const thread = index.thread.get(item.rootId);
   return item.threadOnly ? [thread] : [conversation, thread];
+}
+
+/** A thread item's rows: its thread, and the timeline when it holds the root. */
+function threadItemRows(
+  item: InboxItem,
+  target: Extract<ReadTarget, { kind: "thread" }>,
+  index: RowIndex,
+) {
+  const thread = index.thread.get(target.rootId);
+  return item.messageIds.includes(target.rootId)
+    ? [index.conversation.get(item.channelId), thread]
+    : [thread];
+}
+
+/** The listed thread row of a reply whose root isn't known here, found from
+ * the reply's own tags. */
+function unknownRootRow(item: InboxItem, index: RowIndex, event: EventLookup) {
+  const found = event(item.messageId);
+  const root = found && threadReference(found)?.rootId;
+  return root ? index.thread.get(root) : undefined;
 }
 
 /** Memoises `derive(input)` by the identity of every input, so a consumer
@@ -184,8 +225,8 @@ class RelayRows {
       : rows.conversation.get(target.channelId);
   }
 
-  unread() {
-    return [...this.store.snapshot().rows.values()].filter((row) => row.unread);
+  all() {
+    return [...this.store.snapshot().rows.values()];
   }
 }
 
@@ -217,31 +258,35 @@ class ActivityIntents {
       : [];
   }
 
-  /** A whole channel: its timeline and each of its unread threads, as the
-   * local channel read covers its replies. */
+  /** Whether a mark clears this row: it is unread on the relay, or it is
+   * muted and local evidence still shows attention, as a mention gets through
+   * a mute but a muted row is never `unread`. */
+  private attending(row: ActivityRow) {
+    return (
+      row.unread ||
+      (row.muted &&
+        (this.base.snapshot(rowTarget(row)).attentionCount ?? 0) > 0)
+    );
+  }
+
+  /** A whole channel: its timeline and each of its threads that are unread,
+   * as the local channel read covers its replies. */
   channel(channelId: string): ReadIntent[] {
     const threads = this.rows.index().threads.get(channelId) ?? [];
     return [
       ...this.throughRow({ kind: "channel", channelId }),
       ...threads
-        .filter((row) => row.unread)
-        .flatMap((row) =>
-          this.throughRow({ kind: "thread", channelId, rootId: row.id }),
-        ),
+        .filter((row) => this.attending(row))
+        .flatMap((row) => this.throughRow(rowTarget(row))),
     ];
   }
 
-  /** Every unread row, read through its preview. */
+  /** Every row Mark all as read clears, read through its preview. */
   all(): ReadIntent[] {
     return this.rows
-      .unread()
-      .flatMap((row) =>
-        this.throughRow(
-          row.kind === "thread"
-            ? { kind: "thread", channelId: row.channelId, rootId: row.id }
-            : { kind: "channel", channelId: row.channelId },
-        ),
-      );
+      .all()
+      .filter((row) => this.attending(row))
+      .flatMap((row) => this.throughRow(rowTarget(row)));
   }
 
   /** A message's scope: its thread when it is a reply. */
@@ -288,6 +333,7 @@ function rowViews(
   base: UnreadCapability,
   rows: RelayRows,
   store: ActivityStore,
+  event: EventLookup,
 ) {
   const channelView = memo(
     (
@@ -300,20 +346,24 @@ function rowViews(
     Object.freeze({
       ...inbox,
       items: inbox.items.filter(
-        (item) => !itemRows(item, index).every(readOnRelay),
+        (item) => !itemRows(item, index, event).every(readOnRelay),
       ),
     }),
   );
+  // A read conversation row leaves no top-level mention unread, as a read
+  // thread row leaves none of its replies.
   const activityView = memo(
-    (activity: ThreadActivitySnapshot, index: RowIndex) =>
-      activity.items
-        ? Object.freeze({
-            ...activity,
-            items: activity.items.filter(
-              (item) => !readOnRelay(index.thread.get(item.rootId)),
-            ),
-          })
-        : activity,
+    (activity: ThreadActivitySnapshot, index: RowIndex) => {
+      const read = readOnRelay(index.conversation.get(activity.channelId));
+      return Object.freeze({
+        ...activity,
+        items:
+          activity.items?.filter(
+            (item) => !readOnRelay(index.thread.get(item.rootId)),
+          ) ?? activity.items,
+        ...(read && activity.mentions ? { mentions: [] } : {}),
+      });
+    },
   );
   // Each subscription owns its store listener: callers pass one callback
   // for many targets, and the store's set would hold it once for all.
@@ -514,7 +564,7 @@ export function createActivityUnread({
   };
   return Object.freeze<UnreadCapability>({
     ...base,
-    ...rowViews(base, rows, store),
+    ...rowViews(base, rows, store, event),
     reading: relayReading(base, intents, send, tagsYou),
     ...readMarks(base, intents, send),
     ...rowMarks(base, intents, send),
