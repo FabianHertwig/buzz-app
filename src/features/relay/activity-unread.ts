@@ -116,21 +116,25 @@ function channelSnapshot(
   const attention = Math.max(timeline, unreadThreads);
   // A muted row's mention still shows, as it does on the NIP-RS path. With
   // the timeline read, observed is the attention alone, so a channel is not
-  // bold for a thread's reply.
-  const observed =
+  // bold for a thread's reply. An unread timeline keeps its own contribution
+  // beside the threads' attention, so it stays bold for its ordinary backlog.
+  const timelineObserved =
     row.unread || timeline > 0
-      ? Math.max(1, base.observedCount ?? 0, attention)
-      : attention;
+      ? Math.max(1, base.observedCount ?? 0, timeline)
+      : 0;
+  const observed = timelineObserved + (attention - timeline);
   return Object.freeze({
     ...base,
     observedCount: observed,
     attentionCount: attention,
-    manual: "none",
+    // The relay never lists a muted row as unread, so a mark on it is local
+    // alone: keep it, or Mark as unread would do nothing.
+    manual: row.muted ? base.manual : "none",
     row: Object.freeze({
       observedCount: observed,
       attentionCount: attention,
       threadCount: unreadThreads,
-      markedCount: 0,
+      markedCount: row.muted ? (base.row?.markedCount ?? 0) : 0,
     }),
   });
 }
@@ -305,13 +309,17 @@ class ActivityIntents {
   }
 
   /** Whether a mark clears this row: it is unread on the relay, or it is
-   * muted and local evidence still shows attention, as a mention gets through
-   * a mute but a muted row is never `unread`. */
+   * muted and local evidence still shows attention or a mark, as a mention
+   * gets through a mute and a mark stays local, but a muted row is never
+   * `unread`. */
   private attending(row: ActivityRow) {
+    if (row.unread) return true;
+    if (!row.muted) return false;
+    const local = this.base.snapshot(rowTarget(row));
     return (
-      row.unread ||
-      (row.muted &&
-        (this.base.snapshot(rowTarget(row)).attentionCount ?? 0) > 0)
+      (local.attentionCount ?? 0) > 0 ||
+      local.manual !== "none" ||
+      !!local.row?.markedCount
     );
   }
 
