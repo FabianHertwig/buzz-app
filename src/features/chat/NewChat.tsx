@@ -8,7 +8,7 @@ import { SoloDraftView } from "../solo/SoloPresentation";
 import styles from "./NewChat.module.css";
 import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
-import { useDefaultAgent } from "../solo/default-agent";
+import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
 import { writeView } from "../../shared/view-state";
 import { MessageComposer } from "../messages/MessageComposer";
@@ -136,13 +136,12 @@ function NewChatEditor({
     setBusy(true);
     setError(undefined);
     // Everyone tagged joins: people and agents alike.
-    const members = [
-      ...new Set(
-        (addressed ?? mentionDraft(draft).recipients).map(
-          (item) => item.pubkey,
-        ),
-      ),
-    ];
+    const tagged = addressed ?? mentionDraft(draft).recipients;
+    const members = [...new Set(tagged.map((item) => item.pubkey))];
+    // The next new chat starts with the agent this one did.
+    const startedWith = tagged.find(
+      (item) => item.agent || item.pubkey === defaultAgent?.pubkey,
+    )?.pubkey;
     const name = startingChatTitle(
       draft,
       splitPartition(scope)?.communityOrigin,
@@ -173,6 +172,13 @@ function NewChatEditor({
         undefined,
         { solo: false, labels: [CHAT_LABEL] },
       );
+      if (startedWith) {
+        const at = Date.now();
+        void ready.then(
+          () => rememberStartedAgent(scope, startedWith, at),
+          () => {},
+        );
+      }
       void ready.catch(() => {});
       try {
         signMessageTokens(draftTokens(draft), () =>
