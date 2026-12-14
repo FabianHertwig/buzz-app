@@ -26,7 +26,7 @@ export interface ActivityIntentStorage extends ActivityFlagStorage {
  * copy resent from elsewhere could land after its later marks. */
 export interface ActivityWindows {
   /** Holds `id`'s claim until `close`; rejects when it can't be held, or
-   * isn't within `ADOPT_WAIT_MS`. */
+   * isn't granted within `ADOPT_WAIT_MS`. */
   open(id: string): Promise<void>;
   /** Runs `adopt` alone among the partition's windows, with a check of
    * which entries' windows still run. Rejects without running it when that
@@ -96,9 +96,10 @@ export function dropSavedIntents(
   const kept: SavedIntents = {};
   let dropped = false;
   for (const [id, wires] of Object.entries(windows)) {
+    // One this build can't read may be a newer build's: it stays.
     const readable = wires.filter((wire) => {
       const channelId = parseIntentWire(wire)?.target.channelId;
-      return channelId !== undefined && canRead(channelId);
+      return channelId === undefined || canRead(channelId);
     });
     dropped ||= readable.length !== wires.length;
     if (readable.length) kept[id] = readable;
@@ -185,9 +186,11 @@ const activityFlagsKey = (scope: string) => `buzz-activity-flags-v1:${scope}`;
 const activityIntentsKey = (scope: string) =>
   `buzz-activity-intents-v1:${scope}`;
 
-/** How long a start waits for its window's lock and for another window's
- * adoption before sending without adopting; a read's adoption waits as long
- * without holding anything up. */
+/** How long a start waits for its window's lock, then as long again for
+ * another window's adoption, before sending without adopting; a read's
+ * adoption waits as long without holding anything up. A window that never
+ * got its lock looks closed to the others, which may send its marks again:
+ * a repeat, never a loss. */
 export const ADOPT_WAIT_MS = 5_000;
 
 /** Web Locks tell a partition's running windows apart: each holds a lock
