@@ -2,7 +2,6 @@ import { viewerMember } from "./membership.ts";
 import type { EventTemplate } from "nostr-tools";
 import type { ChannelSummary } from "./contracts.ts";
 import { newer, type RelayEvent } from "./events.ts";
-export { officialMetadata } from "./official.ts";
 
 export type ChannelLifecycleAction =
   | "archive"
@@ -11,27 +10,12 @@ export type ChannelLifecycleAction =
   | "leave"
   | "hide";
 /** Join is not a confirmed member action: it starts from a nonmember preview.
- * The auto-join and official switches are community metadata edits (owner/admin,
- * and owner/admin/maintainer) without confirmation. */
+ * The auto-join switch is a relay owner/admin metadata edit without confirmation. */
 export type ChannelLifecycleCommand =
   | ChannelLifecycleAction
   | "join"
-  | `${CommunityFlag}-on`
-  | `${CommunityFlag}-off`;
-/** Community-scoped channel flags: the command prefix and its kind:9002 tag. */
-export const COMMUNITY_FLAGS = {
-  "auto-join": "auto_join",
-  official: "official",
-} as const;
-export type CommunityFlag = keyof typeof COMMUNITY_FLAGS;
-/** The flag a switch command sets, and to what. */
-export function communityFlagCommand(action: ChannelLifecycleCommand) {
-  const match = /^(.+)-(on|off)$/.exec(action);
-  const flag = match?.[1];
-  return flag && Object.hasOwn(COMMUNITY_FLAGS, flag)
-    ? { flag: flag as CommunityFlag, enabled: match[2] === "on" }
-    : undefined;
-}
+  | "auto-join-on"
+  | "auto-join-off";
 export const CHANNEL_LIFECYCLE_KINDS = [9002, 9008, 9021, 9022, 41012] as const;
 export const DM_VISIBILITY_KIND = 30622;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
@@ -47,17 +31,16 @@ export function lifecycleTemplate(
   action: ChannelLifecycleCommand,
   channelId: string,
 ): EventTemplate {
-  const flag = communityFlagCommand(action);
-  const kind = flag
-    ? 9002
-    : {
-        archive: 9002,
-        unarchive: 9002,
-        delete: 9008,
-        join: 9021,
-        leave: 9022,
-        hide: 41012,
-      }[action as ChannelLifecycleAction | "join"];
+  const kind = {
+    archive: 9002,
+    unarchive: 9002,
+    "auto-join-on": 9002,
+    "auto-join-off": 9002,
+    delete: 9008,
+    join: 9021,
+    leave: 9022,
+    hide: 41012,
+  }[action];
   const event = {
     kind,
     created_at: Math.floor(Date.now() / 1000),
@@ -66,8 +49,8 @@ export function lifecycleTemplate(
       ["h", lifecycleChannelId(channelId)],
       ...(action === "archive" || action === "unarchive"
         ? [["archived", action === "archive" ? "true" : "false"]]
-        : flag
-          ? [[COMMUNITY_FLAGS[flag.flag], String(flag.enabled)]]
+        : action === "auto-join-on" || action === "auto-join-off"
+          ? [["auto_join", action === "auto-join-on" ? "true" : "false"]]
           : []),
     ],
   };
@@ -92,16 +75,14 @@ export function validateLifecycleTemplate(event: EventTemplate): void {
   lifecycleChannelId(event.tags[0]?.[1] ?? "");
   if (
     event.kind === 9002 &&
-    !["archived", ...Object.values(COMMUNITY_FLAGS)].some((name) =>
+    !["archived", "auto_join"].some((name) =>
       ["true", "false"].some(
         (value) =>
           JSON.stringify(event.tags[1]) === JSON.stringify([name, value]),
       ),
     )
   )
-    throw new Error(
-      "Only archive, auto-join or official metadata may be changed here",
-    );
+    throw new Error("Only archive or auto-join metadata may be changed here");
 }
 
 export function exactLifecycleTag(event: RelayEvent, name: string) {

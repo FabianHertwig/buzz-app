@@ -108,7 +108,6 @@ import {
 } from "../../features/search/usage";
 import { usePublicChannelSearch } from "../../features/channels/usePublicChannelSearch";
 import { useMemberCounts } from "../../features/channels/useChannelDirectory";
-import { useOfficialChannels } from "../../features/channels/useOfficialChannels";
 import {
   channelIcon,
   channelIconLabel,
@@ -1723,10 +1722,6 @@ export function SearchResults({
   ).slice(0, 8);
   // Display only; joined rows count the roster they carry.
   const memberCounts = useMemberCounts(session.channels);
-  const official = useOfficialChannels(
-    session.channels,
-    !query.trim() && !scopedChannelId && list.status === "ready",
-  );
   const memberCount = (channel: ChannelSummary) =>
     channel.members?.length || memberCounts.counts.get(channel.id);
   // A chat found by its agent, not its name, says which agent it has.
@@ -3104,22 +3099,6 @@ export function SearchResults({
                         },
                       ]
                     : []),
-                  ...(official.channels.length
-                    ? [
-                        {
-                          label: "Official channels",
-                          tone: "channel" as const,
-                          icon: HashIcon,
-                          browse: true,
-                          destinations: official.channels
-                            .map(channelDestination)
-                            .map((row) => ({
-                              ...row,
-                              key: `official:${row.key}`,
-                            })),
-                        },
-                      ]
-                    : []),
                   // Everything joined, by kind, from the list already held.
                   ...(
                     [
@@ -3419,22 +3398,6 @@ export function SearchResults({
                 onClick={retryFromInput(publicChannels.retry)}
               >
                 Retry channels
-              </Button>
-            </div>
-          )}
-          {official.status === "stale" && (
-            <div>
-              <p>
-                {official.channels.length
-                  ? "Official channels may be out of date."
-                  : "Official channels couldn’t be loaded."}
-              </p>
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={retryFromInput(official.retry)}
-              >
-                Retry Official channels
               </Button>
             </div>
           )}

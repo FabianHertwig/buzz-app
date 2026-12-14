@@ -1,7 +1,7 @@
 import { getEventHash } from "nostr-tools";
 import { attestedOwner } from "../agents/owner-attestation";
 import type { RelayReader } from "./reader";
-import type { ReadTransport } from "./transport";
+import type { RelayWriter } from "./transport";
 import { PublishRejected } from "./outbox";
 import { isTransientFailure, readErrorKind } from "./errors";
 import { retryRead } from "./read-retry";
@@ -11,16 +11,13 @@ import { openMetadata } from "./discovery";
 import { FRESH_FOR } from "./store";
 import {
   channelTypeTag,
-  communityFlagCommand,
   DM_VISIBILITY_KIND,
   exactLifecycleTag,
   lifecycleChannelId,
   lifecycleRecord,
   lifecycleSettings,
   lifecycleTemplate,
-  officialMetadata,
   ownerAgentGrant,
-  type ChannelLifecycleAction,
   type ChannelLifecycleCommand,
   type ChannelLifecycleSettings,
 } from "./channel-lifecycle-protocol";
@@ -43,7 +40,6 @@ export type DmVisibility = Readonly<{
 }>;
 export interface ChannelLifecycleCapability {
   readonly available: boolean;
-  readonly officialChannelUpdates?: true;
   load(
     channelId: string,
     signal?: AbortSignal,
@@ -78,18 +74,15 @@ export function createChannelLifecycle({
   viewer,
   relayAuthor,
   canAccess,
-  canRead = canAccess,
   acceptDiscovery,
   removed,
   deleted,
 }: {
   reader?: RelayReader | undefined;
-  writer?: ReadTransport["channelLifecycle"];
+  writer?: RelayWriter | undefined;
   viewer: string;
   relayAuthor: string;
   canAccess(id: string): boolean;
-  /** Read access, which a public preview has without membership. */
-  canRead?: (id: string) => boolean;
   acceptDiscovery(events: readonly RelayEvent[]): void;
   removed(id: string): void;
   deleted?: (id: string) => void;
@@ -123,9 +116,9 @@ export function createChannelLifecycle({
     snapshot = Object.freeze(next);
     for (const listener of listeners) listener();
   };
-  function assertAccess(id: string, read = false) {
+  function assertAccess(id: string) {
     if (closed) throw new DOMException("Relay session closed", "AbortError");
-    if (!(read ? canRead(id) : canAccess(id)))
+    if (!canAccess(id))
       throw new Error("Channel access unavailable; refresh membership");
   }
   /** The channel an operation concerns, if any, and the caller's own signal.
@@ -323,9 +316,6 @@ export function createChannelLifecycle({
   }
   const capability: ChannelLifecycleCapability = Object.freeze({
     available,
-    ...(available && writer?.officialChannelUpdates
-      ? { officialChannelUpdates: true as const }
-      : {}),
     observeRemoval(listener: (channelId: string) => void) {
       removalListeners.add(listener);
       return () => {
@@ -441,9 +431,6 @@ export function createChannelLifecycle({
     ) {
       if (!available || !writer)
         throw new Error("Channel actions are unavailable on this connection");
-      const flag = communityFlagCommand(action);
-      if (flag?.flag === "official" && writer.officialChannelUpdates !== true)
-        throw new Error("This relay does not support Official channel edits");
       if (busy) throw new Error("Another channel action is still in progress");
       const id = lifecycleChannelId(value);
       busy = true;
@@ -472,47 +459,29 @@ export function createChannelLifecycle({
               throw new Error("This conversation can’t be joined right now.");
             return false;
           };
-          // The relay accepts community flags only from community roles
-          // (owner/admin, or a maintainer for official) that the channel's
-          // own records cannot show. Check what signed metadata can: an
-          // public channel of a type the flag applies to.
-          // Official needs a community role, not membership: reading the
-          // channel's public metadata is enough to send it.
-          const readOnly = flag?.flag === "official";
-          const clearingOfficial = readOnly && !flag?.enabled;
+          // The relay accepts the auto-join flag only from community owners
+          // and admins, a role the channel's own records cannot show. Check
+          // what signed metadata can: an active public stream channel.
           const flaggable = async () => {
-            assertAccess(id, readOnly);
+            assertAccess(id);
             const metadata = await read([39000], id, signal);
-            assertAccess(id, readOnly);
+            assertAccess(id);
             const channel = lifecycleRecord(metadata, 39000, id, relayAuthor);
-            const type = channel && channelTypeTag(channel);
             if (
               !channel ||
               !openMetadata(channel) ||
-              (!clearingOfficial &&
-                exactLifecycleTag(channel, "archived") === "true") ||
-              (flag?.flag === "official"
-                ? type !== "stream" && type !== "forum"
-                : type !== "stream")
+              exactLifecycleTag(channel, "archived") === "true" ||
+              channelTypeTag(channel) !== "stream"
             )
               throw new Error(
-                clearingOfficial
-                  ? "Official status can only be cleared on public channels."
-                  : readOnly
-                    ? "Only active public channels can be official."
-                    : "Only active public channels can auto-join new members.",
+                "Only active public channels can auto-join new members.",
               );
-            if (
-              flag?.flag === "official" &&
-              flag.enabled &&
-              channel.tags.some(([key]) => key === "unlisted")
-            )
-              throw new Error("Unlisted channels can’t be official.");
             return false;
           };
           const authorize = async () => {
             if (action === "join") return joined();
-            if (flag) return flaggable();
+            if (action === "auto-join-on" || action === "auto-join-off")
+              return flaggable();
             const settings = await load(
               id,
               signal,
@@ -532,8 +501,7 @@ export function createChannelLifecycle({
               delete: settings.canDelete,
               leave: settings.canLeave,
               hide: settings.canHide,
-              // Join and the community flags returned above.
-            }[action as ChannelLifecycleAction];
+            }[action];
             if (!permitted)
               throw new Error(
                 action === "leave" && settings.leaveReason
@@ -601,14 +569,13 @@ export function createChannelLifecycle({
                 read([kind], id, signal, action === "leave", true),
               );
               const record = lifecycleRecord(events, kind, id, relayAuthor);
-              if (flag) {
-                // Readback is the effective-state tag, not the written value.
-                const effective =
-                  !!record &&
-                  (flag.flag === "official"
-                    ? officialMetadata(record)
-                    : record.tags.some(([key]) => key === "auto_join"));
-                if (record && effective === flag.enabled) {
+              if (action === "auto-join-on" || action === "auto-join-off") {
+                // Readback is the bare effective-state tag, not the written value.
+                if (
+                  record &&
+                  record.tags.some(([key]) => key === "auto_join") ===
+                    (action === "auto-join-on")
+                ) {
                   acceptDiscovery([record]);
                   return;
                 }

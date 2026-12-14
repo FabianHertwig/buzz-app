@@ -10,7 +10,7 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createPortal } from "react-dom";
-import { afterEach, assert, expect, it, onTestFinished, vi } from "vitest";
+import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import { ChannelSettingsPanel } from "./ChannelSettingsPanel";
 import type { ChannelSummary } from "../../features/relay/contracts";
 import {
@@ -21,8 +21,6 @@ import { PublishNotSent, PublishRejected } from "../../features/relay/outbox";
 import type { Role } from "../../features/communities/roster";
 import type { CommunityMembership } from "../moderation/membership";
 import type { ChannelDetailsCapability } from "../../features/relay/channel-details";
-import { DiscoveryState } from "../../features/relay/discovery";
-import { keypair, metadata } from "../../features/relay/testing";
 
 afterEach(() => {
   cleanup();
@@ -413,12 +411,9 @@ it.each(["resolve", "reject"])(
   },
 );
 
-function lifecycle(available = true, officialChannelUpdates = true) {
+function lifecycle(available = true) {
   return {
     available,
-    ...(officialChannelUpdates
-      ? { officialChannelUpdates: true as const }
-      : {}),
     load: vi.fn(),
     run: vi.fn<ChannelLifecycleCapability["run"]>(async () => {}),
     snapshot: () => ({ status: "ready", hidden: [] }),
@@ -427,17 +422,15 @@ function lifecycle(available = true, officialChannelUpdates = true) {
     refreshVisibility: async () => {},
   } satisfies ChannelLifecycleCapability;
 }
-function membership(role: Role | undefined, grants: string[] = []) {
+function membership(role: Role | undefined) {
   const release = vi.fn();
-  // Stable, as the store's snapshots are.
-  const value = {
-    status: "ready" as const,
-    members: [],
-    ...(role ? { role, self: { pubkey: "viewer", role, grants } } : {}),
-    refreshing: false,
-  };
   return {
-    snapshot: () => value,
+    snapshot: () => ({
+      status: "ready",
+      members: [],
+      ...(role ? { role } : {}),
+      refreshing: false,
+    }),
     subscribe: () => () => true,
     ensure: vi.fn(() => release),
     refresh: async () => {},
@@ -509,28 +502,26 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
     false,
     false,
   ],
-  // Its Official row still reads the role.
   [
     "a forum channel",
     { ...publicStream, channelType: "forum" },
     "owner",
     false,
-    true,
+    false,
   ],
   [
     "an archived channel",
     { ...publicStream, archived: true },
     "owner",
     false,
-    true,
+    false,
   ],
-  // Its Official row still reads the role.
   [
     "a read-only preview",
     { ...publicStream, readOnly: true },
     "owner",
     false,
-    true,
+    false,
   ],
   [
     "a cached channel",
@@ -568,131 +559,9 @@ it.each<[string, ChannelSummary, Role | undefined, boolean, boolean]>([
       expect.anything(),
     );
     // The role read is held only while a channel-eligible row is mounted.
-    const held = roster.ensure.mock.calls.length;
-    expect(held > 0).toBe(ensured);
+    expect(roster.ensure).toHaveBeenCalledTimes(ensured ? 1 : 0);
     unmount();
-    expect(roster.release).toHaveBeenCalledTimes(held);
-  },
-);
-
-const officialSwitch = () =>
-  screen.queryByRole("switch", { name: "Official channel" });
-
-it("lets a maintainer clear Official on an archived public channel", async () => {
-  const user = userEvent.setup();
-  const capability = lifecycle();
-  const relay = keypair();
-  const discovery = new DiscoveryState(keypair().pubkey, relay.pubkey);
-  const { id, name } = publicStream;
-  discovery.accept(
-    metadata(relay, id, name, 1, [
-      ["t", "stream"],
-      ["public"],
-      ["archived", "true"],
-    ]),
-  );
-  const archived = discovery.get(id);
-  assert(archived);
-  expect(archived.archived).toBe(true);
-  expect(archived.official).toBeUndefined();
-  const maintainer = membership("member", ["maintainer"]);
-  const { rerender } = render(
-    autoJoinPanel(archived, "member", capability, membership("member")),
-  );
-  const clear = () =>
-    screen.queryByRole("button", { name: "Clear Official status" });
-  expect(clear()).toBeNull();
-  rerender(autoJoinPanel(archived, "member", capability, maintainer));
-  noAutoJoinSwitch();
-  expect(officialSwitch()).toBeNull();
-  await user.click(
-    screen.getByRole("button", { name: "Clear Official status" }),
-  );
-  expect(capability.run).toHaveBeenCalledExactlyOnceWith(
-    "official-off",
-    archived.id,
-    expect.any(AbortSignal),
-  );
-  discovery.accept(metadata(relay, id, name, 2, [["t", "stream"], ["public"]]));
-  const restored = discovery.get(id);
-  assert(restored);
-  rerender(autoJoinPanel(restored, "member", capability, maintainer));
-  expect(clear()).toBeNull();
-  expect(officialSwitch()).not.toBeChecked();
-});
-
-it.each<[string, Role | undefined, string[], boolean]>([
-  ["an owner", "owner", [], true],
-  ["an admin", "admin", [], true],
-  ["a maintainer", "member", ["maintainer"], true],
-  ["a moderator", "member", ["moderator"], false],
-  ["an ordinary member", "member", [], false],
-])(
-  "offers the official switch on a public forum to %s",
-  async (_, role, grants, shown) => {
-    const user = userEvent.setup();
-    const capability = lifecycle();
-    const forum: ChannelSummary = { ...publicStream, channelType: "forum" };
-    const { rerender } = render(
-      autoJoinPanel(forum, role, capability, membership(role, grants)),
-    );
-    noAutoJoinSwitch();
-    if (!shown) {
-      expect(officialSwitch()).toBeNull();
-      return;
-    }
-    const control = officialSwitch();
-    assert(control);
-    expect(control).not.toBeChecked();
-    await user.click(control);
-    expect(capability.run).toHaveBeenCalledExactlyOnceWith(
-      "official-on",
-      forum.id,
-      expect.any(AbortSignal),
-    );
-    rerender(
-      autoJoinPanel(
-        { ...forum, official: true },
-        role,
-        capability,
-        membership(role, grants),
-      ),
-    );
-    expect(officialSwitch()).toBeChecked();
-  },
-);
-
-it.each([false, true])(
-  "gates an unjoined maintainer's Official edit on relay support (%s)",
-  async (supported) => {
-    const user = userEvent.setup();
-    const capability = lifecycle(true, supported);
-    const preview: ChannelSummary = {
-      ...publicStream,
-      readOnly: true,
-      viewerMembership: { pubkey: "viewer", joined: false },
-    };
-    render(
-      autoJoinPanel(
-        preview,
-        "member",
-        capability,
-        membership("member", ["maintainer"]),
-      ),
-    );
-    noAutoJoinSwitch();
-    const control = officialSwitch();
-    if (!supported) {
-      expect(control).toBeNull();
-      return;
-    }
-    assert(control);
-    await user.click(control);
-    expect(capability.run).toHaveBeenCalledExactlyOnceWith(
-      "official-on",
-      preview.id,
-      expect.any(AbortSignal),
-    );
+    expect(roster.release).toHaveBeenCalledTimes(ensured ? 1 : 0);
   },
 );
 

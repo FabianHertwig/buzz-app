@@ -13,12 +13,7 @@ import {
   type ChannelLifecycleCapability,
 } from "../../features/relay/channel-lifecycle";
 import { PublishNotSent, PublishRejected } from "../../features/relay/outbox";
-import {
-  maintainsCommunity,
-  managesCommunity,
-  type Member,
-} from "../../features/communities/roster";
-import type { CommunityFlag } from "../../features/relay/channel-lifecycle-protocol";
+import { managesCommunity } from "../../features/communities/roster";
 import type { CommunityMembership } from "../moderation/membership";
 import type { RelaySession } from "../../features/relay/session";
 import { MessageMarkdown } from "../../features/messages/MessageMarkdown";
@@ -179,15 +174,12 @@ export function ChannelSettingsPanel({
       (channel.ttlSeconds !== undefined ||
         channel.visibility !== undefined ||
         !!edit);
-    const communityFlagsShown =
-      channel?.visibility === "public" && lifecycle && membership
-        ? (["auto-join", "official"] as const).filter(
-            (flag) =>
-              (flag !== "official" ||
-                lifecycle.officialChannelUpdates === true) &&
-              communityFlags[flag].eligible(channel, !!editable),
-          )
-        : [];
+    const showAutoJoin =
+      editable &&
+      channel.channelType === "stream" &&
+      channel.visibility === "public" &&
+      !!lifecycle &&
+      !!membership;
     const durationValue =
       channel?.ttlSeconds !== undefined
         ? channelDurationLabel(channel.ttlSeconds)
@@ -359,7 +351,7 @@ export function ChannelSettingsPanel({
                 {(channel.members ||
                   showAccess ||
                   showDuration ||
-                  communityFlagsShown.length > 0) && (
+                  showAutoJoin) && (
                   <SettingsGroup>
                     {channel.members && (
                       <SettingsRow
@@ -391,17 +383,14 @@ export function ChannelSettingsPanel({
                         }
                       />
                     )}
-                    {lifecycle &&
-                      membership &&
-                      communityFlagsShown.map((flag) => (
-                        <CommunityFlagSetting
-                          key={`${flag}:${channel.id}:${!!channel.archived}`}
-                          flag={flag}
-                          channel={channel}
-                          lifecycle={lifecycle}
-                          membership={membership}
-                        />
-                      ))}
+                    {showAutoJoin && (
+                      <AutoJoinSetting
+                        key={`auto-join:${channel.id}`}
+                        channel={channel}
+                        lifecycle={lifecycle}
+                        membership={membership}
+                      />
+                    )}
                   </SettingsGroup>
                 )}
               </>
@@ -435,94 +424,35 @@ export function ChannelSettingsPanel({
   );
 }
 
-const communityFlags: Record<
-  CommunityFlag,
-  {
-    icon: ReactNode;
-    title: string;
-    label: string;
-    description: string;
-    refusal: string;
-    set(channel: ChannelSummary): boolean;
-    may(self: Member | undefined): boolean;
-    /** Whether the row belongs on this public channel; `editable` is a
-     * joined, writable, unarchived stream or forum. */
-    eligible(channel: ChannelSummary, editable: boolean): boolean;
-  }
-> = {
-  "auto-join": {
-    icon: <SparklesIcon size={16} />,
-    title: "Starter channel",
-    label: "Starter channel for new members",
-    description:
-      "New community members are added to this channel automatically.",
-    refusal: "Only community owners and admins can change this.",
-    set: (channel) => !!channel.autoJoin,
-    may: (self) => managesCommunity(self?.role),
-    eligible: (channel, editable) =>
-      editable && channel.channelType === "stream",
-  },
-  official: {
-    icon: <CheckIcon size={16} />,
-    title: "Official channel",
-    label: "Official channel",
-    description:
-      "Shown to everyone in the community as official. Access and notifications don’t change.",
-    refusal:
-      "Only community maintainers, admins and the owner can change this.",
-    set: (channel) => !!channel.official,
-    may: maintainsCommunity,
-    // A community role, not membership: a maintainer may designate a
-    // public channel from its read-only preview.
-    eligible: (channel) =>
-      (channel.channelType === "stream" || channel.channelType === "forum") &&
-      !channel.cached,
-  },
-};
-
 /**
- * A community-scoped channel switch. The relay enforces who may set it
- * (community roles, not channel roles) and on which channels; this gate only
- * decides whether to show it. No optimistic state: the switch follows the
+ * The relay enforces who may flag a channel for new members (community
+ * owners/admins on an active public stream channel); this gate only decides
+ * whether to show the switch. No optimistic state: the switch follows the
  * signed metadata the lifecycle owner confirms.
  */
-function CommunityFlagSetting({
-  flag,
+function AutoJoinSetting({
   channel,
   lifecycle,
   membership,
 }: {
-  flag: CommunityFlag;
   channel: ChannelSummary;
   lifecycle: ChannelLifecycleCapability;
   membership: CommunityMembership;
 }) {
-  const {
-    icon,
-    title,
-    label,
-    description: explanation,
-    refusal,
-    set,
-    may,
-  } = communityFlags[flag];
-  const self = useSyncExternalStore(
+  const role = useSyncExternalStore(
     membership.subscribe,
-    () => membership.snapshot().self,
+    () => membership.snapshot().role,
   );
   useEffect(() => membership.ensure(), [membership]);
   const [pending, setPending] = useState(false);
-  const [cleared, setCleared] = useState(false);
   const [error, setError] = useState<{ enabled: boolean; message: string }>();
-  const clearOnly = flag === "official" && !!channel.archived;
   // Once the signed flag shows what a failed toggle wanted, the change is in
   // effect, and "Try again" would flip it back.
-  if (!clearOnly && error && set(channel) === error.enabled)
-    setError(undefined);
+  if (error && !!channel.autoJoin === error.enabled) setError(undefined);
   const operation = useRef<AbortController | undefined>(undefined);
   useEffect(() => () => operation.current?.abort(), []);
   const alert = useId();
-  if (!may(self)) return null;
+  if (!managesCommunity(role)) return null;
   const disabled = pending || !lifecycle.available;
   const toggle = async (enabled: boolean) => {
     if (operation.current) return;
@@ -532,11 +462,10 @@ function CommunityFlagSetting({
     setError(undefined);
     try {
       await lifecycle.run(
-        enabled ? `${flag}-on` : `${flag}-off`,
+        enabled ? "auto-join-on" : "auto-join-off",
         channel.id,
         controller.signal,
       );
-      if (clearOnly && !controller.signal.aborted) setCleared(true);
     } catch (error) {
       if (!controller.signal.aborted)
         setError({
@@ -549,7 +478,8 @@ function CommunityFlagSetting({
                 error instanceof PublishNotSent
                 ? "Not sent. Try again."
                 : error instanceof PublishRejected
-                  ? (error.reason ?? refusal)
+                  ? (error.reason ??
+                    "Only community owners and admins can change this.")
                   : error instanceof Error
                     ? error.message
                     : String(error),
@@ -559,46 +489,24 @@ function CommunityFlagSetting({
       if (!controller.signal.aborted) setPending(false);
     }
   };
-  const feedback = error && (
-    <p id={alert} role="alert" className="text-danger">
-      {error.message}
-    </p>
-  );
-  if (clearOnly)
-    return (
-      <PreferenceRow
-        icon={icon}
-        title={title}
-        subtitle="Clear the designation so it does not return when the channel is restored."
-        trailing={
-          <Button
-            size="sm"
-            variant="subtle"
-            aria-describedby={error ? alert : undefined}
-            disabled={disabled || cleared}
-            loading={pending}
-            onClick={() => void toggle(false)}
-          >
-            Clear Official status
-          </Button>
-        }
-        feedback={
-          feedback || (cleared && <p role="status">Official status cleared.</p>)
-        }
-      />
-    );
   return (
     <SwitchPreferenceRow
-      icon={icon}
-      label={title}
-      description={explanation}
-      aria-label={label}
+      icon={<SparklesIcon size={16} />}
+      label="Starter channel"
+      description="New community members are added to this channel automatically."
+      aria-label="Starter channel for new members"
       aria-describedby={error ? alert : undefined}
-      checked={set(channel)}
+      checked={!!channel.autoJoin}
       disabled={disabled}
       aria-busy={pending || undefined}
       onCheckedChange={(enabled) => void toggle(enabled)}
-      feedback={feedback}
+      feedback={
+        error && (
+          <p id={alert} role="alert" className="text-danger">
+            {error.message}
+          </p>
+        )
+      }
     />
   );
 }

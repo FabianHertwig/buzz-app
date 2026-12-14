@@ -51,13 +51,7 @@ function deferred<T>() {
 }
 /** How the shared reader rejects a job it retired or whose consumer aborted. */
 const cancelled = () => new DOMException("Relay read cancelled", "AbortError");
-function harness(
-  role = "owner",
-  type = "stream",
-  owners = 1,
-  joined = true,
-  officialChannelUpdates = false,
-) {
+function harness(role = "owner", type = "stream", owners = 1) {
   let timestamp = 100;
   const record = (kind: number, tags: string[][], content = "") =>
     finalizeEvent({ kind, tags, content, created_at: timestamp++ }, relayKey);
@@ -145,17 +139,10 @@ function harness(
   const acceptDiscovery = vi.fn();
   const owner = createChannelLifecycle({
     reader: { read },
-    writer: {
-      sign,
-      publish,
-      ...(officialChannelUpdates
-        ? { officialChannelUpdates: true as const }
-        : {}),
-    },
+    writer: { sign, publish },
     viewer,
     relayAuthor,
-    canAccess: () => active && joined,
-    canRead: () => active,
+    canAccess: () => active,
     removed,
     acceptDiscovery,
   });
@@ -2143,12 +2130,6 @@ describe("Unarchive", () => {
       ["auto_join", "true"],
     ],
     [["autojoin", "true"]],
-    [["official"]],
-    [["official", "yes"]],
-    [
-      ["official", "true"],
-      ["name", "rename"],
-    ],
   ])("does not broaden the metadata command: %j", (...tags) => {
     expect(() =>
       validateLifecycleTemplate({
@@ -2305,160 +2286,6 @@ describe("auto-join switch", () => {
       expect(h.acceptDiscovery).not.toHaveBeenCalled();
     } finally {
       vi.useRealTimers();
-      h.owner.dispose();
-    }
-  });
-});
-
-describe("official switch", () => {
-  function channel(
-    tags: string[][],
-    type = "forum",
-    joined = true,
-    officialChannelUpdates = true,
-  ) {
-    const h = harness("member", type, 1, joined, officialChannelUpdates);
-    const designation = [
-      ["L", "buzz.community"],
-      ["l", "official", "buzz.community"],
-    ];
-    const metadata = (official: boolean) =>
-      h.record(39000, [
-        ["d", id],
-        ["t", type],
-        ["name", "fixture"],
-        ...tags,
-        ...(official ? designation : []),
-      ]);
-    h.setEvents([metadata(false), ...h.getEvents().slice(1)]);
-    h.publish.mockImplementation(async (event: RelayEvent) => {
-      if (event.kind === 9002)
-        h.setEvents([
-          metadata(
-            event.tags.some(
-              ([key, value]) => key === "official" && value === "true",
-            ),
-          ),
-          ...h.getEvents().filter((event) => event.kind !== 39000),
-        ]);
-    });
-    return h;
-  }
-
-  it("publishes the narrow 9002 on a public forum and confirms the namespaced readback", async () => {
-    const h = channel([["public"]]);
-    try {
-      await h.owner.capability.run("official-on", id);
-      expect(h.sign.mock.calls[0]?.[0]?.tags).toEqual([
-        ["h", id],
-        ["official", "true"],
-      ]);
-      expect(h.acceptDiscovery).toHaveBeenCalledOnce();
-    } finally {
-      h.owner.dispose();
-    }
-  });
-
-  it("declines an Official edit on a relay without the capability", async () => {
-    const h = channel([["public"]], "stream", false, false);
-    try {
-      await expect(h.owner.capability.run("official-on", id)).rejects.toThrow(
-        "This relay does not support Official channel edits",
-      );
-      expect(h.publish).not.toHaveBeenCalled();
-    } finally {
-      h.owner.dispose();
-    }
-  });
-
-  it("clears Official on an archived public channel from a read-only preview", async () => {
-    const h = channel([["public"], ["archived", "true"]], "stream", false);
-    try {
-      await h.owner.capability.run("official-off", id);
-      expect(h.publish).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({
-          kind: 9002,
-          tags: [
-            ["h", id],
-            ["official", "false"],
-          ],
-        }),
-        expect.any(AbortSignal),
-      );
-      const readback = h.acceptDiscovery.mock.lastCall?.[0]?.[0];
-      expect(readback).toMatchObject({
-        kind: 39000,
-        pubkey: relayAuthor,
-        tags: expect.arrayContaining([["archived", "true"]]),
-      });
-      expect(readback?.tags).not.toContainEqual([
-        "l",
-        "official",
-        "buzz.community",
-      ]);
-    } finally {
-      h.owner.dispose();
-    }
-  });
-
-  it("lets an unjoined viewer of a public preview turn it on and off, and nothing else", async () => {
-    const clock = vi.spyOn(Date, "now").mockReturnValue(1_700_000_000_000);
-    const h = channel([["public"]], "stream", false);
-    try {
-      for (const [action, value] of [
-        ["official-on", "true"],
-        ["official-off", "false"],
-      ] as const) {
-        await h.owner.capability.run(action, id);
-        expect(h.sign.mock.lastCall?.[0]).toMatchObject({
-          kind: 9002,
-          tags: [
-            ["h", id],
-            ["official", value],
-          ],
-        });
-        // Confirmed from the relay-signed readback, namespace included.
-        const readback = h.acceptDiscovery.mock.lastCall?.[0]?.[0];
-        expect(
-          readback?.tags.some(
-            ([key, label, namespace]: string[]) =>
-              key === "l" &&
-              label === "official" &&
-              namespace === "buzz.community",
-          ),
-        ).toBe(action === "official-on");
-      }
-      // Only the two flag edits: no join, leave or other membership change.
-      expect(h.publish.mock.calls.map(([event]) => event.kind)).toEqual([
-        9002, 9002,
-      ]);
-      for (const [filters] of h.read.mock.calls)
-        expect(filters.map((filter) => filter.kinds)).toEqual([[39000]]);
-      // Membership-gated flags still need participation.
-      await expect(h.owner.capability.run("auto-join-on", id)).rejects.toThrow(
-        "Channel access unavailable",
-      );
-    } finally {
-      clock.mockRestore();
-      h.owner.dispose();
-    }
-  });
-
-  it.each([
-    [[["public"], ["unlisted"]], "Unlisted channels can’t be official."],
-    [[["private"]], "Only active public channels can be official."],
-    [
-      [["public"], ["archived", "true"]],
-      "Only active public channels can be official.",
-    ],
-  ])("refuses %j before signing", async (tags, message) => {
-    const h = channel(tags);
-    try {
-      await expect(h.owner.capability.run("official-on", id)).rejects.toThrow(
-        message,
-      );
-      expect(h.sign).not.toHaveBeenCalled();
-    } finally {
       h.owner.dispose();
     }
   });

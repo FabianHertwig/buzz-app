@@ -261,19 +261,6 @@ it.each([
   },
 );
 it.each([
-  [[], undefined],
-  [["buzz-official-channels"], true],
-])(
-  "requires an explicit NIP-11 advertisement for Official edits: %o",
-  async (supported_extensions, expected) => {
-    discovery = { supported_extensions };
-    expect(
-      (await connectNativeTransport(community)).channelLifecycle
-        ?.officialChannelUpdates,
-    ).toBe(expected);
-  },
-);
-it.each([
   [undefined, undefined],
   [["nip-cl"], undefined],
   ["buzz-solo-member-role", undefined],
