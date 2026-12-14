@@ -1,6 +1,8 @@
 //! Replaces a credential's accidental echoes in a response's text: the value
-//! itself, with any of its bytes percent-escaped in either hex case, and its
-//! standard or URL-safe base64, padded or not, for values of 8 bytes or more.
+//! itself and, for values of 8 bytes or more, its standard or URL-safe
+//! base64, padded or not. Any byte of either may be percent-escaped or
+//! JSON-escaped (`\uXXXX`, `\/`, `\"`, `\\`) in either hex case, as URLs and
+//! JSON encoders spell `/`, `+` and the like.
 //! Nothing else is recognized: no other encoding, transformation or
 //! composition. One pass over the original text, longest match first; the
 //! marker it writes is never scanned again.
@@ -64,7 +66,7 @@ impl Scrubber {
         let first = std::iter::once(secret.first().copied())
             .chain(encoded.iter().map(|e| e.first().copied()))
             .flatten()
-            .chain(*b"%");
+            .chain(*b"%\\");
         for byte in first {
             starts[byte as usize] = true;
             folded_starts[byte.to_ascii_lowercase() as usize] = true;
@@ -142,42 +144,27 @@ impl Scrubber {
         if !starts[byte as usize] {
             return Ok(None);
         }
-        // Only the value's first byte or an escape can begin its spelling.
-        let raw = self
-            .secret
-            .first()
-            .is_some_and(|&first| eq(input[at], first, fold));
-        let mut longest = if raw || byte == b'%' {
-            self.escaped_end(input, at, fold, work, pending)?
-        } else {
-            None
-        };
-        for spelling in &self.encoded {
-            let end = at + spelling.len();
-            let Some(text) = input.get(at..end) else {
-                continue;
-            };
-            let mut same = true;
-            for (a, b) in text.iter().zip(spelling.iter()) {
-                work.spend(1)?;
-                if !eq(*a, *b, fold) {
-                    same = false;
-                    break;
-                }
-            }
-            if same && longest.is_none_or(|longest| end > longest) {
-                longest = Some(end);
+        let mut longest = None;
+        for needle in std::iter::once(&self.secret).chain(&self.encoded) {
+            // Only a spelling's first byte or an escape can begin it.
+            if matches!(byte, b'%' | b'\\')
+                || needle
+                    .first()
+                    .is_some_and(|&first| eq(input[at], first, fold))
+            {
+                longest = longest.max(self.escaped_end(needle, input, at, fold, work, pending)?);
             }
         }
         Ok(longest)
     }
 
-    /// The end of the longest spelling of the value starting at `at`, each
-    /// byte literal or `%XY`. Only a `%` in the value can be either at once;
-    /// each such choice is explored, its alternative kept on `pending`, no
-    /// deeper than the value's count of `%`, so most values never use it.
+    /// The end of the longest spelling of `needle` starting at `at`, each
+    /// byte literal or escaped. Only a `%` or `\` in it can be either at
+    /// once; each such choice is explored, its alternative kept on `pending`,
+    /// no deeper than its count of those, so most values never use it.
     fn escaped_end(
         &self,
+        needle: &[u8],
         input: &[u8],
         at: usize,
         fold: bool,
@@ -189,7 +176,7 @@ impl Scrubber {
         let mut first = Some((0usize, at));
         while let Some((mut index, mut cursor)) = first.take().or_else(|| pending.pop()) {
             loop {
-                let Some(&want) = self.secret.get(index) else {
+                let Some(&want) = needle.get(index) else {
                     if longest.is_none_or(|longest| cursor > longest) {
                         longest = Some(cursor);
                     }
@@ -197,32 +184,44 @@ impl Scrubber {
                 };
                 work.spend(1)?;
                 let literal = input.get(cursor).is_some_and(|&b| eq(b, want, fold));
-                let escaped = input.get(cursor) == Some(&b'%')
-                    && input
-                        .get(cursor + 1..cursor + 3)
-                        .and_then(decode)
-                        .is_some_and(|b| eq(b, want, fold));
+                let escaped = escape(input, cursor)
+                    .filter(|(b, _)| eq(*b, want, fold))
+                    .map(|(_, len)| len);
                 match (literal, escaped) {
-                    (true, true) => {
+                    (true, Some(len)) => {
                         work.spend(1)?;
-                        pending.push((index + 1, cursor + 3));
+                        pending.push((index + 1, cursor + len));
                         index += 1;
                         cursor += 1;
                     }
-                    (true, false) => {
+                    (true, None) => {
                         index += 1;
                         cursor += 1;
                     }
-                    (false, true) => {
+                    (false, Some(len)) => {
                         work.spend(2)?;
                         index += 1;
-                        cursor += 3;
+                        cursor += len;
                     }
-                    (false, false) => break,
+                    (false, None) => break,
                 }
             }
         }
         Ok(longest)
+    }
+}
+
+/// The byte an escape at `cursor` spells, and the escape's length: `%XY`, or
+/// JSON's `\u00XY`, `\/`, `\"` and `\\`.
+fn escape(input: &[u8], cursor: usize) -> Option<(u8, usize)> {
+    match (input.get(cursor)?, input.get(cursor + 1)?) {
+        (b'%', _) => Some((decode(input.get(cursor + 1..cursor + 3)?)?, 3)),
+        (b'\\', b'u') => {
+            let hex = input.get(cursor + 2..cursor + 6)?;
+            Some((decode(&hex[2..]).filter(|_| hex[..2] == *b"00")?, 6))
+        }
+        (b'\\', &b @ (b'/' | b'"' | b'\\')) => Some((b, 2)),
+        _ => None,
     }
 }
 
@@ -276,6 +275,28 @@ mod tests {
             "sk/Te+st~9%y sk%2"
         );
         assert_eq!(scrub("E", "EDGE").unwrap(), "[REDACTED]DG[REDACTED]");
+    }
+
+    #[test]
+    fn replaces_json_escaped_echoes_and_escaped_base64() {
+        let secret = r#"sk/Te+st"9\x"#;
+        let echoed = r#"{"a":"sk\/Te\u002Bst\"9\\x","b":"sk\u002fTe+st\u00229\u005Cx"}"#;
+        assert_eq!(
+            scrub(secret, echoed).unwrap(),
+            r#"{"a":"[REDACTED]","b":"[REDACTED]"}"#
+        );
+        // An escape of another byte, or of a wider code point, is no echo.
+        let near = r#"sk\nTe sk\u012fTe sk\u00"#;
+        assert_eq!(scrub(secret, near).unwrap(), near);
+        // `\\` is the escaped `\`, not a literal one followed by another.
+        assert_eq!(scrub(r"\", r"a\\b\c").unwrap(), "a[REDACTED]b[REDACTED]c");
+        let b64 = STANDARD.encode("ab?cd>ef");
+        assert_eq!(b64, "YWI/Y2Q+ZWY=");
+        let escaped = b64.replace('/', r"\/").replace('+', "%2B");
+        assert_eq!(
+            scrub("ab?cd>ef", &format!("k={escaped}&x")).unwrap(),
+            "k=[REDACTED]&x"
+        );
     }
 
     #[test]
