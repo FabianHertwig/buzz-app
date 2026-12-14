@@ -4565,6 +4565,7 @@ export function createRelaySession(
       },
       subscribeRoster: channels.queries.subscribeList,
       subscribeMuted: sidebarPreferences.queries.subscribe,
+      authorOf: (id) => unread.event(id)?.pubkey,
     });
   lifetime.signal.addEventListener("abort", () => relayBinding?.dispose(), {
     once: true,

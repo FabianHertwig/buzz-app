@@ -95,6 +95,10 @@ const BACKOFF_MAX_MS = 5 * 60_000;
  * into an immediate retry. */
 const RETRY_AFTER_MAX_MS = 60 * 60_000;
 const NO_INTENTS = "[]";
+/** A live reply in a thread the list lacks reads `since` after this long,
+ * up to twice it with jitter, so replies close together share one read and
+ * the people one message tags don't all read at once. */
+const UNLISTED_READ_MS = 2_000;
 const CONVERSATIONS = new Set(["channel", "dm", "solo"]);
 
 export const activityRowKey = (row: Pick<ActivityRow, "kind" | "id">) =>
@@ -225,6 +229,9 @@ export type LiveActivityMessage = Readonly<{
   broadcast: boolean;
   agents: boolean;
   own: boolean;
+  /** The relay lists its thread for the viewer: a reply from someone else to
+   * the viewer's message, or one that tags them. */
+  listsThread?: boolean | undefined;
 }>;
 
 /** What a read in flight saw arrive, for replaying live messages onto its
@@ -677,6 +684,7 @@ export class ActivityStore {
   private failures = 0;
   private retryAt = 0;
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
+  private unlistedTimer: ReturnType<typeof setTimeout> | undefined;
   private reading: Promise<void> | undefined;
   /** The read in flight, until it has installed its answer: a write's
    * answer lands after it, never under a stale copy. */
@@ -1199,6 +1207,19 @@ export class ActivityStore {
     this.live?.push({ message, at, mention: false });
     this.pending.arrive(message);
     if (this.list.observe(message, at)) this.emit();
+    const unlisted = !this.list.rows.has(`thread:${message.rootId}`);
+    if (message.listsThread && message.rootId && unlisted) this.readUnlisted();
+  }
+
+  /** The relay has started a thread row the list lacks: one `since` read
+   * soon brings it, rather than at the next focus or reconnect. */
+  private readUnlisted() {
+    if (this.unlistedTimer) return;
+    const wait = UNLISTED_READ_MS * (1 + this.random());
+    this.unlistedTimer = setTimeout(() => {
+      this.unlistedTimer = undefined;
+      void this.sync();
+    }, wait);
   }
 
   /** A newly arrived message, already observed, that tags the viewer counts
@@ -1310,6 +1331,7 @@ export class ActivityStore {
     this.closed = true;
     this.storage.windows?.close(this.window);
     clearTimeout(this.retryTimer);
+    clearTimeout(this.unlistedTimer);
     this.lifetime.abort();
     this.pending.open();
     this.listeners.clear();
