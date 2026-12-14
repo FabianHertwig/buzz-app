@@ -66,18 +66,18 @@ export function useMessageReveal({
   // The person's input since each request arrived, watched from before the
   // target loads, however late. An arrival handed in by the owner serves only
   // the first new signal after it.
-  const arrived = useRef<{ signal: AbortSignal; arrival: RevealArrival }>(
+  const arrivalState = useRef<{ signal: AbortSignal; arrival: RevealArrival }>(
     undefined,
   );
   const adopted = useRef<RevealArrival>(undefined);
   useLayoutEffect(() => {
     if (!signal) return;
-    if (arrived.current?.signal !== signal) {
+    if (arrivalState.current?.signal !== signal) {
       const handed = arrival !== adopted.current ? arrival : undefined;
       if (handed) adopted.current = handed;
-      arrived.current = { signal, arrival: handed ?? { input: false } };
+      arrivalState.current = { signal, arrival: handed ?? { input: false } };
     }
-    return watchArrival(arrived.current.arrival);
+    return watchArrival(arrivalState.current.arrival);
   }, [signal, arrival]);
   useLayoutEffect(() => {
     if (
@@ -131,7 +131,7 @@ export function useMessageReveal({
       const claimed =
         !lost &&
         !active.contains(container) &&
-        !!arrived.current?.arrival.input;
+        !!arrivalState.current?.arrival.input;
       let focusPending = false;
       if (
         focus &&
