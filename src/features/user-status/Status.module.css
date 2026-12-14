@@ -17,6 +17,8 @@
   display: flex;
   align-items: center;
   gap: var(--space-1);
+  /* The tooltip portals out of the row that sizes the emoji; match caption text. */
+  --user-status-emoji-size: 1rem;
 }
 /* An unresolved code keeps its width; the status text beside it wraps. */
 .tooltipContent > .text {
