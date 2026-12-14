@@ -5,7 +5,7 @@ import { agentUnavailable } from "../agents/choices";
 import { avatarMedia } from "../../shared/avatar-source";
 import { useChannelWindow } from "../relay/react";
 import type { ChannelSummary } from "../relay/contracts";
-import { sameDirectMessage } from "../relay/direct-message-policy";
+import { existingDirectMessage } from "./existing-dm";
 import {
   ConversationChannel,
   ConversationTimeline,
@@ -671,37 +671,12 @@ export function NewMessage({
         .filter((person) => person.isAgent)
         .map((person) => person.pubkey),
     );
-    const members = new Set([
+    return existingDirectMessage(
+      channels,
       session.viewer,
-      ...recipients.map((person) => person.pubkey),
-    ]);
-    let match: ChannelSummary | undefined;
-    for (const channel of channels) {
-      if (
-        channel.channelType !== "dm" ||
-        channel.archived ||
-        channel.cached ||
-        channel.readOnly ||
-        channel.pending ||
-        channel.huddle ||
-        !channel.members ||
-        !sameDirectMessage(
-          channel.members,
-          members,
-          (key) => agents.has(key) || !!profiles.get(key)?.isAgent,
-        )
-      )
-        continue;
-      const activity = channel.lastActivityAt ?? 0;
-      const latest = match?.lastActivityAt ?? 0;
-      if (
-        !match ||
-        activity > latest ||
-        (activity === latest && channel.id.localeCompare(match.id) < 0)
-      )
-        match = channel;
-    }
-    return match;
+      recipients.map((person) => person.pubkey),
+      (key) => agents.has(key) || !!profiles.get(key)?.isAgent,
+    );
   }, [channels, recipients, session.viewer, profiles]);
   // Agents named for an existing DM of these people join it, with its history.
   const joining = existing

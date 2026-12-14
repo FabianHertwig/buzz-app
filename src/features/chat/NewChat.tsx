@@ -10,7 +10,12 @@ import { DraftSlot } from "../solo/draft-slot";
 import { CHAT_LABEL } from "./labels";
 import { rememberStartedAgent, useDefaultAgent } from "../solo/default-agent";
 import type { RelaySession } from "../relay/session";
-import { writeView } from "../../shared/view-state";
+import { readView, writeView } from "../../shared/view-state";
+import type { ChannelSummary } from "../relay/contracts";
+import { knownAgentPubkeys } from "../agents/known";
+import { existingDirectMessage } from "../direct-messages/existing-dm";
+import { AlertDialog } from "../../shared/design-system/ui/AlertDialog";
+import { Button } from "../../shared/design-system/ui/Button";
 import { MessageComposer } from "../messages/MessageComposer";
 import { NoRecipientNotice } from "../messages/NoRecipientNotice";
 import { reserveChatMentions } from "../messages/mention-admission";
@@ -25,6 +30,7 @@ import {
 import type { ComposerInputElement } from "../messages/composer-dom";
 import {
   attachmentDraft,
+  attachmentDraftCount,
   transferAttachmentDraft,
   type AttachmentDraft,
 } from "../messages/attachment-draft";
@@ -117,6 +123,17 @@ function NewChatEditor({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string>();
   const submitting = useRef(false);
+  /** A send held because these people already have a DM with the viewer. */
+  const [fork, setFork] = useState<{
+    dm: ChannelSummary;
+    people: readonly MentionRecipient[];
+    /** The DM already holds a draft, which this one must not replace. */
+    occupied: boolean;
+    send(): void;
+    draft: MentionDraft;
+    files: AttachmentDraft;
+  }>();
+  const openDm = useRef<HTMLButtonElement>(null);
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -130,9 +147,53 @@ function NewChatEditor({
     files: AttachmentDraft,
     addressed?: readonly MentionRecipient[],
     explicitRecipientIds?: readonly string[],
+    separate = false,
   ) {
     const text = composerMarkdown(draft);
     if (submitting.current || !text.trim() || !available) return;
+    // With no agent, exactly the people of an existing DM ask first: a DM is
+    // those people, so a chat of them alone is a separate, deliberate thing.
+    if (!separate && session.viewer) {
+      const people = addressed ?? mentionDraft(draft).recipients;
+      const agents = knownAgentPubkeys(
+        session.profiles.snapshot(),
+        session.agentChoices.snapshot(),
+      );
+      const others = [
+        ...new Map(
+          people
+            .filter((item) => item.pubkey !== session.viewer)
+            .map((item) => [item.pubkey, item]),
+        ).values(),
+      ];
+      const dm =
+        !others.some((item) => item.agent || agents.has(item.pubkey)) &&
+        existingDirectMessage(
+          session.channels.list().channels,
+          session.viewer,
+          others.map((item) => item.pubkey),
+          (key) => agents.has(key),
+        );
+      if (dm) {
+        const held = readView<MentionDraft | string | null>(
+          scope,
+          `draft:${dm.id}`,
+          null,
+        );
+        setFork({
+          dm,
+          people: others,
+          occupied:
+            !!(typeof held === "string" ? held : held?.text)?.trim() ||
+            attachmentDraftCount(session, `${scope}:draft:${dm.id}`) > 0,
+          send: () =>
+            void start(draft, files, addressed, explicitRecipientIds, true),
+          draft,
+          files,
+        });
+        return;
+      }
+    }
     submitting.current = true;
     setBusy(true);
     setError(undefined);
@@ -215,7 +276,10 @@ function NewChatEditor({
       writeView(scope, composerKey, "");
       writeView(scope, `${composerKey}:agents`, null);
       draftEdited(undefined);
-      if (mounted.current) onStarted(channelId);
+      if (mounted.current) {
+        setFork(undefined);
+        onStarted(channelId);
+      }
       // A create the relay refused made no chat: give the message back.
       void ready.catch((reason: unknown) => {
         if (!(reason instanceof ChatNotStarted)) return;
@@ -232,13 +296,50 @@ function NewChatEditor({
         );
       });
     } catch (reason) {
-      if (mounted.current)
+      if (mounted.current) {
+        setFork(undefined);
         setError(reason instanceof Error ? reason.message : String(reason));
+      }
     } finally {
       submitting.current = false;
       if (mounted.current) setBusy(false);
     }
   }
+
+  /** Opens the DM with this draft in its composer, unsent. A DM that already
+   * holds a draft keeps it, and this one stays here. */
+  function openExistingDm() {
+    if (!fork) return;
+    const { dm, draft, files, occupied } = fork;
+    if (!occupied) {
+      const target = attachmentDraft(
+        session,
+        `${scope}:draft:${dm.id}`,
+        dm.id,
+        false,
+        [scope, `draft:${dm.id}:files`],
+      );
+      try {
+        if (files.snapshot().length) transferAttachmentDraft(files, target);
+        writeView(scope, `draft:${dm.id}`, draft);
+        writeView(scope, composerKey, "");
+        writeView(scope, `${composerKey}:agents`, null);
+        draftEdited(undefined);
+      } catch (reason) {
+        // Files still uploading couldn't move: keep everything here.
+        console.warn("New chat's draft stays in New chat", reason);
+      }
+    }
+    setFork(undefined);
+    onStarted(dm.id);
+  }
+  const forkNames = fork?.people.map((item) => item.name) ?? [];
+  const forkTitle =
+    forkNames.length === 1
+      ? `You already have a DM with ${forkNames[0]}`
+      : forkNames.length <= 3
+        ? `You already have a DM with ${forkNames.slice(0, -1).join(", ")} and ${forkNames.at(-1)}`
+        : "You already have a DM with these people";
 
   return (
     <SoloDraftView
@@ -297,6 +398,34 @@ function NewChatEditor({
           <p role="alert" className={`${styles.note} text-body-sm text-danger`}>
             {error}
           </p>
+        )}
+        {fork && (
+          <AlertDialog
+            title={forkTitle}
+            description={
+              fork.occupied
+                ? "That DM already has a draft, so yours stays here. Or start a separate chat."
+                : "Open it and your draft comes with you, unsent. Or start a separate chat."
+            }
+            pending={busy}
+            initialFocus={openDm}
+            onClose={() => setFork(undefined)}
+            actions={
+              <>
+                <Button disabled={busy} onClick={fork.send}>
+                  Start a new chat
+                </Button>
+                <Button
+                  ref={openDm}
+                  variant="primary"
+                  disabled={busy}
+                  onClick={openExistingDm}
+                >
+                  Open DM
+                </Button>
+              </>
+            }
+          />
         )}
       </div>
     </SoloDraftView>
