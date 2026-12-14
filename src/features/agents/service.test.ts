@@ -20518,6 +20518,26 @@ it("refuses to stop a hosted agent whose provider cannot", async () => {
   ).rejects.toThrow("This agent can't be stopped here");
 });
 
+it("removes an agent no device holds anymore from the community it is listed in", async () => {
+  const { service } = await setup({ listed: [record(sibling)] });
+  await vi.waitFor(() =>
+    expect(service.find(sibling)?.place).toBe("elsewhere"),
+  );
+  // Delete stays with the device that runs it.
+  await expect(service.remove(sibling)).rejects.toThrow(
+    "Delete it on the device that runs it",
+  );
+  records.removeAgent.mockRejectedValueOnce(new Error("relay down"));
+  await expect(service.removeElsewhere(sibling)).rejects.toThrow(
+    "Far wasn't removed: relay down. Try again.",
+  );
+  expect(service.find(sibling)?.place).toBe("elsewhere");
+  steps.length = 0;
+  await service.removeElsewhere(sibling);
+  expect(steps).toEqual(["unshare", "leave"]);
+  expect(service.find(sibling)).toBeUndefined();
+});
+
 it("stops an agent on another of the owner's devices by asking that device", async () => {
   const { service, session } = await setup({ listed: [record(sibling)] });
   await vi.waitFor(() =>

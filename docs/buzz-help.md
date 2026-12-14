@@ -544,6 +544,10 @@ if that desktop app is up and running.
   unfinished setup's provider isn't installed, Delete shows the provider's
   error and offers **Remove from Buzz anyway**. That takes the agent out of
   Buzz only, so its provider may still hold it.
+- **An agent shown as "On another device"** is deleted on the device that runs
+  it. If no device has it anymore, for example after **Forget** or a lost
+  computer, its menu's **Remove from Buzz** archives it, removes it from its
+  channels and takes it off your agents on every device.
 - **Settings → Agent setup → Environment variables**, below **Harness
   defaults**, is one list every local agent on this device except custom ACP
   agents starts with. An

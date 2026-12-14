@@ -2136,6 +2136,12 @@ export type Agents = {
    * dropped. Refused unless a Delete here archived it and its provider
    * couldn't remove it, so its provider may still hold it. */
   removeFromBuzz(agent: AgentKey): Promise<void>;
+  /** Takes an agent listed as on another device out of the community as
+   * Delete would there: archived, out of its channels and off the owner's
+   * agent list, which every device reads. For one that no device still
+   * holds, as after Forget, whose community kept it. Nothing on another
+   * device is stopped or deleted. */
+  removeElsewhere(agent: AgentKey): Promise<void>;
   /** The owner's agents on this device that the selected community can add:
    * each in one of its other communities, by its home there. */
   joinable(): readonly Agent[];

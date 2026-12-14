@@ -320,6 +320,91 @@ export function AgentRemoveHere({
   );
 }
 
+/** Removes an agent listed as on another device, for when no device has it
+ * anymore, after a confirmation that says when not to. */
+export function AgentRemoveElsewhere({
+  agents,
+  agent,
+  onRemoved,
+  trigger,
+}: {
+  agents: Pick<Agents, "removeElsewhere">;
+  agent: Agent;
+  onRemoved(): void;
+  trigger?: (open: () => void) => ReactNode;
+}) {
+  const cancel = useRef<HTMLButtonElement>(null);
+  const [confirming, setConfirming] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const [error, setError] = useState("");
+  const remove = async () => {
+    setRemoving(true);
+    setError("");
+    try {
+      await agents.removeElsewhere(agent.key);
+      setConfirming(false);
+      onRemoved();
+    } catch (reason) {
+      setError(message(reason));
+      setRemoving(false);
+    }
+  };
+  return (
+    <>
+      {trigger ? (
+        trigger(() => setConfirming(true))
+      ) : (
+        <Button
+          size="compact"
+          variant="ghost"
+          onClick={() => setConfirming(true)}
+        >
+          <TrashIcon size={14} aria-hidden="true" /> Remove from Buzz
+        </Button>
+      )}
+      <Dialog
+        size="compact"
+        open={confirming}
+        initialFocus={cancel}
+        onOpenChange={(open) => {
+          setConfirming(open);
+          if (!open) setError("");
+        }}
+        title={`Remove ${agent.name} from Buzz?`}
+        description={`Use this when no device has ${agent.name} anymore, for example after it was forgotten or its computer is gone. It's archived in this community, removed from all channels and taken off your agents on every device. A device that still runs it can't use it here. This can't be undone.`}
+        preventClose={removing}
+        actions={
+          <>
+            <Button
+              ref={cancel}
+              onClick={() => {
+                setConfirming(false);
+                setError("");
+              }}
+              disabled={removing}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              loading={removing}
+              onClick={() => void remove()}
+            >
+              Remove
+            </Button>
+          </>
+        }
+      >
+        {error ? (
+          <p role="alert" className="m-0 text-body-sm text-danger">
+            {error}
+          </p>
+        ) : null}
+      </Dialog>
+    </>
+  );
+}
+
 /** Checks again, for an imported agent, that it is not archived in its
  * community, which import could not confirm. */
 export function AgentArchiveRetry({

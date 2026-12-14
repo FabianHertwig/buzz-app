@@ -9,7 +9,12 @@ import {
 } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, vi } from "vitest";
-import { AgentArchiveRetry, AgentDelete, AgentRemoveHere } from "./AgentManage";
+import {
+  AgentArchiveRetry,
+  AgentDelete,
+  AgentRemoveElsewhere,
+  AgentRemoveHere,
+} from "./AgentManage";
 import type { Agent, Agents } from "./service";
 
 afterEach(cleanup);
@@ -75,6 +80,30 @@ it("offers Remove from Buzz anyway with the provider's error once its provider c
   );
   await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
   expect(removeFromBuzz).toHaveBeenCalledWith(agent.key);
+});
+
+it("removes an agent on another device from Buzz after confirming, keeping the error when it fails", async () => {
+  const user = userEvent.setup();
+  const removeElsewhere = vi
+    .fn<Agents["removeElsewhere"]>()
+    .mockRejectedValueOnce(new Error("Ada wasn't removed: relay down. Try again."))
+    .mockResolvedValueOnce(undefined);
+  const onRemoved = vi.fn();
+  render(
+    <AgentRemoveElsewhere
+      agents={{ removeElsewhere }}
+      agent={{ ...agent, place: "elsewhere" }}
+      onRemoved={onRemoved}
+    />,
+  );
+  await user.click(screen.getByRole("button", { name: "Remove from Buzz" }));
+  expect(screen.getByText(/when no device has Ada anymore/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "Remove" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("relay down");
+  expect(onRemoved).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "Remove" }));
+  await vi.waitFor(() => expect(onRemoved).toHaveBeenCalledOnce());
+  expect(removeElsewhere).toHaveBeenCalledWith(agent.key);
 });
 
 it("forgets a failed Delete's error when its dialog closes", async () => {

@@ -6956,6 +6956,35 @@ export class AgentsService extends Service implements Agents {
       await this.handOnHosted(agent, binding);
     });
   }
+  /** Delete on the device that held its key takes it out of its community;
+   * when that device forgot it instead, or is gone, this does it from here.
+   * Its record goes last, so a failure leaves it listed to try again. */
+  removeElsewhere(key: AgentKey) {
+    const pubkey = pubkeyOf(key);
+    return this.exclusive(pubkey, async () => {
+      const agent = this.state.agents.find(
+        (entry) => entry.pubkey === pubkey && entry.place === "elsewhere",
+      );
+      const origin = agent && originOf(agent.relay);
+      const binding = agent && this.bindingOf(agent);
+      if (!agent || !origin || !binding)
+        throw new Error("No such agent on another device");
+      try {
+        await this.dropHosted(
+          agent,
+          origin,
+          binding,
+          this.consent(agent, binding),
+        );
+      } catch (error) {
+        console.warn(`Agent ${agent.name} was not removed`, error);
+        throw new Error(
+          `${agent.name} wasn't removed: ${message(error).replace(/\.$/, "")}. Try again.`,
+        );
+      }
+      await this.handOnHosted(agent, binding);
+    });
+  }
   /** Only an owner proves ownership with a proof issued now. Its key is its
    * provider's, so a profile that lacks one can't be republished. */
   private consent(
@@ -6966,9 +6995,9 @@ export class AgentsService extends Service implements Agents {
       ? { issue: this.authorize }
       : undefined;
   }
-  /** Takes a hosted agent its provider no longer holds out of its community
-   * and this device. Its record goes last, so a failure leaves it listed for
-   * Delete to be tried again. */
+  /** Takes an agent no device or provider holds, hosted or on another device,
+   * out of its community and this device. Its record goes last, so a failure
+   * leaves it listed for Delete to be tried again. */
   private async dropHosted(
     agent: Agent,
     origin: string,

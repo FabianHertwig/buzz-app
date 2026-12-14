@@ -64,6 +64,7 @@ import { NewAgentTile } from "./NewAgentTile";
 import type { ChannelChoice } from "../../features/agents/attention";
 import {
   AgentDelete,
+  AgentRemoveElsewhere,
   AgentRemoveHere,
   inSeveral,
   sharedAgentSettings,
@@ -1593,7 +1594,7 @@ function InventoryCard({
       )}
       {remove && (
         <MenuItem tone="danger" onClick={remove}>
-          Delete agent
+          {agent.place === "elsewhere" ? "Remove from Buzz" : "Delete agent"}
         </MenuItem>
       )}
     </>
@@ -1667,7 +1668,16 @@ function InventoryCard({
   return (
     <>
       {agent.place === "elsewhere" ? (
-        card()
+        type && !type.remote ? (
+          <AgentRemoveElsewhere
+            agents={service}
+            agent={agent}
+            onRemoved={onRemoved}
+            trigger={(remove) => card(remove)}
+          />
+        ) : (
+          card()
+        )
       ) : (
         <AgentDelete
           agents={service}
@@ -1769,7 +1779,8 @@ function AgentPeek({
           {type && !type.remote ? (
             <>
               Its key is on another of your devices, which runs it. Open Agents
-              there to change or delete it.
+              there to change or delete it. If no device has it anymore, remove
+              it here.
             </>
           ) : (
             <>
@@ -1781,7 +1792,15 @@ function AgentPeek({
             </>
           )}
         </p>
-      ) : (
+      ) : null}
+      {agent.place === "elsewhere" && type && !type.remote ? (
+        <AgentRemoveElsewhere
+          agents={agents}
+          agent={agent}
+          onRemoved={onRemoved}
+        />
+      ) : null}
+      {agent.place === "elsewhere" ? null : (
         <>
           <p className="m-0 text-body-sm text-secondary">
             This agent was created, but setup didn&apos;t finish.
