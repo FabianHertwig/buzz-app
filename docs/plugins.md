@@ -89,8 +89,10 @@ but can't run a package that declares slots. After an update, use **Roll
 back** to restore a compatible version if available.
 
 The value is typed into a separate private window that Buzz opens itself. It
-loads only its own built page, with no plugins, app code or network access, and
-only that window can save. The main window never sees the value. Cancel, closing
+loads only its own built page, with no plugins, none of the main window's code
+and no network access, and only that window can save. The scripts Buzz's
+native shell adds to every window still run there, limited to the form's own
+three commands. The main window never sees the value. Cancel, closing
 the window, or a plugin change before the new value is written leaves the old
 value as it was; once it's written, it stays. Each Save checks the plugin again,
 so changes to other plugins or credentials don't block an open form. If this
@@ -108,6 +110,9 @@ or Reset finished, it says so; check the status rather than trying again.
   to its own declared slots, but a plugin that calls Buzz's native commands
   directly can check, open a form for, clear or reset any plugin's credentials.
   It still can't read or save a value: only the form's own window submits one.
+  It can move, resize, focus or close the form's window, take focus back to
+  the main window while you type, or draw a look-alike form of its own, so
+  type a credential only into the separate window.
 - Buzz asks the OS to keep the form out of screen captures and, on Windows, turns
   off WebView2's general autofill. Neither is guaranteed, and password managers
   may still offer to fill the field.
