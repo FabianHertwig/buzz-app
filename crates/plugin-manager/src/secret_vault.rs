@@ -1158,10 +1158,7 @@ impl Vault {
         // effort: a forgotten row is unreadable either way.
         let forgets = profile.forgets(&file);
         if rows.iter().any(|(k, _)| forgets(k)) {
-            // Ungated: what the file under the item's lock forgot stays so.
-            let _ = self.write(&account, profile, |_, _| Ok(false), &mut |publish| {
-                publish()
-            });
+            self.prune(&account, profile);
         }
         rows.into_iter()
             .find(|(k, _)| *k == key)
@@ -1191,11 +1188,17 @@ impl Vault {
             Err(StoreError::Corrupt) => return Ok(unreadable),
             Err(error) => return Err(Error::Store(error)),
         };
-        let rows = match Blob::decode(&bytes) {
+        let mut rows = match Blob::decode(&bytes) {
             Ok(blob) => blob.rows,
             Err(Error::Unreadable) => return Ok(unreadable),
             Err(error) => return Err(error),
         };
+        // As a save finds them: without what this profile forgot, dropped now.
+        let forgets = profile.forgets(&file);
+        if rows.iter().any(|(k, _)| forgets(k)) {
+            self.prune(&account, profile);
+            rows.retain(|(k, _)| !forgets(k));
+        }
         let key = profile.key(&file, plugin, slot);
         let state = if rows.iter().any(|(k, _)| *k == key) {
             SlotState::Saved
@@ -1280,6 +1283,12 @@ impl Vault {
         self.write(&account, profile, change, gate)
     }
 
+    /// Drop the rows `profile` forgot from `account`, best effort. Ungated:
+    /// what the file read under the item's lock forgot stays forgotten.
+    fn prune(&self, account: &str, profile: &Profile) {
+        let _ = self.write(account, profile, |_, _| Ok(false), &mut |publish| publish());
+    }
+
     /// Change `account`'s rows under its lock, dropping those `profile`
     /// forgot, and write them back through `gate` if anything changed.
     /// `profile`'s file is read under the lock too, so it is at least as new
@@ -1300,9 +1309,10 @@ impl Vault {
                 .ok_or(Error::Invalid("credential incarnations"))?;
             let mut blob = saved.map(Blob::decode).transpose()?.unwrap_or_default();
             let before = blob.rows.len();
-            let changed = (change.take().expect("one update"))(&file, &mut blob.rows)?;
+            // First, so `change` sees the rows a status showed.
             let forgets = profile.forgets(&file);
             blob.rows.retain(|(k, _)| !forgets(k));
+            let changed = (change.take().expect("one update"))(&file, &mut blob.rows)?;
             if !changed && blob.rows.len() == before {
                 return Ok(());
             }

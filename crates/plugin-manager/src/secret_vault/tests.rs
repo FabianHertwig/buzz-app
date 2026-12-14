@@ -450,6 +450,32 @@ fn a_malformed_item_is_unreadable_until_reset() {
 }
 
 #[test]
+fn a_form_opened_over_a_forgotten_row_sees_and_saves_over_none() {
+    let f = fixture();
+    f.profile.authorize(PLUGIN, &policies(&[api()])).unwrap();
+    f.save(&api(), VALUE).unwrap();
+    let changed = slot("api", "https://other.example.com");
+    f.profile
+        .authorize(PLUGIN, &policies(std::slice::from_ref(&changed)))
+        .unwrap();
+    // Looking drops the forgotten row, so no later read changes what it saw.
+    let (state, seen) = f.vault.status(A, &f.profile, PLUGIN, &changed).unwrap();
+    assert_eq!(state, SlotState::Missing);
+    assert_eq!(f.rows(A), 0);
+    f.vault
+        .save_checked(
+            A,
+            &f.profile,
+            PLUGIN,
+            &changed,
+            VALUE,
+            Some(&seen),
+            &mut |p| p(),
+        )
+        .unwrap();
+}
+
+#[test]
 fn a_form_saves_only_through_its_gate_and_over_the_row_it_saw() {
     let f = fixture();
     let account = f.account(A);
