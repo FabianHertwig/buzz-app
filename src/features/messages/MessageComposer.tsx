@@ -5785,6 +5785,21 @@ function Composer({
                     place={sessionPlace}
                   />
                 )}
+              {active && extensions && (
+                <ComposerTools
+                  registry={extensions.tools}
+                  placement="end"
+                  session={session}
+                  scope={scope}
+                  channelId={channelId}
+                  threadRootId={threadRootId}
+                  disabled={editingDisabled}
+                  inviteAgents={agentChoices && !editing.target}
+                  recipients={recipients}
+                  audience={audience}
+                  {...toolCommands}
+                />
+              )}
               {submission?.sendButton !== false && (
                 <IconButton
                   variant={

@@ -143,6 +143,9 @@ export type ComposerTool = Readonly<{
   title: string;
   /** Lower values appear first; defaults to zero. Equal values sort by contribution key. */
   order?: number;
+  /** `end`: shown at the end of the composer row, just before Send (after
+   * the agent model controls) instead of with the other tools. */
+  placement?: "end" | undefined;
   component: ComponentType<ComposerToolProps>;
   /** Optional emoji-only chooser for the message reaction row. */
   reactionComponent?: ComponentType<ReactionToolProps>;
