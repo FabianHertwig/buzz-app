@@ -5052,6 +5052,24 @@ export function createRelaySession(
   const stopMentionMute =
     sidebarPreferences.queries.subscribe(refreshMentionMute);
   refreshMentionMute();
+  let mentionHistoryStarted = false;
+  const startMentionHistory = () => {
+    if (closed || !channelMentionFeed || mentionHistoryStarted) return;
+    const roster = channels.queries.list();
+    if (
+      roster.status !== "ready" ||
+      roster.rosterAsOf === undefined ||
+      roster.channels.some((channel) => channel.cached)
+    )
+      return;
+    // Highlights and the Activity badge share this bounded session-owned read.
+    // A cached roster is display-only; wait for confirmed access first.
+    mentionHistoryStarted = true;
+    void inboxFeed.ensure();
+  };
+  const stopMentionHistory =
+    channels.queries.subscribeList(startMentionHistory);
+  startMentionHistory();
   let activityRosterKey: string | undefined;
   const refreshChannelActivity = () => {
     if (closed || !transport?.channelActivity) return;
@@ -5129,6 +5147,7 @@ export function createRelaySession(
         resumes.clear();
         unread.clear();
         inboxFeed.clear();
+        mentionHistoryStarted = false;
         requests.invalidate();
         retireBackoffs();
         repositories.clearHomes();
@@ -5162,6 +5181,7 @@ export function createRelaySession(
       presence.dispose();
       channelActivity.dispose();
       stopActivityRoster();
+      stopMentionHistory();
       stopActivityPreferences();
       sidebarHeads.clear();
       stopMentionMute();

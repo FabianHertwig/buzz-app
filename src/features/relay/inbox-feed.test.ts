@@ -1927,3 +1927,92 @@ it("settles personal previews when optional recipient history is unavailable", a
     held.resolve([]);
   }
 });
+
+it("restores channel highlight and Activity count on session startup without opening Activity", async () => {
+  const viewer = keypair(),
+    alice = keypair(),
+    relay = keypair();
+  const event = message(
+    alice,
+    "room",
+    "everyone on the channel first page",
+    20,
+    [["mention-all", "people"]],
+  );
+  const events = [
+    roster(relay, "room", [viewer.pubkey, alice.pubkey], 10),
+    metadata(relay, "room", "Room", 10, [["t", "stream"]]),
+    event,
+  ];
+  for (let restart = 0; restart < 2; restart++) {
+    const evidence = vi.fn(async () =>
+      Response.json({
+        rows: [
+          {
+            kind: "mention",
+            id: event.id,
+            channel_id: "room",
+            mention_kind: "channel",
+            audience: "people",
+          },
+        ],
+        next: null,
+      }),
+    );
+    const owner = createRelaySession(
+      {
+        viewer: viewer.pubkey,
+        relayAuthor: relay.pubkey,
+        channelMentionEvidence: true,
+        activityApi: { request: evidence },
+        query: async (filters) =>
+          filters.some((filter) => filter.top_level)
+            ? [
+                event,
+                signed(relay, {
+                  kind: 39006,
+                  content: JSON.stringify({
+                    has_more: false,
+                    next_cursor: null,
+                  }),
+                  tags: [
+                    ["h", "room"],
+                    ["d", "room:head"],
+                  ],
+                }),
+              ]
+            : events.filter((event) =>
+                filters.some((filter) => matchesEvent(event, filter)),
+              ),
+        media: () => undefined,
+      },
+      { readStateFloor: () => 0 },
+    );
+    owners.push(owner);
+    await owner.restore();
+    await owner.session.unread.ensure();
+    owner.session.channels.ensureList();
+    await vi.waitFor(() =>
+      expect(owner.session.channels.list().status).toBe("ready"),
+    );
+    owner.session.channels.ensure("room");
+    await vi.waitFor(() =>
+      expect(
+        owner.session.channels
+          .window("room")
+          .rows.some((row) => row.id === event.id),
+      ).toBe(true),
+    );
+    await vi.waitFor(() =>
+      expect(owner.session.unread.mentionAddressed("room", event.id)).toBe(
+        true,
+      ),
+    );
+    expect(owner.session.unread.inbox().items[0]?.mention?.unreadCount).toBe(1);
+    expect(owner.session.unread.attention("room", event.id).category).not.toBe(
+      "channel-wide",
+    );
+    expect(evidence).toHaveBeenCalledTimes(1);
+    owner.dispose();
+  }
+});
