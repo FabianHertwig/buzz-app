@@ -84,66 +84,6 @@ pub(crate) fn program(
     Ok(path)
 }
 
-/// Inside each version folder: every process running that version holds a
-/// shared lock on it, and switching removes only versions it can lock
-/// exclusively. Every build on the computer shares the folders, so this keeps a
-/// release in place while any build still runs it.
-const IN_USE: &str = ".in-use";
-
-/// A shared lock on a version's in-use file. The version stays installed until
-/// this drops.
-pub(crate) struct ReleaseInUse {
-    _lock: std::fs::File,
-}
-
-/// Locks `version` as in use, then checks that its program is still there:
-/// a switch that removed it first leaves the lock on a removed file, so the
-/// check fails and the caller can read `current` again.
-pub(crate) fn hold_release(
-    root: &Path,
-    managed: &ManagedCopy,
-    program_name: &str,
-    version: &str,
-) -> Result<ReleaseInUse, String> {
-    if !valid_version(version) {
-        return Err("Invalid version".into());
-    }
-    let folder = root.join(version);
-    check(&folder, true)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(folder.join(IN_USE))
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => NOT_INSTALLED.to_owned(),
-            _ => "Could not mark the managed copy in use".to_owned(),
-        })?;
-    lock.lock_shared()
-        .map_err(|_| "Could not mark the managed copy in use")?;
-    program(root, managed, program_name, version)?;
-    Ok(ReleaseInUse { _lock: lock })
-}
-
-/// Takes the exclusive lock on a version's in-use file when no process holds
-/// it. Held across the removal, so a process starting meanwhile waits and then
-/// finds the program gone. A folder without the file has never run under a
-/// build that marks versions in use.
-fn lock_unused_release(folder: &Path) -> Result<Option<std::fs::File>, ()> {
-    let file = match std::fs::OpenOptions::new()
-        .write(true)
-        .open(folder.join(IN_USE))
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(()),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
-        Err(_) => Err(()),
-    }
-}
-
 /// A real folder, or for the last part a real file; a link is refused.
 fn check(path: &Path, folder: bool) -> Result<(), String> {
     let metadata = match std::fs::symlink_metadata(path) {
@@ -719,9 +659,9 @@ pub(crate) struct Switched {
 
 /// Makes an installed version the one `current` names, under the caller's
 /// lock, then removes versions nobody needs: the new one, the one before it,
-/// any newer one another build may be testing, `keep`, pinned versions and
-/// versions a running process holds in use stay. Skipped versions are tried
-/// again next time.
+/// any newer one another build may be testing, `keep` and pinned versions
+/// stay. A version still running on Windows can't be removed; it is skipped
+/// and tried again next time.
 #[tauri::command]
 pub(crate) async fn plugin_host_managed_use(
     manager: tauri::State<'_, PluginManager>,
@@ -783,10 +723,6 @@ fn switch(
         {
             continue;
         }
-        let Ok(_unused) = lock_unused_release(&entry.path()) else {
-            skipped.push(name);
-            continue;
-        };
         match std::fs::remove_dir_all(entry.path()) {
             Ok(()) => pruned.push(name),
             Err(_) => skipped.push(name),
@@ -1173,27 +1109,6 @@ mod tests {
         assert_eq!(
             switch(root.path(), &managed(None), "agent", "9.9.9", &[]),
             Err(NOT_INSTALLED.into())
-        );
-    }
-
-    #[test]
-    fn switching_skips_a_version_a_running_process_holds() {
-        let root = tempfile::tempdir().unwrap();
-        for version in ["1.0.0", "1.5.0", "2.0.0", "3.0.0"] {
-            file(&root.path().join(version).join(name("agent")));
-        }
-        std::fs::write(root.path().join("current"), "2.0.0").unwrap();
-        let held = hold_release(root.path(), &managed(None), "agent", "1.0.0").unwrap();
-        let ended = hold_release(root.path(), &managed(None), "agent", "1.5.0").unwrap();
-        drop(ended);
-        let switched = switch(root.path(), &managed(None), "agent", "3.0.0", &[]).unwrap();
-        assert_eq!(switched.skipped, vec!["1.0.0".to_owned()]);
-        assert_eq!(switched.pruned, vec!["1.5.0".to_owned()]);
-        drop(held);
-        assert!(root.path().join("1.0.0").join(name("agent")).is_file());
-        assert_eq!(
-            hold_release(root.path(), &managed(None), "agent", "1.5.0").err(),
-            Some(NOT_INSTALLED.into())
         );
     }
 

@@ -585,7 +585,7 @@ async fn the_hook_guard_says_why_it_stopped_a_worker() {
             command("/bin/sh", &["-c", script]),
             None,
             sender,
-            HeldUntilExit::default(),
+            None,
             true,
             None,
         )
@@ -640,7 +640,7 @@ async fn a_guarded_worker_s_last_frame_reaches_the_page_after_it_exits() {
             command("/bin/sh", &["-c", script, "sh", &path]),
             None,
             channel,
-            HeldUntilExit::default(),
+            None,
             true,
             None,
         )
@@ -1146,7 +1146,7 @@ async fn a_protected_hosts_tool_credential_is_only_its_launched_agents() {
                 command("sh", &["-c", "read line"]),
                 None,
                 channel,
-                HeldUntilExit::default(),
+                None,
                 false,
                 launch,
             )
@@ -1221,7 +1221,7 @@ async fn a_protection_change_revokes_a_protected_hosts_tool_credential() {
             command("sh", &["-c", "read line"]),
             None,
             channel,
-            HeldUntilExit::default(),
+            None,
             false,
             Some(launch),
         )
