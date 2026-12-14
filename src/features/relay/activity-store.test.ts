@@ -1414,10 +1414,10 @@ test("retain before a read's first answer keeps it from installing a lost channe
   await reading;
   expect([...store.snapshot().rows.keys()]).toEqual([`dm:${DM}`]);
   expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
-  // Nothing the list held was lost: no page one, and the read's marker
-  // stands.
+  // Nothing the list held was lost: no page one now. The dropped channel
+  // is remembered only in memory, so a restart reads page one.
   expect(relay.reads()).toHaveLength(2);
-  expect(storage.value).toMatchObject({ marker: "101.0" });
+  expect(storage.value).toBeUndefined();
 });
 
 test("an access change that loses nothing here keeps the saved list and its marker, even with a read in flight", async () => {
@@ -2014,6 +2014,41 @@ test("retain drops a closed window's saved marks for a lost channel, so no start
   expect(again.writes()).toEqual([]);
 });
 
+test("retain keeps a running window's saved mark this build can't read", async () => {
+  const open = sharedWindows();
+  const key = `buzz-activity-intents-v1:${open.scope}`;
+  const newer = { type: "mark_later", target: { channel_id: CHANNEL } };
+  localStorage.setItem(
+    key,
+    JSON.stringify({
+      v: 1,
+      windows: { other: [newer, intentWire(markUnread)] },
+    }),
+  );
+  // The other window still runs.
+  let release = () => {};
+  await new Promise<void>((held) => {
+    void navigator.locks.request(
+      `buzz-activity-window:${open.scope}:other`,
+      () =>
+        new Promise<void>((done) => {
+          release = done;
+          held();
+        }),
+    );
+  });
+  const relay = scriptedRelay();
+  relay.read({ rows: [], marker: "101.0" });
+  const store = createActivityStore({ host: relay.host, storage: open() });
+  await adoption();
+  store.retain((id) => id !== CHANNEL);
+  expect(JSON.parse(localStorage.getItem(key) ?? "null")).toEqual({
+    v: 1,
+    windows: { other: [newer] },
+  });
+  release();
+});
+
 test("windows opened one after another while offline save each mark once", async () => {
   const open = sharedWindows();
   const intents = () =>
@@ -2056,7 +2091,7 @@ test("a read that starts after retain keeps out a channel retain refuses", async
   relay.read({ rows: [conversationRow(CHANNEL)], marker: "101.0" });
   await store.sync();
   expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
-  expect(JSON.stringify(storage.value)).not.toContain(CHANNEL);
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
 });
 
 test("a carry in flight when retain refuses its channel doesn't install the row it echoes", async () => {
@@ -2075,7 +2110,7 @@ test("a carry in flight when retain refuses its channel doesn't install the row 
   writes.release();
   await carrying;
   expect(store.snapshot().rows.has(`channel:${CHANNEL}`)).toBe(false);
-  expect(JSON.stringify(storage.value)).not.toContain(CHANNEL);
+  expect(JSON.stringify(storage.value ?? null)).not.toContain(CHANNEL);
 });
 
 test("marks close together share the read that brings their totals", async () => {

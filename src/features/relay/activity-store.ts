@@ -772,7 +772,9 @@ export class ActivityStore {
     this.saveIntents();
     if (this.flagsOwed) this.persistFlags();
     const { marker } = this.list;
-    if (marker === null) return this.forgetList();
+    // Channels a read's rows were dropped for are known only in memory: a
+    // restart reads page one, so one granted back meanwhile isn't skipped.
+    if (marker === null || this.fenced.size) return this.forgetList();
     const saved = this.storage.save({
       v: 1,
       marker,
@@ -1310,9 +1312,10 @@ export class ActivityStore {
     return new Set(channels.filter((id) => !canRead(id)));
   }
 
-  /** Access to some channels was lost: drops the rows and threads of every
-   * channel `canRead` refuses, and the marks owed for them, from memory and
-   * from the saved list, and reads page one. */
+  /** Access changed: drops the rows and threads of every channel `canRead`
+   * refuses, and the marks owed for them, from memory, the saved list and
+   * every window's saved marks. When this list lost something it reads page
+   * one; otherwise it keeps its marker. */
   retain(canRead: (channelId: string) => boolean) {
     if (this.closed) return;
     this.canRead = canRead;
