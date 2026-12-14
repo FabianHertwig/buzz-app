@@ -1889,3 +1889,41 @@ it("retains recipient evidence arriving before a cached mute is confirmed as unm
   );
   expect(owner.session.unread.mentionAddressed("room", event.id)).toBe(true);
 });
+
+it("settles personal previews when optional recipient history is unavailable", async () => {
+  const h = setup(false, async () => new Response(null, { status: 503 }));
+  h.admit([h.viewer.pubkey, h.alice.pubkey]);
+  const target = addressed(h, "old body", 20);
+  const edit = signed(h.alice, {
+    kind: 40003,
+    created_at: 21,
+    content: "current body",
+    tags: [
+      ["h", "room"],
+      ["e", target.id],
+    ],
+  });
+  const held = deferred<RelayEvent[]>();
+  h.query.mockImplementation(async ([filter]) => {
+    if (filter?.["#p"]) return [target];
+    if (filter?.["#e"]?.includes(target.id) && filter.until === undefined)
+      return [edit];
+    if (filter?.["#e"]?.includes(edit.id)) return held.promise;
+    return [];
+  });
+  const work = h.session.inboxFeed.ensure();
+  try {
+    await vi.waitFor(() => expect(rows(h)[0]?.preview).toBe("current body"));
+    expect(h.session.inboxFeed.snapshot().incomplete).toContain(target.id);
+    held.resolve([]);
+    await work;
+    expect(h.session.inboxFeed.snapshot()).toMatchObject({
+      status: "error",
+      error: "Mention history unavailable (503)",
+      incomplete: [],
+    });
+    expect(rows(h)[0]?.preview).toBe("current body");
+  } finally {
+    held.resolve([]);
+  }
+});

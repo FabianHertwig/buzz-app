@@ -189,18 +189,21 @@ export function createInboxFeed({
           },
         );
         if (closed || generation !== epoch) return;
-        const derived = await channelEvidence?.read(
-          reset,
-          owned.signal,
-          (ids) => {
+        let evidenceError: unknown;
+        const derived = await channelEvidence
+          ?.read(reset, owned.signal, (ids) => {
             if (closed || generation !== epoch || owned.signal.aborted) return;
             publish({
               incomplete: freezeArray([
                 ...new Set([...snapshot.incomplete, ...ids]),
               ]),
             });
-          },
-        );
+          })
+          .catch((error: unknown) => {
+            // Optional history must not prevent settling successful personal reads.
+            evidenceError = error;
+            return undefined;
+          });
         if (closed || generation !== epoch || owned.signal.aborted) return;
         // Retry older failed targets even when newer addressed rows pushed them
         // beyond the latest page; never clear an unchecked exact ID.
@@ -226,10 +229,14 @@ export function createInboxFeed({
         );
         if (closed || generation !== epoch) return;
         publish({
-          status: "ready",
+          status: evidenceError ? "error" : "ready",
+          incomplete: snapshot.incomplete.filter((id) => !targets.includes(id)),
           moreAvailable: derived?.more ?? false,
-          incomplete: [],
-          error: undefined,
+          error: evidenceError
+            ? evidenceError instanceof Error
+              ? evidenceError.message
+              : "Inbox history unavailable"
+            : undefined,
         });
       } catch (error) {
         if (closed || generation !== epoch || owned.signal.aborted) return;
