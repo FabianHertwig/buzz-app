@@ -53,11 +53,7 @@ import {
 } from "../../features/channel-navigation/sidebar-rows-service";
 import { avatarMedia } from "../../shared/avatar-source";
 import { dmIdentity } from "../../features/identity-names/participant-order";
-import {
-  sidebarHome,
-  sidebarRowKind,
-  type SidebarRowKind,
-} from "./sidebar-sections";
+import { sidebarRowKind, type SidebarRowKind } from "./sidebar-sections";
 
 type ItemProps = {
   chatIcon?: ChatIcon["component"] | undefined;
@@ -210,7 +206,7 @@ function ChannelSidebarItemCore({
   const peer = dm && "face" in dm ? dm.face : undefined;
   const presence = usePresenceStatus(peer ? session.presence : undefined, peer);
   const menuLabel = `Actions for ${channel.name}`;
-  const channelActions = sidebarHome(channel) === "channels";
+  const channelActions = ["channel", "forum"].includes(sidebarRowKind(channel));
   const rowActionKind =
     menuEnabled &&
     actionsMenuHandle &&

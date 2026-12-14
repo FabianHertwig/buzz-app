@@ -1,5 +1,5 @@
 import { FadingLabel } from "./FadingLabel";
-import { sidebarHome } from "./sidebar-sections";
+import { sidebarRowKind } from "./sidebar-sections";
 import { activeChannelRows } from "../../features/channel-navigation/active-channel-rows";
 import {
   TeamRowControlsContext,
@@ -199,7 +199,9 @@ export function ChannelSidebarRow({
         if (rowButtonsLent) refresh();
       }}
       onPointerDown={
-        sidebarHome(channel) === "channels" ? keepPressedRowClick : undefined
+        ["channel", "forum"].includes(sidebarRowKind(channel))
+          ? keepPressedRowClick
+          : undefined
       }
       {...(onRename ? soloActivation : { onClick: activate })}
       {...springLoaded}

@@ -9,9 +9,9 @@ import { defaultSidebarSort } from "../../features/relay/sidebar-sort";
 export type SidebarRowKind = "channel" | "dm" | "solo" | "forum";
 
 const anyRow: readonly SidebarRowKind[] = ["solo", "channel", "forum", "dm"];
+// Solo chats and channels share one Chats list (the `solo` home).
 const homeRows: Partial<Record<string, readonly SidebarRowKind[]>> = {
-  solo: ["solo"],
-  channels: ["channel", "forum"],
+  solo: ["solo", "channel", "forum"],
   dms: ["dm"],
 };
 
@@ -28,13 +28,9 @@ export function sidebarRowKind(channel: ChannelSummary): SidebarRowKind {
     : "channel";
 }
 
+/** Every conversation but a DM lives in Chats (the `solo` home). */
 export function sidebarHome(channel: ChannelSummary) {
-  const kind = sidebarRowKind(channel);
-  return kind === "channel" || kind === "forum"
-    ? "channels"
-    : kind === "dm"
-      ? "dms"
-      : kind;
+  return sidebarRowKind(channel) === "dm" ? "dms" : "solo";
 }
 
 export function contributedSidebarSectionKey(key: string) {
@@ -232,7 +228,7 @@ export function compareRecent(a: ChannelSummary, b: ChannelSummary) {
 const titles: Record<string, string> = {
   pages: "Plugins",
   starred: "Favorites",
-  solo: "Solo",
+  solo: "Chats",
   channels: "Team",
   dms: "Direct messages",
 };
@@ -281,6 +277,8 @@ export function sidebarSections<T extends ChannelSummary>(
   }
   return workspaceSectionOrder(preferences).flatMap((key) => {
     if (key === SIDEBAR_PAGES_SECTION && !pages) return [];
+    // Channels list in Chats now; the old Team home stays out.
+    if (key === "channels") return [];
     const group = groups.get(key.slice(6));
     const rows = rowsBySection.get(key) ?? [];
     // The Solo heading owns New and its keyboard shortcut, even when every

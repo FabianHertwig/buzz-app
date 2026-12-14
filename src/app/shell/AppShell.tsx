@@ -239,7 +239,7 @@ function AppShellContent({
     () =>
       searchServices?.shortcuts.registerHost({
         id: "new",
-        title: "Open New menu",
+        title: "New chat",
         binding: { key: "n", mod: true },
         order: 75,
         allowInEditable: true,

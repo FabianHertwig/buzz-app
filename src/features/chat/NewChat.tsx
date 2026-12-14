@@ -1,0 +1,279 @@
+import { useEffect, useRef, useState } from "react";
+import { hostComposerProvenance } from "../messages/mention-draft";
+import { sendWithOwnerMentions } from "../relay/owner-mentions";
+import { startingChatTitle } from "../solo/chat-title";
+import { splitPartition } from "../relay/partition";
+import { ChatNotStarted } from "../relay/channel-writes";
+import { SoloDraftView } from "../solo/SoloPresentation";
+import { DraftSlot } from "../solo/draft-slot";
+import { useDefaultAgent } from "../solo/default-agent";
+import type { RelaySession } from "../relay/session";
+import { writeView } from "../../shared/view-state";
+import { MessageComposer } from "../messages/MessageComposer";
+import { reserveChatMentions } from "../messages/mention-admission";
+import { composerMarkdown } from "../messages/composer-markdown";
+import { draftTokens, signMessageTokens } from "../messages/message-tokens";
+import {
+  followupDraft,
+  mentionDraft,
+  type MentionDraft,
+  type MentionRecipient,
+} from "../messages/mention-draft";
+import type { ComposerInputElement } from "../messages/composer-dom";
+import {
+  attachmentDraft,
+  transferAttachmentDraft,
+  type AttachmentDraft,
+} from "../messages/attachment-draft";
+import type { ConversationExtensions } from "../conversation/contracts";
+import { usePassThroughUntilDrafted } from "../messages/draft-visit";
+import type { PageNavigation } from "../navigation/service";
+
+type NewChatProps = {
+  session: RelaySession;
+  scope: string;
+  visit?: PageNavigation | undefined;
+  /** Start with this agent tagged instead of the default one. */
+  agent?: string | undefined;
+  /** File the started chat in this sidebar workspace. */
+  projectId?: string | undefined;
+  /** File the started chat in Favorites. */
+  starred?: boolean | undefined;
+  focusRequest?: number | AbortSignal;
+  extensions?: ConversationExtensions | undefined;
+  onStarted: (id: string) => void;
+  onFailed?: ((id: string, message: string) => void) | undefined;
+};
+
+/**
+ * A new chat: an empty page with one composer. Its first send creates a
+ * plain private channel (no Solo label or rules) with the viewer and
+ * everyone the message tags, people and agents alike, then posts the message
+ * there. Name, access and other settings stay out of the way: the name is
+ * taken from the first message.
+ */
+export function NewChat(props: NewChatProps) {
+  const draftKey = props.projectId
+    ? `chat:project:${props.projectId}`
+    : props.starred
+      ? "chat:starred"
+      : "chat";
+  const slot = JSON.stringify([props.scope, draftKey]);
+  return (
+    <DraftSlot key={slot} slot={slot}>
+      <NewChatEditor {...props} draftKey={draftKey} />
+    </DraftSlot>
+  );
+}
+
+function NewChatEditor({
+  session,
+  scope,
+  visit,
+  agent,
+  projectId,
+  starred,
+  focusRequest = 0,
+  extensions,
+  onStarted,
+  onFailed,
+  draftKey,
+}: NewChatProps & { draftKey: string }) {
+  const composerKey = `${draftKey}:new-draft`;
+  const draftEdited = usePassThroughUntilDrafted(
+    visit,
+    session,
+    scope,
+    composerKey,
+  );
+  const defaultAgent = useDefaultAgent(session, scope, agent);
+  const available = session.channelWrites.available;
+  const [channelId] = useState(() => crypto.randomUUID());
+  // Reserved before the composer first renders, so a restored draft's tags
+  // are admitted at once; the effect owns and releases it.
+  const reservation = useRef<() => void>(undefined);
+  reservation.current ??= reserveChatMentions(session, channelId);
+  useEffect(() => {
+    reservation.current ??= reserveChatMentions(session, channelId);
+    const release = reservation.current;
+    return () => {
+      release();
+      reservation.current = undefined;
+    };
+  }, [session, channelId]);
+  const prompt = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!focusRequest) return;
+    const input = prompt.current?.querySelector<
+      HTMLTextAreaElement | ComposerInputElement
+    >('textarea, [contenteditable="true"]');
+    input?.focus();
+    input?.setSelectionRange(input.value.length, input.value.length);
+  }, [focusRequest]);
+  const [restored, setRestored] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string>();
+  const submitting = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+    };
+  }, []);
+
+  async function start(
+    draft: MentionDraft,
+    files: AttachmentDraft,
+    addressed?: readonly MentionRecipient[],
+    explicitRecipientIds?: readonly string[],
+  ) {
+    const text = composerMarkdown(draft);
+    if (submitting.current || !text.trim() || !available) return;
+    submitting.current = true;
+    setBusy(true);
+    setError(undefined);
+    // Everyone tagged joins: people and agents alike.
+    const members = [
+      ...new Set(
+        (addressed ?? mentionDraft(draft).recipients).map(
+          (item) => item.pubkey,
+        ),
+      ),
+    ];
+    const name = startingChatTitle(
+      draft,
+      splitPartition(scope)?.communityOrigin,
+    );
+    try {
+      // Finish uploads before anything is created, so a failed file blocks
+      // the start instead of leaving an empty chat behind.
+      const uploaded = await files.prepareForSend(new AbortController().signal);
+      if (!mounted.current) return;
+      if (projectId)
+        void session.sidebarPreferences
+          .assign(channelId, projectId)
+          .catch((reason) =>
+            console.warn("New chat could not join its workspace", reason),
+          );
+      if (starred)
+        void session.sidebarPreferences
+          .setStar(channelId, true)
+          .catch((reason) =>
+            console.warn("New chat could not join Favorites", reason),
+          );
+      const { ready } = session.channelWrites.start(
+        channelId,
+        name,
+        members,
+        undefined,
+        false,
+        undefined,
+        { solo: false },
+      );
+      void ready.catch(() => {});
+      try {
+        signMessageTokens(draftTokens(draft), () =>
+          sendWithOwnerMentions(
+            session,
+            explicitRecipientIds?.filter((id) => members.includes(id)),
+            () =>
+              session.messages.send(
+                channelId,
+                text,
+                members,
+                ...(uploaded.length ? [uploaded] : []),
+              ),
+          ),
+        );
+        files.clear();
+        writeView(scope, `draft:${channelId}`, followupDraft([]));
+      } catch (reason) {
+        // The chat still starts; its own composer keeps the message to send.
+        console.warn("New chat's first message waits in its chat", reason);
+        writeView(scope, `draft:${channelId}`, draft);
+        transferAttachmentDraft(
+          files,
+          attachmentDraft(
+            session,
+            `${scope}:draft:${channelId}`,
+            channelId,
+            false,
+            [scope, `draft:${channelId}:files`],
+          ),
+        );
+      }
+      writeView(scope, composerKey, "");
+      writeView(scope, `${composerKey}:agents`, null);
+      draftEdited(undefined);
+      if (mounted.current) onStarted(channelId);
+      // A create the relay refused made no chat: give the message back.
+      void ready.catch((reason: unknown) => {
+        if (!(reason instanceof ChatNotStarted)) return;
+        writeView(scope, `draft:${channelId}`, null);
+        const returned = writeView(scope, composerKey, draft);
+        if (returned && mounted.current) setRestored((count) => count + 1);
+        onFailed?.(
+          channelId,
+          `Couldn't start "${name}": ${reason.message}${
+            returned
+              ? " Your message is back in New chat."
+              : " Your message could not be restored."
+          }`,
+        );
+      });
+    } catch (reason) {
+      if (mounted.current)
+        setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      submitting.current = false;
+      if (mounted.current) setBusy(false);
+    }
+  }
+
+  return (
+    <SoloDraftView>
+      <div data-new-chat-start="">
+        <div data-new-chat-prompt="" ref={prompt}>
+          <MessageComposer
+            evidenceOwner={hostComposerProvenance}
+            key={restored}
+            chatPresentation
+            session={session}
+            extensions={extensions}
+            scope={scope}
+            channelId={channelId}
+            channelName="this chat"
+            label="Start a chat"
+            inviteAgents
+            defaultMention={defaultAgent}
+            submission={{
+              draftKey: composerKey,
+              locked: busy,
+              disabled: busy || !available,
+              attachments: true,
+              onDraftChange: draftEdited,
+              submit: (
+                draft,
+                files,
+                addressed,
+                _picks,
+                _draftPicks,
+                _revision,
+                explicitRecipientIds,
+              ) => {
+                void start(draft, files, addressed, explicitRecipientIds);
+              },
+            }}
+          />
+        </div>
+        {!available && (
+          <p role="status">
+            Chat creation is unavailable right now. Your draft is saved.
+          </p>
+        )}
+        {error && <p role="alert">{error}</p>}
+      </div>
+    </SoloDraftView>
+  );
+}

@@ -16,6 +16,7 @@ import {
 } from "../../features/profiles/target";
 import type { Agents } from "../../features/agents/service";
 import { SoloDraft } from "../../features/solo/SoloDraft";
+import { NewChat } from "../../features/chat/NewChat";
 import { useChannelNavigation } from "../../features/channel-navigation/ChannelNavigationState";
 import { soloSuccessor } from "../../features/channel-navigation/solo-successor";
 import { historyPanel, useConversationTabs } from "./useConversationTabs";
@@ -3967,6 +3968,50 @@ function ChannelWorkspace({
               icon={<ChatCircleIcon />}
               title="Draft unavailable"
               description="This linked chat draft is unavailable. Start again from its source."
+            />
+          ) : draft && !draft.region && !draft.linked ? (
+            // New chat starts a plain private channel; plugin regions and
+            // linked drafts still start Solo chats.
+            <NewChat
+              key={JSON.stringify([
+                draft.project,
+                draft.starred,
+                draft.agent,
+                retiredSoloDraft.generation,
+              ])}
+              visit={navigation}
+              focusRequest={
+                navigation?.focus === "preserve" ||
+                (retiredSoloDraft.generation > 0 &&
+                  retiredSoloDraft.signal === navigation?.signal)
+                  ? 0
+                  : (navigation?.signal ?? 0)
+              }
+              agent={draft.agent}
+              projectId={draft.project}
+              starred={draft.starred}
+              session={queries}
+              scope={scope}
+              extensions={extensions}
+              onStarted={(channelId) => {
+                if (!behindSettings()) select(channelId);
+                else
+                  setRetiredSoloDraft(({ generation }) => ({
+                    generation: generation + 1,
+                    signal: navigation?.signal,
+                  }));
+              }}
+              onFailed={(channelId, message) => {
+                notify(message, "error");
+                if (
+                  showing.current === channelId &&
+                  navigator &&
+                  !behindSettings()
+                )
+                  void navigator.open(soloDraftTarget(scope, draft), {
+                    replace: true,
+                  });
+              }}
             />
           ) : draft ? (
             <SoloDraft

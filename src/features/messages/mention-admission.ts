@@ -29,6 +29,8 @@ export function allowsOutsideMentions(
   inviteAgents = false,
 ) {
   if (!channel) return false;
+  // A new chat's first message tags anyone: people and agents become members.
+  if (startingPlainChats.has(channel)) return true;
   // A New message's roster is its recipients, not a closed list: its DM
   // references anyone else, as a DM does.
   return channel.channelType === "solo"
@@ -144,6 +146,8 @@ export function pickedAgents(choices: { snapshot(): AgentRead }) {
 /** Solo chats and DMs a New chat or New message is about to start, by their
  * reserved ids. */
 const startingChats = new Map<string, ChannelSummary>();
+/** The stand-ins of plain new chats, whose tags add whoever they name. */
+const startingPlainChats = new WeakSet<object>();
 
 function reserveMentions(chat: ChannelSummary) {
   startingChats.set(chat.id, chat);
@@ -167,6 +171,26 @@ export function reserveSoloMentions(
     channelType: "solo",
     members: session.viewer ? [session.viewer] : [],
   });
+}
+
+/**
+ * Reserve `channelId` for the plain chat a new chat starts: a private channel
+ * holding only the viewer until it lists, whose first message may tag anyone
+ * in the directory or any of the viewer's agents. Returns the release.
+ */
+export function reserveChatMentions(
+  session: ComposerSession,
+  channelId: string,
+) {
+  const chat: ChannelSummary = {
+    id: channelId,
+    name: "",
+    channelType: "stream",
+    visibility: "private",
+    members: session.viewer ? [session.viewer] : [],
+  };
+  startingPlainChats.add(chat);
+  return reserveMentions(chat);
 }
 
 /**
