@@ -59,6 +59,49 @@ test.describe("mentioned reply priority", () => {
     );
   });
 
+  test("opening a subthread reply from Activity reveals and reads it", async ({
+    page,
+    app,
+  }) => {
+    await page.clock.install();
+    await holdReadingFocus(page);
+    await open(page, app, { cold: true });
+    // "Broadcast descendant" replies to this thread reply, so it sits in a
+    // collapsed subthread.
+    const rootId = app.histories
+      .get("primary/alpha")
+      .find((row) => row.content === "Broadcast reply")
+      .tags.find(([name]) => name === "e")[1]
+      .toLowerCase();
+    const unread = () =>
+      page.evaluate(
+        (rootId) =>
+          window.fixtureRelay.snapshot().session.unread.snapshot({
+            kind: "thread",
+            channelId: "alpha",
+            rootId,
+          }).observedCount,
+        rootId,
+      );
+    await expect.poll(unread).toBeGreaterThan(0);
+    await page.locator('button[data-channel-id="alpha"]').hover();
+    const item = page
+      .getByRole("dialog", { name: "Activity in Alpha" })
+      .getByRole("button", { name: /Open unread thread from/ })
+      .filter({ hasText: "Broadcast descendant" });
+    await releaseReadingFocus(page);
+    await item.click();
+    const panel = page.getByRole("complementary", {
+      name: "Thread",
+      exact: true,
+    });
+    await expect(
+      panel.getByText("Broadcast descendant", { exact: true }),
+    ).toBeInViewport();
+    await page.clock.runFor(1000);
+    await expect.poll(unread).toBe(0);
+  });
+
   test("opening an already-open thread from Activity reads it", async ({
     page,
     app,
@@ -801,10 +844,9 @@ test("same-thread sidebar activity replaces timeline focus return", async ({
     await releaseReadingFocus(page);
     await trigger.click();
     await expect.poll(() => requested).toBe(true);
-    const before = await page.evaluate(() => {
-      const { entry, attempt } = window.fixtureNavigation.snapshot();
-      return { entry: entry.id, attempt: attempt.id };
-    });
+    const before = await page.evaluate(
+      () => window.fixtureNavigation.snapshot().attempt.id,
+    );
     await alpha.hover();
     const activity = page.getByRole("dialog", { name: "Activity in Alpha" });
     await activity
@@ -814,15 +856,12 @@ test("same-thread sidebar activity replaces timeline focus return", async ({
       .click();
     await expect
       .poll(() =>
-        page.evaluate((before) => {
-          const { entry, attempt } = window.fixtureNavigation.snapshot();
-          return {
-            sameEntry: entry.id === before.entry,
-            freshAttempt: attempt.id !== before.attempt,
-          };
-        }, before),
+        page.evaluate(
+          (before) => window.fixtureNavigation.snapshot().attempt.id !== before,
+          before,
+        ),
       )
-      .toEqual({ sameEntry: true, freshAttempt: true });
+      .toBe(true);
     release();
     await expect
       .poll(() =>

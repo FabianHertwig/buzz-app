@@ -1658,6 +1658,7 @@ function ThreadMessages({
     focus:
       revealFocus !== false &&
       !replyTakesFocus &&
+      !navigation?.interrupted &&
       // A visit that leaves focus with its opener still reveals and marks.
       !(
         navigation?.focus === "preserve" && revealSignal === navigation.signal

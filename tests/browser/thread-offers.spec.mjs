@@ -145,8 +145,15 @@ test("a page claims a thread opened from the channel's activity card", async ({
   await unread();
   await expect(destination(page)).toBeVisible();
   expect(await drawn(page)).toEqual({ sheet: false, tab: false });
-  const [seen] = await offers(page);
-  expect(roots(app).map(({ id }) => offered(app, { id }))).toContainEqual(seen);
+  // The offer names the previewed reply, inside one of the roots' threads.
+  const [{ messageId, ...seen }] = await offers(page);
+  expect(messageId).toMatch(/^[a-f0-9]{64}$/);
+  expect(
+    roots(app).map(({ id }) => {
+      const { messageId: _root, ...thread } = offered(app, { id });
+      return thread;
+    }),
+  ).toContainEqual(seen);
   await page.goBack();
   await expect.poll(async () => (await state(page)).entry.id).toBe(origin.id);
   await expect(destination(page)).toHaveCount(0);
