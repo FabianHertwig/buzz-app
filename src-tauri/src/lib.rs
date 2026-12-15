@@ -1161,8 +1161,9 @@ pub fn run() {
     let baseline = instance.as_ref().and_then(sign_out::Instance::credentials);
     let secrets = HostSecrets::new(HostSecrets::custody(&plugins, baseline), entry);
     if let Ok(manager) = &mut plugins {
-        let secrets = secrets.clone();
+        let (secrets, pruning) = (secrets.clone(), secrets.clone());
         manager.on_retire(move |what| secrets.retire(what));
+        manager.on_forget(move || pruning.prune());
     }
     let builder = if let Some(plugin) = native_mcp {
         builder.plugin(plugin)

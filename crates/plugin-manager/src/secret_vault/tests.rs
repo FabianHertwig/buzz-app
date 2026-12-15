@@ -358,6 +358,22 @@ fn a_changed_policy_or_forgotten_plugin_never_reads_and_never_revives() {
         f.vault.read(A, &q, PLUGIN, &one).unwrap().as_slice(),
         b"in-q"
     );
+    // Pruning right after forgetting drops the rows from every identity's
+    // item, so the older file put back brings nothing back.
+    f.vault.save(B, &f.profile, PLUGIN, &one, VALUE).unwrap();
+    let older = fs::read(&f.profile.file).unwrap();
+    f.profile.forget(Some(PLUGIN)).unwrap();
+    f.vault.prune_all(&f.profile);
+    fs::write(&f.profile.file, older).unwrap();
+    assert_eq!(f.read(&one), Err(Error::Missing));
+    assert_eq!(
+        f.vault.read(B, &f.profile, PLUGIN, &one),
+        Err(Error::Missing)
+    );
+    assert_eq!(
+        f.vault.read(A, &q, PLUGIN, &one).unwrap().as_slice(),
+        b"in-q"
+    );
 }
 
 #[test]

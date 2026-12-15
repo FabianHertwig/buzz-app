@@ -19,6 +19,17 @@ pub enum Retire<'a> {
     All,
 }
 pub(crate) type Retirement = Arc<dyn Fn(Retire<'_>) + Send + Sync>;
+pub(crate) type Forgotten = Arc<dyn Fn() + Send + Sync>;
+/// Runs [`Manager::on_forget`]'s hook when dropped. An action binds it before
+/// its locks, so it drops after them.
+pub(crate) struct Forgetting(pub(crate) Option<Forgotten>);
+impl Drop for Forgetting {
+    fn drop(&mut self) {
+        if let Some(forgot) = &self.0 {
+            forgot();
+        }
+    }
+}
 
 const CHANGED: &str = "Plugins changed; open the form again";
 const BUSY: &str = "Plugins are changing; try again in a moment";
@@ -105,10 +116,18 @@ impl Manager {
     pub fn on_retire(&mut self, retire: impl Fn(Retire<'_>) + Send + Sync + 'static) {
         self.retire = Some(Arc::new(retire));
     }
-    pub(crate) fn retire(&self, what: Retire<'_>) {
+    /// Tell `forgot` after each of those actions, once it holds no lock, so
+    /// the app can drop what the action forgot from the key store. It must
+    /// not block.
+    pub fn on_forget(&mut self, forgot: impl Fn() + Send + Sync + 'static) {
+        self.forgot = Some(Arc::new(forgot));
+    }
+    #[must_use]
+    pub(crate) fn retire(&self, what: Retire<'_>) -> Forgetting {
         if let Some(retire) = &self.retire {
             retire(what);
         }
+        Forgetting(self.forgot.clone())
     }
 
     /// The plugin home's ID and this profile's credentials there.

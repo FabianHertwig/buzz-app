@@ -439,6 +439,22 @@ impl HostSecrets {
             self.0.invalidate(session.invalidated());
         }
     }
+    /// Management may have forgotten credentials: drop them from the key
+    /// store now, on a worker. Best effort; a later read or save drops what
+    /// this misses.
+    pub(crate) fn prune(&self) {
+        let open = self
+            .0
+            .state()
+            .is_ok_and(|state| !state.stopped && state.paused == 0);
+        let (true, Ok((vault, profile)), Ok(permit)) = (open, self.vault(), self.permit()) else {
+            return;
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            vault.prune_all(&profile);
+        });
+    }
     /// A new main document: nothing the old one started may finish.
     pub(crate) fn page_load(&self) {
         if let Ok(mut state) = self.0.state() {

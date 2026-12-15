@@ -107,8 +107,9 @@ fn fixture_with(mode: Mode, deadline: Duration) -> Fixture {
     let custody = custodian.custody().unwrap();
     let vault = Arc::new(Vault::open(home.clone(), custodian, keys.clone(), custody));
     let secrets = HostSecrets::with_deadline(Ok((vault.clone(), profile.clone())), mode, deadline);
-    let retire = secrets.clone();
+    let (retire, prune) = (secrets.clone(), secrets.clone());
     manager.on_retire(move |what| retire.retire(what));
+    manager.on_forget(move || prune.prune());
     let source = base.join("source");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("plugin.js"), "export function apply() {}").unwrap();
@@ -429,9 +430,17 @@ async fn management_documents_identity_and_quitting_each_retire_the_form() {
             assert_eq!(f.saved(), None);
         }
     };
-    // Plugin management, through the manager's own route.
+    // Plugin management, through the manager's own route. It drops what it
+    // forgot from the key store, so the older file put back finds nothing.
+    f.vault
+        .save(&f.viewer, &f.profile, PLUGIN, &f.slot, b"sk-test-DUMMY")
+        .unwrap();
+    let incarnations = f.plugins.join("profiles/test/credential-incarnations.json");
+    let older = std::fs::read(&incarnations).unwrap();
     let (session, context) = f.form().await;
     f.manager.change("disable", PLUGIN).unwrap();
+    f.secrets.drain().await;
+    std::fs::write(&incarnations, older).unwrap();
     retired(session, context.token).await;
     f.manager.change("enable", PLUGIN).unwrap();
     // The main document reloads.

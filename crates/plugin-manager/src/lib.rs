@@ -1424,6 +1424,8 @@ pub struct Manager {
     policy_signer: Option<String>,
     /// Told before management may take a plugin's authority; see [`Manager::on_retire`].
     retire: Option<credential_target::Retirement>,
+    /// Told after it; see [`Manager::on_forget`].
+    forgot: Option<credential_target::Forgotten>,
     /// The running Buzz, for manifests' `minBuzzVersion`. `None` refuses nothing.
     buzz_version: Option<BuzzVersion>,
     /// Only the current revision per plugin. Never used to authorize a request.
@@ -1471,6 +1473,7 @@ impl Manager {
             policy_signer: (!managed::PACKAGED_SIGNER.is_empty())
                 .then(|| managed::PACKAGED_SIGNER.to_owned()),
             retire: None,
+            forgot: None,
             buzz_version: None,
             catalog_slots: Default::default(),
         })
@@ -1836,6 +1839,9 @@ impl Manager {
             let error = |error| format!("Couldn't check saved credentials: {error}");
             credentials.authorize_declared(&declared).map_err(error)
         });
+        // A change here may have forgotten a credential.
+        let _forgetting = matches!(recorded, Ok(true))
+            .then(|| credential_target::Forgetting(self.forgot.clone()));
         if let Err(error) = recorded {
             eprintln!("buzz: {error}");
         }
@@ -1977,7 +1983,7 @@ impl Manager {
         let icon_png_revision = icon_revision(artifact.icon_png.as_deref());
         let icon_jpg_revision = icon_revision(artifact.icon_jpg.as_deref());
         let revision = hash(bytes);
-        self.retire(Retire::Plugin(&manifest.id));
+        let _forgetting = self.retire(Retire::Plugin(&manifest.id));
         let credentials = self.credentials()?;
         // Every check passes under the lock before any saved credential goes.
         let _lock = self.lock()?;
@@ -2042,9 +2048,8 @@ impl Manager {
         if BUILT_IN.contains(&id) {
             return Err("Built-in conversation features cannot be managed as plugins".into());
         }
-        if matches!(action, "enable" | "disable" | "remove" | "rollback") {
-            self.retire(Retire::Plugin(id));
-        }
+        let _forgetting = matches!(action, "enable" | "disable" | "remove" | "rollback")
+            .then(|| self.retire(Retire::Plugin(id)));
         // The release an enable or rollback would run, read before any lock
         // only to resolve its publisher; the commit below checks it again.
         let candidate = match action {
@@ -2210,7 +2215,7 @@ impl Manager {
         if is_reserved(id) {
             return Err("Bundled plugins cannot be reloaded from disk".into());
         }
-        self.retire(Retire::Plugin(id));
+        let _forgetting = self.retire(Retire::Plugin(id));
         let (current, source, mut granted, enabled) = {
             let _lock = self.lock()?;
             let registry = self.read()?;
@@ -2372,7 +2377,7 @@ impl Manager {
         Ok(artifact)
     }
     pub fn recover(&self) -> Result<Catalog> {
-        self.retire(Retire::All);
+        let _forgetting = self.retire(Retire::All);
         {
             // Recovered plugins start over without any saved credential.
             let credentials = self.credentials()?;
@@ -4107,6 +4112,8 @@ mod tests {
                 super::Retire::All => "*".into(),
             })
         });
+        let seen = retired.clone();
+        manager.on_forget(move || seen.lock().unwrap().push("forgot".into()));
         // Clones carry it, as the app's background work uses clones.
         let manager = manager.clone();
         let source = temp.path().join("build");
@@ -4163,7 +4170,8 @@ mod tests {
         assert!(manager.credential_current(&attempt, &viewer).is_err());
         other.change("enable", "example.page").unwrap();
         let form = target(&manager).unwrap();
-        // Every route that changes plugins tells the form first.
+        // Every route that changes plugins tells the form first, and says
+        // when it is done forgetting.
         retired.lock().unwrap().clear();
         manager.change("disable", "example.page").unwrap();
         manager.reload_live("example.page").unwrap();
@@ -4171,7 +4179,16 @@ mod tests {
         manager.recover().unwrap();
         assert_eq!(
             *retired.lock().unwrap(),
-            ["example.page", "example.page", "example.page", "*"]
+            [
+                "example.page",
+                "forgot",
+                "example.page",
+                "forgot",
+                "example.page",
+                "forgot",
+                "*",
+                "forgot"
+            ]
         );
         assert!(manager.credential_current(&form, &viewer).is_err());
     }
