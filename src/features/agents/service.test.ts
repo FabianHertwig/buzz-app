@@ -21901,6 +21901,7 @@ async function relayAttentionSetup(
   const views = new Set<() => void>();
   let synced = options.synced ?? true;
   let resynced = false;
+  let syncs = 0;
   const tag = (event: Pick<RelayEvent, "tags">, name: string) =>
     event.tags.find((t) => t[0] === name)?.[1];
   const current = () =>
@@ -22003,6 +22004,7 @@ async function relayAttentionSetup(
             return () => followers.delete(listener);
           },
           sync: () => {
+            syncs++;
             const listeners = new Set<() => void>();
             const notify = () => {
               for (const listener of listeners) listener();
@@ -22084,6 +22086,8 @@ async function relayAttentionSetup(
       for (const follower of [...followers])
         follower([{ kind: 39002, tags: [["d", home]] } as RelayEvent]);
     },
+    /** Attention syncs opened so far. */
+    syncs: () => syncs,
     finds: () =>
       (f.session.channels.findLabeled as ReturnType<typeof vi.fn>).mock.calls
         .length,
@@ -22245,6 +22249,7 @@ it.each([
     // Same service and origin; only the owner session changes.
     f.connect(false);
     downgrade();
+    const syncs = f.syncs();
     f.connect(true);
     await vi.waitFor(() =>
       expect(f.service.find(bot)?.attentionProblem).toMatch(
@@ -22257,6 +22262,7 @@ it.each([
       }),
     ).rejects.toThrow();
     expect(f.ownerWrites).toHaveLength(0);
+    expect(f.syncs()).toBe(syncs);
   },
 );
 
@@ -22293,6 +22299,7 @@ it("ignores a retired owner session's late support answer after its replacement 
   f.connect(false);
   relayInfo.gate = undefined;
   relayInfo.max = 499;
+  const syncs = f.syncs();
   f.connect(true);
   await vi.waitFor(() =>
     expect(f.service.find(bot)?.attentionProblem).toMatch(
@@ -22310,6 +22317,7 @@ it("ignores a retired owner session's late support answer after its replacement 
     }),
   ).rejects.toThrow();
   expect(f.ownerWrites).toHaveLength(0);
+  expect(f.syncs()).toBe(syncs);
 });
 
 it.each([
