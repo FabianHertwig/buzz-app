@@ -151,6 +151,15 @@ import {
 } from "./lost-connection";
 import { AUTO_RESUME_MAX_AGE_SECONDS } from "./auto-resume";
 import {
+  type AgentController,
+  CONTROLLER_DECISION_MS,
+  type ControllerDecision,
+  type Decided,
+  decide,
+  type RoutedTrigger,
+  routedTrigger,
+} from "./controller";
+import {
   fallbackNotice,
   gatewayRoutes,
   TURN_READINESS_WAIT_MS,
@@ -398,6 +407,24 @@ type Job = {
   timerHandoff?: { due: TimerState; next: HandoffTimerState };
   work?: ReturnType<LocalAgentActivity["begin"]>;
   trigger: Trigger;
+  /** A mention a plugin delivered (`deliverMention`): no controller's to
+   * decide, a retry included. */
+  delivered?: true;
+  /** A request recovered from a saved turn (Resume, after a reload or a
+   * harness switch). Its saved notes can't tell a controller's instruction
+   * from the rest, and its origin (a plugin's delivery) isn't saved, so its
+   * retries skip the controller as a delivered mention's do. */
+  recovered?: true;
+  /** The host's warnings that a controller's calls may have taken effect:
+   * kept apart from this attempt's `note`, they go with every retry. */
+  warnings?: readonly string[];
+  /** A new mention's place among its agent's requests (`Request.order`),
+   * taken as it arrives, before its controller or the queue. A retry takes
+   * a new one; a resumed one has its request's. */
+  order?: number;
+  /** This attempt's instruction from its controller, given at turn start.
+   * A retry asks the controller again, so it never carries this. */
+  instruction?: string;
   channelId?: string;
   /** Shared across in-memory retries. A resumed request has no startup context. */
   startupContext?: StartupContext | null | undefined;
@@ -447,7 +474,7 @@ type FailedTurn = {
   kept?: true;
 };
 /** A mention an agent was given since the app started, in the order they
- * began: a cut off one with newer work in its conversation asks. */
+ * arrived: a cut off one with newer work in its conversation asks. */
 type Request = {
   readonly key: AgentKey;
   readonly id: string;
@@ -558,6 +585,32 @@ const summary = (
  * member there. Edits do not replace it: each job reads the agent as it is
  * when the job starts, and the watches are recompiled only when its attention
  * changes. */
+/** A wake the agent's controller is deciding (`startDecision`). */
+type Deciding = Readonly<{
+  job: Job;
+  controller: AgentController;
+  /** The owner's choice when it was asked: chosen again, even the same
+   * controller, it has no say. */
+  choice: object | undefined;
+  /** The controller's registration when it was asked. */
+  registration: object | undefined;
+  /** Aborted once the controller may no longer act for the wake: it was
+   * chosen again or removed, the runs it began under ended, custody went
+   * to another copy, or the wake was cancelled or no longer applies. */
+  authority: AbortController;
+  /** Whether the wake itself is still wanted. */
+  live(): boolean;
+  /** Ends the record once its wake settles. */
+  done(): void;
+}> & {
+  /** Set while `settle` waits for the agent's attention to be read again:
+   * wakes it to look again. */
+  resume?: (() => void) | undefined;
+  /** When its wait for the agent's attention to be read again ends: set
+   * once it first waits, queued behind other wakes or not, so waits run
+   * side by side rather than one after another. */
+  deadline?: number | undefined;
+};
 type Runner = {
   /** Whether recovery began before this agent's harness was available. */
   recoveringHarness: boolean;
@@ -614,6 +667,10 @@ type Runner = {
   /** Owner messages plugins delivered as mentions (`deliverMention`), so
    * each reaches the agent once, and never also as a watch. */
   readonly delivered: Set<string>;
+  /** Requests a Retry placed that haven't started, ended or been dropped,
+   * by message id: the one record of a retry in flight, so a second click
+   * starts nothing more and an attempt that ends some other way frees it. */
+  readonly retrying: Set<string>;
   /** Replayed events waiting, oldest first, until the agent has room for the
    * jobs each makes. */
   readonly backlog: PendingEvent[];
@@ -660,9 +717,24 @@ type Runner = {
   /** Jobs waiting on their classifier, counted in `classifyingIn`: whether
    * its result can still queue, and how to give back the queue and Interest
    * room it holds when it is cancelled. */
-  readonly classifyingJobs: Map<Job, { live(): boolean; release(): void }>;
+  readonly classifyingJobs: Map<
+    Job,
+    { live(): boolean; release(): void; holder?: "controller" }
+  >;
   /** The last classified event's release: results queue in arrival order. */
   classified: Promise<void>;
+  /** Mentions the agent's controller is deciding: each holds its mention
+   * queue and rate room until it settles. */
+  deciding: number;
+  /** Those mentions, and ones waiting behind them, until they queue or
+   * settle: newer requests, as queued ones are (`superseded`). */
+  readonly undecided: Set<Job>;
+  /** The last decided mention's release: mentions settle in arrival order,
+   * apart from attention jobs. */
+  mentionsDecided: Promise<void>;
+  /** Wakes the agent's controller is deciding, mentions and attention jobs:
+   * each the one record of the controller's say over its wake. */
+  readonly decisions: Set<Deciding>;
   compiled?: {
     attention: Agent["attention"];
     watches: readonly CompiledWatch[];
@@ -971,6 +1043,19 @@ export type RunnerHost = RunnerHandleHost & {
   ): ReturnType<NonNullable<import("./types").Delivery["routeConversation"]>>;
   /** The decisions service that runs classifiers, where there is one. */
   decisions(): Decisions | undefined;
+  /** The agent's controller, which decides its wakes before they queue
+   * (`./controller`); undefined for the built-in behavior. */
+  controller?(agent: Agent): AgentController | undefined;
+  /** Changes each time the owner chooses the agent's controller, even the
+   * same one again, so a decision begun before then has no say. */
+  choice?(agent: Agent): object | undefined;
+  /** The agent's controller's current registration: a new one, even of
+   * the same controller, gives a decision begun before it no say. */
+  registration?(agent: Agent): object | undefined;
+  /** Whether the agent's choice as saved, read from storage and not a copy
+   * any program loaded, still names `controller`. Another copy may have
+   * changed it; unread, it doesn't. */
+  choiceSaved?(agent: Agent, controller: AgentController): Promise<boolean>;
   /** The event's surroundings for the classifier. */
   context(agent: Agent, event: RelayEvent): Promise<ClassifierContext>;
   /** A person's name as the agent's community shows it. */
@@ -1005,6 +1090,15 @@ export type RunnerHost = RunnerHandleHost & {
   /** A harness's title for the conversation a mention started; may name a Solo chat. */
   named(agent: Agent, event: RelayEvent, title: string): void;
 };
+
+/** Told to a recovered request's retry: its saved notes may hold an
+ * earlier attempt's instruction that already took effect. */
+const RECOVERED_RETRY_NOTE =
+  "Note: An earlier attempt at this request was interrupted and may already have acted, such as sending a message or calling a tool, even if its notes ask for that again. Check what this session and the conversation show before repeating anything.";
+
+/** What a request that found no room in its queue ends with. */
+const BUSY_ERROR =
+  "Agent is busy and could not queue this request. Try again when it finishes.";
 
 export class AgentRunners {
   /** Whether each event catch-up read may address its agent, as `unattended`
@@ -1255,6 +1349,9 @@ export class AgentRunners {
         (runner) =>
           hasWork(runner) ||
           runner.classifying > 0 ||
+          // A mention its controller is deciding is heard and checkpointed:
+          // a restart now would lose it.
+          runner.deciding > 0 ||
           runner.later.length > 0 ||
           runner.waiting.size > 0 ||
           runner.queues.mention.length > 0 ||
@@ -1516,6 +1613,19 @@ export class AgentRunners {
    * turns: none resumes without asking, read in flight or waiting. */
   private lostTo(pubkey: string) {
     this.custodyLosses.set(pubkey, (this.custodyLosses.get(pubkey) ?? 0) + 1);
+    // Its controller decides there now, and that copy runs what this one
+    // heard: what this copy decides or queued is dropped, wherever the loss
+    // was confirmed. An uncertain claim keeps them.
+    for (const runner of this.runners.values())
+      if (runner.member.pubkey === pubkey) {
+        for (const deciding of runner.decisions) {
+          this.cancelled.add(deciding.job);
+          deciding.authority.abort();
+          deciding.resume?.();
+        }
+        this.dropMentions(runner);
+        this.dropWatchWork(runner);
+      }
     // Turns kept for a sign-in are offered now, as a restart would offer
     // them: held again, they are checked against what is saved like any
     // interrupted turn, before this copy saves the agent's turns again.
@@ -1637,6 +1747,8 @@ export class AgentRunners {
     }
     this.connected = connected;
     this.reloads = reloads;
+    // Here, not in `reconcile`: the agents' new snapshot is published by now.
+    for (const runner of this.runners.values()) this.revalidate(runner);
     this.relayChanged();
   }
   /** The relay connected, dropped or answered a probe, or a session replaced
@@ -1721,13 +1833,15 @@ export class AgentRunners {
       return { status: "dropped", reason: "delivered" };
     // Even when a watch already woke it for this message: like a tag, the
     // mention is owed a reply, which a watch turn never is.
-    const queued =
-      !this.restartHeld &&
-      this.enqueue(runner, {
-        trigger: { type: "mention", event },
-        channelId,
-        ...(note ? { note } : {}),
-      });
+    const job: Job = {
+      trigger: { type: "mention", event },
+      channelId,
+      ...(note ? { note } : {}),
+      delivered: true,
+    };
+    // It is no controller's to decide, but it keeps its place behind one
+    // still deciding (`queueMention`).
+    const queued = !this.restartHeld && this.queueMention(runner, agent, job);
     // Refused: a later try may still deliver it.
     if (!queued) {
       runner.mentioned.delete(event.id);
@@ -1905,9 +2019,7 @@ export class AgentRunners {
       sourceCurrent,
     };
     const agent = this.host.ready(key) as Agent;
-    const accepted = trigger.watch.classifier
-      ? this.classified(runner, agent, job)
-      : this.enqueue(runner, job);
+    const accepted = this.submit(runner, agent, job);
     if (!accepted)
       throw new Error("The agent is busy and could not take this wake");
   }
@@ -2225,6 +2337,7 @@ export class AgentRunners {
       seenIn: new Map(),
       mentioned: new Map(),
       delivered: new Set(),
+      retrying: new Set(),
       backlog: [],
       working: 0,
       typing: new Map(),
@@ -2239,6 +2352,10 @@ export class AgentRunners {
       active: new Map(),
       classifyingJobs: new Map(),
       classified: Promise.resolve(),
+      deciding: 0,
+      undecided: new Set(),
+      mentionsDecided: Promise.resolve(),
+      decisions: new Set(),
     };
   }
   private passUnderway(runner: Runner, lane: PassLane) {
@@ -2271,6 +2388,7 @@ export class AgentRunners {
     this.dropWatchWork(runner);
     runner.held.clear();
     runner.backlog.length = 0;
+    for (const deciding of runner.decisions) deciding.resume?.();
     runner.controller.abort();
   }
   /** The runner's event watches for the agent's current attention. */
@@ -2427,12 +2545,26 @@ export class AgentRunners {
     let reserved = 0;
     for (const count of runner.classifyingIn.values()) reserved += count;
     return (
-      mention.length + mentions <= QUEUE_LIMIT &&
-      admitted("mention") + mentions <= RATE_LIMIT &&
+      mention.length + runner.deciding + mentions <= QUEUE_LIMIT &&
+      admitted("mention") + runner.deciding + mentions <= RATE_LIMIT &&
       watch.length + reserved + watches <= QUEUE_LIMIT &&
       runner.classifying + classified <= CLASSIFY_LIMIT &&
       admitted("watch") + reserved + watches <= RATE_LIMIT
     );
+  }
+  /** Classifier or controller calls `trigger`'s job holds from admission:
+   * a controller decides every attention job once, and one that answers
+   * `default` hands its room to the watch's classifier. Mentions take
+   * mention room instead. */
+  private decisions(runner: Runner, trigger: Trigger) {
+    const own = classifications(trigger);
+    const agent = this.host.ready(runner.key);
+    return trigger.type !== "mention" &&
+      routedTrigger(trigger) &&
+      agent &&
+      this.host.controller?.(agent)
+      ? Math.max(1, own)
+      : own;
   }
   /** Attention jobs waiting for the Interest's lane. */
   private waitingIn(runner: Runner, interest: string) {
@@ -2460,7 +2592,7 @@ export class AgentRunners {
       Math.min(mentions, QUEUE_LIMIT),
       interests.slice(0, QUEUE_LIMIT),
       Math.min(
-        triggers.reduce((sum, t) => sum + classifications(t), 0),
+        triggers.reduce((sum, t) => sum + this.decisions(runner, t), 0),
         CLASSIFY_LIMIT,
       ),
     );
@@ -2480,7 +2612,7 @@ export class AgentRunners {
           runner,
           0,
           [interestOf(job.trigger) as string],
-          classifications(job.trigger),
+          this.decisions(runner, job.trigger),
         )
       )
         return;
@@ -3231,6 +3363,7 @@ export class AgentRunners {
           const queued = this.enqueue(runner, {
             trigger: { type: "mention", event, resumed: true },
             ...(automatic ? { automatic: true as const } : {}),
+            recovered: true,
             ...(channel ? { channelId: channel } : {}),
             ...(interruptedNative(left[event.id])
               ? { nativePlacement: true }
@@ -3485,7 +3618,7 @@ export class AgentRunners {
       )
         return true;
     // Its place is unknown until it starts, so any in the channel counts.
-    return runner.queues.mention.some(
+    return [...runner.queues.mention, ...runner.undecided].some(
       ({ trigger, channelId }) =>
         trigger.type === "mention" &&
         !trigger.resumed &&
@@ -3501,6 +3634,34 @@ export class AgentRunners {
     for (const [id, entry] of Object.entries(this.turns[key] ?? {}))
       if (interruptedCutOff(entry) && !this.alwaysAsk.has(`${key}:${id}`))
         this.setAsks(key, id, this.superseded(runner, id, entry));
+  }
+  /** A mention's place among its agent's requests, taken the first time. */
+  private arrived(job: Job) {
+    job.order ??= ++this.turnCount;
+    return job.order;
+  }
+  /** Records a mention its controller settled without a turn as a request of
+   * its conversation, so an older cut off one there asks. */
+  private settledUnstarted(runner: Runner, agent: Agent, job: Job) {
+    const { trigger } = job;
+    if (trigger.type !== "mention") return;
+    const { key } = runner;
+    const { event } = trigger;
+    const channel = job.channelId ?? channelOf(event);
+    const root =
+      channel && !this.host.flat(agent, channel)
+        ? (threadReference(event)?.rootId ?? event.id)
+        : undefined;
+    this.requests.set(`${key}:${event.id}`, {
+      key,
+      id: event.id,
+      order: this.arrived(job),
+      channel,
+      conversation: channel && this.host.conversation?.(agent, channel, root),
+      state: "settled",
+    });
+    this.noteSuperseded(key);
+    this.pruneRequests(key);
   }
   private setAsks(key: AgentKey, id: string, asks: boolean) {
     const at = `${key}:${id}`;
@@ -3520,7 +3681,13 @@ export class AgentRunners {
     )
       return;
     const own = [...this.requests].filter(([, request]) => request.key === key);
+    const runner = this.runners.get(key);
     const oldest = Math.min(
+      // One still to start may be cut off too.
+      ...[
+        ...(runner?.queues.mention ?? []),
+        ...(runner?.undecided ?? []),
+      ].flatMap(({ order }) => order ?? []),
       ...own
         .filter(
           ([at, { state }]) => state === "working" || this.failedTurns.has(at),
@@ -3974,8 +4141,16 @@ export class AgentRunners {
             trigger,
           ]);
         else nextMentions.push({ trigger, ...(channel ? { channel } : {}) });
+      // A controller decides each watch's job once, holding at least one
+      // call, as `routed` reserves: counted here, so what is taken has room.
+      const controlled = !!this.host.controller?.(agent);
       const classified = [...nextWatches.values()].reduce(
-        (sum, list) => sum + (list[0]?.watch.classifier ? list.length : 0),
+        (sum, list) =>
+          sum +
+          Math.max(
+            controlled ? 1 : 0,
+            list[0]?.watch.classifier ? list.length : 0,
+          ),
         0,
       );
       const size = sizeOf(event);
@@ -4030,7 +4205,8 @@ export class AgentRunners {
     let classified = 0;
     for (const trigger of triggers) {
       if (trigger.type !== "watch") continue;
-      const more = trigger.watch.classifier ? 1 : 0;
+      // Its catch-up job: one event, so one classifier or controller call.
+      const more = this.decisions(runner, trigger);
       const interests = [...watches.values()].map(
         (list) => (list[0] as WatchTrigger).watch.interest_id,
       );
@@ -4087,7 +4263,7 @@ export class AgentRunners {
       if (changed) this.saveCheckpoints();
     }
     for (const { trigger, channel } of mentions)
-      this.enqueue(runner, {
+      this.submit(runner, agent, {
         trigger,
         ...(channel ? { channelId: channel } : {}),
       });
@@ -4244,13 +4420,558 @@ export class AgentRunners {
     }
   }
   private submit(runner: Runner, agent: Agent, job: Job) {
+    const controller = this.host.controller?.(agent);
+    if (controller && routedTrigger(job.trigger))
+      return job.trigger.type === "mention"
+        ? this.routedMention(runner, agent, job, controller)
+        : this.routed(runner, agent, job, controller);
+    return this.proceed(runner, agent, job);
+  }
+  /** Queues `job` as Attention always has: through its watch's classifier,
+   * when it has one. */
+  private proceed(runner: Runner, agent: Agent, job: Job) {
     const { trigger } = job;
+    if (trigger.type === "mention")
+      return this.queueMention(runner, agent, job);
     if (
-      (trigger.type === "watch" || trigger.type === "catch-up") &&
+      (trigger.type === "watch" ||
+        trigger.type === "catch-up" ||
+        trigger.type === "source") &&
       trigger.watch.classifier
     )
-      this.classified(runner, agent, { ...job, trigger });
-    else this.enqueue(runner, job);
+      return this.classified(runner, agent, { ...job, trigger });
+    return this.enqueue(runner, job);
+  }
+  /** Queues a mention no controller decides. Behind one its controller
+   * still decides, it keeps that one's place: it holds mention room and
+   * queues once that one settles, so a follow-up never runs before the
+   * request it follows. While it waits there it isn't listed and can't be
+   * cancelled; the wait is bounded by the decisions ahead of it, each step
+   * of which is time-limited. */
+  private queueMention(runner: Runner, agent: Agent, job: Job) {
+    const { trigger } = job;
+    if (trigger.type !== "mention" || runner.deciding === 0)
+      return this.enqueue(runner, job);
+    if (!this.fits(runner, 1, [], 0)) {
+      this.endWithoutTurn(runner, job, BUSY_ERROR);
+      return false;
+    }
+    runner.mentioned.set(trigger.event.id, trigger.event.created_at);
+    runner.deciding += 1;
+    this.arrived(job);
+    runner.undecided.add(job);
+    this.noteSuperseded(runner.key);
+    // Custody another copy took meanwhile drops it, as it does the queues.
+    const custody = this.custodyGeneration(runner.key);
+    const previous = runner.mentionsDecided;
+    runner.mentionsDecided = (async () => {
+      await previous;
+      runner.deciding -= 1;
+      runner.undecided.delete(job);
+      if (this.runners.get(runner.key) !== runner) return;
+      if (this.custodyGeneration(runner.key) !== custody) {
+        runner.mentioned.delete(trigger.event.id);
+        this.noteSuperseded(runner.key);
+        this.retryDone(runner, job);
+        return;
+      }
+      if (!this.enqueue(runner, job)) {
+        runner.mentioned.delete(trigger.event.id);
+        this.noteSuperseded(runner.key);
+        console.warn(`Agent ${agent.name} could not queue a mention`);
+      } else void this.drain(runner);
+    })();
+    return true;
+  }
+  /** The agent's identity as its controller sees it. */
+  private controlled(agent: Agent) {
+    return {
+      key: agent.key,
+      name: agent.name,
+      pubkey: agent.pubkey,
+      relay: agent.relay,
+    };
+  }
+  /** Whether `controller` still decides for the agent under the choice
+   * made when it was asked: one removed, replaced or chosen again while it
+   * decided has its answer ignored. */
+  private stillControls(
+    key: AgentKey,
+    controller: AgentController,
+    choice: object | undefined,
+    registration: object | undefined,
+  ) {
+    const current = this.host.ready(key);
+    return (
+      !!current &&
+      this.host.controller?.(current) === controller &&
+      this.host.choice?.(current) === choice &&
+      this.host.registration?.(current) === registration
+    );
+  }
+  /** Ends what no longer applies of every runner's decisions, as when a
+   * controller is removed. */
+  revalidateAll() {
+    for (const runner of this.runners.values()) this.revalidate(runner);
+  }
+  /** Whether the controller deciding `deciding` may still act for it. */
+  private authorized(runner: Runner, deciding: Deciding) {
+    return (
+      !deciding.authority.signal.aborted &&
+      deciding.live() &&
+      this.stillControls(
+        runner.key,
+        deciding.controller,
+        deciding.choice,
+        deciding.registration,
+      )
+    );
+  }
+  /** Ends what no longer applies of the runner's decisions. A wake is
+   * cancelled for good only for a lasting cause: its watch, source or
+   * Interest object replaced, its Interest paused, or Attention hidden (a new
+   * epoch). Attention not running for now, such as while a relay set is read
+   * again, only ends the controller's say: the wake is checked again as it
+   * settles, as a classified one is. A controller chosen again or removed
+   * loses its say too, and its wake goes on as `default`. */
+  private revalidate(runner: Runner) {
+    for (const deciding of runner.decisions) {
+      if (this.voided(runner, deciding.job)) {
+        this.cancelled.add(deciding.job);
+        deciding.authority.abort();
+      } else if (!this.authorized(runner, deciding)) deciding.authority.abort();
+      if (deciding.live()) deciding.deadline = undefined;
+      else if (this.host.agent(runner.key)?.attentionPending)
+        deciding.deadline ??= Date.now() + CONTROLLER_DECISION_MS;
+      // A wake waiting in `settle` looks again.
+      deciding.resume?.();
+    }
+  }
+  /** Whether `deciding`'s wake ended for good. */
+  private gone(runner: Runner, deciding: Deciding) {
+    return (
+      this.runners.get(runner.key) !== runner ||
+      this.cancelled.has(deciding.job) ||
+      this.voided(runner, deciding.job)
+    );
+  }
+  /** Whether `deciding`'s wake may still run: it applies now, or nothing
+   * ended it and the agent's attention is being read again. */
+  private pendingOrLive(runner: Runner, deciding: Deciding) {
+    return (
+      deciding.live() ||
+      (!this.gone(runner, deciding) &&
+        !!this.host.agent(runner.key)?.attentionPending)
+    );
+  }
+  /** Where `deciding`'s wake stands at an await boundary, the one check every
+   * step of a decision passes through: false once it is gone, true once it
+   * applies. While the agent's attention is read again it waits, keeping
+   * what the decision produced so far, for the complete set or at most
+   * CONTROLLER_DECISION_MS; then it is gone, so nothing holds a restart. */
+  private async settle(runner: Runner, deciding: Deciding) {
+    for (;;) {
+      if (this.gone(runner, deciding)) return false;
+      if (deciding.live()) {
+        deciding.deadline = undefined;
+        return true;
+      }
+      deciding.deadline ??= Date.now() + CONTROLLER_DECISION_MS;
+      const left = deciding.deadline - Date.now();
+      if (!this.host.agent(runner.key)?.attentionPending || left <= 0)
+        return false;
+      await new Promise<void>((resolve) => {
+        const woken = () => {
+          clearTimeout(timer);
+          deciding.resume = undefined;
+          resolve();
+        };
+        const timer = setTimeout(woken, left);
+        deciding.resume = woken;
+      });
+    }
+  }
+  /** Whether an attention job lost its wake for good. */
+  private voided(runner: Runner, job: Job) {
+    const { matched } = job;
+    if (!matched) return false;
+    if (matched.epoch !== runner.epoch) return true;
+    const agent = this.host.agent(runner.key);
+    // Not read now: nothing confirms the wake is gone.
+    if (!agent?.attentionEnabled) return false;
+    const { object } = matched;
+    return (
+      agent.attention[object.slug] !== object ||
+      ("interest_id" in object.value &&
+        interestPaused(agent.attention, object.value.interest_id))
+    );
+  }
+  /** Starts the controller's decision about `job`: the one record of its
+   * authority over the wake (`Deciding`), which `revalidate` and the
+   * runner's lifecycle end. Only the copy of the app that holds the agent
+   * asks its controller, as for a classifier: confirmed custody elsewhere
+   * drops the wake, as `drain` would, and uncertain custody goes on as
+   * `default`, so the wake isn't lost and `drain` asks again before it runs.
+   * Resolves undefined when the wake is dropped. */
+  private startDecision(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+    trigger: RoutedTrigger,
+    controller: AgentController,
+    live: () => boolean,
+  ) {
+    const lifetime = runner.controller.signal;
+    const authority = new AbortController();
+    // The runs it began under ending (a harness switch, a protection
+    // change) ends its say, but not the wake.
+    const end = () => authority.abort();
+    lifetime.addEventListener("abort", end, { once: true });
+    const deciding: Deciding = {
+      job,
+      controller,
+      choice: this.host.choice?.(agent),
+      registration: this.host.registration?.(agent),
+      authority,
+      live,
+      done: () => {
+        lifetime.removeEventListener("abort", end);
+        runner.decisions.delete(deciding);
+      },
+    };
+    runner.decisions.add(deciding);
+    const decision = (async (): Promise<Decided | undefined> => {
+      const held = await this.claim(runner);
+      if (held === false) this.cancelled.add(job);
+      if (held === false || !(await this.settle(runner, deciding)))
+        return undefined;
+      if (held === undefined || !this.authorized(runner, deciding))
+        return { type: "default" };
+      // Only the choice as saved, read now: what this copy loaded may be
+      // stale, as another copy may have changed it.
+      // Bounded as any step is: by the decision time limit, and by its say
+      // ending meanwhile.
+      let stop = () => {};
+      const saved = this.host.choiceSaved
+        ? await Promise.race([
+            this.host.choiceSaved(agent, controller).catch(() => false),
+            new Promise<false>((resolve) => {
+              const end = () => resolve(false);
+              const timer = setTimeout(end, CONTROLLER_DECISION_MS);
+              const signal = deciding.authority.signal;
+              signal.addEventListener("abort", end, { once: true });
+              stop = () => {
+                clearTimeout(timer);
+                signal.removeEventListener("abort", end);
+              };
+            }),
+          ]).finally(() => stop())
+        : true;
+      if (!(await this.settle(runner, deciding))) return undefined;
+      if (!saved || !this.authorized(runner, deciding))
+        return { type: "default" };
+      return decide(
+        controller,
+        {
+          agent: this.controlled(agent),
+          trigger,
+          current: () => this.authorized(runner, deciding),
+        },
+        authority.signal,
+      );
+    })();
+    return { deciding, decision };
+  }
+  /** What applies of `decided`: a controller that lost its say while it
+   * decided has none, but the host's turn after its tool calls stands, so
+   * the agent still hears of them. */
+  private verdict(
+    runner: Runner,
+    deciding: Deciding,
+    decided: Decided,
+  ): ControllerDecision {
+    if ("fallback" in decided) return decided;
+    const { ifStale, ...answer } = decided;
+    if (this.authorized(runner, deciding)) return answer;
+    return ifStale ?? { type: "default" };
+  }
+  /** Asks the agent's controller about a mention before it queues. It holds
+   * the mention's queue and rate room while it decides, apart from attention
+   * jobs' classifiers, and mentions settle in the order they arrived. */
+  private routedMention(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+    controller: AgentController,
+  ) {
+    const { trigger } = job;
+    if (trigger.type !== "mention") return this.proceed(runner, agent, job);
+    if (!this.fits(runner, 1, [], 0)) {
+      console.warn(
+        `Agent ${agent.name} dropped a mention its controller would decide`,
+      );
+      this.endWithoutTurn(runner, job, BUSY_ERROR);
+      return false;
+    }
+    // Heard: the same message does not also wake a watch, as when queued.
+    runner.mentioned.set(trigger.event.id, trigger.event.created_at);
+    runner.deciding += 1;
+    this.arrived(job);
+    runner.undecided.add(job);
+    this.noteSuperseded(runner.key);
+    // A mention is owed a reply: it outlives the runs it began under, so a
+    // harness switch queues it for the next one.
+    const live = () =>
+      this.runners.get(runner.key) === runner && !this.cancelled.has(job);
+    const { deciding, decision } = this.startDecision(
+      runner,
+      agent,
+      job,
+      trigger,
+      controller,
+      live,
+    );
+    // Cancelled, it leaves the wake list at once but keeps its mention room
+    // until the decision settles, so cancels can't stack decisions.
+    let listed = true;
+    const release = () => {
+      if (!listed) return;
+      listed = false;
+      runner.classifyingJobs.delete(job);
+      deciding.authority.abort();
+    };
+    let held = true;
+    const unreserve = () => {
+      release();
+      deciding.done();
+      if (!held) return;
+      held = false;
+      runner.deciding -= 1;
+    };
+    runner.classifyingJobs.set(job, { live, release, holder: "controller" });
+    const previous = runner.mentionsDecided;
+    runner.mentionsDecided = (async () => {
+      let queued = false;
+      try {
+        await previous;
+        const decided = await decision;
+        if (!decided || !(await this.settle(runner, deciding))) return;
+        const verdict = this.verdict(runner, deciding, decided);
+        unreserve();
+        if (verdict.type === "drop" || verdict.type === "handled") {
+          this.logDecision(controller, agent, trigger, verdict);
+          // Done with the message, as when a turn for it ends. Its
+          // decision's own claim confirmed custody, which a later claim's
+          // passing error doesn't undo.
+          this.endWithoutTurn(runner, job, undefined, true);
+          // A retry of a turn a lost connection cut off is still saved as
+          // interrupted: settled here, it never resumes.
+          const { id } = trigger.event;
+          if (this.turns[runner.key]?.[id] !== undefined)
+            this.unmark(runner.key, [id]);
+          runner.undecided.delete(job);
+          this.settledUnstarted(runner, agent, job);
+          return;
+        }
+        const text = verdict.type === "turn" ? verdict.note : undefined;
+        // The host's warning about calls that may have taken effect stays
+        // with the request through retries; the controller's own note is
+        // this attempt's instruction.
+        const warning = text && "fallback" in verdict ? text : undefined;
+        const instruction = warning ? undefined : text;
+        let noted: Job = {
+          ...job,
+          ...(instruction ? { instruction } : {}),
+          ...(warning ? { warnings: [...(job.warnings ?? []), warning] } : {}),
+        };
+        // A turn with saved placement (a resumed mention's retry) takes its
+        // notes from there: a new warning joins them, to go with every later
+        // retry; the instruction is added at turn start.
+        if (warning && job.placed)
+          noted = {
+            ...noted,
+            placed: {
+              ...job.placed,
+              notes: [...(job.placed.notes ?? []), warning],
+            },
+          };
+        queued = this.enqueue(runner, noted);
+        if (!queued)
+          console.warn(
+            `Agent ${agent.name} could not queue a mention its controller passed`,
+          );
+      } finally {
+        unreserve();
+        // Cancelled or dropped, it no longer counts as newer.
+        if (runner.undecided.delete(job) && !queued)
+          this.noteSuperseded(runner.key);
+        if (!queued) this.retryDone(runner, job);
+      }
+    })();
+    return true;
+  }
+  private logDecision(
+    controller: AgentController,
+    agent: Agent,
+    trigger: Trigger,
+    decided: Extract<ControllerDecision, { type: "drop" | "handled" }>,
+  ) {
+    console.info(
+      `Controller ${controller.id} ${decided.type === "drop" ? "dropped" : "handled"} a ${trigger.type} wake for ${agent.name}`,
+      decided.type === "drop"
+        ? (decided.reason ?? "")
+        : (decided.summary ?? ""),
+    );
+  }
+  /** Asks the agent's controller about an attention job before it queues.
+   * Like a classifier, it holds the job's queue and Interest room while it
+   * decides, and the classifier calls the job would need, so `default` runs
+   * the watch's classifier in the same place. Decisions settle in the order
+   * their jobs arrived, a classifier after `default` included. */
+  private routed(
+    runner: Runner,
+    agent: Agent,
+    job: Job,
+    controller: AgentController,
+  ) {
+    const { trigger } = job;
+    if (!routedTrigger(trigger) || trigger.type === "mention")
+      return this.proceed(runner, agent, job);
+    const interest = trigger.watch.interest_id;
+    const slots = Math.max(1, classifications(trigger));
+    if (!this.fits(runner, 0, [interest], slots)) {
+      if (trigger.type !== "source")
+        console.warn(
+          `Agent ${agent.name} dropped a wake its controller would decide`,
+        );
+      return false;
+    }
+    runner.classifying += slots;
+    if (trigger.type === "source") this.sourceJobs.set(job, agent.key);
+    const count = (by: number) => {
+      const next = (runner.classifyingIn.get(interest) ?? 0) + by;
+      if (next) runner.classifyingIn.set(interest, next);
+      else runner.classifyingIn.delete(interest);
+    };
+    count(1);
+    const live = () =>
+      this.runners.get(runner.key) === runner &&
+      !this.cancelled.has(job) &&
+      this.stillCurrent(runner, job);
+    const { deciding, decision } = this.startDecision(
+      runner,
+      agent,
+      job,
+      trigger,
+      controller,
+      live,
+    );
+    // As in `classified`: cancelled, it gives back its queue and Interest
+    // room at once, and keeps its in-flight places until it settles.
+    let roomHeld = true;
+    const release = () => {
+      if (!roomHeld) return;
+      roomHeld = false;
+      count(-1);
+      runner.classifyingJobs.delete(job);
+      deciding.authority.abort();
+    };
+    let held = true;
+    // Set below: classifier calls a `default` answer started.
+    let classifying: Promise<unknown> = Promise.resolve();
+    const unreserve = () => {
+      release();
+      deciding.done();
+      if (!held) return;
+      held = false;
+      // Calls already started keep their places until they settle, so no
+      // later batch goes past the limit.
+      const free = () => {
+        runner.classifying -= slots;
+      };
+      void classifying.then(free, free);
+    };
+    // Listed, and classified, while its attention is read again too.
+    const applies = () => this.pendingOrLive(runner, deciding);
+    runner.classifyingJobs.set(job, {
+      live: applies,
+      release,
+      holder: "controller",
+    });
+    // A `default` answer's classifier starts as soon as it comes, on the
+    // calls this job holds, so wakes classify side by side; its result
+    // applies in arrival order below.
+    const classifier = trigger.watch.classifier
+      ? { ...job, trigger }
+      : undefined;
+    const early = decision
+      .then((decided) =>
+        classifier &&
+        decided &&
+        !("fallback" in decided) &&
+        decided.type === "default" &&
+        applies()
+          ? this.classifiedJob(runner, agent, classifier, applies)
+          : null,
+      )
+      .catch((error: unknown) => {
+        console.warn(`Agent ${agent.name} could not classify a wake`, error);
+        // Tried again in its place.
+        return null;
+      });
+    classifying = early;
+    const previous = runner.classified;
+    runner.classified = (async () => {
+      let queued = false;
+      try {
+        await previous;
+        const decided = await decision;
+        if (!decided || !(await this.settle(runner, deciding))) return;
+        const verdict = this.verdict(runner, deciding, decided);
+        if (verdict.type === "drop" || verdict.type === "handled") {
+          this.logDecision(controller, agent, trigger, verdict);
+          return;
+        }
+        let next: Job | undefined =
+          verdict.type === "turn" && verdict.note
+            ? { ...job, note: verdict.note }
+            : job;
+        if (verdict.type === "default" && classifier) {
+          runner.classifyingJobs.set(job, { live: applies, release });
+          // Started early unless only staleness made it `default`.
+          const started = await early;
+          next =
+            started === null
+              ? await this.classifiedJob(runner, agent, classifier, applies)
+              : started;
+          if (!(await this.settle(runner, deciding))) return;
+          // Its say may have ended while it classified: an answer given
+          // after the controller acted then goes on as the host's turn,
+          // with its warning, whatever the classifier said.
+          const after = this.verdict(runner, deciding, decided);
+          if (after.type === "turn" && "fallback" in after)
+            next = after.note ? { ...job, note: after.note } : job;
+          if (!next) return;
+        }
+        if (trigger.type === "source") this.sourceJobs.delete(job);
+        // The id it was listed with, given after the copy classified.
+        if (job.wake && next !== job) next = { ...next, wake: job.wake };
+        // Given back first, so what it held is free for the job itself.
+        unreserve();
+        queued = this.enqueue(runner, next);
+        if (!queued)
+          console.warn(
+            `Agent ${agent.name} could not queue a wake its controller passed`,
+          );
+      } finally {
+        unreserve();
+        if (trigger.type === "source" && !queued) {
+          this.sourceJobs.set(job, agent.key);
+          await this.settleSource(agent, job, live);
+        }
+      }
+    })();
+    return true;
   }
   /** Keeps a live event of a watch catching up until it has, as Janet stages
    * them. Past Janet's bounds the watch stops waiting: what it kept goes on
@@ -4357,12 +5078,57 @@ export class AgentRunners {
       !this.cancelled.has(job) &&
       this.stillCurrent(runner, job);
     runner.classifyingJobs.set(job, { live, release });
+    // Confirmed custody lost while it classifies or waits its turn drops
+    // it, as `lostTo` drops the queue: the copy that holds the agent now
+    // hears it, and may have run it by the time this one holds it again.
+    const custody = this.custodyGeneration(runner.key);
+    const outcome = this.classifiedJob(runner, agent, job, live);
+    const previous = runner.classified;
+    runner.classified = (async () => {
+      try {
+        await previous;
+        const next = await outcome;
+        if (!sameRunner()) return;
+        unreserve();
+        // Cancelled with wake_cancel while its classifier ran.
+        if (this.cancelled.has(job)) return;
+        if (this.custodyGeneration(runner.key) !== custody) return;
+        // The id it was listed with, given after the copy classified.
+        if (next)
+          this.enqueue(runner, job.wake ? { ...next, wake: job.wake } : next);
+      } finally {
+        unreserve();
+        if (trigger.type === "source")
+          await this.settleSource(agent, job, live);
+      }
+    })();
+    return true;
+  }
+  /** Runs `job`'s watch classifier on each of its inputs: the job with what
+   * passed, or undefined when nothing did. */
+  private async classifiedJob(
+    runner: Runner,
+    agent: Agent,
+    job: Job & { trigger: WatchTrigger | CatchUpTrigger | SourceTrigger },
+    live: () => boolean,
+  ): Promise<Job | undefined> {
+    const { trigger } = job;
+    const events =
+      trigger.type === "source"
+        ? []
+        : trigger.type === "watch"
+          ? [trigger.event]
+          : trigger.events.map(({ event }) => event);
+    const inputs =
+      trigger.type === "source"
+        ? [{ source: { provider: trigger.watch.provider, text: trigger.text } }]
+        : events.map((event) => ({ event }));
     // Checked as non-null by the caller.
     const classifier = trigger.watch.classifier as NonNullable<
       EventWatch["classifier"]
     >;
     const kinds = trigger.type === "source" ? [] : trigger.watch.kinds;
-    const outcomes = Promise.all(
+    const results = await Promise.all(
       inputs.map((input) =>
         this.classify(runner, agent, classifier, kinds, input, live).catch(
           (error) => {
@@ -4375,54 +5141,33 @@ export class AgentRunners {
         ),
       ),
     );
-    const previous = runner.classified;
-    runner.classified = (async () => {
-      try {
-        await previous;
-        const results = await outcomes;
-        if (!sameRunner()) return;
-        unreserve();
-        // Cancelled with wake_cancel while its classifier ran.
-        if (this.cancelled.has(job)) return;
-        if (trigger.type === "watch" || trigger.type === "source") {
-          const [result] = results;
-          if (result)
-            this.enqueue(runner, {
-              ...job,
-              trigger: { ...trigger, classifier: result },
-            });
-          return;
-        }
-        const passed = events.flatMap((event, index) => {
-          const result = results[index];
-          return result ? [{ event, classifier: result }] : [];
-        });
-        if (passed.length)
-          this.enqueue(runner, {
-            ...job,
-            trigger: { ...trigger, events: passed },
-          });
-      } finally {
-        unreserve();
-        if (trigger.type === "source") {
-          this.sourceJobs.delete(job);
-          const object = job.matched?.object;
-          if (object && !live()) this.failedSources.add(object);
-          if (
-            object &&
-            sourceCompleted(this.host.record(agent.key).sourceRuns, object)
-          )
-            await this.completeSource(
-              agent.key,
-              object,
-              job.matched?.revision,
-            ).catch((error) =>
-              console.warn("Attention source completion was not saved", error),
-            );
-        }
-      }
-    })();
-    return true;
+    if (trigger.type === "watch" || trigger.type === "source") {
+      const [result] = results;
+      return result
+        ? { ...job, trigger: { ...trigger, classifier: result } }
+        : undefined;
+    }
+    const passed = events.flatMap((event, index) => {
+      const result = results[index];
+      return result ? [{ event, classifier: result }] : [];
+    });
+    return passed.length
+      ? { ...job, trigger: { ...trigger, events: passed } }
+      : undefined;
+  }
+  /** Lets a source's run complete once no job of it is deciding. */
+  private async settleSource(agent: Agent, job: Job, live: () => boolean) {
+    this.sourceJobs.delete(job);
+    const object = job.matched?.object;
+    if (object && !live()) this.failedSources.add(object);
+    if (
+      object &&
+      sourceCompleted(this.host.record(agent.key).sourceRuns, object)
+    )
+      await this.completeSource(agent.key, object, job.matched?.revision).catch(
+        (error) =>
+          console.warn("Attention source completion was not saved", error),
+      );
   }
   /** The classifier's outcome for one event, or undefined when it does not
    * pass or should no longer be acted on. */
@@ -5142,8 +5887,15 @@ export class AgentRunners {
     const timers = this.dueTimers(runner, agent);
     wakes.push(...timers.filter((wake) => wake.state === "queued"));
     // One whose run ended has its result discarded: it never runs.
-    for (const [job, { live }] of runner.classifyingJobs)
-      if (live()) add(job, "held", "Its watch's classifier is checking it.");
+    for (const [job, { live, holder }] of runner.classifyingJobs)
+      if (live())
+        add(
+          job,
+          "held",
+          holder === "controller"
+            ? "The agent's controller is deciding it."
+            : "Its watch's classifier is checking it.",
+        );
     for (const { jobs } of runner.waiting.values())
       for (const job of jobs)
         add(job, "held", "Waits for its watch to finish catching up.");
@@ -5452,6 +6204,7 @@ export class AgentRunners {
       runner.mentioned.set(job.trigger.event.id, job.trigger.event.created_at);
       if (job.startupContext === undefined)
         job.startupContext = job.trigger.resumed ? null : {};
+      if (!job.trigger.resumed) this.arrived(job);
     }
     // However it comes back, a mention runs once at a time.
     if (
@@ -5478,14 +6231,7 @@ export class AgentRunners {
       )
     ) {
       if (capacity === "defer") return false;
-      if (runner.activityClaimed) {
-        this.showWork(runner, job);
-        job.work?.finish({
-          ok: false,
-          error:
-            "Agent is busy and could not queue this request. Try again when it finishes.",
-        });
-      }
+      this.endWithoutTurn(runner, job, BUSY_ERROR);
       console.warn(
         `Agent ${this.host.agent(runner.key)?.name} dropped an event`,
       );
@@ -5511,10 +6257,44 @@ export class AgentRunners {
     const resumed = runner.queues.mention.flatMap(({ trigger }) =>
       trigger.type === "mention" && trigger.resumed ? [trigger.event.id] : [],
     );
-    for (const job of [...runner.queues.mention])
+    for (const job of [...runner.queues.mention]) {
       job.guardedWake?.drop("unavailable");
+      // Dropped, it no longer shows as waiting work.
+      job.work?.remove();
+    }
     runner.queues.mention.length = 0;
+    runner.retrying.clear();
     if (forget && resumed.length) this.unmark(runner.key, resumed);
+  }
+
+  /** The retry in flight for `job`'s message, if any, ended: it started,
+   * was dropped, or will never queue. */
+  private retryDone(runner: Runner, job: Job) {
+    const { trigger } = job;
+    const event =
+      trigger.type === "mention"
+        ? trigger.event
+        : trigger.type === "plugin" || trigger.type === "attention"
+          ? wakeAnchor(trigger)
+          : undefined;
+    if (event) runner.retrying.delete(event.id);
+  }
+  /** Ends a request that starts no turn, with `error` or done: its row
+   * finishes, as when a turn for it ends, so what waits on the message
+   * (queued Solo follow-ups) goes on. Only a copy that holds the agent
+   * shows it. */
+  private endWithoutTurn(
+    runner: Runner,
+    job: Job,
+    error?: string,
+    /** Custody this copy holds for it: as last claimed, which a decision's
+     * own claim updates before any drain marks this copy's activity. */
+    held = !!runner.asked && runner.mayHold,
+  ) {
+    this.retryDone(runner, job);
+    if (!held) return;
+    this.showWork(runner, job);
+    job.work?.finish(error ? { ok: false, error } : { ok: true });
   }
 
   private showWork(runner: Runner, job: Job, destination?: ConversationWake) {
@@ -5596,7 +6376,11 @@ export class AgentRunners {
               throw new Error(
                 "The agent is busy and could not retry this request",
               );
-            const queued = this.enqueue(runner, {
+            // One retry at a time: a second click starts nothing more while
+            // the first is placed or waits.
+            if (runner.retrying.has(event.id))
+              throw new Error("This request is already retrying");
+            const retry: Job = {
               trigger:
                 trigger.type === "mention"
                   ? { type: "mention", event: trigger.event }
@@ -5605,9 +6389,31 @@ export class AgentRunners {
               ...(job.channelId ? { channelId: job.channelId } : {}),
               ...(job.nativePlacement ? { nativePlacement: true } : {}),
               ...(job.note ? { note: job.note } : {}),
+              ...(job.warnings ? { warnings: job.warnings } : {}),
               ...(job.placed ? { placed: job.placed } : {}),
-            });
-            if (queued && trigger.type === "mention")
+              ...(job.delivered ? { delivered: true as const } : {}),
+              ...(job.recovered ? { recovered: true as const } : {}),
+            };
+            runner.retrying.add(event.id);
+            // Placed as when it first came: a live mention through its
+            // controller, behind those still deciding; one a plugin
+            // delivered keeps its place without asking (`queueMention`).
+            const agent = this.host.ready(runner.key);
+            const placed =
+              trigger.type !== "mention" || !agent
+                ? this.enqueue(runner, retry)
+                : job.delivered || job.recovered
+                  ? this.queueMention(runner, agent, retry)
+                  : this.submit(runner, agent, retry);
+            // Not placed (no room, or custody not yet confirmed): it can be
+            // retried again once it can be.
+            if (!placed) {
+              runner.retrying.delete(event.id);
+              throw new Error(
+                "The agent is busy and could not retry this request",
+              );
+            }
+            if (trigger.type === "mention")
               this.retried(runner.key, trigger.event.id);
           }
         : undefined,
@@ -5708,6 +6514,13 @@ export class AgentRunners {
   }
   /** The job a free lane starts next, taken from its queue; its `job` is
    * undefined when the one taken is no longer current. */
+  /** A mention taken from its queue to start: any retry of it is over. */
+  private dequeued(runner: Runner, agent: Agent, job: Job) {
+    this.retryDone(runner, job);
+    return this.askInstead(runner, agent, job)
+      ? undefined
+      : this.current(runner, agent, job);
+  }
   private next(
     runner: Runner,
     agent: Agent,
@@ -5717,9 +6530,7 @@ export class AgentRunners {
       const job = mention.shift() as Job;
       return {
         lane: "mention",
-        job: this.askInstead(runner, agent, job)
-          ? undefined
-          : this.current(runner, agent, job),
+        job: this.dequeued(runner, agent, job),
       };
     }
     const attention = runner.busy.size - (runner.busy.has("mention") ? 1 : 0);
@@ -6118,9 +6929,23 @@ export class AgentRunners {
       signal.throwIfAborted();
       // The turn's own notes: they go with this delivery, wherever the
       // harness keys its conversation, and never to another request.
-      const notes = job.placed
-        ? (job.placed.notes ?? [])
-        : [job.note, asked.note].filter((text): text is string => !!text);
+      const notes = [
+        ...(job.placed
+          ? (job.placed.notes ?? [])
+          : [...(job.warnings ?? []), job.note, asked.note]),
+        job.instruction,
+      ].filter((text): text is string => !!text);
+      // A recovered request's saved notes may hold an instruction an earlier
+      // attempt already carried out. A harness that resumes its own turns
+      // says so on the resumed turn (RESUMED_PROMPT); its retries, and every
+      // turn given to a harness that doesn't (one a switch handed it), are
+      // told here. Given with this delivery only, never saved with the turn,
+      // so it doesn't pile up across interruptions.
+      const reminded =
+        job.recovered &&
+        !(trigger.type === "mention" && trigger.resumed && runner.type?.resumes)
+          ? [...notes, RECOVERED_RETRY_NOTE]
+          : notes;
       // Where the turn lives, decided once here for every harness: they take
       // their session, context and default `send` target from it. Left to
       // the harness (`turnOf`, by the same rule) when the channel's kind
@@ -6170,7 +6995,9 @@ export class AgentRunners {
           : undefined;
       signal.throwIfAborted();
       const turnHandle =
-        notes.length || startup ? withNotes(handle, notes, startup) : handle;
+        reminded.length || startup
+          ? withNotes(handle, reminded, startup)
+          : handle;
       // The gateway's context names the conversation the turn moved to.
       const routed =
         placement && routing.gateway
@@ -6349,7 +7176,21 @@ export class AgentRunners {
               )
                 return { ok: false, error: "The reminder was not handed off" };
               woke();
-              return runOnce({ delivery, key, signal, prompt });
+              return runOnce({
+                delivery,
+                key,
+                signal,
+                // A standalone turn runs on its prompt alone: its notes,
+                // such as what its controller already did, go in it.
+                prompt: notes.length
+                  ? async () => {
+                      const text = await prompt();
+                      return (
+                        text && [text, ...notes.map(unframed)].join("\n\n")
+                      );
+                    }
+                  : prompt,
+              });
             }),
           type.title,
         ),
@@ -6798,7 +7639,9 @@ export class AgentRunners {
       ? {
           key: runner.key,
           id: mentionId,
-          order: resumed ? (this.requests.get(at)?.order ?? 0) : startedAt,
+          order: resumed
+            ? (this.requests.get(at)?.order ?? 0)
+            : (job.order ?? startedAt),
           channel,
           conversation: undefined,
           state: "working",
@@ -7006,6 +7849,8 @@ export class AgentRunners {
   /** `lost` unless custody is only uncertain, as when a claim failed. */
   private claimed(runner: Runner, held: boolean, lost = !held) {
     const before = this.runs(runner.key);
+    // Decisions begun before a change of custody end through `lostTo`, the
+    // end of their runs, or their own read of the saved choice.
     runner.mayHold = held;
     runner.asked = true;
     runner.custodyUnknown = !held && !lost;

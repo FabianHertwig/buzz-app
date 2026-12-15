@@ -18,6 +18,7 @@ import type {
   SidebarAssignmentIntent,
   SidebarPreferences,
 } from "../relay/sidebar-preferences";
+import type { AgentController, ControllerDecision } from "./controller";
 import { watchPulls } from "../../bundled/github/watcher";
 import type { PullStates } from "../../bundled/github/pull-states";
 import type { AddedTool } from "../../buzz-mcp/session-tools";
@@ -99,6 +100,7 @@ import {
   type Agents,
   type AgentHandle,
   type AgentSession,
+  agentControllers,
   agentRestartControls,
   AgentsService,
   type AgentType,
@@ -13022,6 +13024,62 @@ it("runs once per matching watch, and passes a classifier watch it cannot classi
   expect(triggers[1]).not.toHaveProperty("interest");
 });
 
+it("drops a classified wake once another copy is confirmed to hold the agent", async () => {
+  const jev = fakeJev();
+  let first!: (result: DecisionResult) => void;
+  jev.decide.mockImplementationOnce(
+    () => new Promise((resolve) => (first = resolve)),
+  );
+  const { service, run, emit, native } = await setup({ jev });
+  await service.create({ type: "example/echo", name: "Echo" });
+  await service.save(bot, { attentionEnabled: true });
+  await service.save(bot, {
+    attention: {
+      "watch/channel": null,
+      "watch/classified": {
+        type: "event",
+        interest_id: "default",
+        enabled: true,
+        since: 1,
+        channels: "all",
+        kinds: [],
+        classifier: {
+          questions: {
+            deploy: {
+              question: "Is it about a deploy?",
+              true: "It is",
+              false: "It is not",
+              threshold: 0.5,
+            },
+          },
+        },
+      },
+    },
+  });
+  // The second passes its classifier first and waits its turn behind the
+  // first.
+  emit({ events: [deploy("a"), deploy("b")] });
+  await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledTimes(2));
+  // Another copy is confirmed to hold the agent; then this one again.
+  native.claim.mockResolvedValueOnce(false);
+  emit({
+    events: [
+      event("m", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(native.claim).toHaveBeenCalled());
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  first(yes);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(run).not.toHaveBeenCalled();
+});
+
 /** The community of the agent `classifiedAgent` makes. */
 const agentRelay = "wss://relay.example.test";
 /** Native TypeSafe: the saved key, and the answers the test sets. */
@@ -13093,6 +13151,464 @@ async function classifiedAgent(jev: FakeJev, kinds: readonly number[] = [9]) {
   if (!typesafe) throw new Error("no TypeSafe key");
   return { ...harness, typesafe: typesafe.for(agentRelay) };
 }
+
+it("classifies wakes its controller passed on side by side, then applies them in order", async () => {
+  const jev = fakeJev();
+  const app = await classifiedAgent(jev);
+  await vi.waitFor(() =>
+    expect(app.service.classifier(agentRelay)).toBe("available"),
+  );
+  const answers: ((result: DecisionResult) => void)[] = [];
+  jev.decide.mockImplementation(
+    () => new Promise((resolve) => answers.push(resolve)),
+  );
+  agentControllers(app.service).add({
+    id: "test.controller",
+    title: "T",
+    route: () => ({ type: "default" }),
+  });
+  await app.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+  app.emit({
+    events: [
+      event("a", { content: "deploy a", created_at: 101 }),
+      event("b", { content: "deploy b", created_at: 102 }),
+    ],
+  });
+  // Both classify at once, not one after the other.
+  await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledTimes(2));
+  answers[1]?.(yes);
+  answers[0]?.(yes);
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+  expect(
+    app.run.mock.calls.map(
+      ([delivery]) =>
+        (delivery.trigger as { event?: RelayEvent }).event?.content,
+    ),
+  ).toEqual(["deploy a", "deploy b"]);
+});
+
+/** `classifiedAgent` set to a controller that answers `route`. */
+async function controlledClassifiedAgent(
+  route: (input: { trigger: Trigger }) => unknown,
+) {
+  const jev = fakeJev();
+  const app = await classifiedAgent(jev);
+  await vi.waitFor(() =>
+    expect(app.service.classifier(agentRelay)).toBe("available"),
+  );
+  const answers: ((result: DecisionResult) => void)[] = [];
+  jev.decide.mockImplementation(
+    () => new Promise((resolve) => answers.push(resolve)),
+  );
+  agentControllers(app.service).add({
+    id: "test.controller",
+    title: "T",
+    route: route as never,
+  });
+  await app.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+  return { ...app, jev, answers };
+}
+const contentOf = (trigger: Trigger) =>
+  (trigger as { event?: RelayEvent }).event?.content;
+
+it("gives a wake the host's turn when its acted controller lost its say while it classified", async () => {
+  const app = await controlledClassifiedAgent((({
+    trigger,
+    acted,
+  }: {
+    trigger: Trigger;
+    acted?: (name: string) => void;
+  }) => {
+    if (trigger.type === "mention") return { type: "default" };
+    acted?.("send");
+    return { type: "default" };
+  }) as never);
+  app.emit({ events: [event("a", { content: "deploy a", created_at: 101 })] });
+  await vi.waitFor(() => expect(app.jev.decide).toHaveBeenCalledTimes(1));
+  // Chosen again while it classifies: the controller's say ends.
+  await app.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+  // The classifier rejects it; the host's turn still runs, with the warning.
+  app.answers[0]?.(answered(0.1));
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  expect(
+    (app.run.mock.calls[0]?.[0].agent.notes?.(channel) ?? []).join("\n"),
+  ).toMatch(/calling send/);
+});
+
+it("keeps the id a wake was listed with once its classifier passes it", async () => {
+  const app = await controlledClassifiedAgent(({ trigger }) =>
+    contentOf(trigger) === "deploy a" ? { type: "turn" } : { type: "default" },
+  );
+  let finish = () => {};
+  app.run.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  app.emit({ events: [event("a", { content: "deploy a", created_at: 101 })] });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  const attention = app.run.mock.calls[0]?.[0].agent.attention;
+  if (!attention) throw new Error("No attention handle");
+  app.emit({ events: [event("b", { content: "deploy b", created_at: 102 })] });
+  await vi.waitFor(() => expect(app.jev.decide).toHaveBeenCalledTimes(1));
+  const held = attention.wakes().wakes.find((wake) => wake.state === "held");
+  expect(held).toBeDefined();
+  app.answers[0]?.(yes);
+  // Passed, it waits behind the first turn under the id it was listed with.
+  await vi.waitFor(() =>
+    expect(
+      attention.wakes().wakes.find((wake) => wake.id === held?.id)?.state,
+    ).toBe("queued"),
+  );
+  attention.cancelWake(held?.id ?? "");
+  finish();
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(app.run).toHaveBeenCalledTimes(1);
+});
+
+it("drops queued wakes once a mention's claim confirms another copy holds the agent", async () => {
+  const app = await controlledClassifiedAgent(({ trigger }) =>
+    contentOf(trigger) === "deploy a" ? { type: "turn" } : { type: "default" },
+  );
+  let finish = () => {};
+  app.run.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  app.emit({ events: [event("a", { content: "deploy a", created_at: 101 })] });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  const attention = app.run.mock.calls[0]?.[0].agent.attention;
+  if (!attention) throw new Error("No attention handle");
+  app.emit({ events: [event("b", { content: "deploy b", created_at: 102 })] });
+  await vi.waitFor(() => expect(app.jev.decide).toHaveBeenCalledTimes(1));
+  app.answers[0]?.(yes);
+  await vi.waitFor(() =>
+    expect(
+      attention.wakes().wakes.some((wake) => wake.state === "queued"),
+    ).toBe(true),
+  );
+  // A new mention's claim, not drain's, confirms another copy holds it.
+  app.native.claim.mockResolvedValueOnce(false);
+  app.emit({
+    events: [
+      event("m", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() =>
+    expect(app.native.claim.mock.results.length).toBeGreaterThan(0),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // Held again once the first turn ends: what the other copy may have run
+  // doesn't run here too.
+  finish();
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(app.run).toHaveBeenCalledTimes(1);
+});
+
+it("stops showing a queued mention dropped when another copy is confirmed to hold the agent", async () => {
+  const app = await controlledClassifiedAgent(() => ({ type: "default" }));
+  const mentioning = (id: string) =>
+    event(id, {
+      pubkey: viewer,
+      tags: [
+        ["h", channel],
+        ["p", bot],
+      ],
+    });
+  let finish = () => {};
+  app.run.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  app.emit({ events: [mentioning("a")] });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  // The second waits behind the first, shown as waiting work.
+  app.emit({ events: [mentioning("b")] });
+  const shown = () =>
+    app.activity.reader.work().filter((row) => row.messageId.startsWith("b"));
+  await vi.waitFor(() => expect(shown()).toHaveLength(1));
+  // A third mention's claim confirms another copy holds the agent.
+  const claims = app.native.claim.mock.calls.length;
+  app.native.claim.mockResolvedValueOnce(false);
+  app.emit({ events: [mentioning("c")] });
+  await vi.waitFor(() =>
+    expect(app.native.claim.mock.calls.length).toBeGreaterThan(claims),
+  );
+  await settle();
+  finish();
+  await settle();
+  // Dropped, it no longer shows, and never runs here.
+  expect(shown()).toEqual([]);
+  expect(app.run).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a cancelled wake's classifier calls counted until they settle", async () => {
+  let answerA!: (decision: { type: "drop" }) => void;
+  const app = await controlledClassifiedAgent(({ trigger }) =>
+    trigger.type === "mention"
+      ? { type: "turn" }
+      : contentOf(trigger) === "deploy a"
+        ? new Promise((resolve) => (answerA = resolve))
+        : { type: "default" },
+  );
+  app.emit({
+    events: [
+      event("hi", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  const attention = app.run.mock.calls[0]?.[0].agent.attention;
+  if (!attention) throw new Error("No attention handle");
+  app.emit({
+    events: [
+      event("a", { content: "deploy a", created_at: 101 }),
+      event("b", { content: "deploy b", created_at: 102 }),
+    ],
+  });
+  // B answered `default` and its classifier call went out; A still decides.
+  await vi.waitFor(() => expect(app.jev.decide).toHaveBeenCalledTimes(1));
+  const b = attention
+    .wakes()
+    .wakes.filter((wake) => wake.state === "held")
+    .at(-1);
+  attention.cancelWake(b?.id ?? "");
+  answerA({ type: "drop" });
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // B's call is still out: it keeps its place.
+  expect(agentRestartControls(app.service).hasPendingWork()).toBe(true);
+  app.answers[0]?.(yes);
+  await vi.waitFor(() =>
+    expect(agentRestartControls(app.service).hasPendingWork()).toBe(false),
+  );
+});
+
+it("keeps a plugin's delivered mention behind one its controller still decides", async () => {
+  let answer!: (decision: { type: "turn" }) => void;
+  const app = await controlledClassifiedAgent(({ trigger }) =>
+    trigger.type === "mention"
+      ? new Promise((resolve) => (answer = resolve))
+      : { type: "default" },
+  );
+  let deliver!: NonNullable<Agents["deliverMention"]>;
+  await app.ctx
+    .extend({ pluginOwner: { id: "router", revision: "one" } })
+    .plugin((plugin) => {
+      const bound = plugin.agents.deliverMention;
+      if (!bound) throw new Error("Expected deliverMention");
+      deliver = bound.bind(plugin.agents);
+    })
+    .await();
+  app.emit({
+    events: [
+      event("a", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(answer).toBeDefined());
+  const followUp = {
+    ...eventDto(message(author, channel, "follow-up", nowSeconds())),
+    pubkey: viewer,
+  };
+  proven.add(followUp);
+  await expect(deliver(bot, followUp)).resolves.toEqual({
+    status: "delivered",
+  });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  // The follow-up waits for the request it follows.
+  expect(app.run).not.toHaveBeenCalled();
+  answer({ type: "turn" });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+  expect(
+    app.run.mock.calls.map(([delivery]) => contentOf(delivery.trigger)),
+  ).toEqual(["hello a", "follow-up"]);
+});
+
+it("ends a delivered mention with no room behind its controller's decisions with the busy error", async () => {
+  const pending: ((decision: { type: "drop"; reason: string }) => void)[] = [];
+  let asks = 0;
+  const app = await controlledClassifiedAgent(({ trigger }) => {
+    if (trigger.type !== "mention") return { type: "default" };
+    asks += 1;
+    return new Promise((resolve) => pending.push(resolve));
+  });
+  let deliver!: NonNullable<Agents["deliverMention"]>;
+  await app.ctx
+    .extend({ pluginOwner: { id: "router", revision: "one" } })
+    .plugin((plugin) => {
+      const bound = plugin.agents.deliverMention;
+      if (!bound) throw new Error("Expected deliverMention");
+      deliver = bound.bind(plugin.agents);
+    })
+    .await();
+  // Every mention slot holds a decision.
+  app.emit({
+    events: Array.from({ length: 40 }, (_, i) =>
+      event(`h${i}`, {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ),
+  });
+  await settle();
+  const followUp = {
+    ...eventDto(message(author, channel, "follow-up", nowSeconds())),
+    pubkey: viewer,
+  };
+  proven.add(followUp);
+  await expect(deliver(bot, followUp)).resolves.toEqual({
+    status: "dropped",
+    reason: "busy",
+  });
+  // Ended with an error, so what waits on it goes on.
+  const row = app.activity.reader
+    .work()
+    .find((item) => item.messageId === followUp.id);
+  expect(row?.state).toBe("error");
+  // Room again, its Retry waits its turn behind the decisions, never asked
+  // of the controller.
+  pending[0]?.({ type: "drop", reason: "Not for me." });
+  await settle();
+  const asked = asks;
+  if (!row) throw new Error("No row");
+  await app.activity.reader.retry?.({
+    scope: row.scope,
+    agent: row.agent,
+    messageId: row.messageId,
+  });
+  await settle();
+  expect(asks).toBe(asked);
+  expect(app.run).not.toHaveBeenCalled();
+});
+
+it("keeps the id a classified wake was listed with while it waited behind another", async () => {
+  const jev = fakeJev();
+  const app = await classifiedAgent(jev);
+  await vi.waitFor(() =>
+    expect(app.service.classifier(agentRelay)).toBe("available"),
+  );
+  app.emit({
+    events: [
+      event("hi", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(1));
+  const attention = app.run.mock.calls[0]?.[0].agent.attention;
+  if (!attention) throw new Error("No attention handle");
+  let passA!: (result: DecisionResult) => void;
+  jev.decide
+    .mockImplementationOnce(() => new Promise((resolve) => (passA = resolve)))
+    .mockResolvedValueOnce(yes);
+  let finish = () => {};
+  app.run.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  app.emit({
+    events: [
+      event("a", { content: "deploy a", created_at: 101 }),
+      event("b", { content: "deploy b", created_at: 102 }),
+    ],
+  });
+  await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledTimes(2));
+  await settle();
+  // B passed first and waits behind A, listed.
+  const b = attention
+    .wakes()
+    .wakes.filter((wake) => wake.state === "held")
+    .at(-1);
+  expect(b).toBeDefined();
+  passA(yes);
+  await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+  // A runs; B waits in the queue under the id it was listed with.
+  attention.cancelWake(b?.id ?? "");
+  finish();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(app.run).toHaveBeenCalledTimes(2);
+});
+
+it("drops a delivered mention waiting behind a decision once another copy takes the agent", async () => {
+  let grant!: (held: boolean) => void;
+  const app = await controlledClassifiedAgent(() => ({ type: "turn" }));
+  let deliver!: NonNullable<Agents["deliverMention"]>;
+  await app.ctx
+    .extend({ pluginOwner: { id: "router", revision: "one" } })
+    .plugin((plugin) => {
+      const bound = plugin.agents.deliverMention;
+      if (!bound) throw new Error("Expected deliverMention");
+      deliver = bound.bind(plugin.agents);
+    })
+    .await();
+  // The first mention's claim waits; the follow-up waits behind it.
+  app.native.claim.mockImplementationOnce(
+    () => new Promise<boolean>((resolve) => (grant = resolve)),
+  );
+  app.emit({
+    events: [
+      event("a", {
+        pubkey: viewer,
+        tags: [
+          ["h", channel],
+          ["p", bot],
+        ],
+      }),
+    ],
+  });
+  await vi.waitFor(() => expect(grant).toBeDefined());
+  const followUp = {
+    ...eventDto(message(author, channel, "follow-up", nowSeconds())),
+    pubkey: viewer,
+  };
+  proven.add(followUp);
+  await expect(deliver(bot, followUp)).resolves.toEqual({
+    status: "delivered",
+  });
+  // Another copy holds it: that copy runs both.
+  grant(false);
+  await settle();
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  app.native.claim.mockResolvedValue(true);
+  app.emit({ events: [] });
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  expect(app.run.mock.calls.map(([d]) => contentOf(d.trigger))).not.toContain(
+    "follow-up",
+  );
+});
 
 it("delivers a message its watch's classifier turned down, or one it still classifies, as a plugin's mention, and runs it once", async () => {
   const jev = fakeJev();
@@ -15149,6 +15665,106 @@ describe("a turn closing or reloading the app stopped", () => {
         },
       );
 
+      /** Has a controller that answers `route` decide the agent's wakes. */
+      const decidedBy = async (
+        app: Awaited<ReturnType<typeof setup>>,
+        route: AgentController["route"],
+      ) => {
+        agentControllers(app.service).add({
+          id: "test.controller",
+          title: "Test",
+          route,
+        });
+        await app.ctx
+          .extend({
+            pluginOwner: bundledOwner({
+              id: "buzz.watching",
+              revision: "bundled",
+            }),
+          })
+          .agents.setController?.(bot, "test.controller");
+      };
+
+      it("asks when the newer request still waits for its controller", async () => {
+        const { app, ask, offered } = await open(true);
+        const random = vi.spyOn(Math, "random").mockReturnValue(0);
+        try {
+          flap(app);
+          const first = await ask("Echo, deploy");
+          app.run.mockImplementation(done);
+          let answer = (_: ControllerDecision) => {};
+          await decidedBy(
+            app,
+            () => new Promise((resolve) => (answer = resolve)),
+          );
+          await vi.advanceTimersByTimeAsync(RELAY_STEADY_MS - 2_000);
+          await ask("Echo, do not deploy", bot, first.id);
+          // Saved too, for a restart before it is decided.
+          expect(held(app.storage)).toContain(first.id);
+          await vi.advanceTimersByTimeAsync(5_000);
+          expect(runs(app)).toEqual(["Echo, deploy"]);
+          expect(offered()).toEqual(["Echo"]);
+          answer({ type: "turn" });
+          await vi.advanceTimersByTimeAsync(STEADY);
+          expect(runs(app)).toEqual(["Echo, deploy", "Echo, do not deploy"]);
+        } finally {
+          random.mockRestore();
+        }
+      });
+
+      it.each([
+        ["asks", "handled", "there", true],
+        ["asks", "drop", "there", true],
+        ["resumes", "handled", "elsewhere", false],
+      ] as const)(
+        "%s when its controller answers %s to a newer request %s",
+        async (_, type, _where, there) => {
+          const { app, ask, offered } = await open(true);
+          flap(app);
+          const first = await ask("Echo, deploy");
+          app.run.mockImplementation(done);
+          await decidedBy(app, () => ({ type }));
+          await ask("Echo, do not deploy", bot, there ? first.id : undefined);
+          expect(held(app.storage).includes(first.id)).toBe(there);
+          await vi.advanceTimersByTimeAsync(STEADY + 1_000);
+          expect(runs(app)).toEqual([
+            "Echo, deploy",
+            ...(there ? [] : ["Echo, deploy (resumed)"]),
+          ]);
+          expect(offered()).toEqual(there ? ["Echo"] : []);
+        },
+      );
+
+      it.each(["handled", "drop"] as const)(
+        "asks when its controller answered %s to a newer request before the older one began",
+        async (type) => {
+          const { app, ask, offered } = await open(true);
+          await decidedBy(app, ({ trigger }) => ({
+            type:
+              trigger.type === "mention" &&
+              trigger.event.content.includes("do not")
+                ? type
+                : "turn",
+          }));
+          let handed = () => {};
+          app.run.mockImplementationOnce(
+            () => new Promise<void>((resolve) => (handed = resolve)),
+          );
+          await ask("Echo, elsewhere");
+          const first = await ask("Echo, deploy");
+          await ask("Echo, do not deploy", bot, first.id);
+          expect(runs(app)).toEqual(["Echo, elsewhere"]);
+          flap(app);
+          handed();
+          await vi.advanceTimersByTimeAsync(1_000);
+          expect(runs(app)).toEqual(["Echo, elsewhere", "Echo, deploy"]);
+          app.run.mockImplementation(done);
+          await vi.advanceTimersByTimeAsync(STEADY + 1_000);
+          expect(runs(app)).toEqual(["Echo, elsewhere", "Echo, deploy"]);
+          expect(offered()).toEqual(["Echo"]);
+        },
+      );
+
       it.each([
         ["asks when a newer request ran", "ran"],
         ["asks when a newer request was still queued", "queued"],
@@ -15876,6 +16492,43 @@ describe("a turn closing or reloading the app stopped", () => {
       ]);
       expect(readInterrupted(app.storage)).toEqual({});
     });
+
+    it.each(["drop", "handled"] as const)(
+      "never resumes a turn a lost connection cut off once its retry's controller answers %s",
+      async (type) => {
+        const { app, ask, offered } = await open(true);
+        app.live({ status: "retrying" });
+        app.live({ status: "connected" });
+        await ask();
+        expect(
+          Object.keys(readInterrupted(app.storage)[bot] ?? {}),
+        ).toHaveLength(1);
+        const route = vi.fn(() => ({ type }));
+        agentControllers(app.service).add({
+          id: "test.controller",
+          title: "Test",
+          route,
+        });
+        await app.ctx
+          .extend({
+            pluginOwner: bundledOwner({
+              id: "buzz.watching",
+              revision: "bundled",
+            }),
+          })
+          .agents.setController?.(bot, "test.controller");
+        const [row] = app.activity.reader.work();
+        if (!row) throw new Error("No work is shown");
+        app.activity.reader.retry?.(row);
+        await vi.advanceTimersByTimeAsync(100);
+        expect(route).toHaveBeenCalledOnce();
+        // Settled: nothing is left saved for this copy or a restart to resume.
+        expect(readInterrupted(app.storage)).toEqual({});
+        await vi.advanceTimersByTimeAsync(STEADY + 1_000);
+        expect(app.run).toHaveBeenCalledOnce();
+        expect(offered()).toEqual([]);
+      },
+    );
 
     it.each([
       ["finds it", false],
@@ -17127,6 +17780,96 @@ describe("a turn closing or reloading the app stopped", () => {
     expect(delivery?.agent.notes?.(channel)).toEqual(["Answer up top."]);
   });
 
+  it("tells a harness that can't resume its own turns to check before repeating, on the first Resume after a switch", async () => {
+    const asked = mention();
+    const storage = memoryStorage();
+    await writeInterrupted(storage, bot, {
+      [asked.id]: {
+        channel,
+        switched: true,
+        mention: {
+          placement: { topLevel: true },
+          notes: ["Send the confirmation now."],
+        },
+      },
+    });
+    // No `resumes`: like Pi, it adds no RESUMED_PROMPT of its own.
+    const app = await setup({ storage, identities: [echo], history: [asked] });
+    let finish = () => {};
+    app.run.mockImplementationOnce(
+      ({ workingUntil }) =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+          workingUntil(working());
+        }),
+    );
+    app.service.resumeInterrupted();
+    await vi.waitFor(() => expect(app.run).toHaveBeenCalledOnce());
+    const notes = app.run.mock.calls[0]?.[0].agent.notes?.(channel) ?? [];
+    expect(notes[0]).toBe("Send the confirmation now.");
+    expect(notes.slice(1).join("\n")).toMatch(/check .* before repeating/i);
+    finish();
+  });
+
+  it("retries a mention a harness switch left to Resume without asking its controller", async () => {
+    const asked = mention();
+    const storage = memoryStorage();
+    // Stopped by a harness switch, with a controller's instruction among its
+    // saved notes; its origin may have been a plugin's delivery.
+    await writeInterrupted(storage, bot, {
+      [asked.id]: {
+        channel,
+        switched: true,
+        mention: {
+          placement: { topLevel: true },
+          notes: ["Send the confirmation now."],
+        },
+      },
+    });
+    const app = await setup({
+      storage,
+      identities: [echo],
+      resumes: true,
+      history: [asked],
+    });
+    const route = vi.fn(() => ({ type: "drop", reason: "Not for me." }));
+    agentControllers(app.service).add({
+      id: "test.controller",
+      title: "T",
+      route: route as never,
+    });
+    await app.ctx
+      .extend({
+        pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+      })
+      .agents.setController?.(bot, "test.controller");
+    app.run.mockRejectedValueOnce(new Error("failed"));
+    app.service.resumeInterrupted();
+    const row = () =>
+      app.activity.reader.work().find((work) => work.messageId === asked.id);
+    await vi.waitFor(() => expect(row()?.state).toBe("error"));
+    // A harness that resumes its own turns says so itself (RESUMED_PROMPT):
+    // the first Resume gets no second reminder.
+    expect(app.run.mock.calls[0]?.[0].agent.notes?.(channel)).toEqual([
+      "Send the confirmation now.",
+    ]);
+    const failed = row();
+    if (!failed) throw new Error("No row");
+    await app.activity.reader.retry?.({
+      scope: failed.scope,
+      agent: failed.agent,
+      messageId: failed.messageId,
+    });
+    // Not dropped, and no new controller warning beside the saved notes.
+    await vi.waitFor(() => expect(app.run).toHaveBeenCalledTimes(2));
+    expect(route).not.toHaveBeenCalled();
+    const notes = app.run.mock.calls[1]?.[0].agent.notes?.(channel) ?? [];
+    expect(notes[0]).toBe("Send the confirmation now.");
+    // The saved instruction may have run already: the retry is told to
+    // check before repeating it.
+    expect(notes.slice(1).join("\n")).toMatch(/check .* before repeating/i);
+  });
+
   it("retains the saved placement and notes when a switch stops Resume during startup", async () => {
     const asked = mention();
     const placement = { root: "a".repeat(64) };
@@ -18338,6 +19081,73 @@ it("takes the next page's cursor from the relay's events, not a local one older 
     await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(1));
     await settle();
     expect(heard(run)).toEqual(Array.from({ length: 20 }, (_, i) => `m${i}`));
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("drops live events held during catch-up once another copy is confirmed to hold the agent", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  try {
+    const { service, run, session, history, emit, recover, native } =
+      await setup({ identities: [echo] });
+    const now = nowSeconds();
+    await service.save(bot, {
+      attentionEnabled: true,
+      attention: { ...chat, "watch/channel": null },
+    });
+    await settle();
+    vi.setSystemTime((now + 200) * 1000);
+    history.push(posted("old", now + 100));
+    const read = vi.mocked(session.readRemote);
+    const original = read.getMockImplementation() as NonNullable<
+      ReturnType<typeof read.getMockImplementation>
+    >;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    let held = false;
+    read.mockImplementation(async (filters, options) => {
+      if (filters[0]?.kinds?.includes(9) && !filters[0]["#p"] && !held) {
+        held = true;
+        // A live match arrives while the page is held.
+        emit({ events: [event("livex", { created_at: now + 199 })] });
+        await gate;
+      }
+      return original(filters, options);
+    });
+    recover();
+    await vi.waitFor(() => expect(held).toBe(true));
+    await settle();
+    // A mention's claim confirms another copy holds the agent, which may
+    // handle that live event; then this copy holds it again.
+    native.claim.mockResolvedValueOnce(false);
+    emit({
+      events: [
+        event("m", {
+          pubkey: viewer,
+          tags: [
+            ["h", channel],
+            ["p", bot],
+          ],
+        }),
+      ],
+    });
+    await vi.waitFor(() =>
+      expect(native.claim.mock.results.length).toBeGreaterThan(0),
+    );
+    await settle();
+    release();
+    await settle();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const contents = run.mock.calls.flatMap(([input]) => {
+      const { trigger } = input as { trigger: Trigger };
+      return trigger.type === "catch-up"
+        ? trigger.events.map(({ event }) => event.id)
+        : "event" in trigger
+          ? [trigger.event.id]
+          : [];
+    });
+    expect(contents.some((id) => id.startsWith("livex"))).toBe(false);
   } finally {
     vi.useRealTimers();
   }
@@ -25542,6 +26352,7 @@ async function relayAttentionSetup(
      * now on the relay. */
     storage?: AgentStore;
     history?: RelayEvent[];
+    jev?: FakeJev;
   } = {},
 ) {
   const relayKey = generateSecretKey();
@@ -25590,6 +26401,7 @@ async function relayAttentionSetup(
   const f = await setup({
     storage,
     ...(options.history && { history: options.history }),
+    ...(options.jev && { jev: options.jev }),
     identities: [
       {
         pubkey: bot,
@@ -25878,6 +26690,225 @@ it("runs nothing from a relay agent removed from its attention channel", async (
   // Nothing runs, and nothing waits for a set either.
   expect(f.service.find(bot)?.attentionEnabled).toBe(false);
   expect(f.service.find(bot)?.attentionPending).toBeUndefined();
+});
+
+it("keeps a wake its controller decides through a relay resync", async () => {
+  const f = await relayAttentionSetup({ enabled: true });
+  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+  await f.seed("watch/chat", chat["watch/chat"]);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/chat"]).toBeDefined(),
+  );
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionEnabled).toBe(true),
+  );
+  let answer!: (decision: { type: "turn" }) => void;
+  const route = vi.fn(
+    () => new Promise<{ type: "turn" }>((resolve) => (answer = resolve)),
+  );
+  agentControllers(f.service).add({ id: "test.controller", title: "T", route });
+  await f.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(route).toHaveBeenCalledTimes(1));
+  // The set is read again: Attention stops for a moment, then runs again
+  // with the same watch.
+  f.unsync();
+  f.resync();
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionPending).toBe(true),
+  );
+  f.sync();
+  await vi.waitFor(
+    () => expect(f.service.find(bot)?.attentionEnabled).toBe(true),
+    { timeout: 3_000 },
+  );
+  answer({ type: "turn" });
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+});
+
+/** A relay agent with one watch, set to a controller that answers `route`. */
+async function controlledRelayAgent(
+  route: (input: { trigger: Trigger }) => unknown,
+  watch: object = chat["watch/chat"],
+  jev?: FakeJev,
+) {
+  const f = await relayAttentionSetup({ enabled: true, ...(jev && { jev }) });
+  await f.seed("interest/default", { type: "interest", instructions: "Hi." });
+  await f.seed("watch/chat", watch as AttentionValue);
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attention["watch/chat"]).toBeDefined(),
+  );
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionEnabled).toBe(true),
+  );
+  const routed = vi.fn(route);
+  agentControllers(f.service).add({
+    id: "test.controller",
+    title: "T",
+    route: routed as never,
+  });
+  await f.ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+  /** Reads the agent's set again, as after a resync: Attention waits. */
+  const reread = async () => {
+    f.unsync();
+    f.resync();
+    await vi.waitFor(() =>
+      expect(f.service.find(bot)?.attentionPending).toBe(true),
+    );
+  };
+  const reload = async () => {
+    f.sync();
+    await vi.waitFor(
+      () => expect(f.service.find(bot)?.attentionEnabled).toBe(true),
+      { timeout: 3_000 },
+    );
+  };
+  return { ...f, routed, reread, reload };
+}
+
+it("keeps a wake whose controller answers while its set is read again", async () => {
+  let answer!: (decision: { type: "turn" }) => void;
+  const f = await controlledRelayAgent(
+    () => new Promise((resolve) => (answer = resolve)),
+  );
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(1));
+  await f.reread();
+  answer({ type: "turn" });
+  await settle();
+  await f.reload();
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+});
+
+it("keeps a wake whose custody is answered while its set is read again", async () => {
+  const f = await controlledRelayAgent(() => ({ type: "turn" }));
+  let grant!: (held: boolean) => void;
+  f.native.claim.mockImplementationOnce(
+    () => new Promise<boolean>((resolve) => (grant = resolve)),
+  );
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(grant).toBeDefined());
+  await f.reread();
+  grant(true);
+  await settle();
+  await f.reload();
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+});
+
+it("keeps a wake its classifier checks while its set is read again", async () => {
+  const jev = fakeJev();
+  let pass!: (result: DecisionResult) => void;
+  jev.decide.mockImplementation(
+    () => new Promise((resolve) => (pass = resolve)),
+  );
+  const f = await controlledRelayAgent(
+    () => ({ type: "default" }),
+    {
+      ...chat["watch/chat"],
+      classifier: {
+        questions: {
+          deploy: { question: "Is it about a deploy?", threshold: 0.5 },
+        },
+      },
+    },
+    jev,
+  );
+  await vi.waitFor(() =>
+    expect(f.service.classifier(agentRelay)).toBe("available"),
+  );
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(jev.decide).toHaveBeenCalledTimes(1));
+  await f.reread();
+  pass(yes);
+  await settle();
+  await f.reload();
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+});
+
+it("keeps a wake whose classifier's custody is answered while its set is read again", async () => {
+  const jev = fakeJev();
+  const f = await controlledRelayAgent(
+    () => ({ type: "default" }),
+    {
+      ...chat["watch/chat"],
+      classifier: {
+        questions: {
+          deploy: { question: "Is it about a deploy?", threshold: 0.5 },
+        },
+      },
+    },
+    jev,
+  );
+  await vi.waitFor(() =>
+    expect(f.service.classifier(agentRelay)).toBe("available"),
+  );
+  // The decision's claim answers; the classifier's waits.
+  let grant!: (held: boolean) => void;
+  f.native.claim
+    .mockImplementationOnce(async () => true)
+    .mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (grant = resolve)),
+    );
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(grant).toBeDefined());
+  await f.reread();
+  grant(true);
+  await settle();
+  await f.reload();
+  await vi.waitFor(() => expect(f.run).toHaveBeenCalledTimes(1));
+});
+
+it("lets go of every decided wake within one time limit, not one after another", async () => {
+  const answers: ((decision: { type: "turn" }) => void)[] = [];
+  const f = await controlledRelayAgent(
+    () => new Promise((resolve) => answers.push(resolve)),
+  );
+  f.emit({
+    events: [
+      event("w1", { content: "deploy 1", created_at: 101 }),
+      event("w2", { content: "deploy 2", created_at: 102 }),
+    ],
+  });
+  await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(2));
+  await f.reread();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    for (const answer of answers) answer({ type: "turn" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(agentRestartControls(f.service).hasPendingWork()).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(agentRestartControls(f.service).hasPendingWork()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("lets go of a decided wake whose set stays unread past the decision time limit", async () => {
+  let answer!: (decision: { type: "turn" }) => void;
+  const f = await controlledRelayAgent(
+    () => new Promise((resolve) => (answer = resolve)),
+  );
+  f.emit({ events: [event("w", { content: "deploy" })] });
+  await vi.waitFor(() => expect(f.routed).toHaveBeenCalledTimes(1));
+  await f.reread();
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    answer({ type: "turn" });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(agentRestartControls(f.service).hasPendingWork()).toBe(true);
+    await vi.advanceTimersByTimeAsync(31_000);
+    expect(agentRestartControls(f.service).hasPendingWork()).toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("waits for a new set after a relay resync, then runs again", async () => {

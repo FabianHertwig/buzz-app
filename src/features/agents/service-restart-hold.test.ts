@@ -1,7 +1,8 @@
 // What an unattended restart sees of local agents' work: turns working and
 // jobs queued before they start, and a hold that keeps queued jobs waiting.
 import { afterAll, expect, it, vi } from "vitest";
-import { agentRestartControls } from "./service";
+import { bundledOwner } from "../../plugins/provenance";
+import { agentControllers, agentRestartControls } from "./service";
 import { setup } from "./service-setup";
 import { bot, channel, event, viewer } from "./service-testing";
 
@@ -64,4 +65,25 @@ it("keeps queued work waiting while starts are held, and starts it on release", 
   await vi.waitFor(() =>
     expect(agentRestartControls(service).hasPendingWork()).toBe(false),
   );
+});
+
+it("counts a mention its controller is deciding as pending work", async () => {
+  const { service, ctx, emit } = await setup();
+  await service.create({ type: "example/echo", name: "Echo" });
+  const route = vi.fn(() => new Promise<never>(() => {}));
+  agentControllers(service).add({
+    id: "test.controller",
+    title: "Test",
+    route,
+  });
+  await ctx
+    .extend({
+      pluginOwner: bundledOwner({ id: "buzz.watching", revision: "bundled" }),
+    })
+    .agents.setController?.(bot, "test.controller");
+
+  emit({ events: [mention("m")], channelId: channel });
+  await vi.waitFor(() => expect(route).toHaveBeenCalled());
+  // Heard and checkpointed, but in no queue: a restart now would lose it.
+  expect(agentRestartControls(service).hasPendingWork()).toBe(true);
 });
