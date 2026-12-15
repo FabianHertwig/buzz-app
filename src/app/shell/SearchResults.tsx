@@ -1385,6 +1385,7 @@ export function SearchResults({
                   session.media,
                 ),
                 shape: isAgent ? ("squircle" as const) : ("circle" as const),
+                person: { pubkey, presence: session.presence },
               },
               isAgent,
               run: () => {
@@ -2086,6 +2087,7 @@ export function SearchResults({
       avatar: {
         src: avatarMedia(person.picture, session.media),
         shape: person.agent ? "squircle" : "circle",
+        person: { pubkey: person.pubkey, presence: session.presence },
       },
       score,
       ...(!newSession && unreadBadge(dm)),
