@@ -1,6 +1,6 @@
 import { agentSigner } from "./agent-signer";
 import type { Signer } from "../features/relay/transport";
-import type { AgentStore } from "./agent-store";
+import { type AgentStore, RollbackFailed } from "./agent-store";
 import type { PairedBatch } from "./pairing-payload";
 
 /** How long one profile publish may take: all of a batch's run at once, well
@@ -102,6 +102,10 @@ async function publish(
       });
     }),
   );
-  await Promise.all(batch.agents.map((agent) => store.remove(agent.pubkey)));
+  await Promise.all(
+    batch.agents.map((agent) => store.remove(agent.pubkey)),
+  ).catch(() => {
+    throw new RollbackFailed("A failed publish couldn't delete its agents");
+  });
   throw failed.reason;
 }

@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
 import { expect, it, vi } from "vitest";
-import { AgentStore } from "./agent-store";
+import { AgentStore, RollbackFailed } from "./agent-store";
 import type { PairedBatch } from "./pairing-payload";
 import { acceptBatch } from "./profiles";
 
@@ -79,4 +79,18 @@ it("test_one_refused_profile_removes_the_whole_batch", async () => {
   expect(
     sent.filter((event) => event.pubkey === paired.agents[1]?.pubkey),
   ).toHaveLength(1);
+});
+
+it("test_failed_rollback_after_refused_profile_is_unknown", async () => {
+  const agents = await store();
+  const paired = batch();
+  vi.spyOn(agents, "remove").mockRejectedValue(new Error("disk"));
+  await expect(
+    acceptBatch(
+      paired,
+      agents,
+      "https://relay.test",
+      relay(paired.agents[1]?.pubkey),
+    ),
+  ).rejects.toBeInstanceOf(RollbackFailed);
 });
