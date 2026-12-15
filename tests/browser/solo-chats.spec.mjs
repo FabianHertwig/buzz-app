@@ -159,7 +159,7 @@ test.describe("Berd-style Solo project organization", () => {
     // Stable identity: after reload an unread count joins the accessible label.
     const row = sidebar.locator(`[data-solo-destination-id="${id}"]`);
     await row.click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page
       .getByRole("menuitem", { name: "Create new…", exact: true })
       .click();
@@ -217,7 +217,7 @@ test.describe("Berd-style Solo project organization", () => {
 
     const beta = sidebar.getByRole("button", { name: "Beta", exact: true });
     await beta.click({ button: "right" });
-    await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+    await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
     await page
       .getByRole("menuitemradio", { name: "Work", exact: true })
       .click();
@@ -346,7 +346,7 @@ test("dragging a chat between a workspace and Solo saves and reloads like Move t
   }
   await page.clock.install();
   await chat("Alpha").click({ button: "right" });
-  await page.getByRole("menuitem", { name: "Move to…", exact: true }).hover();
+  await page.getByRole("menuitem", { name: "Move to", exact: true }).hover();
   await page
     .getByRole("menuitem", { name: "Create new…", exact: true })
     .click();

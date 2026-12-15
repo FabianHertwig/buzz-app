@@ -667,6 +667,16 @@ fn ready(manager: &Manager, catalog: Catalog) -> InstallationResult {
             }
         });
     }
+    // Each listed plugin's source is read at most hourly; the catalog's next read shows
+    // an update it applied.
+    if manager.same_source_updates_due(&catalog) {
+        let manager = manager.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            if let Err(error) = manager.apply_same_source_updates() {
+                eprintln!("Could not apply automatic plugin updates: {error}");
+            }
+        });
+    }
     InstallationResult::Ready {
         managed,
         catalog,
@@ -708,8 +718,13 @@ async fn with_manager<T: Send + 'static>(
 #[tauri::command]
 async fn plugin_catalog(
     manager: tauri::State<'_, PluginManager>,
+    in_use: Option<Vec<String>>,
 ) -> Result<InstallationResult, String> {
     with_manager(manager, |m| {
+        // The app reads the catalog every second, so the plugins it names stay current.
+        if let Some(in_use) = in_use {
+            m.hold_same_source_updates(in_use.into_iter().collect());
+        }
         Ok(match m.catalog() {
             Ok(catalog) => ready(&m, catalog),
             Err(reason) => InstallationResult::Recovery {
@@ -728,7 +743,7 @@ async fn plugin_managed_refresh(
     if let Ok(m) = &manager.0 {
         packaged_plugins::refresh(m).await;
     }
-    plugin_catalog(manager).await
+    plugin_catalog(manager, None).await
 }
 #[tauri::command]
 async fn plugin_change(
