@@ -4231,9 +4231,11 @@ function Composer({
         recipients.includes(id),
       );
       // Alone with agents, the toolbar keeps the agents; the next draft starts empty.
-      const next = routing
-        ? mentionDraft("")
-        : rememberedMentions(session, captured, recipients);
+      const nextDraft = () =>
+        routing
+          ? mentionDraft("")
+          : rememberedMentions(session, captured, recipients);
+      let next = nextDraft();
       // Only agents this message still addresses are asked for a model or effort.
       const addressedNow = sessionTargets(recipients);
       let sentPicks: MentionPicks = Object.fromEntries(
@@ -4257,6 +4259,7 @@ function Composer({
           Object.entries(sentPicks).filter(([key]) => addressed.includes(key)),
         );
         tuned = Object.keys(sentPicks).length > 0;
+        next = nextDraft();
       };
       const linkedChats = chatLinkIds(
         content,
