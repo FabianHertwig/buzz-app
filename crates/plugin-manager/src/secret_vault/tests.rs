@@ -713,7 +713,7 @@ fn failed_completion_steps_keep_the_intent_for_an_idempotent_retry() {
 }
 
 #[test]
-fn signing_out_one_identity_or_erasing_everything_stays_in_its_home_and_location() {
+fn signing_out_one_identity_stays_in_its_home_and_erasing_everything_in_its_location() {
     let f = fixture();
     f.save(&api(), VALUE).unwrap();
     f.vault.save(B, &f.profile, PLUGIN, &api(), VALUE).unwrap();
@@ -727,15 +727,17 @@ fn signing_out_one_identity_or_erasing_everything_stays_in_its_home_and_location
         .save(A, &f.profile, PLUGIN, &api(), VALUE)
         .unwrap();
     let other_home = home_id(&f.dir.path().join("other")).unwrap();
-    Vault::open(other_home, f.custodian.clone(), f.keys.clone(), 0)
+    Vault::open(other_home.clone(), f.custodian.clone(), f.keys.clone(), 0)
         .save(A, &f.profile, PLUGIN, &api(), VALUE)
         .unwrap();
+    let other_home = account(&other_home, f.custodian.id(), A);
     let b = f.keys.item(&f.account(B));
     f.custodian
         .retire_owner(f.keys.as_ref(), &f.home, A)
         .unwrap();
     assert!(!f.keys.has(&f.account(A)));
     assert_eq!(f.keys.item(&f.account(B)), b);
+    assert!(f.keys.has(&other_home));
     f.save(&api(), VALUE).unwrap();
     // An account that isn't an identity's is never deleted.
     let stray = format!("{}not-a-viewer", prefix(&f.home, f.custodian.id()));
@@ -743,16 +745,18 @@ fn signing_out_one_identity_or_erasing_everything_stays_in_its_home_and_location
     // A failure doesn't stop the rest and is reported.
     f.keys.refuse(&f.account(B), StoreError::Denied);
     assert_eq!(
-        f.custodian.remove_all(f.keys.as_ref(), &f.home),
+        f.custodian.remove_all(f.keys.as_ref()),
         Err(Error::Store(StoreError::Denied))
     );
     assert!(!f.keys.has(&f.account(A)));
     assert!(f.keys.has(&f.account(B)));
+    // An erase covers every plugin home used here.
+    assert!(!f.keys.has(&other_home));
     f.keys.refuse.lock().unwrap().clear();
-    f.custodian.remove_all(f.keys.as_ref(), &f.home).unwrap();
+    f.custodian.remove_all(f.keys.as_ref()).unwrap();
     assert!(!f.keys.has(&f.account(B)));
     assert!(f.keys.has(&stray));
-    assert_eq!(f.keys.items.lock().unwrap().len(), 3);
+    assert_eq!(f.keys.items.lock().unwrap().len(), 2);
 }
 
 #[test]

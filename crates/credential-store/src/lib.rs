@@ -377,6 +377,8 @@ pub fn list(service: &str, prefix: &str) -> Result<Vec<String>> {
 
 /// The accounts saved under `service` that start with `prefix`. Reads only
 /// the items' attributes, never a value, so a locked collection stays locked.
+/// A locked item can hide its account; one that does is `Denied`, never
+/// skipped, so a caller can't take the list for complete.
 #[cfg(all(not(test), target_os = "linux"))]
 pub fn list(service: &str, prefix: &str) -> Result<Vec<String>> {
     use dbus_secret_service::{EncryptionType, SecretService};
@@ -392,6 +394,8 @@ pub fn list(service: &str, prefix: &str) -> Result<Vec<String>> {
             if account.starts_with(prefix) {
                 accounts.push(account);
             }
+        } else if item.is_locked().map_err(unavailable)? {
+            return Err(Error::Denied);
         }
     }
     // Another collection may hold the same name.

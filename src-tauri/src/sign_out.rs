@@ -756,8 +756,9 @@ impl Startup<'_> {
 }
 
 /// Delete `owner`'s saved credentials for the plugin home `home` at `slot`, or
-/// every identity's when none. One that can't be deleted is owed before the
-/// sign-out's record goes: it stays unavailable and every launch retries.
+/// every identity's under every plugin home when none. One that can't be
+/// deleted is owed before the sign-out's record goes: it stays unavailable
+/// and every launch retries.
 /// Returns what to tell the user, if anything.
 fn remove_credentials(
     slot: &secret_vault::Custodian,
@@ -767,7 +768,7 @@ fn remove_credentials(
 ) -> Option<&'static str> {
     let removed = match owner {
         Some(owner) => slot.retire_owner(keys, home, owner),
-        None => slot.remove_all(keys, home),
+        None => slot.remove_all(keys),
     };
     let error = removed.err()?;
     eprintln!("buzz: saved plugin credentials couldn't be removed: {error:?}");
