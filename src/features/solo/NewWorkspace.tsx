@@ -46,14 +46,17 @@ export function NewWorkspace({
   onCreated,
   finalFocus,
   moveConversation = false,
+  noun = "workspace",
 }: {
   finalFocus?: ComponentProps<typeof Dialog>["finalFocus"];
   session: RelaySession;
   create(project: SidebarSectionDraft): Promise<unknown>;
   moveConversation?: boolean;
+  noun?: "workspace" | "section";
   close(): void;
   onCreated?(id: string): void | Promise<void>;
 }) {
+  const label = noun === "section" ? "Section" : "Workspace";
   const [id] = useState(() => crypto.randomUUID());
   const [name, setName] = useState("");
   const [icon, setIcon] = useState("");
@@ -142,7 +145,7 @@ export function NewWorkspace({
         await session.channelKit.refresh();
         const state = session.channelKit.snapshot();
         if (state.status !== "ready")
-          throw new Error(state.error ?? "Workspace defaults are unavailable.");
+          throw new Error(state.error ?? `${label} defaults are unavailable.`);
         const existing = state.entries.find(
           (entry) =>
             entry.record.value.type === "template" &&
@@ -155,7 +158,7 @@ export function NewWorkspace({
         ) {
           setConflict(true);
           throw new Error(
-            "Workspace defaults changed. Close this dialog and review Workspace settings.",
+            `${label} defaults changed. Close this dialog and review Workspace settings.`,
           );
         }
         if (!existing)
@@ -175,7 +178,7 @@ export function NewWorkspace({
       setError(
         reason instanceof Error
           ? reason.message
-          : "Workspace could not be created. Try again.",
+          : `${label} could not be created. Try again.`,
       );
     } finally {
       pending.current = false;
@@ -207,7 +210,7 @@ export function NewWorkspace({
       preventClose={busy}
       // A partly created workspace keeps its retry state; never drop it on a stray click.
       dismissOnOutsideClick={false}
-      title={moveConversation ? "Move to new workspace" : "New workspace"}
+      title={moveConversation ? "Move to new workspace" : `New ${noun}`}
       description="Set defaults for new conversations."
       height="stable-tall"
       initialFocus={input}
@@ -320,7 +323,7 @@ export function NewWorkspace({
         {error && <p role="alert">{error}</p>}
         {!writable && !busy && (
           <>
-            <p role="status">Saved workspace preferences are unavailable.</p>
+            <p role="status">Saved {noun} preferences are unavailable.</p>
             <Button onClick={() => void preferences.refresh()}>
               Retry preferences
             </Button>
@@ -329,7 +332,7 @@ export function NewWorkspace({
       </form>
       {confirmDiscard && (
         <DiscardChanges
-          description="Your new workspace has unsaved changes."
+          description={`Your new ${noun} has unsaved changes.`}
           onKeep={() => setConfirmDiscard(false)}
           onDiscard={() => setOpen(false)}
         />

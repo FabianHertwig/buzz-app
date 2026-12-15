@@ -21,9 +21,15 @@ import type { ProfileQueries } from "./profile-directory";
 
 export const DEFAULT_TEMPORARY_CHANNEL_TTL_SECONDS = 7 * 24 * 60 * 60;
 
+const soloChatLabels = (named: boolean, extra: readonly string[] = []) => [
+  SOLO_LABEL,
+  ...(named ? [SOLO_NAMED_LABEL] : []),
+  ...extra,
+];
+
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
-/** A Solo start that made no chat: the relay refused its create, or the
+/** A start that made no chat: the relay refused its create, or the
  * relay has no record of it once its delivery attempts ran out. */
 export class ChatNotStarted extends Error {}
 
@@ -684,7 +690,7 @@ export function createChannelWrites(
           event.id === agents?.profiles?.event?.(key)?.id,
       );
   }
-  /** Solo chats this device is starting, until they can take events. */
+  /** Chats this device is starting, until they can take events. */
   const starts = new Map<string, Promise<void>>();
   const adminSetups = new Map<string, Promise<void>>();
   /** Publication retries also call this after reload. The create's local
@@ -875,13 +881,12 @@ export function createChannelWrites(
       named = false,
       members: readonly string[] = [],
       active?: () => boolean,
-      labels: readonly string[] = [],
+      labels: readonly string[] = soloChatLabels(named),
       recovery?: OutboxRecovery,
     ) {
       writer();
       identifier(id);
-      // Solo is a channel label, so a relay without NIP-CL cannot hold one.
-      if (!channelIdentity) throw channelIdentityUnsupported();
+      if (labels.length && !channelIdentity) throw channelIdentityUnsupported();
       if (!title.trim() || [...title].length > 120)
         throw new Error("Use a session title between 1 and 120 characters.");
       if (
@@ -901,11 +906,7 @@ export function createChannelWrites(
             ["visibility", "private"],
             ["channel_type", "stream"],
             ...(ttlSeconds !== undefined ? [["ttl", String(ttlSeconds)]] : []),
-            ...channelLabelTags([
-              SOLO_LABEL,
-              ...(named ? [SOLO_NAMED_LABEL] : []),
-              ...labels,
-            ]),
+            ...channelLabelTags(labels),
             ...[...new Set(members)].map((key) => ["p", key]),
           ],
         },
@@ -913,7 +914,7 @@ export function createChannelWrites(
         active,
       );
     },
-    /** Starts a Solo chat whose create names its `members`. It lists at once
+    /** Starts a private chat whose create names its `members`. It lists at once
      * as pending; `ready` settles once the relay OKs the create, which adds the
      * members (block/buzz#8421), and a background read then confirms the chat.
      * The chat's own events publish after `ready` (see `starting`). A refused
@@ -927,13 +928,20 @@ export function createChannelWrites(
       /** The chat's Canvas, and the work that saves it once the chat
        * exists; nothing waits for it, and a failure leaves a working chat. */
       setup?: { canvas: string; apply(): Promise<unknown> },
-      options?: {
-        labels?: readonly string[];
-        active?: () => boolean;
-        admins?: readonly string[];
-      },
+      options?: { active?: () => boolean } & (
+        | { channelType: "stream" }
+        | {
+            channelType?: "solo";
+            labels?: readonly string[];
+            admins?: readonly string[];
+          }
+      ),
     ) {
-      const recovery = soloAdminRecovery(id, members, options?.admins);
+      const stream = options?.channelType === "stream";
+      const labels = stream ? [] : soloChatLabels(named, options?.labels);
+      const recovery = stream
+        ? undefined
+        : soloAdminRecovery(id, members, options?.admins);
       if (recovery && (!adminWriter || !relayAuthor))
         throw new Error("This connection cannot set up chat admins.");
       const create = api.create(
@@ -943,18 +951,14 @@ export function createChannelWrites(
         named,
         members,
         options?.active,
-        options?.labels,
+        labels,
         recovery,
       );
       channels.start?.({
         id,
         name: title,
         members,
-        labels: [
-          SOLO_LABEL,
-          ...(named ? [SOLO_NAMED_LABEL] : []),
-          ...(options?.labels ?? []),
-        ],
+        labels,
         ttlSeconds,
       });
       // The relay adds the members in the create, so the chat takes events
@@ -965,13 +969,13 @@ export function createChannelWrites(
       const settled = setup
         ? ready.then(() =>
             setup.apply().catch((reason) => {
-              console.warn("Solo chat setup did not finish", reason);
+              console.warn("Chat setup did not finish", reason);
             }),
           )
         : ready;
       void ready.then(
         // Confirming the chat only ends its pending listing.
-        () => refresh(id).catch(() => {}),
+        () => refresh(id, {}, !stream).catch(() => {}),
         (error) => {
           if (!(error instanceof ChatNotStarted)) return;
           // A chat that was never made is gone, with everything sent in it.

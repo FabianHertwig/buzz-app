@@ -66,7 +66,7 @@ test("hosts a Solo region in one movable sidebar card with native workspace sele
   // Create a workspace via the global New menu and verify openWorkspace selects it in the card.
   await page.getByRole("button", { name: "New options", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New workspace", exact: true })
+    .getByRole("menuitem", { name: "New section", exact: true })
     .click();
   const dialog = page.getByRole("dialog");
   await dialog

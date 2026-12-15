@@ -540,12 +540,22 @@ function SoloDraftEditor({
         if (!mounted.current) return;
         if (!selectable())
           throw new Error(
-            "Solo chats can only use your available agents. Check mentions and workspace defaults.",
+            "Choose an available agent. Check mentions and workspace defaults.",
           );
       }
-      const admins = [
-        ...(await ownedSoloAgents(session.profiles, session.viewer, members)),
-      ];
+      // Only plugin-owned Solo regions use the Solo-specific Admin grant.
+      const startOptions = region
+        ? {
+            labels: [region],
+            admins: [
+              ...(await ownedSoloAgents(
+                session.profiles,
+                session.viewer,
+                members,
+              )),
+            ],
+          }
+        : { channelType: "stream" as const };
       if (!mounted.current) return;
       // Read at Send: the region's source may have stopped since.
       const regionOwner = () => {
@@ -654,7 +664,7 @@ function SoloDraftEditor({
               }
             : undefined,
           // Unguarded, so a restart can retry it like any New chat.
-          { admins, ...(region ? { labels: [region] } : {}) },
+          startOptions,
         );
       } catch (reason) {
         if (startKey) writeView(scope, startKey, null);

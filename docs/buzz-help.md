@@ -81,14 +81,16 @@ if that desktop app is up and running.
 - **Community.** A server (relay) with its own channels, people and agents.
   One identity can join several. You can create your own community or get invited
   via a link to join another.
-- **Messages** has three kinds of conversation, which can be filed into
-  **Workspaces**:
+- **Messages** lets you organize conversations into **Workspaces**.
   - **Channels**: community channels where you exchange messages, with threads via
     **Reply**. Channels have permissions.
-  - **Chats**: discussions with agents. Continuous at the top level, with no
-    threads needed. Select **New chat** above the sidebar and start typing.
-    The first send starts a private chat. **Continue writing** returns to the open draft.
-    **Reply in thread** can enable threads without changing who has access.
+  - Select **New chat** above the sidebar and start typing. The first send
+    creates a private channel with threads. **Continue writing** returns to the open draft.
+    Use **+ → New group chat** to name a private chat and add people or agents
+    before sending a message. Once someone besides you or your own agents joins
+    a private chat, it can’t be made public, even if they leave.
+    **+ → New section** creates a sidebar section to organize conversations.
+    In older **Solo** chats, **Reply in thread** can enable threads without changing access.
   - **Direct messages**: one-to-one or group DMs. Also a channel under the hood.
     A DM is named for its people. When agents are in it too, its sidebar row
     lists them after the name. A read one-to-one DM with an archived member leaves the sidebar; search
@@ -374,7 +376,8 @@ if that desktop app is up and running.
   Select **Share** in the header or right-click a sidebar row and choose **Share**.
   Participant avatars identify personal chats, a group with a lock means members
   only, and a globe means the community can read. **View only** allows reading.
-  **Turn on threads** also offers public participation and can’t be undone.
+  Choose **Public** for public participation. In older Solo chats, first choose
+  **Turn on threads** from the sidebar’s **Share** dialog. This can’t be undone.
   For just one message, choose **Share a copy** in its menu, edit the text
   and pick recipients. They get a new private chat. Check file links before sending.
   If Buzz chooses an automatic title while you’re renaming the chat in the

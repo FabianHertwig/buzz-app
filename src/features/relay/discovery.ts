@@ -290,7 +290,7 @@ export class DiscoveryState {
     if (accessible && !this.canAccess(id)) this.accessRevision++;
     return true;
   }
-  /** Lists a Solo chat this device is creating until the relay confirms it. */
+  /** Lists a chat this device is creating until the relay confirms it. */
   start(channel: ChannelSummary) {
     if (this.metadata.has(channel.id) || this.rosters.has(channel.id)) return;
     this.starting.set(channel.id, Object.freeze({ ...channel, pending: true }));
@@ -518,7 +518,8 @@ export class DiscoveryState {
     return !!event && event.tags.some(([name]) => name === "auto_join");
   }
   isSolo(id: string): boolean {
-    if (this.starting.has(id)) return true;
+    const pending = this.starting.get(id);
+    if (pending) return pending.channelType === "solo";
     const event = this.metadata.get(id);
     return !!event && soloChannelMetadata(event);
   }

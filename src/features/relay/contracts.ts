@@ -45,7 +45,7 @@ export type ChannelSummary = Readonly<{
    * stream last dropped: the channel may have turned private, so its saved
    * visibility grants no one reading. */
   metadataCached?: true;
-  /** A Solo chat this device is starting; the relay has not confirmed it yet. */
+  /** A chat this device is starting that the relay has yet to confirm. */
   pending?: true;
   /** Members-only channel omitted from directories (NIP-29 `hidden`), such as a DM. */
   hidden?: true;
@@ -441,7 +441,7 @@ export interface ChannelQueries {
     channelId: string,
     options?: ChannelReadOptions,
   ): Promise<boolean>;
-  /** Lists a Solo chat this device is creating, as `pending`, until the
+  /** Lists a chat this device is creating as `pending` until the
    * relay's signed metadata and roster for it arrive. It has no history to
    * read meanwhile. Local display and intent only; never saved. */
   start?(

@@ -259,7 +259,7 @@ test("Team offers empty-workspace creation with keyboard focus, emoji and confir
   await expect(created.locator("summary")).toHaveAccessibleName("Launch");
 });
 
-test("New options → New workspace keeps selected artwork centered at enlarged text", async ({
+test("New options → New section keeps selected artwork centered at enlarged text", async ({
   page,
   app,
 }) => {
@@ -282,9 +282,9 @@ test("New options → New workspace keeps selected artwork centered at enlarged 
     .click();
   await page.getByRole("button", { name: "New options", exact: true }).click();
   await page
-    .getByRole("menuitem", { name: "New workspace", exact: true })
+    .getByRole("menuitem", { name: "New section", exact: true })
     .click();
-  const dialog = page.getByRole("dialog", { name: "New workspace" });
+  const dialog = page.getByRole("dialog", { name: "New section" });
   const field = dialog.getByRole("textbox", { name: "Name" });
   await expect(field).toBeFocused();
   await expectIconCentered(dialog);

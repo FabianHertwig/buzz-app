@@ -80,7 +80,7 @@ function setup(id: string, deliveryTimeoutMs?: number) {
             metadata(relay, id, "Start", 1_700_000_000, [
               ["t", "stream"],
               ["private"],
-              ["t", SOLO_LABEL],
+              ...(stored?.tags.filter(([tag]) => tag === "t") ?? []),
             ]),
           ]
         : []),
@@ -186,69 +186,83 @@ function setup(id: string, deliveryTimeoutMs?: number) {
   };
 }
 
-it("a new chat's first message reaches its local agent at once and the relay right after the create", async () => {
-  const id = "55555555-5555-4555-8555-555555555555";
-  const h = setup(id);
-  await h.established();
-  const heard: RelayEvent[] = [];
-  h.session.subscribeLive((batch) => heard.push(...batch.events), {
-    replay: true,
-  });
-  const { ready } = h.session.channelWrites.start(id, "Start", [
-    h.agent.pubkey,
-  ]);
-  const listed = () =>
-    h.session.channels.list().channels.find((channel) => channel.id === id);
-  expect(listed()).toMatchObject({
-    channelType: "solo",
-    pending: true,
-    members: expect.arrayContaining([h.agent.pubkey]),
-  });
-  // It lists and opens before its metadata arrives, unlike a temporary room.
-  expect(listed()?.metadataPending).toBeUndefined();
-  expect(h.session.channels.get?.(id)?.metadataPending).toBeUndefined();
-  const message = h.session.messages.send(id, "@Agent go", [h.agent.pubkey]);
-  h.session.channels.ensure(id);
-  await vi.advanceTimersByTimeAsync(0);
-  // The open chat shows the message from here, with no history to read yet.
-  const window = () => h.session.channels.window(id);
-  const historyReads = () =>
-    h.query.mock.calls.filter(([filters]) =>
-      filters.some((filter) => filter["#h"]?.includes(id)),
-    ).length;
-  expect(window().status).toBe("ready");
-  expect(window().rows.map((row) => row.id)).toEqual([message]);
-  expect(historyReads()).toBe(0);
-  // Only the create is on its way; the agent already has the message.
-  expect(h.publish.mock.calls.map(([event]) => event.kind)).toEqual([9007]);
-  expect(h.publish.mock.calls[0]?.[0].tags).toContainEqual([
-    "p",
-    h.agent.pubkey,
-  ]);
-  expect(heard.map((event) => event.id)).toEqual([message]);
-  // Nor does its live tail, which the relay refuses until the chat exists.
-  await vi.advanceTimersByTimeAsync(1_000);
-  expect(h.liveReads(id)).toBe(0);
+it.each(["stream", "solo"] as const)(
+  "a new %s chat delivers the first message locally and publishes it after creation",
+  async (channelType) => {
+    const id = "55555555-5555-4555-8555-555555555555";
+    const h = setup(id);
+    await h.established();
+    const heard: RelayEvent[] = [];
+    h.session.subscribeLive((batch) => heard.push(...batch.events), {
+      replay: true,
+    });
+    const { ready } = h.session.channelWrites.start(
+      id,
+      "Start",
+      [h.agent.pubkey],
+      undefined,
+      false,
+      undefined,
+      { channelType },
+    );
+    const listed = () =>
+      h.session.channels.list().channels.find((channel) => channel.id === id);
+    expect(listed()).toMatchObject({
+      channelType,
+      pending: true,
+      private: true,
+      visibility: "private",
+      members: expect.arrayContaining([h.agent.pubkey]),
+    });
+    // It lists and opens before its metadata arrives, unlike a temporary room.
+    expect(listed()?.metadataPending).toBeUndefined();
+    expect(h.session.channels.get?.(id)?.metadataPending).toBeUndefined();
+    const message = h.session.messages.send(id, "@Agent go", [h.agent.pubkey]);
+    h.session.channels.ensure(id);
+    await vi.advanceTimersByTimeAsync(0);
+    // The open chat shows the message from here, with no history to read yet.
+    const window = () => h.session.channels.window(id);
+    const historyReads = () =>
+      h.query.mock.calls.filter(([filters]) =>
+        filters.some((filter) => filter["#h"]?.includes(id)),
+      ).length;
+    expect(window().status).toBe("ready");
+    expect(window().rows.map((row) => row.id)).toEqual([message]);
+    expect(historyReads()).toBe(0);
+    // Only the create is on its way; the agent already has the message.
+    expect(h.publish.mock.calls.map(([event]) => event.kind)).toEqual([9007]);
+    expect(h.publish.mock.calls[0]?.[0].tags).toContainEqual([
+      "p",
+      h.agent.pubkey,
+    ]);
+    expect(heard.map((event) => event.id)).toEqual([message]);
+    // Nor does its live tail, which the relay refuses until the chat exists.
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.liveReads(id)).toBe(0);
 
-  let settled = false;
-  void ready.then(() => {
-    settled = true;
-  });
-  h.release();
-  for (let step = 0; step < 40 && !settled; step++)
-    await vi.advanceTimersByTimeAsync(100);
-  expect(settled).toBe(true);
-  await vi.advanceTimersByTimeAsync(0);
-  expect(h.publish.mock.calls.map(([event]) => event.kind)).toEqual([9007, 9]);
-  expect(h.publish.mock.calls[1]?.[0].id).toBe(message);
-  expect(listed()?.pending).toBeUndefined();
-  // Once the relay has it, the open chat reads its history.
-  await vi.advanceTimersByTimeAsync(0);
-  expect(historyReads()).toBeGreaterThan(0);
-  await vi.advanceTimersByTimeAsync(1_000);
-  expect(h.liveReads(id)).toBeGreaterThan(0);
-  expect(listed()?.members).toContain(h.agent.pubkey);
-});
+    let settled = false;
+    void ready.then(() => {
+      settled = true;
+    });
+    h.release();
+    for (let step = 0; step < 40 && !settled; step++)
+      await vi.advanceTimersByTimeAsync(100);
+    expect(settled).toBe(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.publish.mock.calls.map(([event]) => event.kind)).toEqual([
+      9007, 9,
+    ]);
+    expect(h.publish.mock.calls[1]?.[0].id).toBe(message);
+    expect(listed()?.pending).toBeUndefined();
+    expect(listed()?.channelType).toBe(channelType);
+    // Once the relay has it, the open chat reads its history.
+    await vi.advanceTimersByTimeAsync(0);
+    expect(historyReads()).toBeGreaterThan(0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(h.liveReads(id)).toBeGreaterThan(0);
+    expect(listed()?.members).toContain(h.agent.pubkey);
+  },
+);
 
 it("a refused create drops the pending chat and everything sent in it", async () => {
   const id = "66666666-6666-4666-8666-666666666666";

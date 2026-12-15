@@ -203,7 +203,7 @@ export type Conversation = {
     /** The page's content as the first tab, beside conversations it opens;
      * absent until a plugin provides the tab workspace, as Channels does. */
     readonly Tabs?: ((props: PageTabsProps) => ReactNode) | undefined;
-    /** Native ordinary Solo New chat, when the host provides it. */
+    /** Native New chat, when the host provides it. Creates a private stream. */
     readonly NewChat?: ((props: NewChatProps) => ReactNode) | undefined;
     /** A permanent conversation with a side pane; supplied by Channels. */
     readonly Workspace?:

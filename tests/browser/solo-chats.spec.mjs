@@ -112,7 +112,7 @@ test("chat row menus open Share with the chat's people and restore focus", async
 
 test.describe("Berd-style Solo project organization", () => {
   test.use({ soloAgentNames: ["Owned Honey"] });
-  // Native editor identity and focus after menu dismissal require the real app.
+  // Native editor identity and focus after resuming a draft require the real app.
   test("New focuses its open draft and the saved row returns after leaving", async ({
     page,
     app,
@@ -122,10 +122,19 @@ test.describe("Berd-style Solo project organization", () => {
     const editor = page.locator('[data-new-chat-prompt] [role="textbox"]');
     await editor.fill("Keep this unsent idea");
     const original = await editor.elementHandle();
-    await page
-      .getByRole("button", { name: "New options", exact: true })
-      .click();
-    await page.getByRole("menuitem", { name: "New chat", exact: true }).click();
+    const options = page.getByRole("button", {
+      name: "New options",
+      exact: true,
+    });
+    await options.press("Enter");
+    await expect(page.getByRole("menu")).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(options).toBeFocused();
+    await page.keyboard.press("Shift+Tab");
+    await expect(
+      page.getByRole("button", { name: "Continue writing" }),
+    ).toBeFocused();
+    await page.keyboard.press("Enter");
     await expect(editor).toBeFocused();
     expect(
       await editor.evaluate((node, before) => node === before, original),

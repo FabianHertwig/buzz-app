@@ -35,7 +35,6 @@ export async function openPage(page, name, { connected = true } = {}) {
   await selectPage(page, name, { connected });
 }
 
-// The sidebar's floating New button hosts the New options menu.
 export async function newChat(page) {
   // The community switcher appears after local startup has replaced the launch view.
   await expect(
@@ -54,13 +53,10 @@ export async function newChat(page) {
     });
     if (await show.isVisible()) await show.click();
   }
-  const options = page.getByRole("button", {
-    name: "New options",
-    exact: true,
-  });
-  await options.focus();
-  await options.press("Enter");
-  await page.getByRole("menuitem", { name: "New chat", exact: true }).click();
+  await sidebar
+    .locator("[data-sidebar-creation]")
+    .getByRole("button", { name: /^(New chat|Continue writing)$/ })
+    .click();
 }
 
 // The agents-only composer pill's menu adds and removes agents, never the

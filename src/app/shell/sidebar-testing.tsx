@@ -3,7 +3,9 @@ import { useState, type ReactNode } from "react";
 import "@testing-library/jest-dom/vitest";
 import type { SidebarScope } from "../../features/channel-navigation/sidebar-scope-service";
 import { act, render } from "@testing-library/react";
-import { vi } from "vitest";
+import { onTestFinished, vi } from "vitest";
+import { Context } from "@deepseek-ai/cordis";
+import { CommandsService } from "../../features/commands/service";
 import { createRelaySession } from "../../features/relay/session";
 import type { RelaySession } from "../../features/relay/session";
 import { channelTyping } from "../../features/relay/use-channel-typing";
@@ -65,6 +67,11 @@ export function fixture(
     sidebarSections?: SidebarSections;
   } = {},
 ) {
+  const context = new Context();
+  const commands = new CommandsService(context);
+  onTestFinished(async () => {
+    await context.fiber.dispose();
+  });
   const owner = createRelaySession(host.transport ?? null);
   owners.push(owner);
   const base = owner.session;
@@ -280,6 +287,7 @@ export function fixture(
         <HandoffProbe />
         {combined ? (
           <SidebarCreationHost
+            commands={commands}
             relay={relay}
             navigator={navigator}
             agents={agents}
@@ -321,6 +329,7 @@ export function fixture(
   );
   const rendered = render(tree());
   return {
+    commands,
     session,
     relay,
     navigate(next: OpenTarget) {

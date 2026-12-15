@@ -1846,6 +1846,17 @@ export const test = base.extend({
         filter.authors?.includes(ownerAgent)
       )
         return ownerAgentProfile ? [ownerAgentProfile] : [];
+      // A completed directory browse is also the picker's local search pool.
+      if (
+        newChatCreation &&
+        filter.kinds?.includes(0) &&
+        filter.page &&
+        !filter.authors
+      )
+        return [...servedProfiles.values()].slice(
+          (filter.page - 1) * filter.limit,
+          filter.page * filter.limit,
+        );
       if (filter.kinds?.includes(0))
         return [
           ...[...servedProfiles.values()].filter((event) =>
@@ -2498,7 +2509,7 @@ export const test = base.extend({
                           ["d", id],
                           ["name", name],
                           ["t", "stream"],
-                          ["t", "buzz.solo"],
+                          ...event.tags.filter(([key]) => key === "t"),
                           ["private"],
                           ["P", viewer],
                         ],

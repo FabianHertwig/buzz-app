@@ -743,12 +743,18 @@ it.each([false, true])(
       f.navigate(target);
     });
     expect(screen.getAllByRole("button", { name: "New chat" })).toHaveLength(2);
-    await user.click(
-      screen.getByRole("button", {
-        name: combined ? "New options" : "New chat or workspace",
-      }),
-    );
-    await user.click(await screen.findByRole("menuitem", { name: "New chat" }));
+    if (combined) {
+      await user.click(
+        screen.getByRole("button", { name: "Continue writing" }),
+      );
+    } else {
+      await user.click(
+        screen.getByRole("button", { name: "New chat or workspace" }),
+      );
+      await user.click(
+        await screen.findByRole("menuitem", { name: "New chat" }),
+      );
+    }
     expect(f.open).toHaveBeenLastCalledWith(target);
     expect(readView(scope, "solo:project:work:settings", null)).toEqual(
       settings,

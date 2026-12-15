@@ -13,6 +13,7 @@ import { useRelayConnection } from "../../features/relay/react";
 import type { RelayData } from "../../features/relay/service";
 import type { RelaySession } from "../../features/relay/session";
 import { splitPartition } from "../../features/relay/partition";
+import { NewGroupChat } from "../../features/solo/NewGroupChat";
 import { NewWorkspace } from "../../features/solo/NewWorkspace";
 import { soloDraftInput } from "../../features/solo/SoloDraft";
 import { resumeSoloDraftTarget } from "../../features/channel-navigation/routes";
@@ -24,14 +25,12 @@ import {
   MenuPopup,
   MenuItem,
   MenuIcon,
-  MenuSeparator,
 } from "../../shared/design-system/ui/Menu";
 import {
-  ChatCircleIcon,
   FolderSimpleIcon,
-  HashIcon,
   PlusIcon,
   UserCircleIcon,
+  UsersIcon,
 } from "../../shared/design-system/icons";
 
 type Props = {
@@ -46,12 +45,13 @@ type Props = {
   commands?: Pick<CommandsService, "registerHost"> | undefined;
 };
 
-const actions = {
-  chat: { label: "New chat", icon: ChatCircleIcon },
-  channel: { label: "New channel", icon: HashIcon },
-  dm: { label: "New DM", icon: UserCircleIcon },
+const labels = {
+  chat: "New chat",
+  channel: "New channel",
+  dm: "New DM",
 } as const;
-type Action = keyof typeof actions;
+type Action = keyof typeof labels;
+const newSection = "New section";
 
 export function NewMenu(props: Props) {
   const connection = useRelayConnection(props.relay);
@@ -60,6 +60,7 @@ export function NewMenu(props: Props) {
       {...props}
       key={connection.scope ?? "disconnected"}
       session={connection.session}
+      online={connection.status === "ready"}
       available={connection.status === "ready" || !!connection.cached}
     />
   );
@@ -71,28 +72,34 @@ function ReadyNewMenu({
   agents,
   session,
   available,
+  online,
   triggerContainer,
   open,
   onOpenChange,
   commands,
-}: Props & { session: RelaySession; available: boolean }) {
+}: Props & { session: RelaySession; available: boolean; online: boolean }) {
   const preferences = useSidebarPreferences(session.sidebarPreferences);
   const scope = splitPartition(session.scope);
-  const [channelGroup, setChannelGroup] = useState<string>();
-  const [creatingWorkspace, setCreatingWorkspace] = useState(false);
+  const [creating, setCreating] = useState<
+    "channel" | "section" | "groupChat"
+  >();
+  const canCreateChat =
+    online &&
+    !!scope &&
+    scope.viewer === session.viewer &&
+    session.channelWrites.available;
   const caret = useRef<HTMLButtonElement>(null);
   const finalFocus = useRef<HTMLElement>(null);
-  const [draftFocus, setDraftFocus] = useState<HTMLElement | null>(null);
   const current = () => relay.snapshot().session === session;
   const disabled = (kind: Action) =>
     !available ||
     (kind === "channel" && !session.channelCreation.available) ||
     (kind === "dm" && !scope);
-  const run = (kind: Action, fromMenu: boolean) => {
+  const run = (kind: Action) => {
     if (!current() || disabled(kind)) return;
     finalFocus.current = caret.current;
     if (kind === "channel") {
-      setChannelGroup("");
+      setCreating("channel");
       return;
     }
     if (kind === "dm") {
@@ -105,37 +112,36 @@ function ReadyNewMenu({
     const destination = resumeSoloDraftTarget(session.scope, target);
     const input = destination === target ? soloDraftInput() : null;
     if (input) {
-      if (fromMenu) setDraftFocus(input);
-      else focusWithKeyboard(input);
+      focusWithKeyboard(input);
       return;
     }
     void navigator.open(destination);
   };
-  const startWorkspace = () => {
+  const startDialog = (dialog: "section" | "groupChat") => {
     if (!current()) return;
     finalFocus.current = caret.current;
-    setCreatingWorkspace(true);
+    setCreating(dialog);
   };
-  const latest = useRef({ run, disabled, startWorkspace, preferences });
-  latest.current = { run, disabled, startWorkspace, preferences };
+  const latest = useRef({ run, disabled, startDialog, preferences });
+  latest.current = { run, disabled, startDialog, preferences };
   useEffect(() => {
     if (!commands) return;
     const removes = [
       ...(["chat", "channel", "dm"] as const).map((kind) =>
         commands.registerHost({
           id: `new.${kind}`,
-          title: actions[kind].label,
+          title: labels[kind],
           forPlugins: true,
           when: () => !latest.current.disabled(kind),
-          run: () => latest.current.run(kind, false),
+          run: () => latest.current.run(kind),
         }),
       ),
       commands.registerHost({
         id: "new.workspace",
-        title: "New workspace",
+        title: newSection,
         forPlugins: true,
         when: () => !!latest.current.preferences.sectionCreationWritable,
-        run: () => latest.current.startWorkspace(),
+        run: () => latest.current.startDialog("section"),
       }),
     ];
     return () => {
@@ -154,9 +160,9 @@ function ReadyNewMenu({
       <Button
         variant="prominent"
         disabled={disabled("chat")}
-        onClick={() => run("chat", false)}
+        onClick={() => run("chat")}
       >
-        {resume ? "Continue writing" : "New chat"}
+        {resume ? "Continue writing" : labels.chat}
       </Button>
       <MenuTrigger
         render={
@@ -175,75 +181,71 @@ function ReadyNewMenu({
   );
   return (
     <>
-      <MenuRoot
-        open={open}
-        onOpenChange={(next) => {
-          if (next) setDraftFocus(null);
-          onOpenChange?.(next);
-        }}
-      >
+      <MenuRoot open={open} onOpenChange={onOpenChange}>
         {triggerContainer === undefined
           ? controls
           : triggerContainer && createPortal(controls, triggerContainer)}
-        <MenuPopup
-          finalFocus={
-            draftFocus
-              ? () => (draftFocus.isConnected ? draftFocus : false)
-              : channelGroup !== undefined || creatingWorkspace
-                ? false
-                : undefined
-          }
-        >
-          {(["chat", "channel", "dm"] as const).map((kind) => {
-            const { label, icon: Icon } = actions[kind];
-            return (
-              <MenuItem
-                key={kind}
-                disabled={disabled(kind)}
-                onClick={() => run(kind, true)}
-              >
-                <MenuIcon>
-                  <Icon size={16} />
-                </MenuIcon>
-                {label}
-              </MenuItem>
-            );
-          })}
-          <MenuSeparator />
+        <MenuPopup finalFocus={creating ? false : undefined}>
+          <MenuItem disabled={disabled("dm")} onClick={() => run("dm")}>
+            <MenuIcon>
+              <UserCircleIcon size={16} />
+            </MenuIcon>
+            {labels.dm}
+          </MenuItem>
+          <MenuItem
+            disabled={!canCreateChat}
+            onClick={() => startDialog("groupChat")}
+          >
+            <MenuIcon>
+              <UsersIcon size={16} />
+            </MenuIcon>
+            New group chat
+          </MenuItem>
           <MenuItem
             disabled={!preferences.sectionCreationWritable}
-            onClick={startWorkspace}
+            onClick={() => startDialog("section")}
           >
             <MenuIcon>
               <FolderSimpleIcon size={16} />
             </MenuIcon>
-            New workspace
+            {newSection}
           </MenuItem>
         </MenuPopup>
       </MenuRoot>
       <CreateChannelDialog
-        open={channelGroup !== undefined}
+        open={creating === "channel"}
         onOpenChange={(next) => {
-          if (!next) setChannelGroup(undefined);
+          if (!next) setCreating(undefined);
         }}
         session={session}
         agents={agents}
         finalFocus={finalFocus}
         destinations={preferences.data?.sections ?? []}
-        initialGroup={channelGroup ?? ""}
+        initialGroup=""
         groupsReady={preferences.writable}
         onCreate={async (input) => {
           const channelId = await session.channelCreation.create(input);
           revealCreatedChannel(relay, session, navigator, input, channelId);
         }}
       />
-      {creatingWorkspace && (
+      {creating === "groupChat" && (
+        <NewGroupChat
+          session={session}
+          navigator={navigator}
+          current={current}
+          available={canCreateChat}
+          close={() => setCreating(undefined)}
+          finalFocus={finalFocus}
+        />
+      )}
+      {creating === "section" && (
         <NewWorkspace
+          noun="section"
           session={session}
           create={(section) =>
             session.sidebarPreferences.createSection(section)
           }
-          close={() => setCreatingWorkspace(false)}
+          close={() => setCreating(undefined)}
           finalFocus={finalFocus}
           onCreated={async (id) => {
             if (!current()) return;

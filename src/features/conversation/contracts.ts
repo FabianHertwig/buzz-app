@@ -840,7 +840,7 @@ export type WorkspaceSlots = Readonly<{
   /** The workspace's `ref` takes a `ConversationWorkspaceHandle`. */
   openMessage?: true;
 }>;
-/** The ordinary Solo New chat editor in a plugin-owned page. */
+/** The native New chat editor in a plugin-owned page. The first send creates a private stream. */
 export type NewChatProps = Readonly<{
   visit: PageNavigation;
   initialWorkspaceId?: string | undefined;

@@ -1,3 +1,4 @@
+import { soloLabels } from "../solo/labels";
 import { retryRead } from "./read-retry";
 import {
   channelRowKind,
@@ -4576,7 +4577,9 @@ export function createChannelStore(
       discovery.start({
         id: channel.id,
         name: channel.name,
-        channelType: "solo",
+        channelType: soloLabels(channel.labels) ? "solo" : "stream",
+        private: true,
+        visibility: "private",
         members: publishStable(
           [...new Set([transport.viewer, ...channel.members])].sort(),
         ),

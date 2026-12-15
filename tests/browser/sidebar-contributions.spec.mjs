@@ -790,15 +790,15 @@ appTest.describe("independent workspace controls", () => {
         solo.getByRole("button", { name: "Ordinary chat", exact: true }),
       ).toBeVisible();
 
-      // Create a workspace via New options -> New workspace and verify openWorkspace routing.
+      // Create a workspace via New options -> New section and verify openWorkspace routing.
       await page
         .getByRole("button", { name: "New options", exact: true })
         .click();
       await page
-        .getByRole("menuitem", { name: "New workspace", exact: true })
+        .getByRole("menuitem", { name: "New section", exact: true })
         .click();
       const dialog = page.getByRole("dialog", {
-        name: "New workspace",
+        name: "New section",
         exact: true,
       });
       await dialog
@@ -2454,7 +2454,7 @@ appTest.describe("Focus", () => {
       );
       await page.keyboard.press(`${modifier}+n`);
       await expect(
-        page.getByRole("menuitem", { name: "New chat", exact: true }),
+        page.getByRole("menuitem", { name: "New DM", exact: true }),
       ).toBeVisible();
     },
   );
