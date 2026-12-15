@@ -1066,7 +1066,7 @@ it("lists active primary pages in the app dock", async () => {
   ).findByRole("button", { name: "Activity" });
   expect(screen.queryByRole("tab")).toBeNull();
   expect(
-    within(pagesNav()).getByRole("button", { name: "Bestie" }),
+    within(pagesNav()).getByRole("button", { name: "Your agent" }),
   ).toBeInTheDocument();
 
   expect(
@@ -1119,7 +1119,7 @@ it("lists active primary pages in the app dock", async () => {
     ),
   ).toBeInTheDocument();
   expect(
-    within(pagesNav()).getByRole("button", { name: "Bestie" }),
+    within(pagesNav()).getByRole("button", { name: "Your agent" }),
   ).toBeInTheDocument();
 
   expect(

@@ -198,6 +198,8 @@ export const apply: PluginModule["apply"] = (ctx) => {
       for (const listener of providerListeners) listener();
     };
     const stopProvider = agentSession.subscribe(updateProvider);
+    // A session already signed in when this applies announces nothing more.
+    updateProvider();
     const ProviderDialogBody = () => {
       const state = useSyncExternalStore(
         agentSession.subscribe,

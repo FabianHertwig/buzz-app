@@ -52,7 +52,7 @@ export function EmptyBestieAvatar({ compact = false }: { compact?: boolean }) {
         <Avatar
           src={characters[index]?.preview}
           alt=""
-          fallback="Bestie"
+          fallback="Your agent"
           fallbackContent={<RobotIcon />}
           shape="squircle"
           size="fill"

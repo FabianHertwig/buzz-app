@@ -2,6 +2,11 @@
  * replying to the provider's greeting. */
 export const FIRST_AGENT_NAME = "Your agent";
 
+/** How Buzz addresses an agent in a sentence: "your agent" until it is
+ * named, then its chosen name. */
+export const called = (name: string) =>
+  name === FIRST_AGENT_NAME ? "your agent" : name;
+
 /** Instructions a first hosted agent starts with, shown and editable in the
  * creation form. The provider sends the first message and the rename; these
  * only guide what the agent does once its owner picks a setup step. */

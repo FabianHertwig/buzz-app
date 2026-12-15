@@ -73,7 +73,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
   ctx.effect(() => openOnFirstJoin(ctx.relay, ctx.agents, ctx.navigation));
   ctx.pages.register({
     id: "bestie",
-    title: "Bestie",
+    title: "Your agent",
     layout: "workspace",
     primary: true,
     route: {
@@ -101,12 +101,12 @@ export const apply: PluginModule["apply"] = (ctx) => {
 function BestieStatus({ children }: { children: ReactNode }) {
   return (
     <div className="h-full min-h-0">
-      <FullPageSurface aria-label="Bestie">
+      <FullPageSurface aria-label="Your agent">
         <div className="flex h-full min-h-0 flex-col">
           <PanelHeader
             title={
               <PanelHeaderLabel
-                title="Bestie"
+                title="Your agent"
                 icon={<BestieIcon size="1rem" />}
               />
             }

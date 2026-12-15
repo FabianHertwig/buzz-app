@@ -1,4 +1,5 @@
 import { viewerMember } from "../../features/relay/membership";
+import { called } from "./onboarding";
 import {
   useCallback,
   useEffect,
@@ -754,7 +755,7 @@ export function BestieConversation({
                 <Panel flat>
                   <PanelWorkspace
                     main
-                    label="Bestie conversation tabs"
+                    label="Agent conversation tabs"
                     focusOnMount={false}
                     value={secondary.selectedMain}
                     select={(id) =>
@@ -883,7 +884,7 @@ export function BestieConversation({
                                   />
                                 )}
                                 <ConversationComposer
-                                  label={`Message ${bestie}`}
+                                  label={`Message ${called(bestie)}`}
                                   shown={
                                     secondary.selectedMain === "conversation"
                                   }
@@ -929,7 +930,7 @@ export function BestieConversation({
                 {sideItems.length > 0 && (
                   <Panel flat joined>
                     <PanelWorkspace
-                      label="Bestie panel tabs"
+                      label="Agent panel tabs"
                       items={sideItems}
                       value={secondary.selectedTab}
                       select={secondary.selectPanelTab}

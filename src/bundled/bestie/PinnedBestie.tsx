@@ -126,7 +126,7 @@ export function PinnedBestie({
           connection.status === "connecting"
             ? "Your agent’s conversation opens once this community is connected."
             : (connection.error ??
-              "Choose a community to chat with your bestie.")
+              "Choose a community to chat with your agent.")
         }
         action={
           connection.status === "error" ? (
@@ -191,7 +191,7 @@ export function PinnedBestie({
               community={connection.origin}
               agents={agents}
               title={`${name} is no longer here`}
-              description="Choose an eligible agent, or create one to make your new Bestie."
+              description="Choose an eligible agent, or create one to keep close at hand."
             />
           </div>
         </div>
@@ -245,7 +245,7 @@ export function PinnedBestie({
   if (active && scope && channel && saved) return content;
   return (
     <div className="h-full min-h-0">
-      <FullPageSurface aria-label="Bestie">
+      <FullPageSurface aria-label="Your agent">
         <div className="flex h-full min-h-0 flex-col">
           {header}
           {content}

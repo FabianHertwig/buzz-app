@@ -365,10 +365,14 @@ describe("an eligible owner's first join", () => {
   const welcomed = "d4".repeat(32);
   /** A signed-in Builderlab account that joined with no agent and no saved
    * Bestie, whose provider answers `claim` for the owner's welcome. */
-  const joined = async (claim: Record<string, unknown> = {}) => {
+  const joined = async (
+    claim: Record<string, unknown> = {},
+    { signedIn = false } = {},
+  ) => {
     vi.spyOn(navigator, "platform", "get").mockReturnValue("MacIntel");
     const sent: { path: string; body: Record<string, unknown> }[] = [];
     const h = await bestieFixture(native.invoke, {
+      signedIn,
       mainAgent: { read: async () => undefined, write: async () => {} },
       builderlab: (path, body) => {
         sent.push({ path, body: body as Record<string, unknown> });
@@ -394,7 +398,7 @@ describe("an eligible owner's first join", () => {
         return undefined;
       },
     });
-    await h.signIn();
+    if (!signedIn) await h.signIn();
     return { h, sent: (path: string) => sent.filter((s) => s.path === path) };
   };
   const bestiePage = {
@@ -450,5 +454,11 @@ describe("an eligible owner's first join", () => {
     });
     expect(sent("register-agent")).toEqual([]);
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
+  });
+  it("opens Bestie for an owner already signed in when the plugins start", async () => {
+    const { h } = await joined({}, { signedIn: true });
+    await vi.waitFor(() =>
+      expect(h.navigation).toHaveBeenCalledExactlyOnceWith(bestiePage),
+    );
   });
 });

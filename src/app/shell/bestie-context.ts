@@ -12,7 +12,7 @@ export function isBestiePage(target: OpenTarget | null | undefined) {
 }
 export type BestieMark = {
   label: string;
-  detail: "Bestie";
+  detail: "Your agent";
   avatar?: { src: string | undefined; shape: "squircle" };
   placeholder?: true;
 };

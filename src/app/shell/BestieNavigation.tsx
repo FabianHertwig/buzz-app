@@ -105,7 +105,7 @@ export function BestieNavigationProvider({
   const mark: BestieMark | undefined = agent
     ? {
         label: agent.managedName ?? agent.name,
-        detail: "Bestie",
+        detail: "Your agent",
         avatar: { src: avatar, shape: "squircle" },
       }
     : active &&
@@ -118,7 +118,7 @@ export function BestieNavigationProvider({
         !choices.error
       ? {
           label: "Create an agent",
-          detail: "Bestie",
+          detail: "Your agent",
           placeholder: true,
         }
       : undefined;

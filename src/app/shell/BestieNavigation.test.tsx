@@ -81,7 +81,7 @@ const page: RegisteredPage = {
   key: "buzz.bestie/bestie",
   pluginId: "buzz.bestie",
   revision: "bundled",
-  title: "Bestie",
+  title: "Your agent",
   primary: true,
   component: () => null,
 };
@@ -322,7 +322,7 @@ it("offers first-agent creation, then shows the exact Bestie in navigation and s
   await userEvent.click(screen.getByRole("button", { name: "Search Buzz" }));
   const dialog = screen.getByRole("dialog", { name: "Search Buzz" });
   const pollenSearch = within(dialog).getByRole("option", {
-    name: /Pollen.*Bestie/,
+    name: /Pollen.*Your agent/,
   });
   expect(pollenSearch.querySelector("img")).toHaveAttribute(
     "src",
@@ -331,21 +331,21 @@ it("offers first-agent creation, then shows the exact Bestie in navigation and s
   const search = within(dialog).getByRole("combobox", { name: "Search Buzz" });
   await userEvent.type(search, "Pollen");
   expect(
-    within(dialog).getByRole("option", { name: /Pollen.*Bestie/ }),
+    within(dialog).getByRole("option", { name: /Pollen.*Your agent/ }),
   ).toBeInTheDocument();
   await userEvent.clear(search);
-  await userEvent.type(search, "Bestie");
+  await userEvent.type(search, "Your agent");
   expect(
-    within(dialog).getByRole("option", { name: /Pollen.*Bestie/ }),
+    within(dialog).getByRole("option", { name: /Pollen.*Your agent/ }),
   ).toBeInTheDocument();
   act(() => {
     setDefaultAgent(scope, fizz);
   });
   expect(
-    within(dialog).getByRole("option", { name: /Fizz.*Bestie/ }),
+    within(dialog).getByRole("option", { name: /Fizz.*Your agent/ }),
   ).toBeInTheDocument();
   await userEvent.click(
-    within(dialog).getByRole("option", { name: /Fizz.*Bestie/ }),
+    within(dialog).getByRole("option", { name: /Fizz.*Your agent/ }),
   );
   expect(select).toHaveBeenCalledWith(page.key);
   const fizzRow = await within(nav).findByRole("button", { name: "Fizz" });
@@ -363,7 +363,7 @@ it("offers first-agent creation, then shows the exact Bestie in navigation and s
     setDefaultAgent(scope, "d".repeat(64));
   });
   expect(
-    within(nav).getByRole("button", { name: "Bestie" }),
+    within(nav).getByRole("button", { name: "Your agent" }),
   ).toBeInTheDocument();
 });
 

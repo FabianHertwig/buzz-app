@@ -220,7 +220,7 @@ it("holds the selected agent disabled until the account save settles", async () 
   await selectPollen();
   expect(f.session.mainAgent?.write).toHaveBeenCalledWith(pollen);
   expect(screen.getByRole("combobox", { name: instruction })).toBeDisabled();
-  expect(screen.getByRole("status")).toHaveTextContent("Saving your Bestie…");
+  expect(screen.getByRole("status")).toHaveTextContent("Saving your agent…");
   gate.resolve();
   await waitFor(() =>
     expect(screen.getByRole("combobox", { name: instruction })).toBeEnabled(),

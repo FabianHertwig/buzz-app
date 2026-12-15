@@ -50,6 +50,8 @@ export async function bestieFixture(
     builderlab?: (path: string, body: unknown) => unknown;
     /** The owner's key, kept across a restart. */
     identity?: ReturnType<typeof keypair>;
+    /** Signed in to Builderlab before the plugins start, as after signup. */
+    signedIn?: boolean;
   } = {},
 ) {
   const identity = options.identity ?? keypair();
@@ -233,6 +235,7 @@ export async function bestieFixture(
     reloadable: false,
     error: null,
   });
+  if (options.signedIn) await federated.service.signIn();
   runtime.reconcile([plugin(builderlabManifest), plugin(bestieManifest)]);
   await vi.waitFor(() => {
     if (!root.get("builderlab")) throw new Error("Builderlab not provided");
