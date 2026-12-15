@@ -42,7 +42,11 @@ export function AccessProvider({
   children: ReactNode;
 }) {
   const { session } = useRelayConnection(relay);
-  const entries = useSyncExternalStore(reader.subscribe, reader.snapshot);
+  const entries = useSyncExternalStore(
+    reader.subscribe,
+    reader.snapshot,
+    reader.snapshot,
+  );
   const [request, setRequest] = useState<Request>();
   const Dialog = request?.entry.component;
   const close = () => setRequest(undefined);

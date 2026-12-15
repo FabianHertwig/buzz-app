@@ -12,8 +12,11 @@ export function useChatIcon(
   reader?: ContributionReader<ChatIcon>,
   channels = false,
 ) {
-  const entries = useSyncExternalStore(reader?.subscribe ?? none, () =>
-    reader?.snapshot(),
+  const snapshot = () => reader?.snapshot();
+  const entries = useSyncExternalStore(
+    reader?.subscribe ?? none,
+    snapshot,
+    snapshot,
   );
   return useMemo(() => {
     const icons = entries?.filter((entry) => !channels || entry.channels);
