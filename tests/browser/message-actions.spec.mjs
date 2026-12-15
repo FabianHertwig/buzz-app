@@ -266,7 +266,7 @@ test.describe("Share thread replies in the channel", () => {
     await expect(
       thread.locator(`[data-message-id="${root.id}"]`),
     ).toBeVisible();
-    // The unread nested broadcast opens its branch.
+    await thread.getByRole("button", { name: /^View 1 reply/ }).click();
     for (const event of [reply, nested]) {
       const threadReply = thread.locator(`[data-message-id="${event.id}"]`);
       await expect(threadReply).toBeVisible();

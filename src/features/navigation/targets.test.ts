@@ -18,6 +18,15 @@ const conversation = {
 } as const;
 
 describe("open target boundary", () => {
+  it("keeps a thread opening's revealed reply as routing state, not address", () => {
+    const thread = { ...conversation, threadRootId: "B".repeat(64) };
+    const target = parseOpenTarget({ ...thread, revealReply: "C".repeat(64) });
+    expect(target).toEqual({
+      ...parseOpenTarget(thread),
+      revealReply: "c".repeat(64),
+    });
+    expect(targetKey(target)).toBe(targetKey(thread));
+  });
   it("bounds a scoped forwarding presentation independently of its underlying message", () => {
     const target = parseOpenTarget({
       ...conversation,

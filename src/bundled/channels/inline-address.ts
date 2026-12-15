@@ -85,6 +85,7 @@ export function inlineDismissal(
   const {
     messageId: _tab,
     messageLink: _link,
+    revealReply: _reveal,
     threadRootId: _root,
     context: _context,
     ...alone
@@ -181,6 +182,7 @@ export function routedInline(
   const {
     messageId,
     messageLink: _link,
+    revealReply: _reveal,
     threadRootId: _root,
     context: _context,
     ...rest

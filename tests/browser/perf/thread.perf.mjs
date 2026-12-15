@@ -208,8 +208,8 @@ for (const phase of ["open", "close", "reopen"])
         const asked = app.report.queries.length;
         await trigger.click();
         await expect(history).not.toHaveAttribute("data-positioning");
-        // Every reply starts unread and dwell reads only the visible ones, so
-        // each opening lands on the unread line above the oldest unread reply.
+        // Every reply is unread and dwell reads only the visible ones, so each
+        // opening lands on the unread line above the oldest reply.
         expect(
           threadHistory(app, root, replies, asked).complete,
           "the relay was asked for every page of the thread",
@@ -217,8 +217,7 @@ for (const phase of ["open", "close", "reopen"])
         await expect(
           history.locator("[data-new-messages-boundary]"),
         ).toBeInViewport();
-        // Ready is what the reader sees there: its media, loaded. A reopening
-        // lands past what the first opening read, so it may show only one kind.
+        // Ready is what the reader sees there: an image and a video, loaded.
         // Media further down the thread is not waited for.
         await expect
           .poll(() =>
@@ -230,8 +229,8 @@ for (const phase of ["open", "close", "reopen"])
                   return box.bottom > bounds.top && box.top < bounds.bottom;
                 });
               return (
-                shown('[aria-label="Open image attachment"], video').length >
-                  0 &&
+                shown('[aria-label="Open image attachment"]').length > 0 &&
+                shown("video").length > 0 &&
                 shown("img, video").every((media) =>
                   media.tagName === "VIDEO"
                     ? media.readyState >= 2 && media.videoWidth > 0

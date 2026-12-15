@@ -318,6 +318,12 @@ type ThreadPlace = {
 };
 const THREAD_PLACE = "thread";
 /** Reader lifetime follows the open thread; navigation owns only a reveal request. */
+/** The reply an opening asked to reveal in its branch. */
+function revealedReply(navigation: PageNavigation | undefined) {
+  return navigation?.target.kind === "conversation"
+    ? navigation.target.revealReply
+    : undefined;
+}
 /** The root an opening named: its navigation's, or else its host's. */
 function openedRoot(
   navigation: PageNavigation | undefined,
@@ -1529,17 +1535,20 @@ function ThreadMessages({
       return attention.unread || (tree.children.get(row.id) ?? []).some(unread);
     };
     const first = (tree.children.get(undefined) ?? []).find(unread);
-    // A collapsed branch hides its unread reply from reading, and after a
-    // requested read time even its new count: reveal it, as a reply target is.
-    const nested = (row: ChannelMessage): ChannelMessage | undefined => {
+    // A requested read time follows a read of the whole thread, so a nested
+    // unread reply shows no new count: reveal it, as a reply target is.
+    const nested = (row: ChannelMessage): string | undefined => {
       for (const child of tree.children.get(row.id) ?? []) {
         const attention = session.unread.attention(channelId, child.id, since);
-        if (attention.unread) return child;
+        if (attention.unread) return child.id;
         const found = nested(child);
         if (found) return found;
       }
     };
-    const revealed = first && nested(first);
+    // A reply the opener showed the reader is revealed where it sits.
+    const revealed =
+      revealedReply(navigation) ??
+      (since !== undefined && first && nested(first));
     const known =
       since !== undefined || !!first || (threadUnread?.observedCount ?? 0) > 0;
     // Resumed rows show at once; with unread known, the line waits for this
@@ -1574,7 +1583,7 @@ function ThreadMessages({
       return;
     }
     if (revealed) {
-      const ancestors = tree.ancestors(revealed.id);
+      const ancestors = tree.ancestors(revealed);
       setExpanded((current) =>
         ancestors.every((id) => current.has(id))
           ? current

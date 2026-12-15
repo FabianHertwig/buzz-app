@@ -1467,22 +1467,49 @@ it("waits for resumed rows to refresh and a failed read to recover before decidi
   ).toBeTruthy();
   expect(h.element.scrollTop).toBe(300);
 });
-it("expands the branch holding the first unread reply, below the line", () => {
+it("reveals the reply its opener showed below the line, and only that branch", () => {
+  const navigation = ordinaryNavigation();
+  // Reply IDs are their names.
+  const h = messagesHarness({
+    ...navigation,
+    target: { ...navigation.target, revealReply: "other unread" },
+  });
+  const { reply, unread } = unreadReplies(h);
+  const top = reply("read", 2);
+  const nested = { ...reply("nested unread", 4), replyParentId: top.id };
+  const other = reply("other read", 3);
+  const otherNested = { ...reply("other unread", 5), replyParentId: other.id };
+  unread.add(nested.id);
+  unread.add(otherNested.id);
+  h.snapshot.direction = "older";
+  h.snapshot.replies = [top, other, nested, otherNested];
+  h.render();
+  const line = screen.getByRole("separator", { name: "New messages" });
+  const shown = h.element.querySelector(
+    `[data-message-id="${otherNested.id}"]`,
+  );
+  expect(shown).not.toBeNull();
+  expect(
+    line.compareDocumentPosition(shown as Node) &
+      Node.DOCUMENT_POSITION_FOLLOWING,
+  ).toBeTruthy();
+  expect(
+    h.element.querySelector(`[data-message-id="${nested.id}"]`),
+  ).toBeNull();
+});
+it("keeps an ordinary opening's unread branch collapsed", () => {
   const h = messagesHarness(ordinaryNavigation());
   const { reply, unread } = unreadReplies(h);
   const top = reply("read", 2);
   const nested = { ...reply("nested unread", 4), replyParentId: top.id };
   unread.add(nested.id);
   h.snapshot.direction = "older";
-  h.snapshot.replies = [top, reply("later read", 3), nested];
+  h.snapshot.replies = [top, nested];
   h.render();
-  const line = screen.getByRole("separator", { name: "New messages" });
-  const shown = h.element.querySelector(`[data-message-id="${nested.id}"]`);
-  expect(shown).not.toBeNull();
+  screen.getByRole("separator", { name: "New messages" });
   expect(
-    line.compareDocumentPosition(shown as Node) &
-      Node.DOCUMENT_POSITION_FOLLOWING,
-  ).toBeTruthy();
+    h.element.querySelector(`[data-message-id="${nested.id}"]`),
+  ).toBeNull();
 });
 it("keeps a place the reader chose after a failed read when it recovers", () => {
   const h = messagesHarness(ordinaryNavigation());
