@@ -149,6 +149,7 @@ import {
   useId,
   useLayoutEffect,
   useReducer,
+  memo,
   useRef,
   useState,
   useMemo,
@@ -527,7 +528,8 @@ export function MessageComposer(
   );
 }
 
-function TargetComposer({
+// Memoized so a host that re-renders with the same props leaves the composer be.
+const TargetComposer = memo(function TargetComposer({
   evidenceOwner,
   ...props
 }: MessageComposerProps & { evidenceOwner?: typeof hostComposerProvenance }) {
@@ -610,7 +612,7 @@ function TargetComposer({
       </TypingPresentation>
     </StillHeld>
   );
-}
+});
 
 type OwnedComposerProps = MessageComposerProps & {
   ownerProvenance: boolean;

@@ -2906,6 +2906,42 @@ function ThreadMessages({
     )
       history.focus({ preventScroll: true });
   }, [session.channels, channelId]);
+  // Stable between thread updates, so the composer under it need not render
+  // each time a typing indicator or agent step re-renders this panel.
+  const sendReply = useCallback(
+    (id: string) => {
+      onSend?.(id);
+      intent.current++;
+      restSheet();
+      targetAnchor.current = undefined;
+      positioned.current = true;
+      follow.current = !selectedParent;
+      // Never count this composer's own send as a new arrival.
+      previousReplies.current.ids.add(id);
+      if (selectedParent)
+        setExpanded(
+          (current) =>
+            new Set([
+              ...current,
+              selectedParent.id,
+              ...tree.ancestors(selectedParent.id),
+            ]),
+        );
+      // A background send may publish after the user picked a new target.
+      if (targetKey) retireReplyTarget(session, scope, targetKey, replyParent);
+      setSent(id);
+    },
+    [
+      onSend,
+      restSheet,
+      selectedParent,
+      tree,
+      targetKey,
+      replyParent,
+      session,
+      scope,
+    ],
+  );
   // Layers over this thread wait for its reply box only while one is coming:
   // it shows, or may once the thread's read settles. A preview, a Solo
   // thread, a settled read without a root, or a connection that can only
@@ -3469,29 +3505,7 @@ function ThreadMessages({
             onOpenLink={onOpenLink}
             canOpenLink={canOpenLink}
             onDraftSaved={onDraftSaved}
-            onSend={(id) => {
-              onSend?.(id);
-              intent.current++;
-              restSheet();
-              targetAnchor.current = undefined;
-              positioned.current = true;
-              follow.current = !selectedParent;
-              // Never count this composer's own send as a new arrival.
-              previousReplies.current.ids.add(id);
-              if (selectedParent)
-                setExpanded(
-                  (current) =>
-                    new Set([
-                      ...current,
-                      selectedParent.id,
-                      ...tree.ancestors(selectedParent.id),
-                    ]),
-                );
-              // A background send may publish after the user picked a new target.
-              if (targetKey)
-                retireReplyTarget(session, scope, targetKey, replyParent);
-              setSent(id);
-            }}
+            onSend={sendReply}
           />
         </MainComposer>
       )}
