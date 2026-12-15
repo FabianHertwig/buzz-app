@@ -6,7 +6,7 @@ restart. The record works while performance capture is off.
 ## What the file contains
 
 The first JSON line contains only `last_flush_ms`, the host's UTC Unix time in
-milliseconds when it began writing the published snapshot. The remaining lines
+milliseconds when it took the published snapshot. The remaining lines
 are in order of their most recent occurrence. Each line has these five fields.
 
 | Field | Allowed values |
@@ -23,15 +23,17 @@ tokens, paths, request and response bodies, message text, and panic details.
 ## Retention and restart
 
 The ring holds 400 rows at most. The published file uses at most 61,440 bytes
-(60 KiB), including its first line. The host drops the oldest rows to meet
-these limits. Consecutive occurrences of the same kind and outcome merge if
+(60 KiB), including its first line. A write stages up to one extra 60 KiB
+copy beside it. A later write replaces staging data left by an abrupt stop.
+The host drops the oldest rows to meet
+these limits. Repeated occurrences of the same kind and outcome merge if
 at most ten minutes have passed since the last occurrence and no app or page
 lifecycle marker intervened. Lifecycle rows always keep their own position.
 There is no age-based expiry.
 
 The host reloads the saved rows on startup and saves a start marker. A dedicated
-thread checks for changes every five seconds. A page end and clean app exit
-request a save immediately. The panic hook attempts an immediate save if it
+thread checks for changes every five seconds. A page end, its next page start,
+and clean app exit request a save immediately. The panic hook attempts an immediate save if it
 can take the record locks. An abrupt host kill can lose everything after the
 last successful flush, normally up to five seconds. Failed or delayed I/O can
 extend that gap. A host kill, an OS crash, or a panic before record setup may

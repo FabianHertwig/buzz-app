@@ -180,10 +180,8 @@ impl Ring {
         Ok(ring)
     }
 
-    fn write(&self, mut output: impl Write) -> io::Result<()> {
-        let header = serde_json::to_vec(&Snapshot {
-            last_flush_ms: unix_ms(),
-        })?;
+    fn write(&self, mut output: impl Write, last_flush_ms: u64) -> io::Result<()> {
+        let header = serde_json::to_vec(&Snapshot { last_flush_ms })?;
         let mut remaining = MAX_BYTES - header.len() - 1;
         let mut lines = Vec::with_capacity(self.0.len());
         for entry in self.0.iter().rev() {
@@ -243,6 +241,25 @@ impl Record {
         }
     }
 
+    fn page_started(&self) {
+        let mut ring = self
+            .ring
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let follows_end = ring
+            .0
+            .iter()
+            .rev()
+            .find(|entry| entry.kind == Kind::WebProcess)
+            .is_some_and(|entry| entry.outcome == Outcome::Terminated);
+        ring.record(Entry::new(Kind::WebProcess, Outcome::Started));
+        self.dirty.store(true, Ordering::Relaxed);
+        drop(ring);
+        if follows_end {
+            self.save(true);
+        }
+    }
+
     fn save(&self, wait: bool) {
         let Some(_writing) = lock(&self.writing, wait) else {
             return;
@@ -253,14 +270,15 @@ impl Record {
         if !self.dirty.swap(false, Ordering::Relaxed) {
             return;
         }
+        let last_flush_ms = unix_ms();
         let snapshot = Ring(ring.0.clone());
         drop(ring);
-        if self.write(&snapshot).is_err() {
+        if self.write(&snapshot, last_flush_ms).is_err() {
             self.dirty.store(true, Ordering::Relaxed);
         }
     }
 
-    fn write(&self, snapshot: &Ring) -> io::Result<()> {
+    fn write(&self, snapshot: &Ring, last_flush_ms: u64) -> io::Result<()> {
         let staged = self.path.with_extension("jsonl.tmp");
         // The lease makes this name safe to reuse after an interrupted write.
         match fs::remove_file(&staged) {
@@ -277,7 +295,7 @@ impl Record {
             use std::os::unix::fs::PermissionsExt;
             file.set_permissions(fs::Permissions::from_mode(0o600))?;
         }
-        snapshot.write(&mut file)?;
+        snapshot.write(&mut file, last_flush_ms)?;
         file.sync_all()?;
         drop(file);
         fs::rename(staged, &self.path)
@@ -342,6 +360,12 @@ pub(crate) fn record(kind: Kind, outcome: Outcome) {
     }
 }
 
+pub(crate) fn page_started() {
+    if let Some(record) = RECORD.get() {
+        record.page_started();
+    }
+}
+
 pub(crate) fn save() {
     if let Some(record) = RECORD.get() {
         record.save(true);
@@ -392,7 +416,7 @@ mod tests {
             ));
         }
         let record = Record::open(directory.path()).unwrap();
-        record.write(&ring).unwrap();
+        record.write(&ring, u64::MAX).unwrap();
         assert!(fs::metadata(&path).unwrap().len() <= MAX_BYTES as u64);
         let restored = Ring::load(&path).unwrap();
         assert_eq!(restored.0.len(), CAPACITY);
@@ -409,10 +433,19 @@ mod tests {
         {
             let record = Record::open(directory.path()).unwrap();
             record.append(Kind::App, Outcome::Started, true);
-            record.append(Kind::WebProcess, Outcome::Started, true);
+            record.page_started();
             record.append(Kind::WebProcess, Outcome::Terminated, true);
             record.save(true);
-            record.append(Kind::WebProcess, Outcome::Started, true);
+            record.page_started();
+            assert_eq!(
+                Ring::load(&directory.path().join(FILE_NAME))
+                    .unwrap()
+                    .0
+                    .back()
+                    .unwrap()
+                    .outcome,
+                Outcome::Started,
+            );
             record.append(Kind::App, Outcome::Stopped, true);
             record.save(true);
         }
