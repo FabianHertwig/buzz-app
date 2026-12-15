@@ -106,17 +106,13 @@ function indexRows(rows: ReadonlyMap<string, ActivityRow>): RowIndex {
 function channelSnapshot(
   base: UnreadSnapshot,
   row: ActivityRow,
-  marked: () => readonly MarkedMessage[],
 ): UnreadSnapshot {
   const counted = relayCounts(base, row);
   // A message marked unread on this device stays unread here, whatever the
   // relay row says: the mark is device-only and sent nowhere.
-  const marks = !row.unread && (base.observedCount ?? 0) > 0 ? marked() : [];
-  const observed = Math.max(counted.observed, marks.length);
-  const attention = Math.max(
-    counted.attention,
-    marks.filter((mark) => mark.attention).length,
-  );
+  const marks = base.marked ?? { count: 0, attention: 0 };
+  const observed = Math.max(counted.observed, marks.count);
+  const attention = Math.max(counted.attention, marks.attention);
   // The relay never lists a muted row as unread, so a mark on it is local
   // alone: keep it, or Mark as unread would do nothing.
   const kept = row.muted;
@@ -132,44 +128,6 @@ function channelSnapshot(
       markedCount: base.row?.markedCount ?? 0,
     }),
   });
-}
-
-/** An unread message this device marked unread. */
-type MarkedMessage = Readonly<{
-  id: string;
-  rootId: string | undefined;
-  attention: boolean;
-}>;
-
-/** The channel's messages marked unread on this device, from the evidence the
- * local capability holds. Marks are device-only, so the relay never lists them. */
-function markedMessages(
-  base: UnreadCapability,
-  channelId: string,
-): readonly MarkedMessage[] {
-  const { items } = base.messages?.(channelId, 500) ?? { items: null };
-  return (items ?? []).flatMap((item) => {
-    const attention = base.attention(channelId, item.id);
-    return attention.marked
-      ? [{ id: item.id, rootId: item.rootId, attention: !!attention.category }]
-      : [];
-  });
-}
-
-/** The roots of the threads this device marked unread a message of (a reply,
- * or the root itself), per channel, read only when a thread is read on the relay. */
-function markedThreads(base: UnreadCapability) {
-  const byChannel = new Map<string, ReadonlySet<string>>();
-  return (channelId: string) => {
-    let roots = byChannel.get(channelId);
-    if (!roots) {
-      roots = new Set(
-        markedMessages(base, channelId).map((mark) => mark.rootId ?? mark.id),
-      );
-      byChannel.set(channelId, roots);
-    }
-    return roots;
-  };
 }
 
 /** The counts a relay row leaves a channel: local attention only while the
@@ -370,9 +328,7 @@ function rowViews(
   const isMarked = (channelId: string, messageId: string) =>
     !!base.attention(channelId, messageId).marked;
   const channelView = memo((snapshot: UnreadSnapshot, row: ActivityRow) =>
-    channelSnapshot(snapshot, row, () =>
-      markedMessages(base, snapshot.target.channelId),
-    ),
+    channelSnapshot(snapshot, row),
   );
   const inboxView = memo((inbox: InboxSnapshot, index: RowIndex) =>
     Object.freeze({
@@ -384,14 +340,12 @@ function rowViews(
   );
   const activityView = memo(
     (activity: ThreadActivitySnapshot, index: RowIndex) => {
-      const marked = markedThreads(base);
       return Object.freeze({
         ...activity,
         items:
           activity.items?.filter(
             (item) =>
-              !readOnRelay(index.thread.get(item.rootId)) ||
-              marked(item.channelId).has(item.rootId),
+              !readOnRelay(index.thread.get(item.rootId)) || !!item.marked,
           ) ?? activity.items,
       });
     },

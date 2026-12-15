@@ -230,6 +230,88 @@ it("a reply marked unread on this device keeps its thread in Activity, though th
   ).toEqual([]);
 });
 
+/** Lets startup settle, as a view mounting later would find it. */
+const settle = () => new Promise((resolve) => setTimeout(resolve, 50));
+
+it("a DM marked unread here, with no read and no relay refresh, reaches a subscribed Inbox", async () => {
+  const h = markable();
+  // The relay lists the DM read, but NIP-RS still counts the message.
+  await settle();
+  expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
+  const listener = vi.fn();
+  const stop = h.unread.subscribeInbox(listener);
+  // The DM's sidebar row, where a mention-like mark leaves its counts as they were.
+  const row = vi.fn();
+  const stopRow = h.unread.subscribe({ kind: "channel", channelId: DM }, row);
+  const reads = h.relay.reads().length;
+  await h.mark(DM, h.dm.id);
+  expect(listener).toHaveBeenCalled();
+  expect(row).toHaveBeenCalled();
+  expect(h.unread.inbox().items.filter(hasUnread)).toMatchObject([
+    { channelId: DM, unreadCount: 1, manual: true },
+  ]);
+  expect(h.relay.reads()).toHaveLength(reads);
+  expect(h.relay.writes()).toEqual([]);
+  // Read here, the subscribed Inbox hears that too.
+  listener.mockClear();
+  await h.unread.markMessageRead(DM, h.dm.id);
+  expect(listener).toHaveBeenCalled();
+  expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
+  stop();
+  stopRow();
+});
+
+it("a reply marked unread here, with no read and no relay refresh, reaches a subscribed Activity view", async () => {
+  const h = markable();
+  await settle();
+  expect(h.unread.activity(CHANNEL).items).toEqual([]);
+  const listener = vi.fn();
+  const stop = h.unread.subscribeActivity(CHANNEL, listener);
+  const reads = h.relay.reads().length;
+  await h.mark(CHANNEL, h.reply.id);
+  expect(listener).toHaveBeenCalled();
+  expect(h.unread.activity(CHANNEL).items?.map((item) => item.rootId)).toEqual([
+    h.top.id,
+  ]);
+  expect(h.relay.reads()).toHaveLength(reads);
+  expect(h.relay.writes()).toEqual([]);
+  listener.mockClear();
+  await h.unread.markMessageRead(CHANNEL, h.reply.id);
+  expect(listener).toHaveBeenCalled();
+  expect(h.unread.activity(CHANNEL).items).toEqual([]);
+  stop();
+});
+
+it("a thread root marked unread here keeps its thread in Activity, with no read and no relay refresh", async () => {
+  const h = markable();
+  await settle();
+  expect(h.unread.activity(CHANNEL).items).toEqual([]);
+  const listener = vi.fn();
+  const stop = h.unread.subscribeActivity(CHANNEL, listener);
+  await h.mark(CHANNEL, h.top.id);
+  expect(listener).toHaveBeenCalled();
+  expect(h.unread.activity(CHANNEL).items?.map((item) => item.rootId)).toEqual([
+    h.top.id,
+  ]);
+  expect(h.relay.writes()).toEqual([]);
+  stop();
+});
+
+it("a message marked unread here reaches a subscribed sidebar row with no read", async () => {
+  const h = markable();
+  await settle();
+  const listener = vi.fn();
+  const stop = h.unread.subscribe(
+    { kind: "channel", channelId: CHANNEL },
+    listener,
+  );
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  await h.mark(CHANNEL, h.plain.id);
+  expect(listener).toHaveBeenCalled();
+  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+  stop();
+});
+
 it("a build without the flag never reads or writes /buzz/v1, though the relay serves it", async () => {
   vi.useFakeTimers();
   const h = setup(memoryStorage(saved(true)), "");

@@ -74,6 +74,10 @@ export type UnreadSnapshot = Readonly<{
   coverage: "unknown" | "observed";
   freshness: "unknown" | "observed" | "stale";
   manual: "none" | "local-only" | "remote";
+  /** Messages in this target that this device marked unread (device-only, never
+   * sent anywhere), and how many of them count as attention. Part of the
+   * snapshot's equality, so a mark alone notifies. Absent when none. */
+  marked?: Readonly<{ count: number; attention: number }>;
   error?: string | undefined;
   /** Channel targets with observed evidence: what the channel's sidebar row
    * shows. Opening a channel sees everything in it (`seen:`), so the row
@@ -162,6 +166,9 @@ export type ThreadActivityItem = Readonly<{
   participating?: true;
   /** The newest unread reply that mentions the viewer. */
   mention?: MentionActivityItem;
+  /** How many unread replies this device marked unread (device-only), so a
+   * mark alone changes the item. */
+  marked?: number;
 }>;
 export type MentionActivityItem = Readonly<{
   channelId: string;
@@ -589,6 +596,10 @@ export function createUnread({
   /** Counts full evidence re-indexes, which replace every channel's evidence. */
   let indexGeneration = 0;
   let inboxReads: { state: ReadState; local: Map<string, number> } | undefined;
+  /** The messages marked unread on this device when the Inbox snapshot was
+   * made. A mark is device-only and may leave every item as it was, but an
+   * overlay that shows it needs a new snapshot. */
+  let inboxMarks = "";
   /** A repair read every batch since evidence was last emptied (cache clear,
    * overflow) or a channel entered repair scope. Until then, evidence can hold
    * only what channel windows and live traffic delivered. A later repair only
@@ -1649,6 +1660,8 @@ export function createUnread({
     const state = reads.state();
     let count = 0,
       attention = 0,
+      markedCount = 0,
+      markedAttention = 0,
       rowCount = 0,
       rowAttention = 0,
       rowMarked = 0;
@@ -1669,6 +1682,10 @@ export function createUnread({
       if (!isUnread(entry, state, dm)) continue;
       count++;
       if (category(entry, dm)) attention++;
+      if (reads.localUnread(`msg:${event.id}`)) {
+        markedCount++;
+        if (category(entry, dm)) markedAttention++;
+      }
       if (
         target.kind === "channel" &&
         (!entry.parentId || entry.broadcast) &&
@@ -1715,6 +1732,14 @@ export function createUnread({
       coverage: evidence ? "observed" : "unknown",
       freshness,
       manual,
+      ...(evidence && markedCount
+        ? {
+            marked: Object.freeze({
+              count: markedCount,
+              attention: markedAttention,
+            }),
+          }
+        : {}),
       ...(error ? { error } : {}),
       ...(evidence && target.kind === "channel" && manual === "none"
         ? {
@@ -1742,6 +1767,8 @@ export function createUnread({
     a.coverage === b.coverage &&
     a.freshness === b.freshness &&
     a.manual === b.manual &&
+    a.marked?.count === b.marked?.count &&
+    a.marked?.attention === b.marked?.attention &&
     a.error === b.error;
   // Folds read profiles only through agent owners. Keep the answers they got:
   // a profile change that leaves them all alone cannot change a projection.
@@ -1828,9 +1855,17 @@ export function createUnread({
               preview,
             })
           : current?.mention;
+      // A marked root counts toward its thread, as its replies do.
+      const marked =
+        (current
+          ? (current.marked ?? 0)
+          : reads.localUnread(`msg:${rootId}`)
+            ? 1
+            : 0) + (reads.localUnread(`msg:${event.id}`) ? 1 : 0);
       const marks = {
         ...(participating ? { participating } : {}),
         ...(mention ? { mention } : {}),
+        ...(marked ? { marked } : {}),
       };
       if (!current) {
         grouped.set(
@@ -1914,6 +1949,7 @@ export function createUnread({
             item.preview === other.preview &&
             item.unreadCount === other.unreadCount &&
             item.participating === other.participating &&
+            item.marked === other.marked &&
             item.mention?.messageId === other.mention?.messageId &&
             item.mention?.authorId === other.mention?.authorId &&
             item.mention?.preview === other.mention?.preview
@@ -2374,16 +2410,28 @@ export function createUnread({
       freshness,
       ...(error ? { error } : {}),
     });
+    const marks = reads
+      .localUnreadKeys()
+      .filter((key) => key.startsWith("msg:"))
+      .map((key) => `${key}@${reads.localUnread(key)}`)
+      .join(" ");
     // Keep React's snapshot stable for irrelevant evidence and duplicate deliveries.
-    if (
-      !inboxSnapshot ||
-      inboxSnapshot.status !== next.status ||
-      inboxSnapshot.freshness !== next.freshness ||
-      inboxSnapshot.error !== next.error ||
-      !sameItems(inboxSnapshot.items, next.items)
-    )
+    if (!inboxSnapshot || inboxMarks !== marks || inboxChanged(next)) {
       inboxSnapshot = next;
+      inboxMarks = marks;
+    }
     return inboxSnapshot;
+  }
+  /** Whether `next` differs from the kept Inbox snapshot beyond its marks. */
+  function inboxChanged(next: InboxSnapshot) {
+    const kept = inboxSnapshot;
+    return (
+      !kept ||
+      kept.status !== next.status ||
+      kept.freshness !== next.freshness ||
+      kept.error !== next.error ||
+      !sameItems(kept.items, next.items)
+    );
   }
   function addActivityListener(channelId: string, listener: () => void) {
     activity(channelId);
