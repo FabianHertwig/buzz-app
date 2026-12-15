@@ -24,7 +24,13 @@ import {
 import { publicationRefusal } from "../developer/traffic";
 import { migrationSource } from "./migration";
 import { avatarSource } from "../../shared/avatar-source";
-import { brokerUpload, hostUpload, type AttachmentUpload } from "./attachments";
+import {
+  brokerUpload,
+  hostUpload,
+  type AttachmentUpload,
+  type UploadProgress,
+  type UploadUsage,
+} from "./attachments";
 import type { ChannelKitHost } from "../channel-templates/host";
 import type { PrivateRecord } from "../channel-templates/model";
 import { workflowHost } from "../workflows/http";
@@ -369,7 +375,12 @@ export interface Signer {
   /** The host authenticates and sends exact bytes without exposing credentials to JS. */
   request(url: string, body: string, signal?: AbortSignal): Promise<Response>;
   /** Native hosts sign and send `PUT /upload` for these exact bytes. */
-  upload?(file: File, signal: AbortSignal): Promise<Response>;
+  upload?(
+    file: File,
+    signal: AbortSignal,
+    progress?: UploadProgress,
+    usage?: UploadUsage,
+  ): Promise<Response>;
   /** Native hosts serve relay `/media/` URLs through an authenticated proxy,
    * and save images by channel when given one. Null bypasses the cache. A
    * variant read names its `original`, which older builds saved. */
