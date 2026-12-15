@@ -62,6 +62,7 @@ impl secret_vault::Keys for FakeKeys {
         if *self.updating.lock().unwrap() > 0 {
             return Err(StoreError::Busy);
         }
+        self.prompt();
         self.items.lock().unwrap().remove(account);
         Ok(())
     }

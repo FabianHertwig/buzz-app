@@ -568,11 +568,11 @@ fn a_form_saves_only_through_its_gate_and_over_the_row_it_saw() {
     );
     // Reset deletes nothing unless allowed at the moment it would start.
     assert_eq!(
-        f.vault.reset_checked(A, &mut || Err(Error::Closed)),
+        f.vault.reset_checked(A, &mut |_| Err(Error::Closed)),
         Err(Error::Closed)
     );
     assert!(f.keys.has(&account));
-    f.vault.reset_checked(A, &mut || Ok(())).unwrap();
+    f.vault.reset_checked(A, &mut |delete| delete()).unwrap();
     assert!(!f.keys.has(&account));
     assert_eq!(status().unwrap(), (SlotState::Missing, absent));
 }

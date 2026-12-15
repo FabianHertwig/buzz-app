@@ -604,6 +604,26 @@ async fn clear_and_reset_discard_requests_sent_while_draining() {
             "{slot:?}: {error}"
         );
     }
+    // A request that starts while Reset is deleting waits for it, then
+    // finds nothing saved.
+    let f = plugin(&server.origin);
+    f.keys.hold(true);
+    let reset = {
+        let (secrets, identity, viewer) = (f.secrets.clone(), f.identity.clone(), f.viewer.clone());
+        tokio::spawn(async move { secrets.reset(&identity, &viewer).await })
+    };
+    f.key_waits(1).await;
+    let late = start(
+        &f,
+        "main",
+        input(format!("{}/v1/items", server.origin), "POST", "api"),
+        None,
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(f.keys.waiting(), 1);
+    f.keys.hold(false);
+    reset.await.unwrap().unwrap();
+    assert!(late.await.unwrap().is_err() && f.saved().is_none());
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1125,18 +1125,18 @@ impl HostSecrets {
         self.run(move || {
             let mut refused = None;
             let mut begun = false;
-            // Checked right before the item is deleted; nothing is held
-            // across the deletion itself.
-            let reset = vault.reset_checked(&viewer, &mut || {
-                owner
+            // The state lock, held across the deletion, orders it against a
+            // request admitted since the drain: that one waits, then finds
+            // nothing saved.
+            let reset = vault.reset_checked(&viewer, &mut |delete| {
+                let _state = owner
                     .ending(page, &viewer, &identity, &Retire::All)
-                    .map(drop)
                     .map_err(|error| {
                         refused = Some(error);
                         secret_vault::Error::Closed
                     })?;
                 begun = true;
-                Ok(())
+                delete()
             });
             #[cfg(test)]
             if reset.is_ok() {
