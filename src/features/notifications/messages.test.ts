@@ -1505,6 +1505,47 @@ it("an agent's everyone mention stays quiet where a plugin made agents quiet", a
   expect(h.show).toHaveBeenCalledOnce();
 });
 
+it("a relayed agent mention that also addresses everyone is addressed only while agents' mentions count", async () => {
+  const quiet = quietRoom();
+  const h = await setup(
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    false,
+    quiet.registry,
+  );
+  const mine = keypair();
+  h.emit([agentProfile(mine, h.viewer, "Mine")]);
+  await vi.waitFor(() =>
+    expect(h.owner.session.profiles.owner?.(mine.pubkey)).toBe(h.viewer.pubkey),
+  );
+  quiet.count();
+  // Signed by the viewer, relaying the agent's text: the agent's mention.
+  const relayed = message(
+    h.viewer,
+    "room",
+    "@you and @everyone",
+    Math.floor(Date.now() / 1000),
+    [
+      ["p", h.viewer.pubkey],
+      ["relayed-from", mine.pubkey],
+      ["mention-all", "people"],
+    ],
+  );
+  h.emit([relayed], "live");
+  const { unread } = h.owner.session;
+  await vi.waitFor(() =>
+    expect(unread.attention("room", relayed.id).category).toBe("mention"),
+  );
+  expect(unread.mentionAddressed("room", relayed.id)).toBe(true);
+  quiet.quiet();
+  await vi.waitFor(() =>
+    expect(unread.attention("room", relayed.id).category).toBeUndefined(),
+  );
+  expect(unread.mentionAddressed("room", relayed.id)).toBe(false);
+});
+
 it("quieting mentions cancels an alert waiting on permission, even after counting again", async () => {
   const quiet = quietRoom();
   const h = await setup(
