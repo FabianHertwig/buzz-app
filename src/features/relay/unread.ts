@@ -139,6 +139,9 @@ export type MessageAttention = Readonly<{
   pending?: boolean;
   unread: boolean;
   viewing: boolean;
+  /** This device marked the message unread (`markUnreadLocal`), whatever the
+   * read position says. */
+  marked?: true;
   /** A channel-wide read reaches this row: the channel's read frontier, its
    * catch-up mark (`activity:`) for an ordinary top-level message, or the
    * retention floor. Each also reads every older ordinary top-level message,
@@ -1606,6 +1609,9 @@ export function createUnread({
       ...(entry.parentId ? { reply: true as const } : {}),
       unread: isUnread(entry, state, dm, -1, threadReadThrough),
       viewing,
+      ...(reads.localUnread(`msg:${messageId}`)
+        ? { marked: true as const }
+        : {}),
       ...(prefixRead ? { prefixRead: true as const } : {}),
     });
   }

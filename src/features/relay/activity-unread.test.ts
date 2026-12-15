@@ -35,6 +35,7 @@ const inboxItem = (channelId: string, rootId?: string) =>
       ? { kind: "thread", channelId, rootId }
       : { kind: "channel", channelId },
     messageIds: [hex("e")],
+    messages: [],
     unreadCount: 1,
     manual: false,
   }) as unknown as InboxItem;

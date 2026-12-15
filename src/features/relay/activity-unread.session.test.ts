@@ -3,15 +3,23 @@ import type { RelayEvent } from "./events";
 import type { LiveCallbacks, LiveProvenance } from "./live";
 import { readJournal, type ReadJournal } from "./read-state-storage";
 import { createRelaySession } from "./session";
+import { hasUnread } from "./inbox";
+import type { ReadStateSigning } from "./read-state-host";
 import { rowUnread } from "./unread";
 import {
   conversationRow,
   hex,
   memoryStorage,
   scriptedRelay,
+  threadRow,
   totals,
 } from "./activity-relay-fixture";
 import { keypair, message, metadata, roster } from "./testing";
+import {
+  decodeReadState,
+  signReadState,
+  // @ts-expect-error Test the production Node codec with disposable identities.
+} from "../../../browser-host/read-state.mjs";
 
 const owners: ReturnType<typeof createRelaySession>[] = [];
 afterEach(() => {
@@ -30,11 +38,14 @@ const saved = (unread: boolean) => ({
 
 /** A session on a relay that serves `/buzz/v1`, started from a saved list,
  * in a build that takes unread from it unless `flag` says otherwise. */
-function setup(storage = memoryStorage(saved(true)), flag = "1") {
+function setup(
+  storage = memoryStorage(saved(true)),
+  flag = "1",
+  peer = keypair(),
+  viewer = keypair(),
+) {
   vi.stubEnv("VITE_BUZZ_RELAY_V1_UNREAD", flag);
-  const viewer = keypair();
   const relayKey = keypair();
-  const peer = keypair();
   const relay = scriptedRelay();
   let receive: (
     events: readonly RelayEvent[],
@@ -50,6 +61,13 @@ function setup(storage = memoryStorage(saved(true)), flag = "1") {
       query: async () => [],
       media: () => undefined,
       activityApi: relay.host,
+      readState: {
+        decode: async (events: readonly RelayEvent[]) =>
+          decodeReadState(events, viewer.secret),
+        sign: async (intent: ReadStateSigning) =>
+          signReadState(intent, viewer.secret),
+        publish: async () => {},
+      },
       subscribe(callbacks) {
         receive = callbacks.receive;
         established = callbacks.established;
@@ -60,6 +78,7 @@ function setup(storage = memoryStorage(saved(true)), flag = "1") {
     {
       readStateFloor: () => 0,
       activityStorage: storage,
+      readPublisherLock: async (_signal, work) => work(),
       readStateStorage: {
         capture: async () => structuredClone(journal),
         async update(change) {
@@ -116,6 +135,99 @@ it("marking a channel read shows at once and sends the mark to the relay", async
   expect(h.relay.writes()[0]?.body).toMatchObject({
     intents: [{ type: "mark_through" }],
   });
+});
+
+const DM = "direct";
+/** A saved list the relay shows read, with this device's evidence loaded. */
+function markable() {
+  const peer = keypair();
+  const viewer = keypair();
+  // The viewer's own thread, so its replies are Activity.
+  const top = message(viewer, CHANNEL, "top", 11);
+  const reply = message(peer, CHANNEL, "reply", 12, [
+    ["e", top.id, "", "reply"],
+  ]);
+  const h = setup(
+    memoryStorage({
+      v: 1,
+      marker: "100.5",
+      rows: [
+        conversationRow(CHANNEL, { unread: false, preview: hex("a") }),
+        conversationRow(DM, { kind: "dm", unread: false, preview: hex("b") }),
+        threadRow(top.id, CHANNEL, { unread: false }),
+      ],
+      totals: totals(),
+    }),
+    "1",
+    peer,
+    viewer,
+  );
+  h.receive([
+    roster(h.relayKey, DM, [h.viewer.pubkey], 10),
+    metadata(h.relayKey, DM, "DM", 10, [["t", "dm"]]),
+  ]);
+  const dm = message(peer, DM, "hello", 13);
+  const plain = message(peer, CHANNEL, "plain", 14);
+  h.receive([top, reply, dm, plain]);
+  const { unread } = h.session;
+  const mark = (channelId: string, messageId: string) =>
+    unread.markUnreadLocal({ kind: "message", channelId, messageId });
+  return { ...h, top, reply, dm, plain, unread, mark };
+}
+
+it("a message marked unread on this device stays unread in a channel the relay lists read, and sends nothing", async () => {
+  const h = markable();
+  await h.unread.reading(CHANNEL).catchUp(h.plain.id);
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  await h.mark(CHANNEL, h.plain.id);
+  expect(h.snapshot().row).toMatchObject({ markedCount: 1 });
+  expect(rowUnread(h.snapshot(), false, false)).toBe(true);
+  // Read here, it goes quiet again.
+  await h.unread.markMessageRead(CHANNEL, h.plain.id);
+  expect(rowUnread(h.snapshot(), false, false)).toBe(false);
+  expect(
+    h.relay
+      .writes()
+      .filter((r) => JSON.stringify(r.body).includes("mark_unread")),
+  ).toEqual([]);
+});
+
+it("a DM message marked unread on this device stays in Activity and lights its row, though the relay lists the DM read", async () => {
+  const h = markable();
+  await h.unread.reading(DM).catchUp(h.dm.id);
+  expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
+  await h.mark(DM, h.dm.id);
+  expect(h.unread.inbox().items.filter(hasUnread)).toMatchObject([
+    { channelId: DM, unreadCount: 1, manual: true },
+  ]);
+  const snapshot = h.unread.snapshot({ kind: "channel", channelId: DM });
+  expect(snapshot.row).toMatchObject({ observedCount: 1, attentionCount: 1 });
+  expect(rowUnread(snapshot, true, false)).toBe(true);
+  // Reading it here ends the mark.
+  await h.unread.markMessageRead(DM, h.dm.id);
+  expect(h.unread.inbox().items.filter(hasUnread)).toEqual([]);
+  expect(
+    h.relay
+      .writes()
+      .filter((r) => JSON.stringify(r.body).includes("mark_unread")),
+  ).toEqual([]);
+});
+
+it("a reply marked unread on this device keeps its thread in Activity, though the relay lists the thread read", async () => {
+  const h = markable();
+  await h.unread.reading(CHANNEL, h.top.id).catchUp(h.reply.id, h.top.id);
+  expect(h.unread.activity(CHANNEL).items).toEqual([]);
+  await h.mark(CHANNEL, h.reply.id);
+  expect(h.unread.activity(CHANNEL).items?.map((item) => item.rootId)).toEqual([
+    h.top.id,
+  ]);
+  await h.unread.markMessageRead(CHANNEL, h.reply.id);
+  expect(h.unread.activity(CHANNEL).items).toEqual([]);
+  expect(
+    h.relay
+      .writes()
+      .filter((r) => JSON.stringify(r.body).includes("mark_unread")),
+  ).toEqual([]);
 });
 
 it("a build without the flag never reads or writes /buzz/v1, though the relay serves it", async () => {
