@@ -1374,23 +1374,6 @@ function ChannelWorkspace({
       detailReply,
     ],
   );
-  // A composer-focused opening focuses the conversation composer unless its
-  // message opens in a thread, inline or not, which then owns focus, or the connection can
-  // only read, leaving no box to focus. A live reader waits for the exact
-  // placement; a cached one uses what it has.
-  const composerOwnsOpening =
-    !requestedThread &&
-    !requestedInline &&
-    !routedThread &&
-    !readingOnly &&
-    (!requestedMessage || cached || !!current?.cached || !!exact);
-  // The conversation already shown keeps its composer mounted, so autofocus
-  // cannot take it; request it once per opening.
-  useOpeningFocus(
-    navigation,
-    !!currentId && currentId === requestedChannel && composerOwnsOpening,
-    () => setComposerFocus((value) => value + 1),
-  );
   // A visit in the channel's context shows its root in the timeline, reading
   // older pages to find it: the root alone, which the timeline reveals as any
   // exact message, or beside its thread, which keeps focus. Members covers
@@ -1420,6 +1403,27 @@ function ChannelWorkspace({
     currentId ?? "",
     contextRoot,
     contextVisit.current.request,
+  );
+  // A composer-focused opening focuses the conversation composer unless its
+  // message opens in a thread, inline or not, which then owns focus, or the connection can
+  // only read, leaving no box to focus. A live reader waits for the exact
+  // placement, or for a message in the channel's context until its seek
+  // decides; a cached one uses what it has.
+  const composerOwnsOpening =
+    !requestedThread &&
+    !requestedInline &&
+    !routedThread &&
+    !readingOnly &&
+    (!requestedMessage ||
+      cached ||
+      !!current?.cached ||
+      (contextRoot ? contextInTimeline !== undefined : !!exact));
+  // The conversation already shown keeps its composer mounted, so autofocus
+  // cannot take it; request it once per opening.
+  useOpeningFocus(
+    navigation,
+    !!currentId && currentId === requestedChannel && composerOwnsOpening,
+    () => setComposerFocus((value) => value + 1),
   );
   // A root its channel's history no longer holds has no place to show: the
   // visit becomes the channel alone, which opens where the reader left it.
@@ -3238,7 +3242,8 @@ function ChannelWorkspace({
         (!current.readOnly || current.viewerRole === "guest") &&
         current.channelType !== "dm" && (
           <ChannelLifecycleActions
-            key={`${current.id}:${!!current.archived}`}
+            // A changed archive state or role re-reads channel permissions.
+            key={`${current.id}:${!!current.archived}:${current.viewerRole}`}
             channel={current}
             session={queries}
             noun={lifecycleNoun(current)}

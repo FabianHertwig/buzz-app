@@ -85,6 +85,7 @@ const TokenChip = memo(function TokenChip({
   qualifier,
   reveal,
   muted,
+  onRemove,
 }: {
   kind: "agent" | "person";
   id: string;
@@ -94,6 +95,8 @@ const TokenChip = memo(function TokenChip({
   reveal: boolean;
   /** Why the chip is muted, read after the name; absent when it is not. */
   muted: string | undefined;
+  /** Removes this recipient's mentions; absent for a chip that names no recipient. */
+  onRemove: ((pubkey: string) => void) | undefined;
 }) {
   return (
     <InlineChip
@@ -115,6 +118,7 @@ const TokenChip = memo(function TokenChip({
       }
       muted={muted}
       interactive={false}
+      onRemove={onRemove && ((address) => onRemove(address.id))}
     />
   );
 });
@@ -129,6 +133,7 @@ export function RichComposerInput({
   emoji,
   muted,
   mutedPlace = "channel",
+  onRemoveMention,
   ...input
 }: EditableInputProps & {
   draft: MentionDraft;
@@ -141,6 +146,8 @@ export function RichComposerInput({
   muted?: readonly string[] | undefined;
   /** What those recipients are outside of. */
   mutedPlace?: "channel" | "DM" | "chat" | undefined;
+  /** A stable callback; each recipient chip offers it while editable. */
+  onRemoveMention?: ((pubkey: string) => void) | undefined;
 }) {
   const gifDraftPreview = useGifDraftPreview(extensions?.tools);
   const directory = useReferenceDirectory(session);
@@ -432,6 +439,9 @@ export function RichComposerInput({
                 mention && muted?.includes(mention)
                   ? `not in this ${mutedPlace}, won't be notified`
                   : undefined
+              }
+              onRemove={
+                mention && !input.disabled ? onRemoveMention : undefined
               }
             />
           ) : (

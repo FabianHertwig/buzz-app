@@ -52,7 +52,7 @@ import {
 } from "../messages/solo-model-picks-storage";
 import type { DraftPicks } from "../messages/ComposerModels";
 import type { MentionPicks } from "../relay/messages";
-import { useDefaultAgent } from "./default-agent";
+import { rememberStartedAgent, useDefaultAgent } from "./default-agent";
 import { draftLifetime } from "./default-lifetime";
 import { WorkspaceControl } from "./WorkspaceControl";
 import { rememberedMentions } from "../messages/remembered-mentions";
@@ -662,6 +662,15 @@ function SoloDraftEditor({
       }
       admitted.current = true;
       const { ready } = starting;
+      // Once the relay takes it, later new chats start with this one's agent.
+      const startedWith = recipients[0];
+      if (startedWith) {
+        const at = Date.now();
+        void ready.then(
+          () => rememberStartedAgent(scope, startedWith, at),
+          () => {},
+        );
+      }
       // Observe admission immediately, even while local persistence awaits ownership.
       void ready.catch(() => {});
       const firstPicks: MentionPicks = Object.fromEntries(

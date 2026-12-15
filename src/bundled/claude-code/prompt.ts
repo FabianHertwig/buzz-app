@@ -37,6 +37,10 @@ export const CONTEXT_LIMIT = 12;
 const section = (tag: string, body: string, attributes = "") =>
   `<${tag}${attributes}>\n${body.trim()}\n</${tag}>`;
 
+/** The agent's own instructions as its system prompt carries them. */
+export const agentInstructionsSection = (instructions: string) =>
+  section("agent-instructions", instructions);
+
 export function systemPrompt(
   input: Readonly<{
     scope: Scope;
@@ -76,7 +80,7 @@ export function systemPrompt(
     section("workspace", `Current working directory: ${input.cwd}`),
     input.repositories ?? "",
     input.instructions?.trim()
-      ? section("agent-instructions", input.instructions)
+      ? agentInstructionsSection(input.instructions)
       : "",
     input.team?.trim() ?? "",
     coreMemorySection(input.memory),

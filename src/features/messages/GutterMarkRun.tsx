@@ -766,7 +766,12 @@ export function GutterMarkRun({
         );
       })}
       {expanded && (
-        <section id={trayId} className={styles.tray} aria-label={updatesLabel}>
+        <section
+          id={trayId}
+          className={styles.tray}
+          data-gutter-tray=""
+          aria-label={updatesLabel}
+        >
           {rows.map((row) => (
             <div key={row.id}>{renderHistory(row, titleOpener(row.id))}</div>
           ))}
