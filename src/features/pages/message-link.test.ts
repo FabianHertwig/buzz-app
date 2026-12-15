@@ -4,6 +4,7 @@ import {
   claimsMessageLinks,
   claimsThreadOpens,
   offerMessageLink,
+  threadClaims,
 } from "./message-link";
 import type { RegisteredPage } from "./service";
 
@@ -110,3 +111,53 @@ it("offers a thread the viewer opens only to pages that opt in, and a link to ev
   await offer(true);
   expect(asked()).toEqual([linksOnly, declined, threads]);
 });
+
+it.each([
+  [200, true],
+  [300, false],
+])(
+  "a page answering a thread open after %i ms claims it: %s",
+  async (delay, claims) => {
+    vi.useFakeTimers();
+    try {
+      const messageId = "f".repeat(64);
+      const page: RegisteredPage = {
+        pluginId: "example",
+        id: "board",
+        key: "example/board",
+        revision: "one",
+        title: "Board",
+        component: () => null,
+        route: {
+          version: 1,
+          validate: () => true,
+          offerThreadOpens: true,
+          resolveMessageLink: () =>
+            new Promise((done) => setTimeout(() => done("board"), delay)),
+        },
+      };
+      const open = vi.fn();
+      const offer = threadClaims(
+        { snapshot: () => [page], subscribe: () => () => {} },
+        { open },
+      ).offer(
+        {
+          scope: {
+            viewer: "a".repeat(64),
+            communityOrigin: "https://relay.example",
+          },
+          channelId: "alpha",
+          messageId,
+          threadRootId: messageId,
+        },
+        () => true,
+        new AbortController().signal,
+      );
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await offer).toBe(claims);
+      expect(open).toHaveBeenCalledTimes(claims ? 1 : 0);
+    } finally {
+      vi.useRealTimers();
+    }
+  },
+);

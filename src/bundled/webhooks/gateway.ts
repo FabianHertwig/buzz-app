@@ -195,7 +195,7 @@ const DEFAULT_CHANNEL_EXPRESSION = "payload.data.channel";
 
 export const PAGERDUTY_CARD_LAYOUT = `{
   "schema": "card-layout",
-  "version": "1",
+  "version": "2",
   "payload": {
     "label": "PagerDuty incident",
     "accent": payload.event.data.status == "triggered" ? "danger"
@@ -225,6 +225,24 @@ export const PAGERDUTY_CARD_LAYOUT = `{
           "url": has(payload.event.data.service.html_url) ? payload.event.data.service.html_url : null
         }] + (has(payload.event.data.urgency) && type(payload.event.data.urgency) == string
           ? [{"label": "Urgency", "value": payload.event.data.urgency}] : [])
+      },
+      {
+        "type": "actions",
+        "items": payload.event.data.status == "triggered" ? [{
+          "type": "button",
+          "label": "Acknowledge",
+          "action": {
+            "id": "pagerduty.incident.acknowledge",
+            "payload": {"incidentId": payload.event.data.id}
+          }
+        }] : payload.event.data.status == "acknowledged" ? [{
+          "type": "button",
+          "label": "Resolve",
+          "action": {
+            "id": "pagerduty.incident.resolve",
+            "payload": {"incidentId": payload.event.data.id}
+          }
+        }] : []
       }
     ]
   }

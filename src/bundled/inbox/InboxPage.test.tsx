@@ -2782,6 +2782,51 @@ it("a row read elsewhere under its open menu leaves Mark as read in place, disab
   expect(h.journal()).toEqual(before);
 });
 
+// The list hosts one menu: a right click on its open backdrop must not reach the
+// list's handler, which keeps the native menu for rows without one.
+it("cancels the native menu over the open menu's backdrop, and keeps it for a reaction row", async () => {
+  const h = fixture();
+  const root = h.root;
+  if (!root) throw new Error("Missing fixture root");
+  h.addEvent(
+    signed(h.alice, {
+      kind: 7,
+      content: "❤️",
+      created_at: 30,
+      tags: [
+        ["e", root.id],
+        ["p", h.viewer.pubkey],
+      ],
+    }),
+  );
+  render(h.view);
+  const reaction = await screen.findByRole("button", {
+    name: /Alice reacted with heart/,
+  });
+  expect(fireEvent.contextMenu(reaction)).toBe(true);
+  await chooseFilter("Mentions");
+  await openRowMenu("context", "Mark as read");
+  const backdrop = document.querySelector(
+    '[role="presentation"][data-base-ui-inert]',
+  );
+  if (!backdrop) throw new Error("Missing menu backdrop");
+  expect(fireEvent.contextMenu(backdrop)).toBe(false);
+});
+
+it("closes a row's open menu when the row leaves the Unread only list", async () => {
+  const h = fixture();
+  render(h.view);
+  await screen.findByText("Please review this");
+  await chooseFilter("Mentions");
+  await chooseFilter("Unread only", "Attention");
+  const row = rows()[0];
+  if (!row) throw new Error("Missing inbox row");
+  await openRowMenu("context", "Mark as read");
+  await markRead(h, "room");
+  await waitFor(() => expect(row).not.toBeInTheDocument());
+  await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+});
+
 it("opens local unread actions with the ContextMenu key without changing selection", async () => {
   const h = fixture();
   render(h.view);

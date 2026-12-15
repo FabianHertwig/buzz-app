@@ -1538,6 +1538,13 @@ export const ROLE_GROUPS: RoleGroup[] = [
         status: "core",
       },
       {
+        token: "bg-affordance-mention-pressed",
+        variable: "--affordance-mention-pressed",
+        pointsAt: "black 18% light / white 24% dark",
+        use: "A control on a mention chip, such as its remove X, while pressed.",
+        status: "core",
+      },
+      {
         token: "bg-affordance-mention-own",
         variable: "--affordance-mention-own",
         pointsAt:

@@ -336,6 +336,77 @@ it("drops duplicate reaction refusals that an earlier version saved, and keeps o
   ]);
   expect(records.map((item) => item.event.id)).toEqual([message.id]);
 });
+it("at the pending limit, clears expired sends that hold no unsent text", async () => {
+  const now = Math.floor(Date.now() / 1000);
+  const saved = (kind: number, content: string, created_at = now - 3600) =>
+    signed(viewer, { kind, content, tags: [["h", "c"]], created_at });
+  const reactions = Array.from({ length: 253 }, (_, index) => ({
+    event: saved(7, `+${index}`),
+    delivery: (index % 2 ? "failed" : "unknown") as OutgoingEvent["delivery"],
+    error: "Delivery timed out; check or retry this message",
+  }));
+  const unsent = saved(9, "unsent text");
+  const draft = saved(9, "draft");
+  const recent = saved(9, "recent", now);
+  let records: readonly OutgoingEvent[] = [
+    ...reactions,
+    { event: unsent, delivery: "failed", error: "Signing failed" },
+    {
+      event: draft,
+      delivery: "failed",
+      recovery: { key: "follow-up:c", value: "draft" },
+    },
+    { event: recent, delivery: "failed" },
+  ];
+  // Another window takes one reaction for recovery after this one loads it,
+  // so storage refuses any save that retires it.
+  const taken = reactions[0]?.event.id;
+  assert.exists(taken);
+  // Like the browser store, a save leaves rows this window forgot alone.
+  const forgotten = new Set<string>();
+  const h = setup({
+    load: () => structuredClone(records),
+    save: (next, options) => {
+      if (taken && options?.retired?.includes(taken))
+        throw new Error("This save is in progress in another window.");
+      const ids = new Set(next.map((item) => item.event.id));
+      records = structuredClone([
+        ...next,
+        ...records.filter(
+          (item) => forgotten.has(item.event.id) && !ids.has(item.event.id),
+        ),
+      ]);
+    },
+    forget: (id) => forgotten.add(id),
+  });
+  await h.outbox.ready();
+  records = records.map((item) =>
+    item.event.id === taken
+      ? { ...item, recovery: { key: "other", value: "window" } }
+      : item,
+  );
+  const clearing = "Clearing sends too old to retry. Try again in a moment.";
+  expect(() => h.send()).toThrow(clearing);
+  await flush();
+  // Nothing was removed from storage, and the taken row still counts.
+  expect(records).toHaveLength(256);
+  expect(() => h.send()).toThrow(clearing);
+  await flush();
+  const id = h.send();
+  await flush();
+  const kept = [unsent.id, draft.id, recent.id, id];
+  expect(h.outbox.snapshot().map((item) => item.event.id)).toEqual(kept);
+  expect(records.map((item) => item.event.id)).toEqual([...kept, taken]);
+  // A restart loads the journal.
+  const reopened = setup({
+    load: () => structuredClone(records),
+    save: () => {},
+  });
+  await reopened.outbox.ready();
+  expect(reopened.outbox.snapshot()).toHaveLength(5);
+  expect(records[0]?.event.content).toBe("unsent text");
+  expect(records[4]?.recovery).toEqual({ key: "other", value: "window" });
+});
 it("persists before publish, restores uncertain writes without auto-sending, and retries using the same event ID", async () => {
   const storage = memoryStorage();
   const first = setup(storage);

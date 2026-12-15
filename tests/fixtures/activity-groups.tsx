@@ -10,6 +10,8 @@ import type {
   ChannelMessage,
   ChannelWindow,
 } from "../../src/features/relay/contracts";
+import type { ConversationExtensions } from "../../src/features/conversation/contracts";
+import { SubtaskIcon } from "../../src/shared/design-system/icons";
 import { Button } from "../../src/shared/design-system/ui/Button";
 import { useKeyboardFocusVisibility } from "../../src/shared/design-system/useKeyboardFocusVisibility";
 import styles from "../../src/features/messages/Messages.module.css";
@@ -27,6 +29,8 @@ const newMessages = new URLSearchParams(location.search).get("new-messages");
 const relayedNeighbor = new URLSearchParams(location.search).has(
   "relayed-neighbor",
 );
+// A plugin gutter mark with a destination claims the third title.
+const taskMark = new URLSearchParams(location.search).has("task-mark");
 // Earlier history above a gutter mark on the newest message.
 const endMark = new URLSearchParams(location.search).has("end-mark");
 // Follows the system scheme, so its screenshots can show both themes.
@@ -125,6 +129,31 @@ function Fixture() {
   useKeyboardFocusVisibility();
   const menuTrigger = useRef<HTMLButtonElement>(null);
   const [opened, setOpened] = useState<string>();
+  const extensions = useMemo<ConversationExtensions | undefined>(() => {
+    if (!taskMark) return undefined;
+    const entries = [
+      {
+        id: "task",
+        key: "fixture/task",
+        pluginId: "fixture",
+        revision: "one",
+        title: "Task",
+        matches: (message: ChannelMessage) => message.content === "Third title",
+        badge: SubtaskIcon,
+        open: (message: ChannelMessage) => {
+          setOpened(`task ${message.id}`);
+          return true;
+        },
+      },
+    ];
+    const none = [] as const;
+    const empty = { snapshot: () => none, subscribe: () => () => {} };
+    return {
+      inline: empty,
+      tools: empty,
+      gutterMarks: { snapshot: () => entries, subscribe: () => () => {} },
+    };
+  }, []);
   const [rows, setRows] = useState<ChannelMessage[]>(
     titles
       ? [
@@ -364,6 +393,7 @@ function Fixture() {
             queries={session}
             marksRead={newMessages === null}
             chatPresentation={!gutter}
+            extensions={extensions}
             inlineTarget={inlineTarget}
             window={channelWindow}
             onOpenLink={() => false}

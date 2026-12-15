@@ -169,6 +169,23 @@
     }
   }
 
+  /* Clip the label immediately, even when only the portaled control is
+     hovered. The row publishes the clip, and the label rule below reads it.
+     This rule has no width or create-action condition: a change here also
+     restyles the row's own controls in WebKit, which misses the portaled
+     control's hover for the row's Actions button. */
+  .teamRow:has(
+    > :first-child:hover,
+    > [data-action-menu-open],
+    > .teamRowSlot > :not(.teamRowBody):hover,
+    :focus-visible
+  ) > :first-child:has(> [data-channel-row-action]) {
+    --team-row-label-clip: inset(
+      0 calc(var(--size-control-sm) + var(--space-1)) 0 0
+    );
+    --team-row-label-transition: none;
+  }
+
   @container solo-channel-group (width > 9rem) {
     .teamRow:has(> .teamRowSlot > [data-solo-channel-create-action]) {
       /* Let the plus and ellipsis fade before restoring the title and badges. */
@@ -203,18 +220,28 @@
             transition: none;
           }
         }
+      }
 
-        /* Clip immediately, even when only the portaled control is hovered. */
-        /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */
-        &:has(> [data-channel-row-action]) :global(.navigation-item-label) {
-          clip-path: inset(0 calc(var(--size-control-sm) + var(--space-1)) 0 0);
-          transition: none;
-        }
+      /* The label reads the row's state through the properties above. A state
+         :has() in this selector would make WebKit restyle every navigation
+         label in the sidebar on each focus move. At rest it keeps the channel
+         row's own values. The repeated class keeps the specificity of the state
+         rule, above the channel row's hover clip. */
+      & > :first-child:has(> [data-channel-row-action])
+      /* biome-ignore lint/correctness/noUnknownPseudoClass: CSS Modules global selector. */ :global(
+        .navigation-item-label.navigation-item-label.navigation-item-label.navigation-item-label
+      ) {
+        clip-path: var(--team-row-label-clip, none);
+        transition: var(
+          --team-row-label-transition,
+          clip-path var(--sidebar-action-hover-duration, 0s) step-end
+            allow-discrete
+        );
       }
     }
   }
 
-  .teamRow:has(
+  .teamRow:has(> .teamRowSlot > [data-solo-disclosure]):has(
       > :first-child:hover,
       > [data-action-menu-open],
       > .teamRowSlot > :not(.teamRowBody):hover,
