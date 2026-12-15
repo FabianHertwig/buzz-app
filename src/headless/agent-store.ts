@@ -12,8 +12,20 @@ import { join } from "node:path";
 import { bytesToHex } from "nostr-tools/utils";
 import type { PairedAgent, PairedBatch } from "./pairing-payload";
 
-/** A failed save that couldn't delete what it moved: its outcome is unknown. */
+/** A batch that is neither fully saved nor fully undone: its outcome is
+ * unknown until `recover` or the owner settles it. */
 export class RollbackFailed extends Error {}
+
+/** Whether a process with this pid is running. */
+function alive(pid: number) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
 
 /** What a removed agent's key file holds instead of its key. */
 const REMOVED = "removed";
@@ -46,10 +58,13 @@ export class AgentStore {
     await mkdir(this.root, { recursive: true });
     const path = join(this.root, ".lock");
     const file = await open(path, "wx").catch(
-      (error: NodeJS.ErrnoException) => {
-        if (error.code === "EEXIST")
+      async (error: NodeJS.ErrnoException) => {
+        if (error.code !== "EEXIST") throw error;
+        // A lock whose process is gone was left by a killed pair or remove.
+        if (alive(Number(await readFile(path, "utf8").catch(() => ""))))
           throw new Error("Another pair or remove is running on this host");
-        throw error;
+        await rm(path, { force: true });
+        return open(path, "wx");
       },
     );
     await file.writeFile(String(process.pid));
@@ -108,23 +123,23 @@ export class AgentStore {
   }
 
   /** Saves a checked batch, all or nothing, while holding the lock: the whole
-   * batch is staged, then marked committed, then moved into place, so a crash
-   * leaves either all of it or none of it once `recover` runs. On a failure it
-   * deletes only what it staged or moved, and rethrows, or throws
-   * `RollbackFailed` when that delete fails. */
+   * batch is staged, then marked committed, then moved into place. Writing
+   * the marker is one-way: before it a failure deletes the stage and
+   * rethrows; after it nothing is rolled back, a failed move throws
+   * `RollbackFailed`, and `recover` finishes the batch. */
   async save(batch: PairedBatch) {
     const owner = await this.owner();
     if (owner && owner !== batch.owner)
       throw new Error("This host runs another owner's agents");
+    // Any entry, a stray file too, would make a move fail after the marker.
     const present = new Set(
-      (await this.entries()).map((grant) => grant.pubkey),
+      await readdir(join(this.root, "agents")).catch(() => []),
     );
     if (batch.agents.some((agent) => present.has(agent.pubkey)))
       throw new Error(
         "An agent in the batch is already on this host or was removed from it",
       );
     const stage = join(this.root, ".staging", randomUUID());
-    const moved: string[] = [];
     try {
       for (const { secret, ...grant } of batch.agents) {
         const dir = join(stage, grant.pubkey);
@@ -135,20 +150,16 @@ export class AgentStore {
         await writeFile(join(dir, "key"), bytesToHex(secret), { mode: 0o600 });
       }
       await writeFile(join(stage, COMMITTED), "");
-      for (const { pubkey } of batch.agents) {
-        await this.move(stage, pubkey);
-        moved.push(pubkey);
-      }
     } catch (error) {
-      await Promise.all(moved.map((pubkey) => this.remove(pubkey))).catch(
-        () => {
-          throw new RollbackFailed("A failed save couldn't delete its agents");
-        },
-      );
-      throw error;
-    } finally {
       await rm(stage, { recursive: true, force: true });
+      throw error;
     }
+    try {
+      for (const { pubkey } of batch.agents) await this.move(stage, pubkey);
+    } catch {
+      throw new RollbackFailed("A committed batch couldn't be moved in");
+    }
+    await rm(stage, { recursive: true, force: true });
   }
 
   /** Moves a staged agent into place, unless a crash already did. */

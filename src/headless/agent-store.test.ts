@@ -10,8 +10,8 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { generateSecretKey, getPublicKey } from "nostr-tools/pure";
-import { expect, it } from "vitest";
-import { AgentStore } from "./agent-store";
+import { expect, it, vi } from "vitest";
+import { AgentStore, RollbackFailed } from "./agent-store";
 import type { PairedBatch } from "./pairing-payload";
 
 const batch = (owner: string, count = 2): PairedBatch => ({
@@ -111,17 +111,42 @@ it("test_interrupted_batch_is_finished_only_once_committed", async () => {
   expect(await readdir(join(root, ".staging"))).toEqual([]);
 });
 
-it("test_failed_commit_deletes_only_its_own_entries", async () => {
+it("test_entry_in_the_way_refuses_the_batch_before_commit", async () => {
   const root = await temp();
   const agents = new AgentStore(root);
   const kept = batch("a".repeat(64), 1);
   await agents.save(kept);
   const failing = batch("a".repeat(64), 2);
-  // The second agent's place is taken by a file, so its move fails.
+  // A stray file where the second agent goes.
   await writeFile(join(root, "agents", failing.agents[1]?.pubkey ?? ""), "x");
-  await expect(agents.save(failing)).rejects.toThrow();
+  await expect(agents.save(failing)).rejects.toThrow("already on this host");
   expect((await agents.list()).map((grant) => grant.pubkey)).toEqual([
     kept.agents[0]?.pubkey,
   ]);
   expect(await readdir(join(root, ".staging"))).toEqual([]);
+});
+
+it("test_failed_move_after_commit_is_unknown_and_recovered_forward", async () => {
+  const root = await temp();
+  const agents = new AgentStore(root);
+  const paired = batch("a".repeat(64), 2);
+  const move = vi
+    .spyOn(
+      AgentStore.prototype as never as { move: () => Promise<void> },
+      "move",
+    )
+    .mockRejectedValueOnce(new Error("disk"));
+  await expect(agents.save(paired)).rejects.toBeInstanceOf(RollbackFailed);
+  move.mockRestore();
+  await agents.recover();
+  expect((await agents.list()).length).toBe(2);
+  expect(await readdir(join(root, ".staging"))).toEqual([]);
+});
+
+it("test_lock_left_by_a_dead_process_is_taken_over", async () => {
+  const root = await temp();
+  await mkdir(root, { recursive: true });
+  await writeFile(join(root, ".lock"), "999999999");
+  const release = await new AgentStore(root).lock();
+  await release();
 });

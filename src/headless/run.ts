@@ -35,10 +35,16 @@ export async function run(root: string) {
   const relay = process.env.BUZZ_RELAY_URL;
   if (!relay) throw new Error("Set BUZZ_RELAY_URL to the community's relay");
   const store = new AgentStore(root);
-  // A pair or remove running now recovers the store itself.
-  const release = await store.lock().catch(() => undefined);
-  if (release) await store.recover().finally(release);
-  const grants = await store.list();
+  // Waits out a pair or remove, so it never reads a batch half moved in.
+  let release: (() => Promise<void>) | undefined;
+  while (!release) {
+    release = await store.lock().catch(() => undefined);
+    if (!release) await new Promise((done) => setTimeout(done, 1000));
+  }
+  const grants = await store
+    .recover()
+    .then(() => store.list())
+    .finally(release);
   if (!grants.length)
     throw new Error("No agents on this host: run `pair` first");
   let agents: HostedAgent[] = await Promise.all(
