@@ -72,12 +72,20 @@ pub(super) type Prepared = (Zeroizing<String>, Vec<AddedAgent>, Vec<SentAgent>);
 /// A sent agent's key and NIP-OA tag, kept only so a refused batch can archive itself.
 pub(super) type SentAgent = (Keys, Vec<String>);
 
+use unicode_categories::UnicodeCategories;
+
 pub(super) fn check_rows(rows: &[AgentRow]) -> Result<(), String> {
     if rows.is_empty() || rows.len() > 10 {
         return Err("Add between 1 and 10 agents.".into());
     }
     for row in rows {
-        if row.name.is_empty() || row.name.len() > 64 || row.name.chars().any(char::is_control) {
+        if row.name.trim().is_empty()
+            || row.name.len() > 64
+            || row
+                .name
+                .chars()
+                .any(|c| c.is_control() || c.is_other_format())
+        {
             return Err("Give each agent a name of up to 64 bytes.".into());
         }
         if !AGENT_TOOLS.contains(&row.tool.as_str()) {
@@ -247,6 +255,8 @@ mod tests {
         assert!(check_rows(&[row("", AGENT_TOOLS[0])]).is_err());
         assert!(check_rows(&[row(&"a".repeat(65), AGENT_TOOLS[0])]).is_err());
         assert!(check_rows(&[row("a\n", AGENT_TOOLS[0])]).is_err());
+        assert!(check_rows(&[row("a\u{200b}", AGENT_TOOLS[0])]).is_err());
+        assert!(check_rows(&[row("   ", AGENT_TOOLS[0])]).is_err());
         assert!(check_rows(&[row("a", "buzz.other/other")]).is_err());
         assert!(check_rows(&[row(&"a".repeat(64), AGENT_TOOLS[1])]).is_ok());
     }

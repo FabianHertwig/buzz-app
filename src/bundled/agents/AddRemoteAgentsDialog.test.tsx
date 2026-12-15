@@ -57,6 +57,15 @@ it("needs a name on every row before pairing", () => {
   expect(pair).toHaveProperty("disabled", true);
 });
 
+it("refuses a name with an invisible character before pairing", () => {
+  open(native({ phase: "idle" }));
+  const pair = screen.getByRole("button", { name: "Pair server" });
+  fireEvent.change(screen.getByLabelText("Agent 1 name"), {
+    target: { value: "Sc\u200bout" },
+  });
+  expect(pair).toHaveProperty("disabled", true);
+});
+
 it("shows the server command for the pairing code", async () => {
   open(native({ phase: "qr", svg: "", uri: "nostrpair://x" }));
   fireEvent.change(screen.getByLabelText("Agent 1 name"), {

@@ -73,7 +73,11 @@ export function AddRemoteAgentsDialog({
   const names = rows.map((row) => row.name.trim());
   const ready =
     names.every(
-      (name) => name && new TextEncoder().encode(name).length <= 64,
+      (name) =>
+        name &&
+        new TextEncoder().encode(name).length <= 64 &&
+        // NIP-AB refuses control and invisible format characters in a name.
+        !/[\p{Cc}\p{Cf}]/u.test(name),
     ) && new Set(names).size === names.length;
   // Paired but not yet listed: closing now would strand the agents.
   const settling =
