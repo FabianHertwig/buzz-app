@@ -640,6 +640,7 @@ type OwnConnection = Pick<Binding, "attending" | "controlling"> & {
   controller: AbortController;
   close: () => void;
   stop: () => void;
+  attentionSupported?: boolean | undefined;
 };
 /** A community the viewer has an agent in, and its session while live. */
 type Bound = {
@@ -771,6 +772,9 @@ type OwnLive = Readonly<{
   session: RelaySession;
   relay: RelayData;
   memoryListing?: AgentReads["memoryListing"];
+  /** False when the relay lacks NIP-AP attention support, though it may
+   * still sync config: its attention then neither syncs nor saves there. */
+  attentionSupported?: boolean;
 }>;
 type OwnAgent = Pick<Member, "key" | "owner" | "pubkey">;
 let bindOwn: (
@@ -7971,7 +7975,12 @@ export class AgentsService extends Service implements Agents {
             agentSubject(identity.pubkey),
             signal,
           ),
-        artifactSync: session.artifactSync,
+        artifactSync:
+          session.artifactSync &&
+          !(
+            "attentionSupported" in binding &&
+            binding.attentionSupported === false
+          ),
         sync: (filter) => session.artifacts.sync(filter),
         follow: (channel, changed, revoked) =>
           session.artifacts.follow([channel], changed, () => revoked()),
@@ -8558,6 +8567,7 @@ export class AgentsService extends Service implements Agents {
     const entry: OwnConnection = {
       binding,
       session: live.session,
+      attentionSupported: live.attentionSupported,
       scope: live.scope,
       start,
       controller: community.controller,

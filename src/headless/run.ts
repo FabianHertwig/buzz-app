@@ -99,14 +99,18 @@ export async function run(root: string) {
       : "Decisions: off; message watch classifiers let matching messages through",
   );
   const state = fileStore(join(root, "state.json"));
-  const onRelay = await attentionOnRelay(
+  const { supported: onRelay, kept } = await attentionOnRelay(
     state,
     agents.map((agent) => agent.pubkey),
     await relayInfo(relay),
   );
+  for (const pubkey of kept)
+    console.log(
+      `${agents.find((agent) => agent.pubkey === pubkey)?.name}'s attention stays on this host: it has watches here, which its owner moves to the relay`,
+    );
   if (!onRelay)
     console.log(
-      "This relay doesn't support attention on the relay; agents keep theirs on this host",
+      "This relay doesn't support attention on the relay; agents keep theirs on this host, and attention already on the relay doesn't run",
     );
   /** Each agent's config reader binding, by pubkey. */
   const bindings = new Map<string, () => AgentBinding>();
@@ -225,7 +229,11 @@ export async function run(root: string) {
     const stop = runAsItself(
       service,
       { key: agent.pubkey, owner, pubkey: agent.pubkey },
-      { ...live, memoryListing: native.memoryListing(agent.pubkey) },
+      {
+        ...live,
+        memoryListing: native.memoryListing(agent.pubkey),
+        attentionSupported: onRelay,
+      },
     );
     let stopped: Promise<void> | undefined;
     const shutdown = () => {

@@ -545,6 +545,60 @@ it("loads attention stored on the relay through its own connection, and runs its
   expect(signed).not.toHaveBeenCalled();
 });
 
+it("never syncs or runs attention on the relay through a connection whose relay lacks attention support", async () => {
+  const storage = memoryStorage() as AgentStore;
+  await storage.set(
+    `buzz.agent.v1:${bot}`,
+    JSON.stringify({
+      pubkey: bot,
+      attention: {},
+      config: { reply: "ok" },
+      attentionStorage: "relay",
+      attentionEnabled: true,
+    }),
+  );
+  const f = await setup({
+    storage,
+    identities: agents.slice(0, 1).map((a) => ({ ...a })),
+  });
+  await vi.waitFor(() => expect(f.service.snapshot().running).toHaveLength(1));
+  const mine = own(bot);
+  const sync = vi.fn();
+  Object.assign(mine.session.channels, {
+    findLabeled: async () => [
+      {
+        id: "5e1f2a3b-4c5d-4e6f-8a7b-9c0d1e2f3a4b",
+        name: "Attention",
+        channelType: "system",
+        visibility: "private",
+        creator: viewer,
+        labels: ["agent-attention", bot],
+        members: [viewer, bot],
+      },
+    ],
+  });
+  // Config can still sync on it; only attention is unsupported.
+  Object.assign(mine.session, {
+    configArtifactWriter: { kinds: [45010], sign: vi.fn(), publish: vi.fn() },
+    relayAuthor: getPublicKey(generateSecretKey()),
+    snapshotRead: async () => [],
+    artifactSync: true,
+    artifacts: { follow: () => () => {}, sync },
+  });
+  connectAgent(
+    f.service,
+    { key: bot, owner: viewer, pubkey: bot },
+    { ...mine, attentionSupported: false },
+  );
+  await vi.waitFor(() =>
+    expect(f.service.find(bot)?.attentionProblem).toBe(
+      "This community can't store attention",
+    ),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(sync).not.toHaveBeenCalled();
+});
+
 it("is no method a plugin scope can reach on the agents service", async () => {
   const f = await setup({
     identities: agents.slice(0, 1).map((a) => ({ ...a })),

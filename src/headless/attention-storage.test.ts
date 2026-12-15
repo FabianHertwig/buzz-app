@@ -116,8 +116,36 @@ it("test_unsupported_relay_leaves_local_agents_local_and_relay_agents_on_relay",
   const restarted = fileStore(path);
   expect(
     await attentionOnRelay(restarted, [a, b], supported({ max_events: 499 })),
-  ).toBe(false);
+  ).toEqual({ supported: false, kept: [] });
   const records = readRecords(restarted);
   expect(records[a]).toBeUndefined();
+  expect(records[b]?.attentionStorage).toBe("relay");
+});
+
+it("test_saved_local_attention_stays_local_on_a_supported_relay", async () => {
+  const path = await state();
+  const local: AgentRecord = {
+    pubkey: a,
+    config: undefined,
+    attention: {
+      "interest/x": {
+        slug: "interest/x",
+        value: { type: "interest", instructions: "Help" },
+        modifiedAt: 100,
+      },
+      "watch/every": { slug: "watch/every", value: interval, modifiedAt: 100 },
+    },
+    timers: { "watch/every": { armedAt: 100, nextDue: 7300, used: 2 } },
+  };
+  await writeRecord(fileStore(path), local);
+  const restarted = fileStore(path);
+  expect(await attentionOnRelay(restarted, [a, b], supported())).toEqual({
+    supported: true,
+    kept: [a],
+  });
+  const records = readRecords(restarted);
+  expect(records[a]?.attentionStorage).toBeUndefined();
+  expect(records[a]?.timers).toEqual(local.timers);
+  expect(Object.keys(records[a]?.attention ?? {})).toHaveLength(2);
   expect(records[b]?.attentionStorage).toBe("relay");
 });
