@@ -885,6 +885,21 @@ gives its card the slot and passes `size: "small"` there, and the rules above
 apply. Photos and videos stay out of the rail, above it. Like `SmallCard`,
 this needs Buzz 1.0.16, so set `"minBuzzVersion": "1.0.16"`.
 
+A renderer that draws the host's `FileCard` and passes `onPreview` can add one
+button before Download with `action`, such as Copy for a text file or Show
+files for an archive. The host draws it like Download, and both show on hover
+or keyboard focus. `label` is the button's name and tooltip. For a copy, pass
+`copy` returning the text, and the host writes it and confirms it as every
+copy button does. Otherwise pass `onClick`:
+
+```tsx
+<FileCard {...props} action={{ label: "Copy text", icon: <CopyIcon />, copy: () => text }} />
+<FileCard {...props} action={{ label: "Show files", icon: <FolderIcon />, onClick: showFiles }} />
+```
+
+Check `FileCard.supportsAction` first; a host without it ignores `action`, so
+leave whatever it would replace in your panel.
+
 `ctx.conversation.ui.SmallCard` follows all of these, so drawing it is the
 simplest way to opt in. Pass it `url`, `open` and `dismiss` from your props,
 then `title`, and optionally `caption`, `image` or `icon` for the tile,

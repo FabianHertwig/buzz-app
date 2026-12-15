@@ -103,6 +103,54 @@
 .mark[aria-expanded="true"] {
   box-shadow: 0 0 0 var(--space-half) var(--border-accent);
 }
+/* Resting marks recede into the gutter on hover-capable pointers until hovered,
+ * keyboard-focused, expanded, or holding their preview card open. Text, icons,
+ * and count pills step down through opaque semantic roles so contrast clears AA
+ * at rest, while ready avatar artwork fades against its opaque backing fill via
+ * Avatar's shared custom properties. Touch keeps full prominence since it has
+ * no hover state. */
+@media (hover: hover) and (pointer: fine) {
+  .mark {
+    --avatar-artwork-opacity: 0.55;
+    --avatar-fallback-color: var(--text-metadata);
+  }
+  .mark .badge {
+    color: var(--text-quiet-control);
+  }
+  .mark .count {
+    background: var(--affordance-selected);
+    color: var(--text-metadata);
+  }
+  .mark:is(:hover, [aria-expanded="true"], [data-popup-open]),
+  html[data-keyboard-navigation] .mark:focus-visible {
+    --avatar-artwork-opacity: 1;
+    --avatar-fallback-color: var(--text-subtle);
+  }
+  .mark:is(:hover, [aria-expanded="true"], [data-popup-open]) .badge,
+  html[data-keyboard-navigation] .mark:focus-visible .badge {
+    color: var(--text-subtle);
+  }
+  .mark:is(:hover, [aria-expanded="true"], [data-popup-open]) .count,
+  html[data-keyboard-navigation] .mark:focus-visible .count {
+    background: var(--surface-inverse);
+    color: var(--text-inverse);
+  }
+}
+@media (hover: hover) and (pointer: fine) and (
+    prefers-reduced-motion: no-preference
+  ) {
+  .mark {
+    --avatar-transition-duration: var(--duration-state);
+  }
+  .mark .badge {
+    transition: color var(--duration-state) var(--easing-state);
+  }
+  .mark .count {
+    transition:
+      background-color var(--duration-state) var(--easing-state),
+      color var(--duration-state) var(--easing-state);
+  }
+}
 .tray {
   margin-inline: calc(var(--size-message-avatar) + var(--space-3));
   padding-block: var(--space-3);

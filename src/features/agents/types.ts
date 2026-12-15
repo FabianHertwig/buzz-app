@@ -111,6 +111,7 @@ import type { AgentPlugins } from "../../plugins/requests";
 import type { DeviceSettings } from "../../shared/device-settings";
 import type { TurnContext } from "./gateway/contract";
 import type { BlockedReason, EligibleRoute } from "./gateway/route";
+import type { ImportedAttention } from "./snapshot-attention";
 
 /** Where an agent runs: `here`, with its key on this device; `hosted`, by its
  * type's provider; or `elsewhere`, on another of the owner's devices. Only an
@@ -1635,6 +1636,8 @@ export type PortInput = Readonly<
       picture?: string;
       instructions?: string;
       config?: unknown;
+      /** A snapshot file's attention, by slug, Interests first. */
+      attention?: ImportedAttention;
     }
 >;
 /** What Import can bring over, and the agents already in Yours. */
