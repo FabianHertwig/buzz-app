@@ -24,6 +24,7 @@ import {
   GlobeIcon,
   PlusIcon,
   UserCircleIcon,
+  UserPlusIcon,
   UsersPlusIcon,
 } from "../../shared/design-system/icons/index";
 import { useToastNotification } from "../../shared/design-system/ui/Toast";
@@ -510,7 +511,7 @@ export function CommunityPicker({
                 <hr className="buzz-menu-separator border-0" />
                 <NavigationItem
                   label={`Invite people to ${label(active)}`}
-                  icon={<UsersPlusIcon size={20} />}
+                  icon={<UserPlusIcon size={20} />}
                   onClick={() => {
                     navigated.current = true;
                     setSwitcherOpen(false);
