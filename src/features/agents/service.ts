@@ -5012,6 +5012,21 @@ export class AgentsService extends Service implements Agents {
           onRevision,
         );
       }
+      if (change.attention || change.watchEnabled) {
+        // Its owner's edit, saved to the relay, where its server reads it.
+        if (this.records[key]?.attentionStorage !== "relay")
+          throw new Error(
+            "This agent's attention is on its community; connect to change it",
+          );
+        await this.change(
+          key,
+          (saved) =>
+            changed(saved ?? blank(key), { ...change, config: undefined }),
+          undefined,
+          "owner",
+          true,
+        );
+      }
       this.update();
       return;
     }
@@ -6661,6 +6676,29 @@ export class AgentsService extends Service implements Agents {
     return "done";
   }
 
+  /** Makes the agent's attention channel in this community, if none is
+   * there, and adds the agent to it. One its owner archived stays so. */
+  private async joinAttention(
+    binding: Binding,
+    pubkey: string,
+    name: string,
+    signal: AbortSignal,
+  ) {
+    const channels = attentionChannels(binding.session, binding.viewer);
+    if (!channels) throw new Error("This community can't hold agent attention");
+    const channel = await channels.ensure(
+      "agent-attention",
+      agentSubject(pubkey),
+      `${name} attention`,
+      signal,
+    );
+    if (channel.archived || channel.members?.includes(pubkey)) return;
+    const member = await channels.addMember(channel.id, pubkey, signal);
+    if (member.status !== "confirmed")
+      throw new Error(
+        `${name} couldn't join its attention channel: ${member.error ?? "its membership is unconfirmed"}`,
+      );
+  }
   /** Takes the agent out of its attention channel in this community, if
    * its owner here made one. The channel and its records stay its owner's;
    * the agent added again runs nothing from them until it is let back in. */
@@ -6895,31 +6933,34 @@ export class AgentsService extends Service implements Agents {
           : "This community's agent config isn't ready yet. Try again in a moment.",
       );
     const { signal } = binding.controller;
+    // A start's rate limit pauses the relay lane, so a write may wait too.
+    const retrying = async (write: () => Promise<unknown>) => {
+      for (let attempt = 0; ; attempt++)
+        try {
+          return await write();
+        } catch (error) {
+          if (!rateLimited(error) || attempt >= REMOTE_RETRIES) throw error;
+          await pause(
+            Math.max(1000 * 2 ** attempt, retryAfter(error) ?? 0),
+            signal,
+          );
+        }
+    };
     const unbound: AddedAgent[] = [];
     // A few at a time: each listing starts its agent's config channel, and a
     // whole batch at once trips the relay's rate limit.
     for (let at = 0; at < added.length; at += REMOTE_BATCH) {
       let left = added.slice(at, at + REMOTE_BATCH);
-      // A start's rate limit pauses the relay lane, so a write may wait too.
       for (const { pubkey, name, tool } of left)
-        for (let attempt = 0; ; attempt++) {
-          try {
-            await this.writeListing(binding.origin, binding, {
-              pubkey,
-              name,
-              runtime: tool,
-              selfHosted: true,
-              prior: { content: {}, tags: [[...SELF_HOSTED]] },
-            });
-            break;
-          } catch (error) {
-            if (!rateLimited(error) || attempt >= REMOTE_RETRIES) throw error;
-            await pause(
-              Math.max(1000 * 2 ** attempt, retryAfter(error) ?? 0),
-              signal,
-            );
-          }
-        }
+        await retrying(() =>
+          this.writeListing(binding.origin, binding, {
+            pubkey,
+            name,
+            runtime: tool,
+            selfHosted: true,
+            prior: { content: {}, tags: [[...SELF_HOSTED]] },
+          }),
+        );
       // Its config channel is made and joined before this returns, so a
       // failure there comes back for Retry.
       for (let attempt = 0; ; attempt++) {
@@ -6943,6 +6984,13 @@ export class AgentsService extends Service implements Agents {
         );
       }
       unbound.push(...left);
+      // Its server runs its attention from this channel, which only its
+      // owner can make (NIP-AP).
+      for (const { pubkey, name } of added.slice(at, at + REMOTE_BATCH))
+        if (!left.some((agent) => agent.pubkey === pubkey))
+          await retrying(() =>
+            this.joinAttention(binding, pubkey, name, signal),
+          );
     }
     if (unbound.length)
       throw new Error(
@@ -6986,6 +7034,9 @@ export class AgentsService extends Service implements Agents {
         );
       }
       try {
+        // Out of its attention channel first, so its server runs nothing
+        // from it while Remove can still run again.
+        await this.leaveAttention(binding, agent.pubkey, signal);
         await deleteAgentRecord(
           binding.session,
           binding.viewer,
@@ -7794,6 +7845,7 @@ export class AgentsService extends Service implements Agents {
                   place: "elsewhere" as const,
                   selfHosted: true as const,
                   ...this.selfHostedConfig(row.pubkey),
+                  ...this.selfHostedAttention(row.pubkey),
                 }
               : {
                   place: types.get(row.runtime)?.remote
@@ -7839,7 +7891,17 @@ export class AgentsService extends Service implements Agents {
       | "protection"
       | "protectionRevision"
     > &
-      Partial<Pick<Agent, "config" | "configBase" | "configProblem">>,
+      Partial<
+        Pick<
+          Agent,
+          | "config"
+          | "configBase"
+          | "configProblem"
+          | "attention"
+          | "skipped"
+          | "attentionProblem"
+        >
+      >,
   ): Agent {
     const origin = originOf(fields.relay);
     const scope = origin && this.bound.get(origin)?.binding?.scope;
@@ -7863,7 +7925,10 @@ export class AgentsService extends Service implements Agents {
       prior.strandedError === strandedError &&
       sameJson(prior.config, fields.config) &&
       sameJson(prior.configBase, fields.configBase) &&
-      prior.configProblem === fields.configProblem
+      prior.configProblem === fields.configProblem &&
+      prior.attention === (fields.attention ?? EMPTY) &&
+      prior.skipped === (fields.skipped ?? EMPTY) &&
+      prior.attentionProblem === fields.attentionProblem
     )
       return prior;
     const agent: Agent = Object.freeze({
@@ -7871,8 +7936,9 @@ export class AgentsService extends Service implements Agents {
       ...(strandedError ? { strandedError } : {}),
       // One not run here is keyed by its pubkey alone.
       key: fields.pubkey,
-      attention: EMPTY,
-      skipped: EMPTY,
+      attention: fields.attention ?? EMPTY,
+      skipped: fields.skipped ?? EMPTY,
+      // A self-hosted agent's server keeps its timers' run state.
       timers: EMPTY,
       attentionEnabled: false,
       config: fields.config,
@@ -8189,6 +8255,18 @@ export class AgentsService extends Service implements Agents {
       )
         wanted.set(identity.key, { identity, binding });
     }
+    // A self-hosted agent's server runs its attention; here its owner reads
+    // and edits it, through the owner's own session.
+    for (const identity of this.selfHostedMembers()) {
+      const binding = this.bindingOf(identity);
+      if (!binding || this.liveMember(identity.key)) continue;
+      if (this.records[identity.key]?.attentionStorage !== "relay")
+        this.records = {
+          ...this.records,
+          [identity.key]: { ...blank(identity.key), attentionStorage: "relay" },
+        };
+      wanted.set(identity.key, { identity, binding });
+    }
     for (const [key, entry] of this.relayAttention)
       if (wanted.get(key)?.binding !== entry.binding) {
         entry.relay.dispose();
@@ -8272,7 +8350,10 @@ export class AgentsService extends Service implements Agents {
    * `writer` signs it there; throws when it can't be saved now. */
   private relayWriter(key: AgentKey, writer: "agent" | "owner") {
     const entry = this.relayAttention.get(key);
-    const identity = this.liveMember(key);
+    // Only its owner writes a self-hosted agent's attention here.
+    const identity =
+      this.liveMember(key) ??
+      (writer === "owner" ? this.selfHostedMember(key) : undefined);
     const native = this.native;
     if (!entry || !identity || !native)
       throw new Error(
@@ -8553,6 +8634,31 @@ export class AgentsService extends Service implements Agents {
           ...(editor.problem && { configProblem: editor.problem }),
         }
       : {};
+  }
+  /** A self-hosted agent's attention, as read from its owner's attention
+   * channel here; its server runs it and keeps its run state. */
+  private selfHostedAttention(pubkey: string) {
+    const record = this.records[pubkey];
+    if (record?.attentionStorage !== "relay") return {};
+    const attentionProblem = this.attentionProblem(pubkey, record);
+    return {
+      attention: record.attention,
+      skipped: record.skipped ?? EMPTY,
+      ...(attentionProblem && { attentionProblem }),
+    };
+  }
+  /** A listed self-hosted agent, keyed by its pubkey as shown. */
+  private selfHostedMember(pubkey: string): Member | undefined {
+    const identity = this.selfHostedIdentity(pubkey);
+    return identity && { ...identity, key: pubkey };
+  }
+  private selfHostedMembers() {
+    return [...this.bound.keys()].flatMap((origin) =>
+      this.rowsOf(origin).flatMap((row) => {
+        const member = row.selfHosted && this.selfHostedMember(row.pubkey);
+        return member ? [member] : [];
+      }),
+    );
   }
   /** Which config sides the agent has synced: its home community's binding. */
   private configBinding(
@@ -8944,11 +9050,13 @@ export class AgentsService extends Service implements Agents {
       this.state = Object.freeze({ ...state, status: "ready" });
       // Settings whose agent is gone, or that a community it left kept, do
       // nothing. Its home record keeps its config while it is anywhere.
-      const live = new Set(
-        identities
+      const live = new Set([
+        ...identities
           .filter((saved) => !saved.deleted)
           .flatMap((saved) => [saved.key, saved.pubkey]),
-      );
+        // A self-hosted agent's record mirrors its attention on the relay.
+        ...this.selfHostedMembers().map(({ key }) => key),
+      ]);
       const gone = Object.keys(this.records).filter(
         (key) => !live.has(key) && !this.reclaiming.has(key),
       );

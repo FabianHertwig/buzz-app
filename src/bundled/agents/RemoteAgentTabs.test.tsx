@@ -17,15 +17,45 @@ const agent = {
   configBase: { instructions: "head1" },
 } as unknown as Agent;
 
-function agents(teams: { id: string; name: string; members: string[] }[]) {
+function agents(
+  teams: { id: string; name: string; members: string[] }[],
+  addedTabs: Agents["addedTabs"] = () => [],
+) {
   const snapshot = { teams };
   return {
     save: vi.fn(async () => {}),
     snapshot: () => snapshot,
     subscribe: () => () => {},
     configHistory: () => undefined,
+    addedTabs,
   } as unknown as Agents;
 }
+
+it("adds the plugin tabs that take a self-hosted agent", () => {
+  const tab = (key: string, when?: (agent: Agent) => boolean) => ({
+    key,
+    title: key,
+    component: ({ agent }: { agent: Agent }) => (
+      <p>{`${key} for ${agent.name}`}</p>
+    ),
+    ...(when && { when }),
+  });
+  const service = agents(
+    [],
+    () =>
+      [
+        tab("Attention", (agent) => !!agent.selfHosted),
+        // One that says nothing shows for agents here only.
+        tab("Memory"),
+        tab("Local", (agent) => agent.place === "here"),
+      ] as never,
+  );
+  render(<RemoteAgentTabs agents={service} agent={agent} type={undefined} />);
+  expect(screen.queryByRole("tab", { name: "Memory" })).toBeNull();
+  expect(screen.queryByRole("tab", { name: "Local" })).toBeNull();
+  fireEvent.click(screen.getByRole("tab", { name: "Attention" }));
+  expect(screen.getByText("Attention for Scout")).toBeTruthy();
+});
 
 it("saves instructions as a revision of the head it opened", async () => {
   const service = agents([]);

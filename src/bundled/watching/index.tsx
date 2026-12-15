@@ -16,6 +16,7 @@ export const apply: PluginModule["apply"] = (ctx) => {
     // A hosted agent's attention runs with its provider, which may show it.
     when: (agent) =>
       agent.place === "here" ||
+      !!agent.selfHosted ||
       (agent.place === "hosted" && hosted.shown(agent)),
     subscribe: hosted.subscribe,
     component: createTab({ agents, relay, navigation, hosted }),

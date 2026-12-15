@@ -52,6 +52,24 @@ it("counts the next run from the runner's state", () => {
   ).toBe("Every 1h · 5 runs · next 1:00 PM");
 });
 
+it("shows only the schedule of a timer whose runner is elsewhere", () => {
+  expect(
+    describe(timer(at(10, 1, 8), DAY), NOW, undefined, false, true),
+  ).toEqual({
+    title: "Every 24h",
+    spent: false,
+  });
+  expect(
+    describe(
+      timer(at(10, 1, 8), DAY, { max_occurrences: 1 }),
+      NOW,
+      undefined,
+      false,
+      true,
+    ).title,
+  ).toMatch(/^Once · /);
+});
+
 it("shows the runner's next run after a late run, an edit or a rearm", () => {
   const hourly = timer(at(10, 13, 8), 3_600);
   // The 9:00 run started late, at noon; the runner set the next for 1:00.

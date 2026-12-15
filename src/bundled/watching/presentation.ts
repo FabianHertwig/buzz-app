@@ -37,25 +37,39 @@ export function heading(value: string) {
     url: /\]\((https:\/\/[^)\s]+)\)/.exec(value)?.[1],
   };
 }
+const interval = (secs: number) =>
+  secs % 3600 === 0
+    ? `${secs / 3600}h`
+    : secs % 60 === 0
+      ? `${secs / 60}m`
+      : `${secs}s`;
 export function describe(
   watch: Watch,
   now = Date.now() / 1000,
   saved?: TimerState,
   /** Its Interest is paused, so the runner skips it. */
   paused = false,
+  /** Its run state is on another host, so when it runs next isn't known. */
+  elsewhere = false,
 ) {
+  if (watch.type === "timer" && elsewhere) {
+    // Its configured schedule only: its host alone knows what has run.
+    const at = new Date(nextOccurrence(watch, watch.armed_at) * 1000);
+    const runs =
+      watch.max_occurrences === null ? "" : ` · ${watch.max_occurrences} runs`;
+    return {
+      title:
+        watch.max_occurrences === 1
+          ? `Once · ${Number.isNaN(at.getTime()) ? "date out of range" : formatItemTimestamp(at.getTime() / 1000, { withTime: true, nowSeconds: now })}`
+          : `${watch.schedule ? describeCalendar(watch.schedule) : `Every ${interval(watch.interval_secs)}`}${runs}`,
+      spent: false,
+    };
+  }
   if (watch.type === "timer") {
     // The runner's saved state while it describes this schedule: after a late
     // run, an edit or a rearm, only it knows when the timer runs next.
     const state = timerState(watch, saved, now);
     const spent = timerSpent(watch, state, now);
-    const interval = watch.schedule
-      ? undefined
-      : watch.interval_secs % 3600 === 0
-        ? `${watch.interval_secs / 3600}h`
-        : watch.interval_secs % 60 === 0
-          ? `${watch.interval_secs / 60}m`
-          : `${watch.interval_secs}s`;
     const runs =
       watch.max_occurrences === null ? "" : ` · ${watch.max_occurrences} runs`;
     // `watch_rearm` accepts times past what Date can hold, which cannot be
@@ -82,7 +96,7 @@ export function describe(
     const schedule =
       watch.max_occurrences === 1
         ? `Once · ${once ?? "date out of range"}`
-        : `${watch.schedule ? describeCalendar(watch.schedule) : `Every ${interval}`}${runs}${
+        : `${watch.schedule ? describeCalendar(watch.schedule) : `Every ${interval(watch.interval_secs)}`}${runs}${
             runnable && next ? ` · ${overdue ? next : `next ${next}`}` : ""
           }`;
     return { title: schedule, spent };

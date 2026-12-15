@@ -826,6 +826,7 @@ it("says why an agent's watches are not shown", async () => {
   let snapshot = {
     status: "loading",
     running: [] as Record<string, unknown>[],
+    agents: [] as Record<string, unknown>[],
   };
   let connection: Record<string, unknown> = {
     status: "disconnected",
@@ -851,7 +852,7 @@ it("says why an agent's watches are not shown", async () => {
     React.createElement(createTab(ctx), { agent: { key: "membership-a" } }),
   );
   expect(screen.getByRole("status").textContent).toBe("Loading watches…");
-  snapshot = { status: "ready", running: [] };
+  snapshot = { status: "ready", running: [], agents: [] };
   await act(async () => {
     connection = { ...connection };
     changed();
@@ -868,6 +869,81 @@ it("says why an agent's watches are not shown", async () => {
       "Choose a community to manage this agent's watches.",
     ),
   ).toBeTruthy();
+});
+
+it("edits a self-hosted agent's attention, which its server runs and times", () => {
+  const save = vi.fn();
+  const watch = (value: Record<string, unknown>) => ({ modifiedAt: 1, value });
+  const snapshot = {
+    status: "ready",
+    running: [],
+    agents: [
+      {
+        key: "b",
+        pubkey: "b",
+        owner: viewer,
+        relay: "wss://example.com",
+        name: "Bo",
+        place: "elsewhere",
+        selfHosted: true,
+        attentionEnabled: false,
+        timers: {},
+        skipped: {},
+        attention: {
+          "interest/check": {
+            slug: "interest/check",
+            ...watch({ type: "interest", instructions: "Check in" }),
+          },
+          "watch/tick": {
+            slug: "watch/tick",
+            ...watch({
+              type: "timer",
+              interest_id: "check",
+              enabled: true,
+              prompt: "Tick",
+              armed_at: 1_800_000_000,
+              interval_secs: 3600,
+              max_occurrences: null,
+              expires_at: null,
+            }),
+          },
+          "watch/filtered": {
+            slug: "watch/filtered",
+            ...watch({
+              type: "event",
+              interest_id: "check",
+              name: "Filtered",
+              enabled: true,
+              channels: ["c"],
+              classifier: {
+                questions: { urgent: { question: "Is it urgent?" } },
+              },
+            }),
+          },
+        },
+      },
+    ],
+  };
+  const disconnected = { status: "disconnected", ...community };
+  const ctx = {
+    react: React,
+    agents: {
+      snapshot: () => snapshot,
+      // This device's classifier isn't its server's.
+      classifier: () => "unavailable" as const,
+      subscribe: () => () => {},
+      save,
+    },
+    relay: { snapshot: () => disconnected, subscribe: () => () => {} },
+  } as unknown as Context;
+  render(React.createElement(createTab(ctx), { agent: { key: "b" } }));
+  expect(screen.getByText(/It runs on its server/)).toBeTruthy();
+  expect(
+    screen.queryByText(/This device can't run message filters/),
+  ).toBeNull();
+  // Only its server knows when the timer runs next.
+  expect(screen.getAllByText("Every 1h").length).toBeGreaterThan(0);
+  expect(screen.queryByText(/next|overdue/)).toBeNull();
 });
 
 it.each([undefined, "missing"])(

@@ -12,7 +12,12 @@ import { Select } from "../../shared/design-system/ui/Select";
 import { Tabs } from "../../shared/design-system/ui/Tabs";
 import { Textarea } from "../../shared/design-system/ui/Textarea";
 
-type Tab = "instructions" | "settings" | "history" | "teams";
+type Tab =
+  | "instructions"
+  | "settings"
+  | "history"
+  | "teams"
+  | `added:${string}`;
 
 /** A self-hosted agent's synced config (NIP-AR): what its server reads.
  * Controls for this device (workspace, protection, activity) don't apply. */
@@ -21,7 +26,10 @@ export function RemoteAgentTabs({
   agent,
   type,
 }: {
-  agents: Pick<Agents, "save" | "snapshot" | "subscribe" | "configHistory">;
+  agents: Pick<
+    Agents,
+    "save" | "snapshot" | "subscribe" | "configHistory" | "addedTabs"
+  >;
   agent: Agent;
   type: RegisteredAgentType | undefined;
 }) {
@@ -32,6 +40,17 @@ export function RemoteAgentTabs({
     { value: "history", label: "History" },
     { value: "teams", label: "Teams" },
   ];
+  // Plugin tabs that take a self-hosted agent, such as Attention.
+  const added = agents.addedTabs().filter(({ key, when }) => {
+    try {
+      return when?.(agent) ?? false;
+    } catch (error) {
+      console.error(`Agent tab ${key} could not decide whether to show`, error);
+      return false;
+    }
+  });
+  for (const { key, title } of added)
+    items.push({ value: `added:${key}`, label: title });
   const [tab, setTab] = useState<Tab>("instructions");
   return (
     <div className="flex flex-col gap-4">
@@ -55,6 +74,10 @@ export function RemoteAgentTabs({
         <AgentConfigHistoryRow agents={agents} pubkey={agent.pubkey} />
       )}
       {tab === "teams" && <Teams agents={agents} agent={agent} />}
+      {added.map(
+        ({ key, component: Component }) =>
+          tab === `added:${key}` && <Component key={key} agent={agent} />,
+      )}
     </div>
   );
 }
