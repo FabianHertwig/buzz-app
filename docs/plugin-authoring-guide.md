@@ -666,7 +666,8 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
   "secrets": [{
     "id": "api", "label": "API key", "origins": ["https://api.example.com"],
     "header": "Authorization", "scheme": "Bearer",
-    "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"]
+    "methods": ["GET", "POST"], "pathPrefixes": ["/v1/"],
+    "requestHeaders": ["x-example-version"]
   }]
 }
 ```
@@ -675,9 +676,11 @@ Declare in `manifest.json` the commands, processes, network origins and files yo
 const items = await ctx.host.request({ url: "https://api.example.com/v1/items", secretSlot: "api" });
 ```
 
-- The request must match the slot exactly: origin, method and directory, written plainly. Dot segments, doubled slashes, encoded separators, semicolons in the path (plain or encoded) and fragments are refused, and so is a header the slot sets, `Host` or `Cookie`. Buzz checks the URL as written; it can't know how a server rewrites paths.
+- The request must match the slot exactly: origin, method and directory, written plainly. Dot segments, doubled slashes, encoded separators, semicolons in the path (plain or encoded), path bytes that aren't UTF-8, fullwidth and other look-alike punctuation, and fragments are refused. Buzz checks the URL as written; it can't know how a server rewrites paths.
+- It can set `Accept`, `Accept-Language`, `Content-Type`, `If-Match`, `If-None-Match`, `If-Modified-Since` and `If-Unmodified-Since`, plus the headers the slot lists in `requestHeaders`, in lowercase, up to 16. Any other header is refused. A slot can't list the credential headers, `Host`, `Cookie`, `Range`, `If-Range`, `Accept-Encoding`, connection headers, or headers a server or proxy may read as another method, path or client: `X-HTTP-Method-Override`, `X-Method-Override`, `X-Original-*`, `X-Rewrite-*`, `Forwarded`, `X-Forwarded-*`, `Via` and `X-Real-IP`. Changing the list is a policy change, so saved values are forgotten.
 - Buzz sends it once: no redirects, retries or request without the credential. `requestOnce` works the same way, with its usual POST and `callId`.
-- Only uncompressed UTF-8 text responses up to 16 MiB come back (`text/*`, JSON, XML or form data, declaring no charset, UTF-8 or US-ASCII). Buzz removes `Set-Cookie` and credential headers and replaces plain and percent-encoded echoes of the value, and base64 echoes of a value of 8 bytes or more, with `[REDACTED]`. Other answers are discarded. This is a finite check for a server you trust, not a way to hide the value from it.
+- Only uncompressed UTF-8 text responses up to 16 MiB come back (`text/*`, JSON, XML or form data, declaring no charset, UTF-8 or US-ASCII). Buzz removes `Set-Cookie` and credential headers and replaces echoes of the value with `[REDACTED]`: the value itself, percent- or JSON-escaped or as HTML character references, and its base64, alone, inside a longer encoded text such as `user:<value>`, or line-wrapped. Inside a longer text, up to two of the value's bytes at each end stay encoded. It doesn't recognize double escaping, case changes or any other encoding. Other answers are discarded. This is a finite check for a server you trust, not a way to hide the value from it.
+- A value is 16 to 512 visible ASCII characters. The response shows where a value was replaced, so a server that echoes text back lets a plugin confirm a guess. Ask users for long random keys, never a short or guessable one.
 - A request already sent keeps the value it was sent with, and Buzz replaces that value's echoes, even if the saved value changes meanwhile. Any plugin change before its answer comes back discards the answer.
 - An error ending in "outcome unknown" means the request may have reached the server. Don't send it again unless repeating it is safe. For `requestOnce`, a refusal before dispatch leaves a fresh call ID usable. After dispatch that ID stays spent even if the credential is cleared.
 
@@ -711,7 +714,7 @@ return typeof secrets?.entryButton === "function"
 
 Settings never reports a result: the user may or may not set it there.
 
-All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials, though never read or save a value.
+All of them refuse an undeclared slot and work only while your plugin is running. Other plugins run in the same window, so this keeps honest plugins apart; it doesn't hide which slots exist. Buzz's native commands aren't limited this way: plugin code that calls them directly can check, open, clear or reset any plugin's credentials and make requests with them inside their slots' policies, though never read or save a value.
 
 Other grants (`mcp`, `managedFiles`, `publicImages`, `publicPages`, `agentHooks`, `agentPromptSections`, `deviceSettingWrites`) are in the types. A host that doesn't know a `host` field refuses the whole manifest.
 

@@ -188,7 +188,7 @@ test("saves a value only through native and shows native's plugin and destinatio
   entry,
 }) => {
   const VALUE =
-    "A credential must be 1–512 visible ASCII characters, with no spaces";
+    "A credential must be 16–512 visible ASCII characters, with no spaces";
   await openForm(page, entry, {
     refuse: [VALUE],
     origins: ["https://uploads.example.test", "https://api.example.test"],
@@ -299,7 +299,7 @@ test("Cancel and Escape hand the form back to native without a value", async ({
 
 // Synthetic preview: built components with fake native IPC, at native's size.
 const REFUSAL =
-  "A credential must be 1–512 visible ASCII characters, with no spaces";
+  "A credential must be 16–512 visible ASCII characters, with no spaces";
 const STRESS = [
   "https://an-unusually-long-regional-subdomain.api.example-provider.test",
   "https://uploads.example-provider.test:8443",

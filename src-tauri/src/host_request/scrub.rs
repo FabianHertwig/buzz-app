@@ -1,18 +1,22 @@
 //! Replaces a credential's accidental echoes in a response's text: the value
 //! itself and, for values of 8 bytes or more, its standard or URL-safe
-//! base64, padded or not. Any byte of either may be percent-escaped or
-//! JSON-escaped (`\uXXXX`, `\/`, `\"`, `\\`) in either hex case, as URLs and
-//! JSON encoders spell `/`, `+` and the like.
-//! Nothing else is recognized: no other encoding, transformation or
-//! composition. One pass over the original text, longest match first; the
-//! marker it writes is never scanned again.
+//! base64, padded or not, alone or inside a longer encoded text such as
+//! `user:<value>`. Inside one, only the characters the value alone decides
+//! are replaced, so up to two of its bytes at each end stay encoded. Any
+//! byte of either may be percent-escaped, JSON-escaped (`\uXXXX`, `\/`,
+//! `\"`, `\\`) or an HTML or XML character reference, in either hex case,
+//! and base64 may be wrapped: line breaks, spaces and tabs between its
+//! characters are skipped.
+//! Nothing else is recognized: no other encoding, transformation, case
+//! change, repeated escaping or composition. One pass over the original
+//! text, longest match first; the marker it writes is never scanned again.
 //!
 //! Work is counted, one step per input byte looked at, compared or consumed
 //! and per alternative explored, and the whole response is refused when the
 //! budget or the output limit runs out, never treated as "no match".
 
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
-use base64::Engine;
+use base64::{alphabet, Engine};
 use zeroize::Zeroizing;
 
 pub(crate) const MARKER: &[u8] = b"[REDACTED]";
@@ -54,8 +58,12 @@ impl Scrubber {
     pub(crate) fn new(secret: &[u8]) -> Self {
         let mut encoded: Vec<Zeroizing<Vec<u8>>> = Vec::new();
         if secret.len() >= MIN_BASE64 {
-            for engine in [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD] {
-                let spelling = Zeroizing::new(engine.encode(secret).into_bytes());
+            let whole = [&STANDARD, &STANDARD_NO_PAD, &URL_SAFE, &URL_SAFE_NO_PAD]
+                .map(|engine| Zeroizing::new(engine.encode(secret).into_bytes()));
+            let inside = [alphabet::STANDARD, alphabet::URL_SAFE]
+                .into_iter()
+                .flat_map(|letters| (0..3).map(move |offset| inner(secret, offset, &letters)));
+            for spelling in whole.into_iter().chain(inside) {
                 if spelling.as_slice() != secret && !encoded.contains(&spelling) {
                     encoded.push(spelling);
                 }
@@ -66,7 +74,7 @@ impl Scrubber {
         let first = std::iter::once(secret.first().copied())
             .chain(encoded.iter().map(|e| e.first().copied()))
             .flatten()
-            .chain(*b"%\\");
+            .chain(*b"%\\&");
         for byte in first {
             starts[byte as usize] = true;
             folded_starts[byte.to_ascii_lowercase() as usize] = true;
@@ -145,26 +153,33 @@ impl Scrubber {
             return Ok(None);
         }
         let mut longest = None;
-        for needle in std::iter::once(&self.secret).chain(&self.encoded) {
+        let needles = std::iter::once((&self.secret, false))
+            .chain(self.encoded.iter().map(|encoded| (encoded, true)));
+        for (needle, wrapped) in needles {
             // Only a spelling's first byte or an escape can begin it.
-            if matches!(byte, b'%' | b'\\')
+            if matches!(byte, b'%' | b'\\' | b'&')
                 || needle
                     .first()
                     .is_some_and(|&first| eq(input[at], first, fold))
             {
-                longest = longest.max(self.escaped_end(needle, input, at, fold, work, pending)?);
+                let end = self.escaped_end(needle, wrapped, input, at, fold, work, pending)?;
+                longest = longest.max(end);
             }
         }
         Ok(longest)
     }
 
     /// The end of the longest spelling of `needle` starting at `at`, each
-    /// byte literal or escaped. Only a `%` or `\` in it can be either at
-    /// once; each such choice is explored, its alternative kept on `pending`,
-    /// no deeper than its count of those, so most values never use it.
+    /// byte literal or escaped, with any breaks between the bytes of a
+    /// `wrapped` one skipped. Only a `%`, `\` or `&` in it can be literal
+    /// and escaped at once; each such choice is explored, its alternative
+    /// kept on `pending`, no deeper than its count of those, so most values
+    /// never use it.
+    #[allow(clippy::too_many_arguments)]
     fn escaped_end(
         &self,
         needle: &[u8],
+        wrapped: bool,
         input: &[u8],
         at: usize,
         fold: bool,
@@ -183,6 +198,13 @@ impl Scrubber {
                     break;
                 };
                 work.spend(1)?;
+                while let Some(len) = (wrapped && index > 0)
+                    .then(|| line_break(input, cursor))
+                    .flatten()
+                {
+                    work.spend(1)?;
+                    cursor += len;
+                }
                 let literal = input.get(cursor).is_some_and(|&b| eq(b, want, fold));
                 let escaped = escape(input, cursor)
                     .filter(|(b, _)| eq(*b, want, fold))
@@ -211,10 +233,57 @@ impl Scrubber {
     }
 }
 
-/// The byte an escape at `cursor` spells, and the escape's length: `%XY`, or
-/// JSON's `\u00XY`, `\/`, `\"` and `\\`.
+/// The base64 characters `secret` alone decides when it sits `offset` bytes
+/// into a longer encoded text: those whose six bits all come from it.
+fn inner(secret: &[u8], offset: usize, alphabet: &alphabet::Alphabet) -> Zeroizing<Vec<u8>> {
+    let bit = |at: usize| usize::from((secret[at / 8] >> (7 - at % 8)) & 1);
+    let first = (6 - 8 * offset % 6) % 6;
+    Zeroizing::new(
+        (first..=8 * secret.len() - 6)
+            .step_by(6)
+            .map(|start| {
+                let value = (start..start + 6).fold(0, |value, at| (value << 1) | bit(at));
+                alphabet.as_str().as_bytes()[value]
+            })
+            .collect(),
+    )
+}
+
+/// The length of a break in wrapped base64 at `cursor`: a line break, space
+/// or tab, literal, JSON's `\n`, `\r` or `\t`, or escaped as [`escape`] reads.
+fn line_break(input: &[u8], cursor: usize) -> Option<usize> {
+    match (input.get(cursor)?, input.get(cursor + 1)) {
+        (b'\r' | b'\n' | b' ' | b'\t', _) => Some(1),
+        (b'\\', Some(b'n' | b'r' | b't')) => Some(2),
+        _ => escape(input, cursor)
+            .filter(|(byte, _)| matches!(byte, b'\r' | b'\n' | b' ' | b'\t'))
+            .map(|(_, len)| len),
+    }
+}
+
+/// The byte an escape at `cursor` spells, and the escape's length: `%XY`,
+/// JSON's `\u00XY`, `\/`, `\"` and `\\`, or an HTML or XML character
+/// reference: `&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#NN;` or `&#xHH;`.
 fn escape(input: &[u8], cursor: usize) -> Option<(u8, usize)> {
     match (input.get(cursor)?, input.get(cursor + 1)?) {
+        (b'&', _) => {
+            let rest = &input[cursor..];
+            let end = rest.iter().take(10).position(|&b| b == b';')?;
+            let number = |digits: &[u8], radix| {
+                u8::from_str_radix(std::str::from_utf8(digits).ok()?, radix).ok()
+            };
+            let byte = match &rest[1..end] {
+                b"amp" => b'&',
+                b"lt" => b'<',
+                b"gt" => b'>',
+                b"quot" => b'"',
+                b"apos" => b'\'',
+                [b'#', b'x' | b'X', hex @ ..] => number(hex, 16)?,
+                [b'#', decimal @ ..] => number(decimal, 10)?,
+                _ => return None,
+            };
+            Some((byte, end + 1))
+        }
         (b'%', _) => Some((decode(input.get(cursor + 1..cursor + 3)?)?, 3)),
         (b'\\', b'u') => {
             let hex = input.get(cursor + 2..cursor + 6)?;
@@ -297,6 +366,39 @@ mod tests {
             scrub("ab?cd>ef", &format!("k={escaped}&x")).unwrap(),
             "k=[REDACTED]&x"
         );
+    }
+
+    #[test]
+    fn replaces_character_references_and_base64_inside_or_wrapped() {
+        let secret = r#"k&y<1>"2'3zz"#;
+        let echoed = "<a>k&amp;y&lt;1&gt;&quot;2&#39;3&#x7a;&#X7A;</a> &amp; &#12345;";
+        assert_eq!(
+            scrub(secret, echoed).unwrap(),
+            "<a>[REDACTED]</a> &amp; &#12345;"
+        );
+        // Inside a longer encoded text, wherever the value starts in it.
+        let secret = "sk-test-DUMMY-not-real";
+        for before in ["", "u", "us", "user:"] {
+            for after in ["", "!", "!!"] {
+                let echoed = STANDARD.encode(format!("{before}{secret}{after}"));
+                // The value's whole triples in that text, encoded on their own.
+                let skipped = (3 - before.len() % 3) % 3;
+                let whole = (secret.len() - skipped) / 3 * 3;
+                let decided = STANDARD.encode(&secret[skipped..skipped + whole]);
+                assert!(echoed.contains(&decided));
+                let scrubbed = scrub(secret, &format!("[{echoed}]")).unwrap();
+                assert!(!scrubbed.contains(&decided), "{before:?} {after:?}");
+                assert!(scrubbed.len() <= before.len() / 3 * 4 + 20, "{scrubbed}");
+            }
+        }
+        // Wrapped, as MIME and PEM do, with the breaks literal or escaped.
+        let b64 = STANDARD.encode(format!("user:{secret}"));
+        for wrap in ["\r\n", "\n  ", "\\n", "%0D%0A", "&#10;"] {
+            let wrapped = format!("{}{wrap}{}{wrap}{}", &b64[..9], &b64[9..20], &b64[20..]);
+            let scrubbed = scrub(secret, &wrapped).unwrap();
+            assert!(!scrubbed.contains(wrap), "{wrap:?} {scrubbed}");
+            assert_eq!(scrubbed.matches("[REDACTED]").count(), 1, "{wrap:?}");
+        }
     }
 
     #[test]

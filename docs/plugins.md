@@ -84,8 +84,12 @@ it for a Disconnect. Each enabled plugin's
 details in Settings also list them with **Set**, **Replace** and **Clear**, for
 recovery or a plugin that doesn't ask. Buzz adds a
 value only to the plugin's requests that name its slot and match its origin,
-method and directory, then removes echoes of it from the text response. "Saved"
+method, directory and allowed headers, then removes echoes of it from the text
+response. "Saved"
 means stored under the slot's current policy, not that the provider accepts it.
+A value is 16 to 512 visible ASCII characters. The response shows where a
+value was removed, so a plugin could confirm a guess a server echoes back;
+save only long random keys, never a short or guessable one.
 
 Buzz reads these permissions from the installed package and leaves them out
 of the shared plugin list. Older versions can still manage other plugins,
@@ -112,7 +116,8 @@ or Reset finished, it says so; check the status rather than trying again.
   in this plugin home, data folder and build. Other identities keep theirs.
 - Plugins are trusted code in the main window. The plugin API limits each one
   to its own declared slots, but a plugin that calls Buzz's native commands
-  directly can check, open a form for, clear or reset any plugin's credentials.
+  directly can check, open a form for, clear or reset any plugin's credentials,
+  and make requests with them inside their slots' policies.
   It still can't read or save a value: only the form's own window submits one.
   It can move, resize, focus or close the form's window, take focus back to
   the main window while you type, or draw a look-alike form of its own, so

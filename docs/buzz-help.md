@@ -701,7 +701,8 @@ A plugin can offer a button such as **Connect** to open a private credential
 window when you click it or activate it with the keyboard. You can also choose
 **Set** or **Replace** under **Credentials** in the plugin’s details. Check
 the plugin ID and destinations before saving. Expand **Request details** for
-methods, paths and the header. Buzz adds the credential only to matching
+methods, paths and headers. A credential is 16 to 512 characters with no
+spaces. Buzz adds it only to matching
 requests from that plugin. Replacing it won’t change a request already sent.
 The window opens only in a packaged build of Buzz, not the development
 server. If a credential can't be read, **Reset saved credentials** deletes this

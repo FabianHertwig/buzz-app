@@ -1043,10 +1043,11 @@ pub(crate) fn client(protected: bool) -> Result<&'static reqwest::Client, String
             .user_agent(crate::relay::user_agent())
             .redirect(reqwest::redirect::Policy::none());
         if protected {
-            // No idle connections, so each one-time request opens its own
-            // (reqwest is built without HTTP/2, so none are shared either).
+            // No idle connections and HTTP/1 only, so each one-time request
+            // opens its own and none is shared.
             // Responses arrive as sent, so a credential's echoes can be checked.
             let builder = builder
+                .http1_only()
                 .retry(reqwest::retry::never())
                 .pool_max_idle_per_host(0)
                 .no_gzip()

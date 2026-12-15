@@ -70,7 +70,11 @@ const FAILED: &str = "Credential work stopped unexpectedly; check the credential
 const UNREADABLE: &str = "The saved credential can't be read; reset saved plugin credentials first";
 const RESET_UNFINISHED: &str =
     "Reset may not have finished; check the status of saved plugin credentials";
-const VALUE: &str = "A credential must be 1–512 visible ASCII characters, with no spaces";
+const VALUE: &str = "A credential must be 16–512 visible ASCII characters, with no spaces";
+/// The shortest value the form takes. A request's answer shows where the
+/// value was replaced, so a plugin could find a short one by having a server
+/// echo its guesses.
+const MIN_VALUE: usize = 16;
 const UNUSABLE: &str = "This plugin can't use that credential now";
 const MISSING: &str = "No credential is saved for this request";
 const UNREADABLE_REQUEST: &str = "The saved credential can't be read; check its status in Settings";
@@ -1832,7 +1836,7 @@ fn submitted<'a>(
         .and_then(|token| token.to_str().ok())
         .filter(|token| token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()))
         .ok_or(GONE)?;
-    if !secret_vault::valid_value(bytes) {
+    if bytes.len() < MIN_VALUE || !secret_vault::valid_value(bytes) {
         return Err(VALUE.into());
     }
     Ok((token, Zeroizing::new(bytes.clone())))

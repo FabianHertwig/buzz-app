@@ -1490,29 +1490,37 @@ fn a_value_arrives_only_as_raw_bytes_beside_its_token() {
         headers
     };
     let raw = |value: &[u8]| InvokeBody::Raw(value.to_vec());
+    let valid = b"sk-test-DUMMY-16";
     let submit = |body: &InvokeBody, headers: &tauri::http::HeaderMap| {
         submitted(body, headers).map(|(token, value)| (token.to_owned(), value.to_vec()))
     };
     assert_eq!(
-        submit(&raw(b"sk-test"), &headers(&token)),
-        Ok((token.clone(), b"sk-test".to_vec()))
+        submit(&raw(valid), &headers(&token)),
+        Ok((token.clone(), valid.to_vec()))
     );
     assert_eq!(
         submit(&raw(&[b'k'; 512]), &headers(&token)).map(|(_, value)| value.len()),
         Ok(512)
     );
     // JSON is refused, even with a valid value in it.
-    let json = InvokeBody::Json(serde_json::json!({"token": token, "value": "sk-test"}));
+    let json = InvokeBody::Json(serde_json::json!({"token": token, "value": "sk-test-DUMMY-16"}));
     assert_eq!(submit(&json, &headers(&token)), Err(RAW.into()));
-    // An invalid value is refused whole, never shortened.
-    for value in [&b""[..], b"has space", "ключ".as_bytes(), &[b'k'; 513]] {
+    // An invalid value is refused whole, never shortened. A short one could
+    // be found by guessing.
+    for value in [
+        &b""[..],
+        b"sk-test-DUMMY-1",
+        b"has space in the value",
+        "ключ-ключ-ключ-ключ".as_bytes(),
+        &[b'k'; 513],
+    ] {
         assert_eq!(submit(&raw(value), &headers(&token)), Err(VALUE.into()));
     }
     for bad in ["", "short", &"g".repeat(64), &"a".repeat(65)] {
-        assert_eq!(submit(&raw(b"sk-test"), &headers(bad)), Err(GONE.into()));
+        assert_eq!(submit(&raw(valid), &headers(bad)), Err(GONE.into()));
     }
     assert_eq!(
-        submit(&raw(b"sk-test"), &tauri::http::HeaderMap::new()),
+        submit(&raw(valid), &tauri::http::HeaderMap::new()),
         Err(GONE.into())
     );
 }
